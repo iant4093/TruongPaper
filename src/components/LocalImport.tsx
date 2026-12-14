@@ -93,6 +93,15 @@ export const LocalImport: React.FC<{
   // pointerUp; consumed by the next trigger click / pick; a guarded
   // 0ms failsafe clears a stale arm whose click never lands.
   const suppressClickAfterDragOffRef = useRef(false);
+  // Closed-menu trigger press (round-51): a touch/pen press that began on
+  // the trigger while the menu was CLOSED has no choosing-effect press
+  // tracking, yet implicit pointer capture retargets its drag-off release
+  // (and the compat click) to the trigger — the click would OPEN the menu
+  // the release just dragged away from. The trigger's pointerdown records
+  // the pending press (+ rect snapshot) here; the mount-level pointerup
+  // listener below arms the drag-off suppression when the release lands
+  // outside that rect, and the trigger onClick consumes the arm.
+  const closedTriggerPressRef = useRef<{ pointerId: number | null; left: number; top: number; right: number; bottom: number } | null>(null);
   const clearItemPress = () => {
     menuPointerDownRef.current = false;
     menuItemPressRef.current = false;
@@ -114,8 +123,19 @@ export const LocalImport: React.FC<{
       pointerType = typeof value === 'string' ? value : null;
     } catch { pointerType = null; }
     if (pointerType !== 'touch' && pointerType !== 'pen') return;
-    suppressClickAfterDragOffRef.current = true;
-    try { window.setTimeout(() => { suppressClickAfterDragOffRef.current = false; }, 0); } catch { /* failsafe guarded: the click consumption below still clears it */ }
+    // Arm ONLY after the failsafe timer is actually installed (round-51):
+    // a throwing setTimeout must leave the suppression DISARMED instead of
+    // armed with no failsafe ever clearing it (the next genuine click would
+    // be swallowed forever). The arm lands in the finally, gated on a
+    // successful install — the 0ms callback cannot run until this task
+    // ends, so arming after scheduling still precedes the failsafe firing.
+    let timerInstalled = false;
+    try {
+      window.setTimeout(() => { suppressClickAfterDragOffRef.current = false; }, 0);
+      timerInstalled = true;
+    } catch { timerInstalled = false; } finally {
+      if (timerInstalled) suppressClickAfterDragOffRef.current = true;
+    }
   };
 
   // A cancellation (CancelledError from the store, e.g. a tombstone-suppressed
@@ -373,6 +393,33 @@ export const LocalImport: React.FC<{
     // even when neither fires.
     const onWindowBlur = () => clearSuppressEscapeGuard();
     const onVisibility = () => { if (documentIsHidden()) clearSuppressEscapeGuard(); };
+    // Closed-menu trigger drag-off (round-51): consume the pending press
+    // recorded at trigger pointerdown. A release OUTSIDE the snapshot rect
+    // arms the touch/pen click suppression (consumed by the trigger's
+    // retargeted click, which must not open the menu); a release inside
+    // clears the pending press so the click opens normally. Document-level
+    // capture sees the release whether it lands on the trigger (implicit
+    // capture retarget) or on <body> (a plain outside release).
+    const onClosedTriggerPressUp = (event: Event) => {
+      const pending = closedTriggerPressRef.current;
+      if (!pending) return;
+      const pid = safePointerId(event);
+      if (pending.pointerId !== null && pid !== null && pid !== pending.pointerId) return;
+      closedTriggerPressRef.current = null;
+      const clientX = safeClientX(event);
+      const clientY = safeClientY(event);
+      const withinRect = clientX !== null && clientY !== null
+        && clientX >= pending.left && clientX <= pending.right
+        && clientY >= pending.top && clientY <= pending.bottom;
+      if (!withinRect) armDragOffClickSuppression(event);
+    };
+    const onClosedTriggerPressCancel = (event: Event) => {
+      const pending = closedTriggerPressRef.current;
+      if (!pending) return;
+      const pid = safePointerId(event);
+      if (pending.pointerId !== null && pid !== null && pid !== pending.pointerId) return;
+      closedTriggerPressRef.current = null;
+    };
     // Per-leg guarded registrations (round-48): each add/remove is its
     // own guarded leg, and the cleanup is returned for every leg that
     // landed — a throwing add/remove on one type/target must not abort
@@ -390,6 +437,8 @@ export const LocalImport: React.FC<{
       add(document, 'touchmove', onAway, true);
       add(document, 'scroll', onAway, true);
       add(document, 'focusin', onAway, true);
+      add(document, 'pointerup', onClosedTriggerPressUp, true);
+      add(document, 'pointercancel', onClosedTriggerPressCancel, true);
       add(document, 'keydown', onScrollKey, true);
       add(document, 'keydown', onEscapeDown, true);
       add(document, 'keyup', onEscapeUp, true);
@@ -465,6 +514,14 @@ export const LocalImport: React.FC<{
 
   useEffect(() => {
     if (!choosing) return;
+    // Stale-arm marker for the unmount-close consumption below: an arm
+    // already set when this open session mounted is STALE (its retargeted
+    // click never landed and its failsafe never fired) — the cleanup
+    // consumes it so it cannot swallow a later genuine click/pick. An arm
+    // set DURING this session (the drag-off close itself) survives the
+    // cleanup to suppress the imminent retargeted click, which consumes
+    // it (trigger onClick / pick) or the failsafe clears it.
+    const armedAtEffectMount = suppressClickAfterDragOffRef.current;
     const away = (event: Event) => { if (!safeContains(root.current, safeEventTarget(event))) setChoosing(false); };
     const key = (event: KeyboardEvent) => {
       // Guarded key/repeat reads + swallow calls (see onEscapeDown).
@@ -753,6 +810,8 @@ export const LocalImport: React.FC<{
         }
       } finally {
         try { clearItemPress(); } catch { /* trailing clear is best-effort */ }
+        // Item unmount-close consumes a stale arm (see armedAtEffectMount).
+        if (armedAtEffectMount) suppressClickAfterDragOffRef.current = false;
       }
     };
   }, [choosing]);
@@ -920,6 +979,21 @@ export const LocalImport: React.FC<{
         }
       }}>
       <button ref={triggerRef} type="button" className="button" aria-haspopup="menu" aria-expanded={choosing} disabled={busy}
+        onPointerDown={(event) => {
+          // Closed-menu trigger press arm (round-51): touch/pen only — a
+          // mouse drag-off fires no retargeted click on the trigger. Record
+          // the press + a rect snapshot; the mount-level pointerup listener
+          // arms the click suppression only if the release lands outside.
+          const pointerType = safePointerType(event as unknown as Event);
+          if (pointerType !== 'touch' && pointerType !== 'pen') return;
+          if (closedTriggerPressRef.current) return;
+          const rect = triggerRef.current ? safeBoundingRect(triggerRef.current) : null;
+          closedTriggerPressRef.current = {
+            pointerId: safePointerId(event as unknown as Event),
+            left: rect?.left ?? Number.NaN, top: rect?.top ?? Number.NaN,
+            right: rect?.right ?? Number.NaN, bottom: rect?.bottom ?? Number.NaN,
+          };
+        }}
         onKeyDown={(event) => {
           // Holding Enter/Space must not machine-gun the menu open/closed
           // on auto-repeat clicks: only the initial press activates.

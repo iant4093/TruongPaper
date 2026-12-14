@@ -706,11 +706,15 @@
         masterContexts.delete(ref);
         continue;
       }
-      // Per-ref guard (round-37): a throwing `state` getter skips only
-      // this ref for this sweep (kept tracked — unreadable is not
-      // closed), never aborting the collection for the remaining refs.
+      // Per-ref guard (round-37 + round-51): a throwing `state` getter
+      // reads UNKNOWN = not closed, so this context stays in the live
+      // list for this sweep (mirroring `liveAllContexts` above): the
+      // sweep's own guarded reads then treat unknown as running and
+      // still suspend/sync it, instead of skipping it while it may in
+      // fact be sounding. Kept tracked either way — unreadable is not
+      // closed — and the collection never aborts for later refs.
       let closed;
-      try { closed = context.state === 'closed'; } catch { continue; }
+      try { closed = context.state === 'closed'; } catch { closed = false; }
       if (closed) {
         masterContexts.delete(ref);
         masterNodes.delete(context);
@@ -752,9 +756,13 @@
         suspendedContexts.delete(ref);
         continue;
       }
-      // Per-ref guard (round-37): see `liveMasterContexts`.
+      // Per-ref guard (round-37 + round-51): see `liveMasterContexts`
+      // — unknown (throwing) state reads as not closed, so the context
+      // stays in the live list for the thaw sweep instead of being
+      // skipped (and then dropped by the sweep's set clear) while it
+      // may still be suspended.
       let closed;
-      try { closed = context.state === 'closed'; } catch { continue; }
+      try { closed = context.state === 'closed'; } catch { closed = false; }
       if (closed) {
         suspendedContexts.delete(ref);
         continue;
@@ -2720,20 +2728,38 @@
         // fact running (the page unpaused it through a path the
         // prototype wrap could not see), re-pause it here so a sweep
         // still catches the escape instead of skipping it forever.
+        // Guarded per-SVG read (round-51): a throwing
+        // `animationsPaused` reads UNKNOWN. For an already-recorded
+        // timeline unknown means still-paused: keep the record (and its
+        // recorded time) untouched instead of re-pausing/re-recording
+        // off an unreadable state — the outer catch alone would have
+        // reached the same `continue`, but only by also swallowing a
+        // throwing re-pause below into the same bucket.
+        let isPaused;
         try {
-          const isPaused = typeof svg.animationsPaused === 'function' ? svg.animationsPaused() : true;
-          if (!isPaused) {
-            try {
-              const cur = typeof svg.getCurrentTime === 'function' ? svg.getCurrentTime() : undefined;
-              if (typeof cur === 'number' && Number.isFinite(cur)) hostPausedSmil.set(svg, cur);
-            } catch {}
-            callHostPauseAnimations(svg);
-          }
-        } catch {}
+          isPaused = typeof svg.animationsPaused === 'function' ? svg.animationsPaused() : true;
+        } catch { isPaused = true; }
+        if (!isPaused) {
+          try {
+            const cur = typeof svg.getCurrentTime === 'function' ? svg.getCurrentTime() : undefined;
+            if (typeof cur === 'number' && Number.isFinite(cur)) hostPausedSmil.set(svg, cur);
+          } catch {}
+          try { callHostPauseAnimations(svg); } catch {}
+        }
         continue;
       }
+      // Guarded per-SVG read (round-51): a throwing `animationsPaused`
+      // reads UNKNOWN = not known-paused, so the pause below is still
+      // ATTEMPTED (and the timeline recorded) instead of escaping the
+      // host pause entirely through the outer catch. Pausing an
+      // already-paused timeline is a no-op in the native contract, so
+      // the attempt is the safe side of the unknown.
+      let alreadyPaused = false;
       try {
-        if (typeof svg.animationsPaused === 'function' && svg.animationsPaused()) continue;
+        alreadyPaused = typeof svg.animationsPaused === 'function' && svg.animationsPaused();
+      } catch { alreadyPaused = false; }
+      if (alreadyPaused) continue;
+      try {
         let svgTime = 0;
         try { svgTime = typeof svg.getCurrentTime === 'function' ? svg.getCurrentTime() : 0; } catch {}
         callHostPauseAnimations(svg);

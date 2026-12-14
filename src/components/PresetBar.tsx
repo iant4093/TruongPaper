@@ -393,7 +393,13 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
         setMsg(null);
         setMsgError(false);
       } else {
-        setMsg(errorMessage(err));
+        // Guarded fallback (round-51): errorMessage reads err.message /
+        // String(err) unguarded — a throwing getter or toString must degrade
+        // to a generic message here instead of escaping the catch as an
+        // unhandled rejection with no error shown.
+        let msgText: string;
+        try { msgText = errorMessage(err); } catch { msgText = 'Could not save the preset.'; }
+        setMsg(msgText);
         setMsgError(true);
       }
     } finally {

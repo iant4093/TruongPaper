@@ -715,11 +715,18 @@ impl PhotoServiceState {
         // insert below (see `clear_quiet_filters`).
         let local_clear_generation = quiet_filter_clear_generation();
         if !force_deck_refresh {
+            // Honor the settings generation stamp: an entry stamped
+            // before a budget bump is stale even while the deferred
+            // clear has not run yet (it is serialized behind in-flight
+            // refills), so it must not quiet-suppress this refill.
             let quiet = self
                 .quiet_filters
                 .lock()
                 .get(&key)
-                .is_some_and(|(until, _)| std::time::Instant::now() < *until);
+                .is_some_and(|(until, generation)| {
+                    std::time::Instant::now() < *until
+                        && *generation == crate::commands::settings::quiet_filter_clear_generation()
+                });
             if quiet {
                 return Ok(RefillOutcome::FilterExhaustedHoldingLast);
             }
@@ -4488,54 +4495,112 @@ pub async fn photo_set_cache_limit(
         displayed_ids.extend(unconfined);
     }
 
+    // Snapshot the present rows before eviction (brief DB lock, no
+    // filesystem work): the restore pass below derives its candidates
+    // from this set, so it can run even when the eviction task fails
+    // or panics (join error / inner error), where the evicted-id list
+    // is no longer available — rows claimed `file_present = 0` by a
+    // part-failed eviction must still be restored before the error
+    // propagates, instead of orphaning their surviving bytes.
+    let pre_eviction_ids: std::collections::HashSet<String> = {
+        let conn = state.db.lock();
+        let mut stmt = conn
+            .prepare("SELECT id FROM photos_cache WHERE file_present = 1")
+            .map_err(e)?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(e)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(e)?;
+        ids.into_iter().collect()
+    };
+
     let db = Arc::clone(&state.db);
     let dir = state.app_data_dir.clone();
-    let evicted = tokio::task::spawn_blocking(move || {
+    let evict_outcome = tokio::task::spawn_blocking(move || {
         evict_old_cached_files_preserving_history_unlocked(&db, &dir, 0, max_bytes, &displayed_ids)
     })
-    .await
-    .map_err(e)?
-    .map_err(e)?;
-    // The core eviction claims `file_present = 0` before removing files and ignores
-    // removal failures: restore the flag for any evicted photo whose file is still on
-    // disk (locked/failed removal), mirroring `photo_clear_cache`, instead of leaving
-    // orphaned bytes the row claims are gone.
-    if !evicted.is_empty() {
+    .await;
+    let mut candidate_ids = pre_eviction_ids;
+    let evict_error: Option<String> = match &evict_outcome {
+        Ok(Ok(evicted)) => {
+            candidate_ids.extend(evicted.iter().cloned());
+            None
+        }
+        Ok(Err(err)) => Some(e(err)),
+        Err(join_err) => Some(e(join_err)),
+    };
+    // Restore pass — runs on every outcome, before propagating any
+    // eviction error. Batched and outside the DB lock: one brief
+    // locked scan for rows this pass flipped to `file_present = 0`,
+    // the sibling-presence filesystem probes with no lock held, then
+    // one brief locked UPDATE batch. The core eviction claims
+    // `file_present = 0` before removing files: restore the flag for
+    // any such photo whose file is still on disk (locked/failed
+    // removal), mirroring `photo_clear_cache`, instead of leaving
+    // orphaned bytes the row claims are gone. The final's `exists()`
+    // alone misses a surviving preview/kept sibling (final removed,
+    // sibling locked): restore when ANY sibling survives
+    // (`cached_photo_any_file_present`), so the bytes stay accounted
+    // for and retryable.
+    let flipped_after: Vec<(String, String)> = {
         let conn = state.db.lock();
-        for id in &evicted {
-            let still_there: Option<String> = conn
-                .query_row(
-                    "SELECT file_path FROM photos_cache WHERE id = ?1",
-                    rusqlite::params![id],
-                    |r| r.get::<_, String>(0),
-                )
-                .ok();
-            if let Some(rel) = still_there {
-                // The final's `exists()` alone misses a surviving
-                // preview/kept sibling (final removed, sibling locked):
-                // restore `file_present` when ANY sibling survives, so
-                // the bytes stay accounted for and retryable.
-                if cached_photo_any_file_present(&state.app_data_dir.join(&rel)) {
-                    match conn.execute(
-                        "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
-                        rusqlite::params![id],
-                    ) {
-                        Ok(0) => tracing::warn!(
-                            "photo_set_cache_limit: could not remove evicted photo file {rel}; \
-                             its cache row was not in the evicted state, so nothing was restored"
-                        ),
-                        Ok(_) => tracing::warn!(
-                            "photo_set_cache_limit: could not remove evicted photo file {rel}; restored its cache row"
-                        ),
-                        Err(err) => tracing::warn!(
-                            "photo_set_cache_limit: could not remove evicted photo file {rel} \
-                             and restoring its cache row also failed ({err}); bytes remain on \
-                             disk with the row claiming them gone, retained for a later retry"
-                        ),
-                    }
+        let mut stmt = match conn
+            .prepare("SELECT id, file_path FROM photos_cache WHERE file_present = 0")
+        {
+            Ok(stmt) => stmt,
+            Err(err) => {
+                tracing::warn!(
+                    "photo_set_cache_limit: could not scan evicted rows to restore survivors ({err})"
+                );
+                return Err(e(err));
+            }
+        };
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(e)?;
+        let mut flipped = Vec::new();
+        for row in rows {
+            match row {
+                Ok((id, rel)) if candidate_ids.contains(&id) => flipped.push((id, rel)),
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        "photo_set_cache_limit: could not read an evicted row while restoring survivors ({err})"
+                    );
                 }
             }
         }
+        flipped
+    };
+    let present_after: Vec<(String, String)> = flipped_after
+        .into_iter()
+        .filter(|(_id, rel)| cached_photo_any_file_present(&state.app_data_dir.join(rel)))
+        .collect();
+    if !present_after.is_empty() {
+        let conn = state.db.lock();
+        for (id, rel) in &present_after {
+            match conn.execute(
+                "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
+                rusqlite::params![id],
+            ) {
+                Ok(0) => tracing::warn!(
+                    "photo_set_cache_limit: could not remove evicted photo file {rel}; \
+                     its cache row was not in the evicted state, so nothing was restored"
+                ),
+                Ok(_) => tracing::warn!(
+                    "photo_set_cache_limit: could not remove evicted photo file {rel}; restored its cache row"
+                ),
+                Err(err) => tracing::warn!(
+                    "photo_set_cache_limit: could not remove evicted photo file {rel} \
+                     and restoring its cache row also failed ({err}); bytes remain on \
+                     disk with the row claiming them gone, retained for a later retry"
+                ),
+            }
+        }
+    }
+    if let Some(err) = evict_error {
+        return Err(err);
     }
 
     state.emit_status(&app);

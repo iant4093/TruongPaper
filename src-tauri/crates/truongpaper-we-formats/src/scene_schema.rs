@@ -297,20 +297,19 @@ where
 }
 
 /// Whether an object has a binding shape: a sole-key `{"value": …}`
-/// wrapper, or a binding-keys-only object carrying `user`/`script`
-/// (with its `value`/`scriptproperties` members). A multi-key object
-/// that merely carries a `value` member alongside other keys is
-/// legitimate DATA, not a binding: it must be preserved verbatim
-/// (mirroring `value_wrapper_inner` / `unwrap_authored_value`)
-/// instead of collapsing to its `value` member.
+/// wrapper, or any object carrying `user`/`script` — presence of a
+/// binding key decides, unknown extra keys are tolerated (real
+/// scenes carry incidental members alongside bindings, and
+/// `binding_authored_value` already extracts by presence alone).
+/// A multi-key object that merely carries a `value` member (no
+/// `user`/`script`) is still legitimate DATA, not a binding: it
+/// must be preserved verbatim instead of collapsing to its `value`
+/// member.
 fn is_binding_object(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
     if obj.len() == 1 && obj.contains_key("value") {
         return true;
     }
-    (obj.contains_key("user") || obj.contains_key("script"))
-        && obj
-            .keys()
-            .all(|k| matches!(k.as_str(), "user" | "script" | "value" | "scriptproperties"))
+    obj.contains_key("user") || obj.contains_key("script")
 }
 
 /// Parses a bound or plain value, using `fallback()` (the field's own default, or
@@ -339,18 +338,31 @@ where
                 // stray `value` member) is never re-interpreted.
                 user: obj.get("user").and_then(|u| {
                     let primary = unwrap_value_wrapper(u.clone());
+                    // Sole-array authored specs (`["opacity"]`,
+                    // `[{"name": …, "condition": …}]`) unwrap to
+                    // their sole element before failing over to the
+                    // multi-key value-member retry.
                     match serde_json::from_value(primary.clone()) {
                         Ok(spec) => Some(spec),
-                        Err(_) => serde_json::from_value(failure_value_member_unwrap(primary)).ok(),
+                        Err(_) => serde_json::from_value(sole_array_unwrap(primary.clone()))
+                            .ok()
+                            .or_else(|| {
+                                serde_json::from_value(failure_value_member_unwrap(primary)).ok()
+                            }),
                     }
                 }),
                 script: obj.get("script").and_then(|s| {
                     let unwrapped = unwrap_value_wrapper(s.clone());
                     match unwrapped.as_str() {
                         Some(src) => Some(src.to_string()),
-                        None => failure_value_member_unwrap(unwrapped)
+                        None => sole_array_unwrap(unwrapped.clone())
                             .as_str()
-                            .map(str::to_string),
+                            .map(str::to_string)
+                            .or_else(|| {
+                                failure_value_member_unwrap(unwrapped)
+                                    .as_str()
+                                    .map(str::to_string)
+                            }),
                     }
                 }),
                 scriptproperties: obj.get("scriptproperties").and_then(|p| {
@@ -611,11 +623,14 @@ pub fn resolve_json_binding(
 }
 
 /// The authored `value` of a wrapper object, only when unwrapping is
-/// safe: a single-key `{"value": …}` wrapper, or a script-binding
-/// shape (`script`/`value`/`scriptproperties` keys only). A multi-key
-/// non-user object that merely carries a `value` member is legitimate
-/// data and must not collapse to that member (mirrors the single-key
-/// protection in `bound_value_or_depth`).
+/// safe: a single-key `{"value": …}` wrapper, or a script binding
+/// (a `script` key present — presence decides, so script bindings
+/// carrying unknown extra keys still yield their authored value). A
+/// multi-key non-user object that merely carries a `value` member is
+/// legitimate data and must not collapse to that member (mirrors the
+/// single-key protection in `bound_value_or_depth`). User bindings
+/// are excluded: their authored default resolves through the `user`
+/// check in `resolve_json_binding_depth`, not this extraction.
 fn value_wrapper_inner<'a>(
     obj: &'a serde_json::Map<String, serde_json::Value>,
 ) -> Option<&'a serde_json::Value> {
@@ -623,10 +638,7 @@ fn value_wrapper_inner<'a>(
         return None;
     }
     let value = obj.get("value")?;
-    let script_binding_shape = obj.contains_key("script")
-        && obj
-            .keys()
-            .all(|k| matches!(k.as_str(), "script" | "value" | "scriptproperties"));
+    let script_binding_shape = obj.contains_key("script");
     (obj.len() == 1 || script_binding_shape).then_some(value)
 }
 
@@ -704,7 +716,9 @@ fn resolve_json_binding_depth(
         let primary = unwrap_value_wrapper(obj["user"].clone());
         match serde_json::from_value(primary.clone()) {
             Ok(spec) => Some(spec),
-            Err(_) => serde_json::from_value(failure_value_member_unwrap(primary)).ok(),
+            Err(_) => serde_json::from_value(sole_array_unwrap(primary.clone()))
+                .ok()
+                .or_else(|| serde_json::from_value(failure_value_member_unwrap(primary)).ok()),
         }
     };
     match spec {
@@ -1621,22 +1635,18 @@ pub fn parse_user_properties(json: &str) -> serde_json::Result<UserPropertyMap> 
 /// binding object behind, which then failed conversion to `None`.
 ///
 /// Only single-key `{"value": …}` wrappers and binding-shaped objects
-/// (a `user`/`script` key present, keys drawn only from
-/// `user`/`script`/`value`/`scriptproperties`) unwrap — mirroring
-/// [`value_wrapper_inner`]'s protection: a legitimately multi-key
-/// object that merely carries a `value` member alongside keys beyond
-/// the binding keys is data, not a wrapper, and must not collapse to
-/// that member.
+/// (a `user`/`script` key present — presence decides, unknown extra
+/// keys tolerated, mirroring [`is_binding_object`]) unwrap: a
+/// legitimately multi-key object that merely carries a `value`
+/// member without any binding key is data, not a wrapper, and must
+/// not collapse to that member.
 fn unwrap_authored_value(mut v: serde_json::Value) -> serde_json::Value {
     loop {
         let inner = match &v {
             serde_json::Value::Object(obj) => {
                 let is_single_key = obj.len() == 1;
                 let is_binding_shaped = obj.contains_key("value")
-                    && (obj.contains_key("user") || obj.contains_key("script"))
-                    && obj.keys().all(|k| {
-                        matches!(k.as_str(), "user" | "script" | "value" | "scriptproperties")
-                    });
+                    && (obj.contains_key("user") || obj.contains_key("script"));
                 (is_single_key || is_binding_shaped)
                     .then(|| obj.get("value").cloned())
                     .flatten()
@@ -3420,6 +3430,62 @@ mod tests {
         assert_eq!(comps[0], 960.0);
         assert!(comps[1].is_nan());
         assert_eq!(comps[2], 0.0);
+    }
+
+    #[test]
+    fn round51_binding_objects_tolerate_extra_keys_and_sole_arrays() {
+        // Unknown extra keys on a binding object: `user`/`script`
+        // presence decides — the object is a binding, not data.
+        let bound: UserBoundValue<f32> = serde_json::from_value(
+            json!({ "user": "k", "value": 0.5, "extra": 1, "another": { "x": 2 } }),
+        )
+        .unwrap();
+        let UserBoundValue::Bound { user, value, .. } = &bound else {
+            panic!("extra-key user object must parse as Bound, got {bound:?}");
+        };
+        assert!(matches!(user, Some(UserConditionSpec::PropertyName(n)) if n == "k"));
+        assert_eq!(*value, 0.5);
+        let props = parse_user_properties(r#"{ "k": 0.25 }"#).unwrap();
+        assert_eq!(resolve_bound_value(&bound, &props), 0.25);
+
+        // Extra-key SCRIPT binding through the JSON resolver: the
+        // authored value is extracted by presence of `script`.
+        assert_eq!(
+            resolve_json_binding(
+                &json!({ "script": "opacity()", "value": 0.5, "extra": 1 }),
+                &props,
+            ),
+            json!(0.5)
+        );
+
+        // Sole-array authored user/script specs unwrap in parse_bound.
+        let bound: UserBoundValue<f32> =
+            serde_json::from_value(json!({ "user": ["k"], "value": 0.5 })).unwrap();
+        let UserBoundValue::Bound { user, .. } = &bound else {
+            panic!("sole-array user spec must parse as Bound");
+        };
+        assert!(matches!(user, Some(UserConditionSpec::PropertyName(n)) if n == "k"));
+        assert_eq!(resolve_bound_value(&bound, &props), 0.25);
+
+        let bound: UserBoundValue<f32> = serde_json::from_value(
+            json!({ "user": [{ "name": "k", "condition": "2" }], "value": 0.5 }),
+        )
+        .unwrap();
+        let UserBoundValue::Bound { user, .. } = &bound else {
+            panic!("sole-array conditional spec must parse as Bound");
+        };
+        assert!(matches!(
+            user,
+            Some(UserConditionSpec::Conditional { name, condition: Some(c) })
+                if name == "k" && c == "2"
+        ));
+
+        let bound: UserBoundValue<f32> =
+            serde_json::from_value(json!({ "script": ["opacity()"], "value": 0.5 })).unwrap();
+        let UserBoundValue::Bound { script, .. } = &bound else {
+            panic!("sole-array script spec must parse as Bound");
+        };
+        assert_eq!(script.as_deref(), Some("opacity()"));
     }
 
     #[test]

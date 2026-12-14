@@ -130,6 +130,15 @@ export const snapshotMonitors = (list: unknown): MonitorInfo[] => {
           name: readField('name'),
           width: readField('width'),
           height: readField('height'),
+          // Geometry evidence preserved as raw guarded copies (the typed
+          // MonitorInfo carries no coordinate fields today): dropping them
+          // here would lose the geometry-origin span evidence downstream
+          // (`geometryOriginMonitor` reads x/y, originX/originY, origin.{x,y}).
+          x: readField('x'),
+          y: readField('y'),
+          originX: readField('originX'),
+          originY: readField('originY'),
+          origin: readField('origin'),
           scaleFactor: readField('scaleFactor'),
           refreshRateHz: readField('refreshRateHz'),
           isPrimary: readField('isPrimary'),
@@ -153,6 +162,32 @@ const safeStringIdOf = (entry: unknown, field: string): string | undefined => {
     const value: unknown = (entry as Record<string, unknown> | null | undefined)?.[field];
     return typeof value === 'string' && value ? value : undefined;
   } catch { return undefined; }
+};
+
+/** One guarded wallpaperId read off a pending-untrusted-application park:
+ *  a null/foreign park, a throwing getter, or a non-string/empty id reads
+ *  as null (no usable park id) instead of throwing through the trust
+ *  effect's settle derivations. */
+const pendingWallpaperIdOf = (park: unknown): string | null => {
+  try {
+    if (!park || typeof park !== 'object') return null;
+    const id: unknown = (park as { wallpaperId?: unknown }).wallpaperId;
+    return typeof id === 'string' && id ? id : null;
+  } catch { return null; }
+};
+
+/** One guarded span-mode read off a FRESH store state (event/settle-time
+ *  reads, as opposed to the render snapshot above): settings and its
+ *  multiMonitorMode are each read ONCE, whole-body guarded, so a throwing
+ *  or changing getter reads as not-span instead of throwing or pairing
+ *  one read's verdict with another's. */
+const spanModeOfState = (state: unknown): boolean => {
+  try {
+    const settingsRaw: unknown = (state as { settings?: unknown } | null | undefined)?.settings;
+    if (!settingsRaw || typeof settingsRaw !== 'object') return false;
+    const mm: unknown = (settingsRaw as { multiMonitorMode?: unknown }).multiMonitorMode;
+    return mm === 'span';
+  } catch { return false; }
 };
 
 /** Guarded active-source snapshot for a monitor entry: reads `activeSource`
@@ -575,8 +610,7 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
     // null/throwing entries read as no partners instead of throwing the
     // change (the write below still schedules the origin's own volume).
     const monitorsAtChange = snapshotMonitors((stateAtChange as { monitors?: unknown }).monitors);
-    let spanModeAtChange = false;
-    try { spanModeAtChange = stateAtChange.settings?.multiMonitorMode === 'span'; } catch { spanModeAtChange = false; }
+    const spanModeAtChange = spanModeOfState(stateAtChange);
     if (spanModeAtChange) {
       // Routed span source, not bare primary: the geometry-origin monitor
       // need not be the primary (see spanSourceMonitor).
@@ -765,6 +799,29 @@ export const MonitorsView: React.FC = () => {
   const monitors = useAppStore((s) => s.monitors);
   const selectedMonitorId = useAppStore((s) => s.selectedMonitorId);
   const settings = useAppStore((s) => s.settings);
+  // Single guarded settings snapshot per render: multiMonitorMode and
+  // syncLockScreen are each read ONCE (a throwing/changing getter can
+  // neither throw render nor make two lines of it disagree about one
+  // field), and every render derivation below reads only this plain
+  // snapshot. syncLockScreen is coerced to a strict boolean (an absent
+  // field stays undefined so the toggle gate keeps its meaning).
+  const settingsSnapshot = ((): { multiMonitorMode: string | undefined; syncLockScreen: boolean | undefined } => {
+    try {
+      const raw: unknown = settings;
+      if (!raw || typeof raw !== 'object') return { multiMonitorMode: undefined, syncLockScreen: undefined };
+      let mm: unknown;
+      try { mm = (raw as { multiMonitorMode?: unknown }).multiMonitorMode; } catch { mm = undefined; }
+      let sls: unknown;
+      try { sls = (raw as { syncLockScreen?: unknown }).syncLockScreen; } catch { sls = undefined; }
+      return {
+        multiMonitorMode: typeof mm === 'string' ? mm : undefined,
+        syncLockScreen: sls === undefined ? undefined : sls === true,
+      };
+    } catch { return { multiMonitorMode: undefined, syncLockScreen: undefined }; }
+  })();
+  const multiMonitorModeSnap = settingsSnapshot.multiMonitorMode;
+  const inSpanModeSnap = multiMonitorModeSnap === 'span';
+  const syncLockScreenSnap = settingsSnapshot.syncLockScreen;
   const wallpapers = useAppStore((s) => s.wallpapers);
   const photoStatus = useAppStore((s) => s.photoStatus);
   const playlists = useAppStore((s) => s.playlists);
@@ -835,13 +892,20 @@ export const MonitorsView: React.FC = () => {
     // superseded run recorded while the committed slot still holds P1), the
     // observed one wins; otherwise the committed park (falling back to the
     // observed seed when nothing was ever committed).
-    const prevPending = (sharedObservedPending
+    // Guarded park-id snapshots (each read once): a throwing/non-string
+    // wallpaperId on the committed/observed/start parks reads as null
+    // instead of throwing the effect or pairing a changed id with the
+    // object it was read from.
+    const pendingAtStartId = pendingWallpaperIdOf(pendingAtStart);
+    const committedPendingId = pendingWallpaperIdOf(sharedPrevPending);
+    const observedPendingId = pendingWallpaperIdOf(sharedObservedPending);
+    const prevPendingId = (sharedObservedPending
       && sharedObservedPendingSeq > sharedCommittedPendingSeq
-      && sharedObservedPending.wallpaperId !== sharedPrevPending?.wallpaperId
-      ? sharedObservedPending
-      : sharedPrevPending) ?? sharedObservedPending;
-    const clearedPendingId = prevPending && pendingAtStart?.wallpaperId !== prevPending.wallpaperId
-      ? prevPending.wallpaperId : null;
+      && observedPendingId !== committedPendingId
+      ? observedPendingId
+      : committedPendingId) ?? observedPendingId;
+    const clearedPendingId = prevPendingId && pendingAtStartId !== prevPendingId
+      ? prevPendingId : null;
     // A cleared park at confirm start: mark the inferred confirm flight
     // (also opened by the slot subscription below for live mounts; this
     // covers a clear observed across a remount).
@@ -892,9 +956,13 @@ export const MonitorsView: React.FC = () => {
         if (id && next.has(id)) watchCandidates.add(id);
       };
       considerWatch(clearedPendingId);
-      considerWatch(pendingAtStart?.wallpaperId);
-      considerWatch(prevPending?.wallpaperId);
-      considerWatch(useAppStore.getState().pendingUntrustedApplication?.wallpaperId);
+      considerWatch(pendingAtStartId);
+      considerWatch(prevPendingId);
+      // Fresh slot read at commit, guarded: a throwing getState/slot/id
+      // read contributes no candidate instead of throwing the settle.
+      considerWatch(((): string | null => {
+        try { return pendingWallpaperIdOf(useAppStore.getState().pendingUntrustedApplication); } catch { return null; }
+      })());
       for (const pendingId of sharedTrustRecheckIds) considerWatch(pendingId);
       // An authoritative commit that no longer lists a recheck target as
       // untrusted retires the landing watch for it (per id: other parks
@@ -1238,7 +1306,7 @@ export const MonitorsView: React.FC = () => {
   // picture when the primary is not the span source.
   // No evidence → no span source (null): the lock picture is keyed to this
   // display's OWN source below, never to an invented primary span source.
-  const routedSpanSource = spanSourceMonitor(safeMonitors, wallpapers, photoStatus, settings?.multiMonitorMode === 'span');
+  const routedSpanSource = spanSourceMonitor(safeMonitors, wallpapers, photoStatus, inSpanModeSnap);
   const isPinnedNative = (m: MonitorInfo | null) => {
     try {
       const item = currentWallpaperForMonitor(m ?? undefined, wallpapers, photoStatus).wallpaper;
@@ -1247,7 +1315,7 @@ export const MonitorsView: React.FC = () => {
   };
   const isSpanEligibleSource = (m: MonitorInfo | null) =>
     isSpanEligibleMonitor(m, safeMonitors, wallpapers, photoStatus);
-  const lockSourceMonitor = settings?.multiMonitorMode === 'span' && active && routedSpanSource
+  const lockSourceMonitor = inSpanModeSnap && active && routedSpanSource
     && routedSpanSource.monitorId !== active.monitorId
     && !isPinnedNative(active) && isSpanEligibleSource(routedSpanSource)
     ? routedSpanSource : active;
@@ -1265,7 +1333,7 @@ export const MonitorsView: React.FC = () => {
   const displayWallpaperPreviewPathSnap = resolvedStringField(displayWallpaper, 'previewPath');
   const lockSourceItemIsPhoto = !displayWallpaper || canonicalMonitorWallpaperType(displayWallpaperTypeSnap) === 'photo';
   const displayPhoto = primaryDisplayPhoto
-    ?? (settings?.multiMonitorMode === 'span' && lockSourceMonitor && lockSourceMonitor.monitorId === routedSpanSource?.monitorId && lockSourceItemIsPhoto
+    ?? (inSpanModeSnap && lockSourceMonitor && lockSourceMonitor.monitorId === routedSpanSource?.monitorId && lockSourceItemIsPhoto
       ? routedSpanPhoto(lockSourceMonitor, safeMonitors, wallpapers, photoStatus) ?? undefined
       : undefined);
   const displayPhotoIdSnap = resolvedStringField(displayPhoto, 'id');
@@ -1274,7 +1342,7 @@ export const MonitorsView: React.FC = () => {
   // Span only stretches photos and scenes; the backend runs video/web/application per display
   // and reports it once per load. Derive the warning from every display's source (not just
   // the selected one's) and name the first display that cannot span.
-  const spanOffender = settings?.multiMonitorMode === 'span' && safeMonitors.length > 1
+  const spanOffender = inSpanModeSnap && safeMonitors.length > 1
     ? safeMonitors.map((m) => ({ monitor: m, item: currentWallpaperForMonitor(m, wallpapers, photoStatus).wallpaper }))
       .find(({ item }) => !!item && isPinnedNativeWallpaperType(readResolvedField(item, 'type')))
     : undefined;
@@ -1416,8 +1484,7 @@ export const MonitorsView: React.FC = () => {
           const monitorsSnap = snapshotMonitors((state as { monitors?: unknown }).monitors);
           const origin = monitorsSnap.find((m) => m.monitorId === activeId);
           if (!origin) return undefined;
-          let spanMode = false;
-          try { spanMode = state.settings?.multiMonitorMode === 'span'; } catch { spanMode = false; }
+          const spanMode = spanModeOfState(state);
           if (spanMode) {
             const spanSource = spanSourceMonitor(monitorsSnap, state.wallpapers, state.photoStatus, true);
             const spanSourceId = spanSource ? safeStringIdOf(spanSource, 'monitorId') : undefined;
@@ -1533,8 +1600,9 @@ export const MonitorsView: React.FC = () => {
           const landedList: unknown = state.monitors;
           const landed = Array.isArray(landedList) ? landedList.find((m) => { try { return (m as MonitorInfo).monitorId === monitorId; } catch { return false; } }) : undefined;
           if (!landed) return false;
-          if (state.settings?.multiMonitorMode === 'span') {
-            const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus, state.settings?.multiMonitorMode === 'span');
+          const spanModeNow = spanModeOfState(state);
+          if (spanModeNow) {
+            const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus, spanModeNow);
             const spanSourceId = spanSource ? safeStringIdOf(spanSource, 'monitorId') : undefined;
             if (spanSource && spanSourceId && spanSourceId !== monitorId) {
               const landedItem = currentWallpaperForMonitor(landed as MonitorInfo, state.wallpapers, state.photoStatus).wallpaper;
@@ -2170,11 +2238,11 @@ export const MonitorsView: React.FC = () => {
 
       <SectionTitle>Lock screen</SectionTitle>
       <div className="card lock-screen-card">
-        {windows && settings?.syncLockScreen !== undefined && (
+        {windows && syncLockScreenSnap !== undefined && (
           <ToggleRow
             label="Follow the primary display"
             description="Update the lock screen still when the primary wallpaper changes."
-            checked={settings?.syncLockScreen ?? false}
+            checked={syncLockScreenSnap ?? false}
             onChange={(syncLockScreen) => {
               // Bump at capture: this save supersedes any in-flight lock-screen
               // settlement, whose late result must not overwrite this toggle's.
@@ -2206,12 +2274,12 @@ export const MonitorsView: React.FC = () => {
         <div style={{ color: 'var(--text-secondary)', marginBottom: 12 }}>
           Each display keeps its own wallpaper unless you choose otherwise. Photo settings (fit, orientation) are in Photography.
         </div>
-        {settings?.multiMonitorMode !== undefined && (
+        {multiMonitorModeSnap !== undefined && (
           <div style={{ marginBottom: 14 }}>
             <ToggleRow
               label="Span one wallpaper across all displays"
               description="Stretch the selected wallpaper over the combined desktop instead of repeating it on each display."
-              checked={settings.multiMonitorMode === 'span'}
+              checked={inSpanModeSnap}
               onChange={(span) => report(saveSettings({ multiMonitorMode: span ? 'span' : 'independent' }))}
             />
             <div className="view-subtitle" style={{ marginTop: -6 }}>Works for photos and scenes. Videos and web wallpapers show on each display.</div>

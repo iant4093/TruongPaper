@@ -28,15 +28,15 @@ vec3 BlendReflect(vec3 base, vec3 layer);
 vec3 BlendGlow(vec3 base, vec3 layer);
 vec3 BlendPhoenix(vec3 base, vec3 layer);
 // Modes 5/10 are Darker/Lighter Color (WE imageblending enum): the
-// whole colour with the lesser/greater total luminance wins, returned
-// unmixed (the amount is ignored, exactly like the enum modes in WE).
+// whole colour with the lesser/greater total luminance wins, and the
+// result then goes through the shared amount mix below like every
+// other mode (mirrors the bundled WGSL layer-color path, which sets
+// `rgb` for cases 5/10 and mixes by alpha afterwards).
 // Mode 8 mirrors the scalar BlendColorDodgef per component
 // (byte-parity): it does not clamp `base` (the scalar divides the
 // unclamped base) and its `layer >= 1` endpoint is `layer` itself
 // (the scalar returns `l`, not 1.0).
 vec3 ApplyBlending(int mode, vec3 base, vec3 layer, float amount) {
-    if (mode == 5) return TpBlendLum(base) <= TpBlendLum(layer) ? base : layer;
-    if (mode == 10) return TpBlendLum(base) >= TpBlendLum(layer) ? base : layer;
     vec3 result = layer;
     if (mode == 1) result = min(base, layer);
     else if (mode == 2) result = base * layer;
@@ -46,10 +46,12 @@ vec3 ApplyBlending(int mode, vec3 base, vec3 layer, float amount) {
     // for every `0 < l < 1e-4` with `base` near 1).
     else if (mode == 3) result = BlendColorBurn(base, layer);
     else if (mode == 4) result = max(base + layer - 1.0, vec3(0.0));
+    else if (mode == 5) result = TpBlendLum(base) <= TpBlendLum(layer) ? base : layer;
     else if (mode == 6) result = max(base, layer);
     else if (mode == 7) result = base + layer - base * layer;
     else if (mode == 8) result = mix(min(vec3(1.0), base / max(1.0 - layer, vec3(1e-4))), layer, step(vec3(1.0), layer));
     else if (mode == 9) result = min(base + layer, vec3(1.0));
+    else if (mode == 10) result = TpBlendLum(base) >= TpBlendLum(layer) ? base : layer;
     else if (mode == 11) result = mix(2.0 * base * layer, 1.0 - 2.0 * (1.0 - base) * (1.0 - layer), step(vec3(0.5), base));
     else if (mode == 12) result = mix(base - (1.0 - 2.0 * layer) * base * (1.0 - base), base + (2.0 * layer - 1.0) * (sqrt(max(base, vec3(0.0))) - base), step(vec3(0.5), layer));
     else if (mode == 13) result = mix(2.0 * base * layer, 1.0 - 2.0 * (1.0 - base) * (1.0 - layer), step(vec3(0.5), layer));

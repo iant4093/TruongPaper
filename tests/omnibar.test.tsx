@@ -705,3 +705,34 @@ it('round-50 #96: Workshop id 6/12-digit BOUNDARIES — bare ids at exactly 6 an
   expect(parseImportLink(url('1234567890123'))).toBeNull();
   expect(parseImportLink(url('000012345'))).toBeNull();
 });
+
+it('round-51 #96: INTERIOR C0 rejection — C0 controls INSIDE a slug/id/host reject everywhere (only the tab/LF/CR-removal and edge-trim positions are forgiven); leading-C0 and tab-interior controls in a workshop URL stay accepted as the contrast', () => {
+  const steam = (workshopId: string) => ({ kind: 'steam_workshop', workshopId });
+  // Interior C0 in a bare slug: not in the slug charset → null (never a
+  // partially-cleaned slug).
+  expect(parseImportLink('cape-\u0001horn-11-7')).toBeNull();
+  expect(parseImportLink('cape-\u001fhorn-11-7')).toBeNull();
+  expect(parseImportLink('cape-\u000bhorn-11-7')).toBeNull(); // VT interior
+  expect(parseImportLink('cape-\u000chorn-11-7')).toBeNull(); // FF interior
+  expect(parseImportLink('cape-\u00a0horn-11-7')).toBeNull(); // NBSP interior
+  // Interior C0 in an album URL slug segment.
+  expect(parseImportLink('https://iantruongphotography.com/album/cape-\u0007horn-11-7')).toBeNull();
+  expect(parseImportLink('https://iantruongphotography.com/album/cape-\u0000horn')).toBeNull();
+  // Interior C0 in a bare workshop id.
+  expect(parseImportLink('28419\u000128371')).toBeNull();
+  expect(parseImportLink('28419\u00028371')).toBeNull();
+  // Interior C0 in a workshop URL id (survives URL parsing percent-encoded
+  // in the query — the digit check must still reject it).
+  const url = (id: string) => `https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`;
+  expect(parseImportLink(url('28419\u000128371'))).toBeNull();
+  expect(parseImportLink(url('28419\u001f28371'))).toBeNull();
+  // Interior C0 in a steam:// CommunityFilePage id segment.
+  expect(parseImportLink('steam://url/CommunityFilePage/28419\u00028371')).toBeNull();
+  // Interior C0 in the host part.
+  expect(parseImportLink('https://steamcommunit\u0001y.com/sharedfiles/filedetails/?id=2841928371')).toBeNull();
+  // Contrasts that stay ACCEPTED: tab/LF/CR removed anywhere by the URL
+  // parser, and leading C0 trimmed at the edges.
+  expect(parseImportLink(url('28419\t28371'))).toEqual(steam('2841928371'));
+  expect(parseImportLink('\u0001https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371')).toEqual(steam('2841928371'));
+  expect(parseImportLink('cape-horn-11-7')).toEqual({ kind: 'photo_album', albumSlug: 'cape-horn-11-7' });
+});

@@ -25,6 +25,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 import { CaptionControls, PhotosApiView } from '../src/components/views/PhotosApiView';
 import { FeedbackHost } from '../src/components/Feedback';
 import { ALL_DISPLAYS, captionFor, captionPatch, followDefaultCaptionPatch, hasOwnCaption } from '../src/lib/photoCaption';
+import { photoAlbumTitle } from '../src/lib/format';
 import { useAppStore } from '../src/store/useAppStore';
 import { useFeedback } from '../src/store/feedback';
 import { getSettingsBusyState, setSettingsBusy } from '../src/components/settingsBusy';
@@ -988,6 +989,68 @@ describe('round-47 #95 real-host reset focus + cache-limit eviction gating', () 
     expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Ian Truong Photography' }));
   });
 
+  it('round-51 #95: inert settle-candidate leg — the Next-photo settle candidate is usable in the control phase (focus returns to it once the drawn identity lands and releases the claim), but when it is made INERT mid-flight the settle scan SKIPS it (focus() would no-op) and rescues to the view heading instead', async () => {
+    seedHost47();
+    const realRotate = useAppStore.getState().rotateNextPhoto;
+    let releaseNext!: () => void;
+    let nextGate = new Promise<void>((resolve) => { releaseNext = resolve; });
+    const rotateStub = vi.fn(async () => { await nextGate; });
+    useAppStore.setState({ rotateNextPhoto: rotateStub as never });
+    const landPhoto = async (id: string) => {
+      await act(async () => {
+        useAppStore.setState({
+          photoStatus: seedStatus47({ currentPhotoByMonitor: { A: { ...photoBefore, id } } }),
+        });
+      });
+    };
+    try {
+      render(<PhotosApiView />);
+      const nextBtn = () => screen.getByRole('button', { name: 'Next photo' }) as HTMLButtonElement;
+      const heading = () => screen.getByRole('heading', { name: 'Ian Truong Photography' });
+      await waitFor(() => expect(nextBtn().disabled).toBe(false));
+      // Control phase: usable candidate regains focus at settle.
+      await act(async () => { nextBtn().focus(); });
+      await act(async () => { fireEvent.click(nextBtn()); });
+      expect(nextBtn().disabled).toBe(true);
+      // Replay the real-browser disable focus-drop (jsdom keeps focus on
+      // a just-disabled button; temporarily un-disabling lets blur run).
+      document.body.tabIndex = -1;
+      await act(async () => {
+        nextBtn().removeAttribute('disabled');
+        nextBtn().blur();
+        nextBtn().setAttribute('disabled', '');
+      });
+      expect(document.activeElement).toBe(document.body);
+      await act(async () => { releaseNext(); });
+      await landPhoto('photo-after51');
+      await vi.waitFor(() => expect(nextBtn().disabled).toBe(false));
+      await vi.waitFor(() => expect(document.activeElement).toBe(nextBtn()));
+      // Inert phase: gate again, make the candidate inert mid-flight.
+      nextGate = new Promise<void>((resolve) => { releaseNext = resolve; });
+      await act(async () => { fireEvent.click(nextBtn()); });
+      expect(nextBtn().disabled).toBe(true);
+      // Replay the real-browser disable focus-drop (jsdom keeps focus on
+      // a just-disabled button; temporarily un-disabling lets blur run).
+      document.body.tabIndex = -1;
+      await act(async () => {
+        nextBtn().removeAttribute('disabled');
+        nextBtn().blur();
+        nextBtn().setAttribute('disabled', '');
+      });
+      expect(document.activeElement).toBe(document.body);
+      (nextBtn() as unknown as { inert: boolean }).inert = true;
+      await act(async () => { releaseNext(); });
+      await landPhoto('photo-after51b');
+      await vi.waitFor(() => expect(nextBtn().disabled).toBe(false));
+      await vi.waitFor(() => expect(document.activeElement).toBe(heading()));
+      expect(document.activeElement).not.toBe(nextBtn());
+    } finally {
+      try { releaseNext(); } catch { /* keep restoring */ }
+      document.body.removeAttribute('tabindex');
+      await act(async () => { useAppStore.setState({ rotateNextPhoto: realRotate }); });
+    }
+  });
+
   it('cache-limit eviction-write gating leg: a gated setCacheLimit holds the shared pending counter (slider + Next disabled, second drag refused); release lands once and re-enables', async () => {
     const MB = 1024 * 1024;
     seedHost47({ maxPhotoCacheBytes: 500 * MB });
@@ -1126,5 +1189,44 @@ describe('round-47 #95 real-host reset focus + cache-limit eviction gating', () 
         t.tone === 'info' && t.message.includes('Photos are downloading right now'))).toBe(true);
       await act(async () => { useAppStore.setState({ setCacheLimit: realSetCacheLimit }); });
     }
+  });
+});
+
+describe('round-51 #96 photoAlbumTitle whitespace / non-string / throwing legs', () => {
+  const photo = { albumSlug: 'cape-horn-11-7' } as never;
+  const readable = 'cape horn 11 7';
+  it('known titles: a padded real title returns VERBATIM; whitespace-only (space/tab/NEL) titles read as absent → readable slug; a FEFF-only title is NOT Rust-whitespace → returned verbatim (pins rustTrim, not JS trim)', () => {
+    expect(photoAlbumTitle(photo, { 'cape-horn-11-7': '  Cape Horn  ' })).toBe('  Cape Horn  ');
+    expect(photoAlbumTitle(photo, { 'cape-horn-11-7': 'Cape Horn' })).toBe('Cape Horn');
+    expect(photoAlbumTitle(photo, { 'cape-horn-11-7': '   ' })).toBe(readable);
+    expect(photoAlbumTitle(photo, { 'cape-horn-11-7': '\t\n ' })).toBe(readable);
+    expect(photoAlbumTitle(photo, { 'cape-horn-11-7': '\u0085' })).toBe(readable); // NEL is Rust whitespace
+    expect(photoAlbumTitle(photo, { 'cape-horn-11-7': '\uFEFF' })).toBe('\uFEFF'); // FEFF is not: verbatim
+    expect(photoAlbumTitle(photo, { 'cape-horn-11-7': '\uFEFF \uFEFF' })).toBe('\uFEFF \uFEFF');
+  });
+  it('non-string / absent titles → readable slug; hasOwn guard keeps prototype names (“toString”) from phantom-matching while an OWN toString title wins', () => {
+    for (const bad of [42, null, undefined, {}, [], true]) {
+      expect(photoAlbumTitle(photo, { 'cape-horn-11-7': bad as never }), String(bad)).toBe(readable);
+    }
+    expect(photoAlbumTitle(photo, {})).toBe(readable);
+    expect(photoAlbumTitle(photo, undefined)).toBe(readable);
+    expect(photoAlbumTitle(photo)).toBe(readable);
+    const toStringPhoto = { albumSlug: 'toString' } as never;
+    expect(photoAlbumTitle(toStringPhoto, {})).toBe('toString');
+    expect(photoAlbumTitle(toStringPhoto, { toString: 'Own Title96' })).toBe('Own Title96');
+  });
+  it('throwing legs: a throwing titles-entry getter degrades to the readable slug (never escapes); a throwing albumSlug getter propagates (direct callers guard it — TrayApp/PlaybackBar safeRead — the pure helper cannot invent a slug it cannot read)', () => {
+    const titles: Record<string, unknown> = {};
+    Object.defineProperty(titles, 'cape-horn-11-7', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('album title getter exploded96'); },
+    });
+    expect(photoAlbumTitle(photo, titles as never)).toBe(readable);
+    const hostilePhoto: Record<string, unknown> = {};
+    Object.defineProperty(hostilePhoto, 'albumSlug', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('albumSlug getter exploded96'); },
+    });
+    expect(() => photoAlbumTitle(hostilePhoto as never, {})).toThrow('albumSlug getter exploded96');
   });
 });

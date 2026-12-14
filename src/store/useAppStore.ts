@@ -1467,19 +1467,44 @@ export const useAppStore = create<AppState>((set, get) => {
   // `wallpaper_list_presets` returns the GROUPED map
   // (`Record<wallpaperId, WallpaperPreset[]>`): every value must be an
   // array of plain-object entries with a non-empty string presetId.
-  const isValidPresetList = (value: unknown): boolean => {
+  /** Validated presets SNAPSHOT for the full-load publish: `[wallpaperId,
+   *  preset copies]` entries captured in ONE pass at validation (the
+   *  whole-payload rule: grouped map of plain entries with non-empty
+   *  string `presetId`s, plus per-entry plain copies with the captured
+   *  `presetId`), or `null` when malformed. The
+   *  publish consumes THESE entries — it never re-reads the raw grouped
+   *  map (a per-read-varying key/group/`presetId` getter could otherwise
+   *  pair the validation verdict with different values inside the `set`,
+   *  or throw out of the publish and reject the whole load). A capture
+   *  failure soft-fails ONLY the presets slice. */
+  const snapshotValidPresets = (value: unknown): Array<readonly [string, WallpaperPreset[]]> | null => {
     try {
-      if (!isPlainObjectValue(value)) return false;
-      for (const group of Object.values(value)) {
-        if (!Array.isArray(group)) return false;
+      if (!isPlainObjectValue(value)) return null;
+      const entries: Array<readonly [string, WallpaperPreset[]]> = [];
+      for (const [wallpaperId, group] of Object.entries(value)) {
+        if (!Array.isArray(group)) return null;
+        const copies: WallpaperPreset[] = [];
         for (const entry of group) {
-          if (!isPlainObjectValue(entry)) return false;
-          const presetId: unknown = entry.presetId;
-          if (typeof presetId !== 'string' || presetId.length === 0) return false;
+          if (!isPlainObjectValue(entry)) return null;
+          let presetId: unknown;
+          try {
+            presetId = entry.presetId;
+            if (typeof presetId !== 'string' || presetId.length === 0) return null;
+          } catch { return null; }
+          const snap: Record<string, unknown> = {};
+          let keys: string[] = [];
+          try { keys = Object.keys(entry); } catch { keys = []; }
+          for (const key of keys) {
+            if (key === 'presetId') { snap[key] = presetId; continue; }
+            try { snap[key] = entry[key]; } catch { /* sanitized copy: drop the unreadable field */ }
+          }
+          snap.presetId = presetId;
+          copies.push(snap as unknown as WallpaperPreset);
         }
+        entries.push([wallpaperId, copies] as const);
       }
-      return true;
-    } catch { return false; }
+      return entries;
+    } catch { return null; }
   };
   const noteConfirmedSettings = (seq: number, settings: AppSettings): void => {
     // Shape guard FIRST (before ANY mutation): a null/array/string (or
@@ -1999,24 +2024,34 @@ export const useAppStore = create<AppState>((set, get) => {
     const pending = pendingWallpaperChangedReAdds.get(wallpaperId);
     if (!pending) return;
     if ((wallpaperDeleteInvokeInFlight.get(wallpaperId) ?? 0) > 0) return;
+    // Skip guard FIRST (mirroring the immediate `wallpaper://changed`
+    // landing): when the local item exists AND owns fresher values than
+    // the deferred payload — either a write is still pending now, or a
+    // write SCHEDULED since the deferral was captured has since settled
+    // during the delete flight (no longer pending, so
+    // `hasPendingWrites` alone misses it — `keysScheduledSince` against
+    // the capture-time schedule generation still sees it) — the settled
+    // local values win and this flush lands NOTHING: it must consume no
+    // deferral, spend no tombstone and bump no landed seq for a landing
+    // that never happened.
+    const writeScheduledSinceCapture = (() => {
+      try {
+        if (pending.propKeysPendingAtCapture.length > 0 || pending.adjustmentsPendingAtCapture) return true;
+        if (wallpaperWrites.keysScheduledSince(`prop:${wallpaperId}:`, pending.writeScheduleSeqAtCapture).length > 0) return true;
+        return wallpaperWrites.scheduledSince(adjustmentWriteKey(wallpaperId), pending.writeScheduleSeqAtCapture);
+      } catch { return false; }
+    })();
+    const skipFlush = ((): boolean => {
+      try {
+        return get().wallpapers.some((w) => w.wallpaperId === wallpaperId)
+          && (hasPendingWrites(wallpaperId) || writeScheduledSinceCapture);
+      } catch { return false; }
+    })();
+    if (skipFlush) return;
     pendingWallpaperChangedReAdds.delete(wallpaperId);
     spendDeletedWallpaperTombstones([wallpaperId]);
     liveWallpapersLandedSeq += 1;
     set((state) => {
-      // Skip the raw upsert when the local item exists AND owns fresher
-      // values than the deferred payload: either a write is still pending
-      // now, or a write SCHEDULED since the deferral was captured has
-      // since settled during the delete flight (no longer pending, so
-      // `hasPendingWrites` alone misses it — `keysScheduledSince` against
-      // the capture-time schedule generation still sees it). The settled
-      // local values win, mirroring `mergeListedWallpapers`.
-      const writeScheduledSinceCapture = (() => {
-        try {
-          if (pending.propKeysPendingAtCapture.length > 0 || pending.adjustmentsPendingAtCapture) return true;
-          if (wallpaperWrites.keysScheduledSince(`prop:${wallpaperId}:`, pending.writeScheduleSeqAtCapture).length > 0) return true;
-          return wallpaperWrites.scheduledSince(adjustmentWriteKey(wallpaperId), pending.writeScheduleSeqAtCapture);
-        } catch { return false; }
-      })();
       if (state.wallpapers.some((w) => w.wallpaperId === wallpaperId) && (hasPendingWrites(wallpaperId) || writeScheduledSinceCapture)) {
         return state;
       }
@@ -2510,6 +2545,26 @@ export const useAppStore = create<AppState>((set, get) => {
         albumCommittedDuringMigration(slug) || albumCommittedAndAbsentFromBackend(slug);
       const albumMutatedDuringMigration = (slug: string): boolean =>
         albumStartedDuringMigration(slug) || albumCommittedDuringMigration(slug);
+      // A user REMOVE still in flight for this slug: the newest started
+      // stamp across its keys is a remove stamp that no committed stamp
+      // has overtaken yet. This catches removes started AT/UNDER the load
+      // baseline (stamp `<= baseline`, so every `> baseline` check above
+      // misses them) exactly like the `> baseline` started arm — the
+      // migration add must not run over an in-flight remove (it would
+      // resurrect the album backend-side if the add lands after the
+      // remove). The loop defers such slugs and rechecks at the end:
+      // committed by then -> permanent skip; failed-and-cleared ->
+      // migrate now; still in flight -> retry next launch.
+      const albumRemoveStartedNotCommitted = (slug: string): boolean => {
+        const keys = stampKeysForSlug(slug);
+        const latestOf = (bySlug: Map<string, number>): number => keys.reduce(
+          (latest, k) => Math.max(latest, bySlug.get(k) ?? 0), 0,
+        );
+        const latestRemove = latestOf(albumRemoveSeqBySlug);
+        return latestRemove > 0
+          && latestRemove === latestOf(albumMutationSeqBySlug)
+          && latestOf(albumCommittedSeqBySlug) < latestRemove;
+      };
       let failed = false;
       // Slugs skipped only because a user op was IN FLIGHT (started stamp,
       // not yet committed): rechecked after the main loop — committed by
@@ -2541,9 +2596,16 @@ export const useAppStore = create<AppState>((set, get) => {
           const latestStampSeqAcrossKeys = (bySlug: Map<string, number>): number => stampKeys.reduce(
             (latest, k) => Math.max(latest, bySlug.get(k) ?? 0), 0,
           );
-          const removedDuringAdd = stampKeys.some(
-            (k) => (albumRemoveSeqBySlug.get(k) ?? 0) > (removeSeqAtAddStart.get(k) ?? 0),
-          ) && latestStampSeqAcrossKeys(albumMutationSeqBySlug) === latestStampSeqAcrossKeys(albumRemoveSeqBySlug);
+          // `> removeSeqAtAddStart` covers a remove that STARTED during
+          // this add; the in-flight arm additionally covers a remove that
+          // was already started (still uncommitted) when this add began —
+          // e.g. at/under the load baseline, or started reentrantly
+          // between the loop gate's check and the capture above — which
+          // the `>` comparison against the add-start capture would miss.
+          const removedDuringAdd = albumRemoveStartedNotCommitted(album.albumSlug)
+            || (stampKeys.some(
+              (k) => (albumRemoveSeqBySlug.get(k) ?? 0) > (removeSeqAtAddStart.get(k) ?? 0),
+            ) && latestStampSeqAcrossKeys(albumMutationSeqBySlug) === latestStampSeqAcrossKeys(albumRemoveSeqBySlug));
           if (removedDuringAdd) {
             try {
               await get().removeAlbum(album.albumSlug);
@@ -2651,7 +2713,11 @@ export const useAppStore = create<AppState>((set, get) => {
         if (albumPermanentlySkippedByUserOp(album.albumSlug)) continue;
         // STARTED but not committed: a user op is in flight for this slug.
         // Defer and recheck after the loop instead of skipping permanently.
-        if (albumStartedDuringMigration(album.albumSlug)) {
+        // The remove arm covers a remove in flight at/under the load
+        // baseline (its stamp compares `<= baseline`, so the `>` check in
+        // `albumStartedDuringMigration` misses it): the add is skipped
+        // for now rather than resurrecting the slug under the remove.
+        if (albumStartedDuringMigration(album.albumSlug) || albumRemoveStartedNotCommitted(album.albumSlug)) {
           deferredAlbums.push(album);
           continue;
         }
@@ -2659,7 +2725,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       for (const album of deferredAlbums) {
         if (albumPermanentlySkippedByUserOp(album.albumSlug)) continue;
-        if (albumStartedDuringMigration(album.albumSlug)) {
+        if (albumStartedDuringMigration(album.albumSlug) || albumRemoveStartedNotCommitted(album.albumSlug)) {
           // Still in flight at the end: retry next launch with keys intact
           // rather than dropping a never-migrated album.
           failed = true;
@@ -2721,11 +2787,20 @@ export const useAppStore = create<AppState>((set, get) => {
             // non-array resolution — nothing lands, nothing is recorded as
             // the last listed snapshot, prior albums survive.
             if (!isValidAlbumList(listedAlbums)) break;
-            lastListedAlbums = listedAlbums;
+            // Land the `snapshotSavedAlbumFields` copies captured HERE at
+            // validation (never the raw resolution): the direct landing
+            // and the fallback merge below both consume these plain
+            // copies, so a per-read-varying getter cannot change the
+            // albums after the validation verdict. An entry whose
+            // critical fields cannot be snapshotted soft-fails the reload
+            // exactly like a malformed entry (nothing lands/records).
+            const listedAlbumSnaps = listedAlbums.map((a) => snapshotSavedAlbumFields(a));
+            if (listedAlbumSnaps.some((snap) => snap === null)) break;
+            lastListedAlbums = listedAlbumSnaps.map((snap) => (snap as NonNullable<typeof snap>).entry);
             lastListedMutationSeqBySlug = mutationSeqBySlugAtFetchStart;
             albumsAtLastListedFetch = albumsAtFetchStart;
             if (albumsSeq === startAlbumsSeq) {
-              setSavedAlbums(listedAlbums);
+              setSavedAlbums(lastListedAlbums);
               lastListedAlbums = null;
               lastListedMutationSeqBySlug = null;
               break;
@@ -3076,8 +3151,16 @@ export const useAppStore = create<AppState>((set, get) => {
         // ANY entry is malformed (null/non-object/slug-less) soft-fails
         // exactly like a non-array resolution — prior albums survive, the
         // slice does not claim loaded, success is not recorded, and
-        // migration is not called below.
-        if (isValidAlbumList(savedAlbumsRaw)) savedAlbums = savedAlbumsRaw;
+        // migration is not called below. The landed list is the
+        // `snapshotSavedAlbumFields` COPIES captured here at validation
+        // (slug/displayName/isEnabled each read once), never the raw
+        // resolution — a per-read-varying getter must not pair the
+        // validation verdict with a second read's values at landing.
+        if (isValidAlbumList(savedAlbumsRaw)) {
+          const albumSnaps = savedAlbumsRaw.map((a) => snapshotSavedAlbumFields(a));
+          if (albumSnaps.some((snap) => snap === null)) albumsShapeFailed = true;
+          else savedAlbums = albumSnaps.map((snap) => (snap as NonNullable<typeof snap>).entry);
+        }
         else if (savedAlbumsRaw !== null) albumsShapeFailed = true;
       } catch { albumsShapeFailed = true; }
       // A newer load started meanwhile; its snapshot is fresher than this one.
@@ -3119,6 +3202,13 @@ export const useAppStore = create<AppState>((set, get) => {
       const validSnapshotMonitorIds = monitorsSnapshot?.ids ?? [];
       const monitorsForMerge = monitorsSnapshot?.items ?? [];
       const snapshotMonitorIds = new Set(validSnapshotMonitorIds);
+      // Presets snapshot validated ONCE (same rule): captured entries are
+      // what the publish below consumes — the raw grouped map is never
+      // re-read inside the `set`. A capture failure soft-fails ONLY the
+      // presets slice (`presetsValid` false: prior map kept/pruned below,
+      // `presetsLoadFailed` settles), never the whole load.
+      const presetsSnapshotEntries = presets !== null ? snapshotValidPresets(presets) : null;
+      const presetsValid = presetsSnapshotEntries !== null;
       const removedMonitorIds = ((): string[] => {
         if (monitorsStale || !monitorsValid) return [];
         try {
@@ -3156,16 +3246,22 @@ export const useAppStore = create<AppState>((set, get) => {
           ? state.wallpapers
           : mergeListedWallpapers(state.wallpapers, wallpapersForMerge, pendingWrites);
         const playlistsValid = playlists !== null && isValidPlaylistList(playlists);
-        const presetsValid = presets !== null && isValidPresetList(presets);
         const effectivePlaylists = playlistsStale || !playlistsValid ? state.playlists : playlists;
         // Prune presets to the effective wallpaper set either way: snapshot presets
         // for wallpapers this landing drops are orphans, and a stale-presets landing
         // keeps the live map only for ids the effective list still contains.
-        const presetSource = presetsStale || !presetsValid ? state.presetsByWallpaper : presetsFrom(presets);
+        // The valid branch publishes from the VALIDATION snapshot entries
+        // captured before this `set` — no `Object.entries` re-read of the
+        // raw grouped map here (the stale/invalid branch alone reads the
+        // live state map it prunes).
         const effectiveWallpaperIds = new Set(effectiveWallpapers.map((w) => w.wallpaperId));
-        const effectivePresets = Object.fromEntries(
-          Object.entries(presetSource ?? {}).filter(([id]) => effectiveWallpaperIds.has(id)),
-        );
+        const effectivePresets = (presetsStale || !presetsValid)
+          ? Object.fromEntries(
+            Object.entries(state.presetsByWallpaper ?? {}).filter(([id]) => effectiveWallpaperIds.has(id)),
+          )
+          : Object.fromEntries(
+            (presetsSnapshotEntries ?? []).filter(([id]) => effectiveWallpaperIds.has(id)),
+          );
         return {
           loaded: true,
           // Albums land BELOW via `setSavedAlbums` (which bumps `albumsSeq`
@@ -5152,14 +5248,29 @@ export const useAppStore = create<AppState>((set, get) => {
         // Backend `library_delete_wallpaper` ordering: pre-row aborts (row not in
         // the library, tombstone/owner-token writes, the row delete itself failing
         // with tombstone rollback) leave EVERYTHING intact — no playlist/monitor
-        // scrub has happened. Only post-row failures (file removal:
-        // "Removed from library but deleting files …") come after the row delete
-        // and its scrub. So scrub locally only when the row's deletion is
-        // confirmed: the re-list no longer contains it, or, when the re-list
-        // itself failed, the post-row error wording.
+        // scrub has happened. Only post-row failures come after the row delete
+        // and its scrub — ALL of their wordings count: the file-removal
+        // "Removed from library but deleting files …" leg, the post-row
+        // "Deleted … but could not record/claim/rebind its pending-delete
+        // ownership …" legs (final-path rebind/claim after the row went), and
+        // a `JoinError` from the post-row removal task (`task N panicked…` /
+        // `task N was cancelled`). So scrub locally only when the row's
+        // deletion is confirmed: the re-list no longer contains it, or, when
+        // the re-list itself failed, one of those post-row wordings.
+        const errorTextForRowGone = safeErrorText(error);
+        const errorIsJoinError = ((): boolean => {
+          try {
+            if (errorTextForRowGone.includes('JoinError')) return true;
+            if (/^task \d+ (?:was cancelled|panicked)\b/.test(errorTextForRowGone)) return true;
+            const name: unknown = (error as { name?: unknown } | null)?.name;
+            return name === 'JoinError';
+          } catch { return false; }
+        })();
         const rowGone = listed !== null
           ? !listedCapturedIds.includes(wallpaperId)
-          : safeErrorText(error).startsWith('Removed from library but');
+          : errorTextForRowGone.startsWith('Removed from library')
+            || /^Deleted .* could not (?:record|claim|rebind) its pending-delete ownership\b/.test(errorTextForRowGone)
+            || errorIsJoinError;
         recoveryRowGone = rowGone;
         if (!rowGone) {
           // Row still there: leave local state intact. Drop this attempt's

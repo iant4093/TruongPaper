@@ -4508,10 +4508,13 @@ describe('round-43 #92 drives', () => {
       expect(saved.mode).toBe('photos_only');
       expect(saved.items).toEqual([{ kind: 'photo_api_draw' }]);
       // Backend verify: playlist_list carries the same exact id + mode.
-      const listed = await invoke<Array<{ playlistId: string; name: string; mode: string }>>('playlist_list');
+      const listed = await invoke<Array<{ playlistId: string; name: string; mode: string; items: unknown }>>('playlist_list');
       expect(listed.find((p) => p.playlistId === createdId)?.playlistId).toBe(createdId);
       expect(listed.find((p) => p.playlistId === createdId)?.name).toBe('ChipPhotos43');
       expect(listed.find((p) => p.playlistId === createdId)?.mode).toBe('photos_only');
+      // Round-51 #92: the BACKEND row's items are exact too (not just the
+      // persisted store copy asserted above).
+      expect(listed.find((p) => p.playlistId === createdId)?.items).toEqual([{ kind: 'photo_api_draw' }]);
       // Wallpapers chip on a fresh draft: pressed flips and the picks return.
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'New playlist' })); });
       await act(async () => { fireEvent.click(chip('Wallpapers')); });
@@ -5643,4 +5646,145 @@ describe('round-50 #92 flight-record legs', () => {
       expect(useAppStore.getState().cancelWorkshopDownload).toBe(realCancel);
     }
   });
+
+  it('round-51 #92: flight records CAPTURE-then-verify-LAST — snapshot all four shared records at every phase (cancel begin / error flip / dismiss / late settle / fresh cancel), drive the whole flight, and verify the captured chain only at the end (dismiss bumps gen+handled together by exactly 1, settle ends inFlight without touching gens, fresh begin mints gen+1 with handled cleared)', async () => {
+    await openApp();
+    await goto('Workshop', /^Workshop$/);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Installed' })); });
+    const ID = '88800151';
+    let releaseCancel!: () => void;
+    const cancelGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => { releaseSecond = resolve; });
+    let cancelCalls = 0;
+    const cancelStub = vi.fn(async () => {
+      cancelCalls += 1;
+      if (cancelCalls === 1) await cancelGate; else await secondGate;
+      return false;
+    });
+    const realCancel = useAppStore.getState().cancelWorkshopDownload;
+    const snap = () => ({
+      flightGen: sharedDownloadFlightGen.get(ID),
+      handledGen: sharedDownloadDismissHandledGen.get(ID),
+      ownerGen: sharedDownloadRetryOwnerGen.get(ID),
+      inFlight: sharedDownloadInFlight.has(ID),
+    });
+    const snaps: Record<string, ReturnType<typeof snap>> = {};
+    await act(async () => {
+      useAppStore.setState({
+        cancelWorkshopDownload: cancelStub as never,
+        downloadsById: { [ID]: { workshopId: ID, title: 'Record Last51', progressPercent: 40, state: 'downloading' } },
+      });
+    });
+    try {
+      const card = (await screen.findByText('Record Last51')).closest('.download-card')! as HTMLElement;
+      const withinCard = within(card);
+      await act(async () => { fireEvent.click(withinCard.getByRole('button', { name: 'Cancel download: Record Last51' })); });
+      await vi.waitFor(() => expect(withinCard.getByRole('button', { name: 'Cancel download: Record Last51' }).textContent).toContain('Cancelling…'));
+      snaps.begin = snap();
+      // Error flip swaps the card while the cancel flight is pending.
+      await act(async () => {
+        useAppStore.setState((s) => ({
+          downloadsById: { ...s.downloadsById, [ID]: { ...s.downloadsById[ID], state: 'error', error: 'Disk full51' } },
+        }));
+      });
+      snaps.flipped = snap();
+      await act(async () => { fireEvent.click(withinCard.getByRole('button', { name: 'Dismiss download: Record Last51' })); });
+      snaps.dismissed = snap();
+      expect(useAppStore.getState().downloadsById[ID]).toBeUndefined();
+      // Late settle of the dismissed flight.
+      await act(async () => { releaseCancel(); });
+      await act(async () => {});
+      await act(async () => {});
+      snaps.settled = snap();
+      // Fresh download + cancel begins a new flight.
+      await act(async () => {
+        useAppStore.setState({ downloadsById: { [ID]: { workshopId: ID, title: 'Record Last51', progressPercent: 10, state: 'downloading' } } });
+      });
+      const card2 = (await screen.findByText('Record Last51')).closest('.download-card')! as HTMLElement;
+      await act(async () => { fireEvent.click(within(card2).getByRole('button', { name: 'Cancel download: Record Last51' })); });
+      snaps.fresh = snap();
+      expect(cancelStub).toHaveBeenCalledTimes(2);
+      // === VERIFY-LAST: every assertion below reads ONLY the captured
+      // snapshots (plus the final live flight-end check after release).
+      const beginGen = snaps.begin.flightGen ?? 0;
+      expect(beginGen).toBeGreaterThan(0);
+      // Begin + flip: same generation, still in flight, nothing handled.
+      expect(snaps.begin.inFlight).toBe(true);
+      expect(snaps.begin.handledGen).toBeUndefined();
+      expect(snaps.begin.ownerGen).toBeUndefined();
+      expect(snaps.flipped.flightGen).toBe(beginGen);
+      expect(snaps.flipped.inFlight).toBe(true);
+      expect(snaps.flipped.handledGen).toBeUndefined();
+      // Dismiss: gen and handled-gen bump TOGETHER by exactly 1; flight KEPT.
+      expect(snaps.dismissed.flightGen).toBe(beginGen + 1);
+      expect(snaps.dismissed.handledGen).toBe(beginGen + 1);
+      expect(snaps.dismissed.inFlight).toBe(true);
+      // Late settle: flight ended, generations untouched, still silent.
+      expect(snaps.settled.inFlight).toBe(false);
+      expect(snaps.settled.flightGen).toBe(beginGen + 1);
+      expect(snaps.settled.handledGen).toBe(beginGen + 1);
+      expect(useFeedback.getState().toasts.some((t) => t.message.includes('not running yet'))).toBe(false);
+      expect(useFeedback.getState().toasts.some((t) => t.message.includes('Could not cancel'))).toBe(false);
+      // Fresh begin: NEW generation (+1 again), handled cleared, in flight.
+      expect(snaps.fresh.flightGen).toBe(beginGen + 2);
+      expect(snaps.fresh.handledGen).toBeUndefined();
+      expect(snaps.fresh.inFlight).toBe(true);
+      // Live tail: releasing the fresh cancel ends its flight, gens retained.
+      await act(async () => { releaseSecond(); });
+      await act(async () => {});
+      await act(async () => {});
+      expect(sharedDownloadInFlight.has(ID)).toBe(false);
+      expect(sharedDownloadFlightGen.get(ID)).toBe(snaps.fresh.flightGen);
+    } finally {
+      try { releaseCancel(); } catch { /* keep restoring */ }
+      try { releaseSecond(); } catch { /* keep restoring */ }
+      try { await act(async () => { useAppStore.setState({ cancelWorkshopDownload: realCancel }); }); } catch { /* keep restoring */ }
+      expect(useAppStore.getState().cancelWorkshopDownload).toBe(realCancel);
+    }
+  });
+});
+
+describe('round-51 #94 seq-form stored playlist draft open/save', () => {
+  it('findStoredPlaylist seq legs: a SEQ-form stored playlist row opens for editing by name, and its save reconciles against the seq store entry (same id saved to the backend — NOT treated as deleted-elsewhere, no duplicate minted)', async () => {
+    await openApp();
+    await goto('Playlists', /^Playlists$/);
+    // Seed a seq-form store entry: [playlistId, name, mode, interval, items, transition]
+    // with a seq-form workshop item and seq transition.
+    const seqEntry = [
+      'pl-seq94',
+      'SeqForm94',
+      'mixed',
+      120,
+      [['photo_api_draw'], ['workshop', 'workshop:2841928371']],
+      ['crossfade', 1.5],
+    ];
+    await act(async () => {
+      useAppStore.setState((s) => ({ playlists: [seqEntry, ...s.playlists] as never }));
+    });
+    // Draft-open: the seq row renders under its name and Edit opens it.
+    const editBtn = await screen.findByRole('button', { name: 'Edit SeqForm94' });
+    await act(async () => { fireEvent.click(editBtn); });
+    const nameInput = await screen.findByRole('textbox', { name: 'Playlist name' }) as HTMLInputElement;
+    await vi.waitFor(() => expect(nameInput.value).toBe('SeqForm94'));
+    // Rename + save: findStoredPlaylist must resolve the seq entry so the
+    // save reconciliation does not read it as deleted-elsewhere.
+    fireEvent.change(nameInput, { target: { value: 'SeqForm94 Renamed' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save playlist' })); });
+    await vi.waitFor(() => expect(useAppStore.getState().playlists.some((p) => p.playlistId === 'pl-seq94' && p.name === 'SeqForm94 Renamed')).toBe(true));
+    expect(useFeedback.getState().toasts.some((t) => t.message.includes('deleted elsewhere'))).toBe(false);
+    expect(useFeedback.getState().toasts.some((t) => t.message.includes('changed elsewhere'))).toBe(false);
+    // Backend: exactly the same id carries the renamed playlist (no new id).
+    const listed = await invoke<Array<{ playlistId: string; name: string }>>('playlist_list');
+    expect(listed.filter((p) => p.playlistId === 'pl-seq94')).toEqual([
+      expect.objectContaining({ playlistId: 'pl-seq94', name: 'SeqForm94 Renamed' }),
+    ]);
+    const stored = useAppStore.getState().playlists.find((p) => p.playlistId === 'pl-seq94')!;
+    expect(stored.items).toEqual([
+      { kind: 'photo_api_draw' },
+      { kind: 'workshop', wallpaperId: 'workshop:2841928371' },
+    ]);
+    // Cleanup: remove the seeded playlist from the shared backend.
+    await act(async () => { await useAppStore.getState().deletePlaylist('pl-seq94'); });
+  }, 15000);
 });

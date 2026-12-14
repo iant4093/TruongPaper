@@ -202,7 +202,21 @@ export const PlaylistEditor: React.FC<{
   // Trimmed-id matching (round-49): a whitespace-only library id is
   // NOT tileable as a pick, and padded library ids key by their
   // trimmed spelling (the same key `chosen` uses below).
-  const workshopItems = safeWallpapers.filter((w) => isWorkshopWallpaper(w) && trimmedWallpaperIdOf(w) !== '');
+  // Deduped by trimmed id (round-51, first wins): duplicate library
+  // entries for one wallpaper (raw + padded spellings) rendered two
+  // tiles with the SAME trimmed key — dedupe here so each id tiles once.
+  const workshopItems = ((): WallpaperItem[] => {
+    const seenIds = new Set<string>();
+    const out: WallpaperItem[] = [];
+    for (const w of safeWallpapers) {
+      if (!isWorkshopWallpaper(w)) continue;
+      const trimmedId = trimmedWallpaperIdOf(w);
+      if (trimmedId === '' || seenIds.has(trimmedId)) continue;
+      seenIds.add(trimmedId);
+      out.push(w);
+    }
+    return out;
+  })();
   // Library id set for the missing-filter below: precomputed once per
   // library change instead of an O(chosen × library) `.some` scan per
   // render/keystroke.
@@ -313,6 +327,11 @@ export const PlaylistEditor: React.FC<{
   // display, Enter keeps editing) instead of committing a destructive 0.
   const [photoDrawsText, setPhotoDrawsText] = useState<string | null>(null);
   useEffect(() => { setPhotoDrawsText(null); }, [draftPlaylistId, draftMode]);
+  // Enter-commit blur reentrancy guard (round-51): a successful Enter commit
+  // blurs the input, and the nested onBlur (still closing over the pre-commit
+  // held text) must be CONSUMED by this guard instead of committing the same
+  // text a second time.
+  const photosCommittingRef = useRef(false);
   const itemsSignature = (items: PlaylistItem[]) => JSON.stringify(items.map((i) => (i.kind === 'workshop' ? i.wallpaperId : null)));
   // Signature of the items internal edits (toggle / mode switch / photos-per-round)
   // are about to push through onChange: those already commit the stash, so a
@@ -327,6 +346,12 @@ export const PlaylistEditor: React.FC<{
   const noteInternalItems = (items: PlaylistItem[], mode: Playlist['mode'] = draftMode) => { pendingInternalItemsSigRef.current = draftSignature(items, mode); };
   // A host clearing its stash to null (e.g. opening a fresh draft of the same
   // playlist) must also clear the local ref, or the stale ref resurrects old picks.
+  // Guarded stashProp.playlistId snapshot (round-51): read ONCE per render
+  // — every render derivation below compares against this snapshot instead
+  // of re-reading the (possibly throwing / per-read-varying) getter.
+  const stashPropPlaylistId: unknown = ((): unknown => {
+    try { return stashProp?.playlistId; } catch { return undefined; }
+  })();
   const prevStashPropRef = useRef(stashProp);
   if (prevStashPropRef.current !== stashProp) {
     if (stashProp === null && prevStashPropRef.current !== null && prevStashPropRef.current !== undefined) {
@@ -360,7 +385,7 @@ export const PlaylistEditor: React.FC<{
         // it set would exempt a later, genuinely external change that happens
         // to reproduce the stale signature.
         pendingInternalItemsSigRef.current = null;
-        if (!(stashProp && stashProp.playlistId === draftPlaylistId)) {
+        if (!(stashProp && stashPropPlaylistId === draftPlaylistId)) {
           stashRef.current = {
             playlistId: draftPlaylistId,
             workshop: draftItems.filter((i) => i.kind === 'workshop'),
@@ -377,7 +402,7 @@ export const PlaylistEditor: React.FC<{
   // picks instead of throwing the chosen/render derivations below.
   const stash: PlaylistModeStash = ((): PlaylistModeStash => {
     try {
-      const rawStash = stashProp && stashProp.playlistId === draftPlaylistId ? stashProp : stashRef.current;
+      const rawStash = stashProp && stashPropPlaylistId === draftPlaylistId ? stashProp : stashRef.current;
       return normalizePlaylistStashFor(rawStash, draftPlaylistId);
     } catch {
       try { return normalizePlaylistStashFor(stashRef.current, draftPlaylistId); } catch { return { playlistId: draftPlaylistId, workshop: [], photos: [] }; }
@@ -644,17 +669,22 @@ export const PlaylistEditor: React.FC<{
   // local-text state above). Returns true when a value was committed.
   // An empty/invalid intermediate is NEVER committed: blur reverts the
   // display to the committed count, Enter keeps the text held for fixing.
-  const commitPhotosPerRound = (rawText: string, fromEnter: boolean): boolean => {
+  const commitPhotosPerRoundInner = (rawText: string, fromEnter: boolean): boolean => {
     const trimmed = rawText.trim();
     const parsed = trimmed === '' ? NaN : Number(trimmed);
     // Fractional counts (2.5) are invalid intermediates like non-numbers:
     // committing them silently truncated via Array.from's length coercion.
-    if (!Number.isFinite(parsed) || !Number.isInteger(parsed)) {
+    // Out-of-range counts (<= 0 or > the 10 max) are invalid intermediates
+    // too (round-51): NEVER clamp-and-commit them — a typed negative used
+    // to clamp to a destructive 0 that deleted every photo pick, and a
+    // typed over-max silently committed 10. Blur reverts the text, Enter
+    // keeps it held for fixing (the non-number parity above).
+    if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed <= 0 || parsed > 10) {
       if (!fromEnter) setPhotoDrawsText(null);
       return false;
     }
     if (disabled) { setPhotoDrawsText(null); return false; }
-    const wanted = Math.max(0, Math.min(10, parsed));
+    const wanted = parsed;
     // Rebuild from the FULL stash workshop list (not the capped
     // view prefix): committing from the view alone would destroy
     // past-cap items, and the combined cap must be measured
@@ -689,6 +719,16 @@ export const PlaylistEditor: React.FC<{
     return true;
   };
 
+  // Reentrancy-guarded commit entry (round-51): while a commit runs (or the
+  // Enter handler holds the guard across its blur), a nested commit attempt
+  // — the blur-commit blur() fires synchronously after a successful Enter
+  // commit — returns false instead of committing the held text twice.
+  const commitPhotosPerRound = (rawText: string, fromEnter: boolean): boolean => {
+    if (photosCommittingRef.current) return false;
+    photosCommittingRef.current = true;
+    try { return commitPhotosPerRoundInner(rawText, fromEnter); } finally { photosCommittingRef.current = false; }
+  };
+
   /** Blur-commit a held photos-per-round text, if any (switchMode/toggle
    *  call this first — WKWebView button clicks never blur the input).
    *  Returns true only when a valid count actually committed; an
@@ -705,10 +745,20 @@ export const PlaylistEditor: React.FC<{
   // to a placeholder — choosing it again round-trips the same value.
   const legacyTransitionLabel = transition === 'smooth_crossfade' ? TRANSITION_LABEL.crossfade
     : transition === 'liquid_glass_morph' ? TRANSITION_LABEL.liquid_glass : null;
+  // Unknown transition types get a custom option too (round-51): a draft
+  // carrying a spelling none of the known/legacy labels cover must show its
+  // current choice (labelled `${type} (custom)`) instead of losing the
+  // selection to the placeholder — choosing it again round-trips the value.
+  const customTransitionLabel = legacyTransitionLabel === null
+    && transition !== 'photos'
+    && !Object.hasOwn(TRANSITION_LABEL, transition)
+    ? `${transition} (custom)`
+    : null;
   const transitionOptions: ReadonlyArray<readonly [TransitionChoice, string]> = [
     ['photos', 'Same as Photography'],
     ...(Object.keys(TRANSITION_LABEL) as Array<keyof typeof TRANSITION_LABEL>).map((k) => [k, TRANSITION_LABEL[k]] as const),
     ...(legacyTransitionLabel !== null ? [[transition, legacyTransitionLabel] as const] : []),
+    ...(customTransitionLabel !== null ? [[transition, customTransitionLabel] as const] : []),
   ];
 
   return (
@@ -758,9 +808,19 @@ export const PlaylistEditor: React.FC<{
               onKeyDown={(e) => {
                 if (e.key !== 'Enter') return;
                 e.preventDefault();
-                if (commitPhotosPerRound(e.currentTarget.value, true)) e.currentTarget.blur();
+                // Hold the committing guard across the blur (round-51): the
+                // nested onBlur below CONSUMES it (returns without
+                // re-committing the just-committed text).
+                if (photosCommittingRef.current) return;
+                photosCommittingRef.current = true;
+                try {
+                  if (commitPhotosPerRoundInner(e.currentTarget.value, true)) e.currentTarget.blur();
+                } finally { photosCommittingRef.current = false; }
               }}
-              onBlur={(e) => { if (photoDrawsText !== null) commitPhotosPerRound(e.currentTarget.value, false); }} />
+              onBlur={(e) => {
+                if (photosCommittingRef.current) return;
+                if (photoDrawsText !== null) commitPhotosPerRound(e.currentTarget.value, false);
+              }} />
           </label>
         )}
       </div>

@@ -217,24 +217,29 @@ pub fn serve(
     // three chars with at most… the decoded byte(s); lossy UTF-8 replacement
     // can hold or grow the byte length, ending the descent), hard-bounded by
     // the input length: every productive level strictly shrinks, so no more
-    // than `path.len()` levels can ever be productive. Each level is
-    // retained for the NUL sweep below, and every produced level is
-    // retained before any break so the sweep still sees it.
-    let mut decode_levels: Vec<String> = vec![uri.path().to_string()];
-    let max_decode_levels = decode_levels[0].len();
+    // than `path.len()` levels can ever be productive. Levels are swapped
+    // in place (`current = next` moves the owned buffer; no per-level
+    // clone, no retained-soup of levels on a deeply nested input) and the
+    // any-level NUL sweep below is accumulated into a flag per level
+    // instead — total work stays linear-per-level with no quadratic
+    // retained-clone blowup. Every produced level is checked before any
+    // break so the sweep still sees it.
+    let mut current = uri.path().to_string();
+    let max_decode_levels = current.len();
+    let mut has_nul_at_any_level = current.contains('\0') || current.contains("%00");
     for _ in 0..max_decode_levels {
-        let current = decode_levels.last().cloned().unwrap_or_default();
         let next = percent_decode(&current);
         if next == current {
             break;
         }
         let shrinks = next.len() < current.len();
-        decode_levels.push(next);
+        has_nul_at_any_level |= next.contains('\0') || next.contains("%00");
+        current = next;
         if !shrinks {
             break;
         }
     }
-    let fully_decoded = decode_levels.last().cloned().unwrap_or_default();
+    let fully_decoded = current;
     // A decoded NUL truncates the path at the C/NTFS layers downstream
     // (`__video_host__.html%00.png` would open the loose wallpaper file of that name
     // on Windows), and the renderer predicate deliberately returns false for
@@ -242,11 +247,27 @@ pub fn serve(
     // front of the NUL still gets the built-in page; any other NUL-bearing path is
     // refused outright rather than handed to a truncating layer.
     let up_to_nul = fully_decoded.split('\0').next().unwrap_or("");
-    // Mirror the renderer's Unicode folding locally as well: a dotless `ı` folds to
-    // `i` the way case-insensitive filesystems compare it, so it must not slip a
-    // differently-spelled reserved name past this check even if the predicate's own
-    // folding lags behind.
-    let folded = up_to_nul.replace('\u{0131}', "i");
+    // Mirror the renderer's Unicode folding locally as well: chars whose
+    // plain lowercase is NOT their case-insensitive match fold the way
+    // case-insensitive filesystems compare them — long-s `ſ` to `s`,
+    // dotless `ı` to `i`, dotted `İ` (lowercase is `i` + combining dot)
+    // to `i`, and the Kelvin sign to `k` — so a differently-spelled
+    // reserved name must not slip past this check even if the
+    // predicate's own folding lags behind. A combining dot above after
+    // an `i` (the decomposed dotted-I fold produces one) drops.
+    let folded: String = {
+        let mut out = String::with_capacity(up_to_nul.len());
+        for c in up_to_nul.chars() {
+            match c {
+                '\u{017F}' => out.push('s'),
+                '\u{0131}' | '\u{0130}' => out.push('i'),
+                '\u{212A}' => out.push('k'),
+                '\u{0307}' if out.ends_with('i') => {}
+                other => out.push(other),
+            }
+        }
+        out
+    };
     if truongpaper_renderer::is_reserved_video_host_path(&folded) {
         return serve_video_host_builtin(&request);
     }
@@ -256,9 +277,6 @@ pub fn serve(
     // quintuple-encoded inputs included). The reserved predicate above
     // runs on the fully-decoded form, so only a reserved name in front
     // of the NUL is answered (with the built-in page) before this.
-    let has_nul_at_any_level = decode_levels
-        .iter()
-        .any(|level| level.contains('\0') || level.contains("%00"));
     if has_nul_at_any_level {
         return plain_response(StatusCode::BAD_REQUEST, b"Bad Request", include_body);
     }
@@ -386,6 +404,8 @@ mod tests {
             "__video_host__.html%25252500.png",
             "__video_host__.html%2525252500.png",
             "__v\u{0131}deo_host__.html",
+            "__video_ho\u{017F}t__.html",
+            "__v\u{0130}deo_host__.html",
         ] {
             let res = serve(Some(&host), "main", req(encoded, None));
             let body = String::from_utf8_lossy(res.body());

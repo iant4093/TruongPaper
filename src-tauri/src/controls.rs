@@ -164,7 +164,12 @@ pub fn migrate_monitor_ids(
     // of an empty default that silently skips the move and reports success.
     let mut pause = load_pause_result(conn)?;
     let mut volumes = load_monitor_volumes_result(conn)?;
-    let mut selected = get_setting_strict::<String>(conn, SETTING_SELECTED_MONITOR_ID)?;
+    // The stored selection is an `Option<String>` JSON value (`null` when
+    // no display is selected — see `persist_selected_monitor`): parse it as
+    // such so a stored `null` reads as "no selection" instead of failing
+    // the strict decode forever and blocking the whole migration.
+    let mut selected =
+        get_setting_strict::<Option<String>>(conn, SETTING_SELECTED_MONITOR_ID)?.flatten();
     let (mut pause_changed, mut volumes_changed, mut selected_changed) = (false, false, false);
     for (old, new) in renames.iter().filter(|(old, new)| old != new) {
         for table in ["monitor_assignments", "playlist_positions"] {
@@ -236,7 +241,10 @@ fn monitor_id_migration_pending_result(
 ) -> CoreResult<bool> {
     let pause = load_pause_result(conn)?;
     let volumes = load_monitor_volumes_result(conn)?;
-    let selected = get_setting_strict::<String>(conn, SETTING_SELECTED_MONITOR_ID)?;
+    // Same `Option<String>` tolerance as `migrate_monitor_ids`: a stored
+    // `null` selection is "nothing to move", not a read error.
+    let selected =
+        get_setting_strict::<Option<String>>(conn, SETTING_SELECTED_MONITOR_ID)?.flatten();
     for (old, new) in renames.iter().filter(|(old, new)| old != new) {
         if selected.as_deref() == Some(old.as_str())
             || pause.monitors.contains_key(old)
@@ -315,8 +323,10 @@ fn renames_from_identities(
 /// user last selected (the frontend otherwise only reports its selection
 /// after an in-Studio change, leaving the backend at `None`/primary).
 pub fn restore_persisted(conn: &Connection, host: &WallpaperHost) {
-    if let Ok(Some(selected)) = get_setting::<String>(conn, SETTING_SELECTED_MONITOR_ID) {
-        set_selected_monitor(Some(selected));
+    // Stored as an `Option<String>` JSON value (`null` = no selection):
+    // a stored `null` seeds no selection, a stored string seeds it.
+    if let Ok(Some(selected)) = get_setting::<Option<String>>(conn, SETTING_SELECTED_MONITOR_ID) {
+        set_selected_monitor(selected);
     }
     let pause = load_pause(conn);
     host.set_user_paused(None, pause.global);
@@ -694,6 +704,25 @@ async fn forced_next_can_advance(
     })
 }
 
+/// Whether a forced playlist Next validated for `playlist_id` may still be
+/// queued for `monitor_id`: the display is still connected and its current
+/// source is still that same playlist. Re-checked after the playability
+/// simulation's awaits (`next_on_monitor`): a disconnect or a source /
+/// playlist change landing during the awaits must not queue a forced Next
+/// for a display (or playlist) that no longer matches the validation.
+/// Pure; unit tested.
+fn playlist_next_target_still_current(
+    connected: bool,
+    current_source: &WallpaperSource,
+    playlist_id: &str,
+) -> bool {
+    connected
+        && matches!(
+            current_source,
+            WallpaperSource::Playlist { playlist_id: id } if id == playlist_id
+        )
+}
+
 /// Next photo, or next playlist item, on one display.
 pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), String> {
     let state = app.try_state::<AppState>().ok_or("App is starting")?;
@@ -795,6 +824,21 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
             // an updater shutdown may have begun meanwhile, so recheck
             // before queueing the forced Next for a dying scheduler.
             crate::commands::updater::ensure_not_updater_shutdown()?;
+            // The awaits above also span disconnects and source/playlist
+            // changes: recheck that this display is still connected and
+            // still shows the playlist the simulation validated, before
+            // queueing the forced Next for it.
+            let connected = live_monitors(app).iter().any(|m| m.id == monitor_id);
+            if !connected {
+                return Err(format!("Monitor '{monitor_id}' is not connected"));
+            }
+            let current_source = crate::db::monitor_sources(&state.db.lock())?
+                .remove(monitor_id)
+                .unwrap_or_default();
+            if !playlist_next_target_still_current(connected, &current_source, playlist_id.as_str())
+            {
+                return Err("This playlist has nothing to advance".into());
+            }
             crate::scheduler::request_next(monitor_id);
             Ok(())
         }
@@ -2052,6 +2096,70 @@ mod tests {
             get_setting::<String>(&conn, SETTING_SELECTED_MONITOR_ID).unwrap(),
             Some(new.clone())
         );
+    }
+
+    #[test]
+    fn migration_tolerates_a_stored_null_selection() {
+        // `persist_selected_monitor` stores the selection as an
+        // `Option<String>` JSON value, so a cleared selection persists as
+        // `null`: that is a legitimate "no selection" value, not a corrupt
+        // setting — the strict migration reads must tolerate it (other
+        // legacy data still moves behind it).
+        let conn = test_db();
+        let old = r"\\.\DISPLAY5".to_string();
+        let new = "DISPLAY#STABLE".to_string();
+        let renames = vec![(old.clone(), new.clone())];
+        set_setting(&conn, SETTING_SELECTED_MONITOR_ID, &None::<String>).unwrap();
+        assert!(!monitor_id_migration_pending(&conn, &renames, true));
+        assert_eq!(migrate_monitor_ids(&conn, &renames, true).unwrap(), 0);
+        // Legacy rows still move with a `null` selection stored, and the
+        // selection is left alone (still no selection).
+        conn.execute(
+            "INSERT INTO monitor_assignments (monitor_id, source_json, updated_at)
+             VALUES (?1, 'a', 0)",
+            rusqlite::params![old],
+        )
+        .unwrap();
+        assert!(monitor_id_migration_pending(&conn, &renames, true));
+        assert!(migrate_monitor_ids(&conn, &renames, true).unwrap() > 0);
+        assert!(!monitor_id_migration_pending(&conn, &renames, true));
+        assert_eq!(
+            get_setting::<Option<String>>(&conn, SETTING_SELECTED_MONITOR_ID).unwrap(),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn playlist_next_target_recheck_requires_same_playlist_connected() {
+        let playlist = WallpaperSource::Playlist {
+            playlist_id: "p1".to_string(),
+        };
+        assert!(playlist_next_target_still_current(true, &playlist, "p1"));
+        // Same playlist but the display disconnected during the awaits.
+        assert!(!playlist_next_target_still_current(false, &playlist, "p1"));
+        // Connected, but the source moved to another playlist meanwhile.
+        let other = WallpaperSource::Playlist {
+            playlist_id: "p2".to_string(),
+        };
+        assert!(!playlist_next_target_still_current(true, &other, "p1"));
+        // Connected, but the source is no longer a playlist at all.
+        assert!(!playlist_next_target_still_current(
+            true,
+            &WallpaperSource::PhotoApi,
+            "p1"
+        ));
+        assert!(!playlist_next_target_still_current(
+            true,
+            &WallpaperSource::None,
+            "p1"
+        ));
+        assert!(!playlist_next_target_still_current(
+            true,
+            &WallpaperSource::Workshop {
+                wallpaper_id: "w".to_string(),
+            },
+            "p1"
+        ));
     }
 
     #[test]

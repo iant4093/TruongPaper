@@ -208,7 +208,9 @@ fn get_uvs(v: &Value) -> Option<[f32; 4]> {
     } else {
         failure_value_member_unwrap(raw)
     };
-    let items = list.as_array()?;
+    // Sole-array whole-field (`"uvs": [[0,0,1,1]]`): flatten like the
+    // list fields, or the wrapped rect reads as a one-element list.
+    let items = flatten_sole_array_items(list.as_array()?.iter().collect());
     if items.len() != 4 {
         return None;
     }
@@ -326,6 +328,31 @@ fn get_array<'a>(v: &'a Value, key: &str) -> Vec<&'a Value> {
             }
         }
         _ => Vec::new(),
+    }
+}
+
+/// Whole-field sole-array unwrap for map/list fields whose parser
+/// keys off the field's object/array shape directly (`uvs`,
+/// `combos`, `constantshadervalues`): a sole-element array wrapping
+/// the payload (`"combos": [{…}]`, repeatedly, through `{value}`
+/// layers) reads as the payload inside it, mirroring
+/// [`flatten_sole_array_items`]' field level. A sole scalar element
+/// is left alone (the field keeps its non-map shape and fails soft
+/// in the caller, as before).
+fn sole_array_whole_field<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    let mut cur = get_unwrapped(v, key)?;
+    loop {
+        match cur {
+            Value::Array(items) if items.len() == 1 => {
+                let inner = unwrap_value(&items[0]);
+                if matches!(inner, Value::Array(_) | Value::Object(_)) {
+                    cur = inner;
+                    continue;
+                }
+                return Some(cur);
+            }
+            _ => return Some(cur),
+        }
     }
 }
 
@@ -525,6 +552,13 @@ fn parse_combos(v: &Value) -> HashMap<String, i32> {
             candidates.push(entries);
         }
     }
+    // Sole-array whole-field (`"combos": [{"MASK": 1}]`): the wrapped
+    // map is the combos map, behind the object-only candidates above.
+    if let Some(Value::Object(entries)) = sole_array_whole_field(v, "combos") {
+        if !candidates.iter().any(|c| std::ptr::eq(*c, entries)) {
+            candidates.push(entries);
+        }
+    }
     let mut out = HashMap::new();
     for entries in candidates {
         out = parse_entries(entries);
@@ -578,6 +612,12 @@ fn parse_constants(v: &Value) -> HashMap<String, Value> {
     } else {
         raw_entries
     };
+    // Sole-array whole-field (`"constantshadervalues": [{…}]`): the
+    // wrapped map is the constants map when no object candidate read.
+    let entries = entries.or_else(|| match sole_array_whole_field(v, "constantshadervalues") {
+        Some(Value::Object(entries)) => Some(entries),
+        _ => None,
+    });
     if let Some(entries) = entries {
         // Dedup/evict over the full entry list, cap after dedup (see
         // `parse_entries`): a raw `take(MAX)` first dropped unique
@@ -721,6 +761,11 @@ fn condition_number(v: &Value) -> Option<f64> {
         Value::Number(n) | Value::BigNumber(n, _) if n.is_finite() => Some(*n),
         Value::Bool(b) => Some(f64::from(*b)),
         Value::String(s) => s.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
+        // Pure-scalar multi-key wrapper (`{"value": 4, "extra": …}`):
+        // no `op`/`name` anywhere along the failure-unwrap chain, so
+        // the guarded leaf path may read its scalar. A named/pure
+        // condition object stays unusable here (see above).
+        Value::Object(_) => condition_number_leaf(v),
         _ => None,
     }
 }
@@ -736,13 +781,28 @@ fn condition_number_leaf(v: &Value) -> Option<f64> {
     // `name`) is not a leaf candidate even inside an array: extracting
     // its `value` member would resurrect the round-49 regression for
     // nested conditions. It contributes no candidate, so an in-list
-    // of only such members demotes to the never marker.
-    if let Value::Object(entries) = unwrap_value(v) {
-        if entries.iter().any(|(k, _)| k == "op" || k == "name") {
-            return None;
+    // of only such members demotes to the never marker. The guard
+    // runs on EVERY object along the failure-unwrap chain, not just
+    // the sole-unwrapped shape: a multi-key wrapper
+    // (`{"value": {"op": …, "value": 4}, "extra": …}`) hides the
+    // condition object one layer down, and guarding only the outer
+    // shape let the chain walk straight through it to the number.
+    let mut cur = unwrap_value(v);
+    loop {
+        match cur {
+            Value::Object(entries) => {
+                if entries.iter().any(|(k, _)| k == "op" || k == "name") {
+                    return None;
+                }
+                match entries.iter().rev().find(|(k, _)| k == "value") {
+                    Some((_, inner)) => cur = unwrap_value(inner),
+                    None => break,
+                }
+            }
+            _ => break,
         }
     }
-    match scalar_unwrapped(v) {
+    match cur {
         Value::Number(n) | Value::BigNumber(n, _) if n.is_finite() => Some(*n),
         Value::Bool(b) => Some(f64::from(*b)),
         Value::String(s) => s.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
@@ -1051,8 +1111,13 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
                     .rev()
                     .find(|(k, _)| k == "value")
                     .is_some_and(|(_, val)| {
-                        matches!(val, Value::Object(_))
-                            && get_str(val, "name").is_some_and(|n| !n.trim().is_empty())
+                        // Unwrap the entry first: a wrapped named object
+                        // (`{"value": {"value": {"name": …}}}` or a
+                        // binding wrapper) hides its `name` from a raw
+                        // `get_str`.
+                        let inner = unwrap_value(val);
+                        matches!(inner, Value::Object(_))
+                            && get_str(inner, "name").is_some_and(|n| !n.trim().is_empty())
                     }));
                 let legit_value_with_op = !value_entry_named
                     && tmp.iter().any(|c| {

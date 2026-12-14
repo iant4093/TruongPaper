@@ -9109,3 +9109,288 @@ describe('round-50 #91 store legs', () => {
     expect(useFeedback.getState().confirm).toBeNull();
   });
 });
+
+describe('round-51 #91 store legs', () => {
+  it('immediate changed landing settled-write: a changed event QUEUED behind the initial load, with property+adjustments writes scheduled after its arrival and SETTLED during the wait, does not overwrite the settled local values at the immediate landing (library title/values stand, monitor half still lands); a write PENDING at arrival likewise preserves (hasPendingWrites)', async () => {
+    const target = 'workshop:imm51';
+    useAppStore.setState({
+      wallpapers: [
+        { wallpaperId: target, title: 'Seed51', type: 'scene', userProperties: { rain_speed: 0.1 }, adjustments: { volume: 0.9 } } as never,
+        { wallpaperId: 'workshop:other51', title: 'Other51', userProperties: {}, adjustments: {} } as never,
+      ],
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' }, activeWallpaperId: null } as never],
+      playlists: [],
+    });
+    let releaseLibrary!: (rows: unknown) => void;
+    const libraryGate = new Promise<unknown>((resolve) => { releaseLibrary = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_list_wallpapers') return libraryGate;
+      return responses[cmd] ?? null;
+    });
+    const initing = useAppStore.getState().initAppListeners();
+    await vi.waitFor(() => expect(listeners.get('wallpaper://changed')).toBeTypeOf('function'));
+    // Changed event arrives while the initial load is gated: its landing
+    // queues behind the load (updateDisplay), capturing write state NOW.
+    listeners.get('wallpaper://changed')!({
+      payload: {
+        monitorId: 'M1',
+        source: { kind: 'workshop', wallpaperId: target },
+        currentItem: {
+          wallpaperId: target, title: 'Deferred51', type: 'video',
+          userProperties: { rain_speed: 0 }, adjustments: { volume: 0.1 },
+        },
+        transitionUsed: 'crossfade',
+      } as never,
+    });
+    // Queued, not landed: seed still stands.
+    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === target)?.title).toBe('Seed51');
+    // Schedule BOTH writes after the arrival and let them SETTLE fully
+    // (debounce fired, nothing pending) while the load is still gated.
+    const localAdjustments = {
+      volume: 0.42, muted: true, audioSensitivity: 1, playbackSpeed: 1, fitMode: 'fill',
+      zoom: 1, offsetX: 0, offsetY: 0, brightness: 0, contrast: 1, saturation: 1, hueShift: 0,
+    };
+    await Promise.all([
+      useAppStore.getState().updateWallpaperProperty(target, 'rain_speed', 9.9),
+      useAppStore.getState().updateWallpaperAdjustments(target, localAdjustments as never),
+    ]);
+    const settledLocal = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === target)!;
+    expect(settledLocal.title).toBe('Seed51');
+    expect(settledLocal.userProperties).toEqual({ rain_speed: 9.9 });
+    // Release the load: library lands (Loaded51 + its values), then the
+    // queued changed landing flushes. The settled writes are fresher than
+    // the payload, so the landing must keep library title + settled
+    // prop/adjustments — NOT Deferred51/video/0/0.1.
+    releaseLibrary([
+      { wallpaperId: target, title: 'Loaded51', type: 'scene', userProperties: { rain_speed: 0.1 }, adjustments: { volume: 0.9 } },
+      { wallpaperId: 'workshop:other51', title: 'Other51', userProperties: {}, adjustments: {} },
+    ]);
+    await initing;
+    const landed = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === target)!;
+    expect(landed.title).toBe('Loaded51');
+    expect(landed.type).toBe('scene');
+    expect(landed.userProperties).toEqual({ rain_speed: 9.9 });
+    expect(landed.adjustments).toEqual(localAdjustments);
+    // The monitor half of the queued event still lands.
+    expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'M1')?.activeSource).toEqual({ kind: 'workshop', wallpaperId: target });
+    // Twin — write PENDING at arrival (immediate landing, no queue): the
+    // pending write's optimistic value survives the landing too.
+    const writing = useAppStore.getState().updateWallpaperProperty(target, 'rain_speed', 7.7);
+    listeners.get('wallpaper://changed')!({
+      payload: {
+        monitorId: 'M1',
+        source: { kind: 'workshop', wallpaperId: target },
+        currentItem: {
+          wallpaperId: target, title: 'DeferredB51', type: 'video',
+          userProperties: { rain_speed: 0 }, adjustments: { volume: 0.1 },
+        },
+        transitionUsed: 'crossfade',
+      } as never,
+    });
+    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === target)?.title).toBe('Loaded51');
+    await writing;
+    const afterPending = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === target)!;
+    expect(afterPending.title).toBe('Loaded51');
+    expect(afterPending.type).toBe('scene');
+    expect(afterPending.userProperties).toEqual({ rain_speed: 7.7 });
+  });
+
+  it('showList snap-null trust promotion: a hostile (throwing-volume) post-apply list snapshot skips the monitors landing ENTIRELY (prior entry/array by identity) yet still evicts the seq-stale occupant and promotes the queued prompt (seeded occupant A + queued B, superseded by a photo_api apply whose showList snapshot is null)', async () => {
+    const appA = 'workshop:trust-snapnull51-a';
+    const appB = 'workshop:trust-snapnull51-b';
+    const monA = 'MSN1-51';
+    const monB = 'MSN2-51';
+    const priorMonA = { monitorId: monA, volume: 0.6, userPaused: true, policyState: 'prior51', activeSource: { kind: 'workshop', wallpaperId: appA }, activeWallpaperId: appA };
+    const priorMonB = { monitorId: monB, volume: 0.5, userPaused: false, activeSource: { kind: 'photo_api' }, activeWallpaperId: null };
+    useAppStore.setState({
+      monitors: [priorMonA, priorMonB] as never,
+      policyStateByMonitor: { [monA]: 'prior51' } as never,
+      selectedMonitorId: monA,
+      wallpapers: [
+        { wallpaperId: appA, title: 'SnapNull App A51', type: 'application', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: appB, title: 'SnapNull App B51', type: 'application', userProperties: {}, adjustments: {} } as never,
+      ],
+      pendingUntrustedApplication: null,
+    });
+    let liveList: unknown[] = [priorMonA, priorMonB];
+    invokeMock.mockImplementation(async (cmd: string, args?: never) => {
+      const a = (args ?? {}) as { wallpaperId?: string };
+      if (cmd === 'application_is_trusted') return false;
+      if (cmd === 'application_fingerprint') return `fp-${a.wallpaperId}`;
+      if (cmd === 'monitors_list') return liveList;
+      return responses[cmd] ?? null;
+    });
+    // Park A (occupant), queue B behind it.
+    await expect(useAppStore.getState().applyMonitorSource(monA, { kind: 'workshop', wallpaperId: appA }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    await expect(useAppStore.getState().applyMonitorSource(monB, { kind: 'workshop', wallpaperId: appB }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appA, monitorId: monA });
+    // Supersede monA (its applySeq moves, so occupant A is seq-stale). The
+    // superseding apply's showList snapshot is hostile: throwing volume.
+    const hostile: Record<string, unknown> = {
+      monitorId: monA, userPaused: false, policyState: 'new51',
+      activeSource: { kind: 'photo_api' }, activeWallpaperId: null,
+    };
+    Object.defineProperty(hostile, 'volume', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('showList snap-null volume exploded51'); },
+    });
+    liveList = [hostile, priorMonB];
+    const priorMonitorsRef = useAppStore.getState().monitors;
+    invokeMock.mockClear();
+    await useAppStore.getState().applyMonitorSource(monA, { kind: 'photo_api' });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'monitor_apply_wallpaper')).toEqual([
+      ['monitor_apply_wallpaper', { monitorId: monA, source: { kind: 'photo_api' } }],
+    ]);
+    // Snap-null: NO monitors landing at all (identity preserved).
+    expect(Object.is(useAppStore.getState().monitors, priorMonitorsRef)).toBe(true);
+    expect(useAppStore.getState().monitors.find((m) => m.monitorId === monA)).toBe(priorMonA);
+    expect(useAppStore.getState().policyStateByMonitor[monA]).toBe('prior51');
+    // …yet promotion still ran: seq-stale A evicted, queued B promoted.
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: appB, monitorId: monB,
+      fingerprint: `fp-${appB}`, expectedFingerprint: `fp-${appB}`,
+    });
+    expect(useAppStore.getState().pendingUntrustedApplication?.source).toEqual({ kind: 'workshop', wallpaperId: appB });
+    expect(useAppStore.getState().pendingUntrustedApplication?.applySeq).toBe(1); // monB's first apply
+    useAppStore.getState().dismissUntrustedApplication();
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+  });
+
+  it('showList stale-seq dropped landing trust promotion: a fresher changed landing during the gated post-apply fetch drops the stale snapshot (fresher source stands) yet promotion still evicts the superseded occupant and promotes the queue (seeded occupant A + queued B)', async () => {
+    await useAppStore.getState().initAppListeners();
+    const appA = 'workshop:trust-staleseq51-a';
+    const appB = 'workshop:trust-staleseq51-b';
+    const monA = 'MSS1-51';
+    const monB = 'MSS2-51';
+    useAppStore.setState({
+      monitors: [
+        { monitorId: monA, userPaused: false, activeSource: { kind: 'photo_api' }, activeWallpaperId: null },
+        { monitorId: monB, userPaused: false, activeSource: { kind: 'photo_api' }, activeWallpaperId: null },
+      ] as never,
+      wallpapers: [
+        { wallpaperId: appA, title: 'StaleSeq App A51', type: 'application', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: appB, title: 'StaleSeq App B51', type: 'application', userProperties: {}, adjustments: {} } as never,
+      ] as never,
+      pendingUntrustedApplication: null,
+    });
+    let releaseShowList!: (monitors: unknown) => void;
+    const showListGate = new Promise<unknown>((resolve) => { releaseShowList = resolve; });
+    let gateArmed = false;
+    invokeMock.mockImplementation(async (cmd: string, args?: never) => {
+      const a = (args ?? {}) as { wallpaperId?: string };
+      if (cmd === 'application_is_trusted') return false;
+      if (cmd === 'application_fingerprint') return `fp-${a.wallpaperId}`;
+      if (cmd === 'monitors_list') return gateArmed ? showListGate : [
+        { monitorId: monA, userPaused: false, activeSource: { kind: 'photo_api' }, activeWallpaperId: null },
+        { monitorId: monB, userPaused: false, activeSource: { kind: 'photo_api' }, activeWallpaperId: null },
+      ];
+      return responses[cmd] ?? null;
+    });
+    // Park A (occupant), queue B behind it.
+    await expect(useAppStore.getState().applyMonitorSource(monA, { kind: 'workshop', wallpaperId: appA }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    await expect(useAppStore.getState().applyMonitorSource(monB, { kind: 'workshop', wallpaperId: appB }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appA, monitorId: monA });
+    // Superseding apply on monA: backend apply lands, showList fetch gated.
+    gateArmed = true;
+    invokeMock.mockClear();
+    const applying = useAppStore.getState().applyMonitorSource(monA, { kind: 'photo_api' });
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'monitors_list')).toBe(true));
+    // Fresher landing for monA during the fetch (changed event).
+    listeners.get('wallpaper://changed')!({
+      payload: {
+        monitorId: monA,
+        source: { kind: 'workshop', wallpaperId: 'workshop:9-51' },
+        currentItem: { wallpaperId: 'workshop:9-51', title: 'Fresh51', type: 'video' },
+        transitionUsed: 'crossfade',
+      } as never,
+    });
+    expect(useAppStore.getState().monitors.find((m) => m.monitorId === monA)?.activeSource)
+      .toEqual({ kind: 'workshop', wallpaperId: 'workshop:9-51' });
+    // The changed landing itself does not promote: occupant A still visible.
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appA, monitorId: monA });
+    // Release the stale snapshot: dropped (fresher source stands), but the
+    // dropped-landing promotion evicts seq-stale A and promotes B.
+    releaseShowList([
+      { monitorId: monA, userPaused: false, activeSource: { kind: 'photo_api' }, activeWallpaperId: null, name: 'stale51' },
+      { monitorId: monB, userPaused: false, activeSource: { kind: 'photo_api' }, activeWallpaperId: null },
+    ]);
+    await applying;
+    const landedMonA = useAppStore.getState().monitors.find((m) => m.monitorId === monA) as unknown as Record<string, unknown>;
+    expect(landedMonA.activeSource).toEqual({ kind: 'workshop', wallpaperId: 'workshop:9-51' });
+    expect(landedMonA.name).toBeUndefined();
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: appB, monitorId: monB,
+      fingerprint: `fp-${appB}`, expectedFingerprint: `fp-${appB}`,
+    });
+    expect(useAppStore.getState().pendingUntrustedApplication?.source).toEqual({ kind: 'workshop', wallpaperId: appB });
+    expect(useAppStore.getState().pendingUntrustedApplication?.applySeq).toBe(1);
+    useAppStore.getState().dismissUntrustedApplication();
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+  });
+
+  it('feedback present-shape-invalid occupant promotion: a PRESENT but shape-invalid occupant (numeric title, then throwing title getter) is not a live prompt — a new ask promotes the queued head over it instead of queueing behind the phantom', async () => {
+    useFeedback.setState({ toasts: [], confirm: null, confirmQueue: [] });
+    // Data-invalid occupant (title is a number) + a valid queued head.
+    const head = { id: 990051, title: 'QueuedHead51', confirmLabel: 'Yes51', resolve: vi.fn() };
+    const invalid = { id: 990050, title: 42, confirmLabel: 'OK51', resolve: () => {} };
+    useFeedback.setState({ confirm: invalid as never, confirmQueue: [head] as never });
+    let settled: boolean | null = null;
+    const asked = useFeedback.getState().ask({ title: 'NewAsk51', confirmLabel: 'Go51' });
+    void asked.then((v) => { settled = v; });
+    // The queued head promoted into the visible slot (by identity); the
+    // new ask queues behind it; the invalid occupant is gone.
+    expect(useFeedback.getState().confirm).toBe(head);
+    expect(useFeedback.getState().confirmQueue.map((q) => q.title)).toEqual(['NewAsk51']);
+    await Promise.resolve();
+    expect(settled).toBeNull();
+    // Settle in visible order: answering the (foreign) promoted head
+    // promotes the new ask into the slot; answering it settles the ask.
+    useFeedback.getState().answer(true, useFeedback.getState().confirm!.id);
+    expect(useFeedback.getState().confirm?.title).toBe('NewAsk51');
+    useFeedback.getState().answer(true, useFeedback.getState().confirm!.id);
+    await expect(asked).resolves.toBe(true);
+    // Throwing-getter occupant: same promotion, no escape.
+    const head2 = { id: 990053, title: 'QueuedHead51b', confirmLabel: 'Yes51', resolve: vi.fn() };
+    const throwingOccupant: Record<string, unknown> = { id: 990052, confirmLabel: 'OK51', resolve: () => {} };
+    Object.defineProperty(throwingOccupant, 'title', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('occupant title exploded51'); },
+    });
+    useFeedback.setState({ confirm: throwingOccupant as never, confirmQueue: [head2] as never });
+    const asked2 = useFeedback.getState().ask({ title: 'NewAsk51b', confirmLabel: 'Go51' });
+    expect(useFeedback.getState().confirm).toBe(head2);
+    expect(useFeedback.getState().confirmQueue.map((q) => q.title)).toEqual(['NewAsk51b']);
+    useFeedback.getState().answer(false, useFeedback.getState().confirm!.id);
+    expect(useFeedback.getState().confirm?.title).toBe('NewAsk51b');
+    useFeedback.getState().answer(false, useFeedback.getState().confirm!.id);
+    await expect(asked2).resolves.toBe(false);
+  });
+
+  it('round-51 #94 feedback shape-invalid occupant promotion (empty queue): an invalid present occupant with NO queue is evicted by a fresh ask (the ask itself becomes visible), and a NaN-id occupant (no readable snapshot at all) likewise never blocks the queued head', async () => {
+    useFeedback.setState({ toasts: [], confirm: null, confirmQueue: [] });
+    const invalid = { id: 990060, title: 42, confirmLabel: 'OK94', resolve: () => {} };
+    useFeedback.setState({ confirm: invalid as never, confirmQueue: [] });
+    const asked = useFeedback.getState().ask({ title: 'SoloAsk94', confirmLabel: 'Go94' });
+    expect(useFeedback.getState().confirm?.title).toBe('SoloAsk94');
+    expect(useFeedback.getState().confirm).not.toBe(invalid);
+    expect(useFeedback.getState().confirmQueue).toEqual([]);
+    useFeedback.getState().answer(true, useFeedback.getState().confirm!.id);
+    await expect(asked).resolves.toBe(true);
+    // NaN-id occupant: no snapshot forms; the queued head still promotes
+    // on the next ask instead of stranding behind the unreadable slot.
+    const head = { id: 990062, title: 'QueuedHead94', confirmLabel: 'Yes94', resolve: vi.fn() };
+    const ghost = { id: Number.NaN, title: 'Ghost94', confirmLabel: 'OK94', resolve: () => {} };
+    useFeedback.setState({ confirm: ghost as never, confirmQueue: [head] as never });
+    const asked2 = useFeedback.getState().ask({ title: 'NewAsk94', confirmLabel: 'Go94' });
+    expect(useFeedback.getState().confirm).toBe(head);
+    expect(useFeedback.getState().confirmQueue.map((q) => q.title)).toEqual(['NewAsk94']);
+    useFeedback.getState().answer(false, useFeedback.getState().confirm!.id);
+    expect(useFeedback.getState().confirm?.title).toBe('NewAsk94');
+    useFeedback.getState().answer(false, useFeedback.getState().confirm!.id);
+    await expect(asked2).resolves.toBe(false);
+  });
+});

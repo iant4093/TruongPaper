@@ -793,8 +793,43 @@ pub fn set_user_property(
     value: &Value,
 ) -> DbResult<Map<String, Value>> {
     let row = require_wallpaper(conn, wallpaper_id)?;
-    let mut props = row.user_properties();
-    props.insert(key.trim().to_string(), value.clone());
+    let trimmed_key = key.trim().to_string();
+    // Sanitize the stored map on merge: normalize every key to its
+    // trimmed spelling (dropping trim-twins — the exact spelling wins,
+    // then the shorter raw key, then lexicographic, mirroring
+    // `sorted_trim_eq_ids`) and drop invalid non-scalar entries
+    // (null/object/array values the live property path refuses), so a
+    // merge never perpetuates a padded duplicate beside the canonical
+    // key or a value shape no reader accepts. The incoming key's
+    // twins all drop (the validated new value replaces them below).
+    let mut props: Map<String, Value> = Map::new();
+    let mut winner_rank: std::collections::HashMap<String, (bool, usize, String)> =
+        std::collections::HashMap::new();
+    for (existing_key, existing_value) in row.user_properties() {
+        if !matches!(
+            existing_value,
+            Value::String(_) | Value::Bool(_) | Value::Number(_)
+        ) {
+            continue;
+        }
+        let canonical = existing_key.trim().to_string();
+        if canonical.is_empty() || canonical == trimmed_key {
+            continue;
+        }
+        let rank = (
+            existing_key.trim() != existing_key.as_str(),
+            existing_key.len(),
+            existing_key.clone(),
+        );
+        match winner_rank.get(&canonical) {
+            Some(incumbent) if *incumbent <= rank => {}
+            _ => {
+                winner_rank.insert(canonical.clone(), rank);
+                props.insert(canonical, existing_value);
+            }
+        }
+    }
+    props.insert(trimmed_key, value.clone());
     let json = serde_json::to_string(&props).map_err(e)?;
     conn.execute(
         "UPDATE wallpaper_configs SET user_properties_json = ?1, updated_at = ?2 WHERE wallpaper_id = ?3",
@@ -1506,13 +1541,27 @@ pub fn list_playlists(conn: &Connection) -> DbResult<Vec<Playlist>> {
     }
     let mut winner_indices: Vec<usize> = winner_by_trimmed.into_values().collect();
     winner_indices.sort_unstable();
-    Ok(winner_indices
+    let mut playlists: Vec<Playlist> = winner_indices
         .into_iter()
         .map(|idx| {
             let (playlist_id, name, mode, interval, items, transition) = rows[idx].clone();
             playlist_from_row(playlist_id, name, mode, interval, items, transition)
         })
-        .collect())
+        .collect();
+    // Order by the *displayed* name — the trimmed name `playlist_from_row`
+    // survived with, blank names shown as "Untitled" — not the raw stored
+    // spelling the SQL `ORDER BY` saw (a padded `"  apple"` stored name
+    // sorted before `"banana"` raw but displays after it trimmed; a blank
+    // name sorted first raw but displays under "Untitled"). ASCII
+    // case-folded to mirror the SQL `NOCASE` collation, playlist id as
+    // the tiebreak.
+    playlists.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.playlist_id.cmp(&b.playlist_id))
+    });
+    Ok(playlists)
 }
 
 /// The one playlist `playlist_id` names, by primary-key lookup: hot paths

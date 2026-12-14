@@ -1410,3 +1410,91 @@ describe('round-50 #95 LocalImport hostile rect fields + guarded title', () => {
     }
   });
 });
+
+describe('round-51 #95 LocalImport touch drag-off retargeted click + same-tick second instance', () => {
+  const dispatchPointer51 = (type: string, target: Element, init: { pointerId: number; clientX: number; clientY: number; pointerType: string }) => {
+    const ev = new MouseEvent(type, {
+      bubbles: true, cancelable: true, composed: true,
+      button: 0, clientX: init.clientX, clientY: init.clientY,
+    }) as MouseEvent & { pointerId: number; pointerType: string };
+    Object.defineProperties(ev, {
+      pointerId: { value: init.pointerId },
+      pointerType: { value: init.pointerType },
+    });
+    target.dispatchEvent(ev);
+    return ev;
+  };
+  const dispatchClick51 = (target: Element) => {
+    target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, button: 0 }));
+  };
+
+  it('touch drag-off RETARGETED click leg: a touch press on a menu item released OUTSIDE its rect (retargeted to the item by implicit capture) closes the menu and arms suppression — the imminent retargeted click in the SAME task picks nothing (no dialog/invoke); the mouse twin (no suppression armed) DOES pick on the retargeted click, proving suppression is touch/pen-only', async () => {
+    render(<LocalImport />);
+    // TOUCH phase — raw same-task dispatch sequence (no act flush between
+    // pointerup and the compatibility click, exactly like a browser task).
+    const trigger = screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
+    fireEvent.click(trigger);
+    expect(screen.queryByRole('menu')).toBeTruthy();
+    const item = screen.getAllByRole('menuitem')[1];
+    const rectSpy = vi.spyOn(item, 'getBoundingClientRect').mockImplementation(() => ({ left: 0, right: 100, top: 0, bottom: 100, x: 0, y: 0, width: 100, height: 100 }) as DOMRect);
+    try {
+      dispatchPointer51('pointerdown', item, { pointerId: 991, clientX: 50, clientY: 50, pointerType: 'touch' });
+      // Release outside the rect, retargeted onto the pressed item itself.
+      dispatchPointer51('pointerup', item, { pointerId: 991, clientX: 500, clientY: 50, pointerType: 'touch' });
+      // The compatibility click that follows in the same task.
+      dispatchClick51(item);
+    } finally { rectSpy.mockRestore(); }
+    await act(async () => {});
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(openMock).not.toHaveBeenCalled();
+    expect(invokeMock).not.toHaveBeenCalled();
+    // MOUSE twin: same geometry, mouse pointer — no suppression is armed,
+    // so the (synthetic) retargeted click DOES pick.
+    openMock.mockResolvedValue('/Users/me/clip.mp4');
+    fireEvent.click(trigger);
+    expect(screen.queryByRole('menu')).toBeTruthy();
+    const item2 = screen.getAllByRole('menuitem')[1];
+    const rectSpy2 = vi.spyOn(item2, 'getBoundingClientRect').mockImplementation(() => ({ left: 0, right: 100, top: 0, bottom: 100, x: 0, y: 0, width: 100, height: 100 }) as DOMRect);
+    try {
+      dispatchPointer51('pointerdown', item2, { pointerId: 992, clientX: 50, clientY: 50, pointerType: 'mouse' });
+      dispatchPointer51('pointerup', item2, { pointerId: 992, clientX: 500, clientY: 50, pointerType: 'mouse' });
+      dispatchClick51(item2);
+    } finally { rectSpy2.mockRestore(); }
+    await act(async () => {});
+    expect(openMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledWith('library_import_local', { path: '/Users/me/clip.mp4' });
+  });
+
+  it('same-tick SECOND-INSTANCE busy leg: instance 1\'s pick claims the shared busy SYNCHRONOUSLY (dialog gated, no re-render flushed yet); instance 2 — opened and clicked in that same tick window, its busyRef NOT yet re-rendered — is refused by the module flag (exactly one dialog); after the flight settles a fresh pick on instance 2 works', async () => {
+    let releaseDialog!: (v: string | null) => void;
+    const dialogGate = new Promise<string | null>((resolve) => { releaseDialog = resolve; });
+    openMock.mockImplementation(() => dialogGate);
+    render(<><LocalImport /><LocalImport label="Import a video or folder" /></>);
+    const triggers = screen.getAllByRole('button', { name: /Import/ }) as HTMLButtonElement[];
+    fireEvent.click(triggers[0]);
+    const item1 = screen.getByRole('menuitem', { name: 'Video file' });
+    // Raw same-task sequence (no act/flush between): pick on instance 1
+    // claims the module busy and awaits the gated dialog; instance 2's
+    // trigger (still enabled in the DOM — its busy re-render has not
+    // landed) is clicked next, opening its menu on the flush below.
+    dispatchClick51(item1);
+    expect(openMock).toHaveBeenCalledTimes(1);
+    dispatchClick51(triggers[1]);
+    await act(async () => {});
+    const item2 = screen.getByRole('menuitem', { name: 'Video file' });
+    // Instance 2's pick in the flight window: refused by the shared
+    // module claim — still exactly one dialog.
+    await act(async () => { fireEvent.click(item2); });
+    expect(openMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).not.toHaveBeenCalled();
+    // Settle the gated dialog (cancel): the flight clears its mark…
+    await act(async () => { releaseDialog(null); });
+    await act(async () => {});
+    // …and a fresh pick on the second instance now opens its dialog.
+    openMock.mockResolvedValue('/Users/me/clip.mp4');
+    await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+    expect(openMock).toHaveBeenCalledTimes(2);
+    expect(invokeMock).toHaveBeenCalledWith('library_import_local', { path: '/Users/me/clip.mp4' });
+  });
+});

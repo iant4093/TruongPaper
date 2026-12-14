@@ -574,6 +574,47 @@ describe('round-44 #96 WriteQueue sibling-prefix boundary + key constructors', (
     expect(q2.failureGeneration()).toBe(1);
     expect(q2.firstFailureSince('prop:', 0)).toEqual({ error: boomB, seq: 1, writeSeq: 2 });
   });
+
+  it('round-51 #96: RESCHEDULE-WHILE-PENDING failure legs — replacing a still-debouncing write coalesces both waiters into the SECOND write: (A) second succeeds → the replaced first write never runs, both promises resolve, no failure recorded; (B) second FAILS → both promises reject with the second error, drain rejects it, exactly one failure recorded', async () => {
+    // Leg A — replacement succeeds.
+    const qa = new WriteQueue(60_000);
+    const firstA = vi.fn(async () => 'first-must-not-run');
+    const secondA = vi.fn(async () => 'second');
+    const a1 = qa.schedule('prop:w:resched', firstA);
+    const a1Outcome = a1.then(() => 'resolved', (e: unknown) => e);
+    // Reschedule while the first is still PENDING (debounce not flushed).
+    const a2 = qa.schedule('prop:w:resched', secondA);
+    const a2Outcome = a2.then(() => 'resolved', (e: unknown) => e);
+    expect(qa.hasPending('prop:w:resched')).toBe(true);
+    qa.flush('prop:');
+    await expect(a1Outcome).resolves.toBe('resolved');
+    await expect(a2Outcome).resolves.toBe('resolved');
+    expect(firstA).not.toHaveBeenCalled();
+    expect(secondA).toHaveBeenCalledTimes(1);
+    await expect(qa.drain('prop:')).resolves.toBeUndefined();
+    expect(qa.failureGeneration()).toBe(0);
+    expect(qa.firstFailureSince('prop:', 0)).toBeUndefined();
+    // Leg B — replacement fails: coalesced waiters share the failure.
+    const qb = new WriteQueue(60_000);
+    const boom = new Error('rescheduled write exploded96');
+    const firstB = vi.fn(async () => 'first-must-not-run');
+    const secondB = vi.fn(async () => { throw boom; });
+    const b1 = qb.schedule('prop:w:resched', firstB);
+    const b1Outcome = b1.then(() => 'resolved', (e: unknown) => e);
+    const b2 = qb.schedule('prop:w:resched', secondB);
+    const b2Outcome = b2.then(() => 'resolved', (e: unknown) => e);
+    // Drain DURING the flight (its failure window opens at drain start).
+    const draining = qb.drain('prop:');
+    const drainOutcome = draining.then(() => 'resolved', (e: unknown) => e);
+    qb.flush('prop:');
+    await expect(b1Outcome).resolves.toBe(boom);
+    await expect(b2Outcome).resolves.toBe(boom);
+    expect(firstB).not.toHaveBeenCalled();
+    expect(secondB).toHaveBeenCalledTimes(1);
+    await expect(drainOutcome).resolves.toBe(boom);
+    expect(qb.failureGeneration()).toBe(1);
+    expect(qb.firstFailureSince('prop:', 0)).toEqual({ error: boom, seq: 1, writeSeq: 2 });
+  });
 });
 
 // Flush pending microtasks without advancing any timer.

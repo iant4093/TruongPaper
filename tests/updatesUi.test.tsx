@@ -457,6 +457,80 @@ describe('SettingsView updates (round-37 #14)', () => {
     }
   });
 
+  it('round-51 #96: REJECTION-phase install focus (away twin) — focus moved outside DURING a REJECTING install is NOT stolen back at settle; busy/progress still clear and the error status lands', async () => {
+    availableMock.mockReturnValue(FAKE_UPDATE);
+    let rejectInstall!: (e: Error) => void;
+    const installGate = new Promise<void>((_resolve, reject) => { rejectInstall = reject; });
+    installMock.mockImplementation(() => installGate);
+    await renderSettings();
+    const installBtn = () => screen.getByRole('button', { name: /Install 9\.9\.9/ }) as HTMLButtonElement;
+    await act(async () => { installBtn().focus(); });
+    await act(async () => { fireEvent.click(installBtn()); });
+    expect(installBtn().disabled).toBe(true);
+    const away = document.createElement('button');
+    away.textContent = 'Away96r';
+    document.body.appendChild(away);
+    try {
+      await act(async () => { away.focus(); });
+      expect(document.activeElement).toBe(away);
+      await act(async () => { rejectInstall(new Error('install exploded96r')); });
+      await vi.waitFor(() => expect(getSettingsBusyState().installing).toBe(false));
+      await vi.waitFor(() => expect(getSettingsBusyState().progress).toBeNull());
+      await act(async () => {});
+      expect(document.activeElement).toBe(away); // rejection settle did not steal focus
+      expect(installBtn().disabled).toBe(false);
+      expect(statusText()).toContain('install exploded96r');
+    } finally {
+      away.remove();
+    }
+  });
+
+  it('round-51 #96: REJECTION-phase focus restore — with focus STAYING on Install, a REJECTING install settle restores focus to the Install button (same settle effect as resolve); and a REJECTING check with an away move likewise never steals', async () => {
+    availableMock.mockReturnValue(FAKE_UPDATE);
+    let rejectInstall!: (e: Error) => void;
+    const installGate = new Promise<void>((_resolve, reject) => { rejectInstall = reject; });
+    installMock.mockImplementation(() => installGate);
+    await renderSettings();
+    const installBtn = () => screen.getByRole('button', { name: /Install 9\.9\.9/ }) as HTMLButtonElement;
+    await act(async () => { installBtn().focus(); });
+    await act(async () => { fireEvent.click(installBtn()); });
+    expect(installBtn().disabled).toBe(true);
+    // Replay the real-browser disable focus-drop (jsdom keeps focus on a
+    // just-disabled button; temporarily un-disabling lets blur() run).
+    document.body.tabIndex = -1;
+    await act(async () => {
+      installBtn().removeAttribute('disabled');
+      installBtn().blur();
+      installBtn().setAttribute('disabled', '');
+    });
+    expect(document.activeElement).toBe(document.body); // disable dropped it
+    await act(async () => { rejectInstall(new Error('install exploded96r2')); });
+    await vi.waitFor(() => expect(installBtn().disabled).toBe(false));
+    await vi.waitFor(() => expect(document.activeElement).toBe(installBtn())); // restored on rejection settle
+    expect(statusText()).toContain('install exploded96r2');
+    document.body.removeAttribute('tabindex');
+    cleanup();
+    // Check rejection + away: no steal back to Check.
+    let rejectCheck!: (e: Error) => void;
+    const checkGate = new Promise<unknown>((_resolve, reject) => { rejectCheck = reject; });
+    checkMock.mockImplementation(() => checkGate);
+    await renderSettings();
+    await act(async () => { checkBtn().focus(); });
+    await act(async () => { fireEvent.click(checkBtn()); });
+    const away = document.createElement('button');
+    away.textContent = 'AwayCheck96r';
+    document.body.appendChild(away);
+    try {
+      await act(async () => { away.focus(); });
+      await act(async () => { rejectCheck(new Error('check exploded96r')); });
+      await vi.waitFor(() => expect(getSettingsBusyState().checking).toBe(false));
+      await act(async () => {});
+      expect(document.activeElement).toBe(away);
+    } finally {
+      away.remove();
+    }
+  });
+
   it('round-43 #95: version subtitle wiring — the Settings heading subtitle renders the appVersion() value', async () => {
     appVersionMock.mockResolvedValue('2.3.4');
     await renderSettings();

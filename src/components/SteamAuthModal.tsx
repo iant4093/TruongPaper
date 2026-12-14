@@ -221,6 +221,11 @@ export const SteamAuthModal: React.FC = () => {
   // form unmounts (focus drops to <body>), and the settle refocus below used
   // to bail on the now-null prompt — stranding focus outside the dialog.
   const twoFaHadFocusRef = useRef(false);
+  // Whether the Verify button itself held focus: submitting from it
+  // disables it at verifying start (drop to <body>), which needs its own
+  // heading park — the form-level record above also covers the input,
+  // whose focus verifying does not drop (readOnly only).
+  const verifyButtonHadFocusRef = useRef(false);
   const prevNeed2FaRef = useRef(need2Fa);
 
   // Every close path also drops the local "verifying" latch, so reopening (or a new
@@ -235,6 +240,7 @@ export const SteamAuthModal: React.FC = () => {
     // rechecks this token at fire time).
     twoFaAttemptRef.current += 1;
     headingLandedRef.current = false;
+    verifyButtonHadFocusRef.current = false;
     setStartingAttempt(false);
     setVerifying(false);
     // Guarded store close: a synchronous throw must not escape the click /
@@ -248,10 +254,16 @@ export const SteamAuthModal: React.FC = () => {
   // Nothing typed here outlives the window: the component stays mounted after it closes.
   useEffect(() => {
     if (!authModalOpen) {
-      // Any close path (not only close() above) abandons an in-flight 2FA
-      // attempt: bump its token so a late settle/timeout cannot touch a
-      // reopened modal.
+      // Any close path (not only close() above) abandons every in-flight
+      // attempt — mirror close(): bump BOTH attempt tokens so a late
+      // sign-in/2FA settle/timeout cannot clear flags or refocus a reopened
+      // modal, drop the starting latch and the heading-landed record, and
+      // clear the typed fields with the verifying latch.
+      startAttemptRef.current += 1;
       twoFaAttemptRef.current += 1;
+      headingLandedRef.current = false;
+      verifyButtonHadFocusRef.current = false;
+      setStartingAttempt(false);
       setUsername(''); setPassword(''); setTwoFaCode(''); setVerifying(false); setQrGenerated(false);
     }
   }, [authModalOpen]);
@@ -342,6 +354,20 @@ export const SteamAuthModal: React.FC = () => {
     headingLandedRef.current = true;
     (titleRef.current ?? closeBtnRef.current)?.focus();
   }, [need2Fa, authModalOpen]);
+  // Verifying-start heading park: submitting the 2FA form disables the
+  // Verify button; when THAT button held focus the disable drops focus to
+  // <body> for the whole flight — park on the heading at start (and arm
+  // headingLanded so the settle refocus can fire from the heading), like
+  // the QR/password start parks above. The input keeps focus under
+  // verifying (readOnly), so an input-focused submit never parks.
+  useEffect(() => {
+    if (!verifying || !authModalOpen || !need2Fa) return;
+    if (!verifyButtonHadFocusRef.current) return;
+    if (document.activeElement !== document.body) return;
+    verifyButtonHadFocusRef.current = false;
+    headingLandedRef.current = true;
+    (titleRef.current ?? closeBtnRef.current)?.focus();
+  }, [verifying, authModalOpen, need2Fa]);
 
   // Tab-switch refocus: a WKWebView mouse switch does not focus the
   // clicked tab, and the outgoing panel's focused control unmounts,
@@ -624,7 +650,9 @@ export const SteamAuthModal: React.FC = () => {
                   readOnly={verifying}
                   aria-busy={verifying}
                 />
-                <button type="submit" className="button button-primary" disabled={verifying}>
+                <button type="submit" className="button button-primary" disabled={verifying}
+                  onFocus={() => { verifyButtonHadFocusRef.current = true; }}
+                  onBlur={(event) => { if (event.relatedTarget instanceof Node) verifyButtonHadFocusRef.current = false; }}>
                   {verifying ? 'Verifying…' : 'Verify code'}
                 </button>
               </form>

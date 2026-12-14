@@ -1561,4 +1561,70 @@ describe('download previews', () => {
       expect(useAppStore.getState().cancelWorkshopDownload).toBe(realCancel);
     }
   });
+
+  it('round-51 #96: Library DISMISS-during-cancel REJECTION twin — the late settle REJECTS (not resolves false): still silent (no not-running toast, no Could-not-cancel toast, no focus steal), the flight still ends, and a fresh cancel after a new download runs', async () => {
+    await openApp();
+    const ID = '77700151';
+    let rejectCancel!: (e: Error) => void;
+    const cancelGate = new Promise<void>((_resolve, reject) => { rejectCancel = reject; });
+    let cancelCalls = 0;
+    const cancelStub = vi.fn(async () => {
+      cancelCalls += 1;
+      if (cancelCalls === 1) await cancelGate;
+      return false;
+    });
+    const realCancel = useAppStore.getState().cancelWorkshopDownload;
+    await act(async () => {
+      useAppStore.setState({
+        cancelWorkshopDownload: cancelStub as never,
+        downloadsById: { [ID]: { workshopId: ID, title: 'Lib RejFlip96', progressPercent: 40, state: 'downloading' } },
+      });
+    });
+    try {
+      const cardEl = await screen.findByText('Lib RejFlip96');
+      const card = (cardEl.closest('.download-card') ?? cardEl.closest('article'))! as HTMLElement;
+      const withinCard = within(card);
+      await act(async () => { fireEvent.click(withinCard.getByRole('button', { name: 'Cancel download: Lib RejFlip96' })); });
+      expect(cancelStub).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(withinCard.getByRole('button', { name: 'Cancel download: Lib RejFlip96' }).textContent).toContain('Cancelling…'));
+      // Error flip while the cancel is pending: card swaps to Retry/Dismiss.
+      await act(async () => {
+        useAppStore.setState((s) => ({
+          downloadsById: { ...s.downloadsById, [ID]: { ...s.downloadsById[ID], state: 'error', error: 'Disk full96r' } },
+        }));
+      });
+      expect(withinCard.getByRole('button', { name: 'Dismiss download: Lib RejFlip96' })).toBeTruthy();
+      useFeedback.setState({ toasts: [] });
+      const search = screen.getByRole('textbox', { name: 'Search library' }) as HTMLInputElement;
+      search.focus();
+      expect(document.activeElement).toBe(search);
+      await act(async () => { fireEvent.click(withinCard.getByRole('button', { name: 'Dismiss download: Lib RejFlip96' })); });
+      expect(useAppStore.getState().downloadsById[ID]).toBeUndefined();
+      expect(screen.queryByText('Lib RejFlip96')).toBeNull();
+      // Late settle REJECTS: handled-by-dismiss silence (no toasts at all
+      // about the cancel), no focus steal.
+      await act(async () => { rejectCancel(new Error('cancel exploded96r')); });
+      await act(async () => {});
+      await act(async () => {});
+      expect(useFeedback.getState().toasts.some((t) => t.message.includes('not running yet'))).toBe(false);
+      expect(useFeedback.getState().toasts.some((t) => t.message.includes('Could not cancel'))).toBe(false);
+      expect(useFeedback.getState().toasts.some((t) => t.message.includes('cancel exploded96r'))).toBe(false);
+      expect(document.activeElement).toBe(search);
+      // Fresh download, fresh cancel: the rejected late settle still ENDED
+      // the flight (a stranded record would refuse/shape-shift this one).
+      await act(async () => {
+        useAppStore.setState({ downloadsById: { [ID]: { workshopId: ID, title: 'Lib RejFlip96', progressPercent: 10, state: 'downloading' } } });
+      });
+      const card2El = await screen.findByText('Lib RejFlip96');
+      const card2 = (card2El.closest('.download-card') ?? card2El.closest('article'))! as HTMLElement;
+      await act(async () => { fireEvent.click(within(card2).getByRole('button', { name: 'Cancel download: Lib RejFlip96' })); });
+      // The fresh cancel actually REACHES the store action (a stranded
+      // flight record from the rejected settle would have eaten it).
+      expect(cancelStub).toHaveBeenCalledTimes(2);
+    } finally {
+      try { rejectCancel(new Error('cleanup96r')); } catch { /* keep restoring */ }
+      try { await act(async () => { useAppStore.setState({ cancelWorkshopDownload: realCancel }); }); } catch { /* keep restoring */ }
+      expect(useAppStore.getState().cancelWorkshopDownload).toBe(realCancel);
+    }
+  });
 });

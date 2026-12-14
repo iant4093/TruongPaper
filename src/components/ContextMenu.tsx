@@ -646,8 +646,18 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     // <body> itself, bypassing the heading fallback below).
     const rawOpener = openerRef.current;
     const opener = rawOpener && rawOpener !== document.body && rawOpener !== document.documentElement ? rawOpener : null;
-    const openerDisabled = !!opener && (opener as HTMLButtonElement).disabled === true;
-    if (opener?.isConnected && !openerDisabled) {
+    // Guarded opener state reads (round-51): a throwing disabled/isConnected
+    // getter on a foreign opener must fail CLOSED (skip the opener restore,
+    // fall through to the heading fallback) instead of escaping the close.
+    const openerDisabled = ((): boolean => {
+      if (!opener) return false;
+      try { return (opener as HTMLButtonElement).disabled === true; } catch { return true; }
+    })();
+    const openerConnected = ((): boolean => {
+      if (!opener) return false;
+      try { return !!opener.isConnected; } catch { return false; }
+    })();
+    if (opener && openerConnected && !openerDisabled) {
       // Selection-preserving restore focus (round-50): save the
       // opener field's selection BEFORE focus() (which can move the
       // caret, e.g. WKWebView) and restore it after landing — only
@@ -669,7 +679,13 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     // unmounting menu list), land on the view heading instead.
     let active: Element | null = null;
     try { active = document.activeElement; } catch { active = null; }
-    if (!active || active === document.body || listRef.current?.contains(active as Node)) {
+    // Guarded containment (round-51): a throwing contains() reads as "not in
+    // the menu list" instead of escaping the close before the fallback runs.
+    let activeInMenuList = false;
+    if (active) {
+      try { activeInMenuList = !!listRef.current?.contains(active as Node); } catch { activeInMenuList = false; }
+    }
+    if (!active || active === document.body || activeInMenuList) {
       // Guarded fallback focus (round-50 per-leg): a throwing
       // querySelector/focus() must not escape the close (the
       // activation sequence's run() leg still has to execute).
@@ -816,7 +832,25 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       return drifted;
     }
     const field = snap.field;
-    let drifted = !field.isConnected;
+    // Guarded field snapshots (round-51, build-helper parity): connected /
+    // disabled / readOnly / password read ONCE here in guarded legs — the
+    // refresh map below must never re-read a throwing getter per item.
+    // Unreadable connected/disabled/readOnly fail CLOSED (treated as
+    // disconnected/disabled/readOnly, blocking the command); password
+    // unreadable reads false (the type-flip leg already blocks on it).
+    const fieldConnectedNow = ((): boolean => {
+      try { return !!field.isConnected; } catch { return false; }
+    })();
+    const fieldDisabledNow = ((): boolean => {
+      try { return !!field.disabled; } catch { return true; }
+    })();
+    const fieldReadOnlyNow = ((): boolean => {
+      try { return !!field.readOnly; } catch { return true; }
+    })();
+    const fieldIsPasswordNow = ((): boolean => {
+      try { return field.type === 'password'; } catch { return false; }
+    })();
+    let drifted = !fieldConnectedNow;
     try { if (field.isConnected && field.value !== snap.value) drifted = true; } catch { /* unreadable */ }
     try {
       if (snap.start !== null && field.selectionStart !== snap.start) drifted = true;
@@ -835,15 +869,15 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     try { typeDrift = !!field.isConnected && !fieldStillEditable(field); } catch { typeDrift = false; }
     const inertNow = inertDrift;
     const current = menuRef.current;
-    if (current && field.isConnected) {
+    if (current && fieldConnectedNow) {
       const hasSel = hasSelection(field);
       let changed = false;
       const nextItems = current.items.map((it) => {
         let disabled: boolean;
-        if (it.label === 'Cut') disabled = drifted || typeDrift || field.disabled || inertNow || !hasSel || field.type === 'password' || field.readOnly;
-        else if (it.label === 'Copy') disabled = drifted || typeDrift || field.disabled || inertNow || !hasSel || field.type === 'password';
-        else if (it.label === 'Paste') disabled = typeDrift || field.readOnly || field.disabled || inertNow;
-        else if (it.label === 'Select all') disabled = typeDrift || field.disabled || inertNow || !fieldSupportsSelection(field);
+        if (it.label === 'Cut') disabled = drifted || typeDrift || fieldDisabledNow || inertNow || !hasSel || fieldIsPasswordNow || fieldReadOnlyNow;
+        else if (it.label === 'Copy') disabled = drifted || typeDrift || fieldDisabledNow || inertNow || !hasSel || fieldIsPasswordNow;
+        else if (it.label === 'Paste') disabled = typeDrift || fieldReadOnlyNow || fieldDisabledNow || inertNow;
+        else if (it.label === 'Select all') disabled = typeDrift || fieldDisabledNow || inertNow || !fieldSupportsSelection(field);
         else return it;
         if (it.disabled === disabled) return it;
         changed = true;
@@ -854,7 +888,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
         const h = highlightRef.current;
         if (h >= 0 && nextItems[h]?.disabled) setHighlight(-1);
       }
-    } else if (current && !field.isConnected) {
+    } else if (current && !fieldConnectedNow) {
       const fieldLabels = ['Cut', 'Copy', 'Paste', 'Select all'];
       const nextItems = current.items.map((it) => fieldLabels.includes(it.label) ? { ...it, disabled: true } : it);
       if (nextItems.some((it, i) => it.disabled !== current.items[i].disabled)) setMenu({ ...current, items: nextItems });
@@ -1096,7 +1130,19 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     // through their own catches/toasts).
     try { closeAndRestore(); } catch { /* focus leg failed: run still executes */ }
     if (activationKey) { try { armRepeatSwallower(activationKey); } catch { /* arm leg failed: run still executes */ } }
-    try { void item.run(); } catch { /* sync run throw contained */ }
+    // Promise containment (round-51): `void item.run()` let a REJECTED async
+    // run escape as an unhandled rejection (not every run reports through
+    // its own catch). Catch it and route through the toast path, guarded —
+    // a throwing toast must not re-escape the activation sequence.
+    try {
+      const runResult: unknown = item.run();
+      const maybePromise = runResult as { catch?: unknown } | null;
+      if (maybePromise && typeof maybePromise.catch === 'function') {
+        void (runResult as Promise<unknown>).catch((runErr) => {
+          try { toast.error(runErr, item.label ? `Could not ${item.label.toLowerCase()}` : 'Menu action failed'); } catch { /* toast guarded */ }
+        });
+      }
+    } catch { /* sync run throw contained */ }
   }, [closeAndRestore, refreshMenuForFieldDrift, armRepeatSwallower]);
 
   useEffect(() => {

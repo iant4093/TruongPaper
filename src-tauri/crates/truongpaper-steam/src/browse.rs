@@ -713,7 +713,6 @@ const SPECIAL_HTML_TAGS: [&str; 83] = [
     "colgroup",
     "dd",
     "details",
-    "dialog",
     "dir",
     "div",
     "dl",
@@ -740,6 +739,7 @@ const SPECIAL_HTML_TAGS: [&str; 83] = [
     "iframe",
     "img",
     "input",
+    "keygen",
     "li",
     "link",
     "listing",
@@ -1955,6 +1955,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             {
                 return true;
             }
+            // The WHATWG quirks-mode public-identifier prefix list
+            // (initial insertion mode), lowercased: exact spellings
+            // matter (`html 3//`, the IE 3.0 strict/tables variants,
+            // the SoftQuad `…extensions to html 4.0//` tails, the Sun
+            // HotJava pair and the 19960712 experimental date were
+            // all mistyped here before).
             const QUIRKS_PUBLIC_PREFIXES: &[&str] = &[
                 "+//silmaril//dtd html pro v0r11 19970101//",
                 "-//as//dtd html 3.0 aswedit + extensions//",
@@ -1969,9 +1975,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "-//ietf//dtd html 3.0//",
                 "-//ietf//dtd html 3.2 final//",
                 "-//ietf//dtd html 3.2//",
-                "-//ietf//dtd html 3.2s draft//",
-                "-//ietf//dtd html 4.0 frameset//",
-                "-//ietf//dtd html 4.0 transitional//",
+                "-//ietf//dtd html 3//",
                 "-//ietf//dtd html level 0//",
                 "-//ietf//dtd html level 1//",
                 "-//ietf//dtd html level 2//",
@@ -1986,17 +1990,20 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "-//microsoft//dtd internet explorer 2.0 html strict//",
                 "-//microsoft//dtd internet explorer 2.0 html//",
                 "-//microsoft//dtd internet explorer 2.0 tables//",
+                "-//microsoft//dtd internet explorer 3.0 html strict//",
                 "-//microsoft//dtd internet explorer 3.0 html//",
+                "-//microsoft//dtd internet explorer 3.0 tables//",
                 "-//netscape comm. corp.//dtd html//",
                 "-//netscape comm. corp.//dtd strict html//",
                 "-//o'reilly and associates//dtd html 2.0//",
                 "-//o'reilly and associates//dtd html extended 1.0//",
                 "-//o'reilly and associates//dtd html extended relaxed 1.0//",
                 "-//sq//dtd html 2.0 hotmetal + extensions//",
-                "-//softquad software//dtd hotmetal pro 6.0::19971010::extensions to xhtml//",
-                "-//softquad//dtd hotmetal pro 4.0::19971010::extensions to xhtml//",
+                "-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//",
+                "-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//",
                 "-//spyglass//dtd html 2.0 extended//",
-                "-//sun microsystems corp.//dtd html 3.0//",
+                "-//sun microsystems corp.//dtd hotjava html//",
+                "-//sun microsystems corp.//dtd hotjava strict html//",
                 "-//w3c//dtd html 3 1995-03-24//",
                 "-//w3c//dtd html 3.2 draft//",
                 "-//w3c//dtd html 3.2 final//",
@@ -2004,7 +2011,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "-//w3c//dtd html 3.2s draft//",
                 "-//w3c//dtd html 4.0 frameset//",
                 "-//w3c//dtd html 4.0 transitional//",
-                "-//w3c//dtd html experimental 1995-03-24//",
+                "-//w3c//dtd html experimental 19960712//",
                 "-//w3c//dtd html experimental 970421//",
                 "-//w3c//dtd w3 html//",
                 "-//w3o//dtd w3 html 3.0//",
@@ -2020,7 +2027,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 }
                 // HTML 4.01 Frameset/Transitional WITHOUT a system id is
                 // quirks; with one it is limited-quirks (not quirks mode).
-                if sys_lc.is_none()
+                // The WHATWG condition is "missing or empty string", so
+                // an explicitly empty system identifier counts too.
+                if sys_lc.as_deref().is_none_or(|s| s.is_empty())
                     && (pub_id.starts_with("-//w3c//dtd html 4.01 frameset//")
                         || pub_id.starts_with("-//w3c//dtd html 4.01 transitional//"))
                 {
@@ -2878,7 +2887,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             tag: &str,
             special: &[&str],
         ) -> bool {
-            const SPECIFIC: [&str; 41] = [
+            const SPECIFIC: [&str; 42] = [
                 "address",
                 "applet",
                 "article",
@@ -2910,6 +2919,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "summary",
                 "ul",
                 "form",
+                "caption",
                 "table",
                 "td",
                 "th",
@@ -3131,7 +3141,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // rule is the br/p breakout above): these pop through their match
         // anywhere in scope, including an HTML ancestor below the current
         // foreign root.
-        const IN_BODY_ANCESTOR_END_TAGS: [&str; 47] = [
+        const IN_BODY_ANCESTOR_END_TAGS: [&str; 48] = [
             "address",
             "applet",
             "article",
@@ -3163,6 +3173,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             "summary",
             "ul",
             "form",
+            "caption",
             "table",
             "td",
             "th",
@@ -3674,7 +3685,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             tag: &str,
             special: &[&str],
         ) -> bool {
-            const SPECIFIC: [&str; 41] = [
+            const SPECIFIC: [&str; 42] = [
                 "address",
                 "applet",
                 "article",
@@ -3706,6 +3717,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "summary",
                 "ul",
                 "form",
+                "caption",
                 "table",
                 "td",
                 "th",
@@ -6658,13 +6670,31 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         // either.
                                         let segment_blocked = foreign_html_stack
                                             .segment_scope_blocked(foreign_stack.len(), "p");
+                                        // Foreign scope stops count too: an
+                                        // SVG foreignObject/desc/title or a
+                                        // MathML text integration point
+                                        // (mi/mo/mn/ms/mtext/annotation-xml)
+                                        // still open above the ordinary `p`
+                                        // is on the button-scope stop list,
+                                        // so the search stops there even
+                                        // though no HTML scope-stop entry in
+                                        // either HTML stack sits above it.
+                                        // The breakout pop above stops at
+                                        // exactly such an integration point,
+                                        // and every foreign scope stop still
+                                        // open was pushed after the ordinary
+                                        // `p` (ordinary entries are only
+                                        // pushed with no foreign root open),
+                                        // so presence decides, mirroring
+                                        // `pop_through_html_ancestor`'s
+                                        // integration-point block.
                                         let ordinary_blocked = html_ancestor_counts
                                             .rposition_from("p", 0)
                                             .is_some_and(|opos| {
                                                 foreign_html_stack.has_scope_stop_seq_gt_for(
                                                     "p",
                                                     html_ancestor_seqs[opos],
-                                                )
+                                                ) || !foreign_elem_integration.is_empty()
                                             });
                                         if !segment_blocked && !ordinary_blocked {
                                             handle_ordinary_html_end_tag(
@@ -7075,6 +7105,20 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         // (the rposition truncate above), never the outer.
                         // The nested root resets below-HTML for its subtree
                         // (outer HTML entries carry a smaller depth).
+                        // In-column-group: an svg/math start token while
+                        // a colgroup is the current node pops the
+                        // colgroup first (then the token is reprocessed
+                        // in-table) — the root push below bypasses the
+                        // HTML-inserted auto-close arms that pop it for
+                        // other start tags, so it must happen here too.
+                        // Only when the current node really is that
+                        // colgroup: top-level, below an HTML element of
+                        // this root, or at an integration point (never
+                        // under a plain foreign current node, where the
+                        // token is foreign content instead).
+                        if !was_foreign || below_html || at_integration_point {
+                            pop_current_colgroup_for_text!();
+                        }
                         // Actual namespace (see the template scanner): only
                         // a root inserted from HTML content (not foreign,
                         // or at/below an HTML node) is a genuine element of
@@ -9646,6 +9690,69 @@ mod tests {
             ok_title(&page).unwrap(),
             "Ocean",
             "select-in-table template"
+        );
+    }
+
+    #[test]
+    fn round51_form_pointer_third_form_discriminative_cases() {
+        let real = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
+        ]));
+        let decoy = "<script id=\"valve-ssr-data\">{}</script>";
+        let ok_title =
+            |page: &str| parse_browse_page(page).map(|p| p.items[0].preview.title.clone());
+
+        // Slice-97 third-form leg (ordinary): F1 is popped by `</div>`
+        // (pointer stays set), F2's start is ignored but its `</form>`
+        // is processed in-body and CLEARS the pointer, so F3 is allowed
+        // and closes the p — the SPECIAL p no longer blocks the
+        // any-other `</span>` pop-through and the decoy is taken. If
+        // the ignored F2's `</form>` failed to clear (e.g. clearing
+        // required a form element on the stack), F3 would be ignored,
+        // the p would survive, and the decoy would stay inert.
+        let page = format!(
+            "<div><form></div><form></form><span><p><form></form><svg><g></span>{decoy}</g></svg>{real}"
+        );
+        assert!(
+            parse_browse_page(&page).is_err(),
+            "third form allowed after ignored second form's </form> clears"
+        );
+
+        // Foreign-segment twin: the same three-form sequence inside a
+        // foreignObject clears via the segment `</form>` arm.
+        let page = format!(
+            "<svg><foreignObject><div><form></div><form></form><span><p><form></form><svg><g></span>{decoy}</g></svg></foreignObject></svg>{real}"
+        );
+        assert!(
+            parse_browse_page(&page).is_err(),
+            "foreign third form allowed after ignored second form's </form> clears"
+        );
+
+        // Control: without F2's `</form>` (F2 start ignored, no clear),
+        // F3 is still vetoed and the decoy stays inert (real counts) —
+        // the round49 pointer-persistence leg with an extra ignored
+        // form start in between.
+        let page = format!(
+            "<div><form></div><form><span><p><form></form><svg><g></span>{decoy}</g></svg>{real}"
+        );
+        assert_eq!(
+            ok_title(&page).unwrap(),
+            "Ocean",
+            "no clear without </form>"
+        );
+
+        // In-column-group svg root: an `<svg>` start while a colgroup
+        // is the current node pops the colgroup (like `<b>`/text in
+        // the round49 leg), unblocking the any-other `</span>`
+        // pop-through of the inner svg — the decoy is then taken.
+        // Without the pop the SPECIAL colgroup stands above the span
+        // match and the decoy stays inert.
+        let page = format!(
+            "<table><svg><foreignObject><span><colgroup><svg><g></span>{decoy}</g></svg></foreignObject></svg>{real}"
+        );
+        assert!(
+            parse_browse_page(&page).is_err(),
+            "svg root pops current-node colgroup"
         );
     }
 

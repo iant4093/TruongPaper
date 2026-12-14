@@ -117,6 +117,22 @@ function rustTrim(value: string): string {
     .replace(new RegExp(`${RUST_TRIM_CLASS}+$`), '');
 }
 
+/** One guard segment normalized for marker comparison: percent-decode it
+ *  (so `%73haredfiles`, `file%64etails` and `%20`-padded spellings compare
+ *  equal to their plain markers), then Rust-trim and lowercase. A malformed
+ *  percent sequence degrades to a byte-wise `%XX` decode (ASCII markers
+ *  still match) instead of throwing out of the guard. */
+const normalizeGuardSegment = (seg: string): string => {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(seg);
+  } catch {
+    decoded = seg.replace(/%([0-9a-fA-F]{2})/g, (_m, hex: string) =>
+      String.fromCharCode(Number.parseInt(hex, 16)));
+  }
+  return rustTrim(decoded).toLowerCase();
+};
+
 /** URL-normalized form of a raw import-link path for the failed-workshop
  *  terminal guard below: backslash separators become `/` (as the URL
  *  parser does for special schemes), and dot segments (`.`/`..`, including
@@ -146,7 +162,10 @@ const normalizeGuardPath = (pathOnly: string): string => {
   }
   // Trailing separators (including ones that arrived as backslashes, which
   // the pre-normalization strip cannot see) never form the terminal segment.
-  return out.join('/').replace(/\/+$/, '');
+  // Rust-trim trailing whitespace BEFORE the slash strip: a whitespace-only
+  // final segment (`filedetails/ `, `filedetails/\u0085`) must not shield the
+  // trailing separator (or leave an empty terminal segment) in the guard.
+  return rustTrim(out.join('/')).replace(/\/+$/, '');
 };
 
 export function parseImportLink(raw: string): ImportTarget | null {
@@ -176,7 +195,10 @@ export function parseImportLink(raw: string): ImportTarget | null {
   // `filedetails`/`CommunityFilePage` segment would otherwise become a
   // bogus album slug. A trailing extra segment after the id still falls
   // through (backend-accepted album form).
-  const pathOnly = trimmed.split(/[?#]/)[0]?.replace(/\/+$/, '') ?? '';
+  // Rust-trim the query-cut path BEFORE stripping trailing slashes (same
+  // shield as in `normalizeGuardPath`): trailing whitespace after the last
+  // separator must not defeat the strip and hide the terminal segment.
+  const pathOnly = rustTrim(trimmed.split(/[?#]/)[0] ?? '').replace(/\/+$/, '');
   // The guard runs on the URL-NORMALIZED path (backslash separators and
   // dot segments resolved, see `normalizeGuardPath`): a failed-workshop
   // URL spelled `/sharedfiles/./filedetails`, `sharedfiles\filedetails`
@@ -184,20 +206,29 @@ export function parseImportLink(raw: string): ImportTarget | null {
   // on spelling alone and have its terminal segment become a bogus album.
   const guardPath = normalizeGuardPath(pathOnly);
   const guardSegments = guardPath.split('/');
-  // Guarded-segment read is Rust-trimmed first: a whitespace/NEL-padded
-  // terminal segment (`filedetails\u0085?…`) still compares equal instead
-  // of slipping past the guard on its padding.
-  const lastSeg = rustTrim(guardSegments[guardSegments.length - 1] ?? '').toLowerCase();
+  // Per-segment normalization (percent-decode + Rust-trim + lowercase): a
+  // whitespace/NEL-padded (`filedetails\u0085?…`) or percent-encoded
+  // (`%73haredfiles`, `file%64etails`, `%20`-padded) segment still compares
+  // equal to its marker instead of slipping past the guard on spelling
+  // alone. The terminal segment is the last NON-EMPTY normalized segment
+  // (a trailing whitespace-only segment never forms the terminal).
+  const normalizedGuardSegments = guardSegments.map(normalizeGuardSegment);
+  let lastSeg = '';
+  for (let i = normalizedGuardSegments.length - 1; i >= 0; i -= 1) {
+    if (normalizedGuardSegments[i]) { lastSeg = normalizedGuardSegments[i]; break; }
+  }
   // The terminal guard applies ONLY when the path otherwise looks like a
-  // workshop URL: it contains a `/sharedfiles/` path segment, or a
-  // `CommunityFilePage` segment precedes the terminal segment. A bare
-  // slug, or a host-root `/album/filedetails`, has no workshop marker and
-  // still resolves as an album via `parseAlbumSlug` below.
+  // workshop URL: it contains a `sharedfiles` path segment (anywhere,
+  // including at the path start), a `workshop` segment immediately before
+  // `filedetails`, or a `CommunityFilePage` segment precedes the terminal
+  // segment. A bare slug, or a host-root `/album/filedetails`, has no
+  // workshop marker and still resolves as an album via `parseAlbumSlug`
+  // below.
   const asciiLowerPath = guardPath.replace(/[A-Z]/g, (c) => c.toLowerCase());
-  const hasWorkshopPathMarker = asciiLowerPath.includes('/sharedfiles/')
-    || asciiLowerPath.includes('/workshop/filedetails')
-    || guardSegments.slice(0, -1).some((seg) => rustTrim(seg).toLowerCase() === 'communityfilepage')
-    || (asciiLowerPath.includes('steam:') && asciiLowerPath.includes('communityfilepage'))
+  const hasWorkshopPathMarker = normalizedGuardSegments.includes('sharedfiles')
+    || normalizedGuardSegments.some((seg, i) => seg === 'workshop' && normalizedGuardSegments[i + 1] === 'filedetails')
+    || normalizedGuardSegments.slice(0, -1).includes('communityfilepage')
+    || (asciiLowerPath.includes('steam:') && normalizedGuardSegments.includes('communityfilepage'))
     || (lastSeg === 'communityfilepage' && guardPath.includes('/') && !asciiLowerPath.includes('/album/'));
   if (hasWorkshopPathMarker && (lastSeg === 'filedetails' || lastSeg === 'communityfilepage')) return null;
 

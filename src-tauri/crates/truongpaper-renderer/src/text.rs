@@ -348,23 +348,29 @@ const MAX_MVAR_WORK: u64 = 4_194_304;
 /// per-subtable term from the cmap header's subtable count (the
 /// linear walk `glyph_id` pays, worst case on a miss).
 fn cmap_scan_cost(data: &[u8]) -> u64 {
+    cmap_scan_cost_at(data, 0)
+}
+
+/// [`cmap_scan_cost`] for the face at `face_index` in `data`'s face
+/// bases (a `.ttc`'s later face priced by ITS cmap, not the first
+/// face's — the first-face read undercharged a heavy later face and
+/// overcharged a light one).
+fn cmap_scan_cost_at(data: &[u8], face_index: usize) -> u64 {
     let mut subtables: u64 = 1;
-    for base in font_face_bases(data) {
-        let Some(num_tables) = sfnt_be_u16(data, base + 4) else {
-            continue;
-        };
-        for rec in 0..num_tables as usize {
-            let at = base + 12 + rec * 16;
-            if data.get(at..at + 4) == Some(b"cmap".as_slice()) {
-                // No break: ttf-parser's table lookup resolves a
-                // duplicated `cmap` record to the *last* record, so the
-                // cost tracks that subtable count, not the first.
-                if let Some(off) = sfnt_be_u32(data, at + 8).map(|o| o as usize) {
-                    subtables = u64::from(sfnt_be_u16(data, off + 2).unwrap_or(1)).max(1);
+    if let Some(base) = font_face_bases(data).into_iter().nth(face_index) {
+        if let Some(num_tables) = sfnt_be_u16(data, base + 4) {
+            for rec in 0..num_tables as usize {
+                let at = base + 12 + rec * 16;
+                if data.get(at..at + 4) == Some(b"cmap".as_slice()) {
+                    // No break: ttf-parser's table lookup resolves a
+                    // duplicated `cmap` record to the *last* record, so the
+                    // cost tracks that subtable count, not the first.
+                    if let Some(off) = sfnt_be_u32(data, at + 8).map(|o| o as usize) {
+                        subtables = u64::from(sfnt_be_u16(data, off + 2).unwrap_or(1)).max(1);
+                    }
                 }
             }
         }
-        break;
     }
     64 + subtables.saturating_mul(16)
 }
@@ -384,8 +390,48 @@ fn cmap_scan_cost(data: &[u8]) -> u64 {
 /// directory/range walk itself per glyph (previously uncharged:
 /// a crafted face with tens of thousands of `gvar` records paid the
 /// full walk per glyph against a flat charge).
+/// `gvar` ranges of ONE face (by index into [`font_face_bases`]):
+/// duplicate records kept in directory order (the caller keeps the
+/// last qualifying range, mirroring ttf-parser's last-record-wins).
+fn gvar_ranges_for_face_at(data: &[u8], face_index: usize) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let Some(base) = font_face_bases(data).into_iter().nth(face_index) else {
+        return ranges;
+    };
+    let Some(num_tables) = sfnt_be_u16(data, base + 4) else {
+        return ranges;
+    };
+    for rec in 0..num_tables as usize {
+        let at = base + 12 + rec * 16;
+        if data.get(at..at + 4) == Some(b"gvar".as_slice()) {
+            if let (Some(off), Some(len)) = (sfnt_be_u32(data, at + 8), sfnt_be_u32(data, at + 12))
+            {
+                let (off, len) = (off as usize, len as usize);
+                if off.checked_add(len).is_some_and(|e| e <= data.len()) {
+                    ranges.push((off, len));
+                }
+            }
+        }
+    }
+    ranges
+}
+
 fn glyph_delta_set_work(data: &[u8], glyph_id: u32) -> (u64, Option<(usize, usize)>, u64) {
-    let (ranges, dir_work) = gvar_table_ranges_with_work(data);
+    glyph_delta_set_work_at(data, 0, glyph_id)
+}
+
+/// [`glyph_delta_set_work`] scoped to one face's `gvar` ranges: a
+/// `.ttc`'s later face must not charge (or be charged for) another
+/// face's delta sets — the whole-collection scan kept the LAST
+/// qualifying range across every face, so a tuple-free loaded face
+/// inherited a sibling face's regions×axes work for the same glyph.
+fn glyph_delta_set_work_at(
+    data: &[u8],
+    face_index: usize,
+    glyph_id: u32,
+) -> (u64, Option<(usize, usize)>, u64) {
+    let (_, dir_work) = gvar_table_ranges_with_work(data);
+    let ranges = gvar_ranges_for_face_at(data, face_index);
     let mut result: (u64, Option<(usize, usize)>) = (0, None);
     for &(off, len) in ranges.iter() {
         let Some(gvar) = data.get(off..off + len) else {
@@ -427,7 +473,13 @@ fn glyph_delta_set_work(data: &[u8], glyph_id: u32) -> (u64, Option<(usize, usiz
 /// value when the mvar delta evaluation is gated over budget. `None`
 /// when the table is absent/malformed.
 fn raw_hhea_metric(data: &[u8], kind: usize) -> Option<f32> {
-    let base = *font_face_bases(data).first()?;
+    raw_hhea_metric_at(data, 0, kind)
+}
+
+/// [`raw_hhea_metric`] for the face at `face_index`: a fallback face
+/// of a `.ttc` fails soft to ITS hhea, not the collection's first.
+fn raw_hhea_metric_at(data: &[u8], face_index: usize, kind: usize) -> Option<f32> {
+    let base = font_face_bases(data).into_iter().nth(face_index)?;
     let num_tables = sfnt_be_u16(data, base + 4)? as usize;
     let mut hhea_off = None;
     for rec in 0..num_tables {
@@ -444,7 +496,11 @@ fn raw_hhea_metric(data: &[u8], kind: usize) -> Option<f32> {
 /// Unscaled height (`ascender - descender`) from the raw `hhea`
 /// table, no `mvar` delta (see [`raw_hhea_metric`]).
 fn raw_hhea_height(data: &[u8]) -> Option<f32> {
-    Some(raw_hhea_metric(data, 0)? - raw_hhea_metric(data, 1)?)
+    raw_hhea_height_at(data, 0)
+}
+
+fn raw_hhea_height_at(data: &[u8], face_index: usize) -> Option<f32> {
+    Some(raw_hhea_metric_at(data, face_index, 0)? - raw_hhea_metric_at(data, face_index, 1)?)
 }
 
 /// Estimated `mvar` delta-evaluation work for the `[hasc, hdsc, hlgp]`
@@ -458,8 +514,14 @@ fn raw_hhea_height(data: &[u8]) -> Option<f32> {
 /// no delta evaluation. All offsets are bounds-checked through
 /// `sfnt_be_u16/u32`.
 fn mvar_tag_works(data: &[u8]) -> [u64; 3] {
+    mvar_tag_works_at(data, 0)
+}
+
+/// [`mvar_tag_works`] for the face at `face_index` (its own `MVAR`/
+/// `fvar` records, not the collection's first face).
+fn mvar_tag_works_at(data: &[u8], face_index: usize) -> [u64; 3] {
     const FLAT: u64 = 64;
-    let Some(&base) = font_face_bases(data).first() else {
+    let Some(base) = font_face_bases(data).into_iter().nth(face_index) else {
         return [FLAT; 3];
     };
     let Some(num_tables) = sfnt_be_u16(data, base + 4).map(|v| v as usize) else {
@@ -625,24 +687,27 @@ fn mvar_tag_works(data: &[u8]) -> [u64; 3] {
 /// `sfnt_be_u16/u32` (`None` breaks the walk), so a crafted directory
 /// cannot inflate the count past what the buffer can describe.
 fn kern_subtable_count(data: &[u8]) -> u64 {
+    kern_subtable_count_at(data, 0)
+}
+
+/// [`kern_subtable_count`] for the face at `face_index`.
+fn kern_subtable_count_at(data: &[u8], face_index: usize) -> u64 {
     let mut total: u64 = 0;
-    for base in font_face_bases(data) {
-        let Some(num_tables) = sfnt_be_u16(data, base + 4) else {
-            continue;
-        };
-        // Last record wins per tag, mirroring ttf-parser's table lookup.
-        let mut kern_off = None;
-        for rec in 0..num_tables as usize {
-            let at = base + 12 + rec * 16;
-            if data.get(at..at + 4) == Some(b"kern") {
-                kern_off = sfnt_be_u32(data, at + 8).map(|o| o as usize);
+    if let Some(base) = font_face_bases(data).into_iter().nth(face_index) {
+        if let Some(num_tables) = sfnt_be_u16(data, base + 4) {
+            // Last record wins per tag, mirroring ttf-parser's table lookup.
+            let mut kern_off = None;
+            for rec in 0..num_tables as usize {
+                let at = base + 12 + rec * 16;
+                if data.get(at..at + 4) == Some(b"kern") {
+                    kern_off = sfnt_be_u32(data, at + 8).map(|o| o as usize);
+                }
+            }
+            if let Some(off) = kern_off {
+                // kern header: version u16, nTables u16.
+                total = total.saturating_add(u64::from(sfnt_be_u16(data, off + 2).unwrap_or(0)));
             }
         }
-        if let Some(off) = kern_off {
-            // kern header: version u16, nTables u16.
-            total = total.saturating_add(u64::from(sfnt_be_u16(data, off + 2).unwrap_or(0)));
-        }
-        break;
     }
     total
 }
@@ -907,11 +972,12 @@ impl<'a> FontMetrics<'a> {
         if let Some(&f) = self.fallback_h_scale_cache.borrow().get(&key) {
             return f;
         }
-        let works = mvar_tag_works(data);
+        let face_index = fallback_face_index(fb);
+        let works = mvar_tag_works_at(data, face_index);
         let work = works[0].saturating_add(works[1]);
         self.charge_scan(work);
         let height = if work > MAX_MVAR_WORK || self.scan_exhausted() {
-            raw_hhea_height(data).unwrap_or(0.0)
+            raw_hhea_height_at(data, face_index).unwrap_or(0.0)
         } else {
             fb.height_unscaled()
         };
@@ -940,7 +1006,7 @@ impl<'a> FontMetrics<'a> {
         if let Some(&s) = self.fallback_px_scale_cache.borrow().get(&key) {
             return s;
         }
-        let s = text_px_scale(fb, pointsize);
+        let s = text_px_scale_at(fb, pointsize, fallback_face_index(fb));
         cache_insert_bounded(&mut self.fallback_px_scale_cache.borrow_mut(), key, s);
         s
     }
@@ -1040,13 +1106,13 @@ impl<'a> FontMetrics<'a> {
     /// nothing: the caller re-checks `scan_exhausted` and fails soft
     /// to the nominal advance instead of paying the evaluation past
     /// the cap.
-    fn charge_delta_set_work<F: Font>(&self, font: &F, glyph_id: u32) {
+    fn charge_delta_set_work<F: Font>(&self, font: &F, glyph_id: u32, face_index: usize) {
         let data = font.font_data();
         if data.is_empty() {
             self.charge_scan(64);
             return;
         }
-        let (work, set_id, ranges_scanned) = glyph_delta_set_work(data, glyph_id);
+        let (work, set_id, ranges_scanned) = glyph_delta_set_work_at(data, face_index, glyph_id);
         // The range walk itself (one directory record + header parse
         // per `gvar` range) is charged per glyph at 16/record (the
         // `kern` subtable unit) on top of the evaluated work — a
@@ -1120,6 +1186,12 @@ impl<'a> FontMetrics<'a> {
 
 /// `ab_glyph` scale (ascent-to-descent height in units) for `pointsize`.
 pub fn text_px_scale<F: Font>(font: &F, pointsize: f32) -> f32 {
+    text_px_scale_at(font, pointsize, 0)
+}
+
+/// [`text_px_scale`] for the face at `face_index` in the font's
+/// collection (fallback faces of a `.ttc` gate on THEIR mvar/hhea).
+pub fn text_px_scale_at<F: Font>(font: &F, pointsize: f32, face_index: usize) -> f32 {
     let pointsize = if pointsize.is_finite() && pointsize > 0.0 {
         pointsize
     } else {
@@ -1132,7 +1204,7 @@ pub fn text_px_scale<F: Font>(font: &F, pointsize: f32) -> f32 {
     // `FontMetrics` charges the in-budget evaluation once per
     // instance (see `charge_height_mvar`).
     let height_work = {
-        let works = mvar_tag_works(font.font_data());
+        let works = mvar_tag_works_at(font.font_data(), face_index);
         works[0].saturating_add(works[1])
     };
     let ratio = font
@@ -1140,7 +1212,7 @@ pub fn text_px_scale<F: Font>(font: &F, pointsize: f32) -> f32 {
         .filter(|u| *u > 0.0)
         .map(|u| {
             let height = if height_work > MAX_MVAR_WORK {
-                raw_hhea_height(font.font_data()).unwrap_or(0.0)
+                raw_hhea_height_at(font.font_data(), face_index).unwrap_or(0.0)
             } else {
                 font.height_unscaled()
             };
@@ -2043,7 +2115,7 @@ impl TextMetrics for FontMetrics<'_> {
                 // a variable font (regions × axes, cached per delta
                 // set) instead of a flat 64; past the cap, fail soft
                 // to the nominal advance rather than evaluating it.
-                self.charge_delta_set_work(fb, u32::from(fb_id.0));
+                self.charge_delta_set_work(fb, u32::from(fb_id.0), fallback_face_index(fb));
                 if self.scan_exhausted() {
                     fscale.x
                 } else {
@@ -2055,7 +2127,7 @@ impl TextMetrics for FontMetrics<'_> {
         } else if self.gvar_over_budget_charged(self.font, u32::from(gid.0)) {
             self.scale.x
         } else {
-            self.charge_delta_set_work(self.font, u32::from(gid.0));
+            self.charge_delta_set_work(self.font, u32::from(gid.0), 0);
             if self.scan_exhausted() {
                 self.scale.x
             } else {
@@ -2379,9 +2451,13 @@ pub fn rasterize(
                 if raster_budget == 0 {
                     continue;
                 }
-                if let Some(outlined) =
-                    cached_outline_glyph(fb, glyph, &mut outline_cache, &mut raster_budget)
-                {
+                if let Some(outlined) = cached_outline_glyph(
+                    fb,
+                    glyph,
+                    &mut outline_cache,
+                    &mut raster_budget,
+                    fallback_face_index(fb),
+                ) {
                     blit(
                         &mut bitmap,
                         &outlined.outlined,
@@ -2423,7 +2499,7 @@ pub fn rasterize(
                 continue;
             }
             let Some(outlined) =
-                cached_outline_glyph(font, glyph, &mut outline_cache, &mut raster_budget)
+                cached_outline_glyph(font, glyph, &mut outline_cache, &mut raster_budget, 0)
             else {
                 continue;
             };
@@ -5304,6 +5380,7 @@ fn cached_outline_glyph<F: Font>(
     glyph: ab_glyph::Glyph,
     cache: &mut OutlineCache,
     budget: &mut u64,
+    face_index: usize,
 ) -> Option<Rc<CachedOutline>> {
     let key: OutlineCacheKey = (
         font as *const F as usize,
@@ -5412,11 +5489,11 @@ fn cached_outline_glyph<F: Font>(
             Some(&f) => f,
             None => {
                 let data = font.font_data();
-                let works = mvar_tag_works(data);
+                let works = mvar_tag_works_at(data, face_index);
                 let work = works[0].saturating_add(works[1]);
                 *budget = budget.saturating_sub(work);
                 let height = if work > MAX_MVAR_WORK {
-                    raw_hhea_height(data).unwrap_or(0.0)
+                    raw_hhea_height_at(data, face_index).unwrap_or(0.0)
                 } else {
                     font.height_unscaled()
                 };
@@ -5569,6 +5646,24 @@ fn cjk_fallback_fonts(idx: usize) -> &'static [FontRef<'static>] {
         }),
         None => &[],
     }
+}
+
+/// Face index of a fallback `FontRef` within its collection: the
+/// static faces slice holds the faces in `try_from_slice_and_index`
+/// order (sequential from 0, stopping at the first failure), so the
+/// slice position IS the face index `font_face_bases` enumerates.
+/// `ab_glyph` exposes no index accessor; pointer identity against
+/// the shared static slices is the threading available. Unknown
+/// faces (not from the fallback statics) read as face 0.
+fn fallback_face_index(fb: &FontRef<'static>) -> usize {
+    for i in 0..CJK_FALLBACK_FONTS.len() {
+        for (pos, face) in cjk_fallback_fonts(i).iter().enumerate() {
+            if std::ptr::eq(face, fb) {
+                return pos;
+            }
+        }
+    }
+    0
 }
 
 /// True for characters worth a fallback lookup (not whitespace, controls or ASCII).
@@ -6104,12 +6199,12 @@ mod tests {
             .with_scale_and_position(scale, point(0.0, 0.0));
         let mut cache = OutlineCache::default();
         let mut budget: u64 = 1_000_000;
-        let first = cached_outline_glyph(&font, glyph.clone(), &mut cache, &mut budget);
+        let first = cached_outline_glyph(&font, glyph.clone(), &mut cache, &mut budget, 0);
         assert!(first.is_some());
         let after_first = budget;
         assert!(after_first < 1_000_000, "parse must drain the budget");
         // Cache hit: no further parse charge.
-        let second = cached_outline_glyph(&font, glyph, &mut cache, &mut budget);
+        let second = cached_outline_glyph(&font, glyph, &mut cache, &mut budget, 0);
         assert!(second.is_some());
         assert_eq!(budget, after_first);
     }
@@ -6895,12 +6990,12 @@ mod tests {
         glyph.id = ab_glyph::GlyphId(0xFFFF);
         let mut cache = OutlineCache::default();
         let mut budget: u64 = 1_000_000;
-        let first = cached_outline_glyph(&font, glyph.clone(), &mut cache, &mut budget);
+        let first = cached_outline_glyph(&font, glyph.clone(), &mut cache, &mut budget, 0);
         assert!(first.is_none());
         let after_first = budget;
         assert!(after_first < 1_000_000, "rejection must drain the budget");
         // Negative-cache hit: no second parse charge.
-        let second = cached_outline_glyph(&font, glyph, &mut cache, &mut budget);
+        let second = cached_outline_glyph(&font, glyph, &mut cache, &mut budget, 0);
         assert!(second.is_none());
         assert_eq!(budget, after_first);
     }
@@ -7340,13 +7435,13 @@ mod tests {
             (false, 12_345),
         );
         let mut budget: u64 = 1_000_000;
-        assert!(cached_outline_glyph(&font, glyph.clone(), &mut cache, &mut budget).is_some());
+        assert!(cached_outline_glyph(&font, glyph.clone(), &mut cache, &mut budget, 0).is_some());
         assert!(
             budget <= 1_000_000 - 12_345,
             "expansion work not charged: {budget}"
         );
         let after_first = budget;
-        assert!(cached_outline_glyph(&font, glyph, &mut cache, &mut budget).is_some());
+        assert!(cached_outline_glyph(&font, glyph, &mut cache, &mut budget, 0).is_some());
         assert_eq!(budget, after_first);
     }
 

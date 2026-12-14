@@ -1306,12 +1306,13 @@ describe('createMockBackend (browser preview)', () => {
     }
   });
 
-  it('settings_update renderGpu sanitizer: keywords match EXACTLY (padded/cased reset to auto) and adapter names cap at 200 RAW chars', () => {
-    // Backend `GpuPreference::is_valid_setting` (gpu_select.rs): the keywords
-    // match byte-exactly with NO trim (' auto ', 'Auto', 'integrated ' are
-    // invalid and reset to 'auto'), and an `adapter:` name is valid iff its
-    // Rust-trim is non-empty and its RAW char count (padding included) is
-    // <= 200. A valid value is stored verbatim; only invalid ones reset.
+  it('settings_update renderGpu sanitizer: keywords trim then match EXACTLY (cased resets to auto) and adapter names cap at 200 TRIMMED chars', () => {
+    // Backend `sanitize_settings` (state.rs) Rust-trims enum strings before
+    // matching and persists the trimmed canonical spelling: padded keywords
+    // (' auto ', 'integrated ') canonicalize to the trimmed keyword, while
+    // cased variants ('AUTO', 'Auto') are invalid and reset to 'auto'. An
+    // `adapter:` name is valid iff its Rust-trim is non-empty and its
+    // TRIMMED char count is <= 200; the trimmed spelling is persisted.
     const backend = createMockBackend(() => {}, () => {});
     const get = () => (backend.handle('settings_get') as { renderGpu: string }).renderGpu;
     const update = (renderGpu: string) => backend.handle('settings_update', { settings: { renderGpu } });
@@ -1319,9 +1320,13 @@ describe('createMockBackend (browser preview)', () => {
     // padded keyword stored verbatim would read ' auto ', not 'auto').
     update('dedicated');
     expect(get()).toBe('dedicated');
-    for (const padded of [' auto ', 'auto ', ' auto', 'AUTO', 'Auto', 'integrated ', ' INTEGRATED', 'dedicated\t']) {
+    for (const [padded, expected] of [
+      [' auto ', 'auto'], ['auto ', 'auto'], [' auto', 'auto'],
+      ['AUTO', 'auto'], ['Auto', 'auto'],
+      ['integrated ', 'integrated'], [' INTEGRATED', 'auto'], ['dedicated\t', 'dedicated'],
+    ] as const) {
       update(padded);
-      expect(get(), JSON.stringify(padded)).toBe('auto');
+      expect(get(), JSON.stringify(padded)).toBe(expected);
       update('dedicated');
     }
     // Exact keywords pass through unchanged.
@@ -1329,19 +1334,18 @@ describe('createMockBackend (browser preview)', () => {
       update(keyword);
       expect(get(), keyword).toBe(keyword);
     }
-    // Adapter names: 200 raw chars pass verbatim (padding included in the
-    // count), 201 raw chars reset to auto — even when the TRIMMED name would
-    // be exactly 200 (the cap counts raw chars, not the trimmed name).
+    // Adapter names: the cap counts TRIMMED chars and the trimmed spelling
+    // persists: 200 trimmed chars pass (padding dropped), 201 trimmed reset.
     const at200 = `adapter:${'x'.repeat(200)}`;
     update(at200);
     expect(get()).toBe(at200);
     update(`adapter:${'x'.repeat(201)}`);
     expect(get()).toBe('auto');
     update(`adapter:${'x'.repeat(200)} `);
-    expect(get()).toBe('auto');
+    expect(get()).toBe(at200);
     const padded200 = `adapter:${' '}${'y'.repeat(199)}`;
     update(padded200);
-    expect(get()).toBe(padded200);
+    expect(get()).toBe(`adapter:${'y'.repeat(199)}`);
     // Empty / whitespace-only adapter names are invalid (trimmed-empty).
     for (const bad of ['adapter:', 'adapter:   ', 'adapter:\t ']) {
       update(bad);
@@ -5423,7 +5427,7 @@ describe('round-50 #91 mockTauri legs', () => {
     }
     // search: string, ≤200 CODE POINTS (astral counts once), no controls.
     const sparseSearch = '𝄞'.repeat(201);
-    for (const search of [42, null, 'x'.repeat(201), sparseSearch, 'a\nb', 'a b', 'ab']) {
+    for (const search of [42, null, 'x'.repeat(201), sparseSearch, 'a\nb', 'a\u0000b', 'a\u007fb']) {
       expect(() => browse({ ...base, search }), `search bad=${String(search).slice(0, 12)}`).toThrow('Search is too long or contains control characters');
     }
     expect(() => browse({ ...base, search: '𝄞'.repeat(200) })).not.toThrow();
@@ -5602,5 +5606,278 @@ describe('round-50 #91 mockTauri legs', () => {
     }) as { items: Array<{ title: string }> };
     expect(browsed.items.map((i) => i.title)).toEqual(['Quiet mountain lake']);
     expect(tagReads['0']).toBe(1);
+  });
+});
+
+describe('round-51 #91 mockTauri legs', () => {
+  const NEON51 = 'workshop:2841928371';
+  const ADJ51 = { volume: 0.2, muted: false, audioSensitivity: 1, playbackSpeed: 1, fitMode: 'fill', zoom: 1, offsetX: 0, offsetY: 0, brightness: 0, contrast: 1, saturation: 1, hueShift: 0 };
+  const libraryRow51 = (backend: ReturnType<typeof createMockBackend>, id: string) =>
+    (backend.handle('library_list_wallpapers') as Array<{ wallpaperId: string; userProperties: Record<string, unknown>; adjustments: Record<string, unknown> }>)
+      .find((w) => w.wallpaperId === id);
+
+  it('canonical numeric TWIN resolver: zero-padded / bare / upper-prefix spellings all resolve to the stored NEON row (property + adjustments land on it, preset save returns the canonical id); a different numeric id still misses', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    expect(backend.handle('monitor_update_property', { wallpaperId: 'workshop:02841928371', propKey: 'twin51_a', propValue: 'padded-prefix' })).toBeNull();
+    expect(libraryRow51(backend, NEON51)?.userProperties.twin51_a).toBe('padded-prefix');
+    expect(backend.handle('monitor_update_adjustments', { wallpaperId: '02841928371', adjustments: { ...ADJ51, volume: 0.45 } })).toBeNull();
+    expect(libraryRow51(backend, NEON51)?.adjustments.volume).toBeCloseTo(0.45);
+    expect(backend.handle('monitor_update_property', { wallpaperId: '2841928371', propKey: 'twin51_b', propValue: 7 })).toBeNull();
+    expect(libraryRow51(backend, NEON51)?.userProperties.twin51_b).toBe(7);
+    const saved = backend.handle('wallpaper_save_preset', { wallpaperId: 'WORKSHOP:02841928371', presetName: 'Twin51' }) as { wallpaperId: string };
+    expect(saved.wallpaperId).toBe(NEON51);
+    // A DIFFERENT numeric id (…372) is not a twin: throws, row untouched.
+    expect(() => backend.handle('monitor_update_property', { wallpaperId: 'workshop:02841928372', propKey: 'twin51_a', propValue: 'nope' }))
+      .toThrow(/not in the library/);
+    expect(libraryRow51(backend, NEON51)?.userProperties.twin51_a).toBe('padded-prefix');
+    expect(() => backend.handle('monitor_update_adjustments', { wallpaperId: '2841928372', adjustments: { ...ADJ51, volume: 0.99 } }))
+      .toThrow(/not in the library/);
+    expect(libraryRow51(backend, NEON51)?.adjustments.volume).toBeCloseTo(0.45);
+  });
+
+  it('canonical numeric TWIN playable: a playlist whose FIRST workshop item is an unresolvable padded id skips to the zero-padded NEON item (playable via the canonical resolver) and lands the canonical id', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    backend.handle('playlist_save', {
+      playlist: {
+        playlistId: 'pl-twin51', name: 'Twin51', mode: 'mixed', intervalSeconds: 60,
+        items: [
+          { kind: 'workshop', wallpaperId: 'workshop:0999999999' },
+          { kind: 'workshop', wallpaperId: 'workshop:02841928371' },
+        ],
+      },
+    });
+    expect(backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'playlist', playlistId: 'pl-twin51' } })).toBeNull();
+    const d1 = (backend.handle('monitors_list') as Array<{ monitorId: string; activeSource: unknown; activeWallpaperId: string | null }>)
+      .find((m) => m.monitorId === 'DISPLAY-1')!;
+    expect(d1.activeSource).toEqual({ kind: 'playlist', playlistId: 'pl-twin51' });
+    expect(d1.activeWallpaperId).toBe(NEON51);
+  });
+
+  it('canonical numeric TWIN delete-scrub: deleting by the zero-padded spelling removes the row + presets, scrubs the padded-spelling playlist item (playlist survives on its photo draw and its display advances), and falls the direct display back to Photos; a wrong-twin delete first throws with everything intact', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    backend.handle('playlist_save', {
+      playlist: {
+        playlistId: 'pl-del51', name: 'Del51', mode: 'mixed', intervalSeconds: 60,
+        items: [
+          { kind: 'workshop', wallpaperId: 'workshop:02841928371' },
+          { kind: 'photo_api_draw' },
+        ],
+      },
+    });
+    backend.handle('wallpaper_save_preset', { wallpaperId: NEON51, presetName: 'Del51' });
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'workshop', wallpaperId: NEON51 } });
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-2', source: { kind: 'playlist', playlistId: 'pl-del51' } });
+    const monitorsOf = () => backend.handle('monitors_list') as Array<{ monitorId: string; activeSource: { kind: string; playlistId?: string }; activeWallpaperId: string | null }>;
+    expect(monitorsOf().find((m) => m.monitorId === 'DISPLAY-2')?.activeWallpaperId).toBe(NEON51);
+    // Wrong twin first: throws, nothing changes.
+    expect(() => backend.handle('library_delete_wallpaper', { wallpaperId: 'workshop:02841928372' })).toThrow(/not in the library/);
+    expect(libraryRow51(backend, NEON51)).toBeTruthy();
+    expect((backend.handle('playlist_list') as Array<{ playlistId: string; items: unknown[] }>).find((p) => p.playlistId === 'pl-del51')?.items).toHaveLength(2);
+    // The padded delete lands on the canonical row and scrubs by equivalence.
+    expect(backend.handle('library_delete_wallpaper', { wallpaperId: 'workshop:02841928371' })).toBeNull();
+    expect(libraryRow51(backend, NEON51)).toBeUndefined();
+    expect((backend.handle('wallpaper_list_presets') as Record<string, unknown[]>)[NEON51]).toBeUndefined();
+    expect((backend.handle('playlist_list') as Array<{ playlistId: string; items: unknown[] }>).find((p) => p.playlistId === 'pl-del51')?.items)
+      .toEqual([{ kind: 'photo_api_draw' }]);
+    const d1 = monitorsOf().find((m) => m.monitorId === 'DISPLAY-1')!;
+    expect(d1.activeSource).toEqual({ kind: 'photo_api' });
+    expect(d1.activeWallpaperId).toBeNull();
+    const d2 = monitorsOf().find((m) => m.monitorId === 'DISPLAY-2')!;
+    expect(d2.activeSource).toEqual({ kind: 'playlist', playlistId: 'pl-del51' });
+    expect(d2.activeWallpaperId).toBeNull();
+    const status = backend.handle('photo_get_status') as { currentPhotoByMonitor: Record<string, { id: string } | null> };
+    expect(status.currentPhotoByMonitor['DISPLAY-2']?.id).toBeTruthy();
+  });
+
+  it('photo_apply_favorite REFUSALS: unknown favorite (no state change, no events), blank monitor beats unknown (validate first), pinned web/video target refuses (lookup precedes pinned), already-showing-elsewhere refuses naming the holder, and a format-valid UNCONNECTED monitor ACCEPTS (assignment persisted, no monitor row invented)', () => {
+    const statusOf = (backend: ReturnType<typeof createMockBackend>) => backend.handle('photo_get_status') as {
+      currentPhotoByMonitor: Record<string, { id: string } | null>;
+      favoritePhotos: Array<{ id: string }>;
+    };
+    const monitorsOf = (backend: ReturnType<typeof createMockBackend>) => backend.handle('monitors_list');
+    // Unknown + blank-monitor precedence, on a fresh backend.
+    {
+      const events: Array<[string, unknown]> = [];
+      const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+      const beforeStatus = structuredClone(statusOf(backend));
+      const beforeMonitors = structuredClone(monitorsOf(backend));
+      expect(() => backend.handle('photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId: 'demo-photo-9999' }))
+        .toThrow('This favorite is no longer available on disk');
+      expect(statusOf(backend)).toEqual(beforeStatus);
+      expect(monitorsOf(backend)).toEqual(beforeMonitors);
+      expect(events).toEqual([]);
+      // Blank monitor id is validated BEFORE the favorite lookup.
+      expect(() => backend.handle('photo_apply_favorite', { monitorId: '   ', photoId: 'demo-photo-9999' }))
+        .toThrow('Invalid monitor id');
+      expect(events).toEqual([]);
+    }
+    // Pinned target: DISPLAY-1 showing the seeded VIDEO wallpaper.
+    {
+      const events: Array<[string, unknown]> = [];
+      const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+      const favoriteId = statusOf(backend).favoritePhotos[0].id;
+      backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'workshop', wallpaperId: 'workshop:1966389027' } });
+      const currentBefore = structuredClone(statusOf(backend).currentPhotoByMonitor['DISPLAY-1']);
+      const changedBefore = events.filter(([e]) => e === 'wallpaper://changed').length;
+      expect(() => backend.handle('photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId: favoriteId }))
+        .toThrow(/Display DISPLAY-1 is showing a Web, video or application wallpaper/);
+      expect(statusOf(backend).currentPhotoByMonitor['DISPLAY-1']).toEqual(currentBefore);
+      expect(events.filter(([e]) => e === 'wallpaper://changed')).toHaveLength(changedBefore);
+      // Unknown favorite on the pinned target: the lookup error wins.
+      expect(() => backend.handle('photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId: 'demo-photo-9999' }))
+        .toThrow('This favorite is no longer available on disk');
+      // Web pinned twin.
+      const web = createMockBackend(() => {}, () => {});
+      const webFav = statusOf(web).favoritePhotos[0].id;
+      web.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'workshop', wallpaperId: 'workshop:2504133121' } });
+      expect(() => web.handle('photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId: webFav }))
+        .toThrow(/Display DISPLAY-1 is showing a Web, video or application wallpaper/);
+    }
+    // Already showing elsewhere + unconnected accept.
+    {
+      const events: Array<[string, unknown]> = [];
+      const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+      const favoriteId = statusOf(backend).favoritePhotos[0].id;
+      expect(backend.handle('photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId: favoriteId })).toBeNull();
+      expect(statusOf(backend).currentPhotoByMonitor['DISPLAY-1']?.id).toBe(favoriteId);
+      const d2Before = structuredClone(statusOf(backend).currentPhotoByMonitor['DISPLAY-2'] ?? null);
+      expect(() => backend.handle('photo_apply_favorite', { monitorId: 'DISPLAY-2', photoId: favoriteId }))
+        .toThrow('This favorite is already showing on another display (DISPLAY-1)');
+      expect(statusOf(backend).currentPhotoByMonitor['DISPLAY-2'] ?? null).toEqual(d2Before);
+      expect(statusOf(backend).currentPhotoByMonitor['DISPLAY-1']?.id).toBe(favoriteId);
+      // Pool it (rotate D1 away), then an unconnected monitor accepts.
+      backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' });
+      expect(Object.values(statusOf(backend).currentPhotoByMonitor).some((p) => p?.id === favoriteId)).toBe(false);
+      expect(backend.handle('photo_apply_favorite', { monitorId: 'DISPLAY-99', photoId: favoriteId })).toBeNull();
+      expect(statusOf(backend).currentPhotoByMonitor['DISPLAY-99']?.id).toBe(favoriteId);
+      const changed99 = events.filter(([e]) => e === 'wallpaper://changed')
+        .map(([, p]) => p as { monitorId: string })
+        .filter((p) => p.monitorId === 'DISPLAY-99');
+      expect(changed99).toHaveLength(1);
+      expect((monitorsOf(backend) as Array<{ monitorId: string }>).some((m) => m.monitorId === 'DISPLAY-99')).toBe(false);
+    }
+  });
+
+  it('playlist_save COMBINED-INVALID precedence: seq arity → name/id TYPE → mode → interval → transition (serde, whole-struct) → name/id LENGTH → items array → items count → per-item (index order) → empty → mode-allowed (body); nothing is ever stored on a refusal', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const base = { playlistId: 'pl-x51', name: 'X51', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] };
+    backend.handle('playlist_save', { playlist: { ...base, playlistId: 'pl-base51' } });
+    const storedIds = () => (backend.handle('playlist_list') as Array<{ playlistId: string }>).map((p) => p.playlistId);
+    expect(storedIds()).toEqual(['demo-playlist-1', 'pl-base51']);
+    const allBad = { mode: 'bogus', intervalSeconds: -1, transition: { type: 42, durationSeconds: 'x' } };
+    // Correct precedence (serde whole-struct deserialization BEFORE the
+    // db::save_playlist body checks): seq arity → name TYPE → id TYPE →
+    // mode → interval → transition → name LENGTH → id length → items
+    // array → items count → per-item (index order) → empty → allowed.
+    const cases: Array<{ label: string; playlist: unknown; expected: string }> = [
+      { label: 'seq arity beats every field', playlist: ['pl-x51', 42, 'bogus', -1, 'nope', {}, 'extra'], expected: 'Playlist must have at most 6 fields' },
+      { label: 'name type beats id type and every serde field after it', playlist: { ...base, name: 42, playlistId: 42, items: 'nope', ...allBad }, expected: 'Playlist name must be a string' },
+      { label: 'id type beats mode/interval/transition (and the later name-length body check)', playlist: { ...base, name: '   ', playlistId: 42, items: 'nope', ...allBad }, expected: 'Playlist id must be a string' },
+      { label: 'mode (serde) beats name length (body)', playlist: { ...base, name: '   ', mode: 'bogus', intervalSeconds: -1 }, expected: 'Unknown playlist mode: bogus' },
+      { label: 'transition (serde) beats name length (body)', playlist: { ...base, name: '   ', transition: { type: 42, durationSeconds: 'x' } }, expected: 'Playlist transition type must be a string' },
+      { label: 'name length (body) beats id length and items array', playlist: { ...base, name: '   ', playlistId: 'x'.repeat(513), items: 'nope' }, expected: 'Playlist name must be 1-128 characters' },
+      { label: 'id length (body) beats items array', playlist: { ...base, playlistId: 'x'.repeat(513), items: 'nope' }, expected: 'Playlist id is too long' },
+      { label: 'mode (serde) beats items array and id length', playlist: { ...base, playlistId: 'x'.repeat(513), items: 'nope', mode: 'bogus' }, expected: 'Unknown playlist mode: bogus' },
+      { label: 'items array beats per-item/empty (all body, valid serde)', playlist: { ...base, items: 'nope' }, expected: 'Playlist items must be an array' },
+      { label: 'mode (serde) beats items count', playlist: { ...base, items: Array.from({ length: 1001 }, () => ({ kind: 'bogus' })), mode: 'bogus' }, expected: 'Unknown playlist mode: bogus' },
+      { label: 'items count beats per-item kinds', playlist: { ...base, items: Array.from({ length: 1001 }, () => ({ kind: 'bogus' })) }, expected: 'Playlist has too many items (1001 > 1000)' },
+      { label: 'transition (serde) beats per-item errors', playlist: { ...base, items: [{ kind: 'workshop' }], transition: { type: 42, durationSeconds: 'x' } }, expected: 'Playlist transition type must be a string' },
+      { label: 'per-item index order: item0 bogus kind beats item1 missing id', playlist: { ...base, items: [{ kind: 'bogus' }, { kind: 'workshop' }] }, expected: 'Unknown playlist item kind: bogus' },
+      { label: 'per-item missing-id error (valid serde elsewhere)', playlist: { ...base, items: [{ kind: 'photo_api_draw' }, { kind: 'workshop' }] }, expected: 'Playlist Workshop items need a wallpaper id' },
+      { label: 'mode beats interval and transition', playlist: { ...base, ...allBad }, expected: 'Unknown playlist mode: bogus' },
+      { label: 'interval beats transition', playlist: { ...base, intervalSeconds: -1, transition: { type: 42, durationSeconds: 'x' } }, expected: 'Playlist intervalSeconds must be a non-negative integer' },
+      { label: 'transition type beats duration and the empty body check', playlist: { ...base, items: [], transition: { type: 42, durationSeconds: 'x' } }, expected: 'Playlist transition type must be a string' },
+      { label: 'transition missing duration beats the empty body check', playlist: { ...base, items: [], transition: { type: 'crossfade' } }, expected: 'Playlist transition durationSeconds must be a number' },
+      { label: 'transition NaN duration beats the empty body check', playlist: { ...base, items: [], transition: { type: 'crossfade', durationSeconds: Number.NaN } }, expected: 'Playlist transition durationSeconds must be a number' },
+      { label: 'empty items beats mode-allowed', playlist: { ...base, items: [], mode: 'workshop_only' }, expected: 'Playlist must contain at least one item' },
+      { label: 'mode-allowed is last (valid transition present)', playlist: { ...base, mode: 'photos_only', items: [{ kind: 'workshop', wallpaperId: NEON51 }], transition: { type: 'crossfade', durationSeconds: 1.5 } }, expected: 'Playlist has no items its mode allows' },
+    ];
+    for (const { label, playlist, expected } of cases) {
+      expect(() => backend.handle('playlist_save', { playlist }), label).toThrow(expected);
+      expect(storedIds(), label).toEqual(['demo-playlist-1', 'pl-base51']);
+    }
+  });
+
+  it('seq CAPTURED-LENGTH legs: apply source (first-read length gates arity: 2 accepts, 3/hole reject), playlist item seqs (workshop 2 / photo 1 captured), transition seq (2 accepts, 3 rejects storing nothing), and the top-level playlist seq (6 accepts, 7 rejects) — a later-length read never pairs with the first verdict', () => {
+    const varyingLength = (target: unknown[], first: number, later: number) => {
+      let reads = 0;
+      const proxy = new Proxy(target, {
+        get(t, prop, receiver) {
+          if (prop === 'length') { reads += 1; return reads === 1 ? first : later; }
+          return Reflect.get(t, prop, receiver);
+        },
+      });
+      return { proxy, reads: () => reads };
+    };
+    // Apply source: captured 2 accepts and lands; length read exactly once.
+    {
+      const backend = createMockBackend(() => {}, () => {});
+      const seq = varyingLength(['workshop', NEON51], 2, 99);
+      expect(backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: seq.proxy })).toBeNull();
+      expect(seq.reads()).toBe(1);
+      const d1 = (backend.handle('monitors_list') as Array<{ monitorId: string; activeSource: unknown }>)
+        .find((m) => m.monitorId === 'DISPLAY-1')!;
+      expect(d1.activeSource).toEqual({ kind: 'workshop', wallpaperId: NEON51 });
+    }
+    // Apply source: captured 3 rejects (later read says 2 — never consulted).
+    {
+      const backend = createMockBackend(() => {}, () => {});
+      const seq = varyingLength(['workshop', NEON51], 3, 2);
+      expect(() => backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: seq.proxy })).toThrow('Invalid wallpaper source');
+      expect(seq.reads()).toBe(1);
+      const d1 = (backend.handle('monitors_list') as Array<{ monitorId: string; activeSource: unknown }>)
+        .find((m) => m.monitorId === 'DISPLAY-1')!;
+      expect(d1.activeSource).toEqual({ kind: 'photo_api' });
+    }
+    // Apply source: hole at index 1 rejects like a wrong-typed id.
+    {
+      const backend = createMockBackend(() => {}, () => {});
+      const holey: unknown[] = new Array(2);
+      holey[0] = 'workshop';
+      expect(() => backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: holey })).toThrow('Invalid wallpaper source');
+    }
+    // Playlist ITEM seqs: workshop captured-2 and photo captured-1 stored.
+    {
+      const backend = createMockBackend(() => {}, () => {});
+      const wSeq = varyingLength(['workshop', NEON51], 2, 99);
+      const pSeq = varyingLength(['photo_api_draw'], 1, 99);
+      const saved = backend.handle('playlist_save', {
+        playlist: { playlistId: 'pl-seqitems51', name: 'SeqItems51', mode: 'mixed', intervalSeconds: 60, items: [wSeq.proxy, pSeq.proxy] },
+      }) as { items: unknown[] };
+      expect(saved.items).toEqual([
+        { kind: 'workshop', wallpaperId: NEON51 },
+        { kind: 'photo_api_draw' },
+      ]);
+      expect(wSeq.reads()).toBe(1);
+      expect(pSeq.reads()).toBe(1);
+    }
+    // Transition seq: captured-2 accepts; captured-3 rejects storing nothing.
+    {
+      const backend = createMockBackend(() => {}, () => {});
+      const tSeq = varyingLength(['crossfade', 1.5], 2, 99);
+      const saved = backend.handle('playlist_save', {
+        playlist: { playlistId: 'pl-seqtr51', name: 'SeqTr51', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }], transition: tSeq.proxy },
+      }) as { transition?: unknown };
+      expect(saved.transition).toEqual({ type: 'crossfade', durationSeconds: 1.5 });
+      expect(tSeq.reads()).toBe(1);
+      const badSeq = varyingLength(['crossfade', 1.5], 3, 2);
+      expect(() => backend.handle('playlist_save', {
+        playlist: { playlistId: 'pl-seqtr51-bad', name: 'Bad51', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }], transition: badSeq.proxy },
+      })).toThrow('Playlist transition must have at most 2 fields');
+      expect((backend.handle('playlist_list') as Array<{ playlistId: string }>).map((p) => p.playlistId)).not.toContain('pl-seqtr51-bad');
+    }
+    // Top-level playlist seq: captured-6 accepts; captured-7 rejects.
+    {
+      const backend = createMockBackend(() => {}, () => {});
+      const top = varyingLength(['pl-seqtop51', 'SeqTop51', 'mixed', 60, [{ kind: 'photo_api_draw' }], ['blur_dissolve', 2]], 6, 99);
+      const saved = backend.handle('playlist_save', { playlist: top.proxy }) as { playlistId: string; name: string; transition?: unknown };
+      expect(saved.playlistId).toBe('pl-seqtop51');
+      expect(saved.name).toBe('SeqTop51');
+      expect(saved.transition).toEqual({ type: 'blur_dissolve', durationSeconds: 2 });
+      expect(top.reads()).toBe(1);
+      const badTop = varyingLength(['pl-seqtop51-bad', 'Bad51', 'mixed', 60, [{ kind: 'photo_api_draw' }], null, 'extra'], 7, 6);
+      expect(() => backend.handle('playlist_save', { playlist: badTop.proxy })).toThrow('Playlist must have at most 6 fields');
+      expect((backend.handle('playlist_list') as Array<{ playlistId: string }>).map((p) => p.playlistId)).not.toContain('pl-seqtop51-bad');
+    }
   });
 });

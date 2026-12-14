@@ -2270,6 +2270,164 @@ describe('context menu', () => {
   });
 });
 
+describe('round-51 #95 ContextMenu caret-collapse focus + repeat swallower', () => {
+  afterEach(() => {
+    cleanup();
+    useAppStore.setState(initialStoreState, true);
+  });
+  const actions51 = (over: Partial<Parameters<typeof contextMenuItems>[1]> = {}) => ({
+    next: vi.fn(),
+    togglePause: vi.fn(),
+    paused: false,
+    canNext: true,
+    openSettings: vi.fn(),
+    ...over,
+  });
+  const byLabel51 = (items: ReturnType<typeof contextMenuItems>, label: string) => items.find((i) => i.label === label)!;
+  const restoreClipboard51 = () => {
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => '') } });
+  };
+
+  it('caret-collapse focus() legs: a focus() that COLLAPSES the caret (WKWebView) has the pre-focus selection restored before Copy reads it (clipboard gets the original range, selection restored incl. backward direction); a focus-time VALUE rewrite owns the new caret instead (restore skipped by the same-value gate, Copy reads the NEW selection)', async () => {
+    // Phase A — collapse-only focus.
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText, readText: vi.fn(async () => '') } });
+    const field = document.createElement('input');
+    field.value = 'hello';
+    document.body.appendChild(field);
+    try {
+      field.focus();
+      field.setSelectionRange(1, 3, 'backward');
+      const nativeFocus = field.focus.bind(field);
+      Object.defineProperty(field, 'focus', {
+        configurable: true, writable: true,
+        value: () => { nativeFocus(); field.setSelectionRange(4, 4); },
+      });
+      await byLabel51(contextMenuItems(field, actions51()), 'Copy').run();
+      expect(writeText).toHaveBeenCalledTimes(1);
+      expect(writeText).toHaveBeenCalledWith('el'); // original [1,3), not the collapsed caret
+      expect(field.selectionStart).toBe(1);
+      expect(field.selectionEnd).toBe(3);
+      expect(field.selectionDirection).toBe('backward');
+      expect(field.value).toBe('hello');
+    } finally { field.remove(); }
+    // Phase B — focus handler rewrites the VALUE: restore must skip
+    // (same-value gate), so Copy reads the handler's new selection.
+    const writeText2 = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: writeText2, readText: vi.fn(async () => '') } });
+    const field2 = document.createElement('input');
+    field2.value = 'hello';
+    document.body.appendChild(field2);
+    try {
+      field2.focus();
+      field2.setSelectionRange(1, 3);
+      const nativeFocus2 = field2.focus.bind(field2);
+      Object.defineProperty(field2, 'focus', {
+        configurable: true, writable: true,
+        value: () => { nativeFocus2(); field2.value = 'HELLO!'; field2.setSelectionRange(0, 2); },
+      });
+      await byLabel51(contextMenuItems(field2, actions51()), 'Copy').run();
+      expect(writeText2).toHaveBeenCalledWith('HE'); // the NEW value/selection, not restored [1,3)
+      expect(field2.value).toBe('HELLO!');
+      expect(field2.selectionStart).toBe(0);
+      expect(field2.selectionEnd).toBe(2);
+    } finally {
+      field2.remove();
+      restoreClipboard51();
+    }
+  });
+
+  const seedMenu51 = () => {
+    const playbackNext = vi.fn(async () => {});
+    const setPlaybackPaused = vi.fn(async () => {});
+    useAppStore.setState({
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' } }] as never,
+      selectedMonitorId: 'M1',
+      playbackNext,
+      setPlaybackPaused,
+    });
+    return { playbackNext, setPlaybackPaused };
+  };
+  const openMenu51 = async () => {
+    await act(async () => { fireEvent.contextMenu(document.body); });
+    return screen.getByRole('menu');
+  };
+
+  it('repeat-swallower held-key leg: Enter activation arms the swallower — held repeats and the arming keyup are swallowed (default prevented) target-blind, other keys/non-repeats pass, and the keyup disarms', async () => {
+    const { playbackNext } = seedMenu51();
+    render(<ContextMenu onOpenSettings={vi.fn()} />);
+    try {
+      const menu = await openMenu51();
+      await act(async () => { fireEvent.keyDown(menu, { key: 'ArrowDown' }); });
+      await act(async () => { fireEvent.keyDown(menu, { key: 'Enter' }); });
+      expect(playbackNext).toHaveBeenCalledTimes(1); // activated (Next wallpaper)
+      expect(screen.queryByRole('menu')).toBeNull();
+      // Held-key repeats of the arming key: swallowed.
+      expect(fireEvent.keyDown(document.body, { key: 'Enter', repeat: true })).toBe(false);
+      expect(fireEvent.keyDown(document.body, { key: 'Enter', repeat: true })).toBe(false);
+      // A different key's repeat and a fresh (non-repeat) Enter pass.
+      expect(fireEvent.keyDown(document.body, { key: ' ', repeat: true })).toBe(true);
+      expect(fireEvent.keyDown(document.body, { key: 'Enter', repeat: false })).toBe(true);
+      // The arming press's keyup: swallowed once, then disarmed.
+      expect(fireEvent.keyUp(document.body, { key: 'Enter' })).toBe(false);
+      expect(fireEvent.keyUp(document.body, { key: 'Enter' })).toBe(true);
+      expect(fireEvent.keyDown(document.body, { key: 'Enter', repeat: true })).toBe(true);
+    } finally {
+      await act(async () => { fireEvent.keyDown(document, { key: 'Escape' }); });
+    }
+  });
+
+  it('repeat-swallower THROWING ARM legs: a throwing setTimeout during the arm still arms the keydown/keyup listeners and never skips the activation run; a throwing clearTimeout during the keyup cleanup still disarms (listeners removed)', async () => {
+    const { playbackNext } = seedMenu51();
+    render(<ContextMenu onOpenSettings={vi.fn()} />);
+    const realSetTimeout = window.setTimeout;
+    const realClearTimeout = window.clearTimeout;
+    try {
+      // Phase A — setTimeout throws only inside the arm window.
+      const menu = await openMenu51();
+      let armWindow = false;
+      window.setTimeout = ((...args: unknown[]) => {
+        // Only the swallower's 5000ms safety arm throws; every other
+        // timer (act internals, restore scheduling) delegates.
+        if (armWindow && args[1] === 5000) throw new Error('arm setTimeout exploded51');
+        return (realSetTimeout as (...a: unknown[]) => number)(...args);
+      }) as typeof window.setTimeout;
+      await act(async () => { fireEvent.keyDown(menu, { key: 'ArrowDown' }); });
+      try {
+        armWindow = true;
+        await act(async () => { fireEvent.keyDown(menu, { key: 'Enter' }); });
+      } finally { armWindow = false; }
+      expect(playbackNext).toHaveBeenCalledTimes(1); // run executed despite the throwing arm timer
+      expect(screen.queryByRole('menu')).toBeNull();
+      // Listeners still armed: repeat swallowed, keyup swallowed + disarms.
+      expect(fireEvent.keyDown(document.body, { key: 'Enter', repeat: true })).toBe(false);
+      expect(fireEvent.keyUp(document.body, { key: 'Enter' })).toBe(false);
+      expect(fireEvent.keyUp(document.body, { key: 'Enter' })).toBe(true);
+      // Phase B — re-arm normally, then clearTimeout throws during cleanup.
+      const menu2 = await openMenu51();
+      await act(async () => { fireEvent.keyDown(menu2, { key: 'ArrowDown' }); });
+      await act(async () => { fireEvent.keyDown(menu2, { key: 'Enter' }); });
+      expect(playbackNext).toHaveBeenCalledTimes(2);
+      let clearWindow = false;
+      window.clearTimeout = ((...args: unknown[]) => {
+        if (clearWindow) throw new Error('cleanup clearTimeout exploded51');
+        return (realClearTimeout as (...a: unknown[]) => void)(...(args as [number]));
+      }) as typeof window.clearTimeout;
+      try {
+        clearWindow = true;
+        expect(fireEvent.keyUp(document.body, { key: 'Enter' })).toBe(false);
+      } finally { clearWindow = false; }
+      // Disarmed despite the throwing clear leg.
+      expect(fireEvent.keyUp(document.body, { key: 'Enter' })).toBe(true);
+      expect(fireEvent.keyDown(document.body, { key: 'Enter', repeat: true })).toBe(true);
+    } finally {
+      window.setTimeout = realSetTimeout;
+      window.clearTimeout = realClearTimeout;
+      await act(async () => { fireEvent.keyDown(document, { key: 'Escape' }); });
+    }
+  });
+});
+
 describe('round-46 #95 ContextMenu Next claim + field flips', () => {
   afterEach(() => {
     cleanup();

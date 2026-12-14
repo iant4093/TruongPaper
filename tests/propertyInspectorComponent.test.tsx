@@ -2307,4 +2307,61 @@ describe('round-50 #95 PropertyInspector hostile adjustments', () => {
       expect(onAdjustmentChange).toHaveBeenCalledWith({ ...adjustments, volume: 1, playbackSpeed: 1.5 });
     } finally { unmount(); }
   });
+
+  it('round-51 #95 precision legs: slider precision is clamped to toFixed\'s 0..100 (huge/MAX_SAFE precision renders exactly 100 decimals, NEVER a RangeError at render); precision 1→0 places, 2→1 place, 2.9→1 place; precision 0/-5/Infinity/throwing-getter fall back to the fraction default (2 places)', () => {
+    const renderWithPrecision = (precision: unknown) => {
+      const prop: Record<string, unknown> = {
+        type: 'slider', text: 'Prec95', order: 2, min: 0, max: 2, fraction: true, value: 1.25,
+      };
+      if (typeof precision === 'object' && precision !== null && 'throwing' in precision) {
+        Object.defineProperty(prop, 'precision', {
+          configurable: true, enumerable: true,
+          get() { throw new Error('precision getter exploded95'); },
+        });
+      } else {
+        prop.precision = precision;
+      }
+      const proj = {
+        title: 'Prec', type: 'scene', file: 'scene.json',
+        general: { properties: { prec95: prop } },
+      } as unknown as ProjectJsonSchema;
+      const utils = render(
+        <PropertyInspector
+          wallpaperId="workshop:1"
+          project={proj}
+          values={{ prec95: 1.25 }}
+          adjustments={adjustments}
+          onPropertyChange={vi.fn()}
+          onAdjustmentChange={vi.fn()}
+        />,
+      );
+      const label = screen.getByText('Prec95').closest('label')!;
+      return { ...utils, text: label.querySelector('.property-value')?.textContent ?? '' };
+    };
+    // Huge precisions clamp to exactly 100 decimals — crash-free.
+    for (const huge of [10 ** 9, Number.MAX_SAFE_INTEGER, 101, 500]) {
+      const r = renderWithPrecision(huge);
+      try {
+        expect(r.text, `precision ${huge}`).toBe((1.25).toFixed(100));
+        expect(r.text).toHaveLength(102); // "1." + 100 decimals
+      } finally { r.unmount(); }
+    }
+    const cases: Array<{ label: string; precision: unknown; expected: string }> = [
+      { label: 'precision 1 → 0 places', precision: 1, expected: '1' },
+      { label: 'precision 2 → 1 place', precision: 2, expected: '1.3' },
+      { label: 'precision 2.9 → 1 place (floor)', precision: 2.9, expected: '1.3' },
+      { label: 'precision 3 → 2 places', precision: 3, expected: '1.25' },
+      { label: 'precision 0 → fraction fallback 2', precision: 0, expected: '1.25' },
+      { label: 'precision -5 → fraction fallback 2', precision: -5, expected: '1.25' },
+      { label: 'precision Infinity → fraction fallback 2', precision: Number.POSITIVE_INFINITY, expected: '1.25' },
+      { label: 'precision NaN → fraction fallback 2', precision: Number.NaN, expected: '1.25' },
+      { label: 'throwing precision getter → fraction fallback 2', precision: { throwing: true }, expected: '1.25' },
+    ];
+    for (const { label, precision, expected } of cases) {
+      const r = renderWithPrecision(precision);
+      try {
+        expect(r.text, label).toBe(expected);
+      } finally { r.unmount(); }
+    }
+  });
 });

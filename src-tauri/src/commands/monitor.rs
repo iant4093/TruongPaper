@@ -529,7 +529,7 @@ pub(crate) async fn lock_monitor_applies<'a>(
 /// Library-wallpaper applies currently in flight, by monitor. Registered by
 /// [`show_library_wallpaper`] for its whole snapshot→install span, so property/adjustment
 /// writers know which monitors to serialize against even before the wallpaper is showing.
-static PENDING_WALLPAPER_APPLIES: LazyLock<parking_lot::Mutex<HashMap<String, String>>> =
+static PENDING_WALLPAPER_APPLIES: LazyLock<parking_lot::Mutex<HashMap<(String, String), usize>>> =
     LazyLock::new(Default::default);
 
 struct PendingApplyGuard {
@@ -539,9 +539,14 @@ struct PendingApplyGuard {
 
 impl PendingApplyGuard {
     fn register(monitor_id: &str, wallpaper_id: &str) -> Self {
-        PENDING_WALLPAPER_APPLIES
+        // Counted per (monitor, wallpaper): nested/concurrent guards
+        // for the same monitor (even different wallpapers) coexist —
+        // a single-slot insert overwrote the earlier guard, whose
+        // drop then no-opped (or whose removal erased the survivor).
+        *PENDING_WALLPAPER_APPLIES
             .lock()
-            .insert(monitor_id.to_string(), wallpaper_id.to_string());
+            .entry((monitor_id.to_string(), wallpaper_id.to_string()))
+            .or_default() += 1;
         Self {
             monitor_id: monitor_id.to_string(),
             wallpaper_id: wallpaper_id.to_string(),
@@ -552,19 +557,26 @@ impl PendingApplyGuard {
 impl Drop for PendingApplyGuard {
     fn drop(&mut self) {
         let mut pending = PENDING_WALLPAPER_APPLIES.lock();
-        if pending.get(&self.monitor_id) == Some(&self.wallpaper_id) {
-            pending.remove(&self.monitor_id);
+        let key = (self.monitor_id.clone(), self.wallpaper_id.clone());
+        if let Some(count) = pending.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                pending.remove(&key);
+            }
         }
     }
 }
 
 fn pending_apply_monitors(wallpaper_id: &str) -> Vec<String> {
-    PENDING_WALLPAPER_APPLIES
+    let mut monitors: Vec<String> = PENDING_WALLPAPER_APPLIES
         .lock()
         .iter()
-        .filter(|(_, id)| id.as_str() == wallpaper_id)
-        .map(|(monitor, _)| monitor.clone())
-        .collect()
+        .filter(|((_, id), count)| id.as_str() == wallpaper_id && **count > 0)
+        .map(|((monitor, _), _)| monitor.clone())
+        .collect();
+    monitors.sort();
+    monitors.dedup();
+    monitors
 }
 
 /// Monitors with an apply in flight for any of `wallpaper_ids` (deduped,
@@ -581,14 +593,14 @@ pub(crate) fn pending_apply_monitors_for_wallpapers(wallpaper_ids: &[String]) ->
     monitors.into_iter().collect()
 }
 
-/// Playlist applies currently in flight, by monitor (`monitor -> (playlist_id, count)`).
+/// Playlist applies currently in flight, counted per `(monitor, playlist_id)`.
 /// Registered by [`apply_source`]/[`show_playlist_item`] at apply *start* — before the
 /// first-playable scan and for every item kind, including `PhotoApiDraw`, which never
 /// registers a workshop pending guard — so a playlist delete's second pass
 /// (`pending_apply_monitors_for_playlist`) can see a first-time apply that has read the
 /// playlist but persisted/installed nothing yet. The count lets the nested
 /// `apply_source` -> `show_playlist_item` registrations for one apply coexist.
-static PENDING_PLAYLIST_APPLIES: LazyLock<parking_lot::Mutex<HashMap<String, (String, usize)>>> =
+static PENDING_PLAYLIST_APPLIES: LazyLock<parking_lot::Mutex<HashMap<(String, String), usize>>> =
     LazyLock::new(Default::default);
 
 struct PendingPlaylistApplyGuard {
@@ -598,12 +610,14 @@ struct PendingPlaylistApplyGuard {
 
 impl PendingPlaylistApplyGuard {
     fn register(monitor_id: &str, playlist_id: &str) -> Self {
-        let mut pending = PENDING_PLAYLIST_APPLIES.lock();
-        let entry = pending
-            .entry(monitor_id.to_string())
-            .or_insert_with(|| (playlist_id.to_string(), 0));
-        entry.0 = playlist_id.to_string();
-        entry.1 += 1;
+        // Counted per (monitor, playlist): overwriting the single
+        // per-monitor slot's id leaked the earlier guard's count
+        // forever (its drop saw an id mismatch and never decremented,
+        // and the survivor's drop stopped at the leaked count).
+        *PENDING_PLAYLIST_APPLIES
+            .lock()
+            .entry((monitor_id.to_string(), playlist_id.to_string()))
+            .or_default() += 1;
         Self {
             monitor_id: monitor_id.to_string(),
             playlist_id: playlist_id.to_string(),
@@ -614,15 +628,12 @@ impl PendingPlaylistApplyGuard {
 impl Drop for PendingPlaylistApplyGuard {
     fn drop(&mut self) {
         let mut pending = PENDING_PLAYLIST_APPLIES.lock();
-        let drained = match pending.get_mut(&self.monitor_id) {
-            Some((playlist_id, count)) if *playlist_id == self.playlist_id => {
-                *count = count.saturating_sub(1);
-                *count == 0
+        let key = (self.monitor_id.clone(), self.playlist_id.clone());
+        if let Some(count) = pending.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                pending.remove(&key);
             }
-            _ => false,
-        };
-        if drained {
-            pending.remove(&self.monitor_id);
         }
     }
 }
@@ -636,8 +647,8 @@ pub(crate) fn pending_apply_monitors_for_playlist(playlist_id: &str) -> Vec<Stri
     let pending = PENDING_PLAYLIST_APPLIES.lock();
     let mut monitors: Vec<String> = pending
         .iter()
-        .filter(|(_, (id, count))| id == playlist_id && *count > 0)
-        .map(|(monitor, _)| monitor.clone())
+        .filter(|((_, id), count)| id == playlist_id && **count > 0)
+        .map(|((monitor, _), _)| monitor.clone())
         .collect();
     monitors.sort();
     monitors.dedup();
@@ -1901,6 +1912,10 @@ fn is_executable_companion_name(name: &str) -> bool {
         // is fingerprint-bound like the artefacts above.
         || lower.ends_with(".settingcontent-ms")
         || lower.ends_with(".appcontent-ms")
+        // Windows Library files (`.library-ms`): a shell/open-dialog
+        // host loads one by path and it names folders whose contents
+        // it exposes — bound like the other shell artefacts above.
+        || lower.ends_with(".library-ms")
         || lower.ends_with(".wsb")
         // Remote Desktop connection files (`.rdp`): an `mstsc` host
         // loads one by path and it names the target/credentials/
@@ -2002,13 +2017,16 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".awk")
         || lower.ends_with(".gawk")
         // JVM scripting languages a host runs by path: Kotlin scripts
-        // (`.kts`), Groovy (`.groovy`, also the Grape/`@Grab` loader
+        // (`.kts`) and Kotlin sources (`.kt`, which a `kotlin`/JS/Native
+        // host loads by path like `.kts`), Groovy (`.groovy`, also the
+        // Grape/`@Grab` loader
         // form), Clojure (`.clj`, plus ClojureScript `.cljs` and shared
         // `.cljc` sources a JVM/JS host loads by path), Scala scripts
         // (`.sc`) and BeanShell (`.bsh`), plus plain JVM sources
         // (`.java`/`.scala`) a `java` single-file-source launcher
         // compiles/runs by path.
         || lower.ends_with(".kts")
+        || lower.ends_with(".kt")
         || lower.ends_with(".groovy")
         || lower.ends_with(".clj")
         || lower.ends_with(".cljs")
@@ -4233,7 +4251,10 @@ async fn start_wallpaper_runtime(
     let captured_transition: Arc<std::sync::Mutex<Option<IpcTransitionType>>> =
         Arc::new(std::sync::Mutex::new(None));
     let activate_captured = Arc::clone(&captured_transition);
-    let activate = || -> Result<(), String> {
+    // Compare-at-persist half of activation, split out so the
+    // Application arm can run it *before* spawning the process (see
+    // there): a superseded candidate must never launch a process.
+    let persist_check = || -> Result<(), String> {
         // Spawn-point gate: an apply that started before the updater shutdown began
         // must not install a runtime (scene/webview/application) once it has. For
         // Web/Video this runs inside wallpaper_webview::show's activation callback,
@@ -4254,6 +4275,14 @@ async fn start_wallpaper_runtime(
             source,
             expected_source.as_ref(),
         )?;
+        Ok(())
+    };
+    // Post-persist finish: capture the transition and mark the host
+    // source. Re-gates the updater shutdown so a long startup between
+    // `persist_check` and here (the Application spawn) cannot install
+    // a runtime once a shutdown/update install has begun.
+    let activate_finish = || -> Result<(), String> {
+        crate::commands::updater::ensure_not_updater_shutdown()?;
         let (transition, secs) = transition_for(state, source);
         if let Ok(mut slot) = activate_captured.lock() {
             *slot = Some(transition);
@@ -4266,6 +4295,10 @@ async fn start_wallpaper_runtime(
         );
         host.set_transition_secs(monitor_id, secs);
         Ok(())
+    };
+    let activate = || -> Result<(), String> {
+        persist_check()?;
+        activate_finish()
     };
     // Scene/Application activate only after their fallible startup steps succeed (below),
     // so a failure never leaves the monitor marked as showing a wallpaper that is not running.
@@ -4396,11 +4429,20 @@ async fn start_wallpaper_runtime(
             let trusted = stored_application_fingerprint(state, wallpaper_id)
                 .ok_or_else(|| format!("Application wallpaper '{}' is not trusted", item.title))?;
             crate::commands::updater::ensure_not_updater_shutdown()?;
-            // Spawn first: a launch failure must not leave the monitor marked Application
-            // with no process.
+            // Verify first, spawn later: the compare-at-persist check
+            // (`persist_check` below) must succeed before any process
+            // is launched — spawning first ran a superseded/deleted
+            // candidate's executable (however briefly) before the
+            // persist recheck could bail. The spawn itself is deferred
+            // to a second, final content-bound pass after that
+            // post-check, so the launch-failure invariant still holds
+            // at the host level: `activate_finish`/`set_runtime` below
+            // run only once a process exists.
             let spawn_exe = exe.clone();
             let spawn_root = install_dir.to_path_buf();
-            let process = tokio::task::spawn_blocking(move || {
+            let trusted_verify = trusted.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let trusted = trusted_verify;
                 // Hash from one open handle, compare against the trusted fingerprint, then
                 // re-stat the path against that handle's identity (size/mtime, dev+inode on
                 // Unix, volume+file index on Windows) immediately before spawning the same
@@ -4474,6 +4516,53 @@ async fn start_wallpaper_runtime(
                             .to_string(),
                     );
                 }
+                // Verified — but NOT spawned yet (see above): the
+                // compare-at-persist post-check runs next, and only
+                // its success releases the actual spawn below.
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("Could not start '{}': {e}", item.title))?;
+            // Compare-at-persist succeeds BEFORE the process exists:
+            // a candidate superseded (or whose backing row was
+            // deleted) during the long verification above bails here
+            // with nothing spawned.
+            persist_check()?;
+            // Deferred spawn: one final content-bound pass (identity +
+            // fingerprint + shutdown) immediately before launching, so
+            // an executable swapped during the persist check above is
+            // caught before it can run.
+            let spawn_exe = exe.clone();
+            let spawn_root = install_dir.to_path_buf();
+            let process = tokio::task::spawn_blocking(move || {
+                let (current, identity) =
+                    hash_open_exe_inner(&spawn_exe, Some(&spawn_root), false)?;
+                if current != trusted {
+                    return Err(
+                        "Application wallpaper executable changed since it was trusted".to_string(),
+                    );
+                }
+                if file_identity_for_path(&spawn_exe)? != identity {
+                    return Err(
+                        "Application wallpaper executable changed since it was trusted".to_string(),
+                    );
+                }
+                let respawn_identity = {
+                    let canon = spawn_exe.canonicalize().map_err(|e| e.to_string())?;
+                    file_identity_for_path(&canon)?
+                };
+                if respawn_identity != identity {
+                    return Err(
+                        "Application wallpaper executable changed since it was trusted".to_string(),
+                    );
+                }
+                if crate::commands::updater::updater_shutdown_requested() {
+                    return Err(
+                        "TruongPaper is shutting down to install an update; please try again after it restarts"
+                            .to_string(),
+                    );
+                }
                 truongpaper_platform::application::ApplicationWallpaperProcess::spawn(
                     &spawn_exe, rect,
                 )
@@ -4499,7 +4588,10 @@ async fn start_wallpaper_runtime(
                     title = item.title
                 ));
             }
-            activate()?;
+            // The compare-at-persist already succeeded above (before
+            // the spawn); only the post-persist finish remains. A
+            // failure here drops `process`, whose `Drop` stops it.
+            activate_finish()?;
             // Final rect recheck after `activate` (its DB/seeding work is another
             // window for the display to move/resize/disconnect after the pre-activate
             // recheck above): correct the just-spawned process to the current rect,

@@ -103,22 +103,29 @@ function removeAllFlagOccurrences(flag) {
 // `tauri build …args` shape the real build spawns at the bundle site.
 {
   const end = flagEndIndex();
-  // `-V` is the CLI's version short, and help/version may ride in a
-  // boolean-short cluster (`-vh`, `-dV`): scan each cluster past the
-  // known boolean shorts (`d`/`v`, mirroring `peekTargetFlag`) until
-  // `h`/`V` or a value-owning short (which stops the walk — `-th`
-  // means target `h`, not help).
-  /** @param {string} a @returns {boolean} */
-  const isHelpOrVersion = (a) => {
-    if (a === '--help' || a === '--version') return true;
-    if (!a.startsWith('-') || a.startsWith('--') || a.length === 1) return false;
-    for (const ch of a.slice(1)) {
-      if (ch === 'h' || ch === 'V') return true;
-      if (ch !== 'd' && ch !== 'v') return false;
+  // ONLY the exact standalone tokens `-h`/`--help`/`-V`/`--version`
+  // passthrough: a cluster (`-vh`, `-hotfix`) or an attached value
+  // (`--notes=-h`) is not a help request from this script, and a
+  // token consumed as a value-taking flag's separate value is data,
+  // not a flag — `--notes -h` / `--notes -hotfix` are release-notes
+  // text (`-h`/`-hotfix`), never help. A following token starting
+  // `--` is never consumed as a value (mirroring `peekValueFlag`),
+  // so a valueless `--notes` next to `--help` still passthroughs.
+  const HELP_VERSION_TOKENS = new Set(['-h', '--help', '-V', '--version']);
+  const VALUE_FLAGS = new Set(['--notes', '--target', '--config', '-c', '-t']);
+  let passthrough = false;
+  for (let i = 0; i < end; i += 1) {
+    const a = args[i];
+    if (VALUE_FLAGS.has(a)) {
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith('--')) i += 1; // its value: data
+      continue;
     }
-    return false;
-  };
-  const passthrough = args.slice(0, end).some((a) => isHelpOrVersion(a));
+    if (HELP_VERSION_TOKENS.has(a)) {
+      passthrough = true;
+      break;
+    }
+  }
   if (passthrough) {
     removeAllFlagOccurrences('--notes');
     const tauriCli = join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
@@ -1304,9 +1311,20 @@ function cargoPackageVersion() {
    *  tell the difference and mis-slices the section at the first `[`
    *  line inside a description string.
    *  @param {string} text @returns {number[]} */
-  const outsideLineStarts = (text) => {
-    const starts = [0];
+  // Line starts outside strings/comments, each with the bracket
+  // nesting depth (`[`/`{` minus `]`/`}`) in effect AT that line
+  // start. Depth > 0 means the line sits inside a multi-line array
+  // or inline-table VALUE: a `[` there (a nested-array element on
+  // its own line) is data, never a table header, and a `version =`
+  // there is not a key — header/key scans must only trust depth-0
+  // lines. (Table-header lines themselves are balanced, so they
+  // start and end at depth 0.)
+  /** @returns {{ start: number, depth: number }[]} */
+  const outsideLineInfo = (/** @type {string} */ text) => {
+    /** @type {{ start: number, depth: number }[]} */
+    const info = [{ start: 0, depth: 0 }];
     let quote = '';
+    let depth = 0;
     let i = 0;
     while (i < text.length) {
       const ch = text[i];
@@ -1321,7 +1339,7 @@ function cargoPackageVersion() {
         continue;
       }
       if (ch === '\n') {
-        starts.push(i + 1);
+        info.push({ start: i + 1, depth });
         i += 1;
         continue;
       }
@@ -1331,9 +1349,11 @@ function cargoPackageVersion() {
         i += advance;
         continue;
       }
+      if (ch === '[' || ch === '{') depth += 1;
+      else if (ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
       i += 1;
     }
-    return starts;
+    return info;
   };
   /** The single physical line starting at `start` in `text` (no `\n`). */
   const lineAt = (/** @type {string} */ text, /** @type {number} */ start) => {
@@ -1349,16 +1369,18 @@ function cargoPackageVersion() {
     // must not demand column 0 (and a following header may likewise be
     // indented).
     const headRe = new RegExp(`^[ \\t]*\\[\\s*${header}\\s*\\][^\\S\\n]*(?:#[^\\n]*)?$`);
-    const starts = outsideLineStarts(text);
-    for (let s = 0; s < starts.length; s += 1) {
-      const start = starts[s];
-      if (start >= text.length || !headRe.test(lineAt(text, start))) continue;
+    const lines = outsideLineInfo(text);
+    for (let s = 0; s < lines.length; s += 1) {
+      const { start, depth } = lines[s];
+      if (depth !== 0 || start >= text.length || !headRe.test(lineAt(text, start))) continue;
       const nl = text.indexOf('\n', start);
       const bodyStart = nl < 0 ? text.length : nl + 1;
-      for (let t = s + 1; t < starts.length; t += 1) {
-        const nextStart = starts[t];
-        if (nextStart >= text.length) break;
-        if (/^[ \t]*\[/.test(lineAt(text, nextStart))) return text.slice(bodyStart, nextStart);
+      for (let t = s + 1; t < lines.length; t += 1) {
+        const next = lines[t];
+        if (next.start >= text.length) break;
+        // Array-aware: a `[` line inside a multi-line array/inline
+        // value (depth > 0) is data, not the next table header.
+        if (next.depth === 0 && /^[ \t]*\[/.test(lineAt(text, next.start))) return text.slice(bodyStart, next.start);
       }
       return text.slice(bodyStart);
     }
@@ -1372,8 +1394,8 @@ function cargoPackageVersion() {
     // Leading whitespace before the key is legal TOML and common in
     // indented tables: do not anchor `version` at column 0.
     const versionRe = /^[ \t]*version\s*=\s*(?:"([^"]+)"|'([^']+)')/;
-    for (const start of outsideLineStarts(body)) {
-      if (start >= body.length) continue;
+    for (const { start, depth } of outsideLineInfo(body)) {
+      if (depth !== 0 || start >= body.length) continue;
       const m = versionRe.exec(lineAt(body, start));
       if (m) return m[1] !== undefined ? m[1] : m[2];
     }
@@ -1676,9 +1698,17 @@ function scanDebugAndProfile() {
   return { debug, profile };
 }
 const { debug: tauriDebugBuild, profile: scannedProfile } = scanDebugAndProfile();
-// Cargo's `dev` profile writes to the `debug/` segment, never `dev/`.
+// Cargo's built-in profiles write to segments that differ from
+// their names: `dev` and `test` (which inherits dev) land in
+// `debug/`, while `bench` (which inherits release) and `release`
+// land in `release/`. Custom profiles keep their own name.
 const cargoProfileArg = scannedProfile ?? (tauriDebugBuild ? 'debug' : 'release');
-const cargoProfile = cargoProfileArg === 'dev' ? 'debug' : cargoProfileArg;
+const cargoProfile =
+  cargoProfileArg === 'dev' || cargoProfileArg === 'test'
+    ? 'debug'
+    : cargoProfileArg === 'bench'
+      ? 'release'
+      : cargoProfileArg;
 const tripleSourced = targetArg ?? cargoConfigTarget;
 const targetReleaseDir = tripleSourced
   ? join(targetDirBase, targetTriple, cargoProfile)

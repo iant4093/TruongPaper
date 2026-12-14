@@ -608,6 +608,42 @@ describe('GpuPicker', () => {
     expect(screen.getByRole('combobox', { name: 'Graphics card' }).textContent).toContain('ÄBC GPU (other)');
   });
 
+  it('round-51 #96: EXACT offerable list — raw-length boundary counts CODE POINTS of the RAW name (padded 200-raw offerable with verbatim label; padded 201-raw excluded even though trimmed is short; astral ×101 offerable by code points), NEL-only name excluded, and null/non-string/throwing-name entries skipped entirely; the recommended offerable adapter carries the auto key in place (no unshift)', async () => {
+    const padded200 = `${' '.repeat(60)}${'P'.repeat(140)}`; // raw 200, trimmed 140
+    const padded201 = `${' '.repeat(60)}${'Q'.repeat(141)}`; // raw 201, trimmed 141
+    const astral101 = '𝄞'.repeat(101); // 101 code points (202 UTF-16 units)
+    const throwingName: Record<string, unknown> = { kind: 'other', inUse: false, recommended: false };
+    Object.defineProperty(throwingName, 'name', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('gpu name getter exploded96'); },
+    });
+    invokeMock.mockResolvedValue([
+      throwingName,
+      null,
+      { name: 42, kind: 'other', inUse: false },
+      { name: '\u0085\u0085', kind: 'other', inUse: false },
+      { name: padded201, kind: 'dedicated', inUse: false },
+      { name: padded200, kind: 'integrated', inUse: false, recommended: true },
+      { name: astral101, kind: 'other', inUse: false },
+      { name: 'Plain GPU', kind: 'dedicated', inUse: true },
+    ]);
+    const onChange = vi.fn();
+    await act(async () => { render(<GpuPicker value="auto" onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+    // The recommended offerable adapter (padded200) IS the auto value.
+    expect(combo.textContent).toContain(`${padded200} (integrated, recommended)`);
+    await act(async () => { fireEvent.click(combo); });
+    expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual([
+      `${padded200} (integrated, recommended)`,
+      `${astral101} (other)`,
+      'Plain GPU (dedicated)',
+    ]);
+    // Picking the padded adapter emits auto (it IS the recommended one);
+    // picking Plain emits its raw adapter key.
+    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Plain GPU (dedicated)' })); });
+    expect(onChange).toHaveBeenCalledWith('adapter:Plain GPU');
+  });
+
   it('legacy kind values fall back dedicated → first non-other → first other adapter', async () => {
     // Direct: a dedicated adapter exists.
     invokeMock.mockResolvedValue([

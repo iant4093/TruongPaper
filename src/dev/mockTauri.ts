@@ -2275,39 +2275,54 @@ export function createMockBackend(
     s.transitionDurationSeconds = Number.isFinite(s.transitionDurationSeconds)
       && Math.abs(s.transitionDurationSeconds) < F32_MAX_ROUNDING_BOUNDARY
       ? Math.min(3, Math.max(Math.fround(0.3), Math.fround(s.transitionDurationSeconds))) : Math.fround(1.2);
+    // Enum strings are Rust-trimmed BEFORE matching and the trimmed
+    // (canonical) spelling is what persists (backend `sanitize_settings`):
+    // a padded `" fill "` validates as `fill` and stores `fill`, instead
+    // of falling back to the default or round-tripping its padding.
+    const trimmedEnum = (value: unknown): unknown => (typeof value === 'string' ? rustTrim(value) : value);
+    s.defaultFitMode = trimmedEnum(s.defaultFitMode) as AppSettings['defaultFitMode'];
     if (!['fill', 'fit_blur', 'fit_black', 'stretch'].includes(s.defaultFitMode)) s.defaultFitMode = 'fill';
     // Legacy spellings canonicalize (backend `sanitize_settings`): they are
     // accepted by the renderer parser but never kept as stored values.
+    s.transitionType = trimmedEnum(s.transitionType) as AppSettings['transitionType'];
     if (s.transitionType === 'smooth_crossfade') s.transitionType = 'crossfade';
     else if (s.transitionType === 'liquid_glass_morph') s.transitionType = 'liquid_glass';
     if (!['crossfade', 'blur_dissolve', 'liquid_glass'].includes(s.transitionType)) {
       s.transitionType = 'liquid_glass';
     }
-    if (s.fpsCap !== 'display_native' && ![30, 60, 120].includes(s.fpsCap)) s.fpsCap = 60;
+    if (typeof s.fpsCap === 'string' && rustTrim(s.fpsCap) === 'display_native') {
+      s.fpsCap = 'display_native';
+    } else if (s.fpsCap !== 'display_native' && ![30, 60, 120].includes(s.fpsCap)) s.fpsCap = 60;
     // Backend `sanitize_settings` (state.rs): `trim().chars().take(64)` —
     // code points, not UTF-16 units, so an astral character counts once.
     s.nextHotkey = [...rustTrim(s.nextHotkey)].slice(0, 64).join('');
     s.pauseHotkey = [...rustTrim(s.pauseHotkey)].slice(0, 64).join('');
+    s.qualityPreset = trimmedEnum(s.qualityPreset) as AppSettings['qualityPreset'];
     if (!['low', 'medium', 'high', 'ultra'].includes(s.qualityPreset)) s.qualityPreset = 'high';
     // Legacy "continue" canonicalizes to continue_playing (backend sanitize_settings).
+    s.batteryPolicy = trimmedEnum(s.batteryPolicy) as AppSettings['batteryPolicy'];
     if ((s.batteryPolicy as string) === 'continue') {
       s.batteryPolicy = 'continue_playing';
     } else if (!['continue_playing', 'pause_animations', 'switch_to_photo'].includes(s.batteryPolicy)) {
       s.batteryPolicy = 'pause_animations';
     }
+    s.multiMonitorMode = trimmedEnum(s.multiMonitorMode) as AppSettings['multiMonitorMode'];
     if (!['independent', 'span', 'clone'].includes(s.multiMonitorMode)) s.multiMonitorMode = 'independent';
     if (s.photoDownloadsPerDay != null && s.photoDownloadsPerDay > 0) {
       s.photoDownloadsPerDay = Math.min(50, s.photoDownloadsPerDay);
     }
-    // Backend `GpuPreference::is_valid_setting` (gpu_select.rs) matches the
-    // keywords EXACTLY (no trim: padded values are invalid) and caps the raw
-    // adapter name (after `adapter:`, padding included) at 200 chars. A valid
-    // value is stored verbatim; only an invalid one resets to `auto`.
-    const gpu = s.renderGpu;
-    const adapterName = gpu.startsWith('adapter:') ? gpu.slice('adapter:'.length) : null;
-    const gpuValid = ['auto', 'integrated', 'dedicated'].includes(gpu)
-      || (adapterName !== null && rustTrim(adapterName).length > 0 && [...adapterName].length <= 200);
+    // Backend `sanitize_settings` trims `render_gpu` before matching: the
+    // keywords are matched on the trimmed spelling (persisted trimmed),
+    // and for `adapter:<name>` the NAME is trimmed before the 200-char
+    // cap, with the trimmed name persisted (`adapter:<trimmed>`). Only an
+    // invalid value resets to `auto`.
+    const gpu = typeof s.renderGpu === 'string' ? rustTrim(s.renderGpu) : s.renderGpu;
+    const adapterName = typeof gpu === 'string' && gpu.startsWith('adapter:')
+      ? rustTrim(gpu.slice('adapter:'.length)) : null;
+    const gpuValid = ['auto', 'integrated', 'dedicated'].includes(gpu as string)
+      || (adapterName !== null && adapterName.length > 0 && [...adapterName].length <= 200);
     if (!gpuValid) s.renderGpu = 'auto';
+    else s.renderGpu = adapterName !== null ? `adapter:${adapterName}` : (gpu as AppSettings['renderGpu']);
     if (s.photoSchemeColor != null) {
       // Backend `PhotoSchemeColor::parse().to_setting()`: Rust-trim, case-fold
       // "auto", and a bare or #-prefixed 6-digit hex becomes lowercase #rrggbb;
@@ -4180,82 +4195,15 @@ export function createMockBackend(
       // backend then Rust-trims (NEL trims, FEFF kept), not JS trim.
       if (typeof input.name !== 'string') throw new Error('Playlist name must be a string');
       const name = rustTrim(input.name);
-      if (!name || [...name].length > 128) throw new Error('Playlist name must be 1-128 characters');
       if (input.playlistId !== undefined && typeof input.playlistId !== 'string') {
         throw new Error('Playlist id must be a string');
       }
-      // Backend db::save_playlist caps: playlist id ≤512 chars, ≤1000 items, each
-      // Workshop item id ≤512 chars (checked in that order).
       const trimmedPlaylistId = rustTrim(input.playlistId ?? '');
-      if ([...trimmedPlaylistId].length > 512) throw new Error('Playlist id is too long');
-      // Serde parity (backend `Playlist`/`PlaylistItem`/`PlaylistMode` shapes):
-      // unknown item kinds, bogus modes and fractional/string/negative
-      // intervals fail deserialization — reject instead of coercing. A
-      // missing `items`/`mode`/`intervalSeconds` still takes its serde default.
-      if (input.items !== undefined && !Array.isArray(input.items)) {
-        throw new Error('Playlist items must be an array');
-      }
-      const rawItems = Array.isArray(input.items) ? input.items : [];
-      // Loop bound captured ONCE: the cap verdict, its message, and the
-      // by-index loop below all use this one length read — a
-      // per-read-varying length getter must not move the bound mid-loop.
-      const rawItemsLength = rawItems.length;
-      if (rawItemsLength > 1000) throw new Error(`Playlist has too many items (${rawItemsLength} > 1000)`);
-      // Checked BY INDEX, not `.map`: a sparse hole serializes as null on
-      // the wire and must reject — `.map` would skip it, leaving a hole.
-      const items: Playlist['items'] = [];
-      for (let i = 0; i < rawItemsLength; i += 1) {
-        const rawItem: unknown = rawItems[i] ?? null;
-        if (Array.isArray(rawItem)) {
-          // Serde seq form (internally-tagged enum): `[kind]` for the unit
-          // photo_api_draw variant and `[kind, wallpaperId]` for workshop —
-          // exact arity; a hole/null/function/symbol element serializes as
-          // null and rejects like a wrong-typed field. The length is
-          // captured ONCE and gates every read below.
-          const rawItemLength = rawItem.length;
-          const kindValue: unknown = rawItemLength > 0 ? rawItem[0] : undefined;
-          const kind = (kindValue === undefined || typeof kindValue === 'function' || typeof kindValue === 'symbol')
-            ? null : kindValue;
-          if (kind === 'photo_api_draw') {
-            if (rawItemLength !== 1) throw new Error('Playlist photo_api_draw items must have exactly one field');
-            items.push({ kind: 'photo_api_draw' as const });
-            continue;
-          }
-          if (kind === 'workshop') {
-            const idValue: unknown = rawItemLength === 2 ? rawItem[1] : undefined;
-            if (rawItemLength !== 2 || typeof idValue !== 'string') {
-              throw new Error('Playlist Workshop items need a wallpaper id');
-            }
-            const wallpaperId = rustTrim(idValue);
-            if (!wallpaperId) throw new Error('Playlist Workshop items need a wallpaper id');
-            if ([...wallpaperId].length > 512) throw new Error('Playlist item id is too long');
-            items.push({ kind: 'workshop' as const, wallpaperId });
-            continue;
-          }
-          throw new Error(`Unknown playlist item kind: ${String(kind)}`);
-        }
-        if (!rawItem || typeof rawItem !== 'object') throw new Error('Playlist items must be objects');
-        // Map form: JSON-drop snapshot (own keys only; a function/symbol
-        // `kind`/`wallpaperId` drops like a missing field).
-        const item = jsonObjectSnapshot(rawItem as Record<string, unknown>);
-        if (item.kind === 'workshop') {
-          if (typeof item.wallpaperId !== 'string') throw new Error('Playlist Workshop items need a wallpaper id');
-          const wallpaperId = rustTrim(item.wallpaperId);
-          if (!wallpaperId) throw new Error('Playlist Workshop items need a wallpaper id');
-          if ([...wallpaperId].length > 512) throw new Error('Playlist item id is too long');
-          items.push({ kind: 'workshop' as const, wallpaperId });
-          continue;
-        }
-        if (item.kind === 'photo_api_draw') {
-          items.push({ kind: 'photo_api_draw' as const });
-          continue;
-        }
-        throw new Error(`Unknown playlist item kind: ${String(item.kind)}`);
-      }
-      // Serde validation (mode enum, interval type, transition shape below)
-      // runs BEFORE the body checks (items-empty / mode-allowed, further
-      // down): Rust deserializes the whole `Playlist` argument before the
-      // command body runs, so a bogus interval/transition surfaces its
+      // Serde validation (mode enum, interval type, transition shape)
+      // runs BEFORE ALL body checks below (name/id lengths, item caps
+      // and per-item body checks, items-empty / mode-allowed): Rust
+      // deserializes the whole `Playlist` argument before the command
+      // body runs, so a bogus mode/interval/transition surfaces its
       // serde error even on a playlist the body would reject anyway.
       // `mode: PlaylistMode` is an externally-tagged unit enum (string or
       // the `{"mixed": null}` map form); explicit null (incl. a JSON-dropped
@@ -4331,6 +4279,74 @@ export function createMockBackend(
           durationSeconds: Number.isFinite(duration) && Math.abs(duration) < F32_MAX_ROUNDING_BOUNDARY
             ? Math.min(3, Math.max(Math.fround(0.3), Math.fround(duration))) : Math.fround(1.2),
         };
+      }
+      // Body checks (backend db::save_playlist order): name and
+      // playlist-id lengths first, then the item checks below.
+      if (!name || [...name].length > 128) throw new Error('Playlist name must be 1-128 characters');
+      if ([...trimmedPlaylistId].length > 512) throw new Error('Playlist id is too long');
+      // Serde parity (backend `Playlist`/`PlaylistItem`/`PlaylistMode` shapes):
+      // unknown item kinds, bogus modes and fractional/string/negative
+      // intervals fail deserialization — reject instead of coercing. A
+      // missing `items`/`mode`/`intervalSeconds` still takes its serde default.
+      if (input.items !== undefined && !Array.isArray(input.items)) {
+        throw new Error('Playlist items must be an array');
+      }
+      const rawItems = Array.isArray(input.items) ? input.items : [];
+      // Loop bound captured ONCE: the cap verdict, its message, and the
+      // by-index loop below all use this one length read — a
+      // per-read-varying length getter must not move the bound mid-loop.
+      const rawItemsLength = rawItems.length;
+      if (rawItemsLength > 1000) throw new Error(`Playlist has too many items (${rawItemsLength} > 1000)`);
+      // Checked BY INDEX, not `.map`: a sparse hole serializes as null on
+      // the wire and must reject — `.map` would skip it, leaving a hole.
+      const items: Playlist['items'] = [];
+      for (let i = 0; i < rawItemsLength; i += 1) {
+        const rawItem: unknown = rawItems[i] ?? null;
+        if (Array.isArray(rawItem)) {
+          // Serde seq form (internally-tagged enum): `[kind]` for the unit
+          // photo_api_draw variant and `[kind, wallpaperId]` for workshop —
+          // exact arity; a hole/null/function/symbol element serializes as
+          // null and rejects like a wrong-typed field. The length is
+          // captured ONCE and gates every read below.
+          const rawItemLength = rawItem.length;
+          const kindValue: unknown = rawItemLength > 0 ? rawItem[0] : undefined;
+          const kind = (kindValue === undefined || typeof kindValue === 'function' || typeof kindValue === 'symbol')
+            ? null : kindValue;
+          if (kind === 'photo_api_draw') {
+            if (rawItemLength !== 1) throw new Error('Playlist photo_api_draw items must have exactly one field');
+            items.push({ kind: 'photo_api_draw' as const });
+            continue;
+          }
+          if (kind === 'workshop') {
+            const idValue: unknown = rawItemLength === 2 ? rawItem[1] : undefined;
+            if (rawItemLength !== 2 || typeof idValue !== 'string') {
+              throw new Error('Playlist Workshop items need a wallpaper id');
+            }
+            const wallpaperId = rustTrim(idValue);
+            if (!wallpaperId) throw new Error('Playlist Workshop items need a wallpaper id');
+            if ([...wallpaperId].length > 512) throw new Error('Playlist item id is too long');
+            items.push({ kind: 'workshop' as const, wallpaperId });
+            continue;
+          }
+          throw new Error(`Unknown playlist item kind: ${String(kind)}`);
+        }
+        if (!rawItem || typeof rawItem !== 'object') throw new Error('Playlist items must be objects');
+        // Map form: JSON-drop snapshot (own keys only; a function/symbol
+        // `kind`/`wallpaperId` drops like a missing field).
+        const item = jsonObjectSnapshot(rawItem as Record<string, unknown>);
+        if (item.kind === 'workshop') {
+          if (typeof item.wallpaperId !== 'string') throw new Error('Playlist Workshop items need a wallpaper id');
+          const wallpaperId = rustTrim(item.wallpaperId);
+          if (!wallpaperId) throw new Error('Playlist Workshop items need a wallpaper id');
+          if ([...wallpaperId].length > 512) throw new Error('Playlist item id is too long');
+          items.push({ kind: 'workshop' as const, wallpaperId });
+          continue;
+        }
+        if (item.kind === 'photo_api_draw') {
+          items.push({ kind: 'photo_api_draw' as const });
+          continue;
+        }
+        throw new Error(`Unknown playlist item kind: ${String(item.kind)}`);
       }
       // Body checks (after the serde mode/interval/transition validation
       // above): at least one item, and at least one item its mode allows.
@@ -4881,6 +4897,11 @@ export function createMockBackend(
  *  again — the reinstall it triggers (and any later installer call) reads
  *  it as missing without calling it, so a dead singleton cannot loop. */
 const deadInvokeFunctions = new WeakSet<object>();
+/** Monotonic install generation: bumped at ENTRY of every synchronous
+ *  install attempt, so an async probe settling later can tell whether a
+ *  NEWER installer call has landed since it started (its capture equals
+ *  the counter only when no newer attempt entered). */
+let browserPreviewInstallGeneration = 0;
 /** How long the invoke version probe may take to settle before it counts
  *  as missing (a never-settling thenable is as inert as a rejecting one). */
 const INVOKE_PROBE_TIMEOUT_MS = 500;
@@ -4904,6 +4925,10 @@ function installBrowserPreviewMocksSync(currentLabel: string, invokeProbeState: 
   if (typeof window === 'undefined') {
     return;
   }
+  // Entry bump: any async probe started by THIS attempt captures the
+  // post-bump value, so a later probe settle sees a mismatch only when a
+  // newer attempt entered after it.
+  browserPreviewInstallGeneration += 1;
   // Already live (the real Tauri shell, or this singleton already
   // installed): internals present WITH a callable invoke. Internals
   // present but invoke MISSING (post-`clearMocks`, which deletes the
@@ -4916,9 +4941,21 @@ function installBrowserPreviewMocksSync(currentLabel: string, invokeProbeState: 
   let callbacksPresent = false;
   let eventUnregisterPresent = false;
   let eventUnregisterFn: unknown;
+  // First-capture identities for the live-return re-verification below:
+  // the holder and each probed field function are captured ONCE here, and
+  // the live return re-reads the window holder and compares — a
+  // per-read-changing getter (fresh holder/fields per read) must escalate
+  // to the wholesale reinstall instead of trusting this first capture.
+  let capturedInternalsHolder: unknown;
+  let capturedInvokeFn: unknown;
+  let capturedTransformFn: unknown;
+  let capturedRunFn: unknown;
+  let capturedUnregisterCallbackFn: unknown;
+  let capturedCallbacksField: unknown;
   try {
     const internals = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown; convertFileSrc?: unknown; metadata?: unknown } })
       .__TAURI_INTERNALS__;
+    capturedInternalsHolder = internals;
     // Behavioral invoke probe: a merely-callable `invoke` can still be
     // inert (a sync noop returning `undefined`, or a throwing stub) —
     // typeof alone would keep that dead singleton live. Probe with the
@@ -4935,6 +4972,7 @@ function installBrowserPreviewMocksSync(currentLabel: string, invokeProbeState: 
     invokePresent = false;
     try {
       const invokeFn: unknown = internals?.invoke;
+      capturedInvokeFn = invokeFn;
       let invokeFnDead = false;
       try {
         invokeFnDead = !!invokeFn
@@ -4959,6 +4997,7 @@ function installBrowserPreviewMocksSync(currentLabel: string, invokeProbeState: 
             // installer call for the other window landed meanwhile) —
             // reinstalling under this stale label would revert it.
             const probeStartLabel = currentLabel;
+            const probeStartGeneration = browserPreviewInstallGeneration;
             const settleProbe = (failed: boolean): void => {
               if (probeDone) return;
               probeDone = true;
@@ -4983,7 +5022,15 @@ function installBrowserPreviewMocksSync(currentLabel: string, invokeProbeState: 
                       ?? (metadata as { currentWebview?: { windowLabel?: unknown } } | undefined)?.currentWebview?.windowLabel;
                     liveLabel = typeof labelValue === 'string' ? labelValue : null;
                   } catch { liveLabel = null; }
-                  if (liveLabel === probeStartLabel) {
+                  // Reinstall on a dead invoke even when the live label is
+                  // UNREADABLE (`null`: missing/throwing/non-string metadata)
+                  // — but only when NO newer install generation landed
+                  // since this probe started (a newer attempt bumps the
+                  // counter at entry and owns the verdict now; reinstalling
+                  // over it would clobber its install). A different
+                  // non-null live label still aborts (newer window won).
+                  const newerInstallLanded = browserPreviewInstallGeneration !== probeStartGeneration;
+                  if (!newerInstallLanded && (liveLabel === probeStartLabel || liveLabel === null)) {
                     try { installBrowserPreviewMocksSync(currentLabel, { promise: null }); } catch { /* the fresh install is best-effort */ }
                   }
                 }
@@ -5053,6 +5100,10 @@ function installBrowserPreviewMocksSync(currentLabel: string, invokeProbeState: 
         const transformField = readField('transformCallback');
         const runField = readField('runCallback');
         const unregisterField = readField('unregisterCallback');
+        capturedCallbacksField = callbacksField;
+        capturedTransformFn = transformField;
+        capturedRunFn = runField;
+        capturedUnregisterCallbackFn = unregisterField;
         callbacksPresent = typeof transformField === 'function'
           && typeof runField === 'function'
           && typeof unregisterField === 'function'
@@ -5329,7 +5380,77 @@ function installBrowserPreviewMocksSync(currentLabel: string, invokeProbeState: 
         void repaired;
       } catch { /* repair is best-effort; the live IPC stays usable */ }
     }
-    if (!escalateToReinstall) return;
+    if (!escalateToReinstall) {
+      // Live-return re-verification: re-read the WINDOW holder and re-probe
+      // the fields NOW instead of trusting the first capture above — a
+      // per-read-changing getter (fresh holder, invoke, or callback fields
+      // per read) must escalate to the wholesale reinstall below. The
+      // invoke is compared by identity only (never re-called here: its
+      // first probe's async settle owns the verdict, and a dead invoke
+      // must be probed exactly once); labels/convert are re-probed
+      // behaviorally and the callback pair re-probes exact delivery.
+      const liveReturnVerified = ((): boolean => {
+        try {
+          const live = readLiveInternals();
+          if (!live || live !== capturedInternalsHolder) return false;
+          const liveInvoke: unknown = live.invoke;
+          if (typeof liveInvoke !== 'function' || liveInvoke !== capturedInvokeFn) return false;
+          try {
+            if (deadInvokeFunctions.has(liveInvoke as object)) return false;
+          } catch { /* identity tracking is best-effort */ }
+          const liveTransform: unknown = live.transformCallback;
+          const liveRun: unknown = live.runCallback;
+          const liveUnregisterCallback: unknown = live.unregisterCallback;
+          const liveCallbacks: unknown = live.callbacks;
+          if (liveTransform !== capturedTransformFn || liveRun !== capturedRunFn
+            || liveUnregisterCallback !== capturedUnregisterCallbackFn
+            || liveCallbacks !== capturedCallbacksField || !(liveCallbacks instanceof Map)) return false;
+          if (!metadataLabelsOk() || !convertBehaviorOk()) return false;
+          // Event holder re-read: its identity may legitimately have been
+          // replaced by the cheap repair above, but a usable
+          // `unregisterListener` must be present on the CURRENT holder.
+          try {
+            const eventHolder: unknown = (window as unknown as { __TAURI_EVENT_PLUGIN_INTERNALS__?: unknown }).__TAURI_EVENT_PLUGIN_INTERNALS__;
+            if (!eventHolder || typeof eventHolder !== 'object'
+              || typeof (eventHolder as { unregisterListener?: unknown }).unregisterListener !== 'function') return false;
+          } catch { return false; }
+          // Callback delivery re-probe through the live fields.
+          try {
+            const registry = liveCallbacks as Map<unknown, unknown>;
+            let sizeBefore = -1;
+            try { sizeBefore = registry.size; } catch { return false; }
+            if (sizeBefore < 0) return false;
+            let probeRan = false;
+            let probeReceived: unknown;
+            const probeId: unknown = (liveTransform as (cb: (data: unknown) => void) => unknown)((data: unknown) => {
+              probeRan = true;
+              probeReceived = data;
+            });
+            if (typeof probeId !== 'number') return false;
+            let sizeAfterRegister = -1;
+            try { sizeAfterRegister = registry.size; } catch { /* checked below */ }
+            if (sizeAfterRegister !== sizeBefore + 1) {
+              try { (liveUnregisterCallback as (id: number) => unknown)(probeId); } catch { /* best effort */ }
+              return false;
+            }
+            const sentinel = 'truongpaper-mock-probe-live-return';
+            (liveRun as (id: number, data: unknown) => unknown)(probeId, sentinel);
+            let unregisterThrew = false;
+            try { (liveUnregisterCallback as (id: number) => unknown)(probeId); } catch { unregisterThrew = true; }
+            let stillRegistered = true;
+            let sizeAfter = -1;
+            try {
+              stillRegistered = registry.has(probeId);
+              sizeAfter = registry.size;
+            } catch { stillRegistered = true; }
+            if (unregisterThrew || stillRegistered || sizeAfter !== sizeBefore || !probeRan || probeReceived !== sentinel) return false;
+          } catch { return false; }
+          return true;
+        } catch { return false; }
+      })();
+      if (liveReturnVerified) return;
+      escalateToReinstall = true;
+    }
     // Escalated: fall through to the wholesale reinstall below.
   }
 

@@ -2,7 +2,7 @@
 // Keyboard behaviour shared by modal dialogs: focus moves in, Tab stays inside,
 // Escape closes, and focus returns to the opener.
 import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
-import { captureEscapeLayerBatchStart, escapeLayerOrder, hasNewerEscapeLayer, insertEscapeLayerBefore, isTopEscapeLayer, mintEscapeLayerPushSeq, popEscapeLayer, pushEscapeLayer, pushEscapeLayerBelowNewerThan, setEscapeLayerPrePushFlush } from './escapeStack';
+import { captureEscapeLayerBatchStart, escapeLayerAnchor, escapeLayerOrder, hasNewerEscapeLayer, insertEscapeLayerBefore, isTopEscapeLayer, mintEscapeLayerPushSeq, popEscapeLayer, pushEscapeLayer, pushEscapeLayerBelowNewerThan, setEscapeLayerPrePushFlush } from './escapeStack';
 
 const FOCUSABLE =
   'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], area[href], [tabindex]:not([tabindex="-1"]), summary, details, [contenteditable]:not([contenteditable="false"]), audio[controls], video[controls], iframe';
@@ -3515,7 +3515,35 @@ function ensureFocusOutsideTracker(): void {
       try {
         for (const scope of openModalScopes) {
           const scopeDialog = safeDialogRefElement(scope.dialogRef);
-          if (scopeDialog && composedContains(scopeDialog, el)) return;
+          if (!scopeDialog) continue;
+          if (composedContains(scopeDialog, el)) return;
+          // Gathered popovers (round-51): a portaled/top-layer popover whose
+          // invoker sits in this dialog is OUTSIDE the dialog's flat tree
+          // (composedContains misses it) but INSIDE the trap by its own
+          // determination — tabbableIn gathers it. Reuse that verdict.
+          try {
+            if (tabbableIn(scopeDialog as HTMLElement).includes(el as HTMLElement)) return;
+          } catch { /* gathering unavailable for this scope */ }
+        }
+        // Direct layers (round-51): focus inside a direct escape layer's
+        // anchor territory (dropdown trigger/menu, context-menu list,
+        // color-picker panel pushed via pushEscapeLayer outside any modal
+        // scope) is likewise not an outside opener — those elements unmount
+        // with the layer. The anchor's own gathered popovers count too
+        // (tabbableIn parity), as does a menu the anchor controls via
+        // aria-controls/aria-owns (portaled sibling, not a descendant).
+        for (const token of escapeLayerOrder()) {
+          const anchor = escapeLayerAnchor(token);
+          if (!anchor) continue;
+          if (anchor === el || composedContains(anchor, el)) return;
+          try {
+            if (tabbableIn(anchor as HTMLElement).includes(el as HTMLElement)) return;
+          } catch { /* gathering unavailable for this layer */ }
+          try {
+            const controlsId = (anchor as HTMLElement).getAttribute?.('aria-controls') || (anchor as HTMLElement).getAttribute?.('aria-owns');
+            const menuEl = controlsId ? anchor.ownerDocument?.getElementById(controlsId) : null;
+            if (menuEl && composedContains(menuEl, el)) return;
+          } catch { /* aria-controls resolution unavailable */ }
         }
       } catch { /* scope scan unavailable: the stop walk above stands */ }
       lastFocusOutsideDialog = el;

@@ -573,6 +573,11 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       }
     };
     requestAnimationFrame(() => {
+      // Whole frame guarded with clearMinted in finally (AllWallpapersView
+      // recoverDownloadFocus twin): a throwing frame read (away-map,
+      // focus-recovery target, activeElement) must not strand this flight's
+      // minted had-focus records to pair with a later unrelated settle.
+      try {
       if (!downloadSettleHadFocusByIdRef.current.get(settleKey)) { clearMinted(); return; }
       downloadSettleHadFocusByIdRef.current.delete(settleKey);
       if (workshopId !== undefined && downloadAwayByIdRef.current.get(workshopId)) { clearMinted(); return; }
@@ -606,12 +611,28 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
         if (recoverRef.current) recoverRef.current();
         else safeQuerySelector<HTMLInputElement>('[aria-label="Search Workshop library"]')?.focus();
       }
+      } finally {
+        clearMinted();
+      }
     });
   }, []);
   // A finished or cancelled card forgets its "Cancelling…" mark, so a new download starts clean.
   useEffect(() => {
-    for (const id of getCancellingDownloadsSnapshot()) {
-      if ((downloadsById ?? {})[id]?.state !== 'downloading') clearDownloadCancelling(id);
+    // Map guard + per-entry guarded state read: a null/non-object downloads
+    // map (or a throwing entry/state getter for one id) reads as
+    // not-downloading for that id instead of throwing the whole effect and
+    // stranding every other id's Cancelling mark.
+    const map: unknown = downloadsById;
+    const mapRecord = map && typeof map === 'object' && !Array.isArray(map) ? map as Record<string, unknown> : null;
+    let cancellingIds: string[] = [];
+    try { cancellingIds = [...getCancellingDownloadsSnapshot()]; } catch { cancellingIds = []; }
+    for (const id of cancellingIds) {
+      let entryState: unknown;
+      try {
+        const entry: unknown = mapRecord ? mapRecord[id] : undefined;
+        entryState = entry && typeof entry === 'object' ? (entry as { state?: unknown }).state : undefined;
+      } catch { entryState = undefined; }
+      if (entryState !== 'downloading') clearDownloadCancelling(id);
     }
   }, [downloadsById]);
   // A download card unmounting (dismissed, completed and pruned, or
@@ -640,10 +661,24 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   const prevDownloadsRef = useRef<Record<string, (typeof downloadsById)[string]>>({});
   useEffect(() => {
     const prev = prevDownloadsRef.current;
-    // Null-entry/missing-map guards: a corrupt downloadsById (null map or
-    // null entry, current or previous) reads as a state of undefined —
-    // `prev[id].state` on a null previous entry must not throw here.
-    const settlingIds = Object.keys(prev ?? {}).filter((id) => downloadsById?.[id]?.state !== prev?.[id]?.state);
+    // Null-entry/missing-map guards: a corrupt downloadsById (null/non-object
+    // map, or null/throwing entry, current or previous) reads as a state of
+    // undefined — `prev[id].state` on a null previous entry must not throw
+    // here, and one throwing entry getter must not abort the whole settle
+    // scan (per-entry guarded reads + map guards on both sides).
+    const stateOfDownload = (map: unknown, id: string): unknown => {
+      try {
+        if (!map || typeof map !== 'object' || Array.isArray(map)) return undefined;
+        const entry: unknown = (map as Record<string, unknown>)[id];
+        return entry && typeof entry === 'object' ? (entry as { state?: unknown }).state : undefined;
+      } catch { return undefined; }
+    };
+    const prevKeys: string[] = (() => {
+      try {
+        return prev && typeof prev === 'object' && !Array.isArray(prev) ? Object.keys(prev as Record<string, unknown>) : [];
+      } catch { return []; }
+    })();
+    const settlingIds = prevKeys.filter((id) => stateOfDownload(downloadsById, id) !== stateOfDownload(prev, id));
     prevDownloadsRef.current = downloadsById;
     // Only reclaim focus lost FROM a download card (had-focus record above,
     // cleared on any move away): a background settle while the user keyboard-
@@ -1097,7 +1132,12 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
       if (!w || typeof w !== 'object') return false;
       const type: unknown = (w as { type?: unknown }).type;
       const workshopId: unknown = (w as { workshopId?: unknown }).workshopId;
-      return canonicalWorkshopWallpaperType(type) !== 'photo' && !!workshopId;
+      const wallpaperId: unknown = (w as { wallpaperId?: unknown }).wallpaperId;
+      // Renderable-valid only (renderItems parity): an entry with no usable
+      // string wallpaperId renders no card, so counting it would pose a
+      // summary/banner/empty-state count over an empty grid.
+      return canonicalWorkshopWallpaperType(type) !== 'photo' && !!workshopId
+        && typeof wallpaperId === 'string' && !!wallpaperId;
     } catch { return false; }
   }).length, [safeWallpapers]);
   const safeMonitors: unknown[] = (() => {
@@ -1358,9 +1398,18 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     // A WKWebView mouse Refresh never focuses the button, so the
     // pointerdown-inside record minted above counts too; consume it here so
     // a press that never clicked cannot mint a later sync.
-    const pointerMinted = syncPointerHadFocusRef.current;
-    syncPointerHadFocusRef.current = false;
-    syncHadFocusRef.current = pointerMinted || (!!syncBtnRef.current && document.activeElement === syncBtnRef.current);
+    // Guarded initiation reads BEFORE the in-flight claim (onLoadRetry
+    // parity): a throwing activeElement/button read must neither escape
+    // the click (stranding the sync unstarted with the pointer mint already
+    // consumed) nor skip the claim — the pointer verdict stands alone.
+    let hadFocusAtInitiation = false;
+    try { hadFocusAtInitiation = !!syncPointerHadFocusRef.current; } catch { hadFocusAtInitiation = false; }
+    try { syncPointerHadFocusRef.current = false; } catch { /* guarded */ }
+    try {
+      const syncButton = syncBtnRef.current;
+      hadFocusAtInitiation = hadFocusAtInitiation || (!!syncButton && document.activeElement === syncButton);
+    } catch { /* keep the pointer verdict */ }
+    syncHadFocusRef.current = hadFocusAtInitiation;
     syncAwayRef.current = false;
     syncInFlightRef.current = true;
     setSyncing(true);
@@ -1456,7 +1505,10 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   const prevRetryKindRef = useRef<string | null | undefined>(undefined);
   useEffect(() => {
     const banner = loadFailed && workshopCount > 0;
-    const emptyBlock = items.length === 0 && (loaded || loadFailed);
+    // Rendered-valid gate (renderItems parity): a filtered list holding only
+    // entries with no usable wallpaperId renders no cards, so the empty
+    // block must key off the rendered length, not the raw filtered length.
+    const emptyBlock = renderItems.length === 0 && (loaded || loadFailed);
     const key = `${banner ? 1 : 0}:${emptyBlock ? 1 : 0}`;
     // Which Retry button is actually rendered: the banner's, or the empty
     // state's (only while workshopCount is 0). The empty BLOCK can persist
@@ -1484,7 +1536,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     loadRetryHadFocusRef.current = false;
     loadRetryInitiationHadFocusRef.current = false;
     if (active && document.activeElement === document.body) searchRef.current?.focus();
-  }, [loadFailed, workshopCount, items.length, loaded, active]);
+  }, [loadFailed, workshopCount, renderItems.length, loaded, active]);
   // Refresh library is disabled while syncing, which drops its focus to
   // <body>: on settle, mirror the Retry recovery above and land on search —
   // only when the flight started from the focused button and the user did
@@ -1535,10 +1587,10 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
             favorite={!!w.isFavorite} canApply={!!activeMonitorId} tabIndex={cell.tabIndex}
             onApply={apply} onDetails={details} onFavorite={favorite} />
         )} />
-      {items.length === 0 && !loaded && !loadFailed && (
+      {renderItems.length === 0 && !loaded && !loadFailed && (
         <div className="view-loading" role="status">Loading…</div>
       )}
-      {items.length === 0 && (loaded || loadFailed) && (
+      {renderItems.length === 0 && (loaded || loadFailed) && (
         <div className="empty-state" role={loadFailed && workshopCount === 0 ? 'alert' : 'status'} data-focus-block="load-retry" onFocusCapture={() => { loadRetryHadFocusRef.current = true; }}>
           {/* Key off the unfiltered count: a stale list exists but the
               filter/search excludes all of it — that is a no-match state,

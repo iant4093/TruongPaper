@@ -124,6 +124,36 @@ fn photo_done_is_current(host_generation: Option<u64>, done_generation: u64) -> 
     host_generation.is_none_or(|host_generation| host_generation == done_generation)
 }
 
+/// Keys of a scene-properties JSON object (empty when it does not parse as
+/// one). Pure; unit tested.
+fn property_keys(json: &str) -> HashSet<String> {
+    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json)
+        .map(|map| map.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// A property-delta JSON with the keys already applied this pass removed:
+/// `None` when nothing remains (every key was already applied, so applying
+/// again would double-apply it). An unparseable delta passes through
+/// unchanged (the pre-filter behavior: `apply_properties` no-ops on it).
+/// Pure; unit tested.
+fn delta_properties_excluding(changed_json: &str, applied: &HashSet<String>) -> Option<String> {
+    match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(changed_json) {
+        Ok(map) => {
+            let filtered: serde_json::Map<String, serde_json::Value> = map
+                .into_iter()
+                .filter(|(key, _)| !applied.contains(key))
+                .collect();
+            if filtered.is_empty() {
+                None
+            } else {
+                Some(serde_json::Value::Object(filtered).to_string())
+            }
+        }
+        Err(_) => Some(changed_json.to_string()),
+    }
+}
+
 /// Whether a webview-preview label with no registered window may still be an
 /// in-flight build's not-yet-inserted window: the renderer has not recorded
 /// this generation yet (`set_runtime` landed, the sync pass ran before the
@@ -145,8 +175,12 @@ fn preview_unregistered_deferrable(
 }
 /// Age after which other threads re-query the shared monitor list.
 const LIVE_MONITORS_TTL: Duration = Duration::from_secs(5);
-/// Largest offscreen scene target edge.
-const MAX_SCENE_TARGET_DIMENSION: f32 = 8192.0;
+/// Largest raw scene-target edge the renderer's size clamp accepts before
+/// fitting (mirrors the `px` clamp in `clamp_scene_size` in
+/// `scene_renderer.rs`): there is deliberately no per-side 8192 pre-clamp —
+/// the device-limit/pixel-budget fit below is the only scaling, exactly as
+/// the renderer applies it, so host and renderer targets keep one aspect.
+const MAX_SCENE_TARGET_RAW_DIMENSION: f32 = 1.0e6;
 /// Most pixels in the host scene target (mirrors the `SceneRenderer` target
 /// budget in `truongpaper-renderer`'s `scene_renderer.rs`).
 const MAX_SCENE_TARGET_PIXELS: u64 = 40_000_000;
@@ -714,30 +748,32 @@ fn prune_renderer_diag_snapshot(monitor_id: &str) {
         .retain(|(id, _, _)| id != monitor_id);
 }
 
-/// Pixel size of the host scene target: finite, within `1..=MAX_SCENE_TARGET_DIMENSION`.
-/// (`f32::clamp` passes NaN through and `NaN as u32` is 0, which `create_texture` rejects.)
+/// Pixel size of the host scene target, mirroring the renderer's `px`
+/// conversion in `clamp_scene_size` exactly: finite values round and clamp
+/// to `1..=1e6`, non-finite values become 1. (`f32::clamp` passes NaN
+/// through and `NaN as u32` is 0, which `create_texture` rejects.)
 fn scene_target_dimension(v: f32) -> u32 {
-    let v = if v.is_finite() { v } else { 1.0 };
-    v.clamp(1.0, MAX_SCENE_TARGET_DIMENSION).round() as u32
+    if v.is_finite() {
+        v.round().clamp(1.0, MAX_SCENE_TARGET_RAW_DIMENSION) as u32
+    } else {
+        1
+    }
 }
 
-/// Host scene-target extent for a scene of `scene_w`×`scene_h`: each side
-/// NaN-safe via [`scene_target_dimension`], then scaled down (aspect kept)
-/// to the smaller of the device's `max_texture_dimension_2d` (and
-/// [`MAX_SCENE_TARGET_DIMENSION`]) and the [`MAX_SCENE_TARGET_PIXELS`]
-/// budget — the same clamp `SceneRenderer` applies to its own targets
-/// (`fit_extent`/`clamp_scene_size` in `scene_renderer.rs`, private there),
-/// which a per-side 8192 clamp alone missed: an 8192×8192 target both
-/// exceeds a 4096-limited device (validation rejects `create_texture`) and
-/// the 40 MP budget. Never returns a zero side. Pure; unit tested.
+/// Host scene-target extent for a scene of `scene_w`×`scene_h`: the exact
+/// clamp `SceneRenderer` applies to its own targets (`fit_extent` over
+/// `clamp_scene_size`'s converted size in `scene_renderer.rs`, private
+/// there) — each side converted by [`scene_target_dimension`] (no per-side
+/// 8192 pre-clamp, which distorted aspect on oversized scenes), then scaled
+/// down aspect-kept to the device's `max_texture_dimension_2d` and the
+/// [`MAX_SCENE_TARGET_PIXELS`] budget. Never returns a zero side. Pure;
+/// unit tested.
 fn scene_target_extent(scene_w: f32, scene_h: f32, device_max_dimension: u32) -> (u32, u32) {
     let (w, h) = (
         scene_target_dimension(scene_w),
         scene_target_dimension(scene_h),
     );
-    let max_dim = device_max_dimension
-        .max(1)
-        .min(MAX_SCENE_TARGET_DIMENSION as u32);
+    let max_dim = device_max_dimension.max(1);
     let mut scale = 1.0f64
         .min(max_dim as f64 / w as f64)
         .min(max_dim as f64 / h as f64);
@@ -4153,6 +4189,14 @@ struct MonitorRenderer {
     /// (not on a backoff retry, which forgets the synced generation as
     /// `None`).
     scene_retry_attempt: u32,
+    /// Property keys already applied to this monitor's scene *this pass* by
+    /// a full apply: `sync_content`'s keep-path apply of the host descriptor
+    /// or `finish_scene`'s replay of the descriptor merged while the scene
+    /// loaded. Cleared at the top of every render pass (before the sync
+    /// loop); the property-flush loop consults it so a drained delta naming
+    /// one of these keys is not applied a second time in the same pass.
+    /// Pass-scoped only: never carried across a surface rebuild.
+    pass_applied_property_keys: HashSet<String>,
 }
 
 /// Renderer state that survives a surface rebuild of an unchanged display.
@@ -4335,6 +4379,7 @@ impl MonitorRenderer {
             photo_retry_attempt: 0,
             scene_retry_at: None,
             scene_retry_attempt: 0,
+            pass_applied_property_keys: HashSet::new(),
         })
     }
 
@@ -5068,6 +5113,11 @@ impl MonitorRenderer {
                             scene.set_paused(scene_paused);
                             scene.set_sound_owner(scene_sound_owner);
                             scene.apply_properties(device, queue, &desc.user_properties_json);
+                            // Record this pass's full apply: the flush loop
+                            // below must not re-apply a drained delta naming
+                            // any of these keys a second time this pass.
+                            self.pass_applied_property_keys
+                                .extend(property_keys(&desc.user_properties_json));
                             scene.apply_adjustments(
                                 &rt.map(MonitorRuntime::effective_adjustments)
                                     .unwrap_or_default(),
@@ -5151,7 +5201,7 @@ impl MonitorRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         rt: Option<&MonitorRuntime>,
-        host_generation: Option<u64>,
+        host: &WallpaperHost,
     ) {
         let Some(done) = self.ready_scene.take() else {
             return;
@@ -5162,7 +5212,13 @@ impl MonitorRenderer {
         // runtime snapshot was taken, so the renderer's own synced
         // generation check below still passes — must not install. The
         // await stays standing for the superseding sync pass to clear.
-        if !photo_done_is_current(host_generation, done.generation) {
+        // Queried live from `host` (again after the GPU stage below): a
+        // generation snapshot taken at pass start goes stale while the
+        // load runs.
+        if !photo_done_is_current(
+            host.photo_done_host_generation(&self.monitor_id),
+            done.generation,
+        ) {
             discard(done);
             return;
         }
@@ -5205,11 +5261,50 @@ impl MonitorRenderer {
             release_gpu_and_heap(device);
         }
         let installed_size = done.monitor_size;
+        let done_generation = done.generation;
         let desc = done.desc;
         with_faults(|l| l.set_current(Some(&scene_key(&desc))));
         let loaded = done.result.and_then(|cpu| {
             finish_scene_gpu(device, queue, cpu, &desc, rt).map_err(|err| err.to_string())
         });
+        // Recheck currency *after* the GPU stage, before installing (or
+        // emitting `loaded` for) the fresh scene: the stage runs long
+        // enough for a newer apply to supersede this generation on
+        // another thread, and for this scene's own load faults to block
+        // it under the `set_current` above. Installing either would show
+        // a superseded/blocked scene and announce it loaded; discard the
+        // built state instead (the superseding sync pass owns this
+        // monitor now; a blocked scene fails like the pre-stage check).
+        if !photo_done_is_current(
+            host.photo_done_host_generation(&self.monitor_id),
+            done_generation,
+        ) {
+            if let Some(dropped_id) = dropped_wallpaper_id.clone() {
+                self.diag_clear = Some(dropped_id);
+            }
+            if let Ok(state) = loaded {
+                // Not `discard(state)` (which frees on the reaper thread):
+                // a built `SceneState` is not `Send` (its embedded-video
+                // source is a trait object), so it drops here.
+                drop(state);
+            }
+            return;
+        }
+        if scene_blocked(&desc) {
+            if let Ok(state) = loaded {
+                let new_id = state.wallpaper_id.clone();
+                drop(state);
+                if let Some(dropped_id) = dropped_wallpaper_id.clone() {
+                    if dropped_id != new_id {
+                        self.diag_clear = Some(dropped_id);
+                    }
+                }
+            } else if let Some(dropped_id) = dropped_wallpaper_id.clone() {
+                self.diag_clear = Some(dropped_id);
+            }
+            self.fail_scene(device, rt, SCENE_BLOCKED_MESSAGE.into());
+            return;
+        }
         match loaded {
             Ok(mut state) => {
                 // Property changes that arrived while this scene was loading were not
@@ -5220,6 +5315,12 @@ impl MonitorRenderer {
                 if let Some(ActiveRuntime::Scene(fresh)) = rt.map(|r| &r.active) {
                     if fresh.user_properties_json != desc.user_properties_json {
                         state.apply_properties(device, queue, &fresh.user_properties_json);
+                        // Record this pass's replay (like the keep-path
+                        // full apply in `sync_content`): the flush loop
+                        // must not re-apply a drained delta naming any of
+                        // these keys a second time this pass.
+                        self.pass_applied_property_keys
+                            .extend(property_keys(&fresh.user_properties_json));
                         // Keep the installed descriptor in sync with what
                         // was just replayed (mirror the keep path's
                         // `scene.desc = desc`): a stale copy would make the
@@ -5319,8 +5420,8 @@ impl MonitorRenderer {
                 // instead of stranding the generation failed forever,
                 // while a permanently broken scene backs off instead of
                 // reloading every 2 s. Generation currency was rechecked
-                // at the top of this function (host generation, synced
-                // generation, await), so this arms only for the load the
+                // above (host generation at entry and again after the GPU
+                // stage, synced generation, await), so this arms only for the load the
                 // host still wants; the due-time forget in the render
                 // loop rechecks again before resubmitting.
                 let delay = photo_retry_delay(self.scene_retry_attempt);
@@ -5966,8 +6067,15 @@ fn finish_scene_gpu(
         format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
         ..Default::default()
     });
+    // Hand the renderer the already-clamped extent (not the raw scene
+    // size): `SceneRenderer::new` clamps again internally, which is
+    // idempotent on a fitted size, and the host target above and the
+    // renderer's own targets then agree exactly.
+    let mut clamped_size = scene_size;
+    clamped_size.x = w as f32;
+    clamped_size.y = h as f32;
     let mut renderer =
-        SceneRenderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, scene_size);
+        SceneRenderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, clamped_size);
     let load_started = std::time::Instant::now();
     let load_warnings = renderer.load_with_decoded(device, queue, &vfs, runtime.graph(), textures);
     let load_time = load_started.elapsed();
@@ -7083,6 +7191,12 @@ fn run_renderer(
         }
         let snapshot = host.monitors_snapshot();
         let events = host.drain_render_events();
+        // New pass: no scene has applied properties yet this pass (the
+        // sync/finish full applies below record theirs; see
+        // `MonitorRenderer::pass_applied_property_keys`).
+        for m in monitors.iter_mut() {
+            m.pass_applied_property_keys.clear();
+        }
 
         let mut animating = false;
         // Span mode: every display shows the source of the span source monitor.
@@ -7264,11 +7378,12 @@ fn run_renderer(
                 !playing(&m.monitor_id),
                 owners[index],
             );
-            // Live host generation at install time (not the snapshot's):
-            // an apply landing between the snapshot above and this call
-            // superseded the ready load even though `rt` still names it.
-            let host_generation = host.photo_done_host_generation(&m.monitor_id);
-            m.finish_scene(&gpu.device, &gpu.queue, rt, host_generation);
+            // `finish_scene` queries the live host generation itself (at
+            // entry and again after its GPU stage): an apply landing
+            // between the snapshot above and the install — or during the
+            // GPU stage — superseded the ready load even though `rt`
+            // still names it.
+            m.finish_scene(&gpu.device, &gpu.queue, rt, host);
         }
         // Recompute sound owners AFTER the `finish_scene` installs above and
         // BEFORE the property-flush loop below: the pre-pass snapshot predates
@@ -7328,7 +7443,16 @@ fn run_renderer(
                 } in &events
                 {
                     if scene.wallpaper_id.as_deref() == Some(wallpaper_id.as_str()) {
-                        scene.apply_properties(&gpu.device, &gpu.queue, changed_json);
+                        // Skip delta keys this pass's full apply already
+                        // delivered (the keep-path apply in `sync_content`
+                        // or the replay in `finish_scene`): re-applying
+                        // them here would double-apply the same change.
+                        let Some(changed_json) =
+                            delta_properties_excluding(changed_json, &m.pass_applied_property_keys)
+                        else {
+                            continue;
+                        };
+                        scene.apply_properties(&gpu.device, &gpu.queue, &changed_json);
                         // Keep the descriptor in sync with the live-applied
                         // delta (merged, like `merge_scene_properties` on
                         // the host): the next generation-bump reapply in
@@ -7338,7 +7462,7 @@ fn run_renderer(
                         // (duplicate application + GPU reload).
                         if let Ok(changed) = serde_json::from_str::<
                             serde_json::Map<String, serde_json::Value>,
-                        >(changed_json)
+                        >(&changed_json)
                         {
                             let mut props: serde_json::Map<String, serde_json::Value> =
                                 serde_json::from_str(&scene.desc.user_properties_json)
@@ -8145,7 +8269,7 @@ mod tests {
         assert_eq!(scene_target_dimension(1919.6), 1920);
         assert_eq!(
             scene_target_dimension(1.0e9),
-            MAX_SCENE_TARGET_DIMENSION as u32
+            MAX_SCENE_TARGET_RAW_DIMENSION as u32
         );
     }
 
@@ -8155,17 +8279,53 @@ mod tests {
         assert_eq!(scene_target_extent(1920.0, 1080.0, 8192), (1920, 1080));
         // Device limit alone: aspect kept, both sides within the limit.
         assert_eq!(scene_target_extent(8000.0, 2000.0, 4096), (4096, 1024));
-        // The historical per-side cap still applies above the device limit.
-        assert_eq!(scene_target_extent(20000.0, 1000.0, 16384), (8192, 1000));
+        // No per-side 8192 pre-clamp: mirroring the renderer's fit exactly,
+        // a 20000x1000 scene on a 16384-limited device scales aspect-kept
+        // to the device limit (the old pre-clamp distorted it to 8192x1000).
+        assert_eq!(scene_target_extent(20000.0, 1000.0, 16384), (16384, 819));
+        // Above the device limit with a huge raw side: still aspect-kept.
+        assert_eq!(scene_target_extent(1.0e6, 500.0, 8192), (8192, 4));
         // Pixel budget alone: 8192x8192 would be ~67 MP, scaled to fit 40 MP.
         let (w, h) = scene_target_extent(8192.0, 8192.0, 16384);
         assert_eq!(w, h, "square stays square");
-        assert!(w <= 8192 && h <= 8192);
         assert!(u64::from(w) * u64::from(h) <= MAX_SCENE_TARGET_PIXELS);
         assert!(w > 6000, "budget scaling should not over-shrink: {w}");
         // NaN sides and a zero device limit never produce a zero extent.
         assert_eq!(scene_target_extent(f32::NAN, 100.0, 8192), (1, 100));
         assert_eq!(scene_target_extent(100.0, 100.0, 0), (1, 1));
+    }
+
+    #[test]
+    fn delta_properties_excluding_skips_keys_applied_this_pass() {
+        let applied = property_keys(r#"{"a":1,"b":2}"#);
+        assert_eq!(applied, HashSet::from(["a".to_string(), "b".to_string()]));
+        // Every delta key already applied by this pass's full apply: skip.
+        assert_eq!(delta_properties_excluding(r#"{"a":9}"#, &applied), None);
+        assert_eq!(
+            delta_properties_excluding(r#"{"a":9,"b":8}"#, &applied),
+            None
+        );
+        // A partially applied delta keeps only the unapplied keys.
+        let filtered = delta_properties_excluding(r#"{"a":9,"c":3}"#, &applied).expect("c remains");
+        let map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&filtered).unwrap();
+        assert_eq!(map.keys().collect::<Vec<_>>(), vec!["c"]);
+        assert_eq!(map["c"], serde_json::json!(3));
+        // Nothing applied yet: the delta passes through whole.
+        let all = delta_properties_excluding(r#"{"a":9}"#, &HashSet::new())
+            .expect("unapplied delta remains");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&all).unwrap(),
+            serde_json::json!({"a": 9})
+        );
+        // An unparseable delta passes through unchanged (apply no-ops on it,
+        // as before filtering existed); unparseable full JSON has no keys.
+        assert_eq!(
+            delta_properties_excluding("{corrupt", &applied).as_deref(),
+            Some("{corrupt")
+        );
+        assert!(property_keys("{corrupt").is_empty());
+        assert!(property_keys("123").is_empty());
     }
 
     #[test]

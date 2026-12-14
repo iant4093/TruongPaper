@@ -493,11 +493,57 @@ export const AllWallpapersView: React.FC<{
   const entries = useMemo<Entry[]>(() => {
     if (filter !== 'all') return baseEntries;
     // Downloads still running (or failed) come first among the wallpapers, grayed out.
-    const downloads = Object.values(downloadsById ?? {})
-      .filter((d) => !!d && d.state !== 'completed' && (!search
-        || (typeof d.title === 'string' && d.title.toLowerCase().includes(search))
-        || (typeof d.workshopId === 'string' && d.workshopId.includes(search))))
-      .map((download): Entry => ({ id: DOWNLOAD_PREFIX + download.workshopId, kind: 'download', download }));
+    // Sanitized snapshots (SteamWorkshopView twin): ONLY downloading/error
+    // entries render a live card (completed/cancelled/unknown are terminal),
+    // each entry is snapshotted field-by-field with string fallbacks before
+    // DownloadCard ever sees it — a null/non-object map or entry, a throwing
+    // getter, a non-string workshopId (skipped: it cannot key a card), or a
+    // duplicate workshopId degrades/skips per entry instead of throwing the
+    // render or feeding a non-string title/error child into the card.
+    const downloads: Entry[] = (() => {
+      const out: Entry[] = [];
+      const seen = new Set<string>();
+      let values: unknown[] = [];
+      try {
+        const map: unknown = downloadsById;
+        if (map && typeof map === 'object' && !Array.isArray(map)) {
+          try { values = Object.values(map as Record<string, unknown>); } catch { values = []; }
+        }
+      } catch { values = []; }
+      for (const raw of values) {
+        try {
+          if (!raw || typeof raw !== 'object') continue;
+          const entry = raw as Record<string, unknown>;
+          const readField = (field: string): unknown => {
+            try { return entry[field]; } catch { return undefined; }
+          };
+          const state: unknown = readField('state');
+          if (state !== 'downloading' && state !== 'error') continue;
+          const workshopId: unknown = readField('workshopId');
+          if (typeof workshopId !== 'string' || !workshopId || seen.has(workshopId)) continue;
+          const title: unknown = readField('title');
+          const titleText = typeof title === 'string' ? title : '';
+          if (search && !titleText.toLowerCase().includes(search) && !workshopId.includes(search)) continue;
+          seen.add(workshopId);
+          const error: unknown = readField('error');
+          const pct: unknown = readField('progressPercent');
+          const previewUrl: unknown = readField('previewUrl');
+          out.push({
+            id: DOWNLOAD_PREFIX + workshopId,
+            kind: 'download',
+            download: {
+              workshopId,
+              title: titleText,
+              state,
+              error: typeof error === 'string' ? error : '',
+              progressPercent: typeof pct === 'number' && Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0,
+              ...(typeof previewUrl === 'string' ? { previewUrl } : {}),
+            },
+          });
+        } catch { /* skip this entry */ }
+      }
+      return out;
+    })();
     if (downloads.length === 0) return baseEntries;
     const prefixEnd = baseEntries.findIndex((e) => e.kind === 'wallpaper');
     const at = prefixEnd === -1 ? baseEntries.length : prefixEnd;
@@ -664,8 +710,14 @@ export const AllWallpapersView: React.FC<{
           if (live) downloadCardElRef.current.set(id, live);
           return false;
         }
-        // An ID-LESS card cannot be attributed to a flight: inside only
-        // under the null-initiation fallback (no card captured).
+        // An ID-LESS card cannot be attributed by dataset: live-resolve
+        // this flight's own card first (SteamWorkshopView twin) — when one
+        // exists on this surface the id-less event card is a different
+        // card, never inside; only when no live card for this id exists at
+        // all does the null-initiation fallback (no card captured) count
+        // it inside.
+        const live = liveCardForId(id);
+        if (live) { downloadCardElRef.current.set(id, live); return false; }
         return downloadCardElRef.current.get(id) == null;
       }
       // Stale captured element (virtualized remount): refresh from the
@@ -1628,15 +1680,19 @@ export const AllWallpapersView: React.FC<{
   const softFailedRetryInFlightRef = useRef(false);
   const [softFailedRetrying, setSoftFailedRetrying] = useState(false);
   const onLoadFailedRetry = (event: React.MouseEvent<HTMLButtonElement>) => {
-    // Guarded activeElement read BEFORE setting the in-flight guard: a
-    // throwing read must not strand the guard (every later Retry dead).
+    // Guarded currentTarget + activeElement reads BEFORE setting the
+    // in-flight guard: a throwing read must not strand the guard (every
+    // later Retry dead). The captured button is reused for the settle
+    // refocus — event.currentTarget is never re-read after the claim.
+    const retryButton: HTMLButtonElement | null = (() => {
+      try { return event.currentTarget ?? null; } catch { return null; }
+    })();
     let activeElAtClick: unknown = null;
     try { activeElAtClick = document.activeElement; } catch { activeElAtClick = null; }
     if (loadFailedRetrying || loadFailedRetryInFlightRef.current) return;
     loadFailedRetryInFlightRef.current = true;
     const flight = ++loadFailedRetrySeqRef.current;
-    const retryButton = event.currentTarget;
-    const hadFocusAtInitiation = activeElAtClick === event.currentTarget || loadFailedHadFocusRef.current;
+    const hadFocusAtInitiation = (!!retryButton && activeElAtClick === retryButton) || loadFailedHadFocusRef.current;
     loadFailedHadFocusRef.current = hadFocusAtInitiation;
     loadFailedInitiationHadFocusRef.current = hadFocusAtInitiation;
     setLoadFailedRetrying(true);
@@ -1674,21 +1730,24 @@ export const AllWallpapersView: React.FC<{
           loadFailedHadFocusRef.current = false;
           if (!stillOwed) return;
           if (document.activeElement !== document.body) return;
-          if (retryButton.isConnected && !retryButton.disabled) retryButton.focus();
+          if (retryButton && retryButton.isConnected && !retryButton.disabled) retryButton.focus();
           else searchRef.current?.focus();
         });
       });
   };
   const onSoftFailedRetry = (event: React.MouseEvent<HTMLButtonElement>) => {
-    // Guarded activeElement read BEFORE setting the in-flight guard (see
-    // onLoadFailedRetry): a throwing read must not strand the guard.
+    // Guarded currentTarget + activeElement reads BEFORE setting the
+    // in-flight guard (see onLoadFailedRetry): a throwing read must not
+    // strand the guard. The captured button is reused at settle.
+    const retryButton: HTMLButtonElement | null = (() => {
+      try { return event.currentTarget ?? null; } catch { return null; }
+    })();
     let activeElAtClick: unknown = null;
     try { activeElAtClick = document.activeElement; } catch { activeElAtClick = null; }
     if (softFailedRetrying || softFailedRetryInFlightRef.current) return;
     softFailedRetryInFlightRef.current = true;
     const flight = ++softFailedRetrySeqRef.current;
-    const retryButton = event.currentTarget;
-    const hadFocusAtInitiation = activeElAtClick === event.currentTarget || softFailedHadFocusRef.current;
+    const hadFocusAtInitiation = (!!retryButton && activeElAtClick === retryButton) || softFailedHadFocusRef.current;
     softFailedHadFocusRef.current = hadFocusAtInitiation;
     softFailedInitiationHadFocusRef.current = hadFocusAtInitiation;
     setSoftFailedRetrying(true);
@@ -1724,7 +1783,7 @@ export const AllWallpapersView: React.FC<{
           softFailedHadFocusRef.current = false;
           if (!stillOwed) return;
           if (document.activeElement !== document.body) return;
-          if (retryButton.isConnected && !retryButton.disabled) retryButton.focus();
+          if (retryButton && retryButton.isConnected && !retryButton.disabled) retryButton.focus();
           else searchRef.current?.focus();
         });
       });

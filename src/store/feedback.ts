@@ -671,7 +671,12 @@ export const useFeedback = create<FeedbackState>((set, get) => {
           // stale queue. Abort this attempt (`{}`) and let the outer loop
           // recompute from the then-current state, nested entry included.
           const versionAtUpdater = confirmStateVersion;
-          const latestVisible = (() => { try { return safeEntryWithId<ConfirmRequest>(latest.confirm); } catch { return null; } })();
+          // ONE full snapshot pass for the visible entry: its id and shape
+          // validity describe the same read, so the queued-branch promotion
+          // below consumes THIS capture instead of re-reading `id` through a
+          // second `safeConfirmSnapshot` (a per-read-varying `id` getter
+          // could otherwise pair one read's id with another read's shape).
+          const latestVisible = (() => { try { return safeConfirmSnapshot(latest.confirm); } catch { return null; } })();
           const latestVisibleToken = latestVisible
             ? (strictInfo
               ? tokenForConfirmEntryStrict(latestVisible.entry)
@@ -721,7 +726,7 @@ export const useFeedback = create<FeedbackState>((set, get) => {
           // this queued entry must promote the next live queued question
           // into the slot instead of leaving it stranded behind the
           // empty/invalid occupant. A live visible prompt is kept.
-          const visibleFullSnap = latestVisible ? safeConfirmSnapshot(latestVisible.entry) : null;
+          const visibleFullSnap = latestVisible;
           if (confirmStateVersion !== versionAtUpdater) return {};
           const visibleOccupied = !!visibleFullSnap?.shapeValid && !isConfirmTokenSettled(latestVisibleToken);
           if (!visibleOccupied) {
@@ -1795,9 +1800,13 @@ useFeedback.subscribe((state, prev) => {
       const token = tokenForConfirmEntryStrict(snap.entry);
       if (token) { presentTokens.add(token); noteKnownConfirmToken(token, snap.id); }
     };
-    // Single-read snapshots: the visible entry's id is read once here and the
-    // same snapshot decides presence, missing-ness and the branches below.
-    const stateConfirmSnap = (() => { try { return safeEntryWithId<ConfirmRequest>(state.confirm); } catch { return null; } })();
+    // Single-read snapshots: the visible entry is captured ONCE here as a
+    // full snapshot (id + shape validity from the same read) and that same
+    // capture decides presence, missing-ness, slot liveness and the
+    // branches below — no second `safeConfirmSnapshot` read of `id` later
+    // in this pass (a per-read-varying `id` getter could otherwise pair
+    // one read's id with another read's shape).
+    const stateConfirmSnap = (() => { try { return safeConfirmSnapshot(state.confirm); } catch { return null; } })();
     notePresent(stateConfirmSnap);
     const stateQueueDetailed = safeArraySnapshotDetailed((() => { try { return state.confirmQueue; } catch { return []; } })());
     const stateQueue = stateQueueDetailed.items;
@@ -1825,10 +1834,9 @@ useFeedback.subscribe((state, prev) => {
     // slot for the promotion/flush triggers below — the old
     // `stateConfirmMissing` (no readable-id snapshot) missed a
     // shape-invalid occupant entirely, stranding the queue behind it.
-    const stateConfirmFullSnap = (() => { try { return safeConfirmSnapshot(state.confirm); } catch { return null; } })();
-    const stateSlotLive = !!stateConfirmFullSnap?.shapeValid
-      && !isConfirmTokenSettled(stateConfirmFullSnap
-        ? tokenForConfirmEntry(stateConfirmFullSnap.entry, stateConfirmFullSnap.id) : undefined);
+    const stateSlotLive = !!stateConfirmSnap?.shapeValid
+      && !isConfirmTokenSettled(stateConfirmSnap
+        ? tokenForConfirmEntry(stateConfirmSnap.entry, stateConfirmSnap.id) : undefined);
     const stateSlotEmptyOrInvalid = stateConfirmMissing || !stateSlotLive;
     const stateQueueNonEmpty = stateQueue.length > 0;
     // Foreign/invalid-head promotion also fires when the PREVIOUS slot held

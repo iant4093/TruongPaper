@@ -305,6 +305,43 @@ fn hardened_photo_client() -> Option<reqwest::Client> {
         .clone()
 }
 
+/// Pure redirect decision for one response: `Ok(Some(next))` follows
+/// `next`, `Ok(None)` returns the response as-is (not a redirect
+/// status, or a redirect status with no `Location` to follow), and
+/// `Err` rejects the hop (too many redirects, an invalid `Location`,
+/// or a next URL the validator refuses). Kept free of IO so the
+/// per-hop/max rules are unit-testable without a server; `location`
+/// is the raw `Location` header value (`Err(())` when it was not
+/// valid header text).
+fn decide_redirect(
+    current: &Url,
+    status: u16,
+    location: Option<Result<&str, ()>>,
+    redirects: usize,
+    validate: fn(&str) -> bool,
+) -> PhotoApiResult<Option<Url>> {
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return Ok(None);
+    }
+    let Some(location) = location else {
+        return Ok(None);
+    };
+    if redirects >= MAX_PHOTO_REDIRECTS {
+        return Err(PhotoApiError::Rejected("too many redirects".into()));
+    }
+    let location =
+        location.map_err(|_| PhotoApiError::Rejected("invalid redirect location".into()))?;
+    let next = current
+        .join(location)
+        .map_err(|_| PhotoApiError::Rejected("invalid redirect location".into()))?;
+    if !validate(next.as_str()) {
+        return Err(PhotoApiError::Rejected(
+            "redirected to a non-photo-API host".into(),
+        ));
+    }
+    Ok(Some(next))
+}
+
 /// Sends one GET, following redirects MANUALLY (at most
 /// [`MAX_PHOTO_REDIRECTS`]) so EVERY hop URL is validated against the
 /// photo-API domain BEFORE it is requested. The initial URL is
@@ -315,7 +352,19 @@ async fn send_validated_get(
     url: &str,
     query: &[(&str, &str)],
 ) -> PhotoApiResult<reqwest::Response> {
-    if !is_allowed_image_url(url) {
+    send_validated_get_validated(client, url, query, is_allowed_image_url).await
+}
+
+/// [`send_validated_get`] with an injectable URL validator (tests
+/// point it at a local `TcpListener` server; production always uses
+/// [`is_allowed_image_url`]).
+async fn send_validated_get_validated(
+    client: &reqwest::Client,
+    url: &str,
+    query: &[(&str, &str)],
+    validate: fn(&str) -> bool,
+) -> PhotoApiResult<reqwest::Response> {
+    if !validate(url) {
         return Err(PhotoApiError::Rejected(
             "request to a non-photo-API host".into(),
         ));
@@ -330,33 +379,29 @@ async fn send_validated_get(
             req = req.query(query);
         }
         let resp = req.send().await.map_err(transport_err)?;
-        if !is_allowed_image_url(resp.url().as_str()) {
+        if !validate(resp.url().as_str()) {
             return Err(PhotoApiError::Rejected(
                 "redirected to a non-photo-API host".into(),
             ));
         }
-        if !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-            return Ok(resp);
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .map(|h| h.to_str().map_err(|_| ()));
+        let next = decide_redirect(
+            &current,
+            resp.status().as_u16(),
+            location,
+            redirects,
+            validate,
+        )?;
+        match next {
+            Some(next) => {
+                redirects += 1;
+                current = next;
+            }
+            None => return Ok(resp),
         }
-        let Some(location) = resp.headers().get(reqwest::header::LOCATION) else {
-            return Ok(resp);
-        };
-        if redirects >= MAX_PHOTO_REDIRECTS {
-            return Err(PhotoApiError::Rejected("too many redirects".into()));
-        }
-        let location = location
-            .to_str()
-            .map_err(|_| PhotoApiError::Rejected("invalid redirect location".into()))?;
-        let next = current
-            .join(location)
-            .map_err(|_| PhotoApiError::Rejected("invalid redirect location".into()))?;
-        if !is_allowed_image_url(next.as_str()) {
-            return Err(PhotoApiError::Rejected(
-                "redirected to a non-photo-API host".into(),
-            ));
-        }
-        redirects += 1;
-        current = next;
     }
 }
 
@@ -1919,5 +1964,226 @@ mod tests {
         assert!(!is_route_not_found(br#"garbage {"error":"not_found"}"#));
         // Leading whitespace before the root object is fine.
         assert!(is_route_not_found(br#"  {"error":"not_found"}"#));
+    }
+
+    // --- Slice-97 redirect legs: pure decision rules + a local
+    // TcpListener HTTP server exercising the real request loop. ---
+
+    #[test]
+    fn redirect_decision_rules() {
+        let current = Url::parse("https://photos-api.iantruongphotography.com/v1/photos").unwrap();
+        let validate = is_allowed_image_url;
+        // Non-redirect statuses never follow, even with a Location.
+        for status in [200u16, 204, 400, 404, 500] {
+            assert_eq!(
+                decide_redirect(&current, status, Some(Ok("/next")), 0, validate)
+                    .unwrap()
+                    .is_none(),
+                true,
+                "status {status} must not follow"
+            );
+        }
+        // Redirect status without Location: response returned as-is.
+        assert!(decide_redirect(&current, 302, None, 0, validate)
+            .unwrap()
+            .is_none());
+        // Relative and absolute same-host Locations join/follow.
+        let next = decide_redirect(&current, 302, Some(Ok("/v1/images/x?y=1")), 0, validate)
+            .unwrap()
+            .expect("relative hop follows");
+        assert_eq!(
+            next.as_str(),
+            "https://photos-api.iantruongphotography.com/v1/images/x?y=1"
+        );
+        let next = decide_redirect(
+            &current,
+            307,
+            Some(Ok("https://iantruongphotography.com/album/a")),
+            MAX_PHOTO_REDIRECTS - 1,
+            validate,
+        )
+        .unwrap()
+        .expect("last allowed hop follows");
+        assert_eq!(next.host_str(), Some("iantruongphotography.com"));
+        // At the cap the next redirect errors instead of following.
+        let err = decide_redirect(
+            &current,
+            302,
+            Some(Ok("/next")),
+            MAX_PHOTO_REDIRECTS,
+            validate,
+        )
+        .expect_err("hop beyond the cap is rejected");
+        assert!(err.to_string().contains("too many redirects"), "{err}");
+        // Off-domain and lookalike hosts are rejected before following.
+        for loc in [
+            "https://evil.example.com/x",
+            "https://iantruongphotography.com.evil.example/x",
+            "http://photos-api.iantruongphotography.com/x",
+            "//evil.example.com/x",
+        ] {
+            let err = decide_redirect(&current, 302, Some(Ok(loc)), 0, validate)
+                .expect_err("off-domain hop is rejected");
+            assert!(
+                err.to_string().contains("non-photo-API host"),
+                "{loc}: {err}"
+            );
+        }
+        // Invalid header text and unparseable joins are rejected.
+        for loc in [Some(Err(())), Some(Ok("http://[invalid"))] {
+            let err = decide_redirect(&current, 302, loc, 0, validate)
+                .expect_err("invalid location is rejected");
+            assert!(
+                err.to_string().contains("invalid redirect location"),
+                "{err}"
+            );
+        }
+    }
+
+    /// One-shot HTTP server on a local port: answers `expected`
+    /// requests from `respond(path) -> (status, Option<Location>, body)`
+    /// and records every request target (path + query) it saw.
+    fn serve_local(
+        expected: usize,
+        respond: impl Fn(&str, u16) -> (u16, Option<String>, String) + Send + 'static,
+    ) -> (u16, Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_thread = seen.clone();
+        std::thread::spawn(move || {
+            for _ in 0..expected {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 8192];
+                let mut req = Vec::new();
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req.extend_from_slice(&buf[..n]);
+                            if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&req);
+                let target = text
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string();
+                seen_thread.lock().push(target.clone());
+                let (status, location, body) = respond(&target, port);
+                let mut resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                if let Some(loc) = location {
+                    resp.push_str(&format!("Location: {loc}\r\n"));
+                }
+                resp.push_str("\r\n");
+                resp.push_str(&body);
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (port, seen)
+    }
+
+    fn local_validator(url: &str) -> bool {
+        url.starts_with("http://127.0.0.1:")
+    }
+
+    #[tokio::test]
+    async fn validated_get_follows_hops_validating_each_and_queries_first_only() {
+        let (port, seen) = serve_local(3, {
+            move |path: &str, port: u16| {
+                let bare = path.split('?').next().unwrap_or(path);
+                match bare {
+                    "/start" => (302, Some("/hop1".into()), String::new()),
+                    "/hop1" => (
+                        302,
+                        Some(format!("http://127.0.0.1:{port}/final")),
+                        String::new(),
+                    ),
+                    _ => (200, None, "ok".into()),
+                }
+            }
+        });
+        let client = reqwest::Client::new();
+        let resp = send_validated_get_validated(
+            &client,
+            &format!("http://127.0.0.1:{port}/start"),
+            &[("a", "1"), ("b", "2")],
+            local_validator,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        let seen = seen.lock();
+        assert_eq!(seen.len(), 3, "every hop requested exactly once: {seen:?}");
+        assert!(
+            seen[0].contains("a=1") && seen[0].contains("b=2"),
+            "query rides the first request: {}",
+            seen[0]
+        );
+        assert!(
+            !seen[1].contains("a=1"),
+            "query not resent on hop 1: {}",
+            seen[1]
+        );
+        assert!(
+            !seen[2].contains("a=1"),
+            "query not resent on hop 2: {}",
+            seen[2]
+        );
+    }
+
+    #[tokio::test]
+    async fn validated_get_stops_at_max_redirects() {
+        let (port, seen) = serve_local(MAX_PHOTO_REDIRECTS + 1, |_path: &str, _port: u16| {
+            (302, Some("/loop".into()), String::new())
+        });
+        let client = reqwest::Client::new();
+        let err = send_validated_get_validated(
+            &client,
+            &format!("http://127.0.0.1:{port}/loop"),
+            &[],
+            local_validator,
+        )
+        .await
+        .expect_err("redirect loop must be rejected at the cap");
+        assert!(err.to_string().contains("too many redirects"), "{err}");
+        assert_eq!(
+            seen.lock().len(),
+            MAX_PHOTO_REDIRECTS + 1,
+            "initial request plus the cap-many follows, then refusal"
+        );
+    }
+
+    #[tokio::test]
+    async fn validated_get_never_requests_off_domain_hop() {
+        let (port, seen) = serve_local(1, |_path: &str, _port: u16| {
+            (
+                302,
+                Some("http://evil.example.com/steal".into()),
+                String::new(),
+            )
+        });
+        let client = reqwest::Client::new();
+        let err = send_validated_get_validated(
+            &client,
+            &format!("http://127.0.0.1:{port}/start"),
+            &[],
+            local_validator,
+        )
+        .await
+        .expect_err("off-domain hop must be rejected");
+        assert!(err.to_string().contains("non-photo-API host"), "{err}");
+        assert_eq!(seen.lock().len(), 1, "off-domain hop was never requested");
     }
 }

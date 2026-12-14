@@ -153,10 +153,14 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
   // native named setter coerces and stores an item under ANY string
   // name — reserved names included — without disturbing the interface
   // member of the same name (and never the prototype for `__proto__`).
-  const RESERVED_NAMES = new Set<string>([
-    'length', 'getItem', 'setItem', 'removeItem', 'clear', 'key',
-    ...Object.getOwnPropertyNames(Object.prototype),
-  ]);
+  // Round-51 #98: "reserved" is NOT the static snapshot below — it is
+  // ANY member found on the object's CURRENT prototype chain
+  // (findInterfaceOwner's descriptor walk). A replacement prototype
+  // carrying a NON-reserved custom member ('custom51') reserves that
+  // name too (chain wins reads, keys/descriptor exclude the item,
+  // existence probes see it without invoking an accessor), exactly
+  // like the native legacy platform object resolving named reads
+  // through whatever chain the object currently has.
   // Round-49 #98: reserved reads are gated on the ACTUAL prototype
   // chain of the target, not the static RESERVED_NAMES set: the
   // native legacy platform object resolves named reads through
@@ -189,8 +193,11 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
     if (!owner) return { found: false, value: undefined };
     return { found: true, value: Reflect.get(owner, prop, receiver) };
   };
+  // Round-51 #98: consult the FULL chain descriptors — any member
+  // present anywhere above the target reserves the name, whether or
+  // not it appears in any static snapshot of interface names.
   const isReservedOnChain = (target: object, prop: string): boolean =>
-    RESERVED_NAMES.has(prop) && findInterfaceOwner(target, prop) !== null;
+    findInterfaceOwner(target, prop) !== null;
   // Round-47 #98: symbol-named props live on a SIDE MAP, like the native
   // Storage's ordinary symbol backings: `s[sym] = v` reads back raw
   // (uncoerced — a number/object value round-trips as itself, NOT
@@ -228,12 +235,14 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       // exactly like the native legacy platform object). Resolving
       // through the prototype with the proxy as receiver keeps the
       // brand-checked length getter/methods working.
-      if (typeof prop === 'string' && RESERVED_NAMES.has(prop)) {
+      if (typeof prop === 'string') {
         // Round-49 #98: gated on the ACTUAL chain — an unmodified
         // chain resolves the interface member; after
         // `setPrototypeOf(s, null)` (or a replacement prototype)
         // the name is un-reserved and falls through to the item /
         // chain read below, exactly like the native object.
+        // Round-51 #98: no static name gate — a non-snapshot chain
+        // member (custom replacement-proto name) wins the read too.
         const member = interfaceMemberOnChain(target, prop, receiver);
         if (member.found) return member.value;
       }

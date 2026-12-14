@@ -129,6 +129,53 @@ describe('round-42 #98 browser-preview installer reset', () => {
     expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
   });
 
+  it('round-51 #98: per-read-CHANGING holder probe — a __TAURI_INTERNALS__ getter returning a FRESH holder object on every read can never verify live (identity re-read mismatches), so install escalates to a wholesale reinstall: afterwards consecutive holder reads are IDENTICAL, invoke works on a fresh seed, and labels are main', async () => {
+    installBrowserPreviewMocksIfNeeded();
+    await invoke('settings_update', { settings: { fpsCap: 120 } });
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+    const realHolder = (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__;
+    let reads = 0;
+    Object.defineProperty(window, '__TAURI_INTERNALS__', {
+      configurable: true, enumerable: true,
+      get() { reads += 1; return { ...realHolder }; },
+    });
+    // Sanity: per-read-changing (two reads, two identities).
+    const w = window as unknown as { __TAURI_INTERNALS__: unknown };
+    expect(w.__TAURI_INTERNALS__).not.toBe(w.__TAURI_INTERNALS__);
+    expect(() => installBrowserPreviewMocksIfNeeded()).not.toThrow();
+    // Wholesale replace landed: the holder is STABLE across reads now.
+    const after1 = w.__TAURI_INTERNALS__;
+    const after2 = w.__TAURI_INTERNALS__;
+    expect(after1).toBe(after2);
+    expect(reads).toBeGreaterThanOrEqual(2);
+    // Fresh seed (marker gone) + labels repaired.
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(60);
+    expect(getCurrentWindow().label).toBe('main');
+    expect(getCurrentWebview().label).toBe('main');
+  });
+
+  it('round-51 #98: probe NULL-LABEL repair — metadata with BOTH label legs nulled fails the label probe, so install repairs EVERY label leg back to main on the LIVE singleton (marker survives: a null label is a label-switch repair, NOT a wholesale reinstall)', async () => {
+    installBrowserPreviewMocksIfNeeded();
+    await invoke('settings_update', { settings: { fpsCap: 120 } });
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+    const internals = (window as unknown as {
+      __TAURI_INTERNALS__: {
+        metadata: {
+          currentWindow: { label: string | null };
+          currentWebview: { label: string | null; windowLabel: string | null };
+        };
+      };
+    }).__TAURI_INTERNALS__;
+    internals.metadata.currentWindow.label = null;
+    internals.metadata.currentWebview.label = null;
+    internals.metadata.currentWebview.windowLabel = null;
+    expect(() => installBrowserPreviewMocksIfNeeded()).not.toThrow();
+    expect(getCurrentWindow().label).toBe('main');
+    expect(getCurrentWebview().label).toBe('main');
+    // Cheap label repair: the live backend singleton (and its marker survives).
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+  });
+
   it('round-44 #98: callback-field partial install — a live invoke whose callback field was deleted/non-function/throwing/with a bogus registry forces a FRESH reinstall (seed restored, fields usable again)', async () => {
     const internalsOf = () => (window as unknown as {
       __TAURI_INTERNALS__: Record<string, unknown>;

@@ -19,7 +19,7 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({ save: (opts: unknown) => saveMock(
 import { useModalFocus } from '../src/lib/useModalFocus';
 import { SteamAuthModal } from '../src/components/SteamAuthModal';
 import { PresetBar } from '../src/components/PresetBar';
-import { PlaylistsView } from '../src/components/views/PlaylistsView';
+import { PlaylistsView, parsePlaylistExport } from '../src/components/views/PlaylistsView';
 import { useAppStore } from '../src/store/useAppStore';
 import { CancelledError, useFeedback } from '../src/store/feedback';
 import { getPlaylistsBusyState, setPlaylistsBusy } from '../src/components/playlistsBusy';
@@ -3489,7 +3489,10 @@ describe('round-50 #94 export canonical numeric equivalence + sparse holes', () 
     const b = await runExport();
     expect(b).toBeNull();
     expect(saveMock).not.toHaveBeenCalled();
-    expect(useFeedback.getState().toasts.some((t) => t.tone === 'error' && t.message.includes('invalid'))).toBe(true);
+    // Round-51 #94: EXACT label + message for the presets hole (index 1
+    // in the exported presets list → "#2", singular preset wording).
+    expect(useFeedback.getState().toasts.some((t) => t.tone === 'error'
+      && t.message === 'Could not save the playlists: 1 preset could not be saved to a file that can be loaded back (“#2”): it is invalid. Fix or remove it first.')).toBe(true);
     // Saved-albums hole at index 1.
     const holeyAlbums: unknown[] = [validAlbum];
     holeyAlbums.length = 2;
@@ -3584,5 +3587,156 @@ describe('round-50 #94 export canonical numeric equivalence + sparse holes', () 
       ctxSpy.mockRestore();
       cleanup();
     }
+  });
+});
+
+describe('round-51 #94 export/import canonical spelling + PresetBar blank-name same-id + sparse hole label', () => {
+  const validAlbum51 = { albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: '', isEnabled: true, addedAt: 0 };
+  const seedExport51 = (playlists: unknown, presetsByWallpaper: Record<string, unknown>) => {
+    useAppStore.setState({
+      playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true,
+      playlists: playlists as never,
+      presetsByWallpaper: presetsByWallpaper as never,
+      savedAlbums: [validAlbum51] as never,
+    });
+  };
+  const runExport51 = async () => {
+    invokeMock.mockClear();
+    saveMock.mockClear();
+    useFeedback.setState({ toasts: [] });
+    render(<PlaylistsView />);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
+    cleanup();
+    const call = invokeMock.mock.calls.find(([cmd]) => cmd === 'playlist_export');
+    return call ? JSON.parse((call[1] as { contents: string }).contents) : null;
+  };
+  const playlistWith51 = (itemId: string) => ({
+    playlistId: 'pl-spell94', name: 'Spell94', mode: 'mixed', intervalSeconds: 60,
+    items: [{ kind: 'workshop', wallpaperId: itemId }],
+  });
+  const preset51 = (presetId: string, wallpaperId: string, name = `P-${presetId}`) => ({
+    presetId, wallpaperId, name, properties: {}, adjustments: {},
+  });
+
+  it('export preset wallpaperId SPELLING asserts: every exported preset field is rewritten to the canonical workshop:<digits> value (bare/padded/space-after-colon/upper-prefix), while non-numeric ids keep their trimmed spelling; presetId/name pass through verbatim', async () => {
+    const phases: Array<{ field: string; item: string; expected: string }> = [
+      { field: '001', item: 'workshop:1', expected: 'workshop:1' },
+      { field: 'workshop: 001 ', item: '001', expected: 'workshop:1' },
+      { field: 'WORKSHOP:001', item: 'workshop:001', expected: 'workshop:1' },
+      { field: ' 0042 ', item: 'workshop:42', expected: 'workshop:42' },
+      { field: ' local:keep-94 ', item: 'local:keep-94', expected: 'local:keep-94' },
+      { field: 'workshop:abc', item: 'workshop:abc', expected: 'workshop:abc' },
+    ];
+    for (const [i, phase] of phases.entries()) {
+      const pid = `pspell94-${i}`;
+      seedExport51([playlistWith51(phase.item)], { 'workshop:unrelated94': [preset51(pid, phase.field, `Name ${pid}`)] });
+      const out = await runExport51();
+      expect(out, `phase ${phase.field}`).not.toBeNull();
+      expect(out.presets, `phase ${phase.field}`).toHaveLength(1);
+      expect(out.presets[0].wallpaperId, `phase ${phase.field}`).toBe(phase.expected);
+      expect(out.presets[0].presetId).toBe(pid);
+      expect(out.presets[0].name).toBe(`Name ${pid}`);
+    }
+  });
+
+  it('import-parse canonicalization legs: parsePlaylistExport rewrites playlist workshop items AND preset wallpaperIds to canonical workshop:<digits> (bare, padded, space-after-colon, upper-prefix), trims preset id/name, and keeps non-numeric trimmed spellings + photo items untouched', () => {
+    const file = {
+      format: 'truongpaper-playlists', version: 1, exportedAt: 0,
+      playlists: [{
+        playlistId: ' pl-in94 ', name: ' Import94 ', mode: 'mixed', intervalSeconds: 60,
+        items: [
+          { kind: 'workshop', wallpaperId: '001' },
+          { kind: 'workshop', wallpaperId: 'workshop: 002' },
+          { kind: 'workshop', wallpaperId: 'WORKSHOP:003' },
+          { kind: 'workshop', wallpaperId: ' 004 ' },
+          { kind: 'workshop', wallpaperId: ' local:keep-94 ' },
+          { kind: 'photo_api_draw' },
+        ],
+      }],
+      presets: [
+        { presetId: ' pin94-a ', wallpaperId: '005', name: ' A94 ', properties: {}, adjustments: {} },
+        { presetId: 'pin94-b', wallpaperId: 'workshop: 006 ', name: 'B94', properties: {}, adjustments: {} },
+        { presetId: 'pin94-c', wallpaperId: ' local:keep-94 ', name: 'C94', properties: {}, adjustments: {} },
+      ],
+      albumSlugs: [],
+    };
+    const parsed = parsePlaylistExport(JSON.stringify(file));
+    expect(parsed.playlists).toHaveLength(1);
+    expect(parsed.playlists[0].playlistId).toBe('pl-in94');
+    expect(parsed.playlists[0].name).toBe('Import94');
+    expect(parsed.playlists[0].items).toEqual([
+      { kind: 'workshop', wallpaperId: 'workshop:1' },
+      { kind: 'workshop', wallpaperId: 'workshop:2' },
+      { kind: 'workshop', wallpaperId: 'workshop:3' },
+      { kind: 'workshop', wallpaperId: 'workshop:4' },
+      { kind: 'workshop', wallpaperId: 'local:keep-94' },
+      { kind: 'photo_api_draw' },
+    ]);
+    expect(parsed.presets.map((p) => [p.presetId, p.wallpaperId, p.name])).toEqual([
+      ['pin94-a', 'workshop:5', 'A94'],
+      ['pin94-b', 'workshop:6', 'B94'],
+      ['pin94-c', 'local:keep-94', 'C94'],
+    ]);
+    expect(parsed.droppedPlaylists).toBe(0);
+    expect(parsed.droppedPresets).toBe(0);
+  });
+
+  it('sparse presets hole at index 2 names "#3" exactly (index-based label, not a hardcoded #2)', async () => {
+    const holeyPresets: unknown[] = [preset51('ph94a', 'workshop:1'), preset51('ph94b', 'workshop:1')];
+    holeyPresets.length = 3;
+    seedExport51([playlistWith51('workshop:1')], { 'workshop:1': holeyPresets });
+    const out = await runExport51();
+    expect(out).toBeNull();
+    expect(saveMock).not.toHaveBeenCalled();
+    expect(useFeedback.getState().toasts.some((t) => t.tone === 'error'
+      && t.message === 'Could not save the playlists: 1 preset could not be saved to a file that can be loaded back (“#3”): it is invalid. Fix or remove it first.')).toBe(true);
+  });
+
+  it('PresetBar blank-name SAME-ID legs: [blank-name, valid] and [valid, blank-name] duplicates of one presetId yield exactly ONE option (the valid name) in both orders and apply fires once with that id; blanking the selected preset\'s name wholesale clears the selection back to the placeholder', async () => {
+    const appliedIds: string[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'wallpaper_apply_preset') appliedIds.push((args as { presetId: string }).presetId);
+      return null;
+    });
+    const renderBar = (list: unknown[]) => {
+      useAppStore.setState({ presetsByWallpaper: { 'workshop:1': list } as never });
+      return render(<PresetBar wallpaperId="workshop:1" />);
+    };
+    const optionLabels = async () => {
+      await act(async () => { fireEvent.click(screen.getByRole('combobox', { name: 'Preset' })); });
+      return screen.getAllByRole('option').map((o) => o.textContent);
+    };
+    // Order 1: blank-name duplicate FIRST, valid second.
+    const a = renderBar([
+      { presetId: 'dup94', wallpaperId: 'workshop:1', name: '   ', properties: {}, adjustments: {} } as never,
+      { presetId: 'dup94', wallpaperId: 'workshop:1', name: 'Real94', properties: {}, adjustments: {} } as never,
+    ]);
+    expect(await optionLabels()).toEqual([expect.stringContaining('Choose a preset'), 'Preset: Real94']);
+    await act(async () => { fireEvent.click(screen.getAllByRole('option')[1]); });
+    await waitFor(() => expect(appliedIds).toEqual(['dup94']));
+    expect(screen.getByRole('combobox', { name: 'Preset' }).textContent).toContain('Preset: Real94');
+    a.unmount();
+    appliedIds.length = 0;
+    // Order 2: valid FIRST, blank-name duplicate second.
+    const b = renderBar([
+      { presetId: 'dup94', wallpaperId: 'workshop:1', name: 'Real94', properties: {}, adjustments: {} } as never,
+      { presetId: 'dup94', wallpaperId: 'workshop:1', name: '   ', properties: {}, adjustments: {} } as never,
+    ]);
+    expect(await optionLabels()).toEqual([expect.stringContaining('Choose a preset'), 'Preset: Real94']);
+    await act(async () => { fireEvent.click(screen.getAllByRole('option')[1]); });
+    await waitFor(() => expect(appliedIds).toEqual(['dup94']));
+    // Wholesale blanking: same id, name blanked — selection must clear.
+    await act(async () => {
+      useAppStore.setState({
+        presetsByWallpaper: {
+          'workshop:1': [
+            { presetId: 'dup94', wallpaperId: 'workshop:1', name: '   ', properties: {}, adjustments: {} },
+          ],
+        } as never,
+      });
+    });
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Preset' }).textContent).toContain('Choose a preset'));
+    expect(screen.getByRole('combobox', { name: 'Preset' }).textContent).not.toContain('Real94');
+    b.unmount();
   });
 });

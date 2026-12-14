@@ -370,6 +370,18 @@ pub struct RotationScheduler {
     /// advance over the rollback index. Free (manual/source-change/
     /// rollback) entries are absent here.
     deferred_tags: HashMap<(String, String, usize), u64>,
+    /// Originating plan `seq` per queued position entry: recorded when the
+    /// entry is tagged with its owning plan's seq, and preserved across a
+    /// failed-persist re-queue — which retags the *release* key in
+    /// `deferred_tags` to `0` (the owning plan already succeeded, so no
+    /// later success matches its seq) while the entry's age for ordering
+    /// against newer persisted positions is still its origin seq.
+    position_entry_seqs: HashMap<(String, String, usize), u64>,
+    /// Highest origin `seq` successfully persisted per `(monitor, playlist)`
+    /// (see `persist_position_changes_with_origins`): a queued entry whose
+    /// origin seq is older must never persist over the newer position —
+    /// the drains drop it instead (see `position_persist_is_stale`).
+    last_persisted_position_seq: HashMap<(String, String), u64>,
     /// Playlist position before the latest unconfirmed advance, per monitor. Restored (in memory
     /// and in the DB) when the rotation that advanced it exhausts its retries, so the persisted
     /// position never permanently desyncs from the displayed item.
@@ -434,6 +446,8 @@ impl RotationScheduler {
             position_persist_retry_at: HashMap::new(),
             revision_deferred_positions: std::collections::BTreeSet::new(),
             deferred_tags: HashMap::new(),
+            position_entry_seqs: HashMap::new(),
+            last_persisted_position_seq: HashMap::new(),
             position_prev: HashMap::new(),
             detached_in_flight: HashMap::new(),
             next_wake: None,
@@ -642,6 +656,7 @@ impl RotationScheduler {
                             .cloned()
                             .collect();
                         for change in deferred {
+                            self.record_position_entry_seq(&change, plan.seq);
                             self.deferred_tags.insert(change, plan.seq);
                         }
                     }
@@ -966,6 +981,7 @@ impl RotationScheduler {
         match tag {
             Some(seq) => {
                 self.deferred_tags.insert(entry.clone(), seq);
+                self.record_position_entry_seq(&entry, seq);
                 self.revision_deferred_positions.insert(monitor_id);
             }
             None => {
@@ -982,12 +998,66 @@ impl RotationScheduler {
         request_replan();
     }
 
-    /// Clears a position entry's failed-persist attempt count and backoff
-    /// timestamp (a successful write, a superseded drop, or a fresh queue —
-    /// see the callers).
+    /// Clears a position entry's failed-persist attempt count, backoff
+    /// timestamp and recorded origin seq (a successful write, a superseded
+    /// drop, or a fresh queue — see the callers; a fresh queue re-records
+    /// its origin seq right after this clear via its tag).
     fn clear_position_persist_state(&mut self, entry: &(String, String, usize)) {
         self.position_persist_attempts.remove(entry);
         self.position_persist_retry_at.remove(entry);
+        self.position_entry_seqs.remove(entry);
+    }
+
+    /// Records `entry`'s originating plan seq (when nonzero) for the
+    /// stale-persist guard: kept across release-tag retags so an older
+    /// backoff entry stays recognizably older than a newer persisted one.
+    fn record_position_entry_seq(&mut self, entry: &(String, String, usize), seq: u64) {
+        if seq != 0 {
+            self.position_entry_seqs.insert(entry.clone(), seq);
+        }
+    }
+
+    /// The originating plan seq of a queued entry: its recorded origin, or
+    /// its (nonzero) deferred tag when none was recorded. `None` for a
+    /// freely persistable entry with no owning plan seq (its ordering
+    /// against persisted positions is queue order, as before).
+    fn position_entry_origin_seq(
+        &self,
+        entry: &(String, String, usize),
+        tag: Option<u64>,
+    ) -> Option<u64> {
+        self.position_entry_seqs
+            .get(entry)
+            .copied()
+            .or_else(|| tag.filter(|seq| *seq != 0))
+    }
+
+    /// Whether a queued entry must be dropped rather than persisted: its
+    /// originating plan is older than the newest position already
+    /// persisted for the same monitor+playlist, so persisting it would
+    /// overwrite the newer displayed position (the older-backoff-entry
+    /// case: it failed its write, backed off, and came due after a newer
+    /// advance landed).
+    fn position_persist_is_stale(&self, entry: &(String, String, usize), tag: Option<u64>) -> bool {
+        match (
+            self.position_entry_origin_seq(entry, tag),
+            self.last_persisted_position_seq
+                .get(&(entry.0.clone(), entry.1.clone())),
+        ) {
+            (Some(seq), Some(&last)) => seq < last,
+            _ => false,
+        }
+    }
+
+    /// Records a successful persist of `entry` under its deferred `tag`:
+    /// the per-(monitor, playlist) high-water mark of persisted origin
+    /// seqs the stale guard above compares against.
+    fn note_position_persisted(&mut self, entry: &(String, String, usize), tag: Option<u64>) {
+        if let Some(seq) = self.position_entry_origin_seq(entry, tag) {
+            let key = (entry.0.clone(), entry.1.clone());
+            let last = self.last_persisted_position_seq.entry(key).or_insert(0);
+            *last = (*last).max(seq);
+        }
     }
 
     /// Whether a queued entry's persist backoff has elapsed at `now` (no
@@ -1040,6 +1110,7 @@ impl RotationScheduler {
         match tag {
             Some(seq) => {
                 self.deferred_tags.insert(entry.clone(), seq);
+                self.record_position_entry_seq(&entry, seq);
                 self.revision_deferred_positions.insert(monitor_id);
             }
             None => {
@@ -1146,6 +1217,22 @@ impl RotationScheduler {
         let mut persist = Vec::new();
         let mut held = Vec::new();
         for change in std::mem::take(&mut self.position_changes) {
+            // Stale-persist guard: an entry whose originating plan is older
+            // than the newest position already persisted for this
+            // monitor+playlist must be dropped, never drained — persisting
+            // it would overwrite the newer displayed position (an older
+            // entry that failed its write, backed off, and came due after
+            // a newer advance landed). A named owning plan for this exact
+            // slot adopts the entry first (its fresh seq supersedes the
+            // stale origin, as the held path below retags it).
+            if let Some(owning) = owning_seq(&change, &self.retries).filter(|seq| *seq != 0) {
+                self.record_position_entry_seq(&change, owning);
+            }
+            if self.position_persist_is_stale(&change, self.deferred_tags.get(&change).copied()) {
+                self.deferred_tags.remove(&change);
+                self.clear_position_persist_state(&change);
+                continue;
+            }
             // A failed-persist backoff that has not elapsed yet holds the
             // entry queued as-is (tag and mark untouched): draining it
             // now would retry the failing write on this tick instead of
@@ -1180,6 +1267,7 @@ impl RotationScheduler {
                 let tag = owning
                     .or_else(|| self.deferred_tags.get(&change).copied())
                     .unwrap_or(0);
+                self.record_position_entry_seq(&change, tag);
                 self.deferred_tags.insert(change.clone(), tag);
                 held.push(change);
             } else {
@@ -1212,6 +1300,17 @@ impl RotationScheduler {
         let mut kept = Vec::new();
         for change in std::mem::take(&mut self.position_changes) {
             let tag = self.deferred_tags.get(&change).copied();
+            // Stale-persist guard (see `position_persist_is_stale`): an
+            // older backoff entry whose origin seq predates the newest
+            // persisted position for its playlist is discarded outright,
+            // even when this success would otherwise release it —
+            // releasing it would persist the older index over the newer
+            // one. Its tag and backoff state go with it.
+            if self.position_persist_is_stale(&change, tag) {
+                self.deferred_tags.remove(&change);
+                self.clear_position_persist_state(&change);
+                continue;
+            }
             // A failed-persist backoff not yet elapsed keeps the entry
             // queued (tag intact) even for a releasing success: the
             // write is retried at its paced due time, not on this tick.
@@ -1254,6 +1353,8 @@ impl RotationScheduler {
         self.position_persist_attempts
             .retain(|(id, _, _), _| id != monitor_id);
         self.position_persist_retry_at
+            .retain(|(id, _, _), _| id != monitor_id);
+        self.position_entry_seqs
             .retain(|(id, _, _), _| id != monitor_id);
     }
 
@@ -2526,6 +2627,7 @@ impl RotationScheduler {
                     } => Some((playlist_id.clone(), *index)),
                     _ => None,
                 };
+                let mut retagged: Vec<(String, String, usize)> = Vec::new();
                 for (change, tag) in self.deferred_tags.iter_mut() {
                     if change.0 != monitor_id || *tag != predecessor_seq {
                         continue;
@@ -2538,7 +2640,13 @@ impl RotationScheduler {
                     };
                     if matches_slot {
                         *tag = seq;
+                        retagged.push(change.clone());
                     }
+                }
+                // The adopted entries now belong to the fresh plan: their
+                // origin seq follows the retag (see `position_entry_seqs`).
+                for change in &retagged {
+                    self.record_position_entry_seq(change, seq);
                 }
                 // Predecessor-tagged entries the slot-scoped retag above
                 // did not adopt (a fallback to a different slot) carry a
@@ -3296,9 +3404,15 @@ fn manual_generation_current_routed_group(
         return false;
     }
     // The global generation is bumped only by `photo_rotate_next(None)`, which
-    // targets PhotoApi-source monitors: it supersedes photo plans only, never
-    // playlist or single-Workshop plans on other monitors.
-    if plan.source == WallpaperSource::PhotoApi
+    // targets PhotoApi-source monitors: it supersedes PhotoApi plans, and
+    // every routed-group plan (a plan stamped with its shared routed
+    // entry's group reaches monitors whose own source is a playlist or a
+    // single Workshop item while drawing the PhotoApi span source's
+    // entry, so the global manual photo action supersedes those too).
+    // A non-routed playlist or single-Workshop plan on another monitor is
+    // never superseded by it.
+    let routed_group_plan = !plan.manual_routed_generations.is_empty();
+    if (plan.source == WallpaperSource::PhotoApi || routed_group_plan)
         && generations.global != plan.manual_global_generation
     {
         return false;
@@ -3428,6 +3542,30 @@ fn application_identity_for(
     application_exe_identity(&install_dir)
 }
 
+/// Maximum entries kept in [`APPLICATION_PLAYABLE_CACHE`] before eviction.
+const APPLICATION_PLAYABLE_CACHE_MAX: usize = 512;
+
+/// Evicts the oldest half of the cache (by check stamp) once it reaches
+/// [`APPLICATION_PLAYABLE_CACHE_MAX`]: a full clear would throw away every
+/// fresh verdict and send the next tick back to re-hashing hundreds of
+/// executables at once, while the half being kept is still within its TTL.
+fn evict_oldest_half_application_playable(
+    cache: &mut std::collections::BTreeMap<String, ApplicationPlayableEntry>,
+) {
+    if cache.len() < APPLICATION_PLAYABLE_CACHE_MAX {
+        return;
+    }
+    let evict = cache.len() / 2;
+    let mut oldest_first: Vec<(Instant, String)> = cache
+        .iter()
+        .map(|(id, entry)| (entry.checked_at, id.clone()))
+        .collect();
+    oldest_first.sort();
+    for (_, id) in oldest_first.into_iter().take(evict) {
+        cache.remove(&id);
+    }
+}
+
 /// Stores a fresh (hashing) verdict in [`APPLICATION_PLAYABLE_CACHE`], bounded
 /// like the tick's own inserts, stamped at insert time.
 fn store_application_playable_verdict(
@@ -3436,9 +3574,7 @@ fn store_application_playable_verdict(
     playable: bool,
 ) {
     let mut cache = APPLICATION_PLAYABLE_CACHE.lock();
-    if cache.len() >= 512 {
-        cache.clear();
-    }
+    evict_oldest_half_application_playable(&mut cache);
     cache.insert(
         wallpaper_id.to_string(),
         ApplicationPlayableEntry {
@@ -4350,7 +4486,13 @@ fn persist_position_changes(
 /// monitor+playlist in the same drain (the rollback case: the unshown
 /// advance failed, the rollback index after it landed) is dropped instead
 /// of re-queued — re-queueing it would let a later drain persist it over
-/// the rollback index.
+/// the rollback index. A successful write also raises the drain's
+/// per-(monitor, playlist) persisted-seq high-water mark
+/// (`note_position_persisted`), and each change's origin seq is recorded
+/// before the writes so a failed entry's backoff re-queue (release tag
+/// retagged `0`) stays recognizably older than that mark: the drains
+/// drop such an entry instead of letting it persist over the newer
+/// position when its backoff comes due.
 fn persist_position_changes_with_origins(
     state: &AppState,
     scheduler: &mut RotationScheduler,
@@ -4358,6 +4500,11 @@ fn persist_position_changes_with_origins(
 ) {
     if changes.is_empty() {
         return;
+    }
+    for (change, tag) in &changes {
+        if let Some(seq) = tag {
+            scheduler.record_position_entry_seq(change, *seq);
+        }
     }
     let mut succeeded: Vec<bool> = Vec::with_capacity(changes.len());
     {
@@ -4373,6 +4520,7 @@ fn persist_position_changes_with_origins(
     }
     for i in 0..changes.len() {
         if succeeded[i] {
+            scheduler.note_position_persisted(&changes[i].0, changes[i].1);
             scheduler.clear_position_persist_state(&changes[i].0);
             continue;
         }
@@ -6222,6 +6370,55 @@ mod tests {
     }
 
     #[test]
+    fn older_backoff_entry_does_not_overwrite_newer_persisted_position() {
+        let mut sch = RotationScheduler::new(0);
+        let older = ("A".to_string(), "p1".to_string(), 2);
+        let newer = ("A".to_string(), "p1".to_string(), 3);
+        // The newer position (origin seq 7) persisted successfully: the
+        // high-water mark records it and never regresses.
+        sch.record_position_entry_seq(&newer, 7);
+        sch.note_position_persisted(&newer, Some(7));
+        sch.note_position_persisted(&newer, Some(3));
+        assert_eq!(
+            sch.last_persisted_position_seq
+                .get(&("A".to_string(), "p1".to_string())),
+            Some(&7)
+        );
+        // The older entry (origin seq 5) failed its write and sits in
+        // backoff retagged untagged (0) like a failed-persist re-queue:
+        // its recorded origin still marks it stale against seq 7.
+        let t0 = Instant::now();
+        sch.record_position_entry_seq(&older, 5);
+        assert!(sch.queue_position_persist_retry(older.clone(), Some(0), t0));
+        sch.position_persist_retry_at
+            .insert(older.clone(), Instant::now());
+        assert!(sch.position_persist_is_stale(&older, Some(0)));
+        // A releasing success must drop it instead of returning it for
+        // persistence over the newer index.
+        assert!(sch
+            .take_deferred_position_changes("A", 42, false)
+            .is_empty());
+        assert!(sch.position_changes.is_empty());
+        assert!(!sch.deferred_tags.contains_key(&older));
+        assert!(!sch.position_entry_seqs.contains_key(&older));
+        // The persistable drain drops it the same way (never held, never
+        // drained for writing).
+        sch.record_position_entry_seq(&older, 5);
+        assert!(sch.queue_position_persist_retry(older.clone(), None, t0));
+        sch.position_persist_retry_at
+            .insert(older.clone(), Instant::now());
+        assert!(sch.take_persistable_position_changes(&[]).is_empty());
+        assert!(sch.position_changes.is_empty());
+        assert!(!sch.position_entry_seqs.contains_key(&older));
+        // An entry at the high-water mark itself is not stale and drains.
+        sch.record_position_entry_seq(&newer, 7);
+        assert!(sch.queue_position_persist_retry(newer.clone(), None, t0));
+        sch.position_persist_retry_at
+            .insert(newer.clone(), Instant::now());
+        assert_eq!(sch.take_persistable_position_changes(&[]), vec![newer]);
+    }
+
+    #[test]
     fn queue_position_change_tagged_dedupe_moves_the_entry_to_the_back() {
         let mut sch = RotationScheduler::new(0);
         let first = ("A".to_string(), "p1".to_string(), 0);
@@ -7855,6 +8052,172 @@ mod tests {
     }
 
     #[test]
+    fn superseded_seqs_in_negative_guards() {
+        // Direct guard coverage for `superseded_seqs_in` (slice-97.8): the
+        // integration legs cover the timer/AppLaunch/forced captures, these
+        // pin when the latest stamped seq must NOT be captured.
+        fn run(
+            detached: &[u64],
+            rollback_base: bool,
+            latest: Option<u64>,
+            failures: bool,
+            retagged: bool,
+        ) -> Vec<u64> {
+            let detached_map: HashMap<String, Vec<(u64, Option<usize>)>> = HashMap::from([(
+                "A".to_string(),
+                detached.iter().map(|seq| (*seq, None)).collect(),
+            )]);
+            let position_prev: HashMap<String, (String, usize)> = if rollback_base {
+                HashMap::from([("A".to_string(), ("p1".to_string(), 0))])
+            } else {
+                HashMap::new()
+            };
+            let latest_seq: HashMap<String, u64> = latest
+                .map(|seq| HashMap::from([("A".to_string(), seq)]))
+                .unwrap_or_default();
+            let failures_map: HashMap<String, u8> = if failures {
+                HashMap::from([("A".to_string(), 1)])
+            } else {
+                HashMap::new()
+            };
+            let deferred_tags: HashMap<(String, String, usize), u64> = if retagged {
+                HashMap::from([(("A".to_string(), "p1".to_string(), 1), 9)])
+            } else {
+                HashMap::new()
+            };
+            RotationScheduler::superseded_seqs_in(
+                &detached_map,
+                &position_prev,
+                &latest_seq,
+                &deferred_tags,
+                &failures_map,
+                "A",
+            )
+        }
+        // Rollback base standing: latest is never captured (its rollback /
+        // retry bookkeeping still owns it), detached seqs still are.
+        assert_eq!(run(&[3], true, Some(9), false, true), vec![3]);
+        assert_eq!(run(&[], true, Some(9), false, true), Vec::<u64>::new());
+        // Latest already tracked detached: captured once, not duplicated.
+        assert_eq!(run(&[9, 3], false, Some(9), false, true), vec![9, 3]);
+        // Detached tracked + failure count standing (a retry is pending):
+        // latest is the pending retry's seq, captured neither when its
+        // entry is retagged with it nor when it is not.
+        assert_eq!(run(&[3], false, Some(9), true, true), vec![3]);
+        assert_eq!(run(&[3], false, Some(9), true, false), vec![3]);
+        // Detached tracked, no failures, but nothing retagged to the
+        // latest seq: not the completed-exhausted shape, not captured.
+        assert_eq!(run(&[3], false, Some(9), false, false), vec![3]);
+        // No latest stamped at all: detached seqs only.
+        assert_eq!(run(&[3], false, None, false, false), vec![3]);
+        // Positive controls: exhausted latest behind a detached prior is
+        // captured; with nothing detached the latest is captured outright.
+        assert_eq!(run(&[3], false, Some(9), false, true), vec![3, 9]);
+        assert_eq!(run(&[], false, Some(9), true, false), vec![9]);
+        // Another monitor's detached/latest state never leaks in.
+        let detached_other: HashMap<String, Vec<(u64, Option<usize>)>> =
+            HashMap::from([("B".to_string(), vec![(5, None)])]);
+        let latest_other: HashMap<String, u64> = HashMap::from([("B".to_string(), 9)]);
+        assert_eq!(
+            RotationScheduler::superseded_seqs_in(
+                &detached_other,
+                &HashMap::new(),
+                &latest_other,
+                &HashMap::new(),
+                &HashMap::new(),
+                "A",
+            ),
+            Vec::<u64>::new()
+        );
+    }
+
+    #[test]
+    fn app_launch_branch_discards_detached_prior_deferred_entry() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+        let mut s = RotationScheduler::new(0);
+        s.restore_positions(HashMap::from([("A".to_string(), ("p1".to_string(), 0))]));
+        // A detached prior advance from a previous scheduler instance
+        // (its outcome drained before this scheduler's first plan) owns a
+        // deferred entry for slot 2. The launch rotation advances 0 -> 1
+        // and its stamp kills the detached seq, so the AppLaunch branch
+        // must discard that entry slot-scoped at emission.
+        let detached_seq = 424_242;
+        s.detached_in_flight
+            .insert("A".to_string(), vec![(detached_seq, Some(2))]);
+        let stale_entry = ("A".to_string(), "p1".to_string(), 2);
+        s.position_changes.push(stale_entry.clone());
+        s.deferred_tags.insert(stale_entry.clone(), detached_seq);
+        s.revision_deferred_positions.insert("A".to_string());
+        let plans = s.plan(t0, &ticks, 0, false); // first plan: launch advance 0 -> 1
+        assert_eq!(plans.len(), 1);
+        assert!(matches!(
+            plans[0].action,
+            RotationAction::ShowPlaylistItem { index: 1, .. }
+        ));
+        assert!(
+            !s.deferred_tags.contains_key(&stale_entry),
+            "detached prior's deferred entry must be discarded at AppLaunch emission"
+        );
+        assert_eq!(
+            s.position_changes,
+            vec![("A".to_string(), "p1".to_string(), 1)]
+        );
+        assert!(!s.revision_deferred_positions.contains("A"));
+    }
+
+    #[test]
+    fn forced_next_discards_detached_prior_deferred_entry() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+        let mut s = RotationScheduler::new(0);
+        s.restore_positions(HashMap::from([("A".to_string(), ("p1".to_string(), 0))]));
+        let launch = s.plan(t0, &ticks, 0, false); // advance 0 -> 1, deferred
+        assert!(s.take_persistable_position_changes(&launch).is_empty());
+        assert_eq!(
+            s.deferred_tags.get(&("A".to_string(), "p1".to_string(), 1)),
+            Some(&launch[0].seq)
+        );
+        // The launch advance keeps running detached (no retry stands, so
+        // only the detached capture at the forced site can discard its
+        // entry when the forced plan's stamp kills its seq).
+        assert!(!note_outcome(
+            &mut s,
+            launch[0].clone(),
+            PLAN_STILL_RUNNING,
+            t0,
+            true
+        ));
+        assert!(s
+            .detached_in_flight
+            .get("A")
+            .is_some_and(|entries| entries.iter().any(|(seq, _)| *seq == launch[0].seq)));
+        s.note_force_next("A");
+        let plans = s.plan(secs(t0, 1), &ticks, 0, false); // forced advance 1 -> 2
+        assert_eq!(plans.len(), 1);
+        assert!(matches!(
+            plans[0].action,
+            RotationAction::ShowPlaylistItem { index: 2, .. }
+        ));
+        assert!(
+            !s.deferred_tags
+                .contains_key(&("A".to_string(), "p1".to_string(), 1)),
+            "detached prior's deferred entry must be discarded at forced emission"
+        );
+        assert_eq!(
+            s.position_changes,
+            vec![("A".to_string(), "p1".to_string(), 2)]
+        );
+        assert!(s.take_persistable_position_changes(&plans).is_empty());
+        s.note_succeeded(&plans[0]);
+        assert!(!s.revision_deferred_positions.contains("A"));
+    }
+
+    #[test]
     fn note_outcome_acceptance_gates_the_caller_persist() {
         let _guard = MANUAL_NOTES_TEST_LOCK.lock();
         let t0 = Instant::now();
@@ -7903,14 +8266,19 @@ mod tests {
     fn manual_rotation_bumps_the_generation_plans_are_checked_against() {
         let _guard = MANUAL_NOTES_TEST_LOCK.lock();
         let mut mine = photo_plan("GEN-MINE");
-        let other = photo_plan("GEN-OTHER");
-        assert!(manual_generation_current(&mine));
-        assert!(manual_generation_current(&other));
-        // Stamp what `plan` would stamp now, then a same-source manual re-apply
-        // (which the persisted-source recheck in `execute_plan` cannot see).
+        let mut other = photo_plan("GEN-OTHER");
+        // Stamp what `plan` would stamp now (the global generation may
+        // already have moved in an earlier test), then a same-source
+        // manual re-apply (which the persisted-source recheck in
+        // `execute_plan` cannot see).
         let (gen, global) = manual_generations_for("GEN-MINE");
         mine.manual_generation = gen;
         mine.manual_global_generation = global;
+        let (other_gen, other_global) = manual_generations_for("GEN-OTHER");
+        other.manual_generation = other_gen;
+        other.manual_global_generation = other_global;
+        assert!(manual_generation_current(&mine));
+        assert!(manual_generation_current(&other));
         note_manual_rotation(Some("GEN-MINE"), true);
         assert!(
             !manual_generation_current(&mine),
@@ -8001,6 +8369,62 @@ mod tests {
             !manual_generation_current_routed(&plan, Some("GEN-ELSEWHERE")),
             "a routed entry outside the stamped group supersedes the plan"
         );
+        let _ = take_manual_notes();
+    }
+
+    #[test]
+    fn global_generation_supersedes_routed_group_plans_of_any_source() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let _ = take_manual_notes();
+        // A non-PhotoApi plan stamped with its routed group (it draws the
+        // shared routed entry): a global photo note supersedes it even
+        // though its own source is Workshop/Playlist.
+        for (id, source) in [
+            (
+                "GEN-GLOBAL-ROUTE-WS",
+                WallpaperSource::Workshop {
+                    wallpaper_id: "w".into(),
+                },
+            ),
+            (
+                "GEN-GLOBAL-ROUTE-PL",
+                WallpaperSource::Playlist {
+                    playlist_id: "p".into(),
+                },
+            ),
+        ] {
+            let mut plan = photo_plan(id);
+            plan.source = source;
+            let (gen, global) = manual_generations_for(id);
+            plan.manual_generation = gen;
+            plan.manual_global_generation = global;
+            plan.manual_routed_generations = vec![(id.to_string(), gen)];
+            assert!(
+                manual_generation_current(&plan),
+                "{id}: routed-group plan current before the global note"
+            );
+            note_manual_rotation(None, false);
+            assert!(
+                !manual_generation_current(&plan),
+                "{id}: global note supersedes a routed-group plan of any source"
+            );
+            // Re-stamp at the new global: a fresh routed-group plan of the
+            // same source is current again.
+            let (_, global) = manual_generations_for(id);
+            plan.manual_global_generation = global;
+            assert!(manual_generation_current(&plan));
+        }
+        // A non-routed Workshop plan is still not superseded by the global
+        // note (covered in `manual_rotation_bumps...`): no stamped group.
+        let mut plan = photo_plan("GEN-GLOBAL-NOROUTE");
+        plan.source = WallpaperSource::Workshop {
+            wallpaper_id: "w".into(),
+        };
+        let (gen, global) = manual_generations_for("GEN-GLOBAL-NOROUTE");
+        plan.manual_generation = gen;
+        plan.manual_global_generation = global;
+        note_manual_rotation(None, false);
+        assert!(manual_generation_current(&plan));
         let _ = take_manual_notes();
     }
 
@@ -8848,6 +9272,60 @@ mod tests {
             Some(true)
         );
         cache.remove("VERDICT-STORE-TEST");
+    }
+
+    #[test]
+    fn application_playable_cache_evicts_oldest_half_not_everything() {
+        let identity = (
+            std::path::PathBuf::from("/nonexistent/truongpaper-test-exe"),
+            42,
+            std::time::SystemTime::now(),
+        );
+        let base = Instant::now();
+        {
+            let mut cache = APPLICATION_PLAYABLE_CACHE.lock();
+            // Staggered stamps, all in the past: half are strictly older
+            // than the other half, so the eviction boundary is exact.
+            for i in 0..APPLICATION_PLAYABLE_CACHE_MAX {
+                cache.insert(
+                    format!("EVICT-HALF-{i:04}"),
+                    ApplicationPlayableEntry {
+                        playable: true,
+                        identity: identity.clone(),
+                        checked_at: base
+                            - Duration::from_secs((APPLICATION_PLAYABLE_CACHE_MAX - i) as u64),
+                    },
+                );
+            }
+            assert!(cache.contains_key("EVICT-HALF-0000"));
+            assert!(cache.contains_key("EVICT-HALF-0511"));
+        }
+        // Storing past the cap evicts only the oldest half: the newer half
+        // (and the just-stored verdict) survive, instead of a full clear.
+        store_application_playable_verdict("EVICT-HALF-NEW", identity.clone(), true);
+        let mut cache = APPLICATION_PLAYABLE_CACHE.lock();
+        assert!(
+            cache.len() >= APPLICATION_PLAYABLE_CACHE_MAX / 2 + 1
+                && cache.len() <= APPLICATION_PLAYABLE_CACHE_MAX,
+            "bounded partial eviction: roughly half kept plus the new verdict, cache len {}",
+            cache.len()
+        );
+        assert!(!cache.contains_key("EVICT-HALF-0000"), "oldest evicted");
+        assert!(
+            !cache.contains_key("EVICT-HALF-0255"),
+            "boundary: the older half's newest entry is evicted"
+        );
+        assert!(
+            cache.contains_key("EVICT-HALF-0256"),
+            "newer half's oldest entry survives"
+        );
+        assert!(cache.contains_key("EVICT-HALF-0511"), "newest survives");
+        assert!(cache.contains_key("EVICT-HALF-NEW"), "just stored survives");
+        for i in APPLICATION_PLAYABLE_CACHE_MAX / 2..APPLICATION_PLAYABLE_CACHE_MAX {
+            cache.remove(&format!("EVICT-HALF-{i:04}"));
+        }
+        drop(cache);
+        APPLICATION_PLAYABLE_CACHE.lock().remove("EVICT-HALF-NEW");
     }
 
     #[test]

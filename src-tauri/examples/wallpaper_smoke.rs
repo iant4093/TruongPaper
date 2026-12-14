@@ -837,12 +837,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 smoke_dir.join("core"),
             )
             .with_bundled_assets_dir(Some(bundled));
-            let monitor = {
-                let mut cam = truongpaper_renderer::CameraState::new();
-                cam.pointer.x = 64.0;
-                cam.pointer.y = 64.0;
-                cam.pointer
-            };
+            // Explicit 64.0 monitor size (the `.into()` infers the
+            // loader's Vec2 parameter type; no pointer-field abuse).
+            let monitor = [64.0, 64.0].into();
             let graph = truongpaper_renderer::SceneGraph::load(&vfs, "scene.json", None, monitor)
                 .map_err(|e| format!("production WE scene load failed: {e}"))?;
             if !graph.warnings.is_empty() {
@@ -1473,7 +1470,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &vfs,
                 "scene.json",
                 None,
-                truongpaper_renderer::CameraState::new().pointer,
+                [64.0, 64.0].into(),
             )
             .map_err(|e| format!("puppet smoke scene load failed: {e}"))?;
             let mut renderer = truongpaper_renderer::SceneRenderer::new(
@@ -1572,9 +1569,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     max_lum = r;
                 }
             }
-            if center < 0.3 && max_lum < 0.3 {
+            // Centre-specific and finite: a NaN centre passed the old
+            // `< 0.3` test, and any bright pixel elsewhere (max_lum)
+            // masked a puppet that never drew at the centre.
+            if !center.is_finite() || center < 0.3 {
                 return Err(format!(
-                    "puppet GPU render drew no pixels (center={center}, max={max_lum})"
+                    "puppet GPU render must draw at the centre (center={center}, max={max_lum})"
                 )
                 .into());
             }
@@ -1648,7 +1648,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &vfs,
                 "scene.json",
                 None,
-                truongpaper_renderer::CameraState::new().pointer,
+                [64.0, 64.0].into(),
             )
             .map_err(|e| format!("embedded-video smoke scene load failed: {e}"))?;
             let mut renderer = truongpaper_renderer::SceneRenderer::new(
@@ -1747,9 +1747,215 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 f16_to_f32(u16::from_le_bytes([data[i + 2], data[i + 3]])),
                 f16_to_f32(u16::from_le_bytes([data[i + 4], data[i + 5]])),
             ];
-            if center.iter().any(|c| *c < 0.9) {
+            if center.iter().any(|c| !c.is_finite() || *c < 0.9) {
                 return Err(format!(
                     "embedded-video placeholder must draw white at the centre, got {center:?}"
+                )
+                .into());
+            }
+        }
+        // R8/RG88 effect-FBO formats through a passthrough effect:
+        // a genericimage pass copies `previous` into a 1-channel /
+        // 2-channel `_rt_` FBO, a second genericimage pass samples
+        // that FBO back to the layer output. The pipeline-build loop
+        // above only CREATES the composite pipelines at these
+        // formats (lazy — no draw ever validated the pairing); here
+        // the production scene path draws through them and the full
+        // centre tuple must show exactly the channels the FBO format
+        // carries: R8 keeps R only (G/B zero), RG88 keeps R+G (B zero).
+        for (fmt_tag, expect_g) in [("r8", false), ("rg88", true)] {
+            let smoke_dir = std::env::temp_dir().join(format!(
+                "truongpaper-smoke-fbo-{fmt_tag}-{}",
+                std::process::id()
+            ));
+            let _smoke_guard = SmokeDirGuard::new(smoke_dir.clone());
+            let write = |rel: &str, content: &[u8]| -> Result<(), Box<dyn std::error::Error>> {
+                let path = smoke_dir.join(rel);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(path, content)?;
+                Ok(())
+            };
+            write(
+                "models/pic.json",
+                br#"{ "material": "materials/pic.json", "width": 64, "height": 64 }"#,
+            )?;
+            write(
+                "materials/pic.json",
+                br#"{ "passes": [ { "shader": "genericimage2", "blending": "translucent", "textures": ["pic"] } ] }"#,
+            )?;
+            {
+                // Uncompressed RGBA8888 `.tex`: uniform (200, 100, 50).
+                let rgba: Vec<u8> = [200u8, 100, 50, 255].repeat(64);
+                let mut b: Vec<u8> = Vec::new();
+                let cstr = |b: &mut Vec<u8>, s: &str| {
+                    b.extend_from_slice(s.as_bytes());
+                    b.push(0);
+                };
+                cstr(&mut b, "TEXV0005");
+                cstr(&mut b, "TEXI0001");
+                for v in [0i32, 0, 8, 8, 8, 8, 0] {
+                    b.extend(v.to_le_bytes());
+                }
+                cstr(&mut b, "TEXB0003");
+                for v in [1i32, -1, 1, 8, 8, 0, 0, rgba.len() as i32] {
+                    b.extend(v.to_le_bytes());
+                }
+                b.extend_from_slice(&rgba);
+                write("materials/pic.tex", &b)?;
+            }
+            write(
+                "materials/passthrough.json",
+                br#"{ "passes": [ { "shader": "genericimage2", "blending": "normal", "depthtest": "disabled", "depthwrite": "disabled", "cullmode": "nocull", "textures": [null] } ] }"#,
+            )?;
+            write(
+                "effects/passthrough/effect.json",
+                format!(
+                    r#"{{ "version": 1, "name": "ProbePassthrough",
+                       "passes": [
+                         {{ "material": "materials/passthrough.json", "target": "_rt_ProbeBuf",
+                            "bind": [{{ "name": "previous", "index": 0 }}] }},
+                         {{ "material": "materials/passthrough.json",
+                            "bind": [{{ "name": "_rt_ProbeBuf", "index": 0 }}] }} ],
+                       "fbos": [ {{ "name": "_rt_ProbeBuf", "scale": 1, "format": "{fmt_tag}" }} ] }}"#
+                )
+                .as_bytes(),
+            )?;
+            write(
+                "scene.json",
+                br#"{ "general": { "orthogonalprojection": { "width": 64, "height": 64 },
+                       "clearcolor": "0 0 0" },
+                "objects": [
+                  { "id": 1, "name": "Probe", "image": "models/pic.json",
+                    "origin": "32 32 0", "size": "64 64",
+                    "effects": [ { "file": "effects/passthrough/effect.json" } ] } ] }"#,
+            )?;
+            let bundled = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("resources/core-assets/assets");
+            let vfs = truongpaper_we_formats::WeVirtualFileSystem::mount(
+                smoke_dir.clone(),
+                smoke_dir.join("core"),
+            )
+            .with_bundled_assets_dir(Some(bundled));
+            let graph = truongpaper_renderer::SceneGraph::load(
+                &vfs,
+                "scene.json",
+                None,
+                [64.0, 64.0].into(),
+            )
+            .map_err(|e| format!("{fmt_tag} passthrough smoke scene load failed: {e}"))?;
+            let mut renderer = truongpaper_renderer::SceneRenderer::new(
+                &device,
+                &queue,
+                truongpaper_renderer::scene_renderer::HDR_FORMAT,
+                graph.scene_size,
+            );
+            let warnings = renderer.load(&device, &queue, &vfs, &graph);
+            if !warnings.is_empty() {
+                return Err(
+                    format!("{fmt_tag} passthrough smoke load warnings: {warnings:?}").into(),
+                );
+            }
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("smoke_fbo_target"),
+                size: wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: truongpaper_renderer::scene_renderer::HDR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = target.create_view(&Default::default());
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.render(
+                &device,
+                &queue,
+                &mut encoder,
+                &view,
+                &graph,
+                &truongpaper_renderer::CameraState::new(),
+                &truongpaper_renderer::FrameUniformInputs::default(),
+            );
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("smoke_fbo_readback"),
+                size: (512 * 64) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture {
+                    texture: &target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::ImageCopyBuffer {
+                    buffer: &buffer,
+                    layout: wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(512),
+                        rows_per_image: Some(64),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(Some(encoder.finish()));
+            let slice = buffer.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::Maintain::Wait);
+            let f16_to_f32 = |bits: u16| -> f32 {
+                let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+                let exp = ((bits >> 10) & 0x1f) as i32;
+                let frac = (bits & 0x3ff) as f32;
+                match exp {
+                    0 => sign * frac * 2f32.powi(-24),
+                    31 => {
+                        if frac == 0.0 {
+                            sign * f32::INFINITY
+                        } else {
+                            f32::NAN
+                        }
+                    }
+                    _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+                }
+            };
+            let data = slice.get_mapped_range();
+            let i = ((32 * 64 + 32) * 8) as usize;
+            let center = [
+                f16_to_f32(u16::from_le_bytes([data[i], data[i + 1]])),
+                f16_to_f32(u16::from_le_bytes([data[i + 2], data[i + 3]])),
+                f16_to_f32(u16::from_le_bytes([data[i + 4], data[i + 5]])),
+                f16_to_f32(u16::from_le_bytes([data[i + 6], data[i + 7]])),
+            ];
+            // Full tuple: R carries the source 200 (200/255 raw on
+            // this path), G carries 100 (100/255) only for rg88, B is
+            // dropped by both formats, alpha stays opaque. All finite.
+            let g_ok = if expect_g {
+                center[1].is_finite() && (0.35..=0.44).contains(&center[1])
+            } else {
+                center[1].is_finite() && center[1].abs() < 0.02
+            };
+            if !center[0].is_finite()
+                || !(0.75..=0.82).contains(&center[0])
+                || !g_ok
+                || !center[2].is_finite()
+                || center[2].abs() >= 0.02
+                || !center[3].is_finite()
+                || center[3] < 0.9
+            {
+                return Err(format!(
+                    "{fmt_tag} passthrough centre tuple must be R~0.784 G{} B~0 A~1 finite, got {center:?}",
+                    if expect_g { "~0.392" } else { "~0" },
                 )
                 .into());
             }

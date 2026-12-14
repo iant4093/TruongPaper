@@ -63,4 +63,37 @@ describe('boot (src/main.tsx) DEV-import rejection', () => {
     expect(document.body.textContent).toContain('TruongPaper');
     expect(document.body.textContent).not.toContain('tray could not start');
   });
+  it('round-51 #95: main boot — the DEV module DYNAMIC IMPORT ITSELF rejects (chunk load failure, installer never runs): boot continues on the doubled IPC, shell mounts, no boot-error UI', async () => {
+    document.body.innerHTML = '<div id="root"></div>';
+    vi.resetModules();
+    installSpy.mockClear();
+    vi.doMock('../src/dev/mockTauri', () => { throw new Error('mockTauri chunk exploded51'); });
+    try {
+      await import('../src/main');
+      await vi.waitFor(() => expect(document.querySelector('.studio-shell')).toBeTruthy());
+      // The import rejected before any installer call.
+      expect(installSpy).not.toHaveBeenCalled();
+      expect(document.body.textContent).not.toContain('TruongPaper could not start');
+      expect(document.querySelector('[role="alert"]')?.textContent ?? '').not.toContain('could not start');
+    } finally {
+      vi.doUnmock('../src/dev/mockTauri');
+    }
+  });
+
+  it('round-51 #95: tray-main boot — the DEV module DYNAMIC IMPORT ITSELF rejects: tray boot continues, popover shell mounts, installer never called with any label, no boot-error UI', async () => {
+    document.body.innerHTML = '<div id="tray-root"></div>';
+    vi.resetModules();
+    installSpy.mockClear();
+    vi.doMock('../src/dev/mockTauri', () => { throw new Error('mockTauri chunk exploded51-tray'); });
+    try {
+      await import('../src/tray/tray-main');
+      await vi.waitFor(() => expect(document.querySelector('.tray-shell')).toBeTruthy());
+      expect(installSpy).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain('TruongPaper');
+      expect(document.body.textContent).not.toContain('tray could not start');
+    } finally {
+      vi.doUnmock('../src/dev/mockTauri');
+    }
+  });
+
 });

@@ -677,6 +677,29 @@ mod cpal_backend {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
+    /// Whether the device started on (identified by the name stored
+    /// at `start`) is definitively absent from the current candidate
+    /// names. `false` whenever the comparison is inconclusive: no
+    /// stored name, no candidates, or every candidate name query
+    /// failed — only at least one known candidate name that does not
+    /// match the stored name counts as a disappearance. (On Windows
+    /// the candidate set is the single default output device, so
+    /// this is exactly "the default device changed".)
+    fn started_device_missing(stored: Option<&str>, candidate_names: &[Option<String>]) -> bool {
+        let Some(stored) = stored else {
+            return false;
+        };
+        let mut saw_known = false;
+        for name in candidate_names {
+            let Some(name) = name else { continue };
+            saw_known = true;
+            if name == stored {
+                return false;
+            }
+        }
+        saw_known
+    }
+
     /// Holds the live `cpal::Stream` (kept alive until [`LoopbackBackend::stop`]).
     #[derive(Default)]
     pub struct CpalLoopbackBackend {
@@ -751,16 +774,31 @@ mod cpal_backend {
             if self.failed.load(Ordering::Relaxed) {
                 return true;
             }
-            // The default device (Windows) / first loopback device (macOS) changed.
-            // Only a definite change counts: a missing current name (device query
-            // failed) against a stored name is NOT a change — treating `None` as
-            // different would restart-loop against the same device every health check.
+            // Compare against the STARTED device's name (stored at
+            // `start`): restart only when that device is definitively
+            // gone from the candidate set (Windows: the default
+            // output device changed, so the started name is no
+            // longer the sole candidate; macOS: the virtual driver
+            // that was opened disappeared). Comparing against the
+            // FIRST candidate instead would restart-loop forever
+            // whenever `start` fell back to a later candidate (the
+            // first device still enumerates but never opened).
+            // Only a definite disappearance counts: no stored name,
+            // an empty candidate list, or failed name queries are
+            // NOT a change — treating them as one would
+            // restart-loop against the same device every check.
+            let Some(stored) = self.device_name.as_deref() else {
+                return false;
+            };
             let host = cpal::default_host();
-            let current = find_device(&host).and_then(|(device, _)| device.name().ok());
-            match (&current, &self.device_name) {
-                (Some(current), Some(stored)) => current != stored,
-                _ => false,
-            }
+            let candidates = candidate_devices(&host);
+            started_device_missing(
+                Some(stored),
+                &candidates
+                    .iter()
+                    .map(|(device, _)| device.name().ok())
+                    .collect::<Vec<_>>(),
+            )
         }
     }
 
@@ -889,47 +927,14 @@ mod cpal_backend {
         out
     }
 
-    #[cfg(target_os = "windows")]
-    fn find_device(host: &cpal::Host) -> Option<(cpal::Device, cpal::SupportedStreamConfig)> {
-        let dev = host.default_output_device()?;
-        // Prefer a searched supported input config in a capturable
-        // format; fall back to the device defaults (the WASAPI loopback
-        // input may not enumerate on every driver).
-        let cfg = preferred_input_config(&dev)
-            .or_else(|| dev.default_output_config().ok())
-            .or_else(|| dev.default_input_config().ok())?;
-        Some((dev, cfg))
-    }
-
-    /// Searches input devices ONLY for known loopback/virtual drivers so the built-in
-    /// microphone is never opened.
-    #[cfg(target_os = "macos")]
-    fn find_device(host: &cpal::Host) -> Option<(cpal::Device, cpal::SupportedStreamConfig)> {
-        let devices = host.input_devices().ok()?;
-        for dev in devices {
-            let name = dev.name().unwrap_or_default().to_ascii_lowercase();
-            // A bare "tap" match would also hit names such as "Laptop Microphone".
-            if name.contains("blackhole")
-                || name.contains("loopback")
-                || name.contains("soundflower")
-            {
-                if let Some(cfg) =
-                    preferred_input_config(&dev).or_else(|| dev.default_input_config().ok())
-                {
-                    return Some((dev, cfg));
-                }
-            }
-        }
-        None
-    }
-
     /// Builds a stream supporting every `cpal` sample format this
     /// version lists (F32/F64 pass through; the integer formats are
     /// normalized to [-1, 1] f32), pushing normalized f32 frames. A
     /// device whose only/default format is e.g. I32 or U8 previously
     /// failed the whole capture as "unsupported loopback sample
     /// format"; converting here (with the config search in
-    /// `find_device` preferring the plain formats) keeps it usable.
+    /// `preferred_input_config` preferring the plain formats) keeps
+    /// it usable.
     fn build_capture_stream(
         device: &cpal::Device,
         config: &cpal::SupportedStreamConfig,
@@ -995,6 +1000,44 @@ mod cpal_backend {
                 / 9_223_372_036_854_775_808.0)
                 as f32),
             _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::started_device_missing;
+
+        fn names(list: &[&str]) -> Vec<Option<String>> {
+            list.iter().map(|s| Some(s.to_string())).collect()
+        }
+
+        #[test]
+        fn started_device_missing_only_on_definite_absence() {
+            // Started device still among candidates (even when it is
+            // not the first — the fallback-start case that used to
+            // restart-loop): not missing.
+            assert!(!started_device_missing(
+                Some("BlackHole 2ch"),
+                &names(&["Loopback", "BlackHole 2ch"])
+            ));
+            // Started device gone, other candidates remain: missing.
+            assert!(started_device_missing(
+                Some("BlackHole 2ch"),
+                &names(&["Loopback"])
+            ));
+            // Inconclusive comparisons never count as a change.
+            assert!(!started_device_missing(None, &names(&["Loopback"])));
+            assert!(!started_device_missing(Some("BlackHole 2ch"), &[]));
+            assert!(!started_device_missing(
+                Some("BlackHole 2ch"),
+                &[None, None]
+            ));
+            // A failed name query beside a known different name is
+            // still a definite absence of the started device.
+            assert!(started_device_missing(
+                Some("BlackHole 2ch"),
+                &[None, Some("Loopback".into())]
+            ));
         }
     }
 }

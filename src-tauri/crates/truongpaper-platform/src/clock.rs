@@ -816,7 +816,7 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
     };
     // Grandfathered tags whose language spans two subtags (`i-hak` /
     // `i_hak` -> `hak`, `i-lux` -> `lb`, `art-lojban` -> `jbo`,
-    // `zh-guoyu` -> `cmn` (then `zh`), `zh-hakka` -> `hak`,
+    // `cel-gael` -> `gd`, `zh-guoyu` -> `cmn` (then `zh`), `zh-hakka` -> `hak`,
     // `zh-min`/`zh-min-nan` -> `nan`, `zh-xiang` -> `hsn`): the
     // second subtag is language, not a script/region candidate, and the
     // leading `i`/`art` must not be taken as the extension singleton
@@ -827,6 +827,7 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
         ("i", Some("hak")) => Some("hak"),
         ("i", Some("lux")) => Some("lb"),
         ("art", Some("lojban")) => Some("jbo"),
+        ("cel", Some("gael")) => Some("gd"),
         ("zh", Some("guoyu")) => Some("cmn"),
         ("zh", Some("hakka")) => Some("hak"),
         ("zh", Some("min")) => Some("nan"),
@@ -1731,10 +1732,17 @@ mod tests {
         assert!(!locale_defaults_to_12_hour("zh-guoyu")); // cmn -> zh -> CN
         assert!(!locale_defaults_to_12_hour("zh-xiang")); // hsn -> CN
         assert!(locale_defaults_to_12_hour("zh-min-nan-Hant")); // nan_Hant -> TW
-                                                                // Aliases of the grandfathered first subtag canonicalize BEFORE
-                                                                // the grandfathered match (round-43, reusing `first_prefix`):
-                                                                // `zho-guoyu`/`chi-guoyu` are the `zh-guoyu` tag, `zho-hakka`
-                                                                // the `zh-hakka` tag, and so on.
+                                                                // Grandfathered `cel-gael` promotes to `gd` (round-51): bare
+                                                                // `cel` has no likely-region entry and would fall through to the
+                                                                // US 12-hour fallback, while `gd` maximizes to GB (24-hour) —
+                                                                // and a following region is read after the promotion.
+        assert!(!locale_defaults_to_12_hour("cel-gael")); // gd -> GB, 24-hour
+        assert!(!locale_defaults_to_12_hour("cel_gael")); // gd -> GB, 24-hour
+        assert!(!locale_defaults_to_12_hour("cel-gael-IE")); // gd_IE -> IE, 24-hour
+                                                             // Aliases of the grandfathered first subtag canonicalize BEFORE
+                                                             // the grandfathered match (round-43, reusing `first_prefix`):
+                                                             // `zho-guoyu`/`chi-guoyu` are the `zh-guoyu` tag, `zho-hakka`
+                                                             // the `zh-hakka` tag, and so on.
         assert!(!locale_defaults_to_12_hour("zho-guoyu")); // cmn -> zh -> CN
         assert!(!locale_defaults_to_12_hour("chi-guoyu"));
         assert!(locale_defaults_to_12_hour("zho-hakka-Hant")); // hak_Hant -> TW

@@ -1295,6 +1295,16 @@ const parkIsDirty = (park: { draft: Playlist; baseJson: string; stash?: Playlist
   safeJsonStringify(park.draft) !== park.baseJson || stashDiffersFromDerivedJson(park.stash ?? null, park.baseJson);
 
 export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void; onMore: () => void; onPlaylistDeleted?: (playlistId: string) => void; active?: boolean }> = ({ playlist, onClose, onMore, onPlaylistDeleted, active = true }) => {
+  // Single guarded playlistId snapshot (round-51): read ONCE per render here
+  // and reused by every keying/park/base-tick derivation below — a throwing
+  // or per-read-varying getter can no longer pair one id's park/base tick
+  // with another id's identity.
+  const playlistIdSnapshot: string = ((): string => {
+    try {
+      const v: unknown = playlist?.playlistId;
+      return typeof v === 'string' ? v : '';
+    } catch { return ''; }
+  })();
   const savePlaylist = useAppStore((s) => s.savePlaylist);
   const deletePlaylist = useAppStore((s) => s.deletePlaylist);
   const playbackNext = useAppStore((s) => s.playbackNext);
@@ -1325,7 +1335,17 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // playlistsLoadGateOk check): while the gate fails the buttons are
   // disabled instead of enabled-but-silent, and a refused activation
   // toasts the reason instead of returning silently.
-  const playlistsReadyGate = useAppStore((s) => !!s.loaded && !!s.playlistsLoaded && !s.loadFailed);
+  const playlistsReadyGate = useAppStore((s) => {
+    // Guarded snapshot (round-51): each flag read ONCE inside the try — a
+    // throwing getter on foreign seeded state fails CLOSED (not ready)
+    // instead of throwing out of the selector and taking the panel down.
+    try {
+      const loaded: unknown = s.loaded;
+      const playlistsLoaded: unknown = s.playlistsLoaded;
+      const loadFailed: unknown = s.loadFailed;
+      return !!loaded && !!playlistsLoaded && !loadFailed;
+    } catch { return false; }
+  });
   const playingHere = useAppStore((s) => {
     try {
       const list = Array.isArray(s.monitors) ? s.monitors : [];
@@ -1355,16 +1375,16 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // changed-elsewhere save guard still blocks overwriting the new copy.
   // Only a clean park (draft == baseJson AND stash == derived-from-base) is
   // just the old stored copy; either divergence reseeds draft+stash.
-  const parkedAtMount = parkedDraftFor(playlist.playlistId);
+  const parkedAtMount = parkedDraftFor(playlistIdSnapshot);
   const parkSeed: { draft: Playlist; baseJson: string; stash: PlaylistModeStash | null; baseTick?: number; writeTick?: number; isSavePark?: boolean } | null = (() => {
     try {
-    if (!parkedAtMount || !trimmedPlaylistIdsEqual(parkedAtMount.draft.playlistId, playlist.playlistId)) return null;
+    if (!parkedAtMount || !trimmedPlaylistIdsEqual(parkedAtMount.draft.playlistId, playlistIdSnapshot)) return null;
     // Incarnation continuity: a park from a deleted incarnation (the
     // playlist was deleted — e.g. from the Playlists tab — and recreated
     // under the same id while this panel was away) must not reseed its
     // edits onto the new incarnation, even if the away-purge watcher
     // missed the disappearance (park written after it was observed).
-    if (parkIncarnationStale(parkedAtMount, playlist.playlistId)) return null;
+    if (parkIncarnationStale(parkedAtMount, playlistIdSnapshot)) return null;
     if (!parkIsDirty(parkedAtMount)) return null;
     return { draft: parkedAtMount.draft, baseJson: parkedAtMount.baseJson, stash: parkedAtMount.stash ?? null, baseTick: parkedAtMount.baseTick, writeTick: parkedAtMount.writeTick, isSavePark: parkedAtMount.isSavePark };
     } catch { return null; }
@@ -1373,7 +1393,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // discarded/StrictMode-doubled render can never eat a seed it did not
   // commit): whatever was seeded above, the park is gone afterwards.
   useEffect(() => {
-    deleteParkedPlaylistDraftFor(playlist.playlistId);
+    deleteParkedPlaylistDraftFor(playlistIdSnapshot);
   }, []);
   const [draft, setDraft] = useState<Playlist>(() => (parkSeed ? clonePlaylistDraft(parkSeed.draft, playlist) : sanitizePlaylistDraft(playlist)));
   // Editor mode stash (other-mode picks + explicit-zero flag), parked with
@@ -1381,7 +1401,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // without the stash a selection switch would lose the other mode's
   // picks (reseeded on remount from the park, keyed by playlistId).
   const [editorStash, setEditorStash] = useState<PlaylistModeStash | null>(() =>
-    sanitizeStashForPlaylist(parkSeed?.stash ?? null, playlist.playlistId));
+    sanitizeStashForPlaylist(parkSeed?.stash ?? null, playlistIdSnapshot));
   const editorStashRef = useRef<PlaylistModeStash | null>(editorStash);
   const setEditorStashBoth = (next: PlaylistModeStash | null): void => {
     editorStashRef.current = next;
@@ -1556,13 +1576,13 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     const forId = nextFocusPlaylistIdRef.current;
     nextHadFocusRef.current = false;
     nextFocusPlaylistIdRef.current = null;
-    if (!active || !forId || !trimmedPlaylistIdsEqual(forId, playlist.playlistId)) return;
+    if (!active || !forId || !trimmedPlaylistIdsEqual(forId, playlistIdSnapshot)) return;
     if (document.activeElement !== document.body) return;
     focusNameInput();
     if (document.activeElement === document.body) {
       document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
     }
-  }, [playingHere, active, playlist.playlistId]);
+  }, [playingHere, active, playlistIdSnapshot]);
   const prevDeleteDisabledRef = useRef(false);
   useEffect(() => {
     const wasDisabled = prevDeleteDisabledRef.current;
@@ -1627,12 +1647,12 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // Base-advance tick for THIS instance's baseJsonRef, in the shared
   // module tick space. Seeded from the park seed's base tick (or the
   // latest tick recorded for this playlist at mount).
-  const baseSeqRef = useRef<number>(parkSeed?.baseTick ?? latestPlaylistBaseTick(playlist.playlistId));
+  const baseSeqRef = useRef<number>(parkSeed?.baseTick ?? latestPlaylistBaseTick(playlistIdSnapshot));
   // The ONLY way baseJsonRef advances: a changed value takes a fresh
   // shared tick (recorded as the playlist's latest base tick) so park
   // freshness can be ordered against it across instances; a same-value
   // assignment just adopts the latest known tick for that base.
-  const advanceBaseJson = (nextJson: string, forPlaylistId: string = playlist.playlistId): void => {
+  const advanceBaseJson = (nextJson: string, forPlaylistId: string = playlistIdSnapshot): void => {
     if (nextJson === baseJsonRef.current) {
       const latest = latestPlaylistBaseTickIfAny(forPlaylistId);
       if (latest !== undefined) baseSeqRef.current = latest;

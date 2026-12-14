@@ -473,6 +473,19 @@ fn remove_dangling_link(path: &Path) -> bool {
 /// unvalidated recovery `remove_entry_tree(dest)` would delete the whole
 /// library (or its parent) before restoring the aside copy. Returns `None`
 /// for any such name; callers fail closed / skip the entry untouched.
+/// Whether an ASCII-uppercased component stem is a Windows reserved
+/// device name: `CON`/`PRN`/`AUX`/`NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`,
+/// or the NT aliases `CONIN$`/`CONOUT$`/`CLOCK$`/`CONFIG$`.
+fn is_windows_reserved_device_stem(stem_upper: &str) -> bool {
+    matches!(
+        stem_upper,
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$" | "CONFIG$"
+    ) || (stem_upper.len() == 4
+        && (stem_upper.starts_with("COM") || stem_upper.starts_with("LPT"))
+        && stem_upper.as_bytes()[3].is_ascii_digit()
+        && stem_upper.as_bytes()[3] != b'0')
+}
+
 fn validated_import_dest(local_root: &Path, folder: &str) -> Option<PathBuf> {
     if folder.is_empty() {
         return None;
@@ -491,6 +504,31 @@ fn validated_import_dest(local_root: &Path, folder: &str) -> Option<PathBuf> {
         let stripped = component.trim_end_matches(['.', ' ']);
         if stripped.is_empty() || stripped == "." || stripped == ".." {
             return None;
+        }
+        // Windows reserved device names: a component whose stem (the
+        // part before the first dot, trailing spaces stripped) is a
+        // device name — CON/PRN/AUX/NUL/COM1-9/LPT1-9 or one of the
+        // NT device aliases CONIN$/CONOUT$/CLOCK$/CONFIG$ — aliases
+        // the device instead of a folder on Windows, extension forms
+        // (`con.txt`, `NUL.$$$`) included. Case-insensitive.
+        let stem = stripped
+            .split('.')
+            .next()
+            .unwrap_or(stripped)
+            .trim_end_matches(['.', ' ']);
+        let stem_upper = stem.to_ascii_uppercase();
+        if is_windows_reserved_device_stem(&stem_upper) {
+            return None;
+        }
+        // Windows 8.3 short-name aliases (`NAME~1`, `LONGFI~12.txt`):
+        // a component whose stem ends in `~` followed by digits can
+        // alias a different (long) name under short-name generation,
+        // so it must not be usable as a literal folder name either.
+        if let Some(tilde) = stem.rfind('~') {
+            let tail = &stem[tilde + 1..];
+            if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
         }
     }
     let mut components = Path::new(folder).components();
@@ -2565,8 +2603,48 @@ mod tests {
                 "folder {folder:?} must be rejected"
             );
         }
+        // Windows reserved device stems (case-insensitive, extension
+        // forms included) and 8.3 tilde aliases must not validate.
+        for folder in [
+            "CON",
+            "con",
+            "con.txt",
+            "PRN",
+            "aux.tar.gz",
+            "NUL",
+            "nul.$$$",
+            "COM1",
+            "com9.txt",
+            "LPT1",
+            "lpt9.dat",
+            "CONIN$",
+            "conin$.txt",
+            "CONOUT$",
+            "CLOCK$",
+            "CONFIG$",
+            "con .txt",
+            "foo~1",
+            "LONGFI~12",
+            "longfi~2.txt",
+            "~1",
+        ] {
+            assert_eq!(
+                validated_import_dest(root, folder),
+                None,
+                "folder {folder:?} must be rejected"
+            );
+        }
         // Plain names (including internal dots) stay valid.
-        for folder in ["foo", "my.wallpaper", "1234567890"] {
+        for folder in [
+            "foo",
+            "my.wallpaper",
+            "1234567890",
+            "com0",
+            "lpt0",
+            "console",
+            "a~b1",
+            "~x",
+        ] {
             assert_eq!(
                 validated_import_dest(root, folder),
                 Some(root.join(folder)),

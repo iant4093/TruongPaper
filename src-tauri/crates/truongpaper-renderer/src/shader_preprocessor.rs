@@ -576,10 +576,16 @@ fn hoist_sampler_declarations(source: &str) -> String {
                 // `.all()` read the terminated first chunk as "done"
                 // and severed the wrapped declarator list at the
                 // `#include`.
+                // Trailing comment-only/empty chunks (hoisted only by
+                // propagation from the last sampler) carry no `;` and
+                // must not decide termination: the last MEANINGFUL
+                // hoisted chunk does, or a sampler followed by a
+                // trailing comment read as unterminated and swallowed
+                // the following lines into the hoisted block.
                 let hoisted_unterminated = rendered
                     .iter()
                     .rev()
-                    .find(|(hoist, _)| *hoist)
+                    .find(|(hoist, chunk)| *hoist && !strip_comments(chunk).trim().is_empty())
                     .is_some_and(|(_, chunk)| !strip_comments(chunk).contains(';'));
                 let mut joined_code: String = rendered
                     .iter()
@@ -2922,6 +2928,16 @@ fn widening_rhs_width_depth(
             }
         }
     }
+    // Numeric literals read as identifiers here (`1`, `42`, `1e3` are
+    // all alphanumeric; hex spellings slip past `is_numeric_literal`):
+    // a digit-led alphanumeric token can never be an identifier, so
+    // check BEFORE `is_ident`, or a bare scalar literal took the
+    // unknown-width-2 fallback below.
+    if is_numeric_literal(rhs)
+        || (rhs.chars().next().is_some_and(|c| c.is_ascii_digit()) && is_ident(rhs))
+    {
+        return Some(1);
+    }
     if is_ident(rhs) {
         return widths.get(rhs).copied().or(Some(2));
     }
@@ -3522,6 +3538,12 @@ fn widen_narrow_binary_operand_depth(
                 let widen = |side: &str, w: usize| -> String {
                     if w == target {
                         side.to_string()
+                    } else if w == 1 {
+                        // Scalar branch splats (`vec4(s)`), matching the
+                        // HLSL ternary the GLSL branch must unify with —
+                        // zero-filling (`vec4(s, 0.0, 0.0, 0.0)`) changed
+                        // the value instead of widening its type.
+                        format!("vec{target}({side})")
                     } else {
                         format!(
                             "vec{target}({side}, {})",
@@ -5065,7 +5087,14 @@ impl PrefixTracker {
                 return;
             }
             // A lone `/` (division): fall through and process `b`
-            // normally (the slash itself was fed as a separator).
+            // normally (the slash itself was fed as a separator), but
+            // clear the identifier run / pending sample word first:
+            // the slash's whitespace feed parked the pre-division word
+            // as `sample_pending` (and left it in `b_run`), so a
+            // GROUPING paren after the division (`x / (y)`) read that
+            // stale word as a call name (`x(...)`) instead.
+            self.b_run.clear();
+            self.sample_pending = None;
         }
         if b == b'/' || b == b'"' {
             // Possible comment opener (next byte decides for `/`) or a
@@ -5988,15 +6017,26 @@ fn logical_line_chunks(src: &str) -> Vec<(usize, String)> {
     // view so `(`/`)`/`;` inside `/* … */` spans never desync depth.
     let masked_src = strip_comments(src);
     let masked_lines: Vec<&str> = masked_src.lines().collect();
+    let line_starts_in_block = line_block_comment_starts(src);
     for (i, line) in src.lines().enumerate() {
         // Preprocessor directives and comment-only lines are their own
         // chunk: merging them into the next statement would swallow the
         // statement into the directive/comment in the per-line passes.
         // Inside an incomplete wrapped statement they attach to the
         // pending buffer instead (see `buf_complete` above).
+        // The test runs on the MASKED line: a `#`/`//` inside a block
+        // comment is comment text, not a directive/line comment (the
+        // raw test flushed a pending wrapped statement at a `#…` line
+        // inside `/* … */`), and a directive after a same-line block
+        // comment (`/*c*/ #define …`) is one. A masked-empty line
+        // outside a block comment is a comment-only line (`//…` blanks
+        // to empty on the mask, as does a same-line block comment).
         let own_chunk = {
-            let t = line.trim_start();
-            t.starts_with('#') || t.starts_with("//")
+            let masked = masked_lines.get(i).copied().unwrap_or(line);
+            let masked_t = masked.trim_start();
+            let starts_in_block = line_starts_in_block.get(i).copied().unwrap_or(false);
+            masked_t.starts_with('#')
+                || (masked_t.is_empty() && !line.trim().is_empty() && !starts_in_block)
         };
         let attach_to_pending = own_chunk && started && !buf.is_empty() && buf_pending(&buf);
         if own_chunk && started && !buf.is_empty() && !attach_to_pending {
@@ -6104,6 +6144,80 @@ pub fn apply_truncating_assignment_compatibility(src: &str) -> String {
         .filter(|(_, w)| *w >= 1)
         .collect();
     let array_dims = declared_array_names(src);
+    // Scope-ambiguous names: declared at conflicting widths in
+    // different scopes (`uniform vec4 v;` global, `vec2 v;` local).
+    // `declared_vector_widths` DROPS such names entirely; the global
+    // overlay below must not resurrect them at the global width, or
+    // truncation in the shadowing scope sizes by the wrong width.
+    // A name is ambiguous when a `<type> <name>` declaration anywhere
+    // (outside struct bodies) carries a width different from another
+    // declaration of the same name; spellings the main scan missed
+    // entirely (no conflicting declaration) still overlay.
+    let ambiguous_width_names: HashSet<String> = {
+        let cleaned = strip_comments(src);
+        let spans = struct_body_spans(&cleaned);
+        let type_width = |ty: &str| match ty {
+            "float" | "int" | "uint" | "bool" | "float1" | "int1" | "uint1" | "bool1" => Some(1),
+            "vec2" | "float2" | "int2" | "uint2" | "bool2" | "ivec2" | "uvec2" | "bvec2" => Some(2),
+            "vec3" | "float3" | "int3" | "uint3" | "bool3" | "ivec3" | "uvec3" | "bvec3" => Some(3),
+            "vec4" | "float4" | "int4" | "uint4" | "bool4" | "ivec4" | "uvec4" | "bvec4" => Some(4),
+            _ => None,
+        };
+        let bytes = cleaned.as_bytes();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut ambiguous: HashSet<String> = HashSet::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let Some(w) = type_width(&cleaned[start..i]) else {
+                continue;
+            };
+            let mut j = i;
+            while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b'*') {
+                j += 1;
+            }
+            if j >= bytes.len() || !(bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                continue;
+            }
+            let ns = j;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let name = &cleaned[ns..j];
+            // A function declarator (`vec4 f(`) declares no variable.
+            let mut k = j;
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < bytes.len() && bytes[k] == b'(' {
+                i = j;
+                continue;
+            }
+            if spans.iter().any(|&(a, b)| ns >= a && ns < b) {
+                i = j;
+                continue;
+            }
+            match seen.entry(name.to_string()) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(w);
+                }
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    if *e.get() != w {
+                        ambiguous.insert(name.to_string());
+                    }
+                }
+            }
+            i = j;
+        }
+        ambiguous
+    };
     for (_start, chunk) in logical_line_chunks(src) {
         let line = chunk.as_str();
         let t = line.trim();
@@ -6148,7 +6262,7 @@ pub fn apply_truncating_assignment_compatibility(src: &str) -> String {
                 .unwrap_or("")
                 .trim()
                 .trim_end_matches(',');
-            if is_ident(name) {
+            if is_ident(name) && !ambiguous_width_names.contains(name) {
                 widths.insert(name.to_string(), width);
             }
         }
@@ -10141,7 +10255,18 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
                         let prefix = &t[..seg_start];
                         if prefix.matches('{').count() == prefix.matches('}').count() {
                             let mut rest = seg.trim();
+                            // Qualifiers and `layout(…)` interleave in
+                            // any order mid-line too (`layout(…) highp
+                            // attribute …`, `highp layout(…) attribute
+                            // …`): alternate both skips in one loop, or
+                            // the scan stops at whichever comes second
+                            // and the attribute falls through unlocated.
                             loop {
+                                let after_layout = skip_layout_prefix(rest);
+                                if after_layout.len() < rest.trim_start().len() {
+                                    rest = after_layout;
+                                    continue;
+                                }
                                 let first = rest.split_whitespace().next().unwrap_or("");
                                 if matches!(
                                     first,
@@ -10161,7 +10286,6 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
                                     break;
                                 }
                             }
-                            let rest = skip_layout_prefix(rest);
                             let first = rest.split_whitespace().next().unwrap_or("");
                             if (first == "attribute" || first == "in")
                                 && rest.split_whitespace().count() >= 2
@@ -13368,7 +13492,17 @@ fn upgrade_to_naga_glsl450(
                         let prefix = &masked_line[..seg_start];
                         if prefix.matches('{').count() == prefix.matches('}').count() {
                             let mut rest = seg.trim();
+                            // Qualifiers and `layout(…)` interleave
+                            // mid-line (`; layout(location = 0) varying
+                            // …`, `; flat layout(…) in …`): alternate
+                            // both skips in one loop, or the segment
+                            // head reads `layout` and never splits.
                             loop {
+                                let after_layout = skip_layout_prefix(rest);
+                                if after_layout.len() < rest.trim_start().len() {
+                                    rest = after_layout;
+                                    continue;
+                                }
                                 let first = rest.split_whitespace().next().unwrap_or("");
                                 if matches!(
                                     first,

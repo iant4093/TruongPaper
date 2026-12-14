@@ -5134,59 +5134,92 @@ impl SceneRenderer {
                     other => targets.get(other).map(|t: &GpuTarget| t.format),
                 };
                 let mut rebuilt_effects: std::collections::HashSet<usize> = Default::default();
-                for (gpu_step, plan_step) in steps.iter_mut().zip(plan.steps.iter()) {
+                // All-or-nothing PER EFFECT: stage every degraded pass
+                // of an effect first and commit only when ALL of them
+                // rebuild — committing pass-by-pass left a half-real
+                // chain running (real early passes feeding degraded
+                // downstream steps) when a later pass still failed.
+                let mut degraded_by_effect: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+                for (idx, (gpu_step, plan_step)) in steps.iter().zip(plan.steps.iter()).enumerate()
+                {
                     let EffectStep::Pass(p) = plan_step else {
                         continue;
                     };
                     if !matches!(gpu_step, GpuStep::Pass(None) | GpuStep::Copy { .. }) {
                         continue;
                     }
-                    let Some(fmt) = target_format(&p.target) else {
-                        continue;
-                    };
-                    let mut bindings: BTreeMap<u32, SlotBinding<'_>> = BTreeMap::new();
-                    for (slot, b) in &p.textures {
-                        bindings.insert(
-                            *slot,
-                            match b {
-                                TextureBinding::Target(id) => self.target_binding(
-                                    id,
-                                    targets,
-                                    plan.all_fbos().find(|f| &f.id == id).and_then(|f| f.uvs),
-                                ),
-                                TextureBinding::Asset(path) => self.asset_binding(path),
-                            },
-                        );
-                    }
-                    let tex0_format = match p.textures.get(&0) {
-                        Some(TextureBinding::Asset(path)) => {
-                            self.textures.get(path).and_then(|t| t.tex_format)
+                    degraded_by_effect
+                        .entry(p.effect_index)
+                        .or_default()
+                        .push(idx);
+                }
+                for (effect_index, indices) in degraded_by_effect {
+                    let mut staged: Vec<(usize, Box<GpuStep>)> = Vec::new();
+                    let mut all_built = true;
+                    for &idx in &indices {
+                        let EffectStep::Pass(p) = &plan.steps[idx] else {
+                            all_built = false;
+                            break;
+                        };
+                        let Some(fmt) = target_format(&p.target) else {
+                            all_built = false;
+                            break;
+                        };
+                        let mut bindings: BTreeMap<u32, SlotBinding<'_>> = BTreeMap::new();
+                        for (slot, b) in &p.textures {
+                            bindings.insert(
+                                *slot,
+                                match b {
+                                    TextureBinding::Target(id) => self.target_binding(
+                                        id,
+                                        targets,
+                                        plan.all_fbos().find(|f| &f.id == id).and_then(|f| f.uvs),
+                                    ),
+                                    TextureBinding::Asset(path) => self.asset_binding(path),
+                                },
+                            );
                         }
-                        _ => None,
-                    };
-                    if let Ok(mut pass) = self.build_we_pass(
-                        device,
-                        vfs,
-                        &p.shader,
-                        &p.combos,
-                        &p.constants,
-                        &bindings,
-                        tex0_format,
-                        p.target.clone(),
-                        fmt,
-                        p.blending,
-                    ) {
-                        pass.effect_index = p.effect_index;
-                        pass.pass_index = p.pass_index;
-                        if let (Some(d), Some(t)) = (
-                            plan.all_fbos().find(|f| f.id == p.target),
-                            targets.get(&p.target),
+                        let tex0_format = match p.textures.get(&0) {
+                            Some(TextureBinding::Asset(path)) => {
+                                self.textures.get(path).and_then(|t| t.tex_format)
+                            }
+                            _ => None,
+                        };
+                        match self.build_we_pass(
+                            device,
+                            vfs,
+                            &p.shader,
+                            &p.combos,
+                            &p.constants,
+                            &bindings,
+                            tex0_format,
+                            p.target.clone(),
+                            fmt,
+                            p.blending,
                         ) {
-                            pass.texel_scale =
-                                shrink_ratio((d.width, d.height), (t.width, t.height));
+                            Ok(mut pass) => {
+                                pass.effect_index = p.effect_index;
+                                pass.pass_index = p.pass_index;
+                                if let (Some(d), Some(t)) = (
+                                    plan.all_fbos().find(|f| f.id == p.target),
+                                    targets.get(&p.target),
+                                ) {
+                                    pass.texel_scale =
+                                        shrink_ratio((d.width, d.height), (t.width, t.height));
+                                }
+                                staged.push((idx, Box::new(GpuStep::Pass(Some(Box::new(pass))))));
+                            }
+                            Err(_) => {
+                                all_built = false;
+                                break;
+                            }
                         }
-                        *gpu_step = GpuStep::Pass(Some(Box::new(pass)));
-                        rebuilt_effects.insert(p.effect_index);
+                    }
+                    if all_built && staged.len() == indices.len() {
+                        for (idx, step) in staged {
+                            steps[idx] = *step;
+                        }
+                        rebuilt_effects.insert(effect_index);
                     }
                 }
                 if !rebuilt_effects.is_empty() {
@@ -6236,9 +6269,9 @@ impl SceneRenderer {
         // as the load VFS, remounted so the mmap-backed packages get a
         // second handle rather than cloning the (non-clone) mount.
         {
-            let mut remounted =
-                WeVirtualFileSystem::mount(vfs.wallpaper_dir.clone(), vfs.core_assets_dir.clone());
-            remounted.bundled_assets_dir = vfs.bundled_assets_dir.clone();
+            let remounted =
+                WeVirtualFileSystem::mount(vfs.wallpaper_dir.clone(), vfs.core_assets_dir.clone())
+                    .with_bundled_assets_dir(vfs.bundled_assets_dir.clone());
             self.shader_vfs = Some(Box::new(remounted));
         }
         let (w, h) = clamp_scene_size(device, graph.scene_size);

@@ -540,6 +540,11 @@ impl CameraSettings {
             let rounded = f.round();
             if rounded >= 1.0 {
                 parts.push(format!("{}mm", rounded as i64));
+            } else if f < 0.05 {
+                // Below the smallest tenth display: clamp to the
+                // minimum decimal rather than printing `0mm`
+                // (`trim_decimal(0.04)` rounds to tenths = 0).
+                parts.push("0.1mm".to_string());
             } else {
                 parts.push(format!("{}mm", trim_decimal(f)));
             }
@@ -977,8 +982,15 @@ pub fn parse_jpeg_exif(jpeg: &[u8]) -> Option<CameraSettings> {
         };
         let len = u16::from_be_bytes([lo, hi]) as usize;
         // Segment layout from the FF prefix at `marker_at - 1`: marker byte,
-        // two length bytes, then `len - 2` body bytes.
-        let body = jpeg.get(marker_at + 3..marker_at + 1 + len)?;
+        // two length bytes, then `len - 2` body bytes. A length below the
+        // two length bytes themselves is malformed: checked ranges
+        // (no wrapping/panicking slice arithmetic) reject the walk.
+        if len < 2 {
+            return None;
+        }
+        let body_start = marker_at.checked_add(3)?;
+        let body_end = marker_at.checked_add(1)?.checked_add(len)?;
+        let body = jpeg.get(body_start..body_end)?;
         if marker == 0xE1 && body.starts_with(b"Exif\0\0") {
             // Continue to a later APP1 when this one's TIFF payload does
             // not parse (see the streaming reader above).
@@ -1149,6 +1161,13 @@ fn parse_tiff(data: &[u8]) -> Option<CameraSettings> {
     }
     let tiff = Tiff { data, le };
     let ifd0 = tiff.u32(4)? as usize;
+    // A bogus IFD0 offset (zero, or out of bounds for even the entry
+    // count) is not an empty settings block: return `None` so the
+    // segment walks continue to a later APP1 that may carry the real
+    // EXIF, instead of returning `Some(default)` from this segment.
+    if ifd0 == 0 || tiff.u16(ifd0).is_none() {
+        return None;
+    }
     let mut out = CameraSettings::default();
     let mut exif_ifd = None;
     // Duplicate tags keep the FIRST VALID value: a later duplicate —
@@ -1169,8 +1188,15 @@ fn parse_tiff(data: &[u8]) -> Option<CameraSettings> {
                 }
             }
             0x8769 => {
+                // An out-of-bounds (or zero) pointer does not lock:
+                // only a pointer whose IFD entry count is readable
+                // claims the slot, so a later valid duplicate wins.
                 if exif_ifd.is_none() {
-                    exif_ifd = tiff.integer(typ, count, entry);
+                    if let Some(ifd) = tiff.integer(typ, count, entry) {
+                        if ifd != 0 && tiff.u16(ifd as usize).is_some() {
+                            exif_ifd = Some(ifd);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -1179,25 +1205,30 @@ fn parse_tiff(data: &[u8]) -> Option<CameraSettings> {
     if let Some(ifd) = exif_ifd {
         for (tag, typ, count, entry) in tiff.entries(ifd as usize) {
             match tag {
+                // Duplicate guards treat a ZERO value as unset: a
+                // first duplicate carrying `0` (a `0/125` exposure, a
+                // `0` ISO, …) must not block a later valid duplicate —
+                // zero counts as unset in every guard below. A later
+                // zero never overwrites an earlier valid value.
                 0x829A => {
-                    if out.exposure_rational.is_none() {
+                    if out.exposure_rational.is_none_or(|(n, d)| n == 0 || d == 0) {
                         out.exposure_rational = tiff.rational_pair(typ, count, entry);
                         out.exposure_s = out.exposure_rational.map(|(n, d)| n as f64 / d as f64);
                     }
                 }
                 0x829D => {
-                    if out.f_number_rational.is_none() {
+                    if out.f_number_rational.is_none_or(|(n, d)| n == 0 || d == 0) {
                         out.f_number_rational = tiff.rational_pair(typ, count, entry);
                         out.f_number = out.f_number_rational.map(|(n, d)| n as f64 / d as f64);
                     }
                 }
                 0x8827 => {
-                    if out.iso.is_none() {
+                    if out.iso.is_none_or(|iso| iso == 0) {
                         out.iso = tiff.integer(typ, count, entry);
                     }
                 }
                 0x920A => {
-                    if out.focal_length_mm.is_none() {
+                    if out.focal_length_mm.is_none_or(|f| f == 0.0) {
                         out.focal_length_mm = tiff.rational(typ, count, entry);
                     }
                 }
@@ -1649,6 +1680,17 @@ pub(crate) mod tests {
             ..Default::default()
         };
         assert_eq!(s.line().as_deref(), Some("0.4mm"));
+        // Sub-tenth focal length clamps to the minimum decimal, never `0mm`.
+        let s = CameraSettings {
+            focal_length_mm: Some(0.04),
+            ..Default::default()
+        };
+        assert_eq!(s.line().as_deref(), Some("0.1mm"));
+        let s = CameraSettings {
+            focal_length_mm: Some(0.001),
+            ..Default::default()
+        };
+        assert_eq!(s.line().as_deref(), Some("0.1mm"));
         // Tiny f-number: tenth rounding would print `f/0`.
         let s = CameraSettings {
             f_number: Some(0.04),
@@ -1735,6 +1777,61 @@ pub(crate) mod tests {
         let settings = parse_tiff(&t).expect("tiff parses");
         assert_eq!(settings.make.as_deref(), Some("Canon"));
         assert_eq!(settings.model.as_deref(), Some("EOS"));
+    }
+
+    #[test]
+    fn duplicate_zero_and_oob_exif_pointer_do_not_block_later_valid() {
+        // Bogus IFD0 offset: no settings block at all (`None`, so a
+        // later APP1 still gets its chance).
+        let mut bogus: Vec<u8> = b"II*\0".to_vec();
+        bogus.extend_from_slice(&9999u32.to_le_bytes());
+        assert!(parse_tiff(&bogus).is_none());
+        let mut zero_ifd0: Vec<u8> = b"II*\0".to_vec();
+        zero_ifd0.extend_from_slice(&0u32.to_le_bytes());
+        assert!(parse_tiff(&zero_ifd0).is_none());
+        // Segment length < 2 in the slice walk: `None`, no panic.
+        assert_eq!(
+            parse_jpeg_exif(&[0xFF, 0xD8, 0xFF, 0xE1, 0, 1, 0xFF, 0xDA]),
+            None
+        );
+
+        // IFD0: ExifIFD ptr OOB (9999), then a valid pointer.
+        // EXIF IFD: exposure 0/125 then 1/125, f-number 0/10 then
+        // 63/10, ISO 0 then 100, focal 0/1 then 12/1.
+        let exif_at = 8 + 2 + 2 * 12 + 4;
+        let rationals_at = exif_at + 2 + 8 * 12 + 4;
+        let mut t: Vec<u8> = b"II*\0".to_vec();
+        t.extend_from_slice(&8u32.to_le_bytes());
+        t.extend_from_slice(&2u16.to_le_bytes());
+        let entry = |t: &mut Vec<u8>, tag: u16, typ: u16, count: u32, value: [u8; 4]| {
+            t.extend_from_slice(&tag.to_le_bytes());
+            t.extend_from_slice(&typ.to_le_bytes());
+            t.extend_from_slice(&count.to_le_bytes());
+            t.extend_from_slice(&value);
+        };
+        entry(&mut t, 0x8769, 4, 1, 9999u32.to_le_bytes());
+        entry(&mut t, 0x8769, 4, 1, (exif_at as u32).to_le_bytes());
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t.extend_from_slice(&8u16.to_le_bytes());
+        let rat = |i: u32| ((rationals_at as u32) + i * 8).to_le_bytes();
+        entry(&mut t, 0x829A, 5, 1, rat(0)); // exposure 0/125
+        entry(&mut t, 0x829A, 5, 1, rat(1)); // exposure 1/125
+        entry(&mut t, 0x829D, 5, 1, rat(2)); // f-number 0/10
+        entry(&mut t, 0x829D, 5, 1, rat(3)); // f-number 63/10
+        entry(&mut t, 0x8827, 3, 1, [0, 0, 0, 0]); // ISO 0
+        entry(&mut t, 0x8827, 3, 1, [100, 0, 0, 0]); // ISO 100
+        entry(&mut t, 0x920A, 5, 1, rat(4)); // focal 0/1
+        entry(&mut t, 0x920A, 5, 1, rat(5)); // focal 12/1
+        t.extend_from_slice(&0u32.to_le_bytes());
+        for (n, d) in [(0u32, 125u32), (1, 125), (0, 10), (63, 10), (0, 1), (12, 1)] {
+            t.extend_from_slice(&n.to_le_bytes());
+            t.extend_from_slice(&d.to_le_bytes());
+        }
+        let settings = parse_tiff(&t).expect("later valid duplicates win");
+        assert_eq!(settings.exposure_rational, Some((1, 125)));
+        assert_eq!(settings.f_number_rational, Some((63, 10)));
+        assert_eq!(settings.iso, Some(100));
+        assert_eq!(settings.focal_length_mm, Some(12.0));
     }
 
     #[test]

@@ -48,6 +48,13 @@ pub struct SteamSession {
     /// claimed folder and only releases its own claim (see
     /// `recover_install_leftovers`).
     deleting_folders: Mutex<HashMap<String, u64>>,
+    /// Guest-download tempdir paths (`.guest-*` under `workshop-staging`)
+    /// claimed by tracked downloads, recorded when a guest download's
+    /// tempdir is discovered (see `DownloadGuard::record_guest_tempdir`)
+    /// and released on guard drop. Leftover recovery's guest sweep
+    /// skips these even when their contents look age-stale (a tracked
+    /// download in a long lookup/stall phase must not lose its tempdir).
+    claimed_guest_tempdirs: Mutex<HashSet<PathBuf>>,
     two_fa_tx: Mutex<Option<(u64, mpsc::Sender<String>)>>,
     tasks: Mutex<HashMap<u64, tokio::task::JoinHandle<Result<(), String>>>>,
     /// Task ids of sign-in runs, so a closed sign-in window can stop its QR session.
@@ -327,13 +334,40 @@ impl CancelSignal {
 
 struct DownloadGuard<'a> {
     downloads: &'a Mutex<HashMap<String, Arc<CancelSignal>>>,
+    claimed_guest_tempdirs: &'a Mutex<HashSet<PathBuf>>,
+    /// Tempdir paths this guard claimed (released from
+    /// `claimed_guest_tempdirs` on drop).
+    guest_tempdir_paths: Mutex<Vec<PathBuf>>,
     id: String,
     cancel: Arc<CancelSignal>,
+}
+
+impl DownloadGuard<'_> {
+    /// Claims a guest tempdir path discovered for this download: the
+    /// first recorder wins (a concurrent download's scan of the same
+    /// staging root must not double-claim or release another
+    /// download's tempdir).
+    fn record_guest_tempdir(&self, path: PathBuf) {
+        if self.claimed_guest_tempdirs.lock().insert(path.clone()) {
+            self.guest_tempdir_paths.lock().push(path);
+        }
+    }
+
+    fn has_claimed_guest_tempdir(&self) -> bool {
+        !self.guest_tempdir_paths.lock().is_empty()
+    }
 }
 
 impl Drop for DownloadGuard<'_> {
     fn drop(&mut self) {
         self.downloads.lock().remove(&self.id);
+        let claimed = std::mem::take(&mut *self.guest_tempdir_paths.lock());
+        if !claimed.is_empty() {
+            let mut set = self.claimed_guest_tempdirs.lock();
+            for path in &claimed {
+                set.remove(path);
+            }
+        }
     }
 }
 
@@ -380,6 +414,8 @@ impl SteamSession {
         }
         Ok(DownloadGuard {
             downloads: &self.downloads,
+            claimed_guest_tempdirs: &self.claimed_guest_tempdirs,
+            guest_tempdir_paths: Mutex::new(Vec::new()),
             id: id.to_owned(),
             cancel,
         })
@@ -1167,7 +1203,16 @@ async fn run_sidecar(
             session.unregister(id);
             return Ok(());
         }
+        let is_progress = matches!(ev, SidecarEvent::ProgressPercent(_));
         on_event(ev);
+        // Refresh the activity snapshot on progress events: it must
+        // describe the folder at the *last* event (the start of the
+        // next silence window), not at loop start. A stale loop-start
+        // snapshot compared equal to a post-write/no-change folder
+        // (or missed writes between events) misjudged the stall.
+        if is_progress {
+            activity = watch_activity(limits.watch_dir.as_deref()).await;
+        }
     }
     // Wait for the task to finish *while it stays registered* (so a concurrent drain
     // still finds and owns it), then take the handle only to collect its result.
@@ -1567,6 +1612,7 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
     active_downloads: Option<&Mutex<HashMap<String, Arc<CancelSignal>>>>,
     deleting_folders: Option<&Mutex<HashMap<String, u64>>>,
     pending_delete_dirs: Option<&[String]>,
+    claimed_guest_tempdirs: Option<&Mutex<HashSet<PathBuf>>>,
 ) {
     // The active set is re-checked under the registry lock immediately before each
     // folder delete/restore (per entry): a snapshot taken once at entry goes stale
@@ -1628,12 +1674,17 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
             }
         }
     };
+    // Collect every occupant (`symlink_metadata`, not `is_dir`): a
+    // regular file or a dangling link squatting on a backup/staging
+    // name is a leftover too — `is_dir` (which follows links) skipped
+    // dangling occupants entirely, and `remove_dir_all` alone could
+    // never clear the non-directory ones below.
     let entries = |dir: PathBuf| {
         std::fs::read_dir(dir)
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|e| e.path().is_dir())
+            .filter(|e| std::fs::symlink_metadata(e.path()).is_ok())
             .collect::<Vec<_>>()
     };
     // Whether the user deleted `target` since the backup at `backup_path`
@@ -1697,6 +1748,18 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
             continue;
         }
         if truongpaper_steam::local_sync::read_item_dir(&entry.path(), id).is_none() {
+            // A non-directory stale occupant (regular file, dangling
+            // link) can never be the preserved item copy: clear it
+            // (claimed like every other entry) instead of leaking it
+            // on every pass. A real directory that merely fails to
+            // parse stays for the next pass.
+            let is_real_dir = std::fs::symlink_metadata(entry.path())
+                .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
+            if !is_real_dir {
+                if let Some(_claim) = claim_deleting(id) {
+                    let _ = remove_occupant(&entry.path());
+                }
+            }
             continue;
         }
         let Some(_claim) = claim_deleting(id) else {
@@ -1740,9 +1803,9 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                 // Target is a valid item (readable `project.json`): the
                 // install completed before the crash, so the backup is
                 // superseded and discarded.
-                let _ = std::fs::remove_dir_all(path);
+                let _ = remove_occupant(path);
             } else if target_present && user_deleted(&target, path) {
-                let _ = std::fs::remove_dir_all(path);
+                let _ = remove_occupant(path);
             } else if target_present {
                 // Target exists but is not a valid item (no readable
                 // object `project.json`): never discard the backup —
@@ -1763,11 +1826,10 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                     );
                     return;
                 }
-                let removed = match std::fs::symlink_metadata(&target) {
-                    Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&target),
-                    Ok(_) => std::fs::remove_file(&target),
-                    Err(err) => Err(err),
-                };
+                // `remove_occupant`: a dir-link/junction target needs
+                // the `remove_dir` fallback, a real dir the tree
+                // removal, anything else a plain unlink.
+                let removed = remove_occupant(&target);
                 match removed {
                     Ok(()) => {
                         // Recheck user-deleted after the removal, before the
@@ -1809,14 +1871,21 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                 // registered or completed between the caller's check above
                 // and this restore must not be undone by it — discard the
                 // backup instead of resurrecting the deleted folder.
-                let _ = std::fs::remove_dir_all(path);
-            } else {
+                let _ = remove_occupant(path);
+            } else if std::fs::symlink_metadata(path)
+                .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+            {
                 let _ = std::fs::create_dir_all(workshop_root);
                 // Replace a dangling link that landed at the target
                 // after the presence check, so the rename installs
                 // the folder itself.
                 remove_dangling_link(&target);
                 let _ = std::fs::rename(path, &target);
+            } else {
+                // A non-directory backup occupant (regular file, link)
+                // can never be a restorable item folder: clear it
+                // instead of renaming it onto the workshop target.
+                let _ = remove_occupant(path);
             }
         };
         // A backup of a download still running is mid-swap, not a leftover: never touch it.
@@ -1829,7 +1898,7 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                 // retains the generation marker so the next recovery pass
                 // still knows this backup was user-deleted instead of
                 // discarding the evidence and guessing.
-                if let Err(err) = std::fs::remove_dir_all(entry.path()) {
+                if let Err(err) = remove_occupant(&entry.path()) {
                     if std::fs::symlink_metadata(entry.path()).is_ok() {
                         tracing::warn!(
                             "could not remove user-deleted backup {} ({err}); \
@@ -1864,9 +1933,20 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
         // an active download keeps its newest mtime fresh), claimed like
         // every other staging entry.
         if name.starts_with(".guest-") {
-            if guest_tempdir_is_stale(&entry.path()) {
+            // Claimed by a tracked download (recorded at claim time,
+            // see `DownloadGuard::record_guest_tempdir`): never sweep,
+            // however stale its contents look — a tracked guest
+            // download in a long lookup/transfer phase can hold a
+            // tempdir whose newest mtime ages past the stale bound.
+            // Rechecked after the claim below as well, closing the
+            // window where the claim registers during the sweep.
+            let guest_claimed =
+                |path: &Path| claimed_guest_tempdirs.is_some_and(|set| set.lock().contains(path));
+            if !guest_claimed(&entry.path()) && guest_tempdir_is_stale(&entry.path()) {
                 if let Some(_claim) = claim_deleting(&name) {
-                    let _ = std::fs::remove_dir_all(entry.path());
+                    if !guest_claimed(&entry.path()) {
+                        let _ = remove_occupant(&entry.path());
+                    }
                 }
             }
             continue;
@@ -1875,7 +1955,7 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
             continue;
         }
         if let Some(_claim) = claim_deleting(&name) {
-            let _ = std::fs::remove_dir_all(entry.path());
+            let _ = remove_occupant(&entry.path());
         }
     }
 }
@@ -1899,6 +1979,49 @@ fn path_occupies(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
+/// Unlinks a symlink itself (never its target): `remove_file` handles
+/// file links (and on Unix, links of either target type); on Windows a
+/// directory symlink/junction must go through `remove_dir`, which
+/// removes the reparse point itself rather than following it.
+/// Mirrors `unlink_link_no_follow` in the steam crate. Only attempted
+/// on a confirmed symlink — a real directory is never `remove_dir`'d
+/// here. Fails closed if both calls fail.
+fn unlink_link_no_follow(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+                && std::fs::remove_dir(path).is_ok()
+            {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Removes whatever occupies `path` without following a final symlink:
+/// a real directory tree via `remove_dir_all`; anything else (regular
+/// file, symlink/junction, FIFO, …) via unlink. A missing path is
+/// already clear. `remove_dir_all` alone left regular-file and
+/// dangling-link occupants in place forever (and failed the staging
+/// clear that precedes every download).
+fn remove_occupant(path: &Path) -> std::io::Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        std::fs::remove_dir_all(path)
+    } else if meta.file_type().is_symlink() {
+        unlink_link_no_follow(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
 /// Removes a dangling symlink at `path` (present per
 /// `symlink_metadata`, absent per `exists`) so a following rename onto
 /// `path` installs the folder itself instead of colliding with the
@@ -1909,7 +2032,7 @@ fn remove_dangling_link(path: &Path) {
     }
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
-            let _ = std::fs::remove_file(path);
+            let _ = unlink_link_no_follow(path);
         }
     }
 }
@@ -2832,6 +2955,7 @@ async fn recover_install_leftovers_before_scan(state: &AppState) -> Result<(), S
             Some(&session.downloads),
             Some(&session.deleting_folders),
             Some(&pending_snapshot),
+            Some(&session.claimed_guest_tempdirs),
         )
     })
     .await;
@@ -3062,7 +3186,10 @@ pub async fn steam_download_workshop_item(
     // of mixing leftovers into the new install — but an *absent* staging folder (the
     // normal first-download case, and after the recovery pass above) is already clear:
     // `remove_dir_all`'s `NotFound` must not fail every such download.
-    match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(staging)).await {
+    // `remove_occupant`: a regular-file (or link) staging occupant
+    // clears via unlink instead of failing every download with
+    // `remove_dir_all`'s NotADirectory.
+    match tokio::task::spawn_blocking(move || remove_occupant(&staging)).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
         Ok(Err(err)) => {
@@ -3101,11 +3228,50 @@ pub async fn steam_download_workshop_item(
         } else {
             // The blocking unpack/install phase polls this flag between entries and before
             // the final rename, so cancelling stops it instead of racing the cleanup below.
+            // Record this download's guest tempdir path at claim time:
+            // snapshot the `.guest-*` dirs already in the staging root,
+            // then on progress ticks claim the first new one the guest
+            // installer creates (it creates the tempdir before the
+            // first download tick), so leftover recovery's guest sweep
+            // skips it while this download is tracked.
+            let guest_scan_root: PathBuf = staging_dir
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default();
+            let preexisting_guest_tempdirs: HashSet<PathBuf> = std::fs::read_dir(&guest_scan_root)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|entry| {
+                            entry
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with(".guest-")
+                        })
+                        .map(|entry| entry.path())
+                        .collect()
+                })
+                .unwrap_or_default();
             let guest = truongpaper_steam::guest_download::download_guest_workshop(
                 &workshop_id,
                 &staging_dir,
                 Arc::clone(&download_cancelled),
                 |pct| {
+                    if !download_guard.has_claimed_guest_tempdir() {
+                        if let Ok(entries) = std::fs::read_dir(&guest_scan_root) {
+                            for entry in entries.flatten() {
+                                let path = entry.path();
+                                if entry
+                                    .file_name()
+                                    .to_string_lossy()
+                                    .starts_with(".guest-")
+                                    && !preexisting_guest_tempdirs.contains(&path)
+                                {
+                                    download_guard.record_guest_tempdir(path);
+                                }
+                            }
+                        }
+                    }
                     emit_progress(&app, &workshop_id, &title, pct, "downloading", None);
                 },
             );
@@ -4392,7 +4558,7 @@ mod tests {
         ] {
             std::fs::create_dir_all(base.join(d)).unwrap();
         }
-        recover_install_leftovers(&root, |name| name == "live", None, None, None);
+        recover_install_leftovers(&root, |name| name == "live", None, None, None, None);
         assert!(
             root.join("lost").is_dir(),
             "a backup whose item vanished comes back"
@@ -4429,7 +4595,7 @@ mod tests {
         let backup = base.join("workshop-backup").join("99");
         std::fs::create_dir_all(&backup).unwrap();
         std::fs::write(backup.join("project.json"), "{}").unwrap();
-        recover_install_leftovers(&root, |_| false, None, None, None);
+        recover_install_leftovers(&root, |_| false, None, None, None, None);
         assert!(
             root.join("99").join("project.json").is_file(),
             "the last good backup is restored over the invalid target"
@@ -4465,7 +4631,7 @@ mod tests {
         let guest = base.join("workshop-staging").join(".guest-abc123");
         std::fs::create_dir_all(&guest).unwrap();
         std::fs::write(guest.join("wallpaper.zip"), "partial").unwrap();
-        recover_install_leftovers(&root, |_| false, None, None, None);
+        recover_install_leftovers(&root, |_| false, None, None, None, None);
         assert!(guest.is_dir(), "a fresh guest tempdir is never swept");
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -4479,7 +4645,7 @@ mod tests {
         let stale = base.join("workshop-backup").join(".42.stale-99-0");
         std::fs::create_dir_all(&stale).unwrap();
         std::fs::write(stale.join("project.json"), "stale").unwrap();
-        recover_install_leftovers(&root, |_| false, None, None, None);
+        recover_install_leftovers(&root, |_| false, None, None, None, None);
         assert!(
             stale.is_dir(),
             "a preserved stale sibling is not a backup of record"
@@ -4509,7 +4675,7 @@ mod tests {
         std::fs::write(stale.join("project.json"), "{}").unwrap();
         let stale_marker = backup_generation_marker_path(&stale);
         std::fs::write(&stale_marker, "0\n").unwrap();
-        recover_install_leftovers(&root, |_| false, None, None, None);
+        recover_install_leftovers(&root, |_| false, None, None, None, None);
         assert!(
             root.join("42").join("project.json").is_file(),
             "the preserved older copy is recovered to the missing target"

@@ -297,6 +297,35 @@ describe('wallpaper load errors', () => {
     expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
   });
 
+  it('round-51 #96: PlaybackBar throwing FAILURE-ENTRY wallpaperId — the wallpaperErrors entry itself carries a throwing wallpaperId getter: the card degrades to the generic “Wallpaper” title (message still shown, bar survives, no render throw); healing the entry restores the Neon title', async () => {
+    await act(async () => { render(<App />); });
+    await screen.findByRole('button', { name: 'Details for Neon Rain City' });
+    const originalErrors = useAppStore.getState().wallpaperErrors;
+    const throwingFailure: Record<string, unknown> = { message: 'GPU lost fe96' };
+    Object.defineProperty(throwingFailure, 'wallpaperId', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('failure wallpaperId exploded96'); },
+    });
+    await act(async () => {
+      useAppStore.setState({ wallpaperErrors: { 'DISPLAY-2': throwingFailure } as never });
+    });
+    await act(async () => {});
+    // Guarded per-entry read: unknown wallpaperId → generic title, the
+    // failure message still renders, and the bar itself survives.
+    expect(screen.getByText(/Wallpaper couldn.t be set as wallpaper/)).toBeTruthy();
+    expect(screen.getByText('GPU lost fe96')).toBeTruthy();
+    expect(document.querySelector('.playback-bar')).toBeTruthy();
+    expect(screen.queryByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeNull();
+    // Heal: a plain entry for NEON titles the card again.
+    await act(async () => {
+      useAppStore.setState({ wallpaperErrors: { 'DISPLAY-2': { wallpaperId: NEON, message: 'GPU lost healed96fe' } } as never });
+    });
+    await act(async () => {});
+    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
+    expect(screen.getByText('GPU lost healed96fe')).toBeTruthy();
+    await act(async () => { useAppStore.setState({ wallpaperErrors: originalErrors }); });
+  });
+
   it('round-46 #96: PlaybackBar hostile activeSource — a throwing/null activeSource on the selected monitor degrades to no-rotation info (bar renders, Next disabled, hint shows); healing restores rotation', async () => {
     await act(async () => { render(<App />); });
     await screen.findByRole('button', { name: 'Details for Neon Rain City' });
@@ -1341,6 +1370,38 @@ describe('settings and displays additions', () => {
     expect(sortLibrary(shuffled, 'title_desc').map((w) => w.title)).toEqual([...asc].reverse());
     expect(sortLibrary(shuffled, 'bogus' as never).map((w) => w.title)).toEqual([...asc].reverse());
     expect(sortLibrary([...shuffled].reverse(), 'title_desc').map((w) => w.title)).toEqual([...asc].reverse());
+  });
+
+  it('round-51 #96: sortLibrary ASCII-fold + tie-break — A–Z folds ONLY ASCII case (É/Ä stay unfolded and sort by UTF-8 bytes after z, never locale-collated next to e/a); fold-equal titles fall to the BINARY wallpaperId tie-break (byte order: 1 < 10 < 2); size ties break by the same name comparator; title_desc negates title AND tie-break', () => {
+    const mk = (wallpaperId: string, title: string, bytes = 1) => ({ wallpaperId, title, type: 'scene', bytes }) as never;
+    // ASCII fold: 'Zebra' folds to 'zebra' (after apple); 'Éclair' does NOT
+    // fold to 'eclair' — its UTF-8 bytes (0xC3…) sort after 'z'.
+    const folded = sortLibrary([
+      mk('w:eclair', 'Éclair'),
+      mk('w:zebra', 'Zebra'),
+      mk('w:apple', 'apple'),
+      mk('w:apfel', 'Äpfel'),
+    ], 'name').map((w) => w.wallpaperId);
+    expect(folded).toEqual(['w:apple', 'w:zebra', 'w:apfel', 'w:eclair']);
+    // Fold-equal titles ('Rain'/'RAIN'/'rain') → binary id order.
+    const tied = [
+      mk('workshop:2', 'Rain'),
+      mk('workshop:10', 'RAIN'),
+      mk('workshop:1', 'rain'),
+    ];
+    expect(sortLibrary(tied, 'name').map((w) => w.wallpaperId)).toEqual(['workshop:1', 'workshop:10', 'workshop:2']);
+    // title_desc negates the tie-break too (exact reverse).
+    expect(sortLibrary(tied, 'title_desc').map((w) => w.wallpaperId)).toEqual(['workshop:2', 'workshop:10', 'workshop:1']);
+    // Size ties break by the same fold+id comparator; larger bytes first.
+    const sized = [
+      mk('workshop:2', 'Rain', 10),
+      mk('workshop:1', 'rain', 10),
+      mk('workshop:9', 'Aardvark', 99),
+    ];
+    expect(sortLibrary(sized, 'size').map((w) => w.wallpaperId)).toEqual(['workshop:9', 'workshop:1', 'workshop:2']);
+    // Digit titles compare bytewise, not numerically ('10cc' < '2cc').
+    expect(sortLibrary([mk('w:2cc', '2cc'), mk('w:10cc', '10cc')], 'name').map((w) => w.wallpaperId))
+      .toEqual(['w:10cc', 'w:2cc']);
   });
 
   it('round-50 #96: Library sort SELECTED default — fresh prefs, legacy recent, and bogus persisted sorts all select Title Z–A in the Sort library dropdown', async () => {

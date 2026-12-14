@@ -100,6 +100,15 @@ const isValidPropertyValue = (key: string, v: unknown): boolean => {
 const isValidIntervalSeconds = (v: unknown): boolean =>
   typeof v === 'number' && Number.isInteger(v) && v >= 0 && BigInt(v) < (1n << 64n);
 
+/** Backend interval sanitize (`save_playlist` / read path): 0 (never) is
+ *  preserved, any other value clamps into 10..86400. Parse paths apply the
+ *  same clamp so an imported/stored out-of-range interval reads exactly as
+ *  the backend would persist it instead of round-tripping a raw value. */
+const clampIntervalSeconds = (v: number): number => (v === 0 ? 0 : Math.min(86400, Math.max(10, v)));
+
+/** Backend transition-duration sanitize: finite values clamp to 0.3..3.0. */
+const clampTransitionDurationSeconds = (v: number): number => Math.min(3.0, Math.max(0.3, v));
+
 /** Backend transition canonicalization (`IpcTransitionType::from_setting`):
  *  legacy spellings alias to their canonical names, and any other string
  *  falls back to the `liquid_glass` default — the save/read sanitize paths
@@ -184,7 +193,7 @@ const canonicalizePlaylist = (p: unknown): Playlist | null => {
     let intervalSeconds = 900;
     if (rec.intervalSeconds !== undefined) {
       if (!isValidIntervalSeconds(rec.intervalSeconds)) return null;
-      intervalSeconds = rec.intervalSeconds as number;
+      intervalSeconds = clampIntervalSeconds(rec.intervalSeconds as number);
     }
     const rawItems = rec.items;
     if (!Array.isArray(rawItems) || rawItems.length === 0 || rawItems.length > MAX_PLAYLIST_ITEMS) return null;
@@ -213,7 +222,7 @@ const canonicalizePlaylist = (p: unknown): Playlist | null => {
         return null;
       }
       if (typeof typeRaw !== 'string' || typeof durationRaw !== 'number' || !Number.isFinite(durationRaw)) return null;
-      transition = { type: canonicalTransitionType(typeRaw), durationSeconds: durationRaw };
+      transition = { type: canonicalTransitionType(typeRaw), durationSeconds: clampTransitionDurationSeconds(durationRaw) };
     }
     return {
       playlistId,
@@ -288,8 +297,13 @@ const canonicalWallpaperIdKey = (id: unknown): string | null => {
 const canonicalWallpaperIdValue = (id: string): string => {
   try {
     const trimmed = rustTrim(id);
-    const match = /^(?:workshop:)?(\d+)$/i.exec(trimmed);
-    return match ? `workshop:${match[1].replace(/^0+(?=\d)/, '')}` : trimmed;
+    // Mirror canonicalWallpaperIdKey's remainder-trim: the numeric check
+    // runs on the RUST-TRIMMED remainder after any `workshop:` prefix, so
+    // `workshop: 00123` (space after the colon) canonicalizes exactly like
+    // `workshop:00123` instead of keeping its padded spelling.
+    let remainder = trimmed;
+    if (/^workshop:/i.test(remainder)) remainder = rustTrim(remainder.slice('workshop:'.length));
+    return /^\d+$/.test(remainder) ? `workshop:${remainder.replace(/^0+(?=\d)/, '')}` : trimmed;
   } catch { return id; }
 };
 
@@ -487,15 +501,17 @@ const snapshotPlaylistRow = (entry: unknown): Playlist | null => {
       // instead of dropping the transition outright.
       if (typeof typeRaw === 'string'
         && typeof durationRaw === 'number' && Number.isFinite(durationRaw)) {
-        transition = { type: canonicalTransitionType(typeRaw), durationSeconds: durationRaw };
+        transition = { type: canonicalTransitionType(typeRaw), durationSeconds: clampTransitionDurationSeconds(durationRaw) };
       }
     } catch { transition = undefined; }
     // Backend read-sanitize parity (`playlist_from_row`): name is
     // Rust-trimmed and capped at 128 chars with an "Untitled" fallback
     // for a blank/non-string stored name; the interval must be an
-    // integer >= 0 (u64 range) or it reads as 0; items are capped at
-    // the backend limit; and a mode none of the surviving items is
-    // allowed in falls back to mixed (only when items are non-empty).
+    // integer >= 0 (u64 range) or it reads as 0, and a valid nonzero
+    // interval clamps into the backend's 10..86400 range (0 preserved);
+    // items are capped at the backend limit; and a mode none of the
+    // surviving items is allowed in falls back to mixed (only when
+    // items are non-empty).
     let safeName = 'Untitled';
     try {
       if (typeof name === 'string') {
@@ -516,7 +532,7 @@ const snapshotPlaylistRow = (entry: unknown): Playlist | null => {
       playlistId: rustTrim(rawId),
       name: safeName,
       mode: effectiveMode,
-      intervalSeconds: isValidIntervalSeconds(intervalSeconds) ? intervalSeconds as number : 0,
+      intervalSeconds: isValidIntervalSeconds(intervalSeconds) ? clampIntervalSeconds(intervalSeconds as number) : 0,
       items: safeItems,
       ...(transition ? { transition } : {}),
     };
@@ -2513,7 +2529,7 @@ export const PlaylistsView: React.FC<{
         if (isCancelled) throw tagCounts(err as Error, true);
         throw tagCounts(new Error(rollbackMissingKeys > 0
           ? `${baseMessage} — and the wallpaper could not be put back to how it was; ${plural(rollbackMissingKeys, 'imported key')} had no prior value or default to restore`
-          : `${baseMessage} — and the wallpaper could not be put back to how it was`), false);
+          : `${baseMessage} — and the wallpaper could not be put back to how it was`), true);
       }
       // Rollback landed except for keys with neither a prior value nor a
       // project default: those imported values stay live. Disclose them on

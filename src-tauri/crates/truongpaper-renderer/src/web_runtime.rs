@@ -647,6 +647,16 @@ fn project_path_segments(project_file: &str) -> Option<Vec<&str>> {
                 // `︰index.html` (both rejected downstream) and rejected
                 // `a⋯/index.html` (served downstream).
                 let folded = vfs_segment_fold(s);
+                // Dot-fold segments (`．`, `。`, …) fold to `.`, and a
+                // comma-only segment folds to `,`: both are the same
+                // segment as the literal `.` dropped above (DOS
+                // trailing-dot/comma normalization strips them to
+                // nothing at open time, mirroring
+                // `sanitize_virtual_path`), so drop them here instead
+                // of carrying a junk URL segment downstream.
+                if folded == "." || folded == "," {
+                    continue;
+                }
                 // NUL (mirroring `sanitize_virtual_path`): embedded NUL can
                 // never appear in a real entry name and truncates at C APIs.
                 if folded == ".."

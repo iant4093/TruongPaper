@@ -85,6 +85,50 @@ const safeToasts = (list: unknown): Toast[] => {
   } catch { /* preserve the yielded prefix below */ }
   return out;
 };
+// Birth identity for seen/shown sets (round-51): bare numeric ids collide
+// when a foreign store REUSES an id for a new toast (a fresh object with a
+// previously-seen id read as already-seen and was silently dropped). The
+// birth token is keyed by the STORE OBJECT (pre-snapshot identity) via a
+// WeakMap: the same object always resolves to the same seq, a different
+// object reusing the id gets a fresh seq. Snapshots alone cannot carry
+// this (safeToasts mints a fresh plain copy per call), so snapshot+birth
+// pairing happens here over the raw entries.
+let toastBirthSeqCounter = 0;
+const toastBirthSeqByEntry = new WeakMap<object, number>();
+const toastBirthKeyForEntry = (entry: unknown): string | null => {
+  try {
+    if (!entry || typeof entry !== 'object') return null;
+    const id = safeToastId(entry);
+    if (id === null) return null;
+    let seq = toastBirthSeqByEntry.get(entry);
+    if (seq === undefined) {
+      seq = ++toastBirthSeqCounter;
+      toastBirthSeqByEntry.set(entry, seq);
+    }
+    return `${id}#${seq}`;
+  } catch { return null; }
+};
+/** safeToasts parity (batch dedupe by id, first wins) paired with each
+ *  surviving snapshot's birth key. */
+const safeToastSnapshotsWithBirth = (list: unknown): Array<{ snap: Toast; birth: string }> => {
+  const out: Array<{ snap: Toast; birth: string }> = [];
+  const seenIds = new Set<number>();
+  try {
+    if (!Array.isArray(list)) return out;
+    let examined = 0;
+    for (const entry of list) {
+      examined += 1;
+      if (examined > MAX_FOREIGN_LIST_ITEMS) break;
+      const snap = snapshotToast(entry);
+      if (!snap || seenIds.has(snap.id)) continue;
+      seenIds.add(snap.id);
+      const birth = toastBirthKeyForEntry(entry);
+      if (birth === null) continue;
+      out.push({ snap, birth });
+    }
+  } catch { /* preserve the yielded prefix below */ }
+  return out;
+};
 /** Single-read confirm snapshot: the id and the render shape are decided by
  *  ONE pass over the entry, so a malformed entry's authoritative id (used
  *  for eviction) can never be a different read than the validation that
@@ -319,6 +363,31 @@ const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void; stack
   // Away during the undo flight (pointer/wheel/focus outside the toast)
   // cancels the failure refocus below.
   const undoAwayRef = useRef(false);
+  // Successor-mount stamp (StatusBanner parity): this instance's mount
+  // seq/time, restamped if the slot is REUSED for a different toast id
+  // (same key, new snap) — see toastActionBlocked below.
+  const mountSeqRef = useRef(0);
+  const mountedAtRef = useRef(0);
+  useEffect(() => {
+    toastItemMountSeq += 1;
+    mountSeqRef.current = toastItemMountSeq;
+    mountedAtRef.current = Date.now();
+    lastToastItemMountAt = mountedAtRef.current;
+  }, []);
+  const prevSnapIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    const curId = snap?.id ?? null;
+    if (prevSnapIdRef.current !== null && curId !== null && prevSnapIdRef.current !== curId) {
+      mountedAtRef.current = Date.now();
+      lastToastItemMountAt = mountedAtRef.current;
+    }
+    prevSnapIdRef.current = curId;
+  }, [snap?.id]);
+  const toastActionBlocked = (detail = 0): boolean => {
+    if (toastActionGuarded(detail)) return true;
+    return detail >= 2 && mountSeqRef.current > 0 && mountSeqRef.current === toastItemMountSeq
+      && Date.now() - lastToastItemMountAt < 600;
+  };
   useEffect(() => {
     if (!undoing) return;
     const onAway = (event: Event) => {
@@ -411,7 +480,7 @@ const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void; stack
             // toastActionGuarded below) then stops the second landing of
             // a physical double-click on a SUCCESSOR toast's Undo.
             if (typeof undoFn !== 'function' || undoing || undoingRef.current) return;
-            if (toastActionGuarded(event.detail)) return;
+            if (toastActionBlocked(event.detail)) return;
             const hadFocus = document.activeElement === undoRef.current;
             undoAwayRef.current = false;
             undoingRef.current = true;
@@ -446,7 +515,7 @@ const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void; stack
         // this slot, and the synchronous undoingRef check covers the
         // pre-disable-render window (disabled={undoing} lags it).
         if (undoingRef.current) return;
-        if (toastActionGuarded(event.detail)) return;
+        if (toastActionBlocked(event.detail)) return;
         dismissSelf();
       }}><X size={14} /></button>
     </div>
@@ -562,6 +631,14 @@ const confirmAnswerGuarded = makeDoubleClickGuard();
  *  await/task boundary (detail < 2) always lands. The auto-dismiss
  *  timer deliberately bypasses it (it is not a click). */
 const toastActionGuarded = makeDoubleClickGuard();
+/** Successor-mount stamp state (StatusBanner parity, round-51): every
+ *  ToastItem mount (a promotion into a freed slot mounts a NEW instance)
+ *  stamps the module mount seq + time; a detail>=2 Undo/Close landing on
+ *  the LATEST mount within 600ms is the second landing of the physical
+ *  double-click that dismissed/ran its predecessor — even when that first
+ *  click never reached toastActionGuarded (the predecessor left by timer). */
+let toastItemMountSeq = 0;
+let lastToastItemMountAt = 0;
 
 const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }) => {
   // Seeded-store guard: read `answer` fresh through guarded getState() (never
@@ -1300,11 +1377,16 @@ export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({ floatingT
   // they are seen. The host therefore keeps its own queue: it subscribes to the store and
   // remembers every toast it has seen, showing at most MAX_VISIBLE_TOASTS at a time. A toast
   // leaves the queue (and the store) only when it is dismissed on screen.
-  const [initialToasts] = useState(() => {
-    try { return safeToasts(useFeedback.getState().toasts); } catch { return [] as Toast[]; }
+  const [initialEntries] = useState(() => {
+    try { return safeToastSnapshotsWithBirth(useFeedback.getState().toasts); } catch { return [] as Array<{ snap: Toast; birth: string }>; }
   });
+  const [initialToasts] = useState(() => initialEntries.map((e) => e.snap));
   const [queued, setQueued] = useState<Toast[]>(initialToasts);
-  const seenRef = useRef(new Set(initialToasts.map((t) => t.id)));
+  // Seen by BIRTH key (id#birthSeq, round-51), not bare id: a foreign
+  // store reusing a seen numeric id for a NEW toast object must queue the
+  // new toast instead of dropping it as already-seen.
+  const seenRef = useRef(new Set(initialEntries.map((e) => e.birth)));
+  const queuedBirthByIdRef = useRef(new Map(initialEntries.map((e) => [e.snap.id, e.birth] as const)));
   const queuedRef = useRef(queued);
   queuedRef.current = queued;
   // Id-based dismiss: every queued entry carries a finite id (safeToasts
@@ -1318,43 +1400,50 @@ export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({ floatingT
     if (typeof id === 'number' && Number.isFinite(id)) {
       try { useFeedback.getState().dismiss(id); } catch { /* store dismiss guarded */ }
     }
+    queuedBirthByIdRef.current.delete(id);
     setQueued((prev) => prev.filter((t) => safeToastId(t) !== id));
   }, []);
   useEffect(() => {
     if (!floatingToasts) return;
     const sync = (state: { toasts: Toast[] }) => {
       let fresh: Toast[] = [];
-      let storeToasts: Toast[] = [];
+      let freshBirths: string[] = [];
+      let storeBirths: string[] = [];
       try {
-        storeToasts = safeToasts(state?.toasts);
-        fresh = storeToasts.filter((t) => {
-          const id = safeToastId(t);
-          return id !== null && !seenRef.current.has(id);
-        });
+        const storeEntries = safeToastSnapshotsWithBirth(state?.toasts);
+        storeBirths = storeEntries.map((e) => e.birth);
+        const freshEntries = storeEntries.filter((e) => !seenRef.current.has(e.birth));
+        fresh = freshEntries.map((e) => e.snap);
+        freshBirths = freshEntries.map((e) => e.birth);
       } catch { return; }
       // Bounded seen-set (shownIds parity): the set otherwise retains every
-      // toast id ever seen for the host's lifetime. Prune oldest-first
-      // (insertion order) past the cap, but only ids that are neither
-      // queued nor still in the store — evicting a live id would let a
+      // toast birth ever seen for the host's lifetime. Prune oldest-first
+      // (insertion order) past the cap, but only births that are neither
+      // queued nor still in the store — evicting a live birth would let a
       // re-sync re-queue a toast that is already on screen / still listed.
-      const pruneSeen = (extraLiveIds: Iterable<number>) => {
-        const liveIds = new Set<number>(extraLiveIds);
+      const pruneSeen = (extraLiveBirths: Iterable<string>) => {
+        const liveBirths = new Set<string>(extraLiveBirths);
         try {
-          for (const t of queuedRef.current) { const id = safeToastId(t); if (id !== null) liveIds.add(id); }
-        } catch { /* queued snapshot unreadable: store ids still guard */ }
-        for (const t of storeToasts) { const id = safeToastId(t); if (id !== null) liveIds.add(id); }
+          for (const birth of queuedBirthByIdRef.current.values()) liveBirths.add(birth);
+        } catch { /* queued births unreadable: store births still guard */ }
+        for (const birth of storeBirths) liveBirths.add(birth);
         while (seenRef.current.size > 200) {
           let evicted = false;
-          for (const id of seenRef.current) {
-            if (!liveIds.has(id)) { seenRef.current.delete(id); evicted = true; break; }
+          for (const birth of seenRef.current) {
+            if (!liveBirths.has(birth)) { seenRef.current.delete(birth); evicted = true; break; }
           }
           if (!evicted) break;
         }
       };
       if (fresh.length === 0) { pruneSeen([]); return; }
-      const freshIds: number[] = [];
-      fresh.forEach((t) => { const id = safeToastId(t); if (id !== null) { seenRef.current.add(id); freshIds.push(id); } });
-      pruneSeen(freshIds);
+      fresh.forEach((t, i) => {
+        const birth = freshBirths[i];
+        if (birth !== undefined) {
+          seenRef.current.add(birth);
+          queuedBirthByIdRef.current.set(t.id, birth);
+        }
+      });
+      pruneSeen(freshBirths);
       setQueued((prev) => [...prev, ...fresh]);
     };
     // Subscribe FIRST, then sync: a reentrant push while the snapshot
@@ -1422,6 +1511,18 @@ export const StatusBanner: React.FC = () => {
     () => safeToasts(toastsRaw).filter((t) => !locallyDismissedIds.has(t.id)),
     [toastsRaw, locallyDismissedIds],
   );
+  // Birth keys by toast id (round-51): the shown-set below keys by
+  // id#birthSeq (store-object identity) so a foreign store reusing a shown
+  // numeric id for a NEW toast still shows it, instead of reading it as an
+  // already-shown predecessor. Derived from the RAW list (snapshots minted
+  // by safeToasts carry no birth identity); the bare-id fallback only
+  // covers a snap whose raw entry vanished between the two derivations.
+  const birthByToastId = useMemo(() => {
+    const byId = new Map<number, string>();
+    for (const e of safeToastSnapshotsWithBirth(toastsRaw)) byId.set(e.snap.id, e.birth);
+    return byId;
+  }, [toastsRaw]);
+  const birthKeyOfToast = (t: { id: number }): string => birthByToastId.get(t.id) ?? `${t.id}`;
   // Prune locally-dismissed ids once their toast leaves the store list:
   // the set is only the local fallback for a store that refused to drop
   // the toast, so an id no longer present needs no record — keeping it
@@ -1634,7 +1735,7 @@ export const StatusBanner: React.FC = () => {
   // successors above it are gone the newest retained Undo resurfaces — even
   // if a superseded plain toast (invisible here, so nothing dismisses it)
   // still sits above it in the store list.
-  const shownIdsRef = useRef<Set<number>>(new Set(toasts.filter((t) => !t.undo).map((t) => t.id)));
+  const shownIdsRef = useRef<Set<string>>(new Set(toasts.filter((t) => !t.undo).map((t) => birthKeyOfToast(t))));
   const [shownId, setShownId] = useState<number | null>(latest?.id ?? null);
   // Set while renders are unreadable (throwing getter → EMPTY fallback):
   // the selection effect below keeps `shownId` through those renders
@@ -1660,8 +1761,8 @@ export const StatusBanner: React.FC = () => {
     // only the latest — or a predecessor that was never the banner still
     // resurrects with a fresh STATUS_MS timer when its successor is
     // dismissed. A genuinely new latest (not previously marked) shows.
-    const wasShown = shownIdsRef.current.has(latest.id);
-    for (const t of toasts) if (!t.undo) shownIdsRef.current.add(t.id);
+    const wasShown = shownIdsRef.current.has(birthKeyOfToast(latest));
+    for (const t of toasts) if (!t.undo) shownIdsRef.current.add(birthKeyOfToast(t));
     // Bounded: ids are monotonic in the real store, so this set otherwise
     // grows forever. Prune oldest-first (insertion order) past the cap —
     // the store only ever holds a handful of toasts, so ~200 retained
@@ -1669,7 +1770,7 @@ export const StatusBanner: React.FC = () => {
     // Prune only ids NOT in the live toasts first: evicting a still-live
     // predecessor would let it resurrect with a fresh timer once its
     // successors are removed. Capacity fallback must never evict a live id.
-    const liveShownIds = new Set(toasts.map((t) => t.id));
+    const liveShownIds = new Set(toasts.map((t) => birthKeyOfToast(t)));
     while (shownIdsRef.current.size > 200) {
       let evicted = false;
       for (const id of shownIdsRef.current) {

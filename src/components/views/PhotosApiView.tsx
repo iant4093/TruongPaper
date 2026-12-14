@@ -20,7 +20,7 @@ import { compareSavedAlbums, currentWallpaperForMonitor, isApplicationWallpaperT
 import { confirmAction, toast } from '../../store/feedback';
 import { parseImportLink } from '../../lib/importLinks';
 import { ALL_DISPLAYS, captionFor, captionOverrides, captionPatch, followDefaultCaptionPatch, hasOwnCaption } from '../../lib/photoCaption';
-import { FIT_MODE_HINT, FIT_MODE_LABEL, GB, MB, OFFLINE_NOTICE, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, formatBytes, formatOfflinePhotoCount, offlinePhotosForDisplay, photoAlbumTitle, photoPreviewSrc, plural, rustTrim, safeAlbumUrl, sourceKey } from '../../lib/format';
+import { FIT_MODE_HINT, FIT_MODE_LABEL, GB, MB, OFFLINE_NOTICE, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, formatBytes, formatOfflinePhotoCount, offlinePhotosForDisplay, photoAlbumTitle, photoPreviewSrc, plural, rustTrim, safeAlbumUrl } from '../../lib/format';
 import type { AppSettings, FilterMode, FitMode, MonitorInfo, PhotoCaptionParts, PhotoItem, PhotoStatus, SavedAlbum } from '../../types/ipc';
 import { Badge, SectionTitle, SegmentedControl, Thumb, ToggleRow, ViewHeader, cardGrid } from '../ui';
 import { Dropdown } from '../Dropdown';
@@ -106,6 +106,35 @@ const escapeCssAttributeValue = (value: unknown): string => {
  *  keep their raw string as the key. */
 const canonicalAlbumSlugKey = (slug: unknown): string =>
   typeof slug === 'string' ? parseCanonicalAlbumSlug(slug) ?? slug : String(slug ?? '');
+
+/** Guarded active-source snapshot (MonitorsView `guardedActiveSource` parity):
+ *  `activeSource` and its kind/identity are read ONCE, whole-body guarded.
+ *  A null/foreign monitor, a non-object/array source, a non-string kind, or
+ *  a missing/non-string workshop/playlist identity reads as no usable source
+ *  (`null` snapshot / `null` key) instead of throwing through `sourceKey`
+ *  or grouping unrelated malformed displays under a bogus key. Unknown kinds
+ *  keep their kind but get no key, so they can never form a routed group. */
+const guardedActiveSource = (m: unknown): { kind: string; key: string | null } | null => {
+  try {
+    if (!m || typeof m !== 'object') return null;
+    const source: unknown = (m as { activeSource?: unknown }).activeSource;
+    if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
+    const kind: unknown = (source as { kind?: unknown }).kind;
+    if (typeof kind !== 'string' || !kind) return null;
+    if (kind === 'photo_api' || kind === 'none') return { kind, key: kind };
+    if (kind === 'workshop') {
+      const id: unknown = (source as { wallpaperId?: unknown }).wallpaperId;
+      return { kind, key: typeof id === 'string' && id ? `w:${id}` : null };
+    }
+    if (kind === 'playlist') {
+      const id: unknown = (source as { playlistId?: unknown }).playlistId;
+      return { kind, key: typeof id === 'string' && id ? `p:${id}` : null };
+    }
+    return { kind, key: null };
+  } catch { return null; }
+};
+const guardedSourceKeyOf = (m: unknown): string | null => guardedActiveSource(m)?.key ?? null;
+const guardedSourceKindOf = (m: unknown): string | null => guardedActiveSource(m)?.kind ?? null;
 
 /** Album titles from the latest photo status (read where a tile renders). */
 const photoAlbumName = (photo: PhotoItem) => photoAlbumTitle(photo, useAppStore.getState().photoStatus?.albumTitles);
@@ -450,6 +479,40 @@ export const PhotosApiView: React.FC = () => {
   // focus the same way a local pending disable does: settlePending below
   // includes it, so the stranded focus is handed back when the shared claim
   // releases (item landed / failsafe), not while the button stays disabled.
+  // Shared drawn-Next key (PlaybackBar `drawnPlaybackFor` parity): the
+  // pending gate below AND the claim in runSharedNextPhoto key off this one
+  // resolution, whose routed-group recount counts only span-ELIGIBLE
+  // members — keying one off drawnPlaybackFor and the other off a snapshot
+  // with an eligibility-blind recount let an ineligible span source split
+  // the claim from the gate (double-advance / never-disabled Next).
+  const drawnPlaybackNextMonitorIdFor = (monitorId: string): string => {
+    try {
+      const drawnId: unknown = drawnPlaybackFor(useAppStore.getState(), monitorId).monitor?.monitorId;
+      return typeof drawnId === 'string' && drawnId ? drawnId : monitorId;
+    } catch { return monitorId; }
+  };
+  const drawnPlaybackNextInfoFor = (monitorId: string): { monitorId: string; drawsSpan: boolean; itemId: string | null } | null => {
+    try {
+      const drawn = drawnPlaybackFor(useAppStore.getState(), monitorId);
+      let drawnId: unknown;
+      try { drawnId = drawn.monitor?.monitorId; } catch { drawnId = undefined; }
+      if (typeof drawnId !== 'string' || !drawnId) return null;
+      let itemId: string | null = null;
+      try {
+        const activeId: unknown = drawn.monitor?.activeWallpaperId;
+        if (typeof activeId === 'string') itemId = activeId;
+      } catch { /* fall through to the photo leg */ }
+      if (itemId === null) {
+        try {
+          const photoId: unknown = drawn.photo?.id;
+          if (typeof photoId === 'string' && photoId) itemId = photoId;
+        } catch { /* no photo identity */ }
+      }
+      let drawsSpan = false;
+      try { drawsSpan = drawn.drawsSpan === true; } catch { drawsSpan = false; }
+      return { monitorId: drawnId, drawsSpan, itemId };
+    } catch { return null; }
+  };
   const drawnNextMonitorId = ((): string | null => {
     let activeId: string | null = null;
     try {
@@ -458,8 +521,7 @@ export const PhotosApiView: React.FC = () => {
         : undefined)?.monitorId ?? null;
     } catch { activeId = null; }
     if (!activeId) return null;
-    try { return drawnPlaybackFor(useAppStore.getState(), activeId).monitor?.monitorId ?? activeId; }
-    catch { return activeId; }
+    return drawnPlaybackNextMonitorIdFor(activeId);
   })();
   const sharedNextPending = usePlaybackNextPending(drawnNextMonitorId);
   const isRefilling = !!photoStatus?.isRefilling;
@@ -783,8 +845,18 @@ export const PhotosApiView: React.FC = () => {
   // 'toString' must not resolve through Object.prototype to a non-photo
   // inherited member.
   const ownCurrentPhotoFor = (monitorId: string): PhotoItem | null => {
-    const byMonitor = photoStatus?.currentPhotoByMonitor;
-    return byMonitor && Object.hasOwn(byMonitor, monitorId) ? byMonitor[monitorId] ?? null : null;
+    // Object-map + non-empty-id + whole-body guards (MonitorsView
+    // `ownPhotoFor` parity): a throwing photoStatus/map/monitorId read, a
+    // non-object/array map, or an empty/non-string id reads as no direct
+    // entry instead of throwing render or resolving a prototype member.
+    try {
+      const byMonitor: unknown = photoStatus?.currentPhotoByMonitor;
+      if (!byMonitor || typeof byMonitor !== 'object' || Array.isArray(byMonitor)) return null;
+      if (typeof monitorId !== 'string' || !monitorId) return null;
+      if (!Object.hasOwn(byMonitor as Record<string, unknown>, monitorId)) return null;
+      const entry: unknown = (byMonitor as Record<string, unknown>)[monitorId];
+      return entry && typeof entry === 'object' ? entry as PhotoItem : null;
+    } catch { return null; }
   };
   const directCurrentPhoto =
     (activeMonitorId ? ownCurrentPhotoFor(activeMonitorId) : null) ?? null;
@@ -802,12 +874,24 @@ export const PhotosApiView: React.FC = () => {
       let bestTime = -Infinity;
       for (const photo of photos) {
         if (!photo) continue;
-        const time = photo.lastShownAt ?? -Infinity;
+        // Per-photo guarded timestamp: a throwing getter, a non-number, or
+        // a non-finite value (NaN/Infinity) reads as -Infinity — still a
+        // candidate (it wins when every candidate is undated, latest in
+        // list order) instead of poisoning the comparison with NaN or
+        // posing as newest-forever with Infinity.
+        let time = -Infinity;
+        try {
+          const raw: unknown = (photo as { lastShownAt?: unknown }).lastShownAt;
+          time = typeof raw === 'number' && Number.isFinite(raw) ? raw : -Infinity;
+        } catch { time = -Infinity; }
         if (time >= bestTime) { best = photo; bestTime = time; }
       }
       return best;
     };
-    const isPhotoSource = (m: MonitorInfo) => m.activeSource.kind === 'playlist' || m.activeSource.kind === 'photo_api';
+    const isPhotoSource = (m: MonitorInfo) => {
+      const kind = guardedSourceKindOf(m);
+      return kind === 'playlist' || kind === 'photo_api';
+    };
     // Drawn-item gate, mirroring the generic span fallback below: a display
     // whose drawn item is a workshop item (a workshop source, or a playlist
     // currently showing a workshop item) is not showing a photo, whatever
@@ -815,16 +899,23 @@ export const PhotosApiView: React.FC = () => {
     const drawnIsNonPhoto = (m: MonitorInfo): boolean => {
       const item = currentWallpaperForMonitor(m, wallpapers, photoStatus).wallpaper;
       if (!item) return false;
-      if (canonicalMonitorWallpaperType(item.type) !== 'photo') return true;
+      let itemType: unknown;
+      try { itemType = (item as { type?: unknown }).type; } catch { itemType = undefined; }
+      if (canonicalMonitorWallpaperType(itemType) !== 'photo') return true;
       // A static-photo library item (workshop/local) drawn by a playlist is
       // still library content on screen, not a photo_api draw: its 'photo'
       // type must not let a retained API assignment pose as current (Hide
       // would blacklist that stale photo). Only a bare photo item with no
-      // library identity passes.
-      return !!item.workshopId
-        || item.wallpaperId.startsWith('workshop:')
-        || item.wallpaperId.startsWith('local:')
-        || m.activeSource.kind === 'workshop';
+      // library identity passes. Item identity fields and the source kind
+      // are each read guarded once (a throwing/non-string read degrades
+      // that one signal instead of throwing the gate).
+      let itemWorkshopId: unknown;
+      try { itemWorkshopId = (item as { workshopId?: unknown }).workshopId; } catch { itemWorkshopId = undefined; }
+      let itemWallpaperId: unknown;
+      try { itemWallpaperId = (item as { wallpaperId?: unknown }).wallpaperId; } catch { itemWallpaperId = undefined; }
+      return !!itemWorkshopId
+        || (typeof itemWallpaperId === 'string' && (itemWallpaperId.startsWith('workshop:') || itemWallpaperId.startsWith('local:')))
+        || guardedSourceKindOf(m) === 'workshop';
     };
     // Span source from routed evidence, not bare primary: the backend's
     // span source is the geometry-origin monitor, which need not be the
@@ -904,8 +995,9 @@ export const PhotosApiView: React.FC = () => {
       // secondary's own source found no exact partners and presented
       // that stale entry as current.
       const drawnSource = secondaryDrawsSpan ? spanSource : activeMonitor;
-      if (drawingSpan && isPhotoSource(drawnSource)) {
-        const exact = others.filter((m) => sourceKey(m.activeSource) === sourceKey(drawnSource.activeSource));
+      const drawnSourceKey = guardedSourceKeyOf(drawnSource);
+      if (drawingSpan && isPhotoSource(drawnSource) && drawnSourceKey) {
+        const exact = others.filter((m) => guardedSourceKeyOf(m) === drawnSourceKey);
         if (exact.length > 0) {
           return latestPhoto([directCurrentPhoto, ...partnerPhotos(exact)]) ?? directCurrentPhoto;
         }
@@ -923,8 +1015,9 @@ export const PhotosApiView: React.FC = () => {
       // primary means no span drawing, so no exact routing at all — the
       // secondary's own entry (handled above) is authoritative.
       const drawnSource = secondaryDrawsSpan ? spanSource : activeMonitor;
-      if (isPhotoSource(drawnSource)) {
-        const exact = others.filter((m) => sourceKey(m.activeSource) === sourceKey(drawnSource.activeSource));
+      const drawnSourceKey = guardedSourceKeyOf(drawnSource);
+      if (isPhotoSource(drawnSource) && drawnSourceKey) {
+        const exact = others.filter((m) => guardedSourceKeyOf(m) === drawnSourceKey);
         const routed = latestPhoto(partnerPhotos(exact));
         if (routed) return routed;
       }
@@ -940,10 +1033,11 @@ export const PhotosApiView: React.FC = () => {
     // yields one — and a secondary's stale direct entry must not be
     // presented as current after the source switched away from photos.
     if (drawnIsNonPhoto(spanSource)) return null;
+    const spanSourceKey = guardedSourceKeyOf(spanSource);
     const spanRoutedPhoto = latestPhoto([
       guardedResolvedPhotoFor(spanSource),
       isPhotoSource(spanSource) ? ownCurrentPhotoFor(spanSource.monitorId) : null,
-      ...partnerPhotos(others.filter((m) => m.monitorId !== spanSource.monitorId && sourceKey(m.activeSource) === sourceKey(spanSource.activeSource))),
+      ...partnerPhotos(others.filter((m) => m.monitorId !== spanSource.monitorId && !!spanSourceKey && guardedSourceKeyOf(m) === spanSourceKey)),
     ]);
     if (!spanRoutedPhoto) return null;
     if (drawnIsNonPhoto(activeMonitor)) return null;
@@ -1067,6 +1161,22 @@ export const PhotosApiView: React.FC = () => {
       routingSnap = drawnRoutingSnapshotForMonitor(useAppStore.getState(), clickedMonitorId);
     } catch {
       routingSnap = { drawnMonitorId: clickedMonitorId, drawsSpan: false, routingEpoch: `${clickedMonitorId}:?`, itemId: null };
+    }
+    // Claim key via the SAME drawnPlaybackFor eligibility resolution the
+    // pending gate uses (shared helper above), not the routing snapshot's
+    // own recount: where the snapshot counts a routed group without the
+    // span-eligibility gate, an ineligible span source split the claim key
+    // from the gate key (double-advance, or a Next never disabled by the
+    // other surface's claim). Align the clearance snapshot to that same
+    // drawn entry so its captured-drawn identity tracks the claimed entry.
+    const drawnInfo = drawnPlaybackNextInfoFor(clickedMonitorId);
+    if (drawnInfo) {
+      routingSnap = {
+        drawnMonitorId: drawnInfo.monitorId,
+        drawsSpan: drawnInfo.drawsSpan,
+        routingEpoch: `${drawnInfo.monitorId}:?`,
+        itemId: drawnInfo.itemId,
+      };
     }
     const claimMonitorId = routingSnap.drawnMonitorId ?? clickedMonitorId;
     const claim = tryBeginPlaybackNext(claimMonitorId);
@@ -1287,8 +1397,8 @@ export const PhotosApiView: React.FC = () => {
       // span source's unrelated kind.
       const landedKind = spanSourceLanded && spanSourceLanded.monitorId !== monitorId && !pinnedNative
         && isSpanEligibleMonitor(spanSourceLanded, landedState.monitors, landedState.wallpapers, landedState.photoStatus)
-        ? spanSourceLanded.activeSource.kind
-        : landed?.activeSource.kind;
+        ? guardedSourceKindOf(spanSourceLanded)
+        : guardedSourceKindOf(landed);
       if (landedKind === 'photo_api') toast.success(`Photos are now on ${displayName}`);
     })();
   };

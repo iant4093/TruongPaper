@@ -1097,7 +1097,14 @@ fn shadow_decl_names(
                     || apply_pending_continuation
                     || seg_decl_head
                     || paren_typed_head)
-                && (seg_ends_top_level_comma(seg) || (paren_typed_head && paren_comma_tail))
+                // A paren comma tail arms continuators even without a
+                // typed head inside the group: a declaration whose
+                // initializer call wraps (`float a = f(1,\n2), b;`)
+                // carries its grouped continuators across the call's
+                // closing paren on the next line. The gate above still
+                // requires declaration evidence, so a bare call
+                // statement (`f(1,\n2);`) arms nothing.
+                && (seg_ends_top_level_comma(seg) || paren_comma_tail)
             {
                 state.pending_decl_type = false;
                 state.pending_decl_continuation = true;
@@ -3030,15 +3037,15 @@ pub fn fixup_hlsl_source(body: &str) -> String {
     // Return type of the function whose body the current line is in (the bool
     // flag plus the conversion family for numeric returns: `int`/`uint`/
     // `float`), so `!h` in a `return` is typed by its function, not by syntax.
-    let mut fn_stack: Vec<(i32, bool, &'static str)> = Vec::new();
-    let mut pending_fn_is_bool: Option<(bool, &'static str)> = None;
+    let mut fn_stack: Vec<(i32, bool, &'static str, String)> = Vec::new();
+    let mut pending_fn_is_bool: Option<(bool, &'static str, String)> = None;
     // Split function headers: a return type (and optionally the name)
     // seen at a statement boundary with no `(` yet, carried across
     // lines until the name/`(` completes it (`float\nfoo() { … }`,
     // `float foo\n() { … }`). The per-line header regex needs type +
     // name + `(` on ONE line and missed both shapes, typing the
     // body's returns by the OUTER function (or float default).
-    let mut pending_header_ret: Option<(bool, &'static str)> = None;
+    let mut pending_header_ret: Option<(bool, &'static str, String)> = None;
     let mut pending_header_name = false;
     let mut conditionals = 0i32;
     // Names turned into `#define`s by this pass (`const float k = ...` at global scope, the
@@ -3082,8 +3089,9 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         // Pending split-header state at this line's start, for the
         // per-segment `fn_header_types` synthesis below (the tracking
         // block further down consumes it while updating `fn_stack`).
-        let pending_ret_at_line_start =
-            pending_header_ret.map(|(b, c)| (b, c, pending_header_name));
+        let pending_ret_at_line_start = pending_header_ret
+            .as_ref()
+            .map(|(b, c, ty)| (*b, *c, ty.clone(), pending_header_name));
         let trimmed = line.trim_start();
         // A stray `#endif` / `#else` (the shader author's typo) is ignored by Wallpaper Engine.
         if re!(r"^#\s*if").is_match(trimmed) {
@@ -3123,8 +3131,51 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             // the raw line.
             let mut header_in_block = depth_in_block_comment;
             let masked_line = mask_comments_line_stateful(line, &mut header_in_block);
-            let header = re!(r"(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(bool[234]|bvec[234]|bool|float|int|uint|vec[234]|ivec[234]|uvec[234]|float[234]|int[234]|uint[234]|mat[234]|void)\s+\w+\s*\(")
+            // The type token is captured generically and filtered to
+            // the builtin spellings or a KNOWN STRUCT name: a
+            // struct-returning header (`S f() { return {…}; }`) must
+            // push its raw type too, or the return brace list types
+            // by the float default instead of `S`'s fields.
+            let header = re!(r"(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(\w+)\s+\w+\s*\(")
                 .captures_iter(&masked_line)
+                .filter(|h| {
+                    let ty = h.get(1).map(|m| m.as_str()).unwrap_or("");
+                    matches!(
+                        ty,
+                        "bool"
+                            | "bool2"
+                            | "bool3"
+                            | "bool4"
+                            | "bvec2"
+                            | "bvec3"
+                            | "bvec4"
+                            | "float"
+                            | "int"
+                            | "uint"
+                            | "vec2"
+                            | "vec3"
+                            | "vec4"
+                            | "ivec2"
+                            | "ivec3"
+                            | "ivec4"
+                            | "uvec2"
+                            | "uvec3"
+                            | "uvec4"
+                            | "float2"
+                            | "float3"
+                            | "float4"
+                            | "int2"
+                            | "int3"
+                            | "int4"
+                            | "uint2"
+                            | "uint3"
+                            | "uint4"
+                            | "mat2"
+                            | "mat3"
+                            | "mat4"
+                            | "void"
+                    ) || struct_fields.contains_key(ty)
+                })
                 .last();
             if let Some(h) = header {
                 // A complete same-line header supersedes any split
@@ -3147,16 +3198,16 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                     let before = &masked_line[..h.get(1).map(|m| m.start()).unwrap_or(0)];
                     let entry = depth + before.matches('{').count() as i32
                         - before.matches('}').count() as i32;
-                    fn_stack.push((entry, is_bool_ret, ret_conv));
+                    fn_stack.push((entry, is_bool_ret, ret_conv, ty.to_string()));
                     pending_fn_is_bool = None;
                 } else if semi_at.is_some() {
                     pending_fn_is_bool = None; // prototype or constructor decl
                 } else {
-                    pending_fn_is_bool = Some((is_bool_ret, ret_conv));
+                    pending_fn_is_bool = Some((is_bool_ret, ret_conv, ty.to_string()));
                 }
-            } else if let Some((is_bool_ret, ret_conv)) = pending_fn_is_bool {
+            } else if let Some((is_bool_ret, ret_conv, ret_ty)) = pending_fn_is_bool.clone() {
                 if masked_line.contains('{') {
-                    fn_stack.push((depth, is_bool_ret, ret_conv));
+                    fn_stack.push((depth, is_bool_ret, ret_conv, ret_ty));
                     pending_fn_is_bool = None;
                 } else if masked_line.contains(';') {
                     pending_fn_is_bool = None;
@@ -3167,7 +3218,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 // may stand alone awaiting its `(`, or anything else
                 // (`;`, a stray `{`, a longer segment) proves the lone
                 // type token was not a header after all.
-                let (ret_bool, ret_conv) = pending_header_ret.unwrap();
+                let (ret_bool, ret_conv, ret_ty) = pending_header_ret.clone().unwrap();
                 // Tail boundaries are `;`/`}` only: a `{` completing the
                 // header on this line (`f(int a) {`) must stay in the
                 // tail or the name/`(` completion never matches.
@@ -3192,12 +3243,12 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                         let before = &masked_line[..tail_off];
                         let entry = depth + before.matches('{').count() as i32
                             - before.matches('}').count() as i32;
-                        fn_stack.push((entry, ret_bool, ret_conv));
+                        fn_stack.push((entry, ret_bool, ret_conv, ret_ty));
                         pending_fn_is_bool = None;
                     } else if semi_at.is_some() {
                         pending_fn_is_bool = None;
                     } else {
-                        pending_fn_is_bool = Some((ret_bool, ret_conv));
+                        pending_fn_is_bool = Some((ret_bool, ret_conv, ret_ty));
                     }
                 } else if !pending_header_name
                     && !tail.is_empty()
@@ -3286,19 +3337,26 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                 .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
                     };
                     if toks.len() == 1 && is_ret_type(toks[0]) {
-                        pending_header_ret =
-                            Some((is_bool_type_name(toks[0]), conv_of_type(toks[0])));
+                        pending_header_ret = Some((
+                            is_bool_type_name(toks[0]),
+                            conv_of_type(toks[0]),
+                            toks[0].to_string(),
+                        ));
                         pending_header_name = false;
                     } else if toks.len() == 2 && is_ret_type(toks[0]) && is_ident_tok(toks[1]) {
-                        pending_header_ret =
-                            Some((is_bool_type_name(toks[0]), conv_of_type(toks[0])));
+                        pending_header_ret = Some((
+                            is_bool_type_name(toks[0]),
+                            conv_of_type(toks[0]),
+                            toks[0].to_string(),
+                        ));
                         pending_header_name = true;
                     }
                 }
             }
         }
-        let current_fn_is_bool = fn_stack.last().map(|&(_, b, _)| b);
-        let current_fn_ret_conv = fn_stack.last().map(|&(_, _, c)| c).unwrap_or("float");
+        let current_fn_is_bool = fn_stack.last().map(|&(_, b, _, _)| b);
+        let current_fn_ret_conv = fn_stack.last().map(|&(_, _, c, _)| c).unwrap_or("float");
+        let current_fn_ret_ty = fn_stack.last().map(|entry| entry.3.clone());
         let mut l = line.to_string();
         {
             // Unsized-array alias rewrite, mid-line aware (like the const
@@ -3951,7 +4009,8 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             }
         }
         if !l.trim_start().starts_with('#') {
-            let fn_headers = fn_header_types(&l, pending_ret_at_line_start);
+            let fn_headers =
+                fn_header_types(&l, pending_ret_at_line_start.clone(), &struct_fields);
             l = bool_rvalue_conversion_typed(
                 &l,
                 &bools,
@@ -3959,6 +4018,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 current_fn_is_bool.unwrap_or(false),
                 current_fn_ret_conv,
                 &fn_headers,
+                current_fn_ret_ty.as_deref(),
                 &struct_fields,
                 &struct_var_types,
             );
@@ -3997,7 +4057,10 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         let undef_start_in_block = depth_in_block_comment;
         let code = strip_comments_line_stateful(&l, &mut depth_in_block_comment);
         depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
-        while fn_stack.last().is_some_and(|&(entry, _, _)| depth <= entry) {
+        while fn_stack
+            .last()
+            .is_some_and(|&(entry, _, _, _)| depth <= entry)
+        {
             fn_stack.pop();
         }
         // First shadowing declaration of a macro-converted name gets
@@ -5433,10 +5496,53 @@ fn is_bool_type_name(ty: &str) -> bool {
 
 fn fn_header_types(
     line: &str,
-    pending_ret: Option<(bool, &'static str, bool)>,
-) -> Vec<(usize, bool, &'static str)> {
-    let mut found: Vec<(usize, bool, &'static str)> = re!(r"(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(bool[234]|bvec[234]|bool|float|int|uint|vec[234]|ivec[234]|uvec[234]|float[234]|int[234]|uint[234]|mat[234]|void)\s+\w+\s*\(")
+    pending_ret: Option<(bool, &'static str, String, bool)>,
+    struct_fields: &StructFieldTypes,
+) -> Vec<(usize, bool, &'static str, String)> {
+    // Generic type token filtered to builtin spellings or a known
+    // struct name (mirroring the tracking-block header scan): the
+    // raw type rides along so a same-line struct return's brace list
+    // types by its fields, not the float default family.
+    let mut found: Vec<(usize, bool, &'static str, String)> = re!(r"(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(\w+)\s+\w+\s*\(")
         .captures_iter(line)
+        .filter(|h| {
+            let ty = h.get(1).map(|m| m.as_str()).unwrap_or("");
+            matches!(
+                ty,
+                "bool"
+                    | "bool2"
+                    | "bool3"
+                    | "bool4"
+                    | "bvec2"
+                    | "bvec3"
+                    | "bvec4"
+                    | "float"
+                    | "int"
+                    | "uint"
+                    | "vec2"
+                    | "vec3"
+                    | "vec4"
+                    | "ivec2"
+                    | "ivec3"
+                    | "ivec4"
+                    | "uvec2"
+                    | "uvec3"
+                    | "uvec4"
+                    | "float2"
+                    | "float3"
+                    | "float4"
+                    | "int2"
+                    | "int3"
+                    | "int4"
+                    | "uint2"
+                    | "uint3"
+                    | "uint4"
+                    | "mat2"
+                    | "mat3"
+                    | "mat4"
+                    | "void"
+            ) || struct_fields.contains_key(ty)
+        })
         .map(|h| {
             let ty = h.get(1).map(|m| m.as_str()).unwrap_or("");
             // Bool-vector returns keep their cast type (`bvec2` …) so
@@ -5483,6 +5589,7 @@ fn fn_header_types(
                 h.get(1).map(|m| m.start()).unwrap_or(0),
                 is_bool_type_name(ty),
                 conv,
+                ty.to_string(),
             )
         })
         .collect();
@@ -5491,7 +5598,7 @@ fn fn_header_types(
     // `float foo\n()…`): the tail segment completing it (bare name +
     // `(`, or a bare `(` when the name was already seen) contributes
     // a header entry at its position, inserted in offset order.
-    if let Some((is_bool, conv, name_seen)) = pending_ret {
+    if let Some((is_bool, conv, ret_ty, name_seen)) = pending_ret {
         let tail_start = line.rfind([';', '{', '}']).map_or(0, |at| at + 1);
         let tail_raw = &line[tail_start..];
         let tail = tail_raw.trim_start();
@@ -5502,8 +5609,8 @@ fn fn_header_types(
             re!(r"^(\w+)\s*\(").is_match(tail)
         };
         if completes {
-            let at = found.partition_point(|&(pos, _, _)| pos <= tail_off);
-            found.insert(at, (tail_off, is_bool, conv));
+            let at = found.partition_point(|&(pos, _, _, _)| pos <= tail_off);
+            found.insert(at, (tail_off, is_bool, conv, ret_ty));
         }
     }
     found
@@ -5707,7 +5814,7 @@ fn bool_rvalue_conversion(
     decl_types: &HashMap<String, &'static str>,
     fn_is_bool: bool,
     fn_ret_conv: &'static str,
-    fn_headers: &[(usize, bool, &'static str)],
+    fn_headers: &[(usize, bool, &'static str, String)],
 ) -> String {
     bool_rvalue_conversion_typed(
         line,
@@ -5716,6 +5823,7 @@ fn bool_rvalue_conversion(
         fn_is_bool,
         fn_ret_conv,
         fn_headers,
+        None,
         &HashMap::new(),
         &HashMap::new(),
     )
@@ -5728,7 +5836,11 @@ fn bool_rvalue_conversion_typed(
     decl_types: &HashMap<String, &'static str>,
     fn_is_bool: bool,
     fn_ret_conv: &'static str,
-    fn_headers: &[(usize, bool, &'static str)],
+    fn_headers: &[(usize, bool, &'static str, String)],
+    // Raw return-type spelling of the enclosing function (`S` for a
+    // struct return, else the builtin spelling): types `return {…}`
+    // brace lists, whose elements convert per field / per cast type.
+    fn_ret_ty: Option<&str>,
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
 ) -> String {
@@ -5907,11 +6019,49 @@ fn bool_rvalue_conversion_typed(
                 let declaration =
                     toks.len() - type_idx >= 2 && type_tok.is_some_and(|t| is_decl_type(t));
                 let (bool_target, conv, skip, target_ty) = if declaration {
+                    // Array declarators carry their dims into the target
+                    // type (`S arr[2][3]` -> `S[2][3]`): brace-init
+                    // element typing strips one dim per brace level, so
+                    // an array-of-struct initializes per ELEMENT struct
+                    // (fields by position inside each), not per field
+                    // across the whole list.
+                    let target_ty = type_tok.map(|t| {
+                        let mut ty = t.to_string();
+                        let after_type = toks[type_idx + 1..].join(" ");
+                        let after_type = after_type.trim_start_matches('*');
+                        let name_end = after_type
+                            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .unwrap_or(after_type.len());
+                        let mut rest = after_type[name_end..].trim_start();
+                        while let Some(after_open) = rest.strip_prefix('[') {
+                            let mut depth = 1i32;
+                            let mut close = None;
+                            for (off, ch) in after_open.char_indices() {
+                                match ch {
+                                    '[' => depth += 1,
+                                    ']' => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            close = Some(off);
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let Some(close) = close else { break };
+                            ty.push('[');
+                            ty.push_str(&after_open[..close]);
+                            ty.push(']');
+                            rest = after_open[close + 1..].trim_start();
+                        }
+                        ty
+                    });
                     (
                         type_tok.is_some_and(|t| is_bool_type(t)),
                         type_tok.map_or("float", conv_of_decl_type),
                         false,
-                        type_tok.map(str::to_string),
+                        target_ty,
                     )
                 } else {
                     // Segment after the last top-level comma (grouped
@@ -6049,12 +6199,40 @@ fn bool_rvalue_conversion_typed(
                 // Typed by the last header before this `return` on
                 // the line (two compact functions sharing a line),
                 // else the enclosing function's type from the stack.
-                let (ret_bool, ret_conv) = fn_headers
-                    .iter()
-                    .rev()
-                    .find(|(pos, _, _)| *pos <= j)
-                    .map(|&(_, b, c)| (b, c))
-                    .unwrap_or((fn_is_bool, fn_ret_conv));
+                let (ret_bool, ret_conv, ret_ty) =
+                    match fn_headers.iter().rev().find(|(pos, _, _, _)| *pos <= j) {
+                        Some(&(_, b, c, ref ty)) => (b, c, Some(ty.clone())),
+                        None => (fn_is_bool, fn_ret_conv, fn_ret_ty.map(str::to_string)),
+                    };
+                let ret_cast = matches!(
+                    ret_conv,
+                    "bvec2"
+                        | "bvec3"
+                        | "bvec4"
+                        | "vec2"
+                        | "vec3"
+                        | "vec4"
+                        | "ivec2"
+                        | "ivec3"
+                        | "ivec4"
+                        | "uvec2"
+                        | "uvec3"
+                        | "uvec4"
+                )
+                .then_some(ret_conv);
+                // Brace-list target type: a struct return types elements
+                // per field; a vector return types them by the cast
+                // spelling (repeated per element). Other returns keep
+                // no brace target.
+                let target_ty = ret_ty.and_then(|ty| {
+                    if struct_fields.contains_key(&ty) {
+                        Some(ty)
+                    } else if ret_cast.is_some() {
+                        Some(ret_conv.to_string())
+                    } else {
+                        None
+                    }
+                });
                 assigns.push(Assign {
                     rhs_start,
                     rhs_end,
@@ -6062,24 +6240,9 @@ fn bool_rvalue_conversion_typed(
                     bitwise_compound: false,
                     bool_target: ret_bool,
                     conv: ret_conv,
-                    ret_cast: matches!(
-                        ret_conv,
-                        "bvec2"
-                            | "bvec3"
-                            | "bvec4"
-                            | "vec2"
-                            | "vec3"
-                            | "vec4"
-                            | "ivec2"
-                            | "ivec3"
-                            | "ivec4"
-                            | "uvec2"
-                            | "uvec3"
-                            | "uvec4"
-                    )
-                    .then_some(ret_conv),
+                    ret_cast,
                     skip: false,
-                    target_ty: None,
+                    target_ty,
                 });
             }
             j = rhs_end.max(j + 6);
@@ -6118,6 +6281,29 @@ fn bool_rvalue_conversion_typed(
             let bare_exact_vector = bare_chain_base(trimmed)
                 .is_some_and(|base| decl_types.get(base).copied() == Some(cast))
                 && bare_chain_decl_width(trimmed, cast) == Some(cast_width);
+            // Whole brace list (`return {a > b, flag * 2.0};`): the
+            // ret_cast arms below rescan call/bracket interiors but
+            // never typed the brace elements.
+            let whole_brace_list = {
+                let mut whole = false;
+                if trimmed.starts_with('{') {
+                    let mut depth = 0i32;
+                    for (idx, ch) in trimmed.char_indices() {
+                        match ch {
+                            '{' => depth += 1,
+                            '}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    whole = idx == trimmed.len() - 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                whole
+            };
             if bare_exact_vector && !whole_cast_ctor(trimmed, cast) {
                 if trimmed.contains('[') {
                     wrap_bool_chain_indices_conv(
@@ -6130,6 +6316,28 @@ fn bool_rvalue_conversion_typed(
                 } else {
                     trimmed.to_string()
                 }
+            } else if whole_brace_list {
+                // Elements convert through the cast family (the brace
+                // target repeats the cast type per element) before the
+                // cast wraps the list.
+                let conv = if cast.starts_with("ivec") || cast.starts_with("int") {
+                    "int"
+                } else if cast.starts_with("uvec") || cast.starts_with("uint") {
+                    "uint"
+                } else if cast.starts_with("bvec") || cast.starts_with("bool") {
+                    "bool"
+                } else {
+                    "float"
+                };
+                let inner = convert_bool_rvalue_typed(
+                    trimmed,
+                    bools,
+                    conv,
+                    struct_fields,
+                    var_structs,
+                    a.target_ty.as_deref().or(Some(cast)),
+                );
+                format!("{cast}({inner})")
             } else if whole_cast_ctor(trimmed, cast) {
                 // Whole-constructor returns still convert their
                 // arguments like decl/assign: `return vec3(flag,
@@ -6333,12 +6541,20 @@ fn bool_rvalue_conversion_typed(
         last = core_end;
         changed = true;
     }
-    if !changed {
+    // Bracket-index bool conversion beyond the assignment RHS: the
+    // scan above only rewrites RHS text, so a bool-producing index on
+    // the LHS (`arr[a > b] = …`), in a call statement
+    // (`f(arr[a > b]);`) or in a condition (`if (arr[a > b] > 0)`)
+    // stayed bare (invalid GLSL indices). Wrap the finished code
+    // (comment split off above, reattached verbatim) as a whole: the
+    // RHS ranges are already wrapped and the pass is idempotent
+    // there (`int(…)` contents are left alone).
+    out.push_str(&code[last..]);
+    let wrapped = wrap_bool_producing_bracket_indices(&out);
+    if !changed && wrapped == out {
         return line.to_string();
     }
-    out.push_str(&code[last..]);
-    out.push_str(&comment);
-    out
+    format!("{wrapped}{comment}")
 }
 
 /// Wraps a bracket index whose whole content is a bool-producing
@@ -6780,6 +6996,32 @@ fn wrap_numeric_ctor_comparison_args(
     out
 }
 
+/// Element type spelling of an array-typed brace-init target with ONE
+/// array dimension stripped (`S[2][3]` -> `S[2]`, `float[4]` ->
+/// `float`): brace-init typing strips one dim per brace level, so a
+/// multi-dim array-of-struct reaches its element struct type exactly
+/// at the innermost brace. `None` when `tt` carries no `[…]` suffix.
+fn strip_last_array_dim(tt: &str) -> Option<&str> {
+    let t = tt.trim();
+    if !t.ends_with(']') {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (i, c) in t.char_indices().rev() {
+        match c {
+            ']' => depth += 1,
+            '[' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(t[..i].trim_end());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Wraps a comparison/logical ELEMENT of a brace initializer
 /// (`{a > b, 0.0}` -> `{float(a > b), 0.0}`) through its element's
 /// conversion family: when the assignment target type is known
@@ -6807,6 +7049,13 @@ fn wrap_brace_init_comparison_elements(
     // fields by position, a scalar/array decl type repeated, or none
     // (the caller's family types every element).
     let (elem_raws, repeat): (Vec<String>, bool) = match target_ty {
+        // Array-of-struct (or multi-dim array) target: every element
+        // of THIS brace is the element type with one dim stripped,
+        // repeated — the nested-brace recursion then types each
+        // element struct's fields by position.
+        Some(tt) if strip_last_array_dim(tt).is_some() => {
+            (vec![strip_last_array_dim(tt).unwrap().to_string()], true)
+        }
         Some(tt) if struct_fields.contains_key(tt) => (
             struct_fields[tt]
                 .iter()
@@ -7099,6 +7348,12 @@ fn wrap_bare_bool_operands_typed_depth(
                         }
                     });
                     let (raws, repeat) = match parent_raw.as_deref().or(brace_target) {
+                        // Array target: elements repeat the element type
+                        // with one dim stripped (nested braces strip the
+                        // next dim, innermost reaches the struct fields).
+                        Some(tt) if strip_last_array_dim(tt).is_some() => {
+                            (vec![strip_last_array_dim(tt).unwrap().to_string()], true)
+                        }
                         Some(tt) if struct_fields.contains_key(tt) => (
                             struct_fields[tt]
                                 .iter()
@@ -8863,7 +9118,7 @@ fn negate_non_bool(
     bools: &HashSet<String>,
     fn_return_is_bool: Option<bool>,
     fn_return_conv: &'static str,
-    fn_headers: &[(usize, bool, &'static str)],
+    fn_headers: &[(usize, bool, &'static str, String)],
     decl_types: &HashMap<String, &'static str>,
 ) -> String {
     negate_non_bool_typed(
@@ -8884,7 +9139,7 @@ fn negate_non_bool_typed(
     bools: &HashSet<String>,
     fn_return_is_bool: Option<bool>,
     fn_return_conv: &'static str,
-    fn_headers: &[(usize, bool, &'static str)],
+    fn_headers: &[(usize, bool, &'static str, String)],
     decl_types: &HashMap<String, &'static str>,
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
@@ -8908,7 +9163,7 @@ fn negate_non_bool_inner(
     bools: &HashSet<String>,
     fn_return_is_bool: Option<bool>,
     fn_return_conv: &'static str,
-    fn_headers: &[(usize, bool, &'static str)],
+    fn_headers: &[(usize, bool, &'static str, String)],
     decl_types: &HashMap<String, &'static str>,
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
@@ -9435,8 +9690,8 @@ fn negate_non_bool_inner(
                 let (ret_is_bool, ret_conv) = fn_headers
                     .iter()
                     .rev()
-                    .find(|(pos, _, _)| *pos <= ret_pos)
-                    .map(|&(_, b, c)| (Some(b), c))
+                    .find(|(pos, _, _, _)| *pos <= ret_pos)
+                    .map(|&(_, b, c, _)| (Some(b), c))
                     .unwrap_or((fn_return_is_bool, fn_return_conv));
                 match ret_is_bool {
                     Some(true) => (true, false, "float"),
@@ -11822,11 +12077,274 @@ fn truncate_operands_typed_full(
     if !(1..=4).contains(&width) {
         return expr.to_string();
     }
+    // Width of a plain argument expression, for the builtin-call
+    // family below: bare/swizzled variables by the recorded widths,
+    // constructors and nested known calls by name, struct-field
+    // chains by the struct tables, binaries/ternaries by their
+    // widest operand branch. Anything else is unknown (`None`).
+    fn simple_expr_width(
+        s: &str,
+        widths: &HashMap<String, usize>,
+        struct_fields: &StructFieldTypes,
+        var_structs: &StructVarTypes,
+        rec_depth: usize,
+    ) -> Option<usize> {
+        if rec_depth > 8 {
+            return None;
+        }
+        let mut t = s.trim();
+        while let Some(rest) = t
+            .strip_prefix('-')
+            .or_else(|| t.strip_prefix('+'))
+            .or_else(|| t.strip_prefix('!'))
+        {
+            t = rest.trim_start();
+        }
+        while t.starts_with('(') && matching_close_paren(t, 0).is_some_and(|c| c == t.len() - 1) {
+            t = t[1..t.len() - 1].trim();
+        }
+        if t.is_empty() {
+            return None;
+        }
+        if t.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return Some(1);
+        }
+        // Ternary: widest branch (the condition's width is irrelevant).
+        {
+            let bytes = t.as_bytes();
+            let mut depth = 0i32;
+            let mut question = None;
+            for (i, &b) in bytes.iter().enumerate() {
+                match b {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth -= 1,
+                    b'?' if depth <= 0 => {
+                        question = Some(i);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(q) = question {
+                let rest = &t[q + 1..];
+                let mut depth = 0i32;
+                let mut nested = 0i32;
+                let mut colon = None;
+                for (i, ch) in rest.char_indices() {
+                    match ch {
+                        '(' | '[' | '{' => depth += 1,
+                        ')' | ']' | '}' => depth -= 1,
+                        '?' if depth <= 0 => nested += 1,
+                        ':' if depth <= 0 => {
+                            if nested == 0 {
+                                colon = Some(i);
+                                break;
+                            }
+                            nested -= 1;
+                        }
+                        _ => {}
+                    }
+                }
+                let colon = colon?;
+                let a = simple_expr_width(
+                    &rest[..colon],
+                    widths,
+                    struct_fields,
+                    var_structs,
+                    rec_depth + 1,
+                );
+                let b = simple_expr_width(
+                    &rest[colon + 1..],
+                    widths,
+                    struct_fields,
+                    var_structs,
+                    rec_depth + 1,
+                );
+                return match (a, b) {
+                    (Some(x), Some(y)) => Some(x.max(y)),
+                    (Some(x), None) | (None, Some(x)) => Some(x),
+                    (None, None) => None,
+                };
+            }
+        }
+        // Binary expression: widest operand (top-level operators only;
+        // a leading sign was stripped above, exponent signs sit inside
+        // numeric operands whose first char is a digit).
+        {
+            let bytes = t.as_bytes();
+            let mut depth = 0i32;
+            let mut prev_sig: Option<u8> = None;
+            let mut split_at: Option<usize> = None;
+            for (i, &b) in bytes.iter().enumerate() {
+                match b {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth -= 1,
+                    b'+' | b'-' | b'*' | b'/' | b'%' if depth <= 0 => {
+                        if prev_sig
+                            .is_some_and(|p| !(p.is_ascii_alphanumeric() || p == b'_' || p == b'.'))
+                        {
+                            // unary position: not a binary split
+                        } else if split_at.is_none() {
+                            split_at = Some(i);
+                        }
+                    }
+                    _ => {}
+                }
+                if !b.is_ascii_whitespace() {
+                    prev_sig = Some(b);
+                }
+            }
+            if split_at.is_some() {
+                let mut best: Option<usize> = None;
+                let mut start = 0usize;
+                let mut depth = 0i32;
+                let mut prev_sig: Option<u8> = None;
+                let mut segs: Vec<&str> = Vec::new();
+                for i in 0..=bytes.len() {
+                    let at_end = i == bytes.len();
+                    let is_op = !at_end && {
+                        let b = bytes[i];
+                        matches!(b, b'+' | b'-' | b'*' | b'/' | b'%')
+                            && depth <= 0
+                            && prev_sig.is_some_and(|p| {
+                                p.is_ascii_alphanumeric() || p == b'_' || p == b'.'
+                            })
+                    };
+                    if at_end || is_op {
+                        segs.push(&t[start..i]);
+                        start = i + 1;
+                    }
+                    if !at_end {
+                        match bytes[i] {
+                            b'(' | b'[' | b'{' => depth += 1,
+                            b')' | b']' | b'}' => depth -= 1,
+                            _ => {}
+                        }
+                        if !bytes[i].is_ascii_whitespace() {
+                            prev_sig = Some(bytes[i]);
+                        }
+                    }
+                }
+                for seg in segs {
+                    if let Some(w) =
+                        simple_expr_width(seg, widths, struct_fields, var_structs, rec_depth + 1)
+                    {
+                        best = Some(best.unwrap_or(0).max(w));
+                    }
+                }
+                if best.is_some() {
+                    return best;
+                }
+            }
+        }
+        // Base identifier and its postfix chain.
+        let base_end = t
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(t.len());
+        let base = &t[..base_end];
+        if base.is_empty()
+            || !base
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        {
+            return None;
+        }
+        let mut rest = t[base_end..].trim_start();
+        // Call: whole-call or call-result swizzle (`v4(x).xy`).
+        if let Some(after_open) = rest.strip_prefix('(') {
+            let open = t.len() - rest.len();
+            let _ = after_open;
+            let Some(close) = matching_close_paren(t, open) else {
+                return None;
+            };
+            let inner = &t[open + 1..close];
+            let tail = t[close + 1..].trim();
+            if tail.is_empty() {
+                return known_call_width(
+                    base,
+                    Some(inner),
+                    widths,
+                    struct_fields,
+                    var_structs,
+                    rec_depth + 1,
+                );
+            }
+            if let Some(run) = tail.strip_prefix('.') {
+                if !run.is_empty() && run.len() <= 4 && run.chars().all(|c| "xyzwrgba".contains(c))
+                {
+                    return Some(run.len());
+                }
+            }
+            return None;
+        }
+        if rest.is_empty() {
+            return widths.get(base).copied().filter(|w| (1..=4).contains(w));
+        }
+        // Member/index chain: swizzles size themselves; struct fields
+        // resolve through the tables; anything else is unknown here.
+        let mut cur_struct: Option<String> = var_structs.get(base).cloned();
+        let mut cur_builtin: Option<String> = None;
+        while !rest.is_empty() {
+            if let Some(after_dot) = rest.strip_prefix('.') {
+                let run_end = after_dot
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(after_dot.len());
+                let member = &after_dot[..run_end];
+                if member.is_empty() {
+                    return None;
+                }
+                let is_swizzle =
+                    member.len() <= 4 && member.chars().all(|c| "xyzwrgba".contains(c));
+                if is_swizzle && cur_struct.is_none() {
+                    // Vector swizzle on a plain variable / builtin field:
+                    // the run length is the width when it ends the chain.
+                    if after_dot[run_end..].trim().is_empty() {
+                        return Some(member.len());
+                    }
+                    return None;
+                }
+                let Some(sname) = cur_struct.clone() else {
+                    return None;
+                };
+                let Some(raw) = struct_field_raw_type(struct_fields, &sname, member) else {
+                    return None;
+                };
+                if struct_fields.contains_key(raw) {
+                    cur_struct = Some(raw.to_string());
+                    cur_builtin = None;
+                } else {
+                    cur_builtin = Some(raw.to_string());
+                    cur_struct = None;
+                }
+                rest = after_dot[run_end..].trim_start();
+            } else if rest.starts_with('[') {
+                // Indexed operand width needs element maps this helper
+                // does not carry — leave unknown rather than guess.
+                return None;
+            } else {
+                return None;
+            }
+        }
+        cur_builtin
+            .as_deref()
+            .and_then(|raw| (type_width(raw) > 0).then(|| type_width(raw)))
+    }
+
     // Result width of a call whose width is known from its name alone:
     // vector constructors (`vec4`/`float3`/`ivec2`/…) encode it in the
-    // spelling, texture samples always return vec4. Arbitrary user
-    // calls have unknown width here and are left alone.
-    let known_call_width = |word: &str| -> Option<usize> {
+    // spelling, texture samples always return vec4, and the builtin
+    // same-type family (`mix`/`clamp`/`normalize`/…) takes its
+    // arguments' width. Arbitrary user calls have unknown width here
+    // and are left alone.
+    fn known_call_width(
+        word: &str,
+        args: Option<&str>,
+        widths: &HashMap<String, usize>,
+        struct_fields: &StructFieldTypes,
+        var_structs: &StructVarTypes,
+        depth: usize,
+    ) -> Option<usize> {
         const TEXTURE_CALLS: &[&str] = &[
             "texture",
             "textureLod",
@@ -11864,13 +12382,78 @@ fn truncate_operands_typed_full(
                 break;
             }
         }
+        // Builtin same-type family: the result carries its arguments'
+        // width (`normalize(v4)`, `mix(v4, …)`, `clamp(v2, …)`,
+        // `step(edge, v4)`, `smoothstep(…, v3)`, `reflect(v4, …)`),
+        // taking the widest known argument so a scalar splat operand
+        // (`min(v4, 1.0)`, `step(0.5, v4)`) does not shrink it.
+        // `cross` is fixed vec3. Scalar-returning builtins (`dot`,
+        // `length`, `distance`, …) are deliberately absent.
+        if word == "cross" {
+            return Some(3);
+        }
+        const ARG_WIDTH_CALLS: &[&str] = &[
+            "mix",
+            "lerp",
+            "clamp",
+            "min",
+            "max",
+            "step",
+            "smoothstep",
+            "normalize",
+            "reflect",
+            "refract",
+            "faceforward",
+            "saturate",
+            "round",
+            "floor",
+            "ceil",
+            "fract",
+            "sign",
+            "abs",
+            "sqrt",
+            "inversesqrt",
+            "pow",
+            "exp",
+            "exp2",
+            "log",
+            "log2",
+            "sin",
+            "cos",
+            "tan",
+            "asin",
+            "acos",
+            "atan",
+            "sinh",
+            "cosh",
+            "tanh",
+            "mod",
+            "fma",
+        ];
+        if ARG_WIDTH_CALLS.contains(&word) {
+            if depth <= 8 {
+                if let Some(inner) = args {
+                    let mut best: Option<usize> = None;
+                    for arg in split_top_level(inner) {
+                        if let Some(w) =
+                            simple_expr_width(arg, widths, struct_fields, var_structs, depth + 1)
+                        {
+                            best = Some(best.unwrap_or(0).max(w));
+                        }
+                    }
+                    if let Some(w) = best.filter(|w| (1..=4).contains(w)) {
+                        return Some(w);
+                    }
+                }
+            }
+        }
         // User functions declared returning a vector/scalar record their
         // return width in `widths` (like the scalar-returning names):
         // `vec2 d = getWide();` truncates on the declared return width.
-        // This closure only runs at a call site, where `word` is the
-        // callee, never a variable use.
+        // This only runs at a call site, where `word` is the callee,
+        // never a variable use.
         widths.get(word).copied().filter(|w| (1..=4).contains(w))
-    };
+    }
     let bytes = expr.as_bytes();
     let mut out = String::with_capacity(expr.len() + 8);
     let mut call_depth = 0usize;
@@ -11914,7 +12497,15 @@ fn truncate_operands_typed_full(
                 if before_callee == Some('.') {
                     None
                 } else {
-                    known_call_width(&expr[cs..prev_end])
+                    let call_args = matching_close_paren(expr, i).map(|close| &expr[i + 1..close]);
+                    known_call_width(
+                        &expr[cs..prev_end],
+                        call_args,
+                        widths,
+                        struct_fields,
+                        var_structs,
+                        0,
+                    )
                 }
             } else {
                 None
@@ -12082,7 +12673,17 @@ fn truncate_operands_typed_full(
                                 }
                                 (St::Struct(sname), SegKind::Member) => {
                                     let m = &expr[seg.name_start..seg.name_end];
+                                    // Classification by the struct TABLES,
+                                    // not by name shape: a field whose raw
+                                    // type is a recorded struct (`vecHelper`,
+                                    // `intData` — names the old
+                                    // conv/prefix checks read as builtin
+                                    // vectors) descends into that struct;
+                                    // anything else is a builtin field.
                                     match struct_field_raw_type(struct_fields, sname, m) {
+                                        Some(raw) if struct_fields.contains_key(raw) => {
+                                            st = St::Struct(raw.to_string());
+                                        }
                                         Some(raw)
                                             if type_width(raw) > 0
                                                 || struct_field_conv(raw).is_some()
@@ -12092,6 +12693,9 @@ fn truncate_operands_typed_full(
                                             builtin_indices = 0;
                                             st = St::Builtin(raw.to_string());
                                         }
+                                        // Unrecorded type name: treat as a
+                                        // struct and let the next hop fail to
+                                        // Unknown (never swizzle it blind).
                                         Some(raw) => {
                                             st = St::Struct(raw.to_string());
                                         }
@@ -16381,7 +16985,7 @@ mod tests {
             [("t".to_string(), "bvec2"), ("flag".to_string(), "float")]
                 .into_iter()
                 .collect();
-        let headers = [(0usize, true, "bvec2")];
+        let headers = [(0usize, true, "bvec2", "bvec2".to_string())];
         assert_eq!(
             bool_rvalue_conversion(
                 "bvec2 f() { return t; }",
@@ -16404,7 +17008,7 @@ mod tests {
             ),
             "bvec2 f() { return bvec2(flag); }"
         );
-        let headers3 = [(0usize, true, "bvec3")];
+        let headers3 = [(0usize, true, "bvec3", "bool3".to_string())];
         assert_eq!(
             bool_rvalue_conversion(
                 "bool3 f() { return bool3(flag, true, false); }",
@@ -16416,7 +17020,7 @@ mod tests {
             ),
             "bool3 f() { return bool3(flag, true, false); }"
         );
-        let headersv = [(0usize, false, "vec3")];
+        let headersv = [(0usize, false, "vec3", "vec3".to_string())];
         assert_eq!(
             bool_rvalue_conversion(
                 "vec3 f() { return vec3 (1.0, 2.0, 0.0); }",

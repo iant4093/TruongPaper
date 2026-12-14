@@ -550,8 +550,11 @@ fn import_backup_marker_time(marker: &Path) -> Option<SystemTime> {
 }
 
 /// Stable identity string of the folder at `path` (device/inode on Unix,
-/// modified/created times elsewhere), for recording an aside's origin
-/// folder in its marker file.
+/// volume+file-index/creation on Windows, creation time elsewhere), for
+/// recording an aside's origin folder in its marker file. Mtime-free:
+/// a folder's mtime changes whenever its contents change, so an
+/// mtime-bearing identity read the *same* origin folder as a different
+/// one after any entry was added/removed inside it.
 fn dir_identity_string(path: &Path) -> Option<String> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     #[cfg(unix)]
@@ -559,19 +562,55 @@ fn dir_identity_string(path: &Path) -> Option<String> {
         use std::os::unix::fs::MetadataExt as _;
         return Some(format!("{}:{}", meta.dev(), meta.ino()));
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let nanos = |time: std::io::Result<SystemTime>| {
-            time.ok()
-                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+        use std::os::windows::fs::MetadataExt as _;
+        let creation = meta.creation_time();
+        // Volume serial + file index from a no-follow handle (mirrors
+        // `db.rs::windows_by_handle`/`windows_vol_idx_for_path`): the
+        // stable object identity, creation time separating a reused
+        // file index after the original folder is replaced.
+        let vol_idx = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use std::os::windows::io::AsRawHandle as _;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+            opts.open(path).ok().and_then(|file| {
+                let mut info =
+                    windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION::default();
+                // SAFETY: `file` is a live opened handle owned by this
+                // scope; `info` is a valid writable buffer.
+                unsafe {
+                    windows::Win32::Storage::FileSystem::GetFileInformationByHandle(
+                        windows::Win32::Foundation::HANDLE(file.as_raw_handle()),
+                        &mut info,
+                    )
+                }
+                .ok()
+                .map(|()| {
+                    let index =
+                        ((u64::from(info.nFileIndexHigh)) << 32) | u64::from(info.nFileIndexLow);
+                    (info.dwVolumeSerialNumber, index)
+                })
+            })
         };
-        return Some(format!(
-            "{}:{}",
-            nanos(meta.modified()),
-            nanos(meta.created())
-        ));
+        return Some(match vol_idx {
+            Some((volume, index)) => format!("win:{volume}:{index}:{creation}"),
+            None => format!("win-creation:{creation}"),
+        });
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let nanos = meta
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        return Some(format!("creation:{nanos}"));
     }
 }
 
@@ -591,33 +630,44 @@ fn import_backup_created_at(aside: &Path) -> Option<SystemTime> {
     import_backup_marker_time(&import_backup_marker_path(aside))
 }
 
-/// Records `aside`'s creation time in its marker file (best effort: a
-/// failed write only loses the freshness signal, the startup sweep still
-/// recovers a markerless aside).
+/// Records `aside`'s creation time in its marker file.
 #[cfg(test)]
 fn write_import_backup_marker(aside: &Path) {
-    write_import_backup_marker_with_origin(aside, Some(aside));
+    write_import_backup_marker_with_origin(aside, Some(aside)).expect("test aside marker write");
 }
 
 /// As [`write_import_backup_marker`], plus the identity of `origin` (the
 /// previous-copy folder being moved aside to `aside`) on a second marker
 /// line, so the startup sweep can tell the original folder from a
 /// swapped-in refused copy at the destination (see `sweep_import_asides`).
-fn write_import_backup_marker_with_origin(aside: &Path, origin: Option<&Path>) {
-    let Ok(elapsed) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) else {
-        return;
-    };
+/// Fallible: the aside rename must not proceed without its marker (a
+/// markerless aside reads as a stale/legacy leftover and can be swept
+/// or restored over the wrong folder), so the caller aborts the rename
+/// on error (fail closed) instead of best-effort logging here.
+fn write_import_backup_marker_with_origin(
+    aside: &Path,
+    origin: Option<&Path>,
+) -> std::io::Result<()> {
+    let elapsed = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "system time before epoch")
+        })?;
     let mut content = format!("{}\n", elapsed.as_secs());
     if let Some(identity) = origin.and_then(dir_identity_string) {
         content.push_str(&identity);
         content.push('\n');
     }
     let marker = import_backup_marker_path(aside);
-    if let Err(err) = std::fs::write(&marker, content) {
-        tracing::warn!(
-            "could not record the creation time of the import aside {}: {err}",
-            aside.display()
-        );
+    match std::fs::write(&marker, content) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            tracing::warn!(
+                "could not record the creation time of the import aside {}: {err}",
+                aside.display()
+            );
+            Err(err)
+        }
     }
 }
 
@@ -1046,6 +1096,31 @@ pub async fn list_items(
     // (filesystem syscalls) per row/pending pair, and holding the SQLite mutex across
     // that stalls every other DB user for the whole library.
     let mut materialized_sources: Vec<(String, crate::models::WallpaperSource)> = Vec::new();
+    // The pending reapply below writes wallpaper rows (favorite /
+    // properties / adjustments / presets) — run it under those
+    // wallpapers' write locks (monitor apply locks), in sorted-id
+    // order, so it cannot land underneath an in-flight apply's stale
+    // snapshot or between a property/preset write's DB commit and
+    // its forward to the live wallpaper. The locks are held across
+    // the snapshot block under the DB lock (monitor-then-DB order,
+    // matching every other writer) and dropped before the live
+    // drain below, which takes the apply locks itself.
+    let pending_ready_ids = {
+        let conn = state.db.lock();
+        match crate::commands::backup::pending_ready_wallpaper_ids(&conn) {
+            Ok(ids) => ids,
+            Err(err) => {
+                tracing::warn!("could not peek pending backup customizations: {err}");
+                Vec::new()
+            }
+        }
+    };
+    let mut _pending_write_locks: Vec<tokio::sync::OwnedMutexGuard<()>> = Vec::new();
+    for ready_id in &pending_ready_ids {
+        let (_known, guards) =
+            crate::commands::monitor::lock_wallpaper_write_targets(state, ready_id).await;
+        _pending_write_locks.extend(guards);
+    }
     let (rows, pending, override_dirs): (Vec<db::WallpaperRow>, Vec<String>, Vec<String>) = {
         let conn = state.db.lock();
         // Download-missing completion path: a Workshop download (or sync)
@@ -1065,6 +1140,7 @@ pub async fn list_items(
         let rows = db::list_wallpapers(&conn)?;
         (rows, pending, override_dirs)
     };
+    drop(_pending_write_locks);
     // Live-apply monitor sources materialized by this listing (or queued by
     // a conn-only upsert since the last listing) whose wallpaper now exists:
     // they are persisted above, but the display still shows the old source
@@ -1656,61 +1732,86 @@ fn claim_pending_delete_with_retry(
 /// and its tombstone was never cleared as recovery-dead).
 fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
-    let stripped: Option<String> = text
-        .strip_prefix(r"\\?\UNC\")
-        .map(|rest| format!(r"\\{rest}"))
-        .or_else(|| text.strip_prefix(r"\\?\").map(str::to_string))
-        .or_else(|| text.strip_prefix(r"\\.\").map(str::to_string))
+    // Case-insensitive prefix match (Windows verbatim spellings are
+    // case-insensitive and separator-mixed forms occur).
+    fn strip_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+        text.get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| &text[prefix.len()..])
+    }
+    // UNC: every spelling (`\\?\UNC\`, `//?/UNC/`, mixed separators,
+    // any case) becomes the plain UNC spelling `\\srv\share\…` —
+    // the forward-slash form `//srv/share` never compared equal to
+    // a backslash-built root under lexical (string) comparisons.
+    let unc_rest = strip_ci(&text, r"\\?\UNC")
+        .or_else(|| strip_ci(&text, "//?/UNC"))
+        // The `UNC` keyword must be delimited (or end the path).
+        .filter(|rest| rest.is_empty() || rest.starts_with(['\\', '/']))
+        .map(|rest| rest.trim_start_matches(['\\', '/']));
+    let stripped: Option<String> = unc_rest
+        .map(|rest| format!(r"\\{}", rest.replace('/', r"\")))
         .or_else(|| {
-            text.strip_prefix("//?/UNC/")
-                .map(|rest| format!("//{rest}"))
-        })
-        .or_else(|| text.strip_prefix("//?/").map(str::to_string))
-        .or_else(|| text.strip_prefix("//./").map(str::to_string));
+            strip_ci(&text, r"\\?\")
+                .or_else(|| strip_ci(&text, r"\\.\"))
+                .or_else(|| strip_ci(&text, r"\\?/"))
+                .or_else(|| strip_ci(&text, "//?/"))
+                .or_else(|| strip_ci(&text, "//./"))
+                .map(str::to_string)
+        });
     match stripped {
         Some(stripped) => PathBuf::from(stripped),
         None => path.to_path_buf(),
     }
 }
 
+/// Lexically normalized spelling of `path` (verbatim prefix stripped,
+/// `.` dropped, `..` resolved against the preceding normal component).
+/// Leading `..` segments of a *relative* path are preserved, never
+/// dropped: `out.pop()` on an empty/leading-`..` stack silently ate
+/// them, so `../wallpapers/x` normalized to `wallpapers/x` and falsely
+/// matched a `wallpapers` parent it actually escapes. An absolute
+/// path's `..` at the root still clamps at the root (it cannot climb
+/// above it).
+fn lexical_normalized_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let path = strip_verbatim_prefix(path);
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let last_is_normal = matches!(out.components().last(), Some(Component::Normal(_)));
+                if last_is_normal {
+                    out.pop();
+                } else if !out.has_root() {
+                    // Relative path with nothing (or only leading
+                    // `..`) to climb from: preserve the escape.
+                    out.push("..");
+                }
+                // Absolute path at its root: `..` clamps there.
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Lexical (no filesystem access) "strictly inside `parent`", resolving `.`/`..` textually:
 /// for paths that no longer exist, where canonicalization cannot answer.
 fn lexically_within(child: &Path, parent: &Path) -> bool {
-    fn normalized(path: &Path) -> PathBuf {
-        let path = strip_verbatim_prefix(path);
-        let mut out = PathBuf::new();
-        for component in path.components() {
-            match component {
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    out.pop();
-                }
-                other => out.push(other.as_os_str()),
-            }
-        }
-        out
-    }
-    let (child, parent) = (normalized(child), normalized(parent));
+    let (child, parent) = (
+        lexical_normalized_path(child),
+        lexical_normalized_path(parent),
+    );
     child != parent && child.starts_with(&parent)
 }
 
 /// Lexical direct-child check (see [`lexically_within`]).
 fn lexically_direct_child(child: &Path, parent: &Path) -> bool {
-    fn normalized(path: &Path) -> PathBuf {
-        let path = strip_verbatim_prefix(path);
-        let mut out = PathBuf::new();
-        for component in path.components() {
-            match component {
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    out.pop();
-                }
-                other => out.push(other.as_os_str()),
-            }
-        }
-        out
-    }
-    let (child, parent) = (normalized(child), normalized(parent));
+    let (child, parent) = (
+        lexical_normalized_path(child),
+        lexical_normalized_path(parent),
+    );
     child.parent() == Some(parent.as_path())
 }
 
@@ -2092,16 +2193,30 @@ pub async fn library_import_local(
                 // (taken before the copy/aside span), so no delete removal
                 // can interpose in the aside-move window. The marker also
                 // records `dest`'s identity (the aside's origin folder).
-                write_import_backup_marker_with_origin(&aside, Some(dest));
-                match std::fs::rename(dest, &aside) {
-                    Ok(()) => {
-                        backup = Some((dest.clone(), aside.clone()));
-                        *shared_backup_in_closure.lock() = Some((dest.clone(), aside.clone()));
-                    }
+                // Fail closed: a marker write failure aborts the aside
+                // rename — a markerless aside would be misread by the
+                // sweep as a legacy/stale leftover (restorable over
+                // the wrong folder, or deletable as superseded) and
+                // the in-session restore could not attribute it.
+                match write_import_backup_marker_with_origin(&aside, Some(dest)) {
+                    Ok(()) => match std::fs::rename(dest, &aside) {
+                        Ok(()) => {
+                            backup = Some((dest.clone(), aside.clone()));
+                            *shared_backup_in_closure.lock() = Some((dest.clone(), aside.clone()));
+                        }
+                        Err(err) => {
+                            let _ = std::fs::remove_file(import_backup_marker_path(&aside));
+                            tracing::warn!(
+                                "could not move the previous import {} aside before re-import: {err}",
+                                dest.display()
+                            );
+                        }
+                    },
                     Err(err) => {
                         let _ = std::fs::remove_file(import_backup_marker_path(&aside));
                         tracing::warn!(
-                            "could not move the previous import {} aside before re-import: {err}",
+                            "could not record the import aside marker for {} ({err}); \
+                             aborting the aside move before re-import",
                             dest.display()
                         );
                     }
@@ -2136,7 +2251,15 @@ pub async fn library_import_local(
                     Some(Some(before)) => {
                         dir_snapshot_identity(&root.join(folder)).is_some_and(|now| &now != before)
                     }
-                    Some(None) => false,
+                    // The pre-import identity snapshot for this folder
+                    // itself failed (unknown, not "unchanged"): reading
+                    // it as untouched leaked a failed import's swapped
+                    // copy in place forever. Attribute the cleanup to
+                    // this import instead — the removal below is still
+                    // guarded by the importing/live-row ownership
+                    // rechecks for folders that are not this call's
+                    // planned destination.
+                    Some(None) => true,
                 }
             };
             // The captured folder is the cleanup destination only when
@@ -3598,6 +3721,13 @@ fn import_aside_still_pending_for_dir(
     local_root: &Path,
     dir: &str,
 ) -> bool {
+    // Only folders under the local root can have a pending aside there:
+    // a same-named folder elsewhere (or a relative escaping spelling)
+    // matched by bare folder name deferred the tombstone for an aside
+    // belonging to a different folder entirely.
+    if !lexically_within(Path::new(dir), local_root) {
+        return false;
+    }
     if !live_row_override_keys_covering(conn, dir).is_empty() {
         return false;
     }
@@ -4289,6 +4419,38 @@ pub async fn wallpaper_apply_preset(
         let old_user = before.map(|b| b.user_properties()).unwrap_or_default();
         let changed = preset_property_changes(&project, &old_user, &row.user_properties());
         crate::commands::monitor::forward_properties(&state, &wallpaper_id, &changed).await;
+        // Recheck after the final forward: a lock-free writer (e.g. a
+        // pending-customization reapply that raced in during the
+        // async property forward) may have superseded the preset
+        // snapshot in the DB while the live wallpaper now shows the
+        // preset values. Re-forward the now-current DB snapshot once
+        // so the live wallpaper matches the DB the newer writer owns;
+        // a further change after that pass is that writer's own
+        // forward/locks to settle.
+        if !preset_snapshot_still_current(&state)? {
+            // Scoped snapshot: the DB guard drops at block end, before
+            // any await (a guard held across the forwards would make
+            // this future non-Send).
+            let corrective = {
+                let conn = state.db.lock();
+                db::get_wallpaper(&conn, &wallpaper_id)?
+                    .map(|current| (current.adjustments(fit), current.user_properties()))
+            };
+            if let Some((current_adjustments, current_props)) = corrective {
+                let transition =
+                    IpcTransitionType::from_setting(&state.settings.lock().transition_type);
+                crate::commands::monitor::forward_adjustments(
+                    &state,
+                    &wallpaper_id,
+                    &current_adjustments,
+                    transition,
+                );
+                let changed_now =
+                    preset_property_changes(&project, &row.user_properties(), &current_props);
+                crate::commands::monitor::forward_properties(&state, &wallpaper_id, &changed_now)
+                    .await;
+            }
+        }
     }
     Ok(())
 }

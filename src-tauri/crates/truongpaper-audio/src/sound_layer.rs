@@ -687,7 +687,18 @@ fn decoded_size_bound(bytes: &[u8]) -> u64 {
             // planted header that would otherwise be recognised first.
             ProbeKind::Mp3 => mp3_decoded_bound(sub)
                 .map(|b| b.saturating_add(charge))
-                .unwrap_or(fallback),
+                .unwrap_or_else(|| {
+                    // No gate-valid header anywhere in the scan
+                    // window: the demuxer's resync still walks the
+                    // whole window byte-by-byte trying candidates,
+                    // so charge that resync CPU proportionally to
+                    // the window actually scanned (one frame-byte
+                    // charge per offset, mirroring the per-candidate
+                    // charging in `mp3_decoded_bound`) on top of the
+                    // encoded*8 fallback.
+                    let window = (PROBE_SEARCH_LIMIT.min(sub.len())) as u64;
+                    fallback.saturating_add(window.saturating_mul(DECODED_FRAME_BYTES))
+                }),
             ProbeKind::Wav => {
                 if wav_any_fmt_zero_rate(sub) {
                     u64::MAX
@@ -2751,6 +2762,17 @@ fn vorbis_setup_packet_codebooks_dangerous(
         return false;
     };
     let mut estimated: u64 = 0;
+    // Total assigned (nonzero-length) codeword entries walked across
+    // EVERY codebook in this packet. The ordered packing can assign
+    // up to ~2^24 entries from a single round's count word, and the
+    // checked `synthesize_codewords` simulation pays a table walk
+    // per assigned entry — without a packet-wide budget, a few KB
+    // of crafted setup header (256 codebooks × 16M claimed entries)
+    // would force billions of simulation steps in validation
+    // before symphonia's own allocation charges even apply. Real
+    // setup packets assign far fewer entries in total.
+    const MAX_ASSIGNED_CODEWORD_ENTRIES: u64 = 1 << 20;
+    let mut assigned_total: u64 = 0;
     // Entries per codebook, retained for the floor1 multiplier gate
     // in the tail walk (a subbook's max scalar is its entries - 1).
     let mut codebook_entries: Vec<u32> = Vec::new();
@@ -2803,6 +2825,10 @@ fn vorbis_setup_packet_codebooks_dangerous(
                         let Some(code_len) = br.read_bits(5) else {
                             return false;
                         };
+                        assigned_total += 1;
+                        if assigned_total > MAX_ASSIGNED_CODEWORD_ENTRIES {
+                            return true;
+                        }
                         codeword_sim.push(code_len + 1);
                         present_count += 1;
                         max_code_len = max_code_len.max(code_len + 1);
@@ -2815,6 +2841,10 @@ fn vorbis_setup_packet_codebooks_dangerous(
                     let Some(code_len) = br.read_bits(5) else {
                         return false;
                     };
+                    assigned_total += 1;
+                    if assigned_total > MAX_ASSIGNED_CODEWORD_ENTRIES {
+                        return true;
+                    }
                     codeword_sim.push(code_len + 1);
                     present_count += 1;
                     max_code_len = max_code_len.max(code_len + 1);
@@ -2848,6 +2878,12 @@ fn vorbis_setup_packet_codebooks_dangerous(
                     return false;
                 };
                 if num > 0 && cur_len >= 33 {
+                    return true;
+                }
+                // Charge the whole round before simulating any of
+                // it: one round can claim up to ~16M assignments.
+                assigned_total = assigned_total.saturating_add(u64::from(num));
+                if assigned_total > MAX_ASSIGNED_CODEWORD_ENTRIES {
                     return true;
                 }
                 for _ in 0..num {
@@ -2916,8 +2952,15 @@ fn vorbis_setup_packet_codebooks_dangerous(
             }
             lut_entries.saturating_mul(8)
         };
+        // Retained per-entry vecs (~5 B/entry) PLUS the transient
+        // builder vecs that coexist with them while symphonia builds
+        // the codebook (codewords + values, two Vec<u32> = 8 B/entry)
+        // — charged for EVERY codebook, lookup 0 included: the
+        // builder runs before the lookup type is consulted, so its
+        // peak is not lookup-1/2-only.
         estimated = estimated
             .saturating_add(u64::from(entries).saturating_mul(5))
+            .saturating_add(u64::from(entries).saturating_mul(8))
             .saturating_add(lut_bytes);
         if estimated > max_alloc {
             return true;
@@ -2970,13 +3013,10 @@ fn vorbis_setup_packet_codebooks_dangerous(
                 // Transient multiplicands Vec<u16> (2 B per lookup
                 // value; for lookup type 2 that is
                 // 2*entries*dimensions) coexists with the VQ table
-                // while it is unpacked, and the builder inputs
-                // (codewords + values Vec<u32>, 8 B/entry) coexist
-                // with it during the CodebookBuilder build: charge
-                // both transients on top of the retained estimate.
-                estimated = estimated
-                    .saturating_add(lookup_values.saturating_mul(2))
-                    .saturating_add(u64::from(entries).saturating_mul(8));
+                // while it is unpacked: charge it on top of the
+                // retained estimate plus the builder-vec transient
+                // charged for every codebook above.
+                estimated = estimated.saturating_add(lookup_values.saturating_mul(2));
                 if estimated > max_alloc {
                     return true;
                 }
@@ -6670,6 +6710,83 @@ mod tests {
     }
 
     #[test]
+    fn round51_codeword_assigned_budget_and_lookup0_transient_estimate() {
+        struct BitWriter {
+            bytes: Vec<u8>,
+            pos: usize,
+        }
+        impl BitWriter {
+            fn write(&mut self, value: u32, n: u32) {
+                for i in 0..n {
+                    let bit = ((value >> i) & 1) as u8;
+                    let idx = self.pos / 8;
+                    if idx == self.bytes.len() {
+                        self.bytes.push(0);
+                    }
+                    self.bytes[idx] |= bit << (self.pos % 8);
+                    self.pos += 1;
+                }
+            }
+        }
+        // One ordered lookup-0 codebook: dims 2, `entries` entries all
+        // assigned length 1 in a single round.
+        fn lookup0_packet(entries: u32) -> Vec<u8> {
+            let mut bw = BitWriter {
+                bytes: Vec::new(),
+                pos: 0,
+            };
+            bw.write(0, 8); // one codebook
+            bw.write(0x564342, 24);
+            bw.write(2, 16); // dimensions
+            bw.write(entries, 24);
+            bw.write(1, 1); // length-ordered
+            bw.write(0, 5); // first length - 1
+            bw.write(entries, vorbis_ilog(entries));
+            bw.write(0, 4); // lookup type 0
+            let mut pkt = b"\x05vorbis".to_vec();
+            pkt.extend_from_slice(&bw.bytes);
+            pkt
+        }
+        // Transient builder vecs (8 B/entry) are charged for lookup-0
+        // books too: 1000 entries charge 1000*(5 retained + 8
+        // transient) + LUT, busting a 10_000 budget that a
+        // retained-only estimate (~5_024) would pass.
+        assert!(vorbis_setup_packet_codebooks_dangerous(
+            &lookup0_packet(1000),
+            10_000,
+            None,
+        ));
+        assert!(!vorbis_setup_packet_codebooks_dangerous(
+            &lookup0_packet(1000),
+            MAX_DECODED_SOUND_BYTES,
+            None,
+        ));
+        // Assigned-entries budget: one round claiming 2M assignments
+        // is refused on the packet-wide budget even though the
+        // retained+transient estimate alone (~26 MB) fits the cap.
+        assert!(vorbis_setup_packet_codebooks_dangerous(
+            &lookup0_packet(2_000_000),
+            MAX_DECODED_SOUND_BYTES,
+            None,
+        ));
+    }
+
+    #[test]
+    fn round51_mp3_no_valid_header_charges_resync_window() {
+        // A bare sync candidate (probe-visible) with no gate-valid
+        // frame header anywhere in the window: the bound is the
+        // encoded*8 fallback PLUS one frame-byte charge per byte of
+        // the resync window the demuxer scans (here the whole
+        // 100_000-byte file, under the 1 MiB probe limit).
+        let mut bytes = vec![0u8; 100_000];
+        bytes[0] = 0xFF;
+        bytes[1] = 0xFB;
+        bytes[2] = 0x00; // bitrate index 0: not a gate-valid header
+        bytes[3] = 0x00;
+        assert_eq!(decoded_size_bound(&bytes), bytes.len() as u64 * 16);
+    }
+
+    #[test]
     fn round48_zero_length_codebook_and_oggflac_bos_retain_cases() {
         struct BitWriter {
             bytes: Vec<u8>,
@@ -7585,7 +7702,15 @@ mod tests {
         mvhd[16..20].copy_from_slice(&60_000u32.to_be_bytes());
         huge.extend_from_slice(&mvhd);
         let huge = mp4_with_moov_children(&huge);
-        assert_eq!(decoded_size_bound(&huge), huge.len() as u64 * 8);
+        // The 0xFF bytes of the u64::MAX size field are a probe-visible
+        // MP3 sync candidate at offset 40, so this shape takes the MP3
+        // no-valid-header path: encoded*8 fallback plus the resync
+        // window charge (28 remaining bytes × 8). The mvhd duration
+        // itself is still ignored.
+        assert_eq!(
+            decoded_size_bound(&huge),
+            huge.len() as u64 * 8 + (huge.len() as u64 - 40) * 8
+        );
         // But an MP3 stream EMBEDDED in the MP4 container is exactly
         // what the probe would select: bound by its frames, charged
         // from the sync offset — not by any mvhd duration.

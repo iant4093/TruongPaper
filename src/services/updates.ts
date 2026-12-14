@@ -272,10 +272,15 @@ async function checkForUpdateSnapshot(): Promise<AvailableUpdate | null> {
   // still pending; if it somehow is, drop it rather than offering it.)
   if (resolved && closedUpdates.has(resolved)) {
     if (previous === resolved) {
+      // Notify `null` only when a pending update was actually set: if the
+      // install gate already dropped this update (`pending = null` +
+      // `notify(null)`) while this check was in flight, a second `null`
+      // here would be a duplicate notification. When it is still set, the
+      // live pending update just went away: listeners holding its summary
+      // must be told (null), not left showing a closed update.
+      const hadPending = pending !== null;
       pending = null;
-      // The live pending update just went away: listeners holding its
-      // summary must be told (null), not left showing a closed update.
-      notify(null);
+      if (hadPending) notify(null);
     }
     return availableUpdate();
   }

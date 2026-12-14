@@ -905,6 +905,18 @@
     // detected after marking (see the identity rechecks below) skips
     // that invocation instead of calling the superseded listener —
     // its setter replay already delivered to the new listener.
+    // Delivery-sequence + buffer-generation baselines are captured
+    // BEFORE the sync (round-51): the sync instruments a switched-in
+    // listener, and instrumentation runs page getters/callbacks that
+    // can dispatch a newer generation or record deliveries — baselines
+    // taken only afterwards compared equal against the already-moved
+    // generation/sequence, so the stale-payload recapture and the
+    // in-dispatch suppression below both missed those moves.
+    const dispatchStartSeq = deliverySeq;
+    const generationAtDispatchStart = {
+      applyUserProperties: payloadGeneration('applyUserProperties'),
+      applyGeneralProperties: payloadGeneration('applyGeneralProperties'),
+    };
     const switchedListener = syncPropertyListenerFromWindow();
     const listener = propertyListener;
     if (!listener) return;
@@ -925,18 +937,9 @@
       generalSettings = cachedGeneral || generalSettings;
       consultDelivered = true;
     }
-    const dispatchStartSeq = deliverySeq;
-    // Buffer generations at dispatch start (round-48): captured once
-    // before the loop so each iteration can tell whether ITS payload
-    // went stale during an earlier iteration (a callback/getter in
-    // the applyUserProperties leg dispatching a newer general
-    // generation, say). The per-iteration capture further below took
-    // the generation AFTER any such move, so its recheck compared
-    // equal and invoked the stale loop payload anyway.
-    const generationAtDispatchStart = {
-      applyUserProperties: payloadGeneration('applyUserProperties'),
-      applyGeneralProperties: payloadGeneration('applyGeneralProperties'),
-    };
+    // (Baselines captured before the sync above — see the round-51
+    // note there; the generation snapshot also serves the round-48
+    // earlier-iteration staleness check in the loop below.)
     for (const [name, initialPayload] of [
       ['applyUserProperties', propsPayload],
       ['applyGeneralProperties', generalSettings],
@@ -2362,6 +2365,17 @@
           const dirtySinceResolve =
             bufferGeneration !== lastSeenGeneration || unresolvedSeq !== lastSeenUnresolvedSeq;
           if (current === lastSeen && !dirtySinceResolve) return;
+          // Snapshot the pre-tick baselines (round-51): the assignments
+          // below advance them before the delivery attempt, so an abort
+          // that never invoked `current` (the method-identity recheck
+          // below) must roll all three back — otherwise the next tick
+          // sees the same identity with no generation/sequence move and
+          // early-returns above, losing the undelivered payload forever
+          // when the replacement that caused the abort is itself
+          // transient (or the re-resolve merely threw).
+          const prevLastSeen = lastSeen;
+          const prevLastSeenGeneration = lastSeenGeneration;
+          const prevLastSeenUnresolvedSeq = lastSeenUnresolvedSeq;
           lastSeen = current;
           lastSeenGeneration = bufferGeneration;
           lastSeenUnresolvedSeq = unresolvedSeq;
@@ -2524,6 +2538,15 @@
                 markDeliveryCalled(listener, name, current, payload, false);
                 markWatcherReplayCalled(listener, name, payload, false);
               }
+              // Roll the tick's `lastSeen*` advancement back (round-51):
+              // `current` was never invoked, so the next tick must still
+              // see the identity/generation/sequence delta that brought
+              // us here (against the replacement, a restored same fn, or
+              // a healed re-resolve) instead of early-returning on the
+              // already-advanced baselines.
+              lastSeen = prevLastSeen;
+              lastSeenGeneration = prevLastSeenGeneration;
+              lastSeenUnresolvedSeq = prevLastSeenUnresolvedSeq;
               return;
             }
             // The attempt was already flipped to called inside the
@@ -2944,14 +2967,18 @@
           // own setter/watcher replay). Installed identity here is
           // the setter box (`own.value` still the assigned `fn`) plus
           // a stable re-resolve: a box change, or two further
-          // resolves agreeing on a different FUNCTION than
-          // `effectiveFn`, aborts with the called records unmarked
-          // (never invoked). A fresh-per-access getter is not a
-          // replacement and proceeds with `targetFn`; a re-resolve
-          // yielding no function keeps the assigned fn, as at the
-          // getter-result resolve above (an unreadable descriptor
-          // also resolves to no function, and must not suppress a
-          // valid assigned target). Skipped while a foreign setter
+          // resolves agreeing on a different value than
+          // `effectiveFn` — a different FUNCTION, or (round-51) a
+          // stable NON-function (the method was replaced with
+          // null/a string/removed behind our setter's back) — aborts
+          // with the called records unmarked (never invoked). A
+          // fresh-per-access getter is not a replacement and proceeds
+          // with `targetFn`; a re-resolve yielding no function keeps
+          // the assigned fn ONLY when the own descriptor is unreadable
+          // (that resolves to no function without proving any
+          // replacement, and must not suppress a valid assigned
+          // target — a readable descriptor yielding a stable
+          // non-function IS the replacement). Skipped while a foreign setter
           // is on the stack (reentrant inner assignment): its getter
           // is stale there, exactly as at that earlier resolve — the
           // box check still applies. The re-resolves can themselves
@@ -2965,8 +2992,25 @@
           } else if (!own.callingSourceSetter) {
             try {
               const resolvedNow = resolveListenerMethod(listener, name, own);
-              if (typeof resolvedNow === 'function' && resolvedNow !== effectiveFn) {
-                methodReplaced = resolveListenerMethod(listener, name, own) === resolvedNow;
+              if (resolvedNow !== effectiveFn) {
+                if (typeof resolvedNow === 'function') {
+                  methodReplaced = resolveListenerMethod(listener, name, own) === resolvedNow;
+                } else {
+                  // Stable non-function (round-51): abort unless the
+                  // own descriptor cannot even be read — unreadable
+                  // resolves to `undefined` without proving a
+                  // replacement (see the block comment above). A
+                  // readable descriptor whose two resolves agree on a
+                  // non-function is an installed replacement: invoking
+                  // the assigned fn would deliver to a handler that is
+                  // no longer installed.
+                  let descriptorUnreadable = false;
+                  try { Object.getOwnPropertyDescriptor(listener, name); }
+                  catch (err) { descriptorUnreadable = true; }
+                  if (!descriptorUnreadable) {
+                    methodReplaced = resolveListenerMethod(listener, name, own) === resolvedNow;
+                  }
+                }
               }
             } catch (err) { methodReplaced = true; }
           }
@@ -3183,6 +3227,30 @@
                 }
                 return undefined;
               }
+              // Method-identity recheck before applying (round-51,
+              // twin below): recording above can run a page getter
+              // that replaces this method since `target` was selected
+              // — invoking it would deliver to a handler no longer
+              // installed (the replacement receives this payload via
+              // its own setter/watcher replay, records unmarked here).
+              // The recheck resolves only to COMPARE identities; the
+              // call still goes to the depth-selected `target` above,
+              // never to a fresh resolve (which is what produced the
+              // wrapper copy this branch exists for). A
+              // fresh-per-access getter is not a replacement and
+              // proceeds; the re-resolves can themselves switch the
+              // listener or dispatch a newer generation, so both are
+              // rechecked last against the entry captures.
+              if (methodIdentityStablyReplaced(
+                    () => unwrapFallbackWrapper(resolveListenerMethod(listener, name, own)),
+                    target)
+                  || propertyListener !== listener
+                  || (args.length && payloadGeneration(name) !== generationAtEntry)) {
+                if (args.length) {
+                  markDeliveryCalled(listener, name, target, canonicalDeliveredPayload(args[0]), false);
+                }
+                return undefined;
+              }
               const result = target.apply(this, args);
               return result;
             } catch (err) {
@@ -3264,6 +3332,28 @@
                 }
                 return undefined;
               }
+              // Method-identity recheck before applying (round-51,
+              // twin above): recording above can run a page getter
+              // that replaces this method since `target` was resolved
+              // at entry — invoking it would deliver to a handler no
+              // longer installed (the replacement receives this
+              // payload via its own setter/watcher replay, records
+              // unmarked here). A stable replacement — including a
+              // stable non-function resolve — aborts; a
+              // fresh-per-access getter is not a replacement and
+              // proceeds with `target`. The re-resolves can themselves
+              // switch the listener or dispatch a newer generation, so
+              // both are rechecked last against the entry captures.
+              if (methodIdentityStablyReplaced(
+                    () => unwrapFallbackWrapper(resolveListenerMethod(listener, name, own)),
+                    target)
+                  || propertyListener !== listener
+                  || (args.length && payloadGeneration(name) !== generationAtEntry)) {
+                if (args.length) {
+                  markDeliveryCalled(listener, name, target, canonicalDeliveredPayload(args[0]), false);
+                }
+                return undefined;
+              }
               const result = target.apply(this, args);
               return result;
             } catch (err) {
@@ -3297,6 +3387,25 @@
   // dispatch/random-file definitions below. Without our accessor the
   // `syncPropertyListenerFromWindow` paths still pick a page-assigned
   // listener up at the next dispatch/watcher tick.
+  // Pre-existing value captured BEFORE the accessor replaces the
+  // property (round-51, mirroring the `__truongpaper_files_by_prop`
+  // backing capture above and the `__truongpaper_set_paused` existing-
+  // control capture): a listener assigned before this preload ran (a
+  // page script that executed first, a host-injected assignment) sat in
+  // a plain data property that our `defineProperty` would otherwise
+  // silently replace with an accessor returning the still-undefined
+  // captured `propertyListener` — the listener was lost for good, never
+  // instrumented and never replayed to, and `syncPropertyListenerFromWindow`
+  // only ever read it back through our own getter. The capture is a
+  // guarded read (a throwing pre-existing getter captures nothing); on
+  // a successful install the captured value becomes the backing store
+  // and a truthy listener is adopted through the setter's legs below.
+  let preExistingPropertyListener;
+  let preExistingListenerCaptured = false;
+  try {
+    preExistingPropertyListener = window.wallpaperPropertyListener;
+    preExistingListenerCaptured = true;
+  } catch (err) { preExistingListenerCaptured = false; }
   try {
     Object.defineProperty(window, 'wallpaperPropertyListener', {
       configurable: true,
@@ -3320,6 +3429,26 @@
         }
       },
     });
+    // Adopt the captured pre-existing listener (round-51, see the
+    // capture note above): our getter now returns the backing store, so
+    // restoring the captured value there keeps the very object the page
+    // assigned visible through the accessor, and a truthy listener runs
+    // the setter's legs (instrument -> buffered-props replay -> initial
+    // paused/directory), each guarded so an exotic adopted listener
+    // cannot lose the dispatch definitions below. A falsy capture
+    // (null/undefined/…) is backing-only, exactly as a falsy assignment
+    // through the setter above.
+    if (preExistingListenerCaptured) {
+      propertyListener = preExistingPropertyListener;
+      if (preExistingPropertyListener) {
+        try { instrumentPropertyListener(preExistingPropertyListener); } catch (err) { /* dispatch below still resolves its methods */ }
+        try { deliverProperties(cachedProps, cachedGeneral, true); } catch (err) { /* best-effort */ }
+        if (propertyListener === preExistingPropertyListener) {
+          try { deliverSetPausedValue(preExistingPropertyListener, hostPaused, false); } catch (err) { /* best-effort */ }
+          try { deliverDirectorySnapshotToListener(preExistingPropertyListener); } catch (err) { /* best-effort */ }
+        }
+      }
+    }
   } catch (err) {
     safeConsoleError('[TruongPaper WebBridge] wallpaperPropertyListener install error:', err);
   }

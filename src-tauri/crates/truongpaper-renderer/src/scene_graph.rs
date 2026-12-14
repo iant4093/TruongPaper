@@ -1710,6 +1710,23 @@ where
                         _ => break,
                     }
                 }
+                // Failure-unwrap: a multi-key wrapper around the spec
+                // (`{"value": {"name": …}, "extra": …}`) has no `name`
+                // of its own — its `value` member is the authored
+                // spec. A conditional spec carrying its own `name`
+                // (plus a default `value`) is NOT unwrapped.
+                Some(Value::Object(entries))
+                    if entries.iter().any(|(k, _)| k == "value")
+                        && !entries.iter().any(|(k, _)| k == "name") =>
+                {
+                    match entries.iter().rev().find(|(k, _)| k == "value") {
+                        Some((_, inner_user)) => {
+                            user_v = Some(crate::scene_assets::unwrap_value(inner_user));
+                            continue;
+                        }
+                        _ => break,
+                    }
+                }
                 _ => break,
             }
         }
@@ -2424,8 +2441,25 @@ impl SceneGraph {
             && graph
                 .general_raw
                 .get("orthogonalprojection")
-                .map(crate::scene_assets::unwrap_value)
-                .is_none_or(Value::is_null);
+                .is_none_or(|v| {
+                    let u = crate::scene_assets::unwrap_value(v);
+                    // Multi-key null unwrap: a wrapper object whose
+                    // `value` member (last-wins) unwraps to null is
+                    // still an absent projection — `unwrap_value`
+                    // leaves multi-key objects whole, and the raw
+                    // non-null object read as an explicit ortho spec.
+                    // A multi-key object whose value is NOT null is a
+                    // real spec and stays ortho.
+                    u.is_null()
+                        || matches!(u, Value::Object(entries)
+                        if entries
+                            .iter()
+                            .rev()
+                            .find(|(k, _)| k == "value")
+                            .is_some_and(|(_, inner)| {
+                                crate::scene_assets::unwrap_value(inner).is_null()
+                            }))
+                });
         graph.resolve_general(perspective);
         graph.build_nodes(vfs);
         if let Some(raw) = &raw {
@@ -4758,6 +4792,21 @@ fn collect_raw_bound_user_names(v: &Value, keys: &mut HashSet<String>, depth: us
                                 {
                                     match wrap_entries.last() {
                                         Some((_, inner)) => unwrapped = inner,
+                                        None => break,
+                                    }
+                                }
+                                // Failure-unwrap (mirroring `raw_bound`):
+                                // a multi-key wrapper with no `name` of
+                                // its own carries the conditional spec in
+                                // its `value` member.
+                                Value::Object(wrap_entries)
+                                    if wrap_entries.iter().any(|(k, _)| k == "value")
+                                        && !wrap_entries.iter().any(|(k, _)| k == "name") =>
+                                {
+                                    match wrap_entries.iter().rev().find(|(k, _)| k == "value") {
+                                        Some((_, inner)) => {
+                                            unwrapped = crate::scene_assets::unwrap_value(inner)
+                                        }
                                         None => break,
                                     }
                                 }

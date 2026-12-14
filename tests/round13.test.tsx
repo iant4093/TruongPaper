@@ -746,4 +746,38 @@ describe('round-50 #94 round13 legs', () => {
     expect(rolledBack.qualityPreset).toBe('high');
     expect('fpsCap' in rolledBack).toBe(false);
   });
+
+  it('round-51 #94 disconnected-opener restore: the opener focused before mount is REMOVED while the dialog is open — close must not restore to the disconnected node (focus strands on <body>), and RECONNECTING the same node afterwards must not resurrect it as a stale fallback for a later dialog', async () => {
+    const opener = document.createElement('button');
+    opener.textContent = 'opener94';
+    document.body.appendChild(opener);
+    try {
+      opener.focus();
+      expect(document.activeElement).toBe(opener);
+      const view = render(<Dialog onClose={() => {}} />);
+      // Dialog took focus inside itself.
+      expect(document.activeElement).not.toBe(opener);
+      expect(document.activeElement?.textContent).toBe('first');
+      // Disconnect the opener while the dialog is open.
+      opener.remove();
+      expect(opener.isConnected).toBe(false);
+      // Close (unmount): restore must skip the disconnected opener.
+      await act(async () => { view.unmount(); });
+      expect(document.activeElement).toBe(document.body);
+      expect(document.activeElement).not.toBe(opener);
+      // Reconnect the SAME node (never focused again) and open a second
+      // dialog from <body>: if the disconnected candidate had been kept
+      // instead of cleared on read, the second close would restore to it.
+      document.body.appendChild(opener);
+      expect(opener.isConnected).toBe(true);
+      expect(document.activeElement).toBe(document.body);
+      const view2 = render(<Dialog onClose={() => {}} />);
+      expect(document.activeElement?.textContent).toBe('first');
+      await act(async () => { view2.unmount(); });
+      expect(document.activeElement).not.toBe(opener);
+      expect(document.activeElement).toBe(document.body);
+    } finally {
+      opener.remove();
+    }
+  });
 });

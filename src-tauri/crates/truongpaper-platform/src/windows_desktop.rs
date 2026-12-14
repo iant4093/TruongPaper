@@ -762,14 +762,44 @@ pub unsafe fn attach_hwnd_to_desktop(
                     std::thread::sleep(std::time::Duration::from_millis(u64::from(attempt) * 10));
                 }
                 let _ = SetParent(hwnd, target);
+                // Restore the original styles BEFORE verifying the parent
+                // (round-51): `true_window_parent` gates on `WS_CHILD`, so
+                // verifying while the attach-time `WS_CHILD` style is still
+                // installed misreads a successfully detached owned
+                // top-level window (its `GWLP_HWNDPARENT`/`GetParent` now
+                // reports its owner, i.e. `Some(owner) != None`) as a
+                // failed restore and retries/logs spuriously. With the
+                // original styles back, the `WS_CHILD` gate classifies a
+                // top-level window as parentless again; the raw-pointer
+                // check for the `None` target additionally catches a
+                // failed detach hiding behind the restored top-level style
+                // (still parented to the desktop layer, whose handle is
+                // neither null nor the `GW_OWNER` owner).
+                SetWindowLongPtrW(hwnd, GWL_STYLE, orig_style);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, orig_ex_style);
                 // Verify against the true parent, not `GetParent`: a
                 // detached owned top-level window reports its owner via
                 // `GetParent`, which would never read back as `None`.
-                let actual = true_window_parent(hwnd);
-                if actual == target {
-                    return true;
+                if true_window_parent(hwnd) != target {
+                    continue;
                 }
+                if target.is_none() {
+                    // Raw parent pointer must be null (unowned top-level)
+                    // or the owner (`GW_OWNER`): anything else is a real
+                    // parent the failed detach left in place.
+                    let raw_parent = GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT);
+                    let owner_ptr = GetWindow(hwnd, GW_OWNER)
+                        .ok()
+                        .filter(|h| !h.0.is_null())
+                        .map_or(0, |h| h.0 as isize);
+                    if raw_parent != 0 && raw_parent != owner_ptr {
+                        continue;
+                    }
+                }
+                return true;
             }
+            // Styles were restored on every attempt above, including the
+            // last, so a failed restore still leaves the original styles.
             false
         };
         let (pos_x, pos_y) = match orig_parent {
@@ -798,8 +828,8 @@ pub unsafe fn attach_hwnd_to_desktop(
                 (orig_rect.left, orig_rect.top)
             }
         };
-        SetWindowLongPtrW(hwnd, GWL_STYLE, orig_style);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, orig_ex_style);
+        // Original styles are already restored (and the parent verified
+        // against them) inside `restore_parent` above (round-51).
         let w = saturating_rect_span(orig_rect.left, orig_rect.right);
         let h = saturating_rect_span(orig_rect.top, orig_rect.bottom);
         if w > 0 && h > 0 {
@@ -1033,14 +1063,15 @@ pub unsafe fn keep_over_monitor(
     if let Some(parent) = true_parent {
         let _ = MapWindowPoints(None, Some(parent), &mut pts);
     }
-    // Zero-size guard (round-50): a degenerate (zero-width/zero-height,
-    // or inverted, saturating to 0) target bounds must never reach
+    // Zero/negative-size guard (round-50, inverted bounds round-51):
+    // a degenerate (zero-width/zero-height, or inverted — a negative
+    // `saturating_rect_span`, not 0) target bounds must never reach
     // `SetWindowPos` on this rect-only leg — it would collapse the
     // wallpaper window to a zero size. Refuse the move instead; the
     // caller retries once a real monitor rect is available.
     let width = saturating_rect_span(monitor_bounds.left, monitor_bounds.right);
     let height = saturating_rect_span(monitor_bounds.top, monitor_bounds.bottom);
-    if width == 0 || height == 0 {
+    if width <= 0 || height <= 0 {
         return false;
     }
     SetWindowPos(

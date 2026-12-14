@@ -935,6 +935,14 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
       if (restoredRefreshFailures.length > 0) {
         skipped.push(`${plural(restoredRefreshFailures.length, 'display')} could not be refreshed (${restoredRefreshFailures.join(', ')})`);
       }
+      // The restore landed but its follow-up refresh may have failed: the
+      // store keeps `loadFailed` standing (importBackup swallows the refresh
+      // rejection so the summary survives). A fresh guarded read at settle
+      // turns a failed reload into partial-restore wording instead of a
+      // full-success toast over data the app could not reload.
+      let freshLoadFailed = false;
+      try { freshLoadFailed = useAppStore.getState().loadFailed === true; } catch { freshLoadFailed = false; }
+      if (freshLoadFailed) skipped.push('the restored data could not be reloaded');
       if (skipped.length > 0) toast.error(new Error(`Backup restored, but ${skipped.join(' and ')}.`), 'Partial restore');
       else toast.success('Backup restored');
     } catch (err) { toast.error(err, 'Could not restore the backup'); }
@@ -1021,7 +1029,11 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
         while (cursor < ids.length) {
           const id = ids[cursor];
           cursor += 1;
-          if (isPresentNow(id) || isDownloadingNow(id)) { alreadyPresent.add(id); continue; }
+          // Only an id that is PRESENT now counts as landed for the finally
+          // removal below. An id merely downloading elsewhere stays on the
+          // missing list until it actually lands (it may still fail there).
+          if (isPresentNow(id)) { alreadyPresent.add(id); continue; }
+          if (isDownloadingNow(id)) { continue; }
           try {
             // Clear any stale Cancelling mark on download start (a cancel
             // that settled while no Library/Workshop surface was mounted).
@@ -1051,7 +1063,26 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
           try {
             const prevIds: unknown = prev.missingWorkshopIds;
             const settledIds = safeStringList(prevIds);
-            return { ...prev, missingWorkshopIds: settledIds.filter((id) => !downloaded.has(id) && !alreadyPresent.has(id)) };
+            // Canonical-key removal: the stored list may carry a different
+            // spelling of a landed id ("workshop:00123" vs "123" vs padded)
+            // than the id this batch downloaded/found present — an exact
+            // string match would leave that variant behind to be offered
+            // for download again. Match on the shared canonical/presence
+            // keys instead.
+            const removalKeys = new Set<string>();
+            for (const settledId of [...downloaded, ...alreadyPresent]) {
+              const canon = canonicalPresenceKey(settledId);
+              if (canon) removalKeys.add(canon);
+              for (const k of presenceKeysFor(settledId)) removalKeys.add(k);
+            }
+            return {
+              ...prev,
+              missingWorkshopIds: settledIds.filter((id) => {
+                const canon = canonicalPresenceKey(id);
+                if (canon && removalKeys.has(canon)) return false;
+                return !presenceKeysFor(id).some((k) => removalKeys.has(k));
+              }),
+            };
           } catch { return prev; }
         });
       }

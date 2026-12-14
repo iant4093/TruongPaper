@@ -39,6 +39,9 @@ fn split_directives(raw: &str) -> Vec<&str> {
     // Brace-frame count, maintained on push/pop so the class-in-brace
     // test below is O(1) instead of a whole-stack `contains` scan.
     let mut brace_depth = 0usize;
+    // Ordinary `[` brackets in a span name (see `find_span_close`): at
+    // span-name level a `[`/`(` is name content, not a frame opener.
+    let mut span_name_brackets = 0usize;
     let mut in_quote = false;
     let mut escaped = false;
     let mut prev_significant: Option<char> = None;
@@ -136,6 +139,24 @@ fn split_directives(raw: &str) -> Vec<&str> {
             ) =>
             {
                 in_quote = true;
+            }
+            // Span-name level (only the initial `[` frame, no fields
+            // brace open yet): `(`/`[` are ordinary name characters
+            // (mirror `find_span_close`), so an unbalanced paren in a
+            // span name cannot swallow the span's own `]` or a sibling.
+            '[' | '(' if stack.len() == 1 && stack[0] == '[' && brace_depth == 0 && !in_class => {
+                if ch == '[' {
+                    span_name_brackets += 1;
+                }
+                prev_significant = Some(ch);
+            }
+            ']' if stack.len() == 1
+                && stack[0] == '['
+                && brace_depth == 0
+                && span_name_brackets > 0 =>
+            {
+                span_name_brackets -= 1;
+                prev_significant = Some(ch);
             }
             '[' => {
                 let frame = if in_class || brace_depth > 0 {
@@ -271,6 +292,8 @@ fn trim_punctuation_padding(directive: &str) -> String {
     // per-frame class stage (`[]...]`/`[^]...]` first-`]` literal rule:
     // 0 = just opened, 1 = after leading `^`, 2 = content started).
     let mut brace_depth = 0usize;
+    // Ordinary `[` brackets in a span name (mirror `find_span_close`).
+    let mut span_name_brackets = 0usize;
     let mut class_stage: Vec<u8> = Vec::new();
     // Previous significant char for the quote check, tracked explicitly:
     // an escaped char (`\a`, `\{`) is pushed verbatim to `out` but must
@@ -477,6 +500,24 @@ fn trim_punctuation_padding(directive: &str) -> String {
         }
         let mut eq_was_separator = false;
         match ch {
+            // Span-name level: `(`/`[` are ordinary name characters
+            // (mirror `find_span_close`).
+            '[' | '('
+                if stack.len() == 1
+                    && matches!(stack.first(), Some(Frame::Bracket))
+                    && brace_depth == 0 =>
+            {
+                if ch == '[' {
+                    span_name_brackets += 1;
+                }
+            }
+            ']' if stack.len() == 1
+                && matches!(stack.first(), Some(Frame::Bracket))
+                && brace_depth == 0
+                && span_name_brackets > 0 =>
+            {
+                span_name_brackets -= 1;
+            }
             '[' => {
                 let in_class = matches!(stack.last(), Some(Frame::Class));
                 let frame = if in_class || brace_depth > 0 {
@@ -591,6 +632,7 @@ fn level_separator_index(directive: &str) -> Option<usize> {
     let mut stack: Vec<char> = Vec::new();
     let mut class_stage: Vec<u8> = Vec::new();
     let mut brace_depth = 0usize;
+    let mut span_name_brackets = 0usize;
     let mut in_quote = false;
     let mut escaped = false;
     let mut prev_significant: Option<char> = None;
@@ -662,6 +704,20 @@ fn level_separator_index(directive: &str) -> Option<usize> {
             ) =>
             {
                 in_quote = true;
+            }
+            '[' | '(' if stack.len() == 1 && stack[0] == '[' && brace_depth == 0 && !in_class => {
+                if ch == '[' {
+                    span_name_brackets += 1;
+                }
+                prev_significant = Some(ch);
+            }
+            ']' if stack.len() == 1
+                && stack[0] == '['
+                && brace_depth == 0
+                && span_name_brackets > 0 =>
+            {
+                span_name_brackets -= 1;
+                prev_significant = Some(ch);
             }
             '[' => {
                 let frame = if in_class || brace_depth > 0 {
@@ -760,6 +816,7 @@ fn directive_has_unbalanced(segment: &str) -> bool {
     let mut stack: Vec<char> = Vec::new();
     let mut class_stage: Vec<u8> = Vec::new();
     let mut brace_depth = 0usize;
+    let mut span_name_brackets = 0usize;
     let mut in_quote = false;
     let mut escaped = false;
     let mut prev_significant: Option<char> = None;
@@ -831,6 +888,20 @@ fn directive_has_unbalanced(segment: &str) -> bool {
             {
                 in_quote = true;
             }
+            '[' | '(' if stack.len() == 1 && stack[0] == '[' && brace_depth == 0 && !in_class => {
+                if ch == '[' {
+                    span_name_brackets += 1;
+                }
+                prev_significant = Some(ch);
+            }
+            ']' if stack.len() == 1
+                && stack[0] == '['
+                && brace_depth == 0
+                && span_name_brackets > 0 =>
+            {
+                span_name_brackets -= 1;
+                prev_significant = Some(ch);
+            }
             '[' => {
                 let frame = if in_class || brace_depth > 0 {
                     'c'
@@ -901,6 +972,7 @@ fn split_salvage_pieces(segment: &str) -> Vec<&str> {
     let mut stack: Vec<char> = Vec::new();
     let mut class_stage: Vec<u8> = Vec::new();
     let mut brace_depth = 0usize;
+    let mut span_name_brackets = 0usize;
     let mut in_quote = false;
     let mut escaped = false;
     let mut prev_significant: Option<char> = None;
@@ -970,6 +1042,20 @@ fn split_salvage_pieces(segment: &str) -> Vec<&str> {
             ) =>
             {
                 in_quote = true;
+            }
+            '[' | '(' if stack.len() == 1 && stack[0] == '[' && brace_depth == 0 && !in_class => {
+                if ch == '[' {
+                    span_name_brackets += 1;
+                }
+                prev_significant = Some(ch);
+            }
+            ']' if stack.len() == 1
+                && stack[0] == '['
+                && brace_depth == 0
+                && span_name_brackets > 0 =>
+            {
+                span_name_brackets -= 1;
+                prev_significant = Some(ch);
             }
             '[' => {
                 let frame = if in_class || brace_depth > 0 {
@@ -1182,6 +1268,14 @@ fn fresh_bracketed_directive_piece(piece: &str) -> bool {
             while i < bytes.len() && (bytes[i] as char).is_whitespace() {
                 i += 1;
             }
+            continue;
+        }
+        // Padding after a `::` already consumed as head bytes
+        // (`valid:: module [...]`): the head run above stopped at the
+        // padding right after the colons, so resume the head at the
+        // next segment instead of mistaking it for the bracket padding.
+        if i > 0 && bytes[i - 1] == b':' && j < bytes.len() && is_head_byte(bytes[j]) {
+            i = j;
             continue;
         }
         i = j;
@@ -1881,11 +1975,16 @@ fn group_header_verbose_str(rest: &str, enclosing: bool) -> (bool, bool) {
 /// unspaced forms are the zero-whitespace case. Lookbehinds
 /// (`(?<=…)` / `(?<!…)`, spaced or not) and backreferences
 /// (`(?P=name)`) are not named openings.
-fn spaced_named_group_end(atom: &str, open: usize, enclosing_verbose: bool) -> Option<usize> {
-    // Single-pass index scan over `atom[open..]` (no suffix Vec per
-    // `(`: `noncapturing_named_copy` probes every `(` in an atom, so
-    // collecting the remaining suffix per probe was O(n^2) on a
-    // paren-dense atom). Whitespace/comment skipping between header
+fn spaced_named_group_end(
+    atom: &str,
+    open: usize,
+    enclosing_verbose: bool,
+    next_gt: &[Option<usize>],
+) -> Option<usize> {
+    // `next_gt[pos]` is the first `>` at or after byte `pos`, precomputed
+    // once per atom (see `noncapturing_named_copy`): probing every `(`
+    // with a fresh forward `>` scan was O(n^2) on a paren-dense atom.
+    // Whitespace/comment skipping between header
     // tokens only happens when the enclosing context is verbose
     // (`(?x)` in force): in non-verbose mode `( ?P<x>a){2}` is not a
     // named opening and must not be rewritten to `(?:`.
@@ -1914,14 +2013,10 @@ fn spaced_named_group_end(atom: &str, open: usize, enclosing_verbose: bool) -> O
     if matches!(str_char_at(rest, pos), Some('=') | Some('!')) {
         return None; // lookbehind, not a named group
     }
-    while pos < rest.len() {
-        let c = str_char_at(rest, pos)?;
-        pos += c.len_utf8();
-        if c == '>' {
-            return Some(open + pos);
-        }
-    }
-    None
+    // First `>` at/after the name start (`>` is ASCII, so its end is
+    // index + 1) — O(1) from the per-atom precompute.
+    let gt = next_gt.get(open + pos).copied().flatten()?;
+    Some(gt + 1)
 }
 
 /// One repeat copy of `atom` with every named-group opening
@@ -1932,6 +2027,21 @@ fn spaced_named_group_end(atom: &str, open: usize, enclosing_verbose: bool) -> O
 /// repeats are match-identical without the capture. Character-class
 /// content and escaped chars are never treated as group openings.
 fn noncapturing_named_copy(atom: &str, enclosing_verbose: bool) -> String {
+    // First `>` at/after each byte index, computed once (`>` is ASCII
+    // and never appears inside a multibyte UTF-8 sequence): every `(`
+    // probe in `spaced_named_group_end` then resolves its name-end in
+    // O(1) instead of rescanning to the next `>` (O(n^2) on a
+    // paren-dense atom with no `>` at all).
+    let mut next_gt: Vec<Option<usize>> = vec![None; atom.len() + 1];
+    {
+        let mut next: Option<usize> = None;
+        for idx in (0..atom.len()).rev() {
+            if atom.as_bytes()[idx] == b'>' {
+                next = Some(idx);
+            }
+            next_gt[idx] = next;
+        }
+    }
     let mut out = String::with_capacity(atom.len());
     let mut i = 0usize;
     // Per-depth class stages (0 = just opened, 1 = after leading `^`,
@@ -2015,7 +2125,7 @@ fn noncapturing_named_copy(atom: &str, enclosing_verbose: bool) -> String {
                 .last()
                 .map(|frame| frame.0)
                 .unwrap_or(base_verbose);
-            if let Some(end) = spaced_named_group_end(atom, i, enclosing) {
+            if let Some(end) = spaced_named_group_end(atom, i, enclosing, &next_gt) {
                 verbose_frames.push(group_header_verbose_str(&atom[i + 1..], enclosing));
                 out.push_str("(?:");
                 i = end;
@@ -2386,7 +2496,10 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                     } else if max_s.is_empty() {
                         Some(None)
                     } else {
-                        max_s.parse().ok().map(Some)
+                        // Max overflow abandons the whole rewrite,
+                        // symmetric with the `min` parse above (the old
+                        // `.ok()` degraded it to a literal quantifier).
+                        Some(Some(max_s.parse().ok()?))
                     };
                     max.map(|m| (min, m, j))
                 } else {
@@ -3621,6 +3734,40 @@ mod tests {
         let rewritten = rewrite_problematic_directive("t[a[b]c{msg=x{2}}]=info")
             .expect("bracket span name rewrites");
         assert!(rewritten.contains("a[b]c"), "{rewritten}");
+    }
+
+    #[test]
+    fn span_name_paren_is_ordinary_in_all_scanners() {
+        // Round 51: an unbalanced `(` in a span name is ordinary
+        // everywhere (not only in `find_span_close`), so the span's
+        // `]` still closes and siblings still split.
+        for raw in ["t[a(b]=info", "t[a(b){x=1}]=info", "t[a)b]=info"] {
+            assert!(!directive_has_unbalanced(raw), "{raw}");
+            assert!(find_span_close(raw, 1).is_some(), "{raw}");
+        }
+        assert_eq!(
+            split_directives("t[a(b]=info, valid=debug"),
+            vec!["t[a(b]=info", " valid=debug"]
+        );
+        assert_eq!(level_separator_index("t[a(b]=info"), Some("t[a(b]".len()));
+        assert_eq!(normalize_directive("t[ a(b ] = info"), "t[a(b]=info");
+        assert_eq!(
+            split_salvage_pieces("bad[a(b,c{d=1"),
+            vec!["bad[a(b", "c{d=1"]
+        );
+        // Padded head resumed after a consumed `::`.
+        for piece in [
+            "valid:: module [{y=2}]=debug",
+            "valid:: module[span]=debug",
+            "valid:: module :: sub [{y=2}]=debug",
+        ] {
+            assert!(fresh_bracketed_directive_piece(piece), "{piece:?}");
+        }
+        // Quantifier max overflow abandons the whole rewrite (like min).
+        assert_eq!(rewrite_field_value("a{1,99999999999}"), None);
+        assert_eq!(rewrite_field_value("a{99999999999}"), None);
+        // ...while in-range ranges still rewrite.
+        assert!(rewrite_field_value("a{1,3}").is_some());
     }
 
     #[test]

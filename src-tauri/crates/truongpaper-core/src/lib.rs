@@ -1026,6 +1026,13 @@ const EXPECTED_PRIMARY_KEYS: &[(&str, &[&str])] = &[
     ("playlist_positions", &["monitor_id"]),
 ];
 
+/// CHECK constraints the stamped schema is expected to carry, as
+/// `(table, column)` — currently none: [`tables_sql`] and the
+/// heal-path column definitions declare no `CHECK` anywhere, so any
+/// `CHECK` clause spliced into a stamped table's stored definition
+/// is an altered identity the heal path cannot rewrite in place.
+const EXPECTED_CHECKS: &[(&str, &str)] = &[];
+
 /// Verdict of the stamped-schema check (see [`stamped_schema_check`]).
 enum SchemaIntact {
     /// Every table, column (name and type affinity), primary key,
@@ -1198,6 +1205,22 @@ fn strip_sql_comments(sql: &str) -> String {
     let mut i = 0usize;
     while i < chars.len() {
         let c = chars[i];
+        if c == '[' {
+            // Bracket-quoted identifier: copy verbatim to the closing
+            // `]` (SQLite has no escape inside `[...]`), so comment
+            // markers or quotes inside the name are content.
+            out.push(c);
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                let ch = chars[i];
+                i += 1;
+                if ch == ']' {
+                    break;
+                }
+            }
+            continue;
+        }
         if c == '\'' || c == '"' || c == '`' {
             // Copy the quoted run verbatim (doubled quote = escape).
             out.push(c);
@@ -1251,23 +1274,30 @@ fn sql_body_chunks(body: &str) -> Vec<String> {
     let mut chunks: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut depth = 0i32;
-    let mut in_str = false;
+    // Active quoted run's closing char (`'`/`"`/`` ` `` double to
+    // escape; `[` closes at the first `]`): commas/parens inside a
+    // quoted identifier are content, never chunk structure.
+    let mut quote_close: Option<char> = None;
     let mut chars = body.chars().peekable();
     while let Some(c) = chars.next() {
-        if in_str {
+        if let Some(close) = quote_close {
             current.push(c);
-            if c == '\'' {
-                if chars.peek() == Some(&'\'') {
+            if c == close {
+                if close != '[' && chars.peek() == Some(&c) {
                     current.push(chars.next().expect("peeked quote"));
                 } else {
-                    in_str = false;
+                    quote_close = None;
                 }
             }
             continue;
         }
         match c {
-            '\'' => {
-                in_str = true;
+            '\'' | '"' | '`' => {
+                quote_close = Some(c);
+                current.push(c);
+            }
+            '[' => {
+                quote_close = Some(']');
                 current.push(c);
             }
             '(' => {
@@ -1290,21 +1320,92 @@ fn sql_body_chunks(body: &str) -> Vec<String> {
     chunks
 }
 
+/// Byte range `(open, close)` of the first parenthesized group in
+/// `sql`, quote-aware (`'…'`, `"…"`, `` `…` `` and `[…]` runs are
+/// skipped, so a paren inside a quoted identifier is never the body
+/// opener/closer). `None` when no complete group exists.
+fn matching_paren_range(sql: &str) -> Option<(usize, usize)> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Quote {
+        Single,
+        Double,
+        Backtick,
+        Bracket,
+    }
+    impl Quote {
+        fn closes(self, c: char) -> bool {
+            match self {
+                Quote::Single => c == '\'',
+                Quote::Double => c == '"',
+                Quote::Backtick => c == '`',
+                Quote::Bracket => c == ']',
+            }
+        }
+        fn escapes_by_doubling(self) -> bool {
+            self != Quote::Bracket
+        }
+    }
+    let mut quote: Option<Quote> = None;
+    let mut depth = 0i32;
+    let mut open_at: Option<usize> = None;
+    let mut iter = sql.char_indices().peekable();
+    while let Some((at, c)) = iter.next() {
+        if let Some(q) = quote {
+            if q.closes(c) {
+                if q.escapes_by_doubling() && matches!(iter.peek(), Some((_, next)) if *next == c) {
+                    iter.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+        match c {
+            '\'' => quote = Some(Quote::Single),
+            '"' => quote = Some(Quote::Double),
+            '`' => quote = Some(Quote::Backtick),
+            '[' => quote = Some(Quote::Bracket),
+            '(' => {
+                if open_at.is_none() {
+                    open_at = Some(at);
+                }
+                depth += 1;
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return open_at.map(|open| (open, at));
+                }
+                if depth < 0 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The `CREATE TABLE` body chunks of `sql` for one table: comments
 /// stripped, body taken between the first `(` after the table name
 /// and its matching `)`.
 fn create_table_chunks(sql: &str, _table: &str) -> Vec<String> {
     let stripped = strip_sql_comments(sql);
-    let Some(start) = stripped.find('(') else {
-        return Vec::new();
-    };
-    let Some(end) = stripped.rfind(')') else {
+    let Some((start, end)) = matching_paren_range(&stripped) else {
         return Vec::new();
     };
     if end <= start {
         return Vec::new();
     }
     sql_body_chunks(&stripped[start + 1..end])
+}
+
+/// Whatever follows the `CREATE TABLE … (…)` body in `sql` (comments
+/// stripped): the table-option suffix (`STRICT`, `WITHOUT ROWID`, …).
+fn create_table_suffix(sql: &str) -> Option<String> {
+    let stripped = strip_sql_comments(sql);
+    let (_open, close) = matching_paren_range(&stripped)?;
+    Some(stripped[close + 1..].to_string())
 }
 
 /// The parenthesized body of the `CREATE TABLE [IF NOT EXISTS] <table>`
@@ -1581,11 +1682,125 @@ fn declared_column_collation(
     // `create_table_chunks`): a comment carrying parens/commas/a
     // `COLLATE` word, or sitting between `COLLATE` and its name, must
     // never read as definition structure.
+    // First identifier of a definition chunk, quoted spellings
+    // included (`[my col]`, `"title"`, `` `title` `` — a whitespace
+    // split shreds a bracket-quoted name containing spaces).
+    fn first_identifier(chunk: &str) -> Option<String> {
+        let trimmed = chunk.trim_start();
+        let mut chars = trimmed.chars();
+        match chars.next()? {
+            '[' => trimmed[1..].split(']').next().map(str::to_string),
+            q @ ('"' | '`') => {
+                let mut name = String::new();
+                let mut iter = chars.peekable();
+                while let Some(c) = iter.next() {
+                    if c == q {
+                        if iter.peek() == Some(&q) {
+                            iter.next();
+                            name.push(q);
+                            continue;
+                        }
+                        break;
+                    }
+                    name.push(c);
+                }
+                Some(name)
+            }
+            _ => trimmed.split_whitespace().next().map(|tok| {
+                tok.trim_matches(|c| matches!(c, ',' | '(' | ')' | ';' | '"' | '`' | '[' | ']'))
+                    .to_string()
+            }),
+        }
+    }
+    // The collation name following a bare `COLLATE` word outside any
+    // quoted run, in every spelling: separated (`COLLATE NOCASE`),
+    // attached (`COLLATE[NOCASE]`, `COLLATE"NOCASE"`,
+    // `` COLLATE`NOCASE` ``), each name spelling quoted or bare.
+    fn collate_name(cleaned: &str) -> Option<String> {
+        let chars: Vec<char> = cleaned.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '"' || c == '`' || c == '[' {
+                let close = if c == '[' { ']' } else { c };
+                i += 1;
+                while i < chars.len() {
+                    let ch = chars[i];
+                    i += 1;
+                    if ch == close {
+                        if close != ']' && chars.get(i) == Some(&close) {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
+            if c.is_ascii_alphabetic() || c == '_' {
+                let start = i;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let word: String = chars[start..i].iter().collect();
+                if !word.eq_ignore_ascii_case("COLLATE") {
+                    continue;
+                }
+                while i < chars.len() && chars[i].is_whitespace() {
+                    i += 1;
+                }
+                if i >= chars.len() {
+                    continue;
+                }
+                match chars[i] {
+                    '[' => {
+                        i += 1;
+                        let name_start = i;
+                        while i < chars.len() && chars[i] != ']' {
+                            i += 1;
+                        }
+                        return Some(chars[name_start..i].iter().collect());
+                    }
+                    q @ ('"' | '`') => {
+                        i += 1;
+                        let mut name = String::new();
+                        while i < chars.len() {
+                            let ch = chars[i];
+                            i += 1;
+                            if ch == q {
+                                if chars.get(i) == Some(&q) {
+                                    name.push(q);
+                                    i += 1;
+                                    continue;
+                                }
+                                break;
+                            }
+                            name.push(ch);
+                        }
+                        return Some(name);
+                    }
+                    _ => {
+                        let name_start = i;
+                        while i < chars.len()
+                            && (chars[i].is_ascii_alphanumeric() || chars[i] == '_')
+                        {
+                            i += 1;
+                        }
+                        if name_start < i {
+                            return Some(chars[name_start..i].iter().collect());
+                        }
+                    }
+                }
+                continue;
+            }
+            i += 1;
+        }
+        None
+    }
     for chunk in create_table_chunks(&sql, table) {
-        let Some(first) = chunk.trim_start().split_whitespace().next() else {
+        let Some(name) = first_identifier(&chunk) else {
             continue;
         };
-        let name = first.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'));
         if !name.eq_ignore_ascii_case(column) {
             continue;
         }
@@ -1613,23 +1828,7 @@ fn declared_column_collation(
                 cleaned.push(c);
             }
         }
-        let tokens: Vec<String> = cleaned
-            .split_whitespace()
-            .map(|t| {
-                t.trim_matches(|c| matches!(c, ',' | '(' | ')' | ';'))
-                    .to_string()
-            })
-            .collect();
-        for pair in tokens.windows(2) {
-            if pair[0].eq_ignore_ascii_case("COLLATE") {
-                return Ok(Some(
-                    pair[1]
-                        .trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'))
-                        .to_string(),
-                ));
-            }
-        }
-        return Ok(None);
+        return Ok(collate_name(&cleaned));
     }
     Ok(None)
 }
@@ -1721,6 +1920,16 @@ fn contains_sql_keyword(sql: &str, keyword: &str) -> bool {
     let mut i = 0usize;
     while i < chars.len() {
         let c = chars[i];
+        if c == '[' {
+            // Bracket-quoted identifier run: keyword-shaped content
+            // inside it is a name, never a clause word.
+            i += 1;
+            while i < chars.len() && chars[i] != ']' {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
         if c == '\'' || c == '"' || c == '`' {
             i += 1;
             while i < chars.len() {
@@ -1746,6 +1955,60 @@ fn contains_sql_keyword(sql: &str, keyword: &str) -> bool {
                 return true;
             }
             continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether `sql` contains the two-word phrase `first second` as bare
+/// words outside literals/quoted identifiers (comments stripped
+/// first), with only whitespace between them — e.g. a primary key's
+/// `ON CONFLICT …` clause, which the stamped schema never declares.
+fn contains_sql_phrase(sql: &str, first: &str, second: &str) -> bool {
+    let stripped = strip_sql_comments(sql);
+    let chars: Vec<char> = stripped.chars().collect();
+    let mut i = 0usize;
+    let mut prev: Option<(String, usize)> = None; // (lowercased word, end index)
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' || c == '"' || c == '`' || c == '[' {
+            let close = if c == '[' { ']' } else { c };
+            i += 1;
+            while i < chars.len() {
+                let ch = chars[i];
+                i += 1;
+                if ch == close {
+                    if close != ']' && chars.get(i) == Some(&close) {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            prev = None;
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if word.eq_ignore_ascii_case(second) {
+                if let Some((prev_word, prev_end)) = &prev {
+                    let gap_is_whitespace =
+                        chars[*prev_end..start].iter().all(|g| g.is_whitespace());
+                    if prev_word.eq_ignore_ascii_case(first) && gap_is_whitespace {
+                        return true;
+                    }
+                }
+            }
+            prev = Some((word, i));
+            continue;
+        }
+        if !c.is_whitespace() {
+            prev = None;
         }
         i += 1;
     }
@@ -2073,6 +2336,63 @@ fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
             }
         }
     }
+    // Definition-text identity on every stamped table: no `CHECK`
+    // constraint unless expected (none are), no `STRICT` table suffix
+    // (the stamped tables declare none — a STRICT suffix changes type
+    // enforcement the heal path cannot undo), and no primary-key
+    // `ON CONFLICT` clause (the stamped PKs declare none — a conflict
+    // resolution action changes insert semantics in place). All three
+    // read from the stored definition text, outside literals/quoted
+    // identifiers and comments (see `contains_sql_keyword`).
+    for (table, _pk_columns) in EXPECTED_PRIMARY_KEYS {
+        if missing_tables.contains(&table.to_ascii_lowercase()) {
+            continue;
+        }
+        let table_sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
+                [table],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(table_sql) = table_sql else {
+            continue;
+        };
+        if contains_sql_keyword(&table_sql, "CHECK")
+            && !EXPECTED_CHECKS
+                .iter()
+                .any(|(expected_table, _column)| expected_table.eq_ignore_ascii_case(table))
+        {
+            return Ok(SchemaIntact::IdentityDefect(format!(
+                "table {table} has a CHECK constraint; the stamped schema declares none"
+            )));
+        }
+        if create_table_suffix(&table_sql)
+            .is_some_and(|suffix| contains_sql_keyword(&suffix, "STRICT"))
+        {
+            return Ok(SchemaIntact::IdentityDefect(format!(
+                "table {table} has a STRICT suffix; the stamped schema declares none"
+            )));
+        }
+        if contains_sql_phrase(&table_sql, "ON", "CONFLICT") {
+            return Ok(SchemaIntact::IdentityDefect(format!(
+                "table {table} has an ON CONFLICT clause; the stamped schema declares none"
+            )));
+        }
+        // Foreign keys are forbidden on every stamped table except
+        // `wallpaper_presets` (verified below): a spliced FK changes
+        // referential behavior the heal path cannot drop in place.
+        if !table.eq_ignore_ascii_case("wallpaper_presets") {
+            let fks = foreign_key_list(conn, table)?;
+            if !fks.is_empty() {
+                return Ok(SchemaIntact::IdentityDefect(format!(
+                    "table {table} has an unexpected foreign key {fks:?}; \
+                     the stamped schema declares foreign keys only on wallpaper_presets"
+                )));
+            }
+        }
+    }
     // Foreign-key identity: `wallpaper_presets` is the one stamped
     // table carrying a foreign key (`wallpaper_id` →
     // `wallpaper_configs(wallpaper_id) ON DELETE CASCADE`, see
@@ -2105,10 +2425,16 @@ fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
             )
             .optional()?
             .flatten();
+        // `DEFERRABLE` / `INITIALLY DEFERRED` text is rejected the
+        // same way (the pragma does not report deferral either): the
+        // stamped FK declares neither, and a deferred FK changes
+        // referential timing in place.
         let fk_ok = fk_ok
-            && fk_sql
-                .as_deref()
-                .is_none_or(|sql| !contains_sql_keyword(sql, "MATCH"));
+            && fk_sql.as_deref().is_none_or(|sql| {
+                !contains_sql_keyword(sql, "MATCH")
+                    && !contains_sql_keyword(sql, "DEFERRABLE")
+                    && !contains_sql_keyword(sql, "INITIALLY")
+            });
         if !fk_ok {
             return Ok(SchemaIntact::IdentityDefect(format!(
                 "table wallpaper_presets foreign key is missing or altered \
@@ -3144,7 +3470,11 @@ mod tests {
         defect(&conn, "default altered");
 
         // FK ON UPDATE altered (and MATCH, separately).
-        for fk_tail in ["ON UPDATE CASCADE", "MATCH FULL"] {
+        for fk_tail in [
+            "ON UPDATE CASCADE",
+            "MATCH FULL",
+            "DEFERRABLE INITIALLY DEFERRED",
+        ] {
             let conn = fresh();
             conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
             conn.execute_batch(&format!(
@@ -3173,6 +3503,119 @@ mod tests {
         )
         .unwrap();
         defect(&conn, "partial predicate altered");
+
+        // Expected index mutated to UNIQUE (same name/columns).
+        let conn = fresh();
+        conn.execute_batch(
+            "DROP INDEX idx_photo_deck_order;
+             CREATE UNIQUE INDEX idx_photo_deck_order ON photo_deck (filter_key, sort_order);",
+        )
+        .unwrap();
+        defect(&conn, "expected index made unique");
+
+        // Origin-`u` autoindex: an expected column carrying UNIQUE
+        // (table rebuilt — SQLite cannot ADD COLUMN UNIQUE in place).
+        let conn = fresh();
+        conn.execute_batch(
+            "DROP TABLE settings;
+             CREATE TABLE settings (
+                 key TEXT PRIMARY KEY,
+                 value_json TEXT NOT NULL UNIQUE
+             );",
+        )
+        .unwrap();
+        defect(&conn, "unique autoindex (origin u)");
+
+        // CHECK constraint spliced into a stamped table.
+        let conn = fresh();
+        conn.execute_batch(
+            "DROP TABLE playlists;
+             CREATE TABLE playlists (
+                 playlist_id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL CHECK (length(name) > 0),
+                 mode TEXT NOT NULL,
+                 interval_seconds INTEGER NOT NULL DEFAULT 900,
+                 items_json TEXT NOT NULL DEFAULT '[]',
+                 updated_at INTEGER NOT NULL,
+                 transition_json TEXT NOT NULL DEFAULT ''
+             );",
+        )
+        .unwrap();
+        defect(&conn, "CHECK constraint");
+
+        // Foreign key on a stamped table other than wallpaper_presets.
+        let conn = fresh();
+        conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        conn.execute_batch(
+            "DROP TABLE playlist_positions;
+             CREATE TABLE playlist_positions (
+                 monitor_id TEXT PRIMARY KEY,
+                 playlist_id TEXT NOT NULL,
+                 item_index INTEGER NOT NULL DEFAULT 0,
+                 updated_at INTEGER NOT NULL,
+                 FOREIGN KEY (playlist_id) REFERENCES playlists(playlist_id) ON DELETE CASCADE
+             );",
+        )
+        .unwrap();
+        defect(&conn, "FK on non-presets table");
+
+        // STRICT table suffix.
+        let conn = fresh();
+        conn.execute_batch(
+            "DROP TABLE settings;
+             CREATE TABLE settings (
+                 key TEXT PRIMARY KEY,
+                 value_json TEXT NOT NULL
+             ) STRICT;",
+        )
+        .unwrap();
+        defect(&conn, "STRICT suffix");
+
+        // PK ON CONFLICT clause.
+        let conn = fresh();
+        conn.execute_batch(
+            "DROP TABLE photos_history;
+             CREATE TABLE photos_history (
+                 photo_id TEXT PRIMARY KEY ON CONFLICT IGNORE,
+                 album_slug TEXT NOT NULL,
+                 featured INTEGER NOT NULL,
+                 orientation TEXT NOT NULL,
+                 first_shown_at INTEGER NOT NULL,
+                 last_shown_at INTEGER NOT NULL
+             );
+             CREATE INDEX idx_photos_history_filter
+                 ON photos_history (album_slug, featured, orientation);",
+        )
+        .unwrap();
+        defect(&conn, "PK ON CONFLICT clause");
+
+        // Non-BINARY collation in attached/quoted spellings, and on a
+        // bracket-quoted column name.
+        for spelling in [
+            "COLLATE[NOCASE]",
+            "COLLATE\"NOCASE\"",
+            "COLLATE`NOCASE`",
+            "COLLATE [NOCASE]",
+        ] {
+            let conn = fresh();
+            conn.execute_batch(&format!(
+                "ALTER TABLE wallpaper_configs DROP COLUMN title;
+                 ALTER TABLE wallpaper_configs ADD COLUMN title TEXT NOT NULL {spelling};"
+            ))
+            .unwrap();
+            defect(&conn, &format!("collation spelling {spelling}"));
+        }
+        let conn = fresh();
+        conn.execute_batch(
+            "ALTER TABLE wallpaper_configs DROP COLUMN title;
+             ALTER TABLE wallpaper_configs ADD COLUMN [title] TEXT NOT NULL COLLATE NOCASE;",
+        )
+        .unwrap();
+        defect(&conn, "collation on bracket-quoted column");
+        // Bracket-quoted identifiers never read as comments/structure.
+        let stripped = strip_sql_comments("[a--b] /*x*/ c");
+        assert!(stripped.contains("[a--b]"), "{stripped}");
+        assert_eq!(sql_body_chunks("[a,b] TEXT, c INTEGER").len(), 2);
 
         // Non-BINARY collation declared after a block comment.
         let conn = fresh();

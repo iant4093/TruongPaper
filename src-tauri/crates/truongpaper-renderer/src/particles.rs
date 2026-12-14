@@ -142,10 +142,16 @@ impl ParticleChildSpec {
         // of it) counts as missing for the flags rescue below: a
         // present NON-STRING type is an explicit (unknown) type and
         // wins over the rescue, falling through to Static.
+        // Wrapped spellings count by their scalar payload: a
+        // `{"value": ""}` (or multi-key variant) type is missing like
+        // the bare empty string, while a wrapped non-string is an
+        // explicit (unknown) type and still wins over the rescue.
         let type_missing = match v.get("type") {
             None => true,
-            Some(Value::String(s)) => s.trim().is_empty(),
-            Some(_) => false,
+            Some(x) => matches!(
+                crate::scene_assets::scalar_unwrapped(x),
+                Value::String(s) if s.trim().is_empty()
+            ),
         };
         let kind = match json_string(v, "type", "static")
             .trim()
@@ -373,10 +379,15 @@ fn parse_sign_json(v: Option<&Value>) -> Vec3 {
         Some(Value::Array(items)) => {
             let mut parts = [0.0f64; 3];
             for (slot, item) in parts.iter_mut().zip(items.iter()) {
-                if let Some(x) = item.as_f64() {
-                    if x.is_finite() {
-                        *slot = x;
-                    }
+                // Elements unwrap like every other scalar field
+                // (`{"value": -1}` or a numeric string reads as -1).
+                let x = match crate::scene_assets::scalar_unwrapped(item) {
+                    Value::Number(n) | Value::BigNumber(n, _) => Some(*n),
+                    Value::String(s) => s.trim().parse::<f64>().ok(),
+                    _ => None,
+                };
+                if let Some(x) = x.filter(|x| x.is_finite()) {
+                    *slot = x;
                 }
             }
             from_parts(parts)
@@ -755,6 +766,12 @@ pub struct ParticleSystemInstance {
     /// external writes to the pub field) as part of this step's
     /// displacement.
     pub(crate) prev_control_points: [Vec3; 8],
+    /// Set at construction and on spec swap: the velocity baseline
+    /// has not yet seen a cursor update, so the first step re-baselines
+    /// `prev_control_points` to the cursor-updated points (zero
+    /// velocity) instead of reading the whole cursor displacement
+    /// from the spec offsets as one step's motion.
+    pub(crate) cp_velocity_rebaseline_pending: bool,
     /// The parent particle this (child) instance follows or was
     /// spawned by, for `inherit(value|initialvalue)fromevent`
     /// copies. Set by the tree at creation and refreshed per step
@@ -1133,6 +1150,7 @@ impl ParticleSystemInstance {
             control_points,
             control_point_velocities: [Vec3::ZERO; 8],
             prev_control_points: control_points,
+            cp_velocity_rebaseline_pending: true,
             event_parent: None,
             rng_state,
             elapsed_time: 0.0,
@@ -1323,7 +1341,15 @@ impl ParticleSystemInstance {
         self.control_points = control_points;
         // Swap frame: baseline resets to the new spec's points so the
         // swap itself reads as zero displacement, not a velocity spike.
+        // The pending flag makes the first step re-baseline AFTER its
+        // cursor update (cursor-bound points move off the spec offsets
+        // in that same step) so the swap still reads zero.
         self.prev_control_points = control_points;
+        self.cp_velocity_rebaseline_pending = true;
+        // Map-sequence counters index the OLD spec's compiled
+        // initializer list: carrying them across a swap offset every
+        // sequence in the new spec by the old spec's spawn counts.
+        self.map_sequence_counters.clear();
         self.groups = crate::particle_tree::ChildGroup::reconcile(
             std::mem::take(&mut self.groups),
             &spec,
@@ -1437,7 +1463,7 @@ impl ParticleSystemInstance {
         // reconcile above already re-baselined the field; external
         // writes to the pub `control_points`) must not count as this
         // step's displacement.
-        let prev_control_points = self.prev_control_points;
+        let mut prev_control_points = self.prev_control_points;
         for cp in &self.spec.controlpoint {
             if cp.id < 8 && (cp.locktopointer || (cp.flags & 1) != 0) {
                 // Cursor + offset in f64, clamped: the f32 sum overflowed
@@ -1449,6 +1475,15 @@ impl ParticleSystemInstance {
                     clamp_f64_to_f32(cursor_local.z as f64 + off.z as f64),
                 );
             }
+        }
+        // First step after construction/spec swap: capture the
+        // baseline AFTER the cursor update above, so the cursor's
+        // absolute position reads as zero displacement this step
+        // instead of a one-step velocity spike from the spec offsets.
+        if self.cp_velocity_rebaseline_pending {
+            self.cp_velocity_rebaseline_pending = false;
+            prev_control_points = self.control_points;
+            self.prev_control_points = self.control_points;
         }
         // Control-point velocities for this step (`inheritcontrolpointvelocity`
         // spawns below read them): displacement over the step in f64,
@@ -3262,11 +3297,20 @@ fn remap_noise1(x: f64, seed: f32, lane: usize, octaves: u32, fbm: bool) -> f64 
         return 0.5;
     }
     let hash = |i: f64, salt: f64| -> f64 {
-        let s = (i * 127.1 + salt * 311.7 + seed as f64 * 74.7 + lane as f64 * 19.19).sin()
-            * 43758.5453;
+        // Finite hash-input guard: a huge lattice coordinate (or a
+        // non-finite seed) overflows the sin argument to inf/NaN,
+        // and `NaN - NaN.floor()` poisoned every interpolated sample.
+        let arg = i * 127.1 + salt * 311.7 + seed as f64 * 74.7 + lane as f64 * 19.19;
+        if !arg.is_finite() {
+            return 0.5;
+        }
+        let s = arg.sin() * 43758.5453;
         s - s.floor()
     };
     let noise_at = |xx: f64, salt: f64| -> f64 {
+        if !xx.is_finite() {
+            return 0.5;
+        }
         let xi = xx.floor();
         let xf = xx - xi;
         let u = xf * xf * (3.0 - 2.0 * xf);
@@ -3964,10 +4008,20 @@ fn fbm2(x: f64, y: f64, octaves: u32) -> f64 {
         return 0.0;
     }
     let hash = |i: f64, j: f64| -> f64 {
-        let s = (i * 127.1 + j * 311.7).sin() * 43758.5453;
+        // Finite hash-input guard (mirroring `remap_noise1`): an
+        // overflowing lattice argument made the sin-hash NaN and
+        // poisoned the whole fbm sum.
+        let arg = i * 127.1 + j * 311.7;
+        if !arg.is_finite() {
+            return 0.0;
+        }
+        let s = arg.sin() * 43758.5453;
         (s - s.floor()) * 2.0 - 1.0
     };
     let noise_at = |xx: f64, yy: f64| -> f64 {
+        if !xx.is_finite() || !yy.is_finite() {
+            return 0.0;
+        }
         let xi = xx.floor();
         let yi = yy.floor();
         let xf = xx - xi;
@@ -5554,7 +5608,14 @@ impl Operator {
                         + (init[2] - centre.z as f64) * n[2];
                     let along_r = rel[0] * r[0] + rel[1] * r[1] + rel[2] * r[2];
                     let along_up = rel[0] * up[0] + rel[1] * up[1] + rel[2] * up[2];
-                    if was > 0.0
+                    // Degenerate basis guard: a forward parallel to the
+                    // normal (or a zero forward) makes the cross
+                    // products vanish, and the zero axes read every
+                    // particle as inside the quad strip. No basis, no
+                    // collision.
+                    if arr_len(r) > 0.0
+                        && arr_len(up) > 0.0
+                        && was > 0.0
                         && d <= 0.0
                         && along_r.abs() < size.x as f64 * 0.5
                         && along_up.abs() < size.y as f64 * 0.5
@@ -5596,12 +5657,18 @@ fn collision_respond(
     let along = vel[0] * normal[0] + vel[1] * normal[1] + vel[2] * normal[2];
     match behavior {
         CollisionBehavior::Bounce => {
-            let k = (1.0 + bounce_factor as f64) * along;
-            p.velocity = arr_to_vec3([
-                vel[0] - normal[0] * k,
-                vel[1] - normal[1] * k,
-                vel[2] - normal[2] * k,
-            ]);
+            // Reflect only when moving INTO the surface (along <= 0):
+            // a particle already departing (position restored to the
+            // surface from inside, velocity outward) reflected back
+            // inward and trapped itself against the collider.
+            if along <= 0.0 {
+                let k = (1.0 + bounce_factor as f64) * along;
+                p.velocity = arr_to_vec3([
+                    vel[0] - normal[0] * k,
+                    vel[1] - normal[1] * k,
+                    vel[2] - normal[2] * k,
+                ]);
+            }
         }
         CollisionBehavior::Slide => {
             p.velocity = arr_to_vec3([

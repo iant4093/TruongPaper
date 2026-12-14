@@ -17,6 +17,12 @@ const WIDE_VERTEX_STRIDE: usize = 84;
 /// position (`f32 x3`) and uv (`f32 x2`).
 const FLAT_MESH_MARKER: usize = 0x9;
 const FLAT_VERTEX_STRIDE: usize = 20;
+/// The other unskinned puppet layout: 48-byte records of position,
+/// normal, tangent and uv (uv at byte 40), with no bone data. It has
+/// no marker of its own (the extended-mesh tag word also precedes
+/// skinned 80-byte records), so the layout pass below tries it as a
+/// fallback stride whose block must still validate structurally.
+const FLAT48_VERTEX_STRIDE: usize = 48;
 /// Bytes per triangle in a u16 index block (`3 * u16`); meshes with
 /// over 65535 vertices store u32 indices instead (12 bytes/triangle).
 pub const MDL_TRIANGLE_BYTES: usize = 6;
@@ -65,6 +71,9 @@ enum VertexLayout {
     Wide,
     /// 20-byte records: position and uv only, no bone data (bound to bone 0, weight 1).
     Flat,
+    /// 48-byte unskinned records: position, normal, tangent, uv@40, no
+    /// bone data (bound to bone 0, weight 1, like `Flat`).
+    Flat48,
 }
 
 impl VertexLayout {
@@ -74,6 +83,7 @@ impl VertexLayout {
             Self::Padded | Self::Extended => MDL_VERTEX_STRIDE,
             Self::Wide => WIDE_VERTEX_STRIDE,
             Self::Flat => FLAT_VERTEX_STRIDE,
+            Self::Flat48 => FLAT48_VERTEX_STRIDE,
         }
     }
 
@@ -81,7 +91,7 @@ impl VertexLayout {
         match self {
             Self::Extended => 40,
             Self::Wide => 44,
-            Self::Standard | Self::Padded | Self::Flat => 12,
+            Self::Standard | Self::Padded | Self::Flat | Self::Flat48 => 12,
         }
     }
 }
@@ -243,25 +253,50 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
     // a crafted file could make each offset check a long index run (quadratic: minutes for a
     // few MB on the render thread).
     let index_budget = std::cell::Cell::new(MAX_INDEX_CHECKS);
-    // Memoized per-(offset, layout) INDEX verdicts across every
-    // limit/layout pass: index validity is limit-independent (once the
-    // block fits the limit), so a crafted file with MDLS headers near
-    // EOF cannot force the same long index runs to be rechecked up to
-    // 8 limits × 4 passes. Only offsets whose index run was actually
-    // checked are memoized — structural failures are two word reads and
-    // a modulo, recomputed cheaply (and bounded by the global scan
-    // budget below) — which keeps the memo small.
+    // Memoized per-(offset, layout) verdicts across every limit/layout
+    // pass: index validity is limit-independent (once the block fits
+    // the limit), so a crafted file with MDLS headers near EOF cannot
+    // force the same long index runs to be rechecked up to 8 limits ×
+    // 5 passes. Limit-INDEPENDENT structural failures (unreadable or
+    // non-multiple vertex/index byte counts) are memoized too: every
+    // repeat pass previously re-examined each such offset and charged
+    // the global scan budget for it, so a file of lookalike offsets
+    // could exhaust the budget before the search reached the real
+    // block. The one limit-DEPENDENT failure (the index block runs
+    // past the current scan limit) is deliberately NOT memoized — a
+    // later, larger limit may fit it.
     let block_cache: std::cell::RefCell<std::collections::HashMap<(usize, VertexLayout), bool>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+    // Bound the memo: a crafted ~20 MB file can otherwise mint ~10M
+    // distinct (offset, layout) keys. Past the cap, stop inserting —
+    // the cache is only an optimization; verdicts are still computed
+    // (under the budgets) on a miss.
+    const MAX_BLOCK_CACHE_ENTRIES: usize = 1 << 16;
+    let remember = |key: (usize, VertexLayout), valid: bool| {
+        let mut cache = block_cache.borrow_mut();
+        if cache.len() < MAX_BLOCK_CACHE_ENTRIES {
+            cache.insert(key, valid);
+        }
+    };
     let find_block = |offset: usize, layout: VertexLayout, limit: usize| {
         let key = (offset, layout);
         let v_start = offset + 8;
-        let v_bytes = read_u32(bytes, offset + 4)?;
+        let Some(v_bytes) = read_u32(bytes, offset + 4) else {
+            remember(key, false);
+            return None;
+        };
         if v_bytes == 0 || v_bytes % layout.stride() != 0 {
+            remember(key, false);
             return None;
         }
-        let i_start = v_start.checked_add(v_bytes)?.checked_add(4)?;
-        let i_bytes = read_u32(bytes, i_start - 4)?;
+        let Some(i_start) = v_start.checked_add(v_bytes).and_then(|p| p.checked_add(4)) else {
+            remember(key, false);
+            return None;
+        };
+        let Some(i_bytes) = read_u32(bytes, i_start - 4) else {
+            remember(key, false);
+            return None;
+        };
         // Index width follows the vertex count (mirrors the static
         // parser): over 65535 vertices the block stores u32 indices
         // (12 B/triangle), smaller ones u16 (6 B/triangle) — reading
@@ -270,9 +305,11 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
         let index_width = if vertex_count > 65535 { 4 } else { 2 };
         let triangle_bytes = 3 * index_width;
         if i_bytes == 0 || i_bytes % triangle_bytes != 0 {
+            remember(key, false);
             return None;
         }
-        if i_start.checked_add(i_bytes)? > limit {
+        // Limit-dependent: not memoized (see the cache note above).
+        if i_start.checked_add(i_bytes).is_none_or(|end| end > limit) {
             return None;
         }
         if let Some(valid) = block_cache.borrow().get(&key).copied() {
@@ -305,17 +342,7 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
         if budget_exhausted {
             return None;
         }
-        // Bound the memo: a crafted ~20 MB file can otherwise mint
-        // ~10M distinct (offset, layout) keys. Past the cap, stop
-        // inserting — the cache is only an optimization, verdicts are
-        // still computed (under the index budget) on a miss.
-        {
-            const MAX_BLOCK_CACHE_ENTRIES: usize = 1 << 16;
-            let mut cache = block_cache.borrow_mut();
-            if cache.len() < MAX_BLOCK_CACHE_ENTRIES {
-                cache.insert(key, valid);
-            }
-        }
+        remember(key, valid);
         if !valid {
             return None;
         }
@@ -331,7 +358,7 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
     let mut found_block = None;
     'outer: for &limit in &scan_limits {
         let offsets = 9..limit.saturating_sub(16);
-        for pass in 0..4 {
+        for pass in 0..5 {
             if scan_budget.get() == 0 {
                 break 'outer;
             }
@@ -345,7 +372,14 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
                         _ => return None,
                     },
                     1 => VertexLayout::Padded,
-                    2 => VertexLayout::Standard,
+                    // 48-byte unskinned records (uv@40, no bones): the
+                    // upstream layout order tries this right after the
+                    // 80-byte skinned stride (legacy 52-byte skinned
+                    // meshes can also divide by 48, hence Standard is
+                    // not demoted below it for MDLV0013-0016 — those
+                    // files carry the standard marker pass 0 handles).
+                    2 => VertexLayout::Flat48,
+                    3 => VertexLayout::Standard,
                     _ => VertexLayout::Wide,
                 };
                 // Memo first, budget second: an offset whose index verdict
@@ -392,7 +426,7 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
         let y = read_f32(b, 4);
         let z = read_f32(b, 8);
         let uv = [read_f32(b, stride - 8), read_f32(b, stride - 4)];
-        if matches!(layout, VertexLayout::Flat) {
+        if matches!(layout, VertexLayout::Flat | VertexLayout::Flat48) {
             vertices.push(MdlPuppetVertex {
                 position: [half_w + x, half_h - y, z],
                 blend_indices: [0; 4],
@@ -645,6 +679,48 @@ mod tests {
         assert_eq!(mdl.vertices[1].blend_weights, [1.0, 0.0, 0.0, 0.0]);
         assert_eq!(mdl.indices, vec![0, 1, 0]);
         assert!(mdl.sections.is_empty());
+    }
+
+    #[test]
+    fn parses_48_byte_unskinned_records() {
+        // 48-byte unskinned layout: position, normal, tangent, uv@40,
+        // no bone data. The block carries the extended-mesh tag word
+        // (as upstream files do), so the marker pass (80-byte stride)
+        // and the padded pass reject it on stride divisibility and
+        // the Flat48 fallback pass must land it.
+        let mut b = b"MDLV0021\0".to_vec();
+        b.extend(EXTENDED_MESH_MARKER.to_le_bytes()[..4].iter());
+        b.extend([1u8, 0, 0, 0, 1, 0, 0, 0]);
+        b.extend(b"materials/x.json\0");
+        b.extend(0u32.to_le_bytes());
+        b.extend(EXTENDED_MESH_MARKER.to_le_bytes()[..4].iter());
+        b.extend((2 * 48u32).to_le_bytes());
+        for (pos, uv) in [
+            ([10.0f32, 4.0, 0.0], [0.25f32, 0.75f32]),
+            ([-10.0, -4.0, 0.0], [1.0, 0.0]),
+        ] {
+            for p in pos {
+                b.extend(f32le(p));
+            }
+            b.extend([0u8; 12]); // normal
+            b.extend([0u8; 16]); // tangent (uv must NOT be read from here)
+            for t in uv {
+                b.extend(f32le(t));
+            }
+        }
+        b.extend(6u32.to_le_bytes());
+        for i in [0u16, 1, 0] {
+            b.extend(i.to_le_bytes());
+        }
+        let mdl = parse_mdl(&b, [200.0, 100.0]).unwrap();
+        assert_eq!(mdl.vertices.len(), 2);
+        assert_eq!(mdl.vertices[0].position, [110.0, 46.0, 0.0]);
+        assert_eq!(mdl.vertices[0].uv, [0.25, 0.75]);
+        assert_eq!(mdl.vertices[1].uv, [1.0, 0.0]);
+        assert_eq!(mdl.vertices[0].blend_indices, [0; 4]);
+        assert_eq!(mdl.vertices[0].blend_weights, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(mdl.indices, vec![0, 1, 0]);
+        assert!(!mdl.extended_layout);
     }
 
     #[test]

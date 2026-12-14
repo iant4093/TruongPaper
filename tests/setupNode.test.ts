@@ -732,6 +732,76 @@ describe('node-env storage globals (no jsdom window)', () => {
     s.clear();
   });
 
+  it('round-51 #98: NON-RESERVED chain members reserve their names — a replacement prototype\'s custom members (own + grandparent, data + counting accessor) win reads over same-named items, keys/descriptor exclude them, existence probes never invoke the accessor; restore un-reserves (BOTH providers)', () => {
+    // Round-50 gated reservation on a STATIC snapshot of interface
+    // names (length/methods/Object.prototype): a chain member whose
+    // name is in no snapshot ('custom51') wrongly let the ITEM win
+    // the named read on the stub. Native legacy platform objects
+    // resolve through the CURRENT chain descriptors, so any member
+    // anywhere above the target reserves the name.
+    const s = nodeGlobal.sessionStorage as StorageLike & Record<string, unknown>;
+    s.clear();
+    s.setItem('custom51', 'ITEM51');
+    s.setItem('deep51', 'ITEMDEEP51');
+    s.setItem('acc51', 'ITEMACC51');
+    s.setItem('length', 'ITEMLEN51');
+    s.setItem('plain51', 'plain-value51');
+    // Sanity with the real chain: items win their (non-interface) reads.
+    expect(s.custom51).toBe('ITEM51');
+    expect(Object.keys(s)).toContain('custom51');
+    const realProto = Object.getPrototypeOf(s) as object;
+    let getterCalls = 0;
+    const grand: object = Object.create(null);
+    Object.defineProperty(grand, 'deep51', { value: 'DEEP51', configurable: true, enumerable: true });
+    const fakeProto: object = Object.create(grand);
+    Object.defineProperty(fakeProto, 'custom51', { value: 'CHAIN51', configurable: true, enumerable: true });
+    Object.defineProperty(fakeProto, 'acc51', {
+      configurable: true, enumerable: true,
+      get() { getterCalls += 1; return `ACC51-${getterCalls}`; },
+    });
+    try {
+      Object.setPrototypeOf(s, fakeProto);
+      // Data members — own on the fake AND on its grandparent — win
+      // over the same-named items (full-chain walk, not level 1).
+      expect(s.custom51).toBe('CHAIN51');
+      expect(s.deep51).toBe('DEEP51');
+      // Existence-only probes never invoke the accessor getter.
+      expect('acc51' in s).toBe(true);
+      expect(Object.getOwnPropertyDescriptor(s, 'acc51')).toBeUndefined();
+      expect(Object.getOwnPropertyDescriptor(s, 'custom51')).toBeUndefined();
+      expect(Object.getOwnPropertyDescriptor(s, 'deep51')).toBeUndefined();
+      expect(getterCalls).toBe(0);
+      // Own-key views exclude every chain-reserved item; names absent
+      // from the fake chain ('length', 'plain51') are un-reserved.
+      expect(Object.keys(s)).not.toContain('custom51');
+      expect(Object.keys(s)).not.toContain('deep51');
+      expect(Object.keys(s)).not.toContain('acc51');
+      expect(Object.keys(s)).toContain('length');
+      expect(Object.keys(s)).toContain('plain51');
+      expect(s.length).toBe('ITEMLEN51');
+      // A real READ of the accessor runs it exactly once per read.
+      expect(s.acc51).toBe('ACC51-1');
+      expect(getterCalls).toBe(1);
+      // Deleting a chain-reserved item removes the ITEM (existence-
+      // only for the accessor) while the chain member keeps winning.
+      expect(Reflect.deleteProperty(s, 'custom51')).toBe(true);
+      expect(Reflect.deleteProperty(s, 'acc51')).toBe(true);
+      expect(getterCalls).toBe(1);
+      expect(s.custom51).toBe('CHAIN51');
+    } finally {
+      Object.setPrototypeOf(s, realProto);
+    }
+    // Restored chain: items win again; the deleted items stay deleted.
+    expect(s.custom51).toBeUndefined();
+    expect(s.getItem('custom51')).toBeNull();
+    expect(s.getItem('acc51')).toBeNull();
+    expect(s.deep51).toBe('ITEMDEEP51');
+    expect(typeof s.length).toBe('number');
+    expect(s.getItem('length')).toBe('ITEMLEN51');
+    s.clear();
+    expect(s.length).toBe(0);
+  });
+
   it('round-48 #98: reserved-name defineProperty with explicit configurable:false — define succeeds as item write, interface wins reads (LAST leg: stub shadow backing persists)', () => {
     // Native: the define routes to item creation; 'length' still
     // reads as the numeric count and 'getItem' still reads as the

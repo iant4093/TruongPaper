@@ -744,7 +744,17 @@ pub fn downscale_for_display(
             ],
         });
     };
-    let resized = image::imageops::resize(&buf, w, h, image::imageops::FilterType::Triangle);
+    // The Triangle resize path materializes an Rgba32F intermediate
+    // (source width × target height × 16 bytes) beside the u8 source
+    // and output. Gate it on the decode cap: past the cap, take the
+    // u8-native `thumbnail` path instead (no f32 intermediate), so a
+    // huge-but-valid decoded frame cannot peak 4× its own size here.
+    let tmp_bytes = (sw as u64).saturating_mul(u64::from(h)).saturating_mul(16);
+    let resized = if tmp_bytes > MAX_PHOTO_DECODE_ALLOC {
+        image::imageops::thumbnail(&buf, w, h)
+    } else {
+        image::imageops::resize(&buf, w, h, image::imageops::FilterType::Triangle)
+    };
     std::sync::Arc::new(RgbaImageData {
         width: resized.width(),
         height: resized.height(),
@@ -843,8 +853,18 @@ pub fn load_rgba_image(
             },
         );
         if needs_resize {
-            // `resize` allocates its output while the decoded image lives.
-            peak_bytes = peak_bytes.saturating_add(native_bytes);
+            // `resize` allocates its output while the decoded image
+            // lives — and the image crate's resize path ALWAYS builds
+            // an Rgba32F intermediate (`vertical_sample` into a
+            // full-width × resized-height f32 buffer, 16 bytes/px of
+            // the SOURCE extent) between the native buffer and the
+            // resized output. Charge both: the resized native output
+            // (bounded by the full native size) plus the Rgba32F
+            // intermediate, or a just-under-cap decode peaks gigabytes
+            // over the charge.
+            peak_bytes = peak_bytes
+                .saturating_add(native_bytes)
+                .saturating_add(px.saturating_mul(16));
         } else if orientation != image::metadata::Orientation::NoTransforms {
             // `apply_orientation` allocates a second native-format buffer
             // while the decoded image lives: with no resize copy already

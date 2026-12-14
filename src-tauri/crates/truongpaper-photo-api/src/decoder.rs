@@ -2458,7 +2458,8 @@ fn jpeg_exif_orientation<R: BufRead + Seek>(
 /// drops the following byte as junk, and TEM/RST/SOI and every other
 /// unhandled marker are length-skipped exactly like zune's UNKNOWN arm
 /// (RST markers carry a length there, they are NOT standalone). The scan
-/// budget bounds junk/fill bytes; exhausting it (or the 256-segment cap)
+/// budget bounds junk/fill bytes; exhausting it (or the per-run
+/// segment byte budget)
 /// without SOS/EOI fails the metadata charge closed at the cap. Payloads
 /// are seeked over except for the short checked prefixes. The reader
 /// position is restored to `start` either way.
@@ -2483,6 +2484,15 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
         // image" / "Parsing of the following header is not supported"),
         // so no dims from this walk may be trusted/answered.
         header_rejected: bool,
+        // SOS scans seen by this walk (zune caps progressive decode
+        // at 100 scans; exceeding it errors the decode).
+        scan_count: usize,
+        // A zune scan cap was exceeded: more than 64 markers between
+        // scans (`MAX_INTER_SCAN_MARKERS` in `advance_to_next_sos`)
+        // or more than 100 scans total. zune's decode errors on
+        // both, so prescan dims must not be trusted/answered (the
+        // over-limit inspect shortcut in particular).
+        caps_exceeded: bool,
         // Retained-entry counts for zune's per-segment Vec pushes
         // (ICC chunks, gain-map infos, Extended-XMP segments): their
         // outer Vecs grow by doubling, charged capacity-bound at the
@@ -2518,21 +2528,29 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
         // `advance_to_next_sos`), push-accumulating APP copies (ICC,
         // gain-map, Extended-XMP, …) into never-cleared info Vecs, so
         // an APP segment AFTER the first SOS is retained exactly like a
-        // header one. The 256-segment budget applies per scan run (it
-        // resets after each SOS payload, mirroring the per-scan header
+        // header one. The per-run budget is measured in BYTES (each
+        // segment's marker+length+payload), mirroring zune's header
+        // loop, which is unlimited in segment COUNT within the input
+        // bytes: an ICC profile split into more than 256 APP2
+        // segments is retained by zune exactly like a shorter one,
+        // so a segment-count cap here would fail the metadata
+        // charge closed far below zune's own retention. The byte
+        // budget resets after each SOS payload (per-scan header
         // parse); entropy data between scans is skipped by
         // `jpeg_entropy_next_marker` under its own byte budget. A
         // GLOBAL segment cap bounds the total walk across SOS cycles
-        // on top of the per-run cap — without it, alternating tiny
-        // SOS/APP cycles (each costing only the entropy bytes budgeted)
-        // could iterate millions of times. Past the global cap the
-        // walk stops unfinished and the metadata charge fails closed
-        // at the cap below, like the PNG/WebP/GIF prescan budgets.
+        // on top of the per-run byte budget — without it, alternating
+        // tiny SOS/APP cycles (each costing only the entropy bytes
+        // budgeted, and resetting the run budget) could iterate
+        // millions of times. Past the global cap the walk stops
+        // unfinished and the metadata charge fails closed at the cap
+        // below, like the PNG/WebP/GIF prescan budgets.
         let mut entropy_budget: u64 = MAX_DECODE_BYTES;
         let mut pending_marker: Option<u8> = None;
+        let mut run_bytes: u64 = 0;
         let mut segments_in_run = 0usize;
         let mut total_segments = 0usize;
-        while segments_in_run < 256 {
+        while run_bytes <= MAX_DECODE_BYTES {
             segments_in_run += 1;
             total_segments += 1;
             if total_segments > (1 << 20) {
@@ -2584,6 +2602,13 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                     }
                 }
             };
+            // Inter-scan marker cap (zune `advance_to_next_sos`):
+            // more than 64 non-terminating markers between scans
+            // errors the decode. The header run (before the first
+            // SOS) is uncapped here — only the byte budget bounds it.
+            if acc.saw_sos && !matches!(marker, 0xDA | 0xD9) && segments_in_run > 64 {
+                acc.caps_exceeded = true;
+            }
             match marker {
                 0xD9 => {
                     // EOI before any SOS: zune's header decode fails
@@ -2638,6 +2663,10 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                         }
                     }
                     acc.saw_sos = true;
+                    acc.scan_count += 1;
+                    if acc.scan_count > 100 {
+                        acc.caps_exceeded = true;
+                    }
                 }
                 _ => {}
             }
@@ -2653,6 +2682,9 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                 return Some(acc);
             }
             let payload_len = seg_len - 2;
+            // Per-run byte budget: this segment's marker (2 B) +
+            // length+payload (`seg_len` bytes) from the file.
+            run_bytes = run_bytes.saturating_add(seg_len + 2);
             let payload_start = match reader.stream_position() {
                 Ok(p) => p,
                 Err(_) => return Some(acc),
@@ -3062,6 +3094,7 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                     Some(next) => {
                         pending_marker = Some(next);
                         segments_in_run = 0;
+                        run_bytes = 0;
                         continue;
                     }
                     None => return Some(acc),
@@ -3100,7 +3133,11 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
     // likewise cannot answer dims: every such exit returns with
     // `finished == false` and `saw_sos == false`, whatever SOF was
     // recorded along the way.
-    if acc.sof_rejected || acc.header_rejected || (!acc.finished && !acc.saw_sos) {
+    if acc.sof_rejected
+        || acc.header_rejected
+        || acc.caps_exceeded
+        || (!acc.finished && !acc.saw_sos)
+    {
         info.dims = None;
         info.num_components = 0;
         info.app14_after_sof = false;
@@ -4465,6 +4502,92 @@ mod tests {
         assert_eq!(info.dims, Some((800, 800)));
         assert_eq!(info.coeff_bytes, 0);
         assert_eq!(info.header_metadata_bytes, 700 + PNG_ENTRY_OVERHEAD_BYTES);
+    }
+
+    #[test]
+    fn jpeg_prescan_segment_run_budget_is_by_bytes_and_scan_caps_gate_dims() {
+        fn seg(marker: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![0xFF, marker];
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+        fn sof(marker: u8) -> Vec<u8> {
+            seg(
+                marker,
+                &[
+                    8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
+                ],
+            )
+        }
+        fn app2_icc(n: usize) -> Vec<u8> {
+            let mut p = b"ICC_PROFILE\0".to_vec();
+            p.extend_from_slice(&[1, 1]);
+            p.extend_from_slice(&vec![b'y'; n]);
+            seg(0xE2, &p)
+        }
+        let sos = seg(0xDA, &[1u8, 1, 0, 0, 0, 0]);
+        // Entropy prefix that the scan skip walks to the next marker.
+        let entropy: [u8; 3] = [0x11, 0x22, 0x33];
+
+        // An ICC run of 300 segments in the header run: zune's header
+        // loop is unlimited in segment count within the input bytes,
+        // so the prescan byte budget retains all 300 copies instead
+        // of failing the metadata charge closed at a segment cap.
+        let mut many_icc = vec![0xFF, 0xD8];
+        for _ in 0..300 {
+            many_icc.extend(app2_icc(10));
+        }
+        many_icc.extend(sof(0xC2));
+        many_icc.extend(sos.clone());
+        many_icc.extend_from_slice(&entropy);
+        many_icc.extend_from_slice(&[0xFF, 0xD9]);
+        let info = jpeg_prescan(&mut Cursor::new(&many_icc), 0);
+        assert_eq!(info.dims, Some((800, 800)));
+        assert!(
+            info.header_metadata_bytes > 0 && info.header_metadata_bytes < MAX_DECODE_BYTES,
+            "300 ICC copies retained by bytes, not failed closed: {}",
+            info.header_metadata_bytes
+        );
+
+        // Inter-scan cap: 64 markers between scans is zune's limit —
+        // 64 APP2 segments still answer dims, 65 do not.
+        for (count, expect_dims) in [(64usize, true), (65usize, false)] {
+            let mut jpg = vec![0xFF, 0xD8];
+            jpg.extend(sof(0xC0));
+            jpg.extend(sos.clone());
+            jpg.extend_from_slice(&entropy);
+            for _ in 0..count {
+                jpg.extend(app2_icc(10));
+            }
+            jpg.extend(sos.clone());
+            jpg.extend_from_slice(&entropy);
+            jpg.extend_from_slice(&[0xFF, 0xD9]);
+            let info = jpeg_prescan(&mut Cursor::new(&jpg), 0);
+            assert_eq!(
+                info.dims.is_some(),
+                expect_dims,
+                "{count} inter-scan markers -> dims trusted = {expect_dims}"
+            );
+        }
+
+        // Scan cap: 100 progressive scans answer dims, 101 do not
+        // (zune's `max_scans` default).
+        for (scans, expect_dims) in [(100usize, true), (101usize, false)] {
+            let mut jpg = vec![0xFF, 0xD8];
+            jpg.extend(sof(0xC2));
+            for _ in 0..scans {
+                jpg.extend(sos.clone());
+                jpg.extend_from_slice(&entropy);
+            }
+            jpg.extend_from_slice(&[0xFF, 0xD9]);
+            let info = jpeg_prescan(&mut Cursor::new(&jpg), 0);
+            assert_eq!(
+                info.dims.is_some(),
+                expect_dims,
+                "{scans} scans -> dims trusted = {expect_dims}"
+            );
+        }
     }
 
     #[test]

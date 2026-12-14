@@ -274,7 +274,10 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
           return typeof workshopId === 'string' && workshopId ? [workshopId] : [];
         } catch { return []; }
       });
-      if (ids.length > 0) void loadGuestAvailability(ids);
+      // Dedupe by workshopId: a page carrying the same id twice must probe
+      // it once, not send duplicate ids to the availability loader.
+      const uniqueIds = [...new Set(ids)];
+      if (uniqueIds.length > 0) void loadGuestAvailability(uniqueIds);
     } catch { /* guarded: a failed probe trigger leaves tiles unbadged */ }
   }, [data, loadGuestAvailability]);
 
@@ -534,6 +537,27 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     : !error && data
       ? `${typeof safeTotalItems === 'number' && Number.isFinite(safeTotalItems) ? (safeTotalItems === 1 ? plural(1, 'wallpaper') : `${safeTotalItems.toLocaleString()} wallpapers`) : ''} · Page ${typeof safeDataPage === 'number' && Number.isFinite(safeDataPage) ? safeDataPage.toLocaleString() : ''}`
       : '';
+  // Browse tiles deduped by workshopId (first occurrence wins): a page
+  // carrying the same id twice would otherwise render two tiles with the
+  // same React key and the same description element id.
+  const browseTileItems: WorkshopBrowsePage['items'] = (() => {
+    try {
+      const rawItems: unknown = safeReadValue(() => data?.items, undefined);
+      if (!Array.isArray(rawItems)) return [];
+      const seen = new Set<string>();
+      const out: WorkshopBrowsePage['items'] = [];
+      for (const item of rawItems) {
+        try {
+          if (!item || typeof item !== 'object') continue;
+          const wid: unknown = safeReadValue(() => (item as { workshopId?: unknown }).workshopId, undefined);
+          if (typeof wid !== 'string' || !wid || seen.has(wid)) continue;
+          seen.add(wid);
+          out.push(item as WorkshopBrowsePage['items'][number]);
+        } catch { /* skip this entry */ }
+      }
+      return out;
+    } catch { return []; }
+  })();
 
   return <div ref={top} className="workshop-discover"
     onFocusCapture={(event) => {
@@ -583,7 +607,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
       {/^(sign in to steam|steam login required)/i.test(previewError) && <button className="button" onClick={openAuth}>Sign in</button>}</div>}
     <div ref={gridRef} className="wallpaper-grid workshop-browse-grid" aria-busy={loading}
       style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
-      {!loading && !error && Array.isArray(data?.items) && data.items.map((item) => {
+      {!loading && !error && browseTileItems.map((item) => {
         // Tile shape guards: a null/foreign item is skipped (never a
         // throwing tile), a non-array tags reads as [] (the type falls
         // back to "Wallpaper"), and the other shown fields read once,
@@ -622,7 +646,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
       })}
       {loading && Array.from({ length: cols * 2 }, (_, i) => <div className="workshop-skeleton card" key={i}><div /><span /></div>)}
     </div>
-    {!loading && !error && Array.isArray(data?.items) && data.items.length === 0 && <div className="workshop-empty">No wallpapers match these filters. Try a different search or clear the filters.</div>}
+    {!loading && !error && Array.isArray(data?.items) && browseTileItems.length === 0 && <div className="workshop-empty">No wallpapers match these filters. Try a different search or clear the filters.</div>}
     {showPager && <div className="workshop-pagination">
       {/* On error the pagination reflects the failed query page (e.g. page 1 after
           a filter change), not the stale last-good data.page. Previous steps back

@@ -273,7 +273,18 @@ export const pushEscapeLayerBelowNewerThan = (batchStartSeq: number, alreadyPlac
   let at = -1;
   for (let i = 0; i < layers.length; i += 1) {
     const t = layers[i];
-    if (alreadyPlaced.has(t) || (layerSeqByToken.get(t) ?? 0) <= batchStartSeq) continue;
+    if (alreadyPlaced.has(t)) continue;
+    // Ancestor-anchor containment hedge (round-51, pushEscapeLayer parity):
+    // a queued ANCESTOR layer slots BELOW an already-open DESCENDANT layer
+    // it composed-contains — even one pushed in an EARLIER turn (seq <=
+    // batchStartSeq, which the same-batch scan below would skip): tree
+    // ancestry outranks push chronology for containment, so Escape reaches
+    // the open descendant menu/layer before this ancestor modal.
+    if (anchor) {
+      const containedAnchor = layerAnchorByToken.get(t) ?? null;
+      if (containedAnchor && containedAnchor !== anchor && composedContainsEl(anchor, containedAnchor)) { at = i; break; }
+    }
+    if ((layerSeqByToken.get(t) ?? 0) <= batchStartSeq) continue;
     if (!anchor) {
       // No anchor to tree-order against: seq decides (earlier queued push
       // slots below the later direct push; a later queued push stays above
@@ -400,6 +411,10 @@ export const pushEscapeLayer = (anchor?: Element | null): symbol => {
   layers.push(token);
   return token;
 };
+/** The anchor element registered for `token` (null for anchorless layers
+ *  or unknown tokens): lets useModalFocus's focus tracker treat focus
+ *  inside a direct layer's anchor territory as inside that layer. */
+export const escapeLayerAnchor = (token: symbol): Element | null => layerAnchorByToken.get(token) ?? null;
 export const popEscapeLayer = (token: symbol) => { const i = layers.indexOf(token); if (i >= 0) layers.splice(i, 1); layerSeqByToken.delete(token); layerAnchorByToken.delete(token); };
 export const isTopEscapeLayer = (token: symbol) => layers[layers.length - 1] === token;
 /** True when a layer registered after `token` is still open (a newer dialog). */

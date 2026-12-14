@@ -69,13 +69,13 @@ const safeFilterMonitors = (monitors: unknown, pred: (m: MonitorEntry) => boolea
   } catch { return []; }
 };
 
-/** A display string field (title/message/monitor name): only a non-empty
- *  string survives — a non-string (number/object/array) or empty value
- *  reads as undefined so callers substitute their fallback label instead
- *  of rendering a non-string React child (which throws) or "[object
- *  Object]". */
+/** A display string field (title/message/monitor name): only a non-blank
+ *  string survives — a non-string (number/object/array), empty, or
+ *  Rust-trim-blank (whitespace-only) value reads as undefined so callers
+ *  substitute their fallback label instead of rendering a non-string
+ *  React child (which throws) or "[object Object]". */
 const stringFieldOf = (value: unknown): string | undefined =>
-  typeof value === 'string' && value.length > 0 ? value : undefined;
+  typeof value === 'string' && rustTrim(value) ? value : undefined;
 
 /** Per-entry guarded `wallpapers.find(by id)`: a non-array list, a
  *  non-string target id, or a throwing `find` reads as no match; bad
@@ -88,11 +88,11 @@ const safeFindWallpaperById = (list: unknown, wallpaperId: unknown): PlaybackSta
 };
 
 /** Item-identity normalization shared by the claim snapshot and every
- *  clearance read: only a non-empty string is an identity — ''/non-string
- *  (or a throwing read, via safeRead) reads as null so the claim and the
- *  clearance can never disagree about an empty/active id. */
+ *  clearance read: only a non-blank string is an identity — ''/whitespace-
+ *  only/non-string (or a throwing read, via safeRead) reads as null so the
+ *  claim and the clearance can never disagree about an empty/active id. */
 const normalizeItemId = (value: unknown): string | null =>
-  typeof value === 'string' && value ? value : null;
+  typeof value === 'string' && rustTrim(value) ? value : null;
 
 /** Guarded source key for the routed-group recount: known kinds only
  *  (workshop/playlist need a non-empty string id; photo_api/none key by
@@ -922,6 +922,21 @@ export const PlaybackBar: React.FC = () => {
       const drawnAtRemoval = drawnPlaybackFor(stateAtRemoval, monitorId);
       spannedSecondaryAtRemoval = !!drawnAtRemoval.monitor && drawnAtRemoval.monitor.monitorId !== monitorId;
     } catch { spannedSecondaryAtRemoval = false; }
+    // Fresh span-evidence recheck at settle: routing can flip between the
+    // click-time capture above and the verdict (span toggled, source
+    // changed, pin landed), so the verdicts below re-evaluate
+    // drawnPlaybackFor against CURRENT state and count tuple/changed
+    // evidence when EITHER window was spanned-secondary — a removal that
+    // landed while spanned (either window) is proven by that evidence,
+    // and a flip after landing cannot manufacture a false failure.
+    const spannedSecondaryForVerdict = (): boolean => {
+      if (spannedSecondaryAtRemoval) return true;
+      try {
+        const drawnNow = drawnPlaybackFor(useAppStore.getState(), monitorId);
+        const drawnId: unknown = safeRead(() => drawnNow.monitor?.monitorId, undefined);
+        return typeof drawnId === 'string' && !!drawnId && drawnId !== monitorId;
+      } catch { return false; }
+    };
     const ownTupleChangedFromRemoval = (entry: typeof ownEntryAtRemoval): boolean => {
       if (!entry) return false;
       const tuple = safeJsonStringify(entry);
@@ -981,7 +996,7 @@ export const PlaybackBar: React.FC = () => {
         // the own-entry tuple, or a tuple change since click time) is the
         // conclusive landing evidence there instead of the kind check.
         if (kindOfEntry(freshMonitor) === 'none'
-          || (spannedSecondaryAtRemoval && freshMonitor && (refreshOk || ownTupleChangedFromRemoval(freshMonitor) || changedNoneDuringRemoval()))) {
+          || (spannedSecondaryForVerdict() && freshMonitor && (refreshOk || ownTupleChangedFromRemoval(freshMonitor) || changedNoneDuringRemoval()))) {
           toast.success(`${info.monitorName ?? 'This display'} now shows the system wallpaper`);
         } else if (freshMonitor && refreshOk) {
           toast.error(new Error(`${info.monitorName ?? 'This display'} did not change`), 'Could not remove the wallpaper');
@@ -1000,7 +1015,7 @@ export const PlaybackBar: React.FC = () => {
           // Spanned secondary: the drawn/reported kind stays the span
           // source's while the backend records 'none' on the target entry —
           // a landed own-entry tuple change proves the removal landed.
-          if (spannedSecondaryAtRemoval && (ownTupleChangedFromRemoval(freshMonitor) || changedNoneDuringRemoval())) return;
+          if (spannedSecondaryForVerdict() && (ownTupleChangedFromRemoval(freshMonitor) || changedNoneDuringRemoval())) return;
           if (landed && !freshMonitor) return;
           if (landed) break;
         }

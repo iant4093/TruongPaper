@@ -333,7 +333,10 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
       clearPendingFocus(); target.focus(); return;
     }
     // The wanted tile was filtered out of the list: forget it instead of pending forever.
-    if (!items.some((item) => getKey(item) === wanted)) clearPendingFocus();
+    // Measure after the clear (other expiry branches parity): jumpTopRef is
+    // gone, so viewport.top must be recomputed from the actual scroll
+    // instead of holding the jumped-to row.
+    if (!items.some((item) => getKey(item) === wanted)) { clearPendingFocus(); measure(); }
     // tileForKey reads the live DOM; re-check whenever the rendered window changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [start, end, items, focusTick]);
@@ -366,11 +369,13 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     if (focusKey && !items.some((item) => getKey(item) === focusKey)) {
       // clearPendingFocus also drops jumpTopRef — a stale no-scroller jump
       // target must not survive the stale-key clear and rewindow the grid
-      // back to the abandoned row on the next measure.
-      if (pendingFocus.current === focusKey) clearPendingFocus();
+      // back to the abandoned row on the next measure. Measure right after
+      // the clear so viewport.top falls back to the actual scroll now
+      // (jump-expiry parity with the branches above).
+      if (pendingFocus.current === focusKey) { clearPendingFocus(); measure(); }
       setFocusKey(null);
     } else if (focusKey && prevVisibleKeysRef.current.has(focusKey) && !nowKeys.has(focusKey) && !rewindowed) {
-      if (pendingFocus.current === focusKey) clearPendingFocus();
+      if (pendingFocus.current === focusKey) { clearPendingFocus(); measure(); }
       setFocusKey(null);
     }
     prevVisibleKeysRef.current = nowKeys;

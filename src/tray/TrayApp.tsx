@@ -109,7 +109,18 @@ export const TrayApp: React.FC = () => {
     let cleanup: (() => void) | undefined;
     const seq = ++refreshSeqRef.current;
     const initSeq = ++initSeqRef.current;
-    void initAppListeners({ light: true })
+    // Promise-normalized through the `.catch` path below: a SYNCHRONOUS
+    // throw from `initAppListeners` (or a non-promise return) must land in
+    // the same failure handling (initFailed) instead of escaping the
+    // effect — `Promise.resolve(...)` tames the non-promise case and the
+    // try/catch routes a sync throw into a rejected promise.
+    let initPromise: Promise<unknown>;
+    try {
+      initPromise = Promise.resolve(initAppListeners({ light: true }));
+    } catch (error) {
+      initPromise = Promise.reject(error);
+    }
+    void initPromise
       .then((fn) => {
         if (initSeq === initSeqRef.current) initFailedRef.current = false;
         // A successful (re)init clears the init-failure error it supersedes,
@@ -117,8 +128,12 @@ export const TrayApp: React.FC = () => {
         // handler's refresh seq is captured before this effect runs, so a
         // focus-triggered retry's own seq is the latest capture here.
         if (!cancelled && seq === refreshSeqRef.current) setActionError(null);
-        if (cancelled) fn();
-        else cleanup = fn;
+        // Guarded cleanup capture/call: a non-function resolution (or a
+        // throwing cleanup) must not trip the failure path below.
+        const cleanupFn = typeof fn === 'function' ? fn as () => void : undefined;
+        if (cancelled) {
+          try { cleanupFn?.(); } catch { /* already gone */ }
+        } else cleanup = cleanupFn;
       })
       .catch((error) => {
         // Remember the failure: the focus handler below re-attempts init on
@@ -143,7 +158,9 @@ export const TrayApp: React.FC = () => {
       });
     return () => {
       cancelled = true;
-      cleanup?.();
+      try {
+        if (typeof cleanup === 'function') cleanup();
+      } catch { /* already gone */ }
     };
   }, [initAppListeners, initAttempt]);
 
@@ -193,7 +210,10 @@ export const TrayApp: React.FC = () => {
     void getCurrentWebviewWindow()
       .onFocusChanged(({ payload: focused }) => { if (focused) onFocused(); })
       .then((fn) => {
-        if (cancelled) { fn(); return; }
+        if (cancelled) {
+          try { if (typeof fn === 'function') fn(); } catch { /* already gone */ }
+          return;
+        }
         unlisten = fn;
         // Already focused when registration lands: no false→true transition
         // will ever fire for this focus, so a failed init would otherwise
@@ -226,8 +246,12 @@ export const TrayApp: React.FC = () => {
     try { document.addEventListener('focusin', onFocusIn); } catch { /* no document events */ }
     return () => {
       cancelled = true;
-      unlisten?.();
-      if (windowFocusFallback) window.removeEventListener('focus', windowFocusFallback);
+      try {
+        if (typeof unlisten === 'function') unlisten();
+      } catch { /* already gone */ }
+      if (windowFocusFallback) {
+        try { window.removeEventListener('focus', windowFocusFallback); } catch { /* already gone */ }
+      }
       try { window.removeEventListener('focusin', onFocusIn); } catch { /* already gone */ }
       try { document.removeEventListener('focusin', onFocusIn); } catch { /* already gone */ }
     };
@@ -243,26 +267,52 @@ export const TrayApp: React.FC = () => {
   }, []);
 
   const activeMonitor = ((): MonitorInfo | undefined => {
-    // Guarded derivation: a foreign non-array list, a hostile `find`
-    // iteration step, or a throwing per-entry `monitorId` getter degrades
-    // to the first readable entry (then undefined) instead of escaping
-    // render into the tray boundary.
+    // Guarded derivation: a foreign non-array list, a hostile iteration
+    // step, or a throwing per-entry `monitorId` getter degrades instead of
+    // escaping render into the tray boundary. Only USABLE entries count
+    // (a non-empty string `monitorId`, read once per entry): the match is
+    // the first usable entry naming the selected monitor, and the fallback
+    // is the first usable entry overall — never a raw `monitors[0]` whose
+    // id may be empty/non-string/throwing (an unusable active id would
+    // also suppress the auto-reselect effect below).
     try {
       if (!Array.isArray(monitors)) return undefined;
+      let selectedUsable: string | undefined;
+      try {
+        selectedUsable = typeof selectedMonitorId === 'string' && selectedMonitorId
+          ? selectedMonitorId : undefined;
+      } catch { selectedUsable = undefined; }
+      let firstUsable: MonitorInfo | undefined;
       for (const monitor of monitors) {
-        try {
-          if (monitor?.monitorId === selectedMonitorId) return monitor;
-        } catch { /* keep scanning: a hostile entry is simply not the match */ }
+        let id: unknown;
+        try { id = monitor?.monitorId; } catch { continue; }
+        if (typeof id !== 'string' || !id) continue;
+        if (firstUsable === undefined) firstUsable = monitor;
+        if (selectedUsable !== undefined && id === selectedUsable) return monitor;
       }
-      try { return monitors[0]; } catch { return undefined; }
+      return firstUsable;
     } catch {
-      try { return Array.isArray(monitors) ? monitors[0] : undefined; } catch { return undefined; }
+      // Hostile iteration step: fall back to an index scan for the first
+      // usable entry (index reads may still work when iteration throws).
+      try {
+        if (!Array.isArray(monitors)) return undefined;
+        for (let i = 0; i < monitors.length; i += 1) {
+          let candidate: MonitorInfo | undefined;
+          try { candidate = monitors[i]; } catch { continue; }
+          let id: unknown;
+          try { id = candidate?.monitorId; } catch { continue; }
+          if (typeof id === 'string' && id) return candidate;
+        }
+        return undefined;
+      } catch { return undefined; }
     }
   })();
   const activeMonitorId = ((): string | undefined => {
     try {
       const id: unknown = activeMonitor?.monitorId;
-      return typeof id === 'string' ? id : undefined;
+      // Usable-only: an empty-string id reads as no active monitor, so the
+      // auto-reselect effect below fires on the first usable fallback.
+      return typeof id === 'string' && id ? id : undefined;
     } catch { return undefined; }
   })();
   const isPaused = ((): boolean => {
@@ -327,11 +377,12 @@ export const TrayApp: React.FC = () => {
   const currentTitle = ((): string => {
     let wallpaperTitle: unknown;
     try { wallpaperTitle = currentWallpaper?.title; } catch { wallpaperTitle = undefined; }
-    if (typeof wallpaperTitle === 'string') return wallpaperTitle;
+    // Blank (empty/whitespace-only) titles fall through like a missing one.
+    if (typeof wallpaperTitle === 'string' && wallpaperTitle.trim()) return wallpaperTitle;
     if (currentPhoto) {
       try {
         const photoTitle: unknown = photoAlbumTitle(currentPhoto, albumTitles);
-        if (typeof photoTitle === 'string') return photoTitle;
+        if (typeof photoTitle === 'string' && photoTitle.trim()) return photoTitle;
       } catch { /* fall through to the default */ }
     }
     return 'No wallpaper selected';

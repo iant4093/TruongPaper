@@ -4842,6 +4842,17 @@ globalThis.__WEColor = {
                 mode: 'binding', afterColon: false,
             });
         }
+        // Round-51 #1: a leading `#!` hashbang line is a comment:
+        // QuickJS `skip_shebang` consumes it at the start of a parse
+        // input to the first LineTerminator (\r, \n, U+2028 or
+        // U+2029). Without this the `#!` characters were scanned as
+        // `#`/`!` operators and the `/` of e.g. `#!/x` opened a
+        // regex, so declarators after a CR/LS/PS-terminated hashbang
+        // (`#!/x\rlet a0,a1,...`) hid inside that regex. The
+        // lineComment mode below already ends at any LineTerminator.
+        // (A parameter string is scanned as synthetic paren contents,
+        // never at a parse-input start, so it is excluded.)
+        if (!paramString44 && src[0] === '#' && src[1] === '!') { mode = 'lineComment'; i = 2; }
         while (i < n) {
             const ch = src[i];
             const cc = src.charCodeAt(i);
@@ -4864,10 +4875,23 @@ globalThis.__WEColor = {
             if (mode === 'lineComment') { if (isLineTerm43(ch)) { mode = 'code'; __sawLTsinceToken48 = true; if (__restricted46) __restrictedLT46 = true; } i++; continue; }
             if (mode === 'blockComment') { if (isLineTerm43(ch)) { __sawLTsinceToken48 = true; if (__restricted46) __restrictedLT46 = true; } if (ch === '*' && src[i + 1] === '/') { mode = 'code'; i += 2; continue; } i++; continue; }
             if (mode === 'regex') {
-                if (ch === '\\') { i += 2; continue; }
+                // Round-51 #1: a regex ends (natively, with an error)
+                // at ANY LineTerminator, not just \n: \r, U+2028 and
+                // U+2029 terminate it exactly as \n does, escaped or
+                // not (QuickJS `js_parse_regexp` eol_error). Exiting
+                // on the full set resynchronizes the scan to code, so
+                // declarators after a CR/LS/PS line end cannot hide
+                // inside a misread or unterminated regex. (Strings
+                // differ: U+2028/U+2029 may appear unescaped in a
+                // string literal and templates allow raw terminators,
+                // so their modes keep their current exits.)
+                if (ch === '\\') {
+                    if (isLineTerm43(src[i + 1])) { mode = 'code'; regexAllowed = true; i += 2; continue; }
+                    i += 2; continue;
+                }
                 if (ch === '[') { regexClass = true; i++; continue; }
                 if (ch === ']') { regexClass = false; i++; continue; }
-                if (ch === '\n') { mode = 'code'; regexAllowed = true; i++; continue; }
+                if (isLineTerm43(ch)) { mode = 'code'; regexAllowed = true; i++; continue; }
                 if (ch === '/' && !regexClass) { mode = 'code'; __pendingDeclName45 = ''; __arrowBody45 = false; regexAllowed = false; prevSig = '/'; prevIsValue43 = true; i++; while (i < n && isIdChar(src.charCodeAt(i))) i++; continue; }
                 i++; continue;
             }
@@ -5044,6 +5068,27 @@ globalThis.__WEColor = {
                     if (word === 'function') {
                         __paramPendingFn44 = true;
                         __pendingFnBodyKind46 = stmtPos45 ? 'block' : 'exprBlock';
+                        // Round-51 #2: a NAMED function expression's
+                        // name is a binding the native compiler must
+                        // allocate (visible inside the expression), so
+                        // charge 1 declarator for it, exactly like a
+                        // named class expression's name (Round-50 #5)
+                        // but with no charge for the expression itself.
+                        // The name is the identifier (plain or
+                        // \u-escaped) after `function` and an optional
+                        // generator `*`, across whitespace/comments.
+                        // Statement declarations (stmtPos45) keep only
+                        // their pending-name charge above -- never both
+                        // -- and anonymous expressions (`function(){}`,
+                        // `function*(){}`) have `(` there and stay
+                        // uncharged. A `function` property/method NAME
+                        // is followed by `(`, `:` etc., never an
+                        // identifier, so it cannot charge here either.
+                        if (!stmtPos45) {
+                            let namePos51 = __paramLookaheadAfter44(j);
+                            if (src[namePos51] === '*') namePos51 = __paramLookaheadAfter44(namePos51 + 1);
+                            if (namePos51 < n && (isIdStart(src.charCodeAt(namePos51)) || (src[namePos51] === '\\' && __isEscIdStart48(namePos51)))) __bumpDecl35();
+                        }
                     } else if (!__paramPendingFn44) {
                         // A `class` word that is a function name keeps
                         // __paramPendingFn44 set; property/method uses
@@ -21576,6 +21621,206 @@ export function update(v) { return v; }",
         )
         .unwrap();
         assert_eq!(step(&e)["okexp50"], "12");
+    }
+
+    #[test]
+    fn round51_scanner_shebang_regex_line_terminators_and_named_function_exprs() {
+        // Round-51 scanner cap bypasses:
+        // #1 a leading `#!` hashbang line is a comment to the first
+        // LineTerminator (\r, \n, U+2028, U+2029 -- QuickJS
+        // skip_shebang), and regex mode exits on ANY LineTerminator
+        // (escaped or not, in a character class or not), not just
+        // \n; otherwise declarators after a CR/LS/PS line end hid
+        // inside the would-be regex (`#!/x\rlet a0,a1,...`).
+        // #2 a named function EXPRESSION charges 1 declarator for
+        // its name (arrays, assignments, returns, object values,
+        // async/generator forms, \u-escaped names); statement
+        // declarations keep their single pending-name charge (no
+        // double count at the 1000 boundary) and anonymous
+        // expressions stay uncharged.
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(30));
+        let out1 = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 parts.push(att(() => String(eval('#!/x\rlet ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('#!/x\nlet ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('#!/x\u2028let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('#!/x\u2029let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('#!/x\r\nlet ' + names(2000) + '; 1'))));
+                 parts.push(String(eval('#!/let ' + names(2000) + '\n1')));
+                 parts.push(String(eval('#!/usr/bin/env node\r7')));
+                 parts.push(String(eval('#!/x\u20298')));
+                 parts.push(String(eval('#!/x\n9')));
+                 parts.push(String(eval('#!')));
+                 parts.push(att(() => String(Function('#!/x\rreturn 1')())));
+                 parts.push(att(() => String(Function('#!/x\rlet ' + names(2000) + '; return 1')())));
+                 return parts.join('|');
+               }"#,
+        );
+        let out2 = run(
+            &e,
+            "r",
+            "L2",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 parts.push(att(() => String(eval('/x\rlet ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('/x\nlet ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('/x\u2028let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('/x\u2029let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('/x\r\nlet ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('/\\\rlet ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('/\\\u2028let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('/[\rlet ' + names(2000) + '; 1'))));
+                 parts.push(String(eval('let r=/a\\/b[\\/]c/; r.test("a/b/c")')));
+                 parts.push(String(eval('let r=/x+/; r.source + "/" + (8/2)')));
+                 parts.push(String(eval('let a=8\r/2; a')));
+                 parts.push(String(eval('let a=9\u2028/3; a')));
+                 parts.push(String(eval('let s="a\u2028b"; s.length')));
+                 parts.push(String(eval('let t=`a\rb`; t.length')));
+                 return parts.join('|');
+               }"#,
+        );
+        let out3 = run(
+            &e,
+            "r",
+            "L3",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 parts.push(att(() => String(eval('let a=[' + Array.from({ length: 2000 }, (_, i) => 'function f' + i + '(){}').join(',') + ']; a.length'))));
+                 parts.push(att(() => String(eval('let o={}; ' + Array.from({ length: 2000 }, (_, i) => 'o.x=function f' + i + '(){};').join(' ') + ' typeof o.x'))));
+                 parts.push(att(() => String(eval('let a=[' + Array.from({ length: 2000 }, (_, i) => '(function(){return function f' + i + '(){}})').join(',') + ']; a.length'))));
+                 parts.push(att(() => String(eval('let a=[' + Array.from({ length: 2000 }, (_, i) => 'function* f' + i + '(){yield 1}').join(',') + ']; a.length'))));
+                 parts.push(att(() => String(eval('let a=[' + Array.from({ length: 2000 }, (_, i) => 'async function f' + i + '(){}').join(',') + ']; a.length'))));
+                 parts.push(att(() => String(eval('let a=[' + Array.from({ length: 2000 }, (_, i) => 'async function* f' + i + '(){yield 1}').join(',') + ']; a.length'))));
+                 parts.push(att(() => String(eval('let a=[' + Array.from({ length: 2000 }, (_, i) => 'function \\u0066oo' + i + '(){}').join(',') + ']; a.length'))));
+                 parts.push(att(() => String(eval('let o={' + Array.from({ length: 2000 }, (_, i) => 'k' + i + ':function f' + i + '(){}').join(',') + '}; typeof o.k1999'))));
+                 return parts.join('|');
+               }"#,
+        );
+        let out4 = run(
+            &e,
+            "r",
+            "L4",
+            r#"export function update(v) {
+                 const parts = [];
+                 parts.push(String(eval('let a=[' + Array.from({ length: 2000 }, () => 'function(){}').join(',') + ']; a.length')));
+                 parts.push(String(eval('let a=[' + Array.from({ length: 2000 }, (_, i) => i % 2 ? 'async function(){}' : 'function*(){}').join(',') + ']; a.length')));
+                 parts.push(String(eval('let a=[' + Array.from({ length: 1000 }, (_, i) => 'function f' + i + '(){}').join(',') + ']; a.length')));
+                 parts.push(String(eval(Array.from({ length: 1000 }, (_, i) => 'function f' + i + '(){}').join(' ') + '; typeof f999')));
+                 parts.push(String(eval(Array.from({ length: 1000 }, (_, i) => 'function* g' + i + '(){yield 1}').join(' ') + '; typeof g999')));
+                 parts.push(String(eval(Array.from({ length: 1000 }, (_, i) => 'async function h' + i + '(){}').join(' ') + '; typeof h999')));
+                 parts.push(String(eval('let f=function fact(n){return n<=1?1:n*fact(n-1)}; f(5)')));
+                 parts.push(String(eval('(function(){return function inner(){return 11}})()()')));
+                 parts.push(String(eval('let o={function(){return 8}}; o.function()')));
+                 parts.push(String(eval('let o={function:9}; o.function')));
+                 parts.push(String(eval('class C{function(){return 6}}; new C().function()')));
+                 parts.push(String(eval('let a=[function(){return 7}]; a[0]()')));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            format!("{out1}|{out2}|{out3}|{out4}"),
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|1|7|8|9|undefined|XSyntaxError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|true|x+/4|4|3|3|3|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|2000|2000|1000|function|function|function|120|11|8|9|6|7"
+        );
+        // #1/#2 through the registration prescan: hashbang-terminated
+        // declarators and named function-expression names cap there
+        // too, while 2000 anonymous expressions and 1000 single-
+        // charged declarations/named expressions register cleanly.
+        // A SMALL hashbang module passes the prescan and is left to
+        // native rejection (the registration source is prefixed, so
+        // the `#!` is not at the native parse-input start there).
+        let joined51 = |n: usize, f: &dyn Fn(usize) -> String| -> String {
+            (0..n).map(|i| f(i)).collect::<Vec<_>>().join(",")
+        };
+        let decl_names51 = joined51(2000, &|i| format!("a{i}"));
+        let err = e
+            .register_property_script(
+                "bigshebangcr51",
+                "L",
+                &format!("#!/x\rlet {decl_names51}; export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let err = e
+            .register_property_script(
+                "bigshebangls51",
+                "L",
+                &format!(
+                    "#!/x\u{2028}let {decl_names51}; export function update(v) {{ return v; }}"
+                ),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let fn_names51 = (0..2000)
+            .map(|i| format!("function f{i}(){{}}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let err = e
+            .register_property_script(
+                "bigfnname51",
+                "L",
+                &format!("let a51=[{fn_names51}]; export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let err = e
+            .register_property_script(
+                "smallshebang51",
+                "L",
+                "#!/x\rlet a51=1; export function update(v) { return v; }",
+                "0",
+            )
+            .unwrap_err();
+        assert!(!err.to_string().contains("RangeError"), "{err}");
+        let fn_anon51 = (0..2000)
+            .map(|_| "function(){}".to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        e.register_property_script(
+            "okfnanon51",
+            "L",
+            &format!("let a51=[{fn_anon51}]; export function update(v) {{ return a51.length; }}"),
+            "0",
+        )
+        .unwrap();
+        assert_eq!(step(&e)["okfnanon51"], "2000");
+        let fn_decls51 = (0..1000)
+            .map(|i| format!("function f{i}(){{}}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        e.register_property_script(
+            "okfndecl51",
+            "L",
+            &format!("{fn_decls51} export function update(v) {{ return typeof f999; }}"),
+            "0",
+        )
+        .unwrap();
+        let fn_named1000 = (0..1000)
+            .map(|i| format!("function f{i}(){{}}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        e.register_property_script(
+            "okfnnamed51",
+            "L",
+            &format!(
+                "let a51=[{fn_named1000}]; export function update(v) {{ return a51.length; }}"
+            ),
+            "0",
+        )
+        .unwrap();
+        assert_eq!(step(&e)["okfnnamed51"], "1000");
     }
 
     #[test]

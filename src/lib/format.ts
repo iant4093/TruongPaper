@@ -126,9 +126,12 @@ export function offlinePhotosForDisplay(
 ): PhotoItem[] {
   const queue = status?.unusedQueue ?? [];
   if (!monitor || !matchOrientation) return queue;
-  return queue.filter(({ width, height }) =>
-    width !== null && height !== null && (height > width) === monitor.isPortrait,
-  );
+  // Unknown dimensions (null, non-positive, or unreadable NaN) pass for
+  // BOTH orientations: only a KNOWN size can fail the monitor's orientation.
+  return queue.filter(({ width, height }) => {
+    if (typeof width !== 'number' || typeof height !== 'number' || !(width > 0) || !(height > 0)) return true;
+    return (height > width) === monitor.isPortrait;
+  });
 }
 
 export function photoPreviewSrc(photo: PhotoItem | null | undefined): string | undefined {

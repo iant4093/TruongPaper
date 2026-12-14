@@ -47,6 +47,7 @@ fn marker_path(new_dir: &Path) -> PathBuf {
 /// fell through to the fresh-folder decision and could return the new
 /// folder with no rewrite owed, stranding stored paths at the old root
 /// while the next marker write overwrote the only resume record.
+#[derive(Debug)]
 enum MarkerRead {
     Absent,
     Present(PathBuf),
@@ -122,6 +123,24 @@ fn read_marker(new_dir: &Path) -> MarkerRead {
                     "migration marker is empty",
                 ));
             };
+            // New markers are JSON-encoded single-line strings (see
+            // `write_marker`), so a folder name containing a newline
+            // survives the round trip; a leading `"` that does not
+            // parse as a JSON string falls back to the legacy plain
+            // first-line spelling (back-compat with markers written
+            // before the encoding).
+            let decoded;
+            let line = if line.starts_with('"') {
+                match serde_json::from_str::<String>(line) {
+                    Ok(value) => {
+                        decoded = value;
+                        decoded.as_str()
+                    }
+                    Err(_) => line,
+                }
+            } else {
+                line
+            };
             let path = PathBuf::from(line);
             // Only absolute folder paths we wrote ourselves are meaningful
             // as a move source; anything else is present-but-corrupt, not
@@ -174,8 +193,14 @@ fn write_marker(new_dir: &Path, old_dir: &Path) -> std::io::Result<()> {
     // partial marker, and without the directory sync the rename itself can
     // vanish — either stranding stored paths at the old root with no marker
     // to resume the migration from.
+    // JSON-encoded single line: a folder name containing a newline (or
+    // other control chars) round-trips through `read_marker` instead
+    // of being truncated at the first line break. `read_marker` still
+    // accepts the legacy plain spelling.
+    let encoded = serde_json::to_string(&old_dir.display().to_string())
+        .unwrap_or_else(|_| format!("{:?}", old_dir.display().to_string()));
     let written = file
-        .write_all(format!("{}\n", old_dir.display()).as_bytes())
+        .write_all(format!("{encoded}\n").as_bytes())
         .and_then(|()| file.sync_all());
     drop(file);
     if let Err(err) = written {
@@ -762,9 +787,14 @@ fn symlink_target_variants(path: &Path) -> Vec<String> {
             let Some(candidate) = resolve_deepest(current) else {
                 continue;
             };
+            // Canonical/physical spelling BEFORE the raw candidate: the
+            // raw candidate can still carry `..` segments (a relative
+            // link target joined onto its parent), and consumers take
+            // the first variant that rewrites — a raw `..` spelling
+            // must never win over its canonical form.
             for variant in [
-                candidate.to_string_lossy().into_owned(),
                 canonical_dir_string(&candidate),
+                candidate.to_string_lossy().into_owned(),
             ] {
                 if push(&mut out, variant.clone()) {
                     next.push(PathBuf::from(variant));
@@ -1724,8 +1754,23 @@ fn has_leftover_entries(old_dir: &Path, new_dir: &Path) -> bool {
     // while unmoved files still sat in a merged subtree. Symlinked dirs are
     // leaves here — the merge never recurses into them, so their relative path
     // existing in the new folder is the whole question.
-    let mut pending: Vec<PathBuf> = vec![old_dir.to_path_buf()];
-    while let Some(dir) = pending.pop() {
+    //
+    // Bounded walk: a visited set over canonical directory spellings
+    // stops bind-mount cycles (spelled differently at each lap), a
+    // depth cap stops pathological nesting, and an entry budget stops
+    // a runaway tree — exceeding any bound fails closed (`true`, the
+    // marker is kept and the move retried) rather than looping forever
+    // or clearing the marker over an unexamined subtree.
+    const MAX_LEFTOVER_DEPTH: usize = 128;
+    const MAX_LEFTOVER_SCAN_ENTRIES: usize = 1_000_000;
+    let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    visited.insert(canonical_or_lexical_path(old_dir));
+    let mut scanned = 0usize;
+    let mut pending: Vec<(PathBuf, usize)> = vec![(old_dir.to_path_buf(), 0)];
+    while let Some((dir, depth)) = pending.pop() {
+        if depth > MAX_LEFTOVER_DEPTH {
+            return true;
+        }
         // Fail closed: a directory that cannot be read may hold leftovers
         // unseen, so it counts as leftover (the marker is kept and the
         // move retried) instead of silently clearing the marker. A *missing*
@@ -1738,6 +1783,10 @@ fn has_leftover_entries(old_dir: &Path, new_dir: &Path) -> bool {
             Err(_) => return true,
         };
         for entry in entries {
+            scanned += 1;
+            if scanned > MAX_LEFTOVER_SCAN_ENTRIES {
+                return true;
+            }
             let Ok(entry) = entry else {
                 return true;
             };
@@ -1754,7 +1803,13 @@ fn has_leftover_entries(old_dir: &Path, new_dir: &Path) -> bool {
             // counting the old subtree's nested entries as leftovers
             // would retain the marker (and re-run the rewrite) forever.
             if is_real_dir(&path) && is_real_dir(&new_dir.join(&relative)) {
-                pending.push(path);
+                if depth + 1 > MAX_LEFTOVER_DEPTH {
+                    return true;
+                }
+                if !visited.insert(canonical_or_lexical_path(&path)) {
+                    continue;
+                }
+                pending.push((path, depth + 1));
             }
         }
     }
@@ -3219,18 +3274,25 @@ fn replace_link_with_target(
     target_is_dir: bool,
 ) -> std::io::Result<()> {
     if target_is_dir {
-        remove_link_at(link, target_is_dir)?;
+        // Tolerate an absent link: a failed first recreation leaves
+        // nothing at `link`, and the restore in `remap_one_link`
+        // re-enters here to recreate the original — a `NotFound` from
+        // the remove must not abort that restore before the create.
+        match remove_link_at(link, target_is_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
         return create_link_at(new_target, link, target_is_dir);
     }
     static REMAP_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let parent = link.parent().filter(|p| !p.as_os_str().is_empty());
-    let file_name = link
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "link".to_string());
     for _attempt in 0..16 {
+        // Short fixed component (never the full link filename): a
+        // near-NAME_MAX link name plus the pid/counter suffix would
+        // exceed the component limit and fail the swap outright.
         let tmp_name = format!(
-            ".{file_name}.truongpaper-remap-{}-{}",
+            ".truongpaper-remap-{}-{}",
             std::process::id(),
             REMAP_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
@@ -3397,9 +3459,20 @@ fn rename_entry_maybe_remap_link(
     // — never from the target's metadata, which describes the target
     // file, not the link type recreation must reproduce.
     let link_target: Option<(PathBuf, bool)> = match std::fs::symlink_metadata(from) {
-        Ok(meta) if meta.file_type().is_symlink() => std::fs::read_link(from)
-            .ok()
-            .map(|target| (target.clone(), link_is_dir_own(&meta, &target))),
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::read_link(from).ok().map(|target| {
+            // Dir-ness probe: a relative target resolves against the
+            // LINK's parent, never the process directory (the raw
+            // relative text probed the CWD and misread dir-ness).
+            let probe = if target.is_absolute() {
+                target.clone()
+            } else {
+                match from.parent() {
+                    Some(parent) => parent.join(&target),
+                    None => target.clone(),
+                }
+            };
+            (target.clone(), link_is_dir_own(&meta, &probe))
+        }),
         _ => None,
     };
     // A wholesale-renamed REAL directory carries descendant links the
@@ -4372,6 +4445,28 @@ mod tests {
             marker_path(&new).exists(),
             "unreadable marker preserved for retry"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn marker_round_trips_newline_in_old_path_and_reads_legacy_plain() {
+        let root = temp("marker-newline");
+        let new = root.join("Local");
+        std::fs::create_dir_all(&new).unwrap();
+        #[cfg(windows)]
+        let old = root.join("Roa\rming");
+        #[cfg(not(windows))]
+        let old = root.join("Roa\nming");
+        write_marker(&new, &old).unwrap();
+        assert_eq!(read_marker(&new), MarkerRead::Present(old.clone()));
+        // Legacy plain first-line markers still read.
+        std::fs::write(marker_path(&new), format!("{}\n", old.display())).unwrap();
+        // (The plain spelling of a newline-bearing path truncates at
+        // the line break by construction; assert only the clean-path
+        // legacy round trip.)
+        let clean = root.join("CleanOld");
+        std::fs::write(marker_path(&new), format!("{}\n", clean.display())).unwrap();
+        assert_eq!(read_marker(&new), MarkerRead::Present(clean));
         let _ = std::fs::remove_dir_all(&root);
     }
 

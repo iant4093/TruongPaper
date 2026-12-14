@@ -17,6 +17,7 @@ use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_BINARY, REG_DWORD,
     REG_VALUE_TYPE, RRF_NOEXPAND, RRF_RT_ANY,
 };
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 
 /// Serializes the whole snapshot/write/rollback sequence: concurrent callers
 /// must not interleave (one caller's rollback could restore over another
@@ -25,7 +26,7 @@ static SET_ACCENT_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, GetWindowThreadProcessId, SendMessageTimeoutW, GWL_EXSTYLE, GWL_STYLE,
-    HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_GETTEXT, WM_SETTINGCHANGE,
 };
 
 const ACCENT_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent");
@@ -281,6 +282,17 @@ struct BroadcastWindow {
     exstyle: u32,
 }
 
+/// Per-read timeout for an own-process title read (round-51): the
+/// broadcast enumeration reads every top-level window's title, and a
+/// plain `GetWindowTextW` on one of *our own* windows sends
+/// `WM_GETTEXT` to a thread of this process — if that thread is itself
+/// blocked waiting on this broadcast (e.g. waiting for the accent
+/// lock this caller holds), the unbounded read deadlocks the two
+/// threads of the same process against each other. The
+/// `SendMessageTimeoutW` leg below bounds each such read instead; a
+/// timeout falls back to the empty-title hash.
+const TITLE_READ_TIMEOUT_MS: u32 = 50;
+
 /// Hashes `hwnd`'s title text (round-46 dedupe discriminator): reads
 /// a bounded prefix of the title (the reported length clamped to the
 /// buffer, mirroring the class-name read) and FNV-1a hashes its
@@ -288,15 +300,64 @@ struct BroadcastWindow {
 /// hashes to the hash of an empty input — indistinguishable from a
 /// genuinely empty title, which is fine: the other key fields (and
 /// the rect) still discriminate.
-fn window_title_hash(hwnd: HWND) -> u64 {
-    // SAFETY: read-only length query on `hwnd`; a negative return is
-    // an error (length 0).
-    let reported = (unsafe { GetWindowTextLengthW(hwnd) }.max(0) as usize).min(512);
+///
+/// Own-process windows on another thread (round-51, `pid`/`tid` from
+/// the enumeration at the call site) are read via `WM_GETTEXT` through
+/// `SendMessageTimeoutW` with [`TITLE_READ_TIMEOUT_MS`] instead of the
+/// plain `GetWindowTextW` pair, so a blocked UI thread cannot deadlock
+/// the enumeration (see the constant's note); a timed-out read hashes
+/// as empty. A window on the calling thread itself keeps the plain
+/// read — same-thread `SendMessageTimeoutW` would dispatch directly
+/// anyway (the timeout never applies), and the plain read is the same
+/// direct call with no inter-thread send to bound.
+fn window_title_hash(hwnd: HWND, pid: u32, tid: u32) -> u64 {
     let mut buf = [0u16; 512];
-    // SAFETY: `buf` is a writable UTF-16 buffer of its length.
-    let copied = (unsafe { GetWindowTextW(hwnd, &mut buf) }.max(0) as usize)
-        .min(reported)
-        .min(buf.len());
+    // SAFETY: `pid`/`tid` are obtained by the caller from
+    // `GetWindowThreadProcessId` on `hwnd` just before this call; the
+    // own-process comparison is read-only.
+    let own_pid = unsafe { GetCurrentProcessId() };
+    // SAFETY: read-only own-thread query.
+    let own_tid = unsafe { GetCurrentThreadId() };
+    let copied = if pid == own_pid && tid != own_tid {
+        let mut result: usize = 0;
+        // SAFETY: static `WM_GETTEXT` shape — `buf` outlives the call,
+        // `wParam` is its full capacity (including the terminating
+        // NUL), `lParam` its writable buffer; `SMTO_ABORTIFHUNG` plus
+        // the timeout bounds a thread that never processes the message.
+        // `SetLastError(ERROR_SUCCESS)` precedes the call (mirroring
+        // `send_setting_change`) so a zero return is this call's result.
+        let ret = unsafe {
+            SetLastError(ERROR_SUCCESS);
+            SendMessageTimeoutW(
+                hwnd,
+                WM_GETTEXT,
+                WPARAM(buf.len()),
+                LPARAM(buf.as_mut_ptr() as isize),
+                SMTO_ABORTIFHUNG,
+                TITLE_READ_TIMEOUT_MS,
+                Some(&mut result as *mut usize),
+            )
+        };
+        if ret.0 == 0 {
+            // Timed out / hung / failed: hash as an empty title (the
+            // other key fields still discriminate; a later enumeration
+            // that reads the title successfully merely risks one
+            // duplicate idempotent broadcast, as for any title change).
+            0
+        } else {
+            // `WM_GETTEXT` returns the copied character count excluding
+            // the terminating NUL.
+            (ret.0.max(0) as usize).min(buf.len())
+        }
+    } else {
+        // SAFETY: read-only length query on `hwnd`; a negative return is
+        // an error (length 0).
+        let reported = (unsafe { GetWindowTextLengthW(hwnd) }.max(0) as usize).min(512);
+        // SAFETY: `buf` is a writable UTF-16 buffer of its length.
+        (unsafe { GetWindowTextW(hwnd, &mut buf) }.max(0) as usize)
+            .min(reported)
+            .min(buf.len())
+    };
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &unit in &buf[..copied] {
         hash ^= u64::from(unit);
@@ -321,7 +382,7 @@ impl BroadcastWindow {
         // SAFETY: `class_buf` is a writable UTF-16 buffer of its length.
         let len =
             (unsafe { GetClassNameW(hwnd, &mut class_buf) }.max(0) as usize).min(class_buf.len());
-        let title_hash = window_title_hash(hwnd);
+        let title_hash = window_title_hash(hwnd, pid, tid);
         let mut rect = RECT::default();
         // SAFETY: `rect` outlives the call and is sized for it; a
         // failed query leaves the zero rect.

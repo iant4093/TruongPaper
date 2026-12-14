@@ -1796,32 +1796,49 @@ describe('round-50 #92 top-button drawer content identity', () => {
     const monitorId = state.selectedMonitorId ?? state.monitors[0]?.monitorId;
     expect(monitorId).toBeTruthy();
     const originalSource = state.monitors.find((m) => m.monitorId === monitorId)?.activeSource;
-    await act(async () => {
-      await useAppStore.getState().applyMonitorSource(monitorId!, { kind: 'workshop', wallpaperId: currentId });
-    });
-    expect(useAppStore.getState().monitors.find((m) => m.monitorId === monitorId)?.activeWallpaperId).toBe(currentId);
-    expect(screen.queryByRole('complementary', { name: 'Wallpaper details' })).toBeNull();
-    const currentTitle = neon.title;
-    const otherTitle = state.wallpapers.find((w) => w.wallpaperId !== currentId && w.title && w.type !== 'photo')?.title;
-    const topButton = screen.getByRole('button', { name: /^Current wallpaper$/ });
-    await act(async () => { fireEvent.click(topButton); });
-    const drawer = await screen.findByRole('complementary', { name: 'Wallpaper details' });
-    const slot = drawer.closest('.inspector-slot')!;
-    expect(slot.getAttribute('aria-hidden')).toBe('false');
-    const withinDrawer = within(drawer);
-    // Content identity: the CURRENT wallpaper's title heading is the
-    // drawer's h3, and a different wallpaper's title is absent.
-    expect(withinDrawer.getByRole('heading', { level: 3, name: currentTitle! })).toBeTruthy();
-    if (otherTitle && otherTitle !== currentTitle) {
-      expect(withinDrawer.queryByRole('heading', { level: 3, name: otherTitle })).toBeNull();
+    // Round-51 #92: the backend restore lives in a FINALLY (with a
+    // post-finally verify below) — an assertion failure above must never
+    // strand the mutated NEON source in the SHARED mock backend for the
+    // later Tray legs that read the default photo source as control.
+    try {
+      await act(async () => {
+        await useAppStore.getState().applyMonitorSource(monitorId!, { kind: 'workshop', wallpaperId: currentId });
+      });
+      expect(useAppStore.getState().monitors.find((m) => m.monitorId === monitorId)?.activeWallpaperId).toBe(currentId);
+      expect(screen.queryByRole('complementary', { name: 'Wallpaper details' })).toBeNull();
+      const currentTitle = neon.title;
+      const otherTitle = state.wallpapers.find((w) => w.wallpaperId !== currentId && w.title && w.type !== 'photo')?.title;
+      // Setup-fail-loud (round-51 #92): the other-title absence assert
+      // below is vacuous if the seed provides no second titled wallpaper.
+      expect(otherTitle, 'setup must provide a different titled wallpaper').toBeTruthy();
+      expect(otherTitle).not.toBe(currentTitle);
+      const topButton = screen.getByRole('button', { name: /^Current wallpaper$/ });
+      await act(async () => { fireEvent.click(topButton); });
+      const drawer = await screen.findByRole('complementary', { name: 'Wallpaper details' });
+      const slot = drawer.closest('.inspector-slot')!;
+      expect(slot.getAttribute('aria-hidden')).toBe('false');
+      const withinDrawer = within(drawer);
+      // Content identity: the CURRENT wallpaper's title heading is the
+      // drawer's h3, and a different wallpaper's title is absent.
+      expect(withinDrawer.getByRole('heading', { level: 3, name: currentTitle! })).toBeTruthy();
+      expect(withinDrawer.queryByRole('heading', { level: 3, name: otherTitle! })).toBeNull();
+      // The top button now offers to hide THIS drawer.
+      expect(screen.getByRole('button', { name: /^Hide details$/ })).toBeTruthy();
+    } finally {
+      // Restore the backend monitor source: the apply above mutated the
+      // SHARED mock backend, and later Tray legs in this file read the
+      // default photo source as their control.
+      if (originalSource) {
+        try {
+          await act(async () => { await useAppStore.getState().applyMonitorSource(monitorId!, originalSource); });
+        } catch { /* the verify below (or the original failure) reports it */ }
+      }
     }
-    // The top button now offers to hide THIS drawer.
-    expect(screen.getByRole('button', { name: /^Hide details$/ })).toBeTruthy();
-    // Restore the backend monitor source: the apply above mutated the
-    // SHARED mock backend, and later Tray legs in this file read the
-    // default photo source as their control.
+    // Verify the restore actually landed in the BACKEND (not just the
+    // store): a finally-restore that silently failed must fail this leg.
     if (originalSource) {
-      await act(async () => { await useAppStore.getState().applyMonitorSource(monitorId!, originalSource); });
+      const listed = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
+      expect(listed.find((m) => m.monitorId === monitorId)?.activeSource).toEqual(originalSource);
     }
   });
 });
@@ -1844,14 +1861,20 @@ describe('round-50 #96 TrayApp hostile wallpaperId/title', () => {
     });
     await act(async () => { useAppStore.setState({ monitors: hostile as never }); });
     await act(async () => {});
-    // No throw through render; tray controls survive in their degraded
-    // form (workshop source with no resolvable wallpaper -> Use photos).
-    expect(trayUi.getByRole('button', { name: /Next photo|Use photos/ })).toBeTruthy();
-    expect(tray.container.querySelector('.tray-wallpaper-title')?.textContent).not.toBe('Neon Rain City');
+    // No throw through render; tray controls survive in their EXACT
+    // degraded form (round-51 #92: no vacuous alternations — a workshop
+    // source with no resolvable wallpaper reads 'Use photos' exactly,
+    // never 'Next photo', and the title is the exact fallback).
+    expect(trayUi.getByRole('button', { name: 'Use photos' })).toBeTruthy();
+    expect(trayUi.queryByRole('button', { name: 'Next photo' })).toBeNull();
+    expect(trayUi.queryByRole('button', { name: 'Next in playlist' })).toBeNull();
+    expect(tray.container.querySelector('.tray-wallpaper-title')?.textContent).toBe('No wallpaper selected');
     // Heal: plain id back — the workshop title resolves again.
     await act(async () => { useAppStore.setState({ monitors: originalMonitors }); });
     await act(async () => {});
-    expect(trayUi.getByRole('button', { name: /Next|Use photos/ })).toBeTruthy();
+    // Exact healed form: the restored (photo) source offers 'Next photo'.
+    expect(trayUi.getByRole('button', { name: 'Next photo' })).toBeTruthy();
+    expect(trayUi.queryByRole('button', { name: 'Use photos' })).toBeNull();
   });
 
   it('throwing wallpaper TITLE on the current wallpaper: title degrades to No wallpaper selected (never a render throw over the tray); healing restores the verbatim title', async () => {
@@ -1874,9 +1897,48 @@ describe('round-50 #96 TrayApp hostile wallpaperId/title', () => {
     await act(async () => { useAppStore.setState({ wallpapers: hostileWallpapers as never, monitors: monitors as never }); });
     await act(async () => {});
     expect(tray.container.querySelector('.tray-wallpaper-title')?.textContent).toBe('No wallpaper selected');
-    expect(trayUi.getByRole('button', { name: /Next|Use photos/ })).toBeTruthy();
+    // Exact (round-51 #92): workshop source, unresolvable title — the
+    // rotation button is exactly 'Use photos', never a Next variant.
+    expect(trayUi.getByRole('button', { name: 'Use photos' })).toBeTruthy();
+    expect(trayUi.queryByRole('button', { name: 'Next photo' })).toBeNull();
+    expect(trayUi.queryByRole('button', { name: 'Next in playlist' })).toBeNull();
     await act(async () => { useAppStore.setState({ wallpapers: originalWallpapers, monitors: monitors as never }); });
     await act(async () => {});
     await vi.waitFor(() => expect(tray.container.querySelector('.tray-wallpaper-title')?.textContent).toBe('Neon Rain City'));
+    // Healed title, still the workshop source: exactly 'Use photos'.
+    expect(trayUi.getByRole('button', { name: 'Use photos' })).toBeTruthy();
+    expect(trayUi.queryByRole('button', { name: 'Next photo' })).toBeNull();
   });
+});
+
+describe('round-51 #95 HOTKEY_SHIFT windows branch', () => {
+  it('round-51 #95: HOTKEY_SHIFT windows branch — a FRESH SettingsView module imported under Win32 bakes Shift+ into both hotkey placeholders and the example text', async () => {
+    // The module-level `HOTKEY_SHIFT = /Win/.test(navigator.platform)`
+    // is captured at import time, so this needs a fresh module registry
+    // with the platform installed BEFORE the dynamic import (the already
+    // imported static SettingsView in this file captured the jsdom
+    // platform). Platform + modules are restored in the finally; later
+    // legs use the static imports above, which resetModules does not
+    // unload.
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'Win32' });
+    try {
+      vi.resetModules();
+      const fresh = await import('../src/components/views/SettingsView');
+      // The fresh registry has its OWN store instance (still loading):
+      // load it through the (window-level) mock IPC so the settings gate
+      // opens and the hotkey section renders.
+      const freshStore = await import('../src/store/useAppStore');
+      await act(async () => { await freshStore.useAppStore.getState().refreshAll(); });
+      await act(async () => { render(<fresh.SettingsView />); });
+      await screen.findByPlaceholderText('CmdOrCtrl+Alt+Shift+Right');
+      expect(screen.getByPlaceholderText('CmdOrCtrl+Alt+Shift+P')).toBeTruthy();
+      expect(screen.queryByPlaceholderText('CmdOrCtrl+Alt+Right')).toBeNull();
+      expect(screen.queryByPlaceholderText('CmdOrCtrl+Alt+P')).toBeNull();
+      expect(screen.getByText(/For example CmdOrCtrl\+Alt\+Shift\+Right\. Leave empty to turn off\./)).toBeTruthy();
+    } finally {
+      delete (navigator as unknown as Record<string, unknown>).platform;
+      cleanup();
+    }
+  });
+
 });

@@ -78,6 +78,24 @@ const currentDownloadState = (workshopId: string): string | undefined => {
   } catch { return undefined; }
 };
 
+/** Guarded inspected-workshop id snapshot for settle-time reads: a throwing
+ *  getState, a null/non-object inspected entry, or a throwing/non-string
+ *  workshopId getter reads as null (no preview) instead of throwing through
+ *  a probe/cancel/start/apply settle. Each settle consults this ONE guarded
+ *  snapshot helper rather than re-reading the raw store slot field. */
+const inspectedWorkshopIdOf = (state: unknown): string | null => {
+  try {
+    const inspected: unknown = (state as { inspectedWorkshop?: unknown } | null | undefined)?.inspectedWorkshop;
+    if (!inspected || typeof inspected !== 'object') return null;
+    const id: unknown = (inspected as { workshopId?: unknown }).workshopId;
+    return typeof id === 'string' && id ? id : null;
+  } catch { return null; }
+};
+const currentInspectedWorkshopId = (): string | null =>
+  safeReadField(() => inspectedWorkshopIdOf(useAppStore.getState()), null);
+const isCurrentInspectedWorkshop = (workshopId: string): boolean =>
+  currentInspectedWorkshopId() === workshopId;
+
 /** Guarded error text: the store's errorMessage reads `.message` /
  *  String(err) unguarded, so a hostile error value (throwing getter or
  *  toString) must be contained here before it can escape a catch. */
@@ -693,7 +711,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
       try {
         const result = await invoke<Record<string, GuestAvailability>>('steam_guest_availability', { workshopIds: [workshopId] });
         if (isCurrentAttempt(workshopId, 'probe', probeToken)
-          && useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
+          && isCurrentInspectedWorkshop(workshopId)) {
           useAppStore.setState((state) => { const status = result[workshopId]; return { guestAvailability: { ...guestAvailabilityOf(state), ...(status ? { [workshopId]: status } : {}) } }; });
           const latest = latestProbeByWorkshop.get(workshopId);
           if (latest?.token === probeToken) latest.settled = true;
@@ -707,7 +725,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
           useAppStore.setState((state) => { const status = result[workshopId]; return { guestAvailability: { ...guestAvailabilityOf(state), ...(status ? { [workshopId]: status } : {}) } }; });
           const latest = latestProbeByWorkshop.get(workshopId);
           if (latest?.token === probeToken) latest.settled = true;
-        } else if (useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
+        } else if (isCurrentInspectedWorkshop(workshopId)) {
           // Superseded by a recheck of the SAME item (close/reopen): its
           // answer may update the displayed stale status ONLY while the
           // latest probe is still unsettled (so the button reads
@@ -728,7 +746,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
         // A current probe's failure also restores the stale it retained at
         // probe start, discarding any superseded probe's displayed update.
         if (isCurrentAttempt(workshopId, 'probe', probeToken)
-          && useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
+          && isCurrentInspectedWorkshop(workshopId)) {
           setStaleGuestEntry(workshopId, retainedStale?.status ?? null);
           // Publish the retained status to the store NOW, on settle-fail,
           // keyed by the workshop id captured at probe start — not only as
@@ -760,7 +778,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
         const remaining = (probeInFlightCounts.get(workshopId) ?? 1) - 1;
         if (remaining > 0) probeInFlightCounts.set(workshopId, remaining); else probeInFlightCounts.delete(workshopId);
         if (isCurrentAttempt(workshopId, 'probe', probeToken)
-          && useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) setGuestRefreshing(false);
+          && isCurrentInspectedWorkshop(workshopId)) setGuestRefreshing(false);
       });
     return () => {
       const entry = attemptsFor(workshopId);
@@ -822,8 +840,13 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   })();
   const externalAttemptSource: WorkshopDownloadSource =
     (guardedPreviewId ? startingById.get(guardedPreviewId) : undefined)
-    ?? (guardedPreviewId ? lastStartSourceByWorkshop.get(guardedPreviewId) : undefined)
+    // Store record BEFORE this modal's last-start record: the store's
+    // per-id source is rewritten by EVERY download call (including a
+    // later external start with a different source), so it outranks the
+    // modal's remembered last start, which an external attempt may have
+    // superseded.
     ?? (guardedPreviewId ? storeDownloadSourceFor(guardedPreviewId, storeDownloadSources) : null)
+    ?? (guardedPreviewId ? lastStartSourceByWorkshop.get(guardedPreviewId) : undefined)
     ?? entrySource
     ?? 'steam';
   const startingForPreview: WorkshopDownloadSource | null = guardedPreviewId
@@ -843,7 +866,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     // A settle from a superseded preview/attempt must not clear the current
     // preview's Cancelling state or toast over it.
     const stillCurrent = () => isCurrentAttempt(cancellingFor, 'cancel', attempt)
-      && useAppStore.getState().inspectedWorkshop?.workshopId === cancellingFor;
+      && isCurrentInspectedWorkshop(cancellingFor);
     setCancellingEntry(cancellingFor, true);
     // Mark the shared registry too: the Library/Workshop download cards
     // must show Cancelling… (and disable their duplicate cancel) for a
@@ -904,11 +927,15 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     downloadHadFocusRef.current = hadFocus;
     const startedFor = guardedPreviewId;
     const startToken = nextAttemptToken(startedFor, 'start');
+    // Cancel token as of THIS start: a cancel minted during the start
+    // flight owns the Cancelling mark — the finally below must not clear
+    // a mark whose flight began after this start did.
+    const cancelTokenAtStart = attemptsFor(startedFor).cancel;
     downloadFocusOriginRef.current = { workshopId: startedFor, token: startToken, el: sourceEl ?? null, source };
     // Token-checked like apply/cancel: a superseded start must not open the
     // auth modal (or speak) for a newer attempt/preview.
     const stillCurrent = () => isCurrentAttempt(startedFor, 'start', startToken)
-      && useAppStore.getState().inspectedWorkshop?.workshopId === startedFor;
+      && isCurrentInspectedWorkshop(startedFor);
     setStartingEntry(startedFor, source);
     lastStartSourceByWorkshop.set(startedFor, source);
     // Also mark the shared retrying registry, so the Library/Workshop
@@ -958,9 +985,15 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
       // newer attempt's Starting/Cancelling marks.
       if (attemptsFor(startedFor).start <= startToken) {
         setStartingEntry(startedFor, null);
-        setCancellingEntry(startedFor, false);
         clearDownloadRetrying(startedFor);
-        clearDownloadCancelling(startedFor);
+        // Cancelling clears only when no cancel was minted during this
+        // start: a cancel begun mid-start owns its mark (its own
+        // not-found/rejection/transition settle clears it), and clearing
+        // it here would re-enable Cancel under a live cancel flight.
+        if (attemptsFor(startedFor).cancel <= cancelTokenAtStart) {
+          setCancellingEntry(startedFor, false);
+          clearDownloadCancelling(startedFor);
+        }
       }
       if (stillCurrent()) {
         refocusAfterModalSettle(hadFocus, () => isCurrentAttempt(startedFor, 'start', startToken) && stillCurrent(), sourceEl, source);
@@ -1004,7 +1037,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
       // refocus must not steal focus for the newer attempt/preview.
       if (stillCurrent && !stillCurrent()) return;
       const dialog = dialogRef.current;
-      if (!dialog?.isConnected || !useAppStore.getState().inspectedWorkshop) return;
+      if (!dialog?.isConnected || currentInspectedWorkshopId() === null) return;
       if (document.activeElement !== document.body) return;
       // Prefer the ORIGINATING button that failed (the Steam button when the
       // Steam start failed, GG only when GG was the one pressed): the old
@@ -1054,7 +1087,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     const originForPreview = origin && previewWorkshopId && origin.workshopId === previewWorkshopId ? origin : null;
     const originStillCurrent = (): boolean => !!originForPreview
       && isCurrentAttempt(originForPreview.workshopId, 'start', originForPreview.token)
-      && useAppStore.getState().inspectedWorkshop?.workshopId === originForPreview.workshopId;
+      && isCurrentInspectedWorkshop(originForPreview.workshopId);
     if (prev !== 'downloading' && progressState === 'downloading') {
       const hadStartingFocus = cancelHadFocusRef.current || downloadHadFocusRef.current;
       downloadHadFocusRef.current = false;
@@ -1063,7 +1096,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
         requestAnimationFrame(() => {
           if (handoffSeq !== settleRefocusSeqRef.current) return;
           if (originForPreview && !originStillCurrent()) return;
-          if (previewWorkshopId && useAppStore.getState().inspectedWorkshop?.workshopId !== previewWorkshopId) return;
+          if (previewWorkshopId && !isCurrentInspectedWorkshop(previewWorkshopId)) return;
           if (document.activeElement === document.body) {
             // A disabled (cancel-in-flight) Cancel button's focus() is a
             // no-op that would strand focus on <body> and supersede the
@@ -1145,10 +1178,17 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   const monitorId = (() => {
     const selectedRaw: unknown = selectedMonitorId;
     if (typeof selectedRaw === 'string' && selectedRaw) return selectedRaw;
+    // First-LIVE-monitor walk: monitors[0] alone sinks the fallback when
+    // the first entry is null/foreign or its monitorId read throws/empties
+    // while a later display is live — walk per-entry guarded and take the
+    // first usable string id instead.
     try {
-      const first: unknown = Array.isArray(monitors) ? monitors[0] : undefined;
-      const firstId: unknown = safeReadField(() => (first as { monitorId?: unknown } | null)?.monitorId, undefined);
-      return typeof firstId === 'string' && firstId ? firstId : undefined;
+      if (!Array.isArray(monitors)) return undefined;
+      for (const m of monitors) {
+        const mid: unknown = safeReadField(() => (m as { monitorId?: unknown } | null)?.monitorId, undefined);
+        if (typeof mid === 'string' && mid) return mid;
+      }
+      return undefined;
     } catch { return undefined; }
   })();
   // Installed landing after a downloading→finished handoff: the Download
@@ -1362,7 +1402,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
                         void (async () => {
                           if (isApplicationWallpaperType(installedType) && !await ensureApplicationTrusted(installed)) {
                             if (isCurrentAttempt(applyingFor, 'apply', attempt)
-                              && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) {
+                              && isCurrentInspectedWorkshop(applyingFor)) {
                               toast.info(`“${installedTitle}” was not run — it needs your trust first.`);
                             }
                             return;
@@ -1371,7 +1411,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
                           // attempt (or a different preview now open) owns the
                           // screen, and this stale attempt must not select/apply.
                           if (!isCurrentAttempt(applyingFor, 'apply', attempt)
-                            || useAppStore.getState().inspectedWorkshop?.workshopId !== applyingFor) return;
+                            || !isCurrentInspectedWorkshop(applyingFor)) return;
                           // Revalidate the target after the trust await: the monitor list
                           // or selection may have changed while the prompt was up. Fall
                           // back to the current selection, then the first display.
@@ -1400,8 +1440,14 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
                           // Guarded selectedMonitorId read (its getter may
                           // throw on a foreign state): snapshot once.
                           const freshSelected: unknown = safeReadField(() => fresh.selectedMonitorId, undefined);
-                          const validMonitorId = typeof monitorId === 'string' && monitorId && liveSet.has(monitorId) ? monitorId
-                            : typeof freshSelected === 'string' && freshSelected && liveSet.has(freshSelected) ? freshSelected
+                          // Fresh selection FIRST: the render-captured
+                          // `monitorId` predates the trust await, during
+                          // which the selected display may have changed —
+                          // applying to the stale capture would land on a
+                          // display the user no longer has selected. The
+                          // capture remains only as the next fallback.
+                          const validMonitorId = typeof freshSelected === 'string' && freshSelected && liveSet.has(freshSelected) ? freshSelected
+                            : typeof monitorId === 'string' && monitorId && liveSet.has(monitorId) ? monitorId
                               : liveMonitorIds[0];
                           if (!validMonitorId) { toast.error(new Error('No display is available.'), 'Could not set the wallpaper'); return; }
                           // Install guard: a sparse installed entry with no
@@ -1409,7 +1455,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
                           // bogus (undefined/non-string) id.
                           if (typeof installedWallpaperId !== 'string' || !installedWallpaperId) {
                             if (isCurrentAttempt(applyingFor, 'apply', attempt)
-                              && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) {
+                              && isCurrentInspectedWorkshop(applyingFor)) {
                               toast.error(new Error('That wallpaper is no longer available.'), 'Could not set the wallpaper');
                             }
                             return;
@@ -1421,12 +1467,12 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
                           // the same workshop reopened under a new episode must
                           // not be closed by this attempt's late settle.
                           if (isCurrentAttempt(applyingFor, 'apply', attempt)
-                            && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) closeWorkshopPreview();
+                            && isCurrentInspectedWorkshop(applyingFor)) closeWorkshopPreview();
                         })()
                           // Guarded by attempt token like cancel/download: a
                           // superseded attempt settling late (remount, newer
                           // preview) must not toast over the current one.
-                          .catch((err) => { if (isCurrentAttempt(applyingFor, 'apply', attempt) && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) toast.error(err, 'Could not set the wallpaper'); })
+                          .catch((err) => { if (isCurrentAttempt(applyingFor, 'apply', attempt) && isCurrentInspectedWorkshop(applyingFor)) toast.error(err, 'Could not set the wallpaper'); })
                           // Only the attempt that owns the busy state clears it:
                           // a superseded attempt settling late must not unbusy
                           // a newer attempt still in flight.
@@ -1437,8 +1483,8 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
                             // disable dropped it to <body>. A successful apply
                             // closed the preview, so this is a no-op then.
                             if (isCurrentAttempt(applyingFor, 'apply', attempt)
-                              && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) refocusAfterModalSettle(hadFocus, () => isCurrentAttempt(applyingFor, 'apply', attempt)
-                              && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor, applyBtnEl);
+                              && isCurrentInspectedWorkshop(applyingFor)) refocusAfterModalSettle(hadFocus, () => isCurrentAttempt(applyingFor, 'apply', attempt)
+                              && isCurrentInspectedWorkshop(applyingFor), applyBtnEl);
                           });
                       }}
                     >

@@ -327,6 +327,15 @@ export const DetailsDrawer: React.FC<{
       return typeof v === 'string' ? v : '';
     } catch { return ''; }
   })();
+  // Single guarded playlistId snapshot (round-51): read ONCE per render —
+  // selectionKey, the apply source, and the PlaylistDetails key below all
+  // reuse it instead of re-reading a throwing/per-read-varying getter.
+  const playlistIdSnapshot: string | undefined = ((): string | undefined => {
+    try {
+      const v: unknown = playlist?.playlistId;
+      return typeof v === 'string' ? v : undefined;
+    } catch { return undefined; }
+  })();
   const monitor = useAppStore(useShallow((s) => {
     try {
       const list = Array.isArray(s.monitors) ? s.monitors : [];
@@ -396,7 +405,10 @@ export const DetailsDrawer: React.FC<{
       // taken at filter time.
       if (cached && cached.wid === wid && cached.source === value && cached.length === value.length
         && Array.isArray(cached.fingerprint) && cached.fingerprint.length === value.length
-        && value.every((el, i) => el === cached.fingerprint[i])) return cached.result;
+        // Object.is (round-51): a NaN element compares equal to itself, so
+        // a NaN-carrying array keeps a STABLE fingerprint hit instead of
+        // refiltering (and changing identity) on every selector call.
+        && value.every((el, i) => Object.is(el, cached.fingerprint[i]))) return cached.result;
       const filtered = value.filter((el): el is string => typeof el === 'string');
       diagnosticsCacheRef.current = { wid, source: value, length: value.length, fingerprint: [...value], result: filtered };
       return filtered;
@@ -429,7 +441,7 @@ export const DetailsDrawer: React.FC<{
   // Settle is keyed to the wallpaper/source/monitor captured at apply
   // start: if the selection changed mid-flight, the settle must not drop
   // focus on the NEW selection's button.
-  const selectionKey = photoSource ? '__photo__' : playlist ? `playlist:${playlist.playlistId}` : selectedWallpaperId;
+  const selectionKey = photoSource ? '__photo__' : playlist ? `playlist:${playlistIdSnapshot}` : selectedWallpaperId;
   // Whether this selection is CURRENT on the selected display. Computed here
   // (before the apply-settle effect below) so the effect can depend on it: an
   // EXTERNAL apply (another surface) flips this while Apply is focused,
@@ -437,7 +449,7 @@ export const DetailsDrawer: React.FC<{
   const current = ((): boolean => {
     try {
       if (photoSource) return monitor.sourceKind === 'photo_api';
-      if (playlist) return trimmedIdEquals(monitor.sourcePlaylistId, playlist.playlistId);
+      if (playlist) return trimmedIdEquals(monitor.sourcePlaylistId, playlistIdSnapshot);
       return monitor.sourceKind === 'workshop' && trimmedIdEquals(monitor.sourceWallpaperId, selectedWallpaperId);
     } catch { return false; }
   })();
@@ -924,7 +936,7 @@ export const DetailsDrawer: React.FC<{
     } catch { return undefined; }
   })();
   const source: WallpaperSource = photoSource ? { kind: 'photo_api' }
-    : playlist ? { kind: 'playlist', playlistId: playlist.playlistId } : { kind: 'workshop', wallpaperId: selectedWallpaperId };
+    : playlist ? { kind: 'playlist', playlistId: playlistIdSnapshot as string } : { kind: 'workshop', wallpaperId: selectedWallpaperId };
   const apply = async () => {
     // Shared removing registry (WallpaperCard parity): a removal in
     // flight from ANY surface (card, another drawer instance) refuses
@@ -1177,7 +1189,7 @@ export const DetailsDrawer: React.FC<{
           <PhotoSourceSettings onMore={() => onNavigate('photos')} />
         </div>
       ) : playlist ? (
-        <PlaylistDetails key={playlist.playlistId} playlist={playlist} onClose={onClose} onMore={() => onNavigate('playlists')} onPlaylistDeleted={onPlaylistDeleted} active={active} />
+        <PlaylistDetails key={playlistIdSnapshot} playlist={playlist} onClose={onClose} onMore={() => onNavigate('playlists')} onPlaylistDeleted={onPlaylistDeleted} active={active} />
       ) : selected && (
         <>
           <div className="inspector-preview"><Thumb src={selectedPreviewSrc} alt={title} height={150} /></div>

@@ -962,6 +962,30 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
     Ok((applied, materialized_sources))
 }
 
+/// Stored wallpaper ids whose pending customizations are ready to apply
+/// in the next [`apply_pending_wallpaper_customizations_with_sources`]
+/// pass (their pending id resolves to an existing row), sorted and
+/// deduped. Callers that mutate live wallpapers from that pass (the
+/// library listing's reapply) lock these wallpapers' write targets
+/// first, so the reapply cannot land underneath an in-flight apply's
+/// stale snapshot or between a property write's DB commit and its
+/// forward.
+pub(crate) fn pending_ready_wallpaper_ids(conn: &Connection) -> Result<Vec<String>, String> {
+    let pending = load_pending_wallpaper_customizations(conn)?;
+    if pending.wallpapers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let existing = existing_wallpaper_spellings(conn)?;
+    let mut ids: Vec<String> = pending
+        .wallpapers
+        .keys()
+        .filter_map(|id| existing.get(&db::wallpaper_id_canonical_key(id)).cloned())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
 /// Monitor sources materialized by sync/import paths that run without an
 /// `AppHandle` (conn-only upserts): queued here and live-applied by the next
 /// listing/import completion that has one
@@ -1335,6 +1359,10 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
             .filter(|id| !id.is_empty()),
     );
     backup.photo_favorites = photo_favorites.into_iter().collect();
+    // One grouped scan for the whole export (see
+    // `grouped_presets_by_key`): per-row `list_presets` rescanned the
+    // presets table once per wallpaper.
+    let presets_by_key = grouped_presets_by_key(conn)?;
     for row in &rows {
         let id = row.wallpaper_id.clone();
         backup.library_index.push(LibraryIndexEntry {
@@ -1357,7 +1385,10 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
         if adjustments != UniversalAdjustments::default() {
             backup.wallpaper_adjustments.insert(id.clone(), adjustments);
         }
-        let presets = list_presets(conn, &id)?;
+        let presets = presets_by_key
+            .get(&db::wallpaper_id_canonical_key(&id))
+            .cloned()
+            .unwrap_or_default();
         if !presets.is_empty() {
             backup.wallpaper_presets.insert(id, presets);
         }
@@ -1542,20 +1573,60 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
     Ok(backup)
 }
 
-pub(crate) fn list_presets(
+/// One preset row salvaged into wire shape (see the per-field salvage
+/// note in [`grouped_presets_by_key`]).
+fn preset_from_row(
+    preset_id: String,
+    resolved_id: &str,
+    warn_wallpaper_id: &str,
+    name: String,
+    props: &str,
+    adj: &str,
+) -> WallpaperPreset {
+    // Tolerant per-field salvage for the properties blob, like
+    // the wallpaper-level `user_properties` reader: a strict
+    // `from_str(...).unwrap_or_default()` emptied *every*
+    // property when one field was malformed/overflowing/deep,
+    // and the export (or the next preset write) then persisted
+    // that empty map. Salvage the readable fields and warn.
+    let properties = match serde_json::from_str::<Map<String, Value>>(props) {
+        Ok(props) => props,
+        Err(err) => {
+            tracing::warn!(
+                preset_id = %preset_id,
+                wallpaper_id = %warn_wallpaper_id,
+                "stored preset properties for {warn_wallpaper_id}/{preset_id} \
+                 do not parse ({err}); salvaging per-field"
+            );
+            match crate::models::tolerant_json_value(props) {
+                Some(Value::Object(props)) => props,
+                _ => Map::new(),
+            }
+        }
+    };
+    WallpaperPreset {
+        preset_id,
+        wallpaper_id: resolved_id.to_string(),
+        name,
+        properties,
+        // `from_stored_json` already sanitizes; the explicit
+        // pass keeps the export guarantee obvious (a non-finite
+        // here would serialize as `null` and drop the preset
+        // entry on import).
+        adjustments: UniversalAdjustments::from_stored_json(adj, IpcFitMode::Fill).sanitized(),
+    }
+}
+
+/// Every preset in the table, grouped by canonical wallpaper key, from
+/// ONE scan of `wallpaper_presets`. Export and the all-presets listing
+/// used to call [`list_presets`] once per wallpaper, rescanning (and
+/// re-salvaging) the whole table per call under the DB lock; an export
+/// over N wallpapers paid N full scans. Grouping here pays one scan
+/// per export/load operation, and each group resolves its stored
+/// wallpaper spelling once.
+fn grouped_presets_by_key(
     conn: &Connection,
-    wallpaper_id: &str,
-) -> Result<Vec<WallpaperPreset>, String> {
-    // Resolve the stored wallpaper id trim/leading-zero like preset
-    // apply (`resolve_stored_wallpaper_id` via `require_wallpaper` in
-    // `db::apply_preset`): the input may name a padded or zero-padded
-    // twin of the stored row, and presets may themselves be stored
-    // under any equivalent spelling. An exact `WHERE wallpaper_id = ?1`
-    // missed every preset stored under a twin spelling.
-    let resolved_id = db::resolve_stored_wallpaper_id(conn, wallpaper_id)
-        .map_err(s)?
-        .unwrap_or_else(|| wallpaper_id.trim().to_string());
-    let resolved_key = db::wallpaper_id_canonical_key(&resolved_id);
+) -> Result<BTreeMap<String, Vec<WallpaperPreset>>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT preset_id, wallpaper_id, preset_name, user_properties_json, adjustments_json
@@ -1574,47 +1645,79 @@ pub(crate) fn list_presets(
         })
         .map_err(s)?
         .collect::<Result<Vec<_>, _>>()
+        .map_err(s)?;
+    drop(stmt);
+    // Group by canonical key (trim/leading-zero convergence), keeping
+    // the scan order (created_at, preset_id) inside each group.
+    let mut groups: BTreeMap<String, Vec<(String, String, String, String, String)>> =
+        BTreeMap::new();
+    for (preset_id, stored_id, name, props, adj) in rows {
+        let key = db::wallpaper_id_canonical_key(&stored_id);
+        groups
+            .entry(key)
+            .or_default()
+            .push((preset_id, stored_id, name, props, adj));
+    }
+    let mut out: BTreeMap<String, Vec<WallpaperPreset>> = BTreeMap::new();
+    for (key, group_rows) in groups {
+        // Resolve the stored wallpaper spelling once per group (the
+        // same trim/leading-zero resolution `list_presets` applied per
+        // call); fall back to the first stored preset spelling trimmed
+        // when no wallpaper row resolves.
+        let first_stored = group_rows[0].1.clone();
+        let resolved_id = db::resolve_stored_wallpaper_id(conn, &first_stored)
+            .map_err(s)?
+            .unwrap_or_else(|| first_stored.trim().to_string());
+        let presets = group_rows
+            .into_iter()
+            .map(|(preset_id, stored_id, name, props, adj)| {
+                preset_from_row(preset_id, &resolved_id, &stored_id, name, &props, &adj)
+            })
+            .collect();
+        out.insert(key, presets);
+    }
+    Ok(out)
+}
+
+pub(crate) fn list_presets(
+    conn: &Connection,
+    wallpaper_id: &str,
+) -> Result<Vec<WallpaperPreset>, String> {
+    // Resolve the stored wallpaper id trim/leading-zero like preset
+    // apply (`resolve_stored_wallpaper_id` via `require_wallpaper` in
+    // `db::apply_preset`): the input may name a padded or zero-padded
+    // twin of the stored row, and presets may themselves be stored
+    // under any equivalent spelling. An exact `WHERE wallpaper_id = ?1`
+    // missed every preset stored under a twin spelling. The grouped
+    // scan caches per operation for the multi-wallpaper callers; this
+    // single-wallpaper form keeps the one-scan behavior it had.
+    let resolved_id = db::resolve_stored_wallpaper_id(conn, wallpaper_id)
         .map_err(s)?
+        .unwrap_or_else(|| wallpaper_id.trim().to_string());
+    let resolved_key = db::wallpaper_id_canonical_key(&resolved_id);
+    let grouped = grouped_presets_by_key(conn)?;
+    Ok(grouped
         .into_iter()
-        .filter(|(_, stored_id, _, _, _)| db::wallpaper_id_canonical_key(stored_id) == resolved_key)
-        .map(|(preset_id, _, name, props, adj)| (preset_id, name, props, adj));
-    Ok(rows
-        .map(|(preset_id, name, props, adj)| {
-            // Tolerant per-field salvage for the properties blob, like
-            // the wallpaper-level `user_properties` reader: a strict
-            // `from_str(...).unwrap_or_default()` emptied *every*
-            // property when one field was malformed/overflowing/deep,
-            // and the export (or the next preset write) then persisted
-            // that empty map. Salvage the readable fields and warn.
-            let properties = match serde_json::from_str::<Map<String, Value>>(&props) {
-                Ok(props) => props,
-                Err(err) => {
-                    tracing::warn!(
-                        preset_id = %preset_id,
-                        wallpaper_id = %wallpaper_id,
-                        "stored preset properties for {wallpaper_id}/{preset_id} \
-                         do not parse ({err}); salvaging per-field"
-                    );
-                    match crate::models::tolerant_json_value(&props) {
-                        Some(Value::Object(props)) => props,
-                        _ => Map::new(),
-                    }
-                }
-            };
-            WallpaperPreset {
-                preset_id,
-                wallpaper_id: resolved_id.clone(),
-                name,
-                properties,
-                // `from_stored_json` already sanitizes; the explicit
-                // pass keeps the export guarantee obvious (a non-finite
-                // here would serialize as `null` and drop the preset
-                // entry on import).
-                adjustments: UniversalAdjustments::from_stored_json(&adj, IpcFitMode::Fill)
-                    .sanitized(),
+        .find_map(|(key, presets)| {
+            if key == resolved_key {
+                // Re-key each preset at the caller's resolved spelling:
+                // the group's resolution came from a stored preset
+                // spelling, which converges to the same row but may be
+                // spelled differently than this call's resolution.
+                Some(
+                    presets
+                        .into_iter()
+                        .map(|mut preset| {
+                            preset.wallpaper_id = resolved_id.clone();
+                            preset
+                        })
+                        .collect(),
+                )
+            } else {
+                None
             }
         })
-        .collect())
+        .unwrap_or_default())
 }
 
 /// Per-entry tolerant list parse: each array element is deserialized on its
@@ -3626,6 +3729,69 @@ fn vacuum_snapshot_candidates(dir: &Path, filename: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Ensures the shared temp snapshot directory is a real, owner-only
+/// (0700) directory: a pre-planted symlink, a non-directory, or a
+/// group/other-accessible directory (planted by another local user,
+/// or left at the old default mode by an earlier version and not
+/// ours to tighten) is refused so the caller falls through to the
+/// next snapshot candidate instead of writing through it.
+fn ensure_private_snapshot_dir(parent: &Path) -> Result<(), String> {
+    for _attempt in 0..2 {
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "snapshot temp dir {} is not a real directory",
+                        parent.display()
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    // Tighten a pre-existing directory to owner-only;
+                    // a directory we do not own refuses the chmod (or
+                    // stays accessible below) and is rejected.
+                    let _ =
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                    let mode = std::fs::metadata(parent)
+                        .map_err(|e| format!("{}: {e}", parent.display()))?
+                        .permissions()
+                        .mode();
+                    if mode & 0o077 != 0 {
+                        return Err(format!(
+                            "snapshot temp dir {} is not owner-only",
+                            parent.display()
+                        ));
+                    }
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt as _;
+                    builder.mode(0o700);
+                }
+                match builder.create(parent) {
+                    Ok(()) => return Ok(()),
+                    // Raced creation by a concurrent snapshot: loop
+                    // around and verify the winner's directory.
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => {
+                        return Err(format!("{}: {err}", parent.display()));
+                    }
+                }
+            }
+            Err(err) => return Err(format!("{}: {err}", parent.display())),
+        }
+    }
+    Err(format!(
+        "snapshot temp dir {} could not be verified",
+        parent.display()
+    ))
+}
+
 /// Snapshot of the live database next to it before an import rewrites it.
 fn backup_database(conn: &Connection, dir: &Path) -> Result<PathBuf, String> {
     // Unique suffix (pid + a process-wide counter): two imports in the same millisecond
@@ -3643,11 +3809,38 @@ fn backup_database(conn: &Connection, dir: &Path) -> Result<PathBuf, String> {
     // UTF-8 by construction (`vacuum_snapshot_candidates`), so the
     // lossy conversion here is the identity. (SQLite accepts a bound
     // parameter for `VACUUM INTO`.)
+    let temp_snapshot_dir = std::env::temp_dir().join("truongpaper-snapshots");
     let mut last_err: Option<String> = None;
     for target in vacuum_snapshot_candidates(dir, &filename) {
         if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if let Err(err) = std::fs::create_dir_all(parent) {
-                last_err = Some(format!("{}: {err}", parent.display()));
+            // The shared system-temp candidate must be an owner-only
+            // (0700) directory (see `ensure_private_snapshot_dir`);
+            // other candidates keep `create_dir_all`.
+            let ensure_result = if parent == temp_snapshot_dir.as_path() {
+                ensure_private_snapshot_dir(parent)
+            } else {
+                std::fs::create_dir_all(parent)
+                    .map_err(|err| format!("{}: {err}", parent.display()))
+            };
+            if let Err(err) = ensure_result {
+                last_err = Some(err);
+                continue;
+            }
+        }
+        // O_EXCL no-follow claim: `VACUUM INTO` binds the path as text
+        // and would write through a pre-planted symlink at the
+        // (predictable) snapshot name. Claiming an empty placeholder
+        // with `create_new` first refuses any pre-existing entry
+        // (symlink, file, …) and reserves the name; SQLite accepts an
+        // existing *empty* file as the VACUUM INTO target.
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(file) => drop(file),
+            Err(err) => {
+                last_err = Some(format!("{}: {err}", target.display()));
                 continue;
             }
         }
@@ -3778,38 +3971,22 @@ pub async fn wallpaper_list_presets(
 pub(crate) fn list_all_presets(
     conn: &Connection,
 ) -> Result<BTreeMap<String, Vec<WallpaperPreset>>, String> {
-    let mut stmt = conn
-        .prepare("SELECT DISTINCT wallpaper_id FROM wallpaper_presets ORDER BY wallpaper_id")
-        .map_err(s)?;
-    let ids = stmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(s)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(s)?;
+    // One grouped scan for the whole listing (see
+    // `grouped_presets_by_key`): one entry per canonical wallpaper,
+    // keyed by the RESOLVED wallpaper id (the same id every preset in
+    // the list carries — iterating every distinct stored spelling
+    // would repeat the same resolved list under each twin key, and
+    // keying by the first stored spelling mis-keyed the entry).
+    let grouped = grouped_presets_by_key(conn)?;
     let mut out = BTreeMap::new();
-    // One entry per canonical wallpaper, keyed by the RESOLVED
-    // wallpaper id (the same id every preset in the list carries —
-    // `list_presets` resolves canonical twins): iterating every
-    // distinct stored spelling would repeat the same resolved list
-    // under each twin key, and keying by the first stored spelling
-    // (alphabetical `ORDER BY` winner, often a padded/zero-padded
-    // twin) mis-keyed the entry the presets themselves name.
-    let mut seen_keys: BTreeSet<String> = BTreeSet::new();
-    for id in ids {
-        if !seen_keys.insert(db::wallpaper_id_canonical_key(&id)) {
-            continue;
-        }
-        let presets = list_presets(conn, &id)?;
+    for (_key, presets) in grouped {
         let resolved_id = presets
             .first()
             .map(|preset| preset.wallpaper_id.clone())
-            .unwrap_or_else(|| {
-                db::resolve_stored_wallpaper_id(conn, &id)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| id.trim().to_string())
-            });
-        out.insert(resolved_id, presets);
+            .unwrap_or_default();
+        if !resolved_id.is_empty() {
+            out.insert(resolved_id, presets);
+        }
     }
     Ok(out)
 }

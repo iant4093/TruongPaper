@@ -23,7 +23,7 @@ const SCENE_FIT_OPTIONS = Object.entries(FIT_MODE_LABEL) as [FitMode, string][];
  * into standard 6-digit hex ("#2673d9").
  */
 export function weColorToHex(weColor: string | undefined): string {
-  if (!weColor) return '#ffffff';
+  if (typeof weColor !== 'string' || !weColor) return '#ffffff';
   const trimmed = weColor.trim();
   if (trimmed.startsWith('#')) return normalizeHex(trimmed)?.toLowerCase() ?? '#ffffff';
   // Space- or comma-separated floats; anything malformed falls back to white.
@@ -43,6 +43,7 @@ export function weColorToHex(weColor: string | undefined): string {
  * Converts "#2673d9" back to Wallpaper Engine's "0.14902 0.45098 0.85098" string.
  */
 export function hexToWeColor(hex: string): string {
+  if (typeof hex !== 'string') return '1.00000 1.00000 1.00000';
   let clean = hex.trim().replace(/^#/, '');
   // 3-digit shorthand expands each nibble ('f00' is red only, not malformed).
   if (/^[0-9a-f]{3}$/i.test(clean)) clean = [...clean].map((d) => d + d).join('');
@@ -59,7 +60,8 @@ export function hexToWeColor(hex: string): string {
  * Picks outside the folder are left as-is for the backend to accept or refuse.
  */
 export function relativizeToInstallDir(selected: string, installDir: string | undefined): string {
-  if (!installDir) return selected;
+  if (typeof selected !== 'string') return selected;
+  if (typeof installDir !== 'string' || !installDir) return selected;
   const norm = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '');
   const sel = norm(selected);
   const base = norm(installDir);
@@ -86,6 +88,16 @@ const safeNumber = (value: unknown, fallback: number): number => {
     const n = Number(value);
     return Number.isFinite(n) ? n : fallback;
   } catch { return fallback; }
+};
+
+/** Guarded String() (round-51): `String(value)` THROWS on Symbols-adjacent
+ *  hostile values (throwing toString/Symbol.toPrimitive) — combo/file
+ *  display conversions of a foreign-seeded current value must degrade to
+ *  '' instead of throwing out of render. Nullish reads '' (the callers'
+ *  `value ?? ''` parity). */
+const safeString = (value: unknown): string => {
+  if (value === null || value === undefined) return '';
+  try { return String(value); } catch { return ''; }
 };
 
 /** Per-field guarded read for plain prop snapshots / foreign records:
@@ -725,15 +737,23 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
           else if (esc === '\r') { j += condition[j + 2] === '\n' ? 3 : 2; }
           else if (esc === 'u') {
             if (condition[j + 2] === '{') {
-              // Bounded rescan: `indexOf('}')` over the whole remainder for
-              // every unterminated \u{ is quadratic in string length, so only
-              // search a small window (a code-point escape needs at most 6
-              // hex digits, plus any leading zeros) and fail open past it.
-              const windowText = condition.slice(j + 3, j + 3 + 64);
-              const relClose = windowText.indexOf('}');
-              const hex = relClose === -1 ? '' : windowText.slice(0, relClose);
-              const cp = /^[0-9a-fA-F]+$/.test(hex) ? parseInt(hex, 16) : NaN;
-              if (relClose !== -1 && Number.isFinite(cp) && cp <= 0x10ffff) { text += String.fromCodePoint(cp); j = j + 3 + relClose + 1; }
+              // Long leading-zero runs are allowed (round-51): skip the
+              // zero run first, then cap the SIGNIFICANT hex digits at 6
+              // (a code point needs at most 6) — a fixed 64-char window
+              // rejected valid escapes like \u{000…00041}. The scan stays
+              // linear (each character is visited once) instead of the
+              // quadratic whole-remainder indexOf for unterminated escapes.
+              let p = j + 3;
+              while (condition[p] === '0') p += 1;
+              const sigStart = p;
+              while (p < condition.length && /[0-9a-fA-F]/.test(condition[p] as string)) p += 1;
+              const sigHex = condition.slice(sigStart, p);
+              const hasDigits = p > j + 3;
+              const cp = sigHex === '' ? 0 : parseInt(sigHex, 16);
+              if (hasDigits && condition[p] === '}' && sigHex.length <= 6 && Number.isFinite(cp) && cp <= 0x10ffff) {
+                text += String.fromCodePoint(cp);
+                j = p + 1;
+              }
               else { tokens.push({ kind: 'lexerror' }); j += 2; }
             } else {
               const hex = condition.slice(j + 2, j + 6);
@@ -1619,8 +1639,18 @@ export function resolveLocalizedText(
   // raw key → caller's prop.key) never fired, stranding the internal key
   // or a blank. Walk locale → en-us → raw, first non-empty stripped wins.
   const strip = (s: string): string => stripTagsSinglePass(s).trim();
-  const localized = lookup(localization?.[locale]);
-  const english = locale !== 'en-us' ? lookup(localization?.['en-us']) : undefined;
+  // Locale-keyed reads guarded (round-51): `localization[locale]` itself
+  // can throw (a hostile locale key coercion, or a Proxy localization map)
+  // BEFORE lookup's own try runs — evaluate the subscript inside the try.
+  const localized = ((): string | undefined => {
+    try { return lookup(localization?.[locale]); } catch { return undefined; }
+  })();
+  const english = ((): string | undefined => {
+    if (locale !== 'en-us') {
+      try { return lookup(localization?.['en-us']); } catch { return undefined; }
+    }
+    return undefined;
+  })();
   // Cache key BY VALUE over every input that can change the result.
   let cacheKey = '';
   try { cacheKey = JSON.stringify([locale, rawText, localized ?? null, english ?? null]); } catch { cacheKey = ''; }
@@ -2173,8 +2203,16 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
         : undefined;
       if (props && typeof props === 'object' && !Array.isArray(props)) propsMap = props as Record<string, unknown>;
     } catch { propsMap = {}; }
-    let entries: Array<[string, unknown]> = [];
-    try { entries = Object.entries(propsMap); } catch { entries = []; }
+    // Per-entry materialization (round-51): Object.entries reads EVERY
+    // value in one pass — one throwing value getter (Proxy/hostile map)
+    // discarded the WHOLE property list. Read keys once, then each value
+    // in its own guarded leg: a throwing read drops only that entry.
+    let entryKeys: string[] = [];
+    try { entryKeys = Object.keys(propsMap); } catch { entryKeys = []; }
+    const entries: Array<[string, unknown]> = [];
+    for (const entryKey of entryKeys) {
+      try { entries.push([entryKey, propsMap[entryKey]]); } catch { /* drop only this entry */ }
+    }
     const mapped: Array<ProjectJsonProperty & { key: string }> = [];
     for (const [key, prop] of entries) {
       try {
@@ -2852,27 +2890,41 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           if (prop.type === 'combo') {
             // Malformed project.json can put anything in `options`: a
             // non-array degrades to no options instead of throwing on .filter.
-            const comboOptions = (Array.isArray(prop.options) ? prop.options : []).filter((option) => {
-              if (!option || typeof option !== 'object') return false;
-              const value: unknown = option.value;
-              // Only backend-legal scalar property values may reach the
-              // picker/backend write: object/array (and function/symbol/
-              // bigint) values, strings past the 4096-char backend cap, and
-              // numbers outside finite f32 range are dropped instead of
-              // being String()-ified into an option that can never save.
-              if (typeof value === 'string') {
-                let chars = 0;
-                for (let i = 0; i < value.length;) {
-                  i += (value.codePointAt(i) ?? 0) > 0xffff ? 2 : 1;
-                  chars += 1;
-                  if (chars > 4096) return false;
-                }
-                return true;
-              }
-              if (typeof value === 'boolean') return true;
-              if (typeof value === 'number') return Number.isFinite(value) && Math.abs(value) <= 3.4028234663852886e38;
-              return false;
-            });
+            // Per-option guarded snapshot (round-51): value AND label are
+            // each read ONCE into a plain copy — a throwing getter drops
+            // only that option, and a per-read-varying getter can no longer
+            // pair one read's value (filter/key) with another read's label
+            // or onChange value.
+            const rawComboOptions: unknown = ((): unknown => {
+              try { return prop.options; } catch { return undefined; }
+            })();
+            const comboOptions: Array<{ value: string | number | boolean; label: unknown }> = [];
+            for (const option of (Array.isArray(rawComboOptions) ? rawComboOptions : [])) {
+              try {
+                if (!option || typeof option !== 'object') continue;
+                const value: unknown = option.value;
+                // Only backend-legal scalar property values may reach the
+                // picker/backend write: object/array (and function/symbol/
+                // bigint) values, strings past the 4096-char backend cap, and
+                // numbers outside finite f32 range are dropped instead of
+                // being String()-ified into an option that can never save.
+                let valueOk = false;
+                if (typeof value === 'string') {
+                  let chars = 0;
+                  valueOk = true;
+                  for (let i = 0; i < value.length;) {
+                    i += (value.codePointAt(i) ?? 0) > 0xffff ? 2 : 1;
+                    chars += 1;
+                    if (chars > 4096) { valueOk = false; break; }
+                  }
+                } else if (typeof value === 'boolean') valueOk = true;
+                else if (typeof value === 'number') valueOk = Number.isFinite(value) && Math.abs(value) <= 3.4028234663852886e38;
+                if (!valueOk) continue;
+                let label: unknown;
+                try { label = (option as { label?: unknown }).label; } catch { continue; }
+                comboOptions.push({ value: value as string | number | boolean, label });
+              } catch { /* drop only this option */ }
+            }
             // Typed identity for combo values: `1` and `'1'` stringify
             // identically, so keying the Dropdown by String(value)
             // collapsed them (duplicate keys, the later one unreachable,
@@ -2881,7 +2933,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
             // back to the original typed value on select. Exact typed
             // duplicates dedupe first-position-wins with the LATER
             // option's data, keeping it reachable under the unique key.
-            const typedComboKey = (v: unknown): string => `${typeof v}:${String(v)}`;
+            const typedComboKey = (v: unknown): string => `${typeof v}:${safeString(v)}`;
             const dedupedComboOptions: typeof comboOptions = [];
             const comboKeyIndex = new Map<string, number>();
             for (const option of comboOptions) {
@@ -2896,12 +2948,12 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
             }
             const currentTypedKey = typedComboKey(currentVal ?? '');
             const typedCurrentOption = dedupedComboOptions.find((o) => typedComboKey(o.value) === currentTypedKey);
-            const stringCurrentOption = typedCurrentOption ?? dedupedComboOptions.find((o) => String(o.value) === String(currentVal ?? ''));
+            const stringCurrentOption = typedCurrentOption ?? dedupedComboOptions.find((o) => safeString(o.value) === safeString(currentVal));
             return (
               <div key={prop.key} className="property-field">
                 <span>{renderMarkdownLite(label)}</span>
                 <Dropdown label={plainLabel} value={stringCurrentOption ? typedComboKey(stringCurrentOption.value) : currentTypedKey}
-                  options={dedupedComboOptions.map((option) => [typedComboKey(option.value), markdownPlainText(resolveLocalizedText(option.label, project) || String(option.value)) || String(option.value)])}
+                  options={dedupedComboOptions.map((option) => [typedComboKey(option.value), markdownPlainText(resolveLocalizedText(option.label as string | undefined, project) || safeString(option.value)) || safeString(option.value)])}
                   onChange={(value) => {
                     // Send the option's original (often numeric) value: the backend's
                     // enum encoding is numeric for combos, not the picker's string form.
@@ -2913,7 +2965,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           }
 
           if (prop.type === 'file' || prop.type === 'scenetexture' || prop.type === 'directory') {
-            const fileValueText = currentVal ? String(currentVal) : '';
+            const fileValueText = currentVal ? safeString(currentVal) : '';
             // Trailing-separator values ('folder/') pop to '' — trim the
             // separator tail first, then fall back to the full value. A
             // separator-ONLY value ('/' root) has no name segment at all:

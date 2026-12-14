@@ -416,9 +416,32 @@ fn camera_basis_from_axes(
         up = Vec3::Y;
     }
     // Pitching a full 90 degrees makes the up vector parallel to the view direction, which
-    // look-at matrices cannot orthonormalise (NaN). Fall back to the camera's local X axis.
+    // look-at matrices cannot orthonormalise (NaN). Fall back to the camera's local X axis,
+    // ORTHOGONALIZED against forward: under a rank-deficient ancestor
+    // (zero/sheared scale) the right axis can be parallel to forward
+    // too, and the raw fallback stayed degenerate. Walk candidates
+    // (right, then the world axes) and take the first whose
+    // forward-orthogonal component is usable.
     if up.dot(forward).abs() > 0.999 {
-        up = right;
+        for cand in [
+            right,
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z,
+            Vec3::NEG_X,
+            Vec3::NEG_Y,
+            Vec3::NEG_Z,
+        ] {
+            let d = forward.dot(cand) as f64;
+            let ox = cand.x as f64 - forward.x as f64 * d;
+            let oy = cand.y as f64 - forward.y as f64 * d;
+            let oz = cand.z as f64 - forward.z as f64 * d;
+            let len = (ox * ox + oy * oy + oz * oz).sqrt();
+            if len > 1e-6 && len.is_finite() {
+                up = Vec3::new((ox / len) as f32, (oy / len) as f32, (oz / len) as f32);
+                break;
+            }
+        }
     }
     // The look-at point is `origin + forward` computed in f64, with the offset scaled up
     // when `origin` is large: at |origin| ~ 1e8 an f32 unit offset rounds away entirely
@@ -1128,7 +1151,20 @@ fn active_camera_inner(
         // inverse (linear part and translation alike) divides by
         // `2^E_r` through the chunked `div_pow2_exp`, saturating per
         // entry at the final f32 clamp.
-        let view_matrix = if det64 < 0.0 {
+        // Rank-deficient guard: a (near-)zero determinant — composed
+        // columns near-parallel after a zero/sheared ancestor scale,
+        // where the computed det is a tiny negative rounding residue —
+        // must not invert into a huge garbage view matrix. The scaled
+        // columns each carry max-entry in [1, 2), so |det| relative to
+        // the column-norm product is the singularity ratio (1 for
+        // orthogonal columns); only a clearly negative, clearly
+        // non-singular det takes the inverse path.
+        let det_singular = {
+            let norm = |c: [f64; 3]| (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+            let prod = norm(orient_scaled[0]) * norm(orient_scaled[1]) * norm(orient_scaled[2]);
+            prod <= 0.0 || !prod.is_finite() || det64.abs() / prod <= 1e-6
+        };
+        let view_matrix = if det64 < 0.0 && !det_singular {
             let cast_col = |col: [f64; 3]| {
                 Vec3::new(
                     clamp64(col[0]) as f32,

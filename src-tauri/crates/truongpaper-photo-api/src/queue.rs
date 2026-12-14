@@ -1219,19 +1219,19 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 progressed = true;
                 continue;
             }
-            // `already_on_disk` (core) is existence-only: a zero-byte or
-            // oversized final left on disk must not count as ready —
-            // require the same usable length bounds as a reusable final
-            // (`0 < len <= MAX_IMAGE_BYTES`), else fall through to the
-            // download path, which replaces an unusable final.
-            let usable_len = if cand.already_on_disk {
-                std::fs::metadata(photos_dir.join(format!("{}.jpg", cand.entry.id)))
-                    .ok()
-                    .filter(|m| m.is_file() && m.len() > 0 && m.len() <= MAX_IMAGE_BYTES as u64)
-                    .map(|m| m.len())
-            } else {
-                None
-            };
+            // Gate on the FILE's existence, not the candidate
+            // snapshot's `already_on_disk` flag (core): the flag is
+            // existence-only at snapshot time, so a final that landed
+            // after the snapshot (or whose row flag was never set)
+            // must still take the free adoption path, while a
+            // zero-byte or oversized final must not count as ready —
+            // require the same usable length bounds as a reusable
+            // final (`0 < len <= MAX_IMAGE_BYTES`), else fall through
+            // to the download path, which replaces an unusable final.
+            let usable_len = std::fs::metadata(photos_dir.join(format!("{}.jpg", cand.entry.id)))
+                .ok()
+                .filter(|m| m.is_file() && m.len() > 0 && m.len() <= MAX_IMAGE_BYTES as u64)
+                .map(|m| m.len());
             let already_usable = usable_len.is_some();
             if already_usable {
                 // No download needed. A usable final with a PRESENT
@@ -1241,7 +1241,24 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 // evicted after the candidate snapshot) that UPDATE is
                 // a no-op and the photo would count ready while never
                 // entering the queue: adopt the on-disk final through
-                // the insert path instead.
+                // the insert path instead. Everything after the
+                // insert/refresh mirrors the fallthrough `Cached`
+                // arm below (inspected dims first, shuffle order,
+                // deck dims, orientation verdict, eviction on
+                // adoption) so the shortcut can never diverge from
+                // the download path it bypasses.
+                let final_path = photos_dir.join(format!("{}.jpg", cand.entry.id));
+                let (width, height) = inspect_display_dimensions(&final_path)
+                    .or(match (cand.entry.width, cand.entry.height) {
+                        (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        imagesize::size(&final_path)
+                            .ok()
+                            .map(|d| (d.width as u32, d.height as u32))
+                    })
+                    .unwrap_or((3840, 2160));
                 let needs_adopt = {
                     let conn = db.lock();
                     match get_cached_photo(&conn, &cand.entry.id)? {
@@ -1250,11 +1267,6 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                     }
                 };
                 if needs_adopt {
-                    let final_path = photos_dir.join(format!("{}.jpg", cand.entry.id));
-                    let (width, height) = match (cand.entry.width, cand.entry.height) {
-                        (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
-                        _ => inspect_display_dimensions(&final_path).unwrap_or((3840, 2160)),
-                    };
                     insert_cached(
                         db,
                         &NewCachedPhoto {
@@ -1270,6 +1282,18 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                             downloaded_at: now_ms(),
                         },
                     )?;
+                    // Eviction parity with the download path: the
+                    // adopted row newly counts toward the cache
+                    // total (incoming bytes 0 — it already counts).
+                    if let Err(e) = evict_old_cached_files_preserving_history_unlocked(
+                        db,
+                        app_data_dir,
+                        0,
+                        max_cache_bytes,
+                        currently_displayed_ids,
+                    ) {
+                        tracing::warn!("photo cache eviction failed: {e}");
+                    }
                 } else {
                     let conn = db.lock();
                     refresh_cached_photo_metadata(
@@ -1279,6 +1303,20 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                         &cand.entry.album_url,
                         cand.entry.featured,
                     )?;
+                }
+                {
+                    let conn = db.lock();
+                    set_cached_photo_shuffle_order(&conn, &cand.entry.id, cand.sort_order)?;
+                    update_deck_photo_dimensions(&conn, &cand.entry.id, width, height)?;
+                }
+                progressed = true;
+                if filter
+                    .orientation()
+                    .is_some_and(|req| Orientation::from_dimensions(width, height) != req)
+                {
+                    // EXIF rotation flipped orientation; re-query for a matching photo.
+                    all_ready = false;
+                    break;
                 }
                 continue;
             }
@@ -4553,5 +4591,63 @@ mod tests {
         assert!(cached_pass.iter().all(|id| !evicted.contains(id)));
         deck_refill(&t, &db, &dir.0, &f, &[cached_pass[5].clone()]).await;
         assert_eq!(counters.images.load(Ordering::SeqCst), 13);
+    }
+
+    #[tokio::test]
+    async fn deck_refill_adopts_on_disk_finals_without_cache_rows() {
+        // Slice-97 needs_adopt leg: usable finals whose cache row is
+        // missing (`file_present = 0` after eviction, or no row at
+        // all) are adopted through the insert path — no re-download,
+        // shuffle order + deck dims applied, queue refilled.
+        let dir = TempDir::new();
+        let db = new_db();
+        let (t, counters) = deck_api(|_| 5);
+        let f = filter(&[]);
+        let out = deck_refill(&t, &db, &dir.0, &f, &[]).await;
+        assert_eq!(out, RefillOutcome::TargetReached { unused_count: 5 });
+        assert_eq!(counters.images.load(Ordering::SeqCst), 5);
+
+        // Strand three finals: two evicted rows (files kept on disk),
+        // one row deleted outright. The deck must re-adopt all three
+        // from disk without any image download.
+        for id in ["d0", "d1"] {
+            mark_file_evicted(&db.lock(), id).unwrap();
+        }
+        db.lock()
+            .execute("DELETE FROM photos_cache WHERE id = 'd2'", [])
+            .unwrap();
+        let out = deck_refill(&t, &db, &dir.0, &f, &[]).await;
+        assert_eq!(out, RefillOutcome::TargetReached { unused_count: 5 });
+        assert_eq!(
+            counters.images.load(Ordering::SeqCst),
+            5,
+            "adoption spends no downloads"
+        );
+        let conn = db.lock();
+        for id in ["d0", "d1", "d2"] {
+            let row = get_cached_photo(&conn, id)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{id} adopted with a cache row"));
+            assert!(row.file_present, "{id} adopted as present");
+            let shuffle: Option<i64> = conn
+                .query_row(
+                    "SELECT shuffle_order FROM photos_cache WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let deck_order: i64 = conn
+                .query_row(
+                    "SELECT sort_order FROM photo_deck WHERE photo_id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                shuffle,
+                Some(deck_order),
+                "{id} carries the deck shuffle order after adoption"
+            );
+        }
     }
 }

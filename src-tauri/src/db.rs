@@ -502,13 +502,72 @@ fn wallpaper_favorite_ids(conn: &Connection) -> DbResult<Vec<String>> {
     Ok(ids)
 }
 
-/// Stored favorite ids trim-equivalent to `trimmed` (already trimmed),
-/// exact spelling first — see `sorted_trim_eq_ids`.
-fn stored_wallpaper_favorite_ids_trim_eq(
+/// The canonical spelling of a numeric workshop id: `workshop:<digits>`
+/// with leading zeros stripped (`workshop:00123` -> `workshop:123`, and
+/// an all-zero id -> `workshop:0`). `None` for anything else — the
+/// equivalence it backs applies *only* when both ids are numeric
+/// workshop ids with the same canonical form, never across different
+/// numeric ids or non-workshop spellings.
+pub(crate) fn canonical_workshop_wallpaper_id(wallpaper_id: &str) -> Option<String> {
+    let digits = wallpaper_id.trim().strip_prefix("workshop:")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let canonical = digits.trim_start_matches('0');
+    Some(format!(
+        "workshop:{}",
+        if canonical.is_empty() { "0" } else { canonical }
+    ))
+}
+
+/// The convergence key for a wallpaper id: its canonical numeric
+/// workshop spelling when it has one, else its trimmed spelling. Two
+/// stored spellings of one wallpaper (padded, or zero-padded) share a
+/// key; distinct wallpapers never do.
+pub(crate) fn wallpaper_id_canonical_key(wallpaper_id: &str) -> String {
+    canonical_workshop_wallpaper_id(wallpaper_id).unwrap_or_else(|| wallpaper_id.trim().to_string())
+}
+
+/// Whether two wallpaper ids name the same wallpaper: trim-equivalent,
+/// or both numeric workshop ids with the same canonical (zero-stripped)
+/// form.
+fn wallpaper_ids_equivalent(a: &str, b: &str) -> bool {
+    a.trim() == b.trim()
+        || canonical_workshop_wallpaper_id(a)
+            .is_some_and(|canonical| Some(canonical) == canonical_workshop_wallpaper_id(b))
+}
+
+/// `ids` filtered to those equivalent to `trimmed` (already trimmed),
+/// exact spelling first, then trim-equivalent, then canonical-only
+/// (zero-padded) matches, each by length then lexicographically.
+fn sorted_wallpaper_ids_equivalent(mut ids: Vec<String>, trimmed: &str) -> Vec<String> {
+    ids.retain(|id| wallpaper_ids_equivalent(id, trimmed));
+    ids.sort_by(|a, b| {
+        let rank = |id: &String| {
+            (
+                usize::from(id.as_str() != trimmed),
+                usize::from(id.trim() != trimmed),
+                id.len(),
+                id.clone(),
+            )
+        };
+        rank(a).cmp(&rank(b))
+    });
+    ids.dedup();
+    ids
+}
+
+/// Stored favorite ids equivalent to `trimmed` (already trimmed —
+/// trim-equivalent, or canonical numeric workshop twins), exact
+/// spelling first.
+fn stored_wallpaper_favorite_ids_equivalent(
     conn: &Connection,
     trimmed: &str,
 ) -> DbResult<Vec<String>> {
-    Ok(sorted_trim_eq_ids(wallpaper_favorite_ids(conn)?, trimmed))
+    Ok(sorted_wallpaper_ids_equivalent(
+        wallpaper_favorite_ids(conn)?,
+        trimmed,
+    ))
 }
 
 pub fn list_wallpapers(conn: &Connection) -> DbResult<Vec<WallpaperRow>> {
@@ -532,17 +591,26 @@ pub fn list_wallpapers(conn: &Connection) -> DbResult<Vec<WallpaperRow>> {
     let mut winner_by_trimmed: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     for (idx, row) in rows.iter().enumerate() {
-        let trimmed = row.wallpaper_id.trim();
-        let challenger_wins = match winner_by_trimmed.get(trimmed) {
+        // Convergence key: trimmed, plus canonical numeric workshop
+        // form, so a zero-padded twin (`workshop:001`) dedupes with the
+        // canonical row instead of listing as a second wallpaper.
+        let key = wallpaper_id_canonical_key(&row.wallpaper_id);
+        let challenger_wins = match winner_by_trimmed.get(&key) {
             None => true,
             Some(&incumbent_idx) => {
-                let rank =
-                    |id: &String| (usize::from(id.trim() != id.as_str()), id.len(), id.clone());
+                let rank = |id: &String| {
+                    (
+                        usize::from(id.trim() != id.as_str()),
+                        usize::from(wallpaper_id_canonical_key(id) != id.trim()),
+                        id.len(),
+                        id.clone(),
+                    )
+                };
                 rank(&row.wallpaper_id) < rank(&rows[incumbent_idx].wallpaper_id)
             }
         };
         if challenger_wins {
-            winner_by_trimmed.insert(trimmed.to_string(), idx);
+            winner_by_trimmed.insert(key, idx);
         }
     }
     let mut winner_indices: Vec<usize> = winner_by_trimmed.into_values().collect();
@@ -551,16 +619,17 @@ pub fn list_wallpapers(conn: &Connection) -> DbResult<Vec<WallpaperRow>> {
         .into_iter()
         .map(|idx| rows[idx].clone())
         .collect();
-    // `is_favorite` trim-equivalent across spellings: the column's
-    // EXISTS joins on the exact stored spelling, so a favorite stored
-    // under a padded twin spelling would read as not-favorite here.
-    // Recompute against every favorite id with a Rust-trim compare
-    // (SQLite `trim()` folds only the ASCII set it is handed).
-    let favorite_ids = wallpaper_favorite_ids(conn)?;
+    // `is_favorite` equivalent across spellings: the column's EXISTS
+    // joins on the exact stored spelling, so a favorite stored under a
+    // padded (or zero-padded) twin spelling would read as not-favorite
+    // here. One favorites load, folded into a canonical-key set so each
+    // row is an O(1) lookup instead of a fresh scan of every favorite.
+    let favorite_keys: std::collections::HashSet<String> = wallpaper_favorite_ids(conn)?
+        .iter()
+        .map(|favorite| wallpaper_id_canonical_key(favorite))
+        .collect();
     for row in &mut winners {
-        row.is_favorite = favorite_ids
-            .iter()
-            .any(|favorite| favorite.trim() == row.wallpaper_id.trim());
+        row.is_favorite = favorite_keys.contains(&wallpaper_id_canonical_key(&row.wallpaper_id));
     }
     Ok(winners)
 }
@@ -569,10 +638,18 @@ pub fn list_wallpapers(conn: &Connection) -> DbResult<Vec<WallpaperRow>> {
 /// (trimmed input, trim-equivalent stored row), exact spelling first —
 /// the wallpaper counterpart of [`resolve_stored_playlist_id`]: legacy
 /// rows stored under a padded spelling stayed invisible to exact-PK
-/// lookups even though callers hand back trimmed ids. The exact-trimmed
-/// probe is the fast path; the Rust-trim scan (below) only runs on a
-/// miss, so hot lookups against canonical rows stay single-query.
-fn resolve_stored_wallpaper_id(conn: &Connection, wallpaper_id: &str) -> DbResult<Option<String>> {
+/// lookups even though callers hand back trimmed ids. The miss scan
+/// also matches canonical numeric workshop twins (zero-padded rows,
+/// `workshop:001` for `workshop:1` — only when both canonicalize
+/// equal, see [`canonical_workshop_wallpaper_id`]), so padded and
+/// zero-padded legacy rows converge on one winner row instead of
+/// splitting reads/writes across spellings. The exact-trimmed probe is
+/// the fast path; the scan (below) only runs on a miss, so hot lookups
+/// against canonical rows stay single-query.
+pub(crate) fn resolve_stored_wallpaper_id(
+    conn: &Connection,
+    wallpaper_id: &str,
+) -> DbResult<Option<String>> {
     let trimmed = wallpaper_id.trim();
     let exact: Option<String> = conn
         .query_row(
@@ -593,7 +670,9 @@ fn resolve_stored_wallpaper_id(conn: &Connection, wallpaper_id: &str) -> DbResul
         .map_err(e)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(e)?;
-    Ok(sorted_trim_eq_ids(ids, trimmed).into_iter().next())
+    Ok(sorted_wallpaper_ids_equivalent(ids, trimmed)
+        .into_iter()
+        .next())
 }
 
 pub fn get_wallpaper(conn: &Connection, wallpaper_id: &str) -> DbResult<Option<WallpaperRow>> {
@@ -609,11 +688,14 @@ pub fn get_wallpaper(conn: &Connection, wallpaper_id: &str) -> DbResult<Option<W
         .optional()
         .map_err(e)?;
     if let Some(row) = &mut row {
-        // Trim-equivalent favorite (see `list_wallpapers`): the
-        // column's exact-spelling EXISTS must not hide a favorite
-        // stored under a padded twin spelling of this id.
-        let trimmed = row.wallpaper_id.trim().to_string();
-        row.is_favorite = !stored_wallpaper_favorite_ids_trim_eq(conn, &trimmed)?.is_empty();
+        // Exact fast path first: the column's EXISTS already proved an
+        // exact-spelling favorite, so the equivalent-spelling scan
+        // (a full favorites load) runs only on a miss — a favorite
+        // stored under a padded/zero-padded twin spelling of this id.
+        if !row.is_favorite {
+            let trimmed = row.wallpaper_id.trim().to_string();
+            row.is_favorite = !stored_wallpaper_favorite_ids_equivalent(conn, &trimmed)?.is_empty();
+        }
     }
     Ok(row)
 }
@@ -751,7 +833,10 @@ pub fn delete_wallpaper(conn: &Connection, wallpaper_id: &str) -> DbResult<Optio
                     .map_err(e)?;
                 rows
             };
-            for stored_id in ids.into_iter().filter(|id| id.trim() == target_id) {
+            for stored_id in ids
+                .into_iter()
+                .filter(|id| wallpaper_ids_equivalent(id, target_id))
+            {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE wallpaper_id = ?1"),
                     params![stored_id],
@@ -779,7 +864,7 @@ pub fn delete_wallpaper(conn: &Connection, wallpaper_id: &str) -> DbResult<Optio
                     matches!(
                         WallpaperSource::from_stored_json(json),
                         WallpaperSource::Workshop { wallpaper_id: ref id }
-                            if id.trim() == target_id
+                            if wallpaper_ids_equivalent(id, target_id)
                     )
                 })
                 .map(|(id, _)| id)
@@ -809,6 +894,16 @@ pub fn set_wallpaper_favorite(
 ) -> DbResult<()> {
     if favorite {
         let row = require_wallpaper(conn, wallpaper_id)?;
+        // Twin check before inserting: `row.is_favorite` is already
+        // the equivalent-spelling verdict (`get_wallpaper`'s exact
+        // EXISTS, falling back to the equivalent scan), so a favorite
+        // stored under any twin spelling (padded, zero-padded, or the
+        // config row's own) means this wallpaper is already favorited
+        // — skip instead of inserting a second twin row beside it
+        // (`INSERT OR IGNORE` alone dedupes only the exact spelling).
+        if row.is_favorite {
+            return Ok(());
+        }
         conn.execute(
             "INSERT OR IGNORE INTO wallpaper_favorites (wallpaper_id, added_at) VALUES (?1, ?2)",
             params![row.wallpaper_id, now_ms()],
@@ -821,7 +916,7 @@ pub fn set_wallpaper_favorite(
         // spelling, the trimmed spelling, or both as twins). Resolve
         // errors propagate — swallowing a failed scan as "nothing to
         // delete" reported success while the favorite survived.
-        for stored_id in stored_wallpaper_favorite_ids_trim_eq(conn, wallpaper_id.trim())? {
+        for stored_id in stored_wallpaper_favorite_ids_equivalent(conn, wallpaper_id.trim())? {
             conn.execute(
                 "DELETE FROM wallpaper_favorites WHERE wallpaper_id = ?1",
                 params![stored_id],
@@ -927,7 +1022,7 @@ pub fn apply_preset(
         candidates
             .into_iter()
             .filter(|(pid, wid, _, _)| {
-                pid.trim() == preset_trimmed && wid.trim() == wallpaper_trimmed
+                pid.trim() == preset_trimmed && wallpaper_ids_equivalent(wid, &row.wallpaper_id)
             })
             .min_by_key(|(pid, wid, _, _)| {
                 (
@@ -969,6 +1064,31 @@ pub fn apply_preset(
             Map::new()
         }
     };
+    // The tolerant salvage above keeps any JSON value (objects, arrays,
+    // nulls, overflowing numbers, overlong strings/keys) — copying that
+    // verbatim into the live row would store properties the live
+    // `set_user_property` path refuses. Filter through the same
+    // `validate_property_update` rules (scalar string/number/bool,
+    // 1–128-char trimmed key, bounded string/number), storing trimmed
+    // keys, exactly like the backup import cleaning.
+    let mut filtered_props: Map<String, Value> = Map::new();
+    let mut dropped_preset_properties = 0usize;
+    for (key, value) in clean_props {
+        if crate::models::validate_property_update(&key, &value).is_err() {
+            dropped_preset_properties += 1;
+            continue;
+        }
+        filtered_props.insert(key.trim().to_string(), value);
+    }
+    if dropped_preset_properties > 0 {
+        tracing::warn!(
+            wallpaper_id = %wallpaper_id,
+            preset_id = %preset_id,
+            dropped = dropped_preset_properties,
+            "dropped stored preset properties that fail live property validation"
+        );
+    }
+    let clean_props = filtered_props;
     let props = serde_json::to_string(&clean_props).map_err(e)?;
     // Fallback fit for a preset adjustment blob with no/invalid fitMode:
     // the caller's effective settings default (threaded from the command
@@ -2573,6 +2693,63 @@ mod tests {
         big.push_str("\"}");
         std::fs::write(dir.0.join("project.json"), big).unwrap();
         assert!(read_project_json(&dir.0).is_none());
+    }
+
+    #[test]
+    fn zero_padded_workshop_rows_converge_and_favorite_twin_is_not_duplicated() {
+        let conn = test_db();
+        // A zero-padded legacy row is the same wallpaper as its
+        // canonical numeric id: reads resolve to it, and a different
+        // numeric id never does.
+        add_row(&conn, "workshop:001");
+        let row = get_wallpaper(&conn, "workshop:1").unwrap().unwrap();
+        assert_eq!(row.wallpaper_id, "workshop:001");
+        assert!(get_wallpaper(&conn, "workshop:2").unwrap().is_none());
+        assert!(get_wallpaper(&conn, "workshop:0010").unwrap().is_none());
+        // A favorite stored under the canonical spelling counts for
+        // the padded row, and re-favoriting inserts no twin.
+        conn.execute(
+            "INSERT INTO wallpaper_favorites (wallpaper_id, added_at) VALUES ('workshop:1', 1)",
+            [],
+        )
+        .unwrap();
+        assert!(
+            get_wallpaper(&conn, "workshop:001")
+                .unwrap()
+                .unwrap()
+                .is_favorite
+        );
+        set_wallpaper_favorite(&conn, "workshop:001", true).unwrap();
+        assert_eq!(list_wallpaper_favorites(&conn).unwrap(), vec!["workshop:1"]);
+        // Unfavoriting by the canonical spelling removes the twin too.
+        set_wallpaper_favorite(&conn, "workshop:1", false).unwrap();
+        assert!(list_wallpaper_favorites(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn apply_preset_drops_properties_that_fail_live_validation() {
+        let conn = test_db();
+        add_row(&conn, "workshop:1");
+        conn.execute(
+            "INSERT INTO wallpaper_presets
+                 (preset_id, wallpaper_id, preset_name, user_properties_json, adjustments_json, created_at)
+             VALUES ('p1', 'workshop:1', 'P', ?1, '{}', 1)",
+            rusqlite::params![
+                r#"{"speed":2,"nested":{"a":1},"arr":[1],"nothing":null,"":5,"long":"ok"}"#
+            ],
+        )
+        .unwrap();
+        apply_preset(&conn, "workshop:1", "p1", IpcFitMode::Fill).unwrap();
+        let props = get_wallpaper(&conn, "workshop:1")
+            .unwrap()
+            .unwrap()
+            .user_properties();
+        assert_eq!(props.get("speed"), Some(&json!(2)));
+        assert_eq!(props.get("long"), Some(&json!("ok")));
+        assert!(!props.contains_key("nested"), "{props:?}");
+        assert!(!props.contains_key("arr"), "{props:?}");
+        assert!(!props.contains_key("nothing"), "{props:?}");
+        assert!(!props.contains_key(""), "{props:?}");
     }
 
     #[test]

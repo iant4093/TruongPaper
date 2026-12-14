@@ -793,9 +793,32 @@ impl CameraState {
 
     /// Eye offset in scene units for a layer with `parallax_depth`.
     pub fn eye_offset(&self, parallax_depth: Vec2, scene_size: Vec2) -> Vec2 {
-        finite_or_vec2(
-            self.parallax_offset * parallax_depth * scene_size + self.shake_offset,
-            Vec2::ZERO,
+        // Per component in f64, saturating to the f32 range: the f32
+        // product overflowed to infinity for large-but-finite inputs
+        // and the whole vector fell back to zero, discarding a
+        // legitimate extreme offset. A NaN product (non-finite input)
+        // still reads as no offset for that component.
+        let comp = |offset: f32, depth: f32, size: f32, shake: f32| -> f32 {
+            let v = offset as f64 * depth as f64 * size as f64 + shake as f64;
+            if v.is_nan() {
+                0.0
+            } else {
+                v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+            }
+        };
+        Vec2::new(
+            comp(
+                self.parallax_offset.x,
+                parallax_depth.x,
+                scene_size.x,
+                self.shake_offset.x,
+            ),
+            comp(
+                self.parallax_offset.y,
+                parallax_depth.y,
+                scene_size.y,
+                self.shake_offset.y,
+            ),
         )
     }
 }
@@ -2890,7 +2913,15 @@ impl SceneGraph {
         let mut wanted: Vec<(usize, String, String)> = Vec::new();
         for (i, obj) in objects.iter().enumerate().take(self.nodes.len()) {
             let obj = sole_entry_unwrapped(obj);
-            let Some(name) = obj.get("attachment").and_then(Value::as_str) else {
+            // Leaf unwrap: the attachment name itself may sit behind
+            // a `{value}`/binding wrapper (`"attachment":
+            // {"value": "head"}`), which the object-level unwrap
+            // above does not reach.
+            let Some(name) = obj
+                .get("attachment")
+                .map(crate::scene_assets::unwrap_value)
+                .and_then(Value::as_str)
+            else {
                 continue;
             };
             let Some(parent) = self.nodes[i].parent else {
@@ -3205,8 +3236,33 @@ impl SceneGraph {
             ));
         }
 
+        // Composition classification BEFORE the material read: a
+        // composition (passthrough/fullscreen/util) layer's identity
+        // does not depend on its material file, so a missing/invalid
+        // material must not error the whole layer away — it loads as
+        // a composition with no material instead. Image layers keep
+        // the hard error (their material carries the base texture).
+        let is_composition = model.passthrough == Some(true)
+            || model.fullscreen == Some(true)
+            || COMPOSITION_MODEL_PATHS
+                .iter()
+                .any(|p| path_ends_with_segment(&norm, p));
         let material = if model.material.trim().is_empty() {
             None
+        } else if is_composition {
+            match vfs
+                .read_string(&model.material)
+                .map_err(|e| format!("cannot read material {}: {e}", model.material))
+                .and_then(|mtext| {
+                    MaterialFile::from_json_str(&mtext)
+                        .map_err(|e| format!("invalid material {}: {e}", model.material))
+                }) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    tracing::warn!("composition model material unavailable: {e}");
+                    None
+                }
+            }
         } else {
             let mtext = vfs
                 .read_string(&model.material)
@@ -3216,12 +3272,6 @@ impl SceneGraph {
                     .map_err(|e| format!("invalid material {}: {e}", model.material))?,
             )
         };
-
-        let is_composition = model.passthrough == Some(true)
-            || model.fullscreen == Some(true)
-            || COMPOSITION_MODEL_PATHS
-                .iter()
-                .any(|p| path_ends_with_segment(&norm, p));
         if is_composition {
             return Ok((
                 SceneLayerKind::Composition {

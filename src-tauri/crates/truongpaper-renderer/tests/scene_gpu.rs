@@ -184,10 +184,12 @@ fn effectless_composition_layer_leaves_the_scene_unchanged() {
             "color": "0 0 1" },
           { "name": "Glass", "image": "models/util/composelayer.json", "origin": "48 32 0",
             "size": "32 64", "copybackground": true } ] }"#;
-    let Some((px, _, _)) = render_hdr(&t, scene, 64) else {
+    let Some((px, diag, warnings)) = render_hdr(&t, scene, 64) else {
         eprintln!("no GPU adapter; skipping");
         return;
     };
+    assert!(diag.is_empty(), "load diagnostics: {diag:?}");
+    assert!(warnings.is_empty(), "load warnings: {warnings:?}");
     for x in [34u32, 40, 60] {
         let i = ((32 * 64 + x) * 4) as usize;
         assert!(
@@ -337,10 +339,16 @@ fn passthrough_composition_with_zero_alpha_output_keeps_the_scene() {
                 { "constantshadervalues": { "color": "1 0 0", "alpha": 1.0 } } ] },
               { "file": "effects/opacity/effect.json", "passes": [
                 { "constantshadervalues": { "opacity": 0.0 } } ] } ] } ] }"#;
-    let Some((px, _, _)) = render_hdr_with(&t, scene, 64, true) else {
+    let Some((px, diag, warnings)) = render_hdr_with(&t, scene, 64, true) else {
         eprintln!("no GPU adapter; skipping");
         return;
     };
+    // The tint + opacity effects must have LOADED (no skipped-pass
+    // diagnostics or load warnings): with both silently dropped the
+    // passthrough copy shows the same blue and the pixel assert below
+    // would pass without the effects ever running.
+    assert!(diag.is_empty(), "load diagnostics: {diag:?}");
+    assert!(warnings.is_empty(), "load warnings: {warnings:?}");
     let i = ((32 * 64 + 32) * 4) as usize;
     assert!(
         px[i] < 0.1 && px[i + 2] > 0.9,

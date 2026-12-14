@@ -3,17 +3,21 @@
 
 /// Whether a `"` at this point *starts* a quoted field value (as opposed
 /// to a bare quote in regex content): the previous significant (non-space,
-/// unescaped) char is the field's `=` — or, when the typed stack's top
-/// frame is a `{` brace frame, the comma that begins the next field. The
-/// comma case requires the stack *top* to be the brace frame, not merely
-/// an enclosing brace somewhere below a `[...]` regex class: inside
-/// `{msg=[a,"b]}` the comma sits in the bracket frame, so the quote after
-/// it is regex-class content and must not toggle quote state. A bare
-/// mid-value quote (`{msg=a"b,c}`) likewise is regex content and must not
-/// toggle quote state, or it pairs with a later quote across directives
-/// and swallows their separating commas.
-fn quote_starts_field_value(prev_significant: Option<char>, stack_top_is_brace: bool) -> bool {
-    prev_significant == Some('=') || (prev_significant == Some(',') && stack_top_is_brace)
+/// unescaped) char is the field's `=` — or the comma that begins the next
+/// field — *and* the quote sits at field depth (`at_field_depth`: the
+/// typed stack's top frame is the fields `{` brace, or, in the
+/// brace-stripped field-body scanners, the stack is empty). Both cases
+/// require field depth, not merely an enclosing brace somewhere below:
+/// inside `{msg=[a,"b]}` the comma sits in the bracket frame, so the
+/// quote after it is regex-class content and must not toggle quote
+/// state; likewise an `=` inside a `[...]` class (`{msg=[a="b]}`) or a
+/// `(...)` group (`{msg=(a="b)}`, a lookahead's `=`) is regex content,
+/// not the field separator. A bare mid-value quote (`{msg=a"b,c}`)
+/// likewise is regex content and must not toggle quote state, or it
+/// pairs with a later quote across directives and swallows their
+/// separating commas.
+fn quote_starts_field_value(prev_significant: Option<char>, at_field_depth: bool) -> bool {
+    at_field_depth && matches!(prev_significant, Some('=') | Some(','))
 }
 
 /// Splits a `RUST_LOG` value on commas that sit at bracket depth zero:
@@ -342,13 +346,20 @@ fn trim_punctuation_padding(directive: &str) -> String {
                     out.extend(&chars[i..j]);
                 }
             } else {
-                // `::` module-path separators at depth zero: padding
-                // around them (`my_crate :: module`) otherwise reaches
-                // the parser inside the target token and never
-                // matches. Drop a run adjacent to a `:` only when the
+                // `::` separators in target/span names: at depth zero
+                // (`my_crate :: module`) and at span-bracket depth
+                // (`t[my_crate :: module]`, where the stack top is the
+                // span `[...]` frame): padding around them otherwise
+                // reaches the parser inside the name token and never
+                // matches. Deeper contexts (a field value's regex
+                // class/parens/braces) keep their whitespace verbatim —
+                // the in-value branch above already handles brace
+                // values, and a class/paren top here is never a span
+                // name. Drop a run adjacent to a `:` only when the
                 // colon sits between identifier chars (or another
                 // `:`), so a stray colon in other content is untouched.
-                let colon_adjacent = stack.is_empty()
+                let colon_adjacent = (stack.is_empty()
+                    || matches!(stack.last(), Some(Frame::Bracket)))
                     && !prev_escaped
                     && ((prev == Some(':')
                         && next.is_some_and(|n| n.is_alphanumeric() || n == '_' || n == ':'))
@@ -1443,14 +1454,19 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                 let start = out.len();
                 out.push('[');
                 i += 1;
-                if i < chars.len() && chars[i] == '^' {
-                    out.push('^');
-                    i += 1;
-                }
-                let mut depth = 1usize;
-                let mut first = true;
-                while i < chars.len() && depth > 0 {
+                // Per-depth class stage stack (0 = just opened, 1 = after
+                // a leading `^`, 2 = content started), mirroring the
+                // directive scanners: a `]` at stage < 2 is the literal
+                // first class char (`[]...]`, `[^]...]`, and likewise for
+                // a nested class), never the class close. The old single
+                // `first` flag was cleared by the *outer* class's first
+                // content char, so a nested class whose first char was
+                // `]` misclosed at that `]` and shifted every following
+                // depth with it.
+                let mut stages: Vec<u8> = vec![0];
+                while i < chars.len() && !stages.is_empty() {
                     let ch = chars[i];
+                    let stage = *stages.last()?;
                     if ch == '\\' {
                         out.push('\\');
                         i += 1;
@@ -1461,21 +1477,44 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                         // as outside classes (`consume_escape_body`):
                         // codepoint forms, `\p{..}`, escaped separators.
                         consume_escape_body(&chars, &mut i, &mut out)?;
-                        first = false;
+                        if let Some(top) = stages.last_mut() {
+                            *top = 2;
+                        }
                         continue;
                     }
-                    if ch == ']' && !(first && depth == 1) {
-                        depth -= 1;
+                    if ch == ']' && stage < 2 {
+                        // Literal first class char (`[]...]` / `[^]...]`).
                         out.push(']');
                         i += 1;
-                        first = false;
+                        if let Some(top) = stages.last_mut() {
+                            *top = 2;
+                        }
+                        continue;
+                    }
+                    if ch == '^' && stage == 0 {
+                        out.push('^');
+                        i += 1;
+                        if let Some(top) = stages.last_mut() {
+                            *top = 1;
+                        }
                         continue;
                     }
                     if ch == '[' {
-                        depth += 1;
+                        // The `[` is content of the enclosing class: it
+                        // ends that class's first-char stage, then opens
+                        // the nested class at stage 0.
+                        if let Some(top) = stages.last_mut() {
+                            *top = 2;
+                        }
+                        stages.push(0);
                         out.push('[');
                         i += 1;
-                        first = false;
+                        continue;
+                    }
+                    if ch == ']' {
+                        stages.pop();
+                        out.push(']');
+                        i += 1;
                         continue;
                     }
                     match ch {
@@ -1486,9 +1525,11 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                         _ => out.push(ch),
                     }
                     i += 1;
-                    first = false;
+                    if let Some(top) = stages.last_mut() {
+                        *top = 2;
+                    }
                 }
-                if depth > 0 {
+                if !stages.is_empty() {
                     return None;
                 }
                 frames.last_mut()?.atoms.push(start);
@@ -1607,6 +1648,20 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                         let Some(expansion_len) = expansion_len else {
                             return None;
                         };
+                        // A bare digit atom expands to a bare digit run
+                        // (`1{3}` -> `111`): upstream would read that
+                        // pure-digit field value as a `u64` literal match
+                        // instead of the regex it is, so wrap the whole
+                        // expansion in a non-capturing group (`(?:111)`)
+                        // to keep it a regex. The wrapper's 5 bytes are
+                        // charged against the cap above.
+                        let wrap_digit_atom =
+                            atom.len() == 1 && atom.as_bytes()[0].is_ascii_digit();
+                        let expansion_len =
+                            expansion_len.checked_add(if wrap_digit_atom { 5 } else { 0 });
+                        let Some(expansion_len) = expansion_len else {
+                            return None;
+                        };
                         if atom_start
                             .checked_add(expansion_len)
                             .is_none_or(|total| total > MAX_REWRITTEN_FIELD_BYTES)
@@ -1614,10 +1669,11 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                             return None;
                         }
                         out.truncate(atom_start);
+                        let mut expansion = String::new();
                         match max {
                             Some(m) => {
                                 for _ in 0..min {
-                                    out.push_str(&atom);
+                                    expansion.push_str(&atom);
                                 }
                                 let extra = m - min;
                                 let mut tail = String::new();
@@ -1627,14 +1683,21 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                                         return None;
                                     }
                                 }
-                                out.push_str(&tail);
+                                expansion.push_str(&tail);
                             }
                             None => {
                                 for _ in 0..min {
-                                    out.push_str(&atom);
+                                    expansion.push_str(&atom);
                                 }
-                                out.push_str(&format!("(?:{})*", atom));
+                                expansion.push_str(&format!("(?:{})*", atom));
                             }
+                        }
+                        if wrap_digit_atom {
+                            out.push_str("(?:");
+                            out.push_str(&expansion);
+                            out.push(')');
+                        } else {
+                            out.push_str(&expansion);
                         }
                         if out.len() > MAX_REWRITTEN_FIELD_BYTES {
                             return None;
@@ -1781,7 +1844,15 @@ fn rewrite_problematic_directive(candidate: &str) -> Option<String> {
             }
             match ch {
                 '\\' => escaped = true,
-                '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
+                // Field depth in this brace-stripped scan is exactly the
+                // fields brace alone on the stack: a quote after `=`/`,`
+                // inside a nested quantifier brace, class or paren is
+                // regex content, not a quoted field value.
+                '"' if quote_starts_field_value(
+                    prev_significant,
+                    stack.len() == 1 && stack.last() == Some(&'{'),
+                ) =>
+                {
                     in_quote = true;
                 }
                 // Paren frames join the typed stack (as in
@@ -2588,6 +2659,52 @@ mod tests {
         let text = filter.to_string();
         assert!(text.contains("valid=debug"), "{text}");
         assert!(!text.contains("bad"), "{text}");
+    }
+
+    #[test]
+    fn quote_after_equals_inside_class_or_paren_does_not_start_a_value() {
+        // An `=` inside a regex class or a `(...)` group is content, not
+        // the field separator: the quote after it must not toggle quote
+        // state (it would otherwise pair across the directive and
+        // swallow the following comma).
+        for raw in [
+            r#"t[{msg=[a="b]}]=info, valid=debug"#,
+            r#"t[{msg=(a="b)}]=info, valid=debug"#,
+        ] {
+            let parts = split_directives(raw);
+            assert_eq!(parts.len(), 2, "{raw:?} -> {parts:?}");
+            assert!(parts[1].trim() == "valid=debug", "{raw:?} -> {parts:?}");
+            assert!(!directive_has_unbalanced(parts[0].trim()), "{raw:?}");
+        }
+        // `::` padding inside a span name (bracket depth > 0) drops like
+        // the depth-zero target case, while deeper regex content keeps
+        // its whitespace.
+        assert_eq!(
+            normalize_directive("t[my_crate :: module]=debug"),
+            "t[my_crate::module]=debug"
+        );
+        assert_eq!(
+            normalize_directive("t[my span :: sub {x=1}]=debug"),
+            "t[my span::sub{x=1}]=debug"
+        );
+    }
+
+    #[test]
+    fn digit_atom_expansion_is_group_wrapped_and_nested_class_first_close() {
+        let rw = |v: &str| rewrite_field_value(v).unwrap();
+        // A bare digit expansion stays a regex upstream (`(?:111)`), not
+        // a bare `u64` literal (`111`).
+        assert_eq!(rw("1{3}"), "(?:111)");
+        assert_eq!(rw("1{2,3}"), "(?:11(?:1)?)");
+        assert_eq!(rw("1{2,}"), "(?:11(?:1)*)");
+        assert_eq!(rw("12{2}"), "1(?:22)");
+        // Non-digit atoms expand unwrapped as before.
+        assert_eq!(rw("a{3}"), "aaa");
+        // A nested class whose first char is `]` keeps that `]` as
+        // literal class content; the class still closes at the matching
+        // outer `]`, and separators inside stay hex-escaped.
+        assert_eq!(rw(r"[[],]]"), r"[[]\x2c]]");
+        assert_eq!(rw(r"[^],]"), r"[^]\x2c]");
     }
 
     #[test]

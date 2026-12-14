@@ -330,15 +330,15 @@ describe('markdown plain-text + oversized-label bounds (round-23 #97)', () => {
     general: { localization: { 'en-us': {} } },
   };
 
-  it('oversized "<" flood: resolveLocalizedText completes <1s; no ">" means no tag exists, so the literal returns whole', () => {
+  it('oversized "<" flood: resolveLocalizedText completes <1s; output bounded at 4096 chars', () => {
     // The naive /<[^>]+>/g rescans the suffix at every '<' (~4s+
-    // measured at 100k). The bounded single-pass strip returns the
-    // tagless flood literally and fast.
+    // measured at 100k). Output is bounded (4096) and the strip is
+    // single-pass, so the flood resolves fast as the truncated literal.
     const raw = '<'.repeat(100000);
     const t0 = performance.now();
     const out = resolveLocalizedText(raw, sampleProject);
     expect(performance.now() - t0).toBeLessThan(1000);
-    expect(out).toBe(raw);
+    expect(out).toBe('<'.repeat(4096));
     // Normal tag stripping still works after the flood leg.
     expect(resolveLocalizedText('<b>Rain</b>', sampleProject)).toBe('Rain');
   });

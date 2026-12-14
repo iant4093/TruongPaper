@@ -23,7 +23,8 @@ use windows::Win32::System::Registry::{
 /// caller's fresh writes).
 static SET_ACCENT_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    EnumWindows, GetClassNameW, GetWindowThreadProcessId, SendMessageTimeoutW, HWND_BROADCAST,
+    SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
 };
 
 const ACCENT_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent");
@@ -226,6 +227,43 @@ fn send_setting_change(hwnd: HWND, timeout_ms: u32) -> Result<(), String> {
     }
 }
 
+/// One enumerated top-level window plus the identity captured when it
+/// was enumerated, for broadcast dedupe (round-45): the dedupe key is
+/// `(HWND, pid, tid, class)`, not the `HWND` alone. Handles are
+/// recycled — a window destroyed mid-broadcast can have its `HWND`
+/// reused by a brand-new window in another process/thread/class, and
+/// deduping on the handle alone would mistake that new window for an
+/// already-attempted one and never deliver to it. The full key only
+/// matches the same window enumerated again.
+#[derive(Clone, PartialEq)]
+struct BroadcastWindow {
+    hwnd: HWND,
+    pid: u32,
+    tid: u32,
+    class: String,
+}
+
+impl BroadcastWindow {
+    fn new(hwnd: HWND) -> Self {
+        let mut pid = 0u32;
+        // SAFETY: `pid` outlives the call; the API accepts any handle value.
+        let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        let mut class_buf = [0u16; 256];
+        // Clamp both ends (mirroring the other window-class reads): a
+        // negative return is an error (length 0), and a return at or
+        // above the buffer must never slice past it.
+        // SAFETY: `class_buf` is a writable UTF-16 buffer of its length.
+        let len =
+            (unsafe { GetClassNameW(hwnd, &mut class_buf) }.max(0) as usize).min(class_buf.len());
+        Self {
+            hwnd,
+            pid,
+            tid,
+            class: String::from_utf16_lossy(&class_buf[..len]),
+        }
+    }
+}
+
 /// Broadcasts `WM_SETTINGCHANGE("ImmersiveColorSet")` within `deadline`.
 ///
 /// `SendMessageTimeoutW`'s timeout applies per receiving window, so a single
@@ -250,13 +288,13 @@ fn broadcast_setting_change(deadline: std::time::Instant) -> Result<(), String> 
         Ok((remaining.as_millis() as u32).clamp(1, BROADCAST_PER_CALL_CAP_MS))
     }
 
-    fn enumerate_windows() -> Result<Vec<HWND>, String> {
+    fn enumerate_windows() -> Result<Vec<BroadcastWindow>, String> {
         struct EnumCtx {
-            windows: Vec<HWND>,
+            windows: Vec<BroadcastWindow>,
         }
         unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let ctx = &mut *(lparam.0 as *mut EnumCtx);
-            ctx.windows.push(hwnd);
+            ctx.windows.push(BroadcastWindow::new(hwnd));
             BOOL(1)
         }
         let mut ctx = EnumCtx {
@@ -297,13 +335,13 @@ fn broadcast_setting_change(deadline: std::time::Instant) -> Result<(), String> 
     // twice; the loop ends when a re-enumeration finds no new window,
     // and the shared deadline bounds it regardless (the per-window
     // `remaining_ms` check below returns once it passes).
-    let mut attempted: Vec<HWND> = Vec::new();
+    let mut attempted: Vec<BroadcastWindow> = Vec::new();
     let mut first_error: Option<String> = None;
     let mut accepted = 0usize;
     let mut pending = first_windows;
     loop {
-        for hwnd in pending {
-            attempted.push(hwnd);
+        for window in pending {
+            attempted.push(window.clone());
             // Recompute the remaining shared budget per window.
             let timeout_ms = match remaining_ms(deadline) {
                 Ok(ms) => ms,
@@ -322,7 +360,7 @@ fn broadcast_setting_change(deadline: std::time::Instant) -> Result<(), String> 
                     return Err(err);
                 }
             };
-            match send_setting_change(hwnd, timeout_ms) {
+            match send_setting_change(window.hwnd, timeout_ms) {
                 Ok(()) => accepted += 1,
                 Err(err) => {
                     tracing::debug!("accent broadcast: {err}");
@@ -348,9 +386,13 @@ fn broadcast_setting_change(deadline: std::time::Instant) -> Result<(), String> 
                 return Err(err);
             }
         };
-        let fresh: Vec<HWND> = now_windows
+        // Dedupe on the full `(HWND, pid, tid, class)` key
+        // (round-45): a reused `HWND` belonging to a new window
+        // (different pid/tid/class) is fresh and must be sent to,
+        // while the same window re-enumerated matches its key.
+        let fresh: Vec<BroadcastWindow> = now_windows
             .into_iter()
-            .filter(|hwnd| !attempted.contains(hwnd))
+            .filter(|window| !attempted.contains(window))
             .collect();
         if fresh.is_empty() {
             break;

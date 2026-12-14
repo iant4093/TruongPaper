@@ -466,19 +466,26 @@ fn mvar_tag_works(data: &[u8]) -> [u64; 3] {
         return [FLAT; 3];
     };
     // Last `MVAR` record wins (ttf-parser table lookup), validated.
+    // The `fvar` record likewise (for the coordinate-count pricing
+    // below).
+    let validated_range = |at: usize| match (sfnt_be_u32(data, at + 8), sfnt_be_u32(data, at + 12))
+    {
+        (Some(off), Some(len)) => {
+            let (off, len) = (off as usize, len as usize);
+            off.checked_add(len)
+                .is_some_and(|e| e <= data.len())
+                .then_some((off, len))
+        }
+        _ => None,
+    };
     let mut mvar_range: Option<(usize, usize)> = None;
+    let mut fvar_range: Option<(usize, usize)> = None;
     for rec in 0..num_tables {
         let at = base + 12 + rec * 16;
         if data.get(at..at + 4) == Some(b"MVAR".as_slice()) {
-            mvar_range = match (sfnt_be_u32(data, at + 8), sfnt_be_u32(data, at + 12)) {
-                (Some(off), Some(len)) => {
-                    let (off, len) = (off as usize, len as usize);
-                    off.checked_add(len)
-                        .is_some_and(|e| e <= data.len())
-                        .then_some((off, len))
-                }
-                _ => None,
-            };
+            mvar_range = validated_range(at);
+        } else if data.get(at..at + 4) == Some(b"fvar".as_slice()) {
+            fvar_range = validated_range(at);
         }
     }
     let Some((off, len)) = mvar_range else {
@@ -537,19 +544,27 @@ fn mvar_tag_works(data: &[u8]) -> [u64; 3] {
     {
         return [search; 3];
     }
-    // Region axis count (capped like the delta-set charge).
-    let axes = store
-        .checked_add(region_list_rel)
-        .and_then(|at| sfnt_be_u16(data, at))
-        .map(|v| (v as u64).min(64))
-        .unwrap_or(0);
+    // Price regions by the fvar COORDINATE count (capped at 64 by
+    // `fvar_coords_len`), not the region list's axis count: the
+    // evaluation loop iterates the font's variation coordinates
+    // (one per fvar axis), so a crafted region-list axis count of 0
+    // underpriced the walk and one of 64 overpriced a 1-axis face.
+    // No parseable fvar means no coordinates — no per-axis work.
+    let _ = region_list_rel;
+    let axes = fvar_range
+        .map(|(off, len)| fvar_coords_len(data.get(off..off + len)))
+        .unwrap_or(0) as u64;
     let mut works = [search; 3];
     for (idx, tag) in [b"hasc".as_slice(), b"hdsc".as_slice(), b"hlgp".as_slice()]
         .into_iter()
         .enumerate()
     {
         // Binary search the records by value tag (records are sorted
-        // by tag in a valid table; ttf-parser binary-searches too).
+        // by tag in a valid table; ttf-parser binary-searches too),
+        // keeping the LAST duplicate: a crafted table repeating a
+        // tag priced the first hit the search happened to land on,
+        // while the effective record (last-wins, like every other
+        // table/record lookup here) is the final duplicate.
         let (mut lo, mut hi) = (0usize, count);
         let mut found = None;
         while lo < hi {
@@ -558,7 +573,7 @@ fn mvar_tag_works(data: &[u8]) -> [u64; 3] {
             match data.get(at..at + 4) {
                 Some(rec_tag) if rec_tag == tag => {
                     found = Some(mid);
-                    break;
+                    lo = mid + 1;
                 }
                 Some(rec_tag) if rec_tag < tag => lo = mid + 1,
                 Some(_) => hi = mid,
@@ -824,10 +839,17 @@ impl<'a> FontMetrics<'a> {
     /// Scaled raw-`hhea` metric (no mvar delta) for `kind`
     /// (0=ascender, 1=descender, 2=line-gap): the fail-soft value
     /// when the mvar evaluation is gated over budget.
+    ///
+    /// The divisor is the raw height (ascender − descender), NOT
+    /// units-per-em: `ab_glyph`'s scaled metrics divide by
+    /// `height_unscaled` (`v_scale_factor = scale.y /
+    /// height_unscaled`, and `PxScale.y` IS the scaled height), so
+    /// dividing by upem here scaled the fail-soft ascent/descent by
+    /// height/upem relative to the in-budget path.
     fn raw_hhea_scaled(&self, kind: usize) -> f32 {
-        let upem = self.font.units_per_em().filter(|u| *u > 0.0);
-        match (raw_hhea_metric(self.font.font_data(), kind), upem) {
-            (Some(v), Some(u)) => v * self.scale.y / u,
+        let height = raw_hhea_height(self.font.font_data()).filter(|h| h.is_finite() && *h > 0.0);
+        match (raw_hhea_metric(self.font.font_data(), kind), height) {
+            (Some(v), Some(h)) => v * self.scale.y / h,
             _ => 0.0,
         }
     }

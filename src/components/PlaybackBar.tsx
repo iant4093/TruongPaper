@@ -77,6 +77,24 @@ const wallpaperErrorFor = (state: PlaybackState, monitorId: string): PlaybackSta
   } catch { return undefined; }
 };
 
+/** Safe `Object.entries` for the wallpaper-errors map: a throwing
+ *  enumerable getter on one entry must not abort the whole entries read —
+ *  keys are taken first (which reads no values), then each value is read
+ *  per-entry guarded, so one hostile entry degrades to a dropped entry
+ *  instead of a thrown render. */
+const safeWallpaperErrorEntries = (map: unknown): Array<[string, PlaybackState['wallpaperErrors'][string]]> => {
+  try {
+    if (!map || typeof map !== 'object' || Array.isArray(map)) return [];
+    let keys: string[];
+    try { keys = Object.keys(map as Record<string, unknown>); } catch { return []; }
+    const entries: Array<[string, PlaybackState['wallpaperErrors'][string]]> = [];
+    for (const key of keys) {
+      entries.push([key, safeRead(() => (map as Record<string, PlaybackState['wallpaperErrors'][string]>)[key], undefined) as PlaybackState['wallpaperErrors'][string]]);
+    }
+    return entries;
+  } catch { return []; }
+};
+
 /** Canonical pinned-native test (video/web/application, Rust-trimmed and
  *  case-folded; application via the store's trust classifier): a padded/
  *  cased stored type still pins its display to its own runtime. */
@@ -97,7 +115,7 @@ const isPinnedNativePlaybackType = (type: unknown): boolean => {
  *  PhotosApiView/MonitorsView routed resolution): fall back to that
  *  routed carrier entry. With no span evidence each display draws its
  *  own entry. */
-function drawnPlaybackFor(state: PlaybackState, monitorId: string | undefined) {
+export function drawnPlaybackFor(state: PlaybackState, monitorId: string | undefined) {
   const monitor = findMonitorById(state.monitors, monitorId);
   if (!monitor) return { monitor: undefined, wallpaper: undefined, photo: null as ReturnType<typeof currentWallpaperForMonitor>['photo'], drawsSpan: false };
   let drawn = monitor;
@@ -385,9 +403,7 @@ const LoadErrors: React.FC<{
   // for that slice", never throw the render.
   const monitorList = Array.isArray(monitors) ? monitors : [];
   const liveIds = new Set(monitorList.map((m) => monitorIdOf(m)).filter((id): id is string => typeof id === 'string'));
-  const errorEntries = wallpaperErrors && typeof wallpaperErrors === 'object' && !Array.isArray(wallpaperErrors)
-    ? Object.entries(wallpaperErrors)
-    : [];
+  const errorEntries = safeWallpaperErrorEntries(wallpaperErrors);
   const wallpaperList = Array.isArray(wallpapers) ? wallpapers : [];
   return <>
     {errorEntries
@@ -490,7 +506,10 @@ export const PlaybackBar: React.FC = () => {
     const failure = wallpaperErrorFor(stateNow, monitorId);
     const monitor = findMonitorById(stateNow.monitors, monitorId);
     if (!failure || !monitor) return; // missing monitor: no-op (its card is hidden)
-    const source = monitor.activeSource;
+    // Guarded activeSource read: a throwing getter / foreign source reads
+    // as no source (no-op) instead of escaping the retry click.
+    const source = safeRead(() => monitor.activeSource, undefined);
+    if (!source) return;
     const removalSeq = removalSeqRef.current;
     setRetryingIds((set) => new Set(set).add(monitorId));
     // Deferred invocation: a synchronous throw from the apply call must
@@ -716,7 +735,7 @@ export const PlaybackBar: React.FC = () => {
     // the kind/refresh verification in the handlers below.
     let ownEntryAtRemoval: PlaybackState['monitors'][number] | undefined;
     try {
-      ownEntryAtRemoval = stateAtRemoval.monitors.find((m) => m.monitorId === monitorId);
+      ownEntryAtRemoval = findMonitorById(stateAtRemoval.monitors, monitorId);
     } catch { ownEntryAtRemoval = undefined; }
     const ownTupleAtRemoval = ownEntryAtRemoval ? safeJsonStringify(ownEntryAtRemoval) : null;
     let spannedSecondaryAtRemoval = false;

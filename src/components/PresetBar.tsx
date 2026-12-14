@@ -270,7 +270,17 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
       const preset = await savePreset(wallpaperId, submittedName);
       // Apply the completion only to fields the user has not touched during the flight.
       if (rustTrim(nameRef.current) === submittedName) setName('');
-      appliedIdRef.current = preset.presetId;
+      // Applied-id live-list check (apply-path parity): record the saved
+      // preset as the applied rollback target only when it is still in
+      // the CURRENT live list at success — a wholesale replacement during
+      // the flight (backup restore deleting it) must not leave a dead id
+      // as the rollback target every later failure rolls back to.
+      try {
+        const livePresets: unknown = useAppStore.getState().presetsByWallpaper?.[wallpaperId];
+        if (Array.isArray(livePresets) && livePresets.some((p) => { try { return !!p && typeof p === 'object' && (p as { presetId?: unknown }).presetId === preset.presetId; } catch { return false; } })) {
+          appliedIdRef.current = preset.presetId;
+        }
+      } catch { /* unreadable list: leave the applied target unchanged */ }
       if (selectedRef.current === selectedAtStart) setSelected(preset.presetId);
       setMsg(`Saved "${preset.name}"`);
       setMsgError(false);

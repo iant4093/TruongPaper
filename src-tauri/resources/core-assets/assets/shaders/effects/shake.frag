@@ -37,7 +37,7 @@ void main() {
 	// derivative sign of the (possibly multi-sine NOISE) wave, not cos(t)
 	// (whose sign only matches d/dt sin(t)).
 	float wave_deriv = TpShakeWave(t + 0.001) - wave;
-	s = mix(1.0 - pow(1.0 - s, g_Friction.x), pow(s, g_Friction.y), step(0.0, wave_deriv));
+	s = mix(1.0 - pow(1.0 - s, max(g_Friction.x, 0.01)), pow(s, max(g_Friction.y, 0.01)), step(0.0, wave_deriv));
 	s = saturate((s - g_Bounds.x) / max(g_Bounds.y - g_Bounds.x, 0.0001));
 #if DIRECTION == 1
 	float offset = s;
@@ -49,7 +49,10 @@ void main() {
 	vec2 shift = flow * (offset * g_Amp * g_Amp);
 	vec4 color = texSample2D(g_Texture0, v_TexCoord + shift);
 #if MASK
-	float mask = texSample2D(g_Texture3, v_TexCoord + shift).r;
+	// The mask is sampled at the DESTINATION coordinate: it is painted
+	// in layer space aligned with the output pixel, so sampling it at
+	// the shifted source coordinate made the mask swim with the image.
+	float mask = texSample2D(g_Texture3, v_TexCoord).r;
 	color = mix(texSample2D(g_Texture0, v_TexCoord), color, mask);
 #endif
 	gl_FragColor = color;

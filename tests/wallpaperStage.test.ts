@@ -1477,3 +1477,62 @@ it('round-43 #93: re-append all-throw cross (no-parent variant) — root.insertB
   expect(p.root.append).toHaveBeenCalledTimes(2); // success path appends nothing
 });
 
+it('round-45 #93: append-only parent append THROWS on re-append — root.append fallback restores concealment, original dispatch error propagates, retry succeeds', () => {
+  const p = page({ coverParentRig: true, appendOnlyCoverParent: true });
+  expect(p.root.append).toHaveBeenCalledTimes(1); // conceal
+  armDispatchThrowOnce(p);
+  p.coverParentAppendOnly.mockImplementationOnce(() => { throw new Error('append-only parent append exploded45'); });
+  expect(() => p.reveal()).toThrow(/dispatch exploded \(round-42\)/);
+  // The append-only parent threw: the catch's inner fallback re-appends
+  // to the ROOT (second branch of the re-append catch), restoring
+  // concealment for the retry.
+  expect(p.coverParentAppendOnly).toHaveBeenCalledTimes(1);
+  expect(p.root.append).toHaveBeenCalledTimes(2);
+  expect(p.root.append).toHaveBeenLastCalledWith(p.cover);
+  expect(p.getComputedStyle(p.root)).toEqual({ opacity: '0' });
+  expect(p.dispatched).toEqual([]);
+  p.reveal();
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  expect(p.coverParentAppendOnly).toHaveBeenCalledTimes(1); // success path appends nothing
+});
+
+it('round-45 #93: display-restore THROW on the catch path — guarded (disabled restore + re-append still run, original error propagates, retry succeeds)', () => {
+  const p = page({ throwingDisplaySetter: true });
+  expect(p.root.append).toHaveBeenCalledTimes(1); // conceal
+  armDispatchThrowOnce(p);
+  expect(() => p.reveal()).toThrow(/dispatch exploded \(round-42\)/);
+  // disabledSets: neutralize [true], post-animate restore [false],
+  // catch-path restore [false] — the LAST write only lands if the
+  // throwing display-restore write before it was guarded (an unguarded
+  // restore throw would escape the catch and skip it + the re-append).
+  expect(p.disabledSets).toEqual([true, false, false]);
+  expect(p.root.append).toHaveBeenCalledTimes(2); // catch re-append ran
+  expect(p.getComputedStyle(p.root)).toEqual({ opacity: '0' });
+  expect(p.dispatched).toEqual([]);
+  // Retry: display writes still throw (both legs guarded), reveal lands.
+  p.reveal();
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  expect(p.disabledSets).toEqual([true, false, false, true, false]);
+});
+
+it('round-45 #93: null-root observer append-throw ORDERING — a throwing conceal append must NOT disconnect the observer; healed retry conceals + disconnects once', () => {
+  const p = page({ nullRootAtLoad: true, throwingRootAppend: true });
+  expect(p.observers).toHaveLength(1);
+  expect(p.root.append).not.toHaveBeenCalled();
+  p.document.documentElement = p.root;
+  // Root lands but append refuses: conceal() throws BEFORE the
+  // observer's disconnect line (the throw reaches the callback's
+  // dispatcher, as a real MutationObserver callback throw would), so
+  // the one-shot observer stays armed for the next mutation instead
+  // of being spent unconcealed.
+  expect(() => p.observers[0].cb()).toThrow(/root append exploded/);
+  expect(p.root.append).toHaveBeenCalledTimes(1);
+  expect(p.observers[0].disconnect).not.toHaveBeenCalled();
+  // Heal append: the next callback conceals and only NOW disconnects.
+  (p.root.append as ReturnType<typeof vi.fn>).mockImplementation(() => undefined);
+  p.observers[0].cb();
+  expect(p.root.append).toHaveBeenCalledTimes(2);
+  expect(p.root.append).toHaveBeenLastCalledWith(p.cover);
+  expect(p.observers[0].disconnect).toHaveBeenCalledTimes(1);
+});
+

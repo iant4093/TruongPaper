@@ -19,6 +19,10 @@ import { useAppStore } from '../src/store/useAppStore';
 describe('parseImportLink classification', () => {
   it.each([
     ['https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371', '2841928371'],
+    // Round-45 #96: plain http:// workshop links parse EXACTLY like https
+    // (the backend authority accepts http:'/'https:' schemes).
+    ['http://steamcommunity.com/sharedfiles/filedetails/?id=2841928371', '2841928371'],
+    ['http://www.steamcommunity.com/sharedfiles/filedetails/?id=1966389027&searchtext=rain', '1966389027'],
     ['https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371&searchtext=rain', '2841928371'],
     ['https://steamcommunity.com/workshop/filedetails/?id=1100550912', '1100550912'],
     ['steamcommunity.com/sharedfiles/filedetails?l=english&id=1966389027', '1966389027'],

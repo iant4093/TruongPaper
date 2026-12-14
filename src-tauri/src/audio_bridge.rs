@@ -169,7 +169,10 @@ pub fn sensitivity_gain(sensitivity: f32) -> f32 {
 /// held in a shared slot the failed closure's drop cannot reach —
 /// is leaked without a join rather than blocking the caller: a
 /// leaked duplicate worker is recoverable, a wedged frame loop is
-/// not.
+/// not. The leaked worker is still stopped first (below): forgetting
+/// it running would hold the capture device forever with no handle
+/// left to stop it, while a stopped worker exits on its own (the
+/// forgotten handle is then unreachable but harmless).
 fn drop_loser_offloaded(loser: Option<AudioBridge>) {
     let Some(loser) = loser else {
         return;
@@ -186,6 +189,12 @@ fn drop_loser_offloaded(loser: Option<AudioBridge>) {
         tracing::warn!(
             "audio bridge loser drop thread spawn failed ({err}); leaking the duplicate worker"
         );
+        // Set the worker's stop flag (and unpark it) before forgetting
+        // the handle, so the unreachable worker exits and releases
+        // its capture device instead of running leaked forever.
+        if let Some(loser) = shared.lock().as_ref() {
+            loser._worker.stop();
+        }
         std::mem::forget(shared);
     }
 }

@@ -297,6 +297,11 @@
             if (i in value) copy[i] = cloneValue(value[i], depth + 1);
           } catch (err) { continue; }
         }
+        // Restore the captured length (round-45): trailing holes (or
+        // a skipped final element) assigned nothing, so without this
+        // the copy's `length` shrinks to its last assigned index and
+        // consumers reading `.length` see a truncated array.
+        try { copy.length = length; } catch (err) { /* best-effort */ }
         return copy;
       }
       let proto;
@@ -306,19 +311,33 @@
       if (!cloneable) return value;
       const copy = {};
       seen.set(value, copy);
-      for (const key of payloadOwnKeys(value)) {
-        let nested;
+      // Guarded per-key clone (round-45): `payloadOwnKeys` itself can
+      // throw (a Proxy `ownKeys`/descriptor trap on this subtree) —
+      // that subtree is skipped (the registered empty copy is
+      // returned) instead of aborting the whole payload clone. Each
+      // key's read + nested clone + define is likewise guarded
+      // together: a throwing accessor, a nested subtree whose own
+      // guards still surface a throw, or a refused `defineProperty`
+      // skips only that key's subtree (`continue`), mirroring
+      // `assignOwnKeys` above and the array per-element guard.
+      let ownKeys;
+      try {
+        ownKeys = payloadOwnKeys(value);
+      } catch (err) {
+        return copy;
+      }
+      for (const key of ownKeys) {
         try {
-          nested = payloadOwnValue(value, key);
+          const nested = payloadOwnValue(value, key);
+          Object.defineProperty(copy, key, {
+            value: cloneValue(nested, depth + 1),
+            enumerable: true,
+            configurable: true,
+            writable: true,
+          });
         } catch (err) {
           continue; // a throwing accessor must not break delivery of the rest
         }
-        Object.defineProperty(copy, key, {
-          value: cloneValue(nested, depth + 1),
-          enumerable: true,
-          configurable: true,
-          writable: true,
-        });
       }
       return copy;
     };
@@ -391,10 +410,23 @@
   // must not suppress this generation's replay.
   const zeroKeyDeliveredAtCurrentGeneration = (entries, name) => {
     const generation = payloadGeneration(name);
+    // Called records only (round-45): a never-called stale attempt
+    // (recorded before a generation recheck superseded it, see the
+    // delivery loops) must not claim this generation's delivery.
     return Array.isArray(entries) && entries.some((e) =>
-      !!e && e.gen === generation && isZeroKeyPayload(e.payload));
+      !!e && !!e.called && e.gen === generation && isZeroKeyPayload(e.payload));
   };
-  const recordDelivery = (listener, name, fn, payload) => {
+  // `called` (round-45): whether the fn was actually invoked with
+  // this payload. The generation-recheck delivery loops record an
+  // in-flight attempt (`called: false`) before copying/rechecking —
+  // needed so a reentrant replay during the callback sees it — and
+  // flip it to `true` only at the moment the fn is actually called
+  // (`markDeliveryCalled` below). An attempt superseded by a newer
+  // generation (or skipped after the bounded recheck loop) stays
+  // never-called, and the matchers below neither identity-match nor
+  // coverage-count it: it never reached the fn. Call sites that
+  // record at/after an actual invocation keep the default `true`.
+  const recordDelivery = (listener, name, fn, payload, called = true) => {
     try {
       let byFn = lastDelivered.get(listener);
       if (!byFn) {
@@ -426,7 +458,7 @@
       for (let i = entries.length - 1; i >= 0; i--) {
         if (entries[i].payload === payload) entries.splice(i, 1);
       }
-      entries.push({ payload, seq: ++deliverySeq, gen: payloadGeneration(name) });
+      entries.push({ payload, seq: ++deliverySeq, gen: payloadGeneration(name), called: !!called });
       while (entries.length > DELIVERED_SET_LIMIT) entries.shift();
     } catch (err) { /* non-object listener/fn: delivery tracking is best-effort */ }
   };
@@ -487,7 +519,10 @@
     // `true === true` across pause periods must not identity-match a
     // previous period's delivery — only a record stamped at the CURRENT
     // `hostPausedGeneration` counts (mirrors `deliverSetPausedValue`).
-    const at = entries.findIndex((e) => e.payload === payload
+    // Called records only (round-45): a never-called stale attempt
+    // must not identity-match (nor, below, coverage-count) a payload
+    // the fn never received.
+    const at = entries.findIndex((e) => !!e.called && e.payload === payload
       && (name !== 'setPaused' || e.gen === payloadGeneration(name)));
     if (at >= 0) {
       // LRU touch (sequence preserved): a matched re-registration keeps this
@@ -504,7 +539,7 @@
     // listener was current) must still replay to this fn.
     if (isZeroKeyPayload(payload) && zeroKeyDeliveredAtCurrentGeneration(entries, name)) {
       const zeroAt = entries.findIndex((e) =>
-        e.gen === payloadGeneration(name) && isZeroKeyPayload(e.payload));
+        !!e.called && e.gen === payloadGeneration(name) && isZeroKeyPayload(e.payload));
       if (zeroAt >= 0) entries.push(entries.splice(zeroAt, 1)[0]);
       return true;
     }
@@ -516,7 +551,11 @@
     // Exact payload identity only for general; collective coverage is
     // sound only for merged property deltas.
     if (name === 'applyGeneralProperties') return false;
-    return payloadCoveredBy(payload, entries.map((e) => e.payload));
+    // Coverage counts only called records (round-45): collectively
+    // covering keys from a never-called stale attempt would claim
+    // deliveries the fn never received.
+    return payloadCoveredBy(payload,
+      entries.filter((e) => !!e.called).map((e) => e.payload));
     } catch (err) {
       return false;
     }
@@ -534,14 +573,17 @@
     try {
       const entries = deliveredEntries(listener, name, fn);
       if (!entries) return false;
-      if (entries.some((e) => e.payload === payload && e.seq > sinceSeq
+      // Called records only (round-45, as in `deliveredMatches`): an
+      // in-flight never-called attempt recorded by an outer dispatch
+      // whose copy is running right now is not a delivery yet.
+      if (entries.some((e) => !!e.called && e.payload === payload && e.seq > sinceSeq
         && (name !== 'setPaused' || e.gen === payloadGeneration(name)))) return true;
       // Zero-key in-dispatch replay (round-29): the replay recorded the
       // merged buffered `{}` under a different identity than this
       // dispatch's `{}` delta; the current-generation empty record made
       // during this dispatch is the match.
       return isZeroKeyPayload(payload) && entries.some((e) =>
-        e.seq > sinceSeq && e.gen === payloadGeneration(name) && isZeroKeyPayload(e.payload));
+        !!e.called && e.seq > sinceSeq && e.gen === payloadGeneration(name) && isZeroKeyPayload(e.payload));
     } catch (err) {
       return false;
     }
@@ -561,7 +603,8 @@
       const rec = watcherReplayed.get(listener);
       const recorded = rec && rec[name];
       if (!Array.isArray(recorded) || !recorded.length) return false;
-      if (recorded.some((e) => e && e.payload === payload
+      // Called records only (round-45, as in `deliveredMatches`).
+      if (recorded.some((e) => e && !!e.called && e.payload === payload
         && (name !== 'setPaused' || e.gen === payloadGeneration(name)))) return true;
       // Zero-key payload, fn-agnostic form (round-29): see
       // `deliveredMatches` — current-generation empty record only.
@@ -569,7 +612,8 @@
       // Wholesale general payloads: exact identity only (see
       // `deliveredMatches`); collective coverage only for merged deltas.
       if (name === 'applyGeneralProperties') return false;
-      return payloadCoveredBy(payload, recorded.map((e) => e && e.payload));
+      return payloadCoveredBy(payload,
+        recorded.filter((e) => !!e && !!e.called).map((e) => e.payload));
     } catch (err) {
       return false;
     }
@@ -585,7 +629,8 @@
       const rec = watcherReplayed.get(listener);
       const recorded = rec && rec[name];
       if (!Array.isArray(recorded) || !recorded.length) return false;
-      const since = recorded.filter((e) => e && e.seq > sinceSeq);
+      // Called records only (round-45, as in `deliveredMatchesSince`).
+      const since = recorded.filter((e) => e && !!e.called && e.seq > sinceSeq);
       if (!since.length) return false;
       if (since.some((e) => e.payload === payload
         && (name !== 'setPaused' || e.gen === payloadGeneration(name)))) return true;
@@ -601,7 +646,8 @@
       return false;
     }
   };
-  const recordWatcherReplay = (listener, name, payload) => {
+  // `called`: see `recordDelivery` (round-45).
+  const recordWatcherReplay = (listener, name, payload, called = true) => {
     try {
       let rec = watcherReplayed.get(listener);
       if (!rec) {
@@ -615,9 +661,41 @@
       }
       const at = recorded.findIndex((e) => e && e.payload === payload);
       if (at >= 0) recorded.splice(at, 1);
-      recorded.push({ payload, seq: ++deliverySeq, gen: payloadGeneration(name) });
+      recorded.push({ payload, seq: ++deliverySeq, gen: payloadGeneration(name), called: !!called });
       while (recorded.length > DELIVERED_SET_LIMIT) recorded.shift();
     } catch (err) { /* best-effort, as above */ }
+  };
+  // Flip the in-flight attempt recorded above to called (round-45),
+  // at the moment its fn is actually invoked: before the call, so a
+  // reentrant replay during the callback still sees the (now called)
+  // record and dedupes, while an attempt superseded before this
+  // point stays never-called and is excluded by every matcher.
+  // Best-effort like the recorders; finds the entry `recordDelivery`
+  // stored under `fn` (wrapper-unwrapped via `deliveredEntries`).
+  const markDeliveryCalled = (listener, name, fn, payload) => {
+    try {
+      const entries = deliveredEntries(listener, name, fn);
+      if (!entries) return;
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (entries[i] && entries[i].payload === payload) {
+          entries[i].called = true;
+          return;
+        }
+      }
+    } catch (err) { /* best-effort */ }
+  };
+  const markWatcherReplayCalled = (listener, name, payload) => {
+    try {
+      const rec = watcherReplayed.get(listener);
+      const recorded = rec && rec[name];
+      if (!Array.isArray(recorded)) return;
+      for (let i = recorded.length - 1; i >= 0; i--) {
+        if (recorded[i] && recorded[i].payload === payload) {
+          recorded[i].called = true;
+          return;
+        }
+      }
+    } catch (err) { /* best-effort */ }
   };
   // Per-listener+method "dispatch landed while unresolvable" sequence
   // (round-37): bumped by `deliverProperties` whenever a payload dispatch
@@ -816,6 +894,9 @@
       let invocationPayload = payload;
       let fn;
       let effectiveFn;
+      // Whether `fn` was actually invoked below (round-45): the catch
+      // records a throwing attempt only when the call happened.
+      let deliveryCalled = false;
       try {
         // Resolve the method at call time through the listener's getter on
         // every dispatch — never a function snapshot captured earlier, so a
@@ -904,13 +985,17 @@
         let skipDelivery = false;
         for (let attempt = 0; attempt < 8; attempt++) {
           const generationAtRecord = payloadGeneration(name);
-          recordDelivery(listener, name, effectiveFn, invocationPayload);
+          // In-flight attempt only (round-45): `called: false` until
+          // the actual call below, so an attempt superseded by the
+          // generation recheck (or skipped after the bounded loop)
+          // never counts as delivered in `deliveredMatches`.
+          recordDelivery(listener, name, effectiveFn, invocationPayload, false);
           // Also record the watcher-replay marker (shared dedupe): a getter
           // returning a fresh bound function per access defeats fn-identity
           // `deliveredMatches` in the watcher, and without this marker the
           // watcher would replay the same payload again on its next tick.
           // Recorded with the exact payload passed, like the per-fn record.
-          recordWatcherReplay(listener, name, invocationPayload);
+          recordWatcherReplay(listener, name, invocationPayload, false);
           deliveryCopy = copyPayloadForDelivery(invocationPayload);
           if (payloadGeneration(name) === generationAtRecord) break;
           const freshPayload =
@@ -926,6 +1011,12 @@
           if (attempt === 7) skipDelivery = true;
         }
         if (skipDelivery) continue;
+        // Actual call (round-45): flip the in-flight attempt to
+        // called immediately before invoking, so reentrant replay
+        // during the callback still dedupes against it.
+        deliveryCalled = true;
+        markDeliveryCalled(listener, name, effectiveFn, invocationPayload);
+        markWatcherReplayCalled(listener, name, invocationPayload);
         fn.call(listener, deliveryCopy);
       } catch (err) {
         // Mark the attempt per-fn (like accessor replay) as well as
@@ -946,7 +1037,11 @@
           // must still replay the missed payload.
           try { bumpUnresolvedMethod(listener, name); } catch (err) { /* best-effort */ }
         }
-        if (typeof fn === 'function') {
+        // Only if actually called (round-45): a throw before
+        // `fn.call` (resolve/record/copy) must not mark this payload
+        // attempted — the in-flight records stay never-called and a
+        // later replay can still deliver it.
+        if (deliveryCalled && typeof fn === 'function') {
           const recordFn = typeof effectiveFn === 'function' ? effectiveFn : fn;
           recordDelivery(listener, name, recordFn, invocationPayload);
           if (deliveredPayload !== invocationPayload) recordDelivery(listener, name, recordFn, deliveredPayload);
@@ -1232,38 +1327,70 @@
   const deliverSetPausedValue = (listener, value, force) => {
     if (!listener || (typeof listener !== 'object' && typeof listener !== 'function')) return false;
     if (!value && !force) return false;
-    let fn;
-    try { fn = resolveSetPausedFn(listener); } catch (err) { return false; }
-    if (typeof fn !== 'function') return false;
-    let effectiveFn = fn;
-    try { effectiveFn = effectiveListenerFn(listener, 'setPaused', fn); } catch (err) { effectiveFn = fn; }
-    try {
-      const entries = deliveredEntries(listener, 'setPaused', effectiveFn);
-      if (entries && entries.some((e) => e && e.payload === value && e.gen === hostPausedGeneration)) return false;
-      // Fresh-per-access getter: the per-fn record above can never match
-      // (a new bound fn every resolve), so also consult the fn-agnostic
-      // watcher record — suppressing only when a re-resolve proves this
-      // access really is a fresh identity (a stable replacement fn
-      // must still receive this pause period's state).
-      const rec = watcherReplayed.get(listener);
-      const recorded = rec && rec.setPaused;
-      if (Array.isArray(recorded) && recorded.some((e) =>
-        e && e.payload === value && e.gen === hostPausedGeneration)) {
-        let freshPerAccess = false;
-        try { freshPerAccess = resolveSetPausedFn(listener) !== fn; } catch (err) { freshPerAccess = false; }
-        if (freshPerAccess) return false;
+    // Bounded generation-recheck loop (round-45): resolving the
+    // method (and the effective-fn / fresh-per-access re-resolves in
+    // the dedupe check) runs page getters that can dispatch a pause
+    // transition, bumping `hostPausedGeneration` and delivering the
+    // fresh state reentrantly. `value` captured before the resolve
+    // is then stale — delivering (and recording, stamped at the new
+    // generation) it would resurrect the old state and poison the
+    // new generation's dedupe. Recapture `hostPaused` and retry
+    // (the retry's dedupe then suppresses when the nested
+    // transition already delivered it); give up after 8 moves.
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const generationAtResolve = payloadGeneration('setPaused');
+      let fn;
+      try { fn = resolveSetPausedFn(listener); } catch (err) { return false; }
+      if (typeof fn !== 'function') return false;
+      if (payloadGeneration('setPaused') !== generationAtResolve) {
+        value = hostPaused;
+        if (!value && !force) return false;
+        if (attempt === 7) return false;
+        continue;
       }
-    } catch (err) { /* dedupe is best-effort */ }
-    try { recordDelivery(listener, 'setPaused', effectiveFn, value); } catch (err) { /* best-effort */ }
-    try { recordWatcherReplay(listener, 'setPaused', value); } catch (err) { /* best-effort */ }
-    try {
-      fn.call(listener, value);
-    } catch (err) {
-      try { recordDelivery(listener, 'setPaused', effectiveFn, value); } catch (e) { /* best-effort */ }
-      try { recordWatcherReplay(listener, 'setPaused', value); } catch (e) { /* best-effort */ }
-      safeConsoleError('[TruongPaper WebBridge] setPaused error:', err);
+      let effectiveFn = fn;
+      try { effectiveFn = effectiveListenerFn(listener, 'setPaused', fn); } catch (err) { effectiveFn = fn; }
+      if (payloadGeneration('setPaused') !== generationAtResolve) {
+        value = hostPaused;
+        if (!value && !force) return false;
+        if (attempt === 7) return false;
+        continue;
+      }
+      try {
+        const entries = deliveredEntries(listener, 'setPaused', effectiveFn);
+        if (entries && entries.some((e) => e && !!e.called && e.payload === value && e.gen === hostPausedGeneration)) return false;
+        // Fresh-per-access getter: the per-fn record above can never match
+        // (a new bound fn every resolve), so also consult the fn-agnostic
+        // watcher record — suppressing only when a re-resolve proves this
+        // access really is a fresh identity (a stable replacement fn
+        // must still receive this pause period's state).
+        const rec = watcherReplayed.get(listener);
+        const recorded = rec && rec.setPaused;
+        if (Array.isArray(recorded) && recorded.some((e) =>
+          e && !!e.called && e.payload === value && e.gen === hostPausedGeneration)) {
+          let freshPerAccess = false;
+          try { freshPerAccess = resolveSetPausedFn(listener) !== fn; } catch (err) { freshPerAccess = false; }
+          if (freshPerAccess) return false;
+        }
+      } catch (err) { /* dedupe is best-effort */ }
+      if (payloadGeneration('setPaused') !== generationAtResolve) {
+        value = hostPaused;
+        if (!value && !force) return false;
+        if (attempt === 7) return false;
+        continue;
+      }
+      try { recordDelivery(listener, 'setPaused', effectiveFn, value); } catch (err) { /* best-effort */ }
+      try { recordWatcherReplay(listener, 'setPaused', value); } catch (err) { /* best-effort */ }
+      try {
+        fn.call(listener, value);
+      } catch (err) {
+        try { recordDelivery(listener, 'setPaused', effectiveFn, value); } catch (e) { /* best-effort */ }
+        try { recordWatcherReplay(listener, 'setPaused', value); } catch (e) { /* best-effort */ }
+        safeConsoleError('[TruongPaper WebBridge] setPaused error:', err);
+      }
+      return true;
     }
-    return true;
+    return false;
   };
   // Host pause/resume transition entry (playback hook + standalone
   // fallback below): update the tracked state (bumping the generation
@@ -1586,7 +1713,13 @@
       }
       const added = [];
       const seenLocal = new Set();
-      for (const file of files) {
+      // Index loop skipping holes (round-45): `for…of` yields
+      // `undefined` for a sparse hole, which would be delivered as
+      // an added "file" (and tracked in the delivered set). A hole
+      // is not a file — skip it, mirroring the random-pick loop.
+      for (let i = 0; i < files.length; i++) {
+        if (!(i in files)) continue;
+        const file = files[i];
         if (!set.has(file) && !seenLocal.has(file)) {
           seenLocal.add(file);
           added.push(file);
@@ -1959,6 +2092,9 @@
             payload = freshPayload;
             lastSeenGeneration = payloadGeneration(name);
           }
+          // Whether `current` was actually invoked below (round-45):
+          // the catch records a throwing attempt only when called.
+          let deliveryCalled = false;
           try {
             // Record the attempt before invoking (see `deliverProperties`):
             // a reentrant reassignment during the callback must not
@@ -1969,12 +2105,15 @@
             // recapture/record/copy the fresh payload if the generation
             // moved during record/copy, and skip this tick entirely
             // when the fresh payload already reached this fn.
+            // In-flight attempts are `called: false` (round-45) until
+            // the actual call, so a superseded attempt never counts
+            // as delivered.
             let deliveryCopy;
             let skipDelivery = false;
             for (let attempt = 0; attempt < 8; attempt++) {
               const generationAtRecord = payloadGeneration(name);
-              recordDelivery(listener, name, current, payload);
-              recordWatcherReplay(listener, name, payload);
+              recordDelivery(listener, name, current, payload, false);
+              recordWatcherReplay(listener, name, payload, false);
               deliveryCopy = copyPayloadForDelivery(payload);
               if (payloadGeneration(name) === generationAtRecord) break;
               const freshPayload = name === 'applyUserProperties' ? cachedProps
@@ -1991,6 +2130,9 @@
               if (attempt === 7) skipDelivery = true;
             }
             if (skipDelivery) return;
+            deliveryCalled = true;
+            markDeliveryCalled(listener, name, current, payload);
+            markWatcherReplayCalled(listener, name, payload);
             current.call(listener, deliveryCopy);
           } catch (err) {
             // Mark the attempt per-fn (like accessor replay) as well as
@@ -1998,9 +2140,13 @@
             // fresh-bound method resolves to a new identity every tick, so
             // without these markers it would be retried (and log) every
             // 50 ms with the same payload. It is retried only when the
-            // buffered payload itself changes.
-            recordDelivery(listener, name, current, payload);
-            recordWatcherReplay(listener, name, payload);
+            // buffered payload itself changes. Only if actually
+            // called (round-45): a throw in record/copy before the
+            // call leaves the attempt never-called for a later tick.
+            if (deliveryCalled) {
+              recordDelivery(listener, name, current, payload);
+              recordWatcherReplay(listener, name, payload);
+            }
             safeConsoleError('[TruongPaper WebBridge] ' + name + ' error:', err);
           }
         } catch (err) { /* the watcher must never break the page */ }
@@ -2215,6 +2361,8 @@
         let payloadGenerationAtCapture = null;
         let targetFn = fn;
         let effectiveFn = fn;
+        // Whether `targetFn` was actually invoked below (round-45).
+        let deliveryCalled = false;
         try {
           // Sync a page-redefined `wallpaperPropertyListener` at the
           // replay entry (round-37): if the window value was redefined
@@ -2327,8 +2475,10 @@
           let skipDelivery = false;
           for (let attempt = 0; attempt < 8; attempt++) {
             const generationAtRecord = payloadGeneration(name);
-            recordDelivery(listener, name, effectiveFn, payload);
-            recordWatcherReplay(listener, name, payload);
+            // In-flight attempt only (round-45): `called: false`
+            // until the actual call below.
+            recordDelivery(listener, name, effectiveFn, payload, false);
+            recordWatcherReplay(listener, name, payload, false);
             deliveryCopy = copyPayloadForDelivery(payload);
             if (payloadGeneration(name) === generationAtRecord) break;
             const freshPayload = name === 'setPaused'
@@ -2344,13 +2494,18 @@
             if (attempt === 7) skipDelivery = true;
           }
           if (skipDelivery) return;
+          deliveryCalled = true;
+          markDeliveryCalled(listener, name, effectiveFn, payload);
+          markWatcherReplayCalled(listener, name, payload);
           targetFn.call(listener, deliveryCopy);
         } catch (err) {
           // Record the attempt per-fn as well as fn-agnostically: a stable
           // throwing fn resolved by the watcher on its next tick must not be
           // invoked a second time with the same payload (its `lastSeen`
           // change would otherwise replay it, duplicating partial init).
-          if (payload) {
+          // Only if actually called (round-45): a throw before the
+          // call (resolve/record/copy) leaves it never-called.
+          if (deliveryCalled && payload) {
             recordDelivery(listener, name, effectiveFn, payload);
             recordWatcherReplay(listener, name, payload);
           }
@@ -2816,12 +2971,14 @@
       // could then be answered `undefined` instead of a file or ''.
       // Skip holes (and explicit `undefined` elements) entirely; a
       // list of only holes therefore answers '' below, like a miss.
+      // Explicit `null` elements are skipped too (round-45): a null
+      // pick would answer the callback `null` instead of a file/''.
       const items = [];
       if (list) {
         for (let i = 0; i < list.length; i++) {
           if (!(i in list)) continue;
           const item = list[i];
-          if (item !== undefined) items.push(item);
+          if (item !== undefined && item !== null) items.push(item);
         }
       }
       if (items.length > 0) {

@@ -106,7 +106,10 @@ const safeErrorText = (error: unknown): string => {
   // instead of the useless `[object Object]` String() fallback. A
   // throwing getter degrades to that fallback, never escapes.
   try {
-    if (error && typeof error === 'object') {
+    // Functions count too: a thrown function carrying a `message` property
+    // (plugin/test-double rejections are not always Error instances or plain
+    // objects) surfaces that text instead of its source dump.
+    if (error && (typeof error === 'object' || typeof error === 'function')) {
       try {
         const message: unknown = (error as { message?: unknown }).message;
         if (typeof message === 'string' && message) return message;
@@ -164,6 +167,12 @@ const swallowAsyncResult = (result: unknown): void => {
 function notify(info: AvailableUpdate | null): void {
   for (const fn of [...listeners]) {
     try {
+      // Membership recheck per listener: a listener removed (by an earlier
+      // listener in this same notify, or by itself) before its turn must
+      // not be called from this snapshot — unsubscribing is immediate.
+      let stillSubscribed = false;
+      try { stillSubscribed = listeners.has(fn); } catch { stillSubscribed = false; }
+      if (!stillSubscribed) continue;
       swallowAsyncResult(fn(info ? { ...info } : null));
     } catch {
       // One broken listener must not break the check or the other listeners.
@@ -227,7 +236,14 @@ async function checkForUpdateSnapshot(): Promise<AvailableUpdate | null> {
   // update: the same object is closed (or deferred while installing) by
   // the replaced-pending handling below, and closing it here too would
   // double-close it.
-  if (checked && !resolved && checked !== previous) {
+  // Closed re-offer guard: a method-less result that is ALREADY in
+  // `closedUpdates` (the plugin re-offered an object an earlier replace /
+  // install-finally already closed) must not be closed again or have its
+  // close deferred — a second close (or a deferred close landing in an
+  // install's finally) double-releases plugin resources.
+  let checkedAlreadyClosed = false;
+  try { checkedAlreadyClosed = !!checked && closedUpdates.has(checked as Update); } catch { checkedAlreadyClosed = false; }
+  if (checked && !resolved && checked !== previous && !checkedAlreadyClosed) {
     if (installingUpdate === checked) deferredClose.add(checked);
     else closeUpdate(checked);
   }
@@ -270,9 +286,16 @@ async function checkForUpdateSnapshot(): Promise<AvailableUpdate | null> {
   return info ? { ...info } : null;
 }
 
+/** Per-caller clone of a check result: concurrent callers sharing the
+ *  single-flight check must each receive their OWN summary object — one
+ *  caller mutating its result must not poison another caller's (or a
+ *  later `availableUpdate()`-derived) view. */
+const cloneForCaller = (info: AvailableUpdate | null): AvailableUpdate | null =>
+  (info ? { ...info } : null);
+
 /** Single in-flight: overlapping calls await the same check rather than racing `pending`. */
 export function checkForUpdate(): Promise<AvailableUpdate | null> {
-  if (checking) return checking;
+  if (checking) return checking.then(cloneForCaller);
   // Reserve the single-flight slot SYNCHRONOUSLY at function entry, BEFORE
   // the check implementation runs at all: the implementation synchronously
   // enters the plugin `check()` call, whose synchronous re-entry into
@@ -291,7 +314,7 @@ export function checkForUpdate(): Promise<AvailableUpdate | null> {
   const clear = () => { if (checking === run) checking = null; };
   run.then(clear, clear);
   checkForUpdateSnapshot().then(resolveRun, rejectRun);
-  return run;
+  return run.then(cloneForCaller);
 }
 
 /** Single in-flight: overlapping calls share the first install (and its progress callback). */
@@ -337,7 +360,14 @@ async function installSnapshot(onProgress: (downloaded: number, total: number | 
   // TOTAL request timeout unless overridden (plugin-updater 2.14.1 `commands::download`),
   // so the 20s check timeout would abort any real download — pass a minutes-scale
   // download timeout explicitly. The check keeps its own 20s.
+  // Settled gate: once the download promise settles (resolve OR reject),
+  // late plugin progress events must not reach the caller's callback —
+  // reporting progress for a finished/failed download (or during the
+  // install that follows) would mislead the UI.
+  let downloadSettled = false;
+  try {
   await update.download((event) => {
+    if (downloadSettled) return;
     // Parse the event under a guard: a null/throwing `event`/`data` read
     // (or a throwing `event` getter) skips the event instead of escaping
     // into the plugin Channel and aborting the download. The chunk length
@@ -382,6 +412,9 @@ async function installSnapshot(onProgress: (downloaded: number, total: number | 
       // Isolated: progress reporting is best-effort, the install continues.
     }
   }, { timeout: 30 * 60 * 1000 });
+  } finally {
+    downloadSettled = true;
+  }
   // Detach the desktop wallpaper hosts before the installer replaces the executable.
   await safeInvoke('runtime_shutdown_for_update');
   try {

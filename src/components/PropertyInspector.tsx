@@ -1442,6 +1442,28 @@ function stripTagsSinglePass(s: string): string {
   return out;
 }
 
+/** Label bound for resolved localized text (mirrors the markdown
+ *  renderer's MARKDOWN_MAX_LENGTH): a resolved label never exceeds it, so
+ *  the visual render and the plain/aria form bound the SAME text the same
+ *  way on every render. Truncation is idempotent (a truncated label
+ *  re-resolves to itself: it is already tag-stripped/trimmed and within
+ *  the bound), and never splits a surrogate pair at the cut. */
+const LOCALIZED_LABEL_MAX_LENGTH = 4096;
+const boundLocalizedLabel = (s: string): string => {
+  if (s.length <= LOCALIZED_LABEL_MAX_LENGTH) return s;
+  const cut = s.slice(0, LOCALIZED_LABEL_MAX_LENGTH);
+  const lastCode = cut.charCodeAt(cut.length - 1);
+  return lastCode >= 0xd800 && lastCode <= 0xdbff ? cut.slice(0, -1) : cut;
+};
+/** Bounded memoization for resolveLocalizedText, keyed BY VALUE (locale +
+ *  raw text + the resolved localized/en-us candidate strings), never by
+ *  project identity: a changed translation changes the key and resolves
+ *  fresh, while the per-render rescans of the tag strip over long labels
+ *  are served from cache. The cache is size-capped (oldest entry evicted)
+ *  so a stream of distinct labels cannot grow it without bound. */
+const LOCALIZED_LABEL_CACHE_MAX = 512;
+const localizedLabelCache = new Map<string, string>();
+
 /**
  * Resolves localized labels (e.g. "ui_browse_properties_scheme_color") from project.json.
  */
@@ -1456,34 +1478,57 @@ export function resolveLocalizedText(
   // fires (prop.key for labels, the option value for combo labels)
   // instead of String()-ifying to '[object Object]'.
   if (typeof rawText === 'object') return '';
-  if (typeof rawText !== 'string') return stripTagsSinglePass(String(rawText)).trim();
+  if (typeof rawText !== 'string') return boundLocalizedLabel(stripTagsSinglePass(String(rawText)).trim());
   if (!rawText) return '';
   const localization = project.general?.localization;
   // Own-property, string-only lookup: rawText like "constructor"/"toString" would otherwise
   // resolve through Object.prototype to a function and throw on .replace below.
-  const lookup = (map: Record<string, string> | undefined): string | undefined =>
-    map && Object.hasOwn(map, rawText) && typeof map[rawText] === 'string' ? map[rawText] : undefined;
+  const lookup = (map: Record<string, string> | undefined): string | undefined => {
+    try {
+      return map && Object.hasOwn(map, rawText) && typeof map[rawText] === 'string' ? map[rawText] : undefined;
+    } catch { return undefined; }
+  };
   // Empty-after-strip counts as MISSING: a whitespace/tag-only translation
   // kept by `??` produced an empty label and the fallback chain (en-us →
   // raw key → caller's prop.key) never fired, stranding the internal key
   // or a blank. Walk locale → en-us → raw, first non-empty stripped wins.
   const strip = (s: string): string => stripTagsSinglePass(s).trim();
-  const candidates: Array<{ text: string; fromRaw: boolean }> = [];
   const localized = lookup(localization?.[locale]);
-  if (localized !== undefined) candidates.push({ text: strip(localized), fromRaw: false });
-  if (locale !== 'en-us') {
-    const english = lookup(localization?.['en-us']);
-    if (english !== undefined) candidates.push({ text: strip(english), fromRaw: false });
+  const english = locale !== 'en-us' ? lookup(localization?.['en-us']) : undefined;
+  // Cache key BY VALUE over every input that can change the result.
+  let cacheKey = '';
+  try { cacheKey = JSON.stringify([locale, rawText, localized ?? null, english ?? null]); } catch { cacheKey = ''; }
+  if (cacheKey) {
+    try {
+      const hit = localizedLabelCache.get(cacheKey);
+      if (hit !== undefined) return hit;
+    } catch { /* cache unreadable: resolve fresh below */ }
   }
+  const candidates: Array<{ text: string; fromRaw: boolean }> = [];
+  if (localized !== undefined) candidates.push({ text: strip(localized), fromRaw: false });
+  if (english !== undefined) candidates.push({ text: strip(english), fromRaw: false });
   candidates.push({ text: strip(rawText), fromRaw: true });
   const winner = candidates.find((c) => c.text !== '');
-  if (!winner) return '';
-  const text = winner.text;
-  if (winner.fromRaw && /^ui_browse_properties_[a-z0-9_]+$/i.test(text)) {
-    return text.replace(/^ui_browse_properties_/i, '').split('_').filter(Boolean)
-      .map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(' ');
+  let result = '';
+  if (winner) {
+    const text = winner.text;
+    result = winner.fromRaw && /^ui_browse_properties_[a-z0-9_]+$/i.test(text)
+      ? text.replace(/^ui_browse_properties_/i, '').split('_').filter(Boolean)
+        .map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(' ')
+      : text;
+    result = boundLocalizedLabel(result);
   }
-  return text;
+  if (cacheKey) {
+    try {
+      if (localizedLabelCache.has(cacheKey)) localizedLabelCache.delete(cacheKey);
+      else if (localizedLabelCache.size >= LOCALIZED_LABEL_CACHE_MAX) {
+        const oldest = localizedLabelCache.keys().next().value;
+        if (oldest !== undefined) localizedLabelCache.delete(oldest);
+      }
+      localizedLabelCache.set(cacheKey, result);
+    } catch { /* cache write is best-effort */ }
+  }
+  return result;
 }
 
 /**
@@ -1498,18 +1543,19 @@ export function resolveLocalizedText(
  *  packaged Tauri webview (new windows are denied and nothing intercepts
  *  them), so clicks go through the shell opener instead, falling back to
  *  `window.open` where the plugin IPC is unavailable (plain-browser dev).
- *  The anchor keeps its href/target for modified clicks and no-JS paths. */
+ *  The anchor keeps its href/target for no-JS paths. */
 function openExternalLink(event: React.MouseEvent, href: string): void {
-  // Modified primary clicks (Cmd/Ctrl/Shift/Alt+click) keep their native
-  // meaning — let the default (target=_blank) happen instead of hijacking
-  // every click to a plain open. Middle-click arrives as `auxclick` (no
-  // click event fires): route button 1 through the shell opener too;
-  // other aux buttons (right-click menu) pass through.
+  // Modified primary clicks (Cmd/Ctrl/Shift/Alt+click) route through the
+  // shell opener TOO: their native meaning (new tab/window via
+  // target=_blank) is exactly what is dead in the packaged webview, so
+  // letting the default happen strands them as no-ops. Middle-click
+  // arrives as `auxclick` (no click event fires): route button 1 through
+  // the shell opener likewise; other aux buttons (right-click menu)
+  // pass through.
   if (event.type === 'auxclick') {
     if (event.button !== 1) return;
   } else {
     if (event.button !== 0) return;
-    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   }
   event.preventDefault();
   void Promise.resolve()
@@ -2134,7 +2180,10 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           reportedWriteErrorsRef.current.delete(writeKey);
         }
       });
-      onWriteErrorRef.current?.(error);
+      // Guarded: a throwing parent callback must not escape this catch
+      // as an unhandled rejection (the write failure is already logged
+      // by the queue drain path; the callback is only a notification).
+      try { onWriteErrorRef.current?.(error); } catch { /* parent callback threw: swallowed */ }
     });
   };
   // The usershortcut property currently capturing a key assignment, if any.
@@ -2595,8 +2644,10 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
             // fall back to the placeholder instead of a blank-ish '/' label.
             const poppedName = fileValueText.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? '';
             const rawDisplayName = poppedName || (!/^[\\/]+$/.test(fileValueText) ? fileValueText : '');
-            let fileDisplayName = rawDisplayName;
-            try { fileDisplayName = decodeURIComponent(rawDisplayName); } catch { /* keep raw */ }
+            // Raw name, never decodeURIComponent'd: the stored value is a
+            // filesystem path segment, not a URL — decoding would rename
+            // a file literally called "a%20b.png" to "a b.png".
+            const fileDisplayName = rawDisplayName;
             return (
               <div key={prop.key} className="property-field">
                 <span>{renderMarkdownLite(label)}</span>

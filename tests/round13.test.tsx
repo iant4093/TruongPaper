@@ -188,6 +188,23 @@ describe('useModalFocus', () => {
     view2.unmount();
   });
 
+  it('round-45 #94: IME composition Escape shield — isComposing and keyCode-229 Escapes neither close the dialog nor preventDefault (composition cancel preserved); the next plain Escape closes', () => {
+    const onClose = vi.fn();
+    render(<Dialog onClose={onClose} />);
+    // isComposing Escape: shielded. Not closed, and NOT prevented —
+    // fireEvent returns false only when defaultPrevented, so `true`
+    // pins that the browser's composition-cancel default survives.
+    expect(fireEvent.keyDown(document, { key: 'Escape', isComposing: true })).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
+    // keyCode-229 Escape (engines that don't set isComposing): same shield.
+    expect(fireEvent.keyDown(document, { key: 'Escape', keyCode: 229 })).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
+    // Composition over: the plain Escape closes exactly once (and is
+    // claimed: preventDefault -> fireEvent false).
+    expect(fireEvent.keyDown(document, { key: 'Escape' })).toBe(false);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it('restores focus to the opener when the modal deactivates', () => {
     const opener = document.createElement('button');
     opener.textContent = 'opener';

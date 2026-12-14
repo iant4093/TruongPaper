@@ -1986,4 +1986,53 @@ describe('GpuPicker', () => {
       vi.useRealTimers();
     }
   });
+
+  it('round-45 #96: hostile adapter entries — null/primitive/non-string-name/throwing-getter entries never crash the picker; usable entries survive, bogus kind reads "other" (never "undefined")', async () => {
+    const throwingName: Record<string, unknown> = { kind: 'dedicated' };
+    Object.defineProperty(throwingName, 'name', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('adapter name getter exploded96'); },
+    });
+    const throwingKind: Record<string, unknown> = { name: 'KindBoom GPU' };
+    Object.defineProperty(throwingKind, 'kind', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('adapter kind getter exploded96'); },
+    });
+    invokeMock.mockResolvedValue([
+      null,
+      42,
+      'string-entry',
+      {},
+      { name: 123, kind: 'dedicated' },
+      throwingName,
+      throwingKind,
+      { name: 'Bogus Kind GPU', kind: 'weird-kind', inUse: false, recommended: false },
+      { name: 'Good Integrated', kind: 'integrated', inUse: true, recommended: true },
+      { name: 'Plain Dedicated', kind: 'dedicated', inUse: false, recommended: false },
+    ]);
+    const onChange = vi.fn();
+    await act(async () => { render(<GpuPicker value="auto" onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+    // The recommended usable entry still drives 'auto' + the in-use line.
+    expect(combo.textContent).toContain('Good Integrated (integrated, recommended)');
+    expect(screen.getByRole('status').textContent).toBe('In use: Good Integrated');
+    await act(async () => { fireEvent.click(combo); });
+    const options = screen.getAllByRole('option').map((o) => o.textContent ?? '');
+    // Usable entries survive with correct labels; bogus kind falls back
+    // to 'other' — never the literal text 'undefined'.
+    expect(options).toContain('Good Integrated (integrated, recommended)');
+    expect(options).toContain('Plain Dedicated (dedicated)');
+    expect(options).toContain('Bogus Kind GPU (other)');
+    expect(options.join(' ')).not.toContain('undefined');
+    // Hostile non-usable entries are absent entirely.
+    expect(options.join(' ')).not.toContain('123');
+    // The throwing-kind entry: either skipped or labelled 'other' —
+    // never a crash and never '(undefined)'.
+    for (const label of options.filter((o) => o.includes('KindBoom'))) {
+      expect(label).toContain('(other)');
+    }
+    // Picking the bogus-kind GPU emits its adapter key.
+    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Bogus Kind GPU (other)' })); });
+    expect(onChange).toHaveBeenCalledWith('adapter:Bogus Kind GPU');
+  });
 });

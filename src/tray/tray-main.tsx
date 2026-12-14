@@ -180,7 +180,13 @@ export class StatusBannerErrorBoundary extends React.Component<
       if (this.latchResetPending) return;
       if (!force) {
         if (isStoreSignal) {
+          // Undefined-sentinel guard (mirroring the shell boundary in
+          // App.tsx): an unreadable/absent store toasts value (`undefined`)
+          // must never compare EQUAL to the catch record's absent `toasts`
+          // prop and suppress this reset as a same-commit signal — the
+          // subscription already verified the store identity changed.
           if (this.hasCatchRecord
+            && nextToasts !== undefined
             && nextResetKey === this.lastCatchResetKey
             && nextToasts === this.lastCatchToasts) return;
         } else {

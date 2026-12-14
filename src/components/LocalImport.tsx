@@ -131,6 +131,28 @@ export const LocalImport: React.FC<{
   const safeBoundingRect = (el: Element): DOMRect | null => {
     try { return el.getBoundingClientRect(); } catch { return null; }
   };
+  // Guarded containment: a throwing `contains` (foreign element/mock)
+  // reads as NOT contained instead of escaping the handler that asked.
+  const safeContains = (rootEl: Node | null | undefined, target: unknown): boolean => {
+    try { return !!rootEl && target instanceof Node && rootEl.contains(target); } catch { return false; }
+  };
+  // Guarded closest: a throwing/absent `closest` reads as no match.
+  const safeClosest = <T extends Element>(el: unknown, selector: string): T | null => {
+    try { return el instanceof Element ? el.closest<T>(selector) : null; } catch { return null; }
+  };
+  // Guarded class membership: a throwing/absent `classList` reads false.
+  const safeHasClass = (el: unknown, className: string): boolean => {
+    try { return el instanceof Element ? !!el.classList?.contains(className) : false; } catch { return false; }
+  };
+  // Guarded visibility reads: a throwing `hidden`/`visibilityState`
+  // getter reads as not-hidden instead of escaping the listener.
+  const documentIsHidden = (): boolean => {
+    let hidden = false;
+    let visibilityHidden = false;
+    try { hidden = document.hidden === true; } catch { hidden = false; }
+    try { visibilityHidden = document.visibilityState === 'hidden'; } catch { visibilityHidden = false; }
+    return hidden || visibilityHidden;
+  };
   const clearSuppressEscapeGuard = () => {
     suppressEscapeRepeatRef.current = false;
     if (suppressEscapeTimerRef.current !== null) {
@@ -166,17 +188,22 @@ export const LocalImport: React.FC<{
     }
   };
   useEffect(() => {
-    const outside = (event: Event) => !(event.target instanceof Node && root.current?.contains(event.target));
+    const outside = (event: Event) => !safeContains(root.current, event.target);
     const onAway = (event: Event) => {
       if (importInFlightRef.current && outside(event)) importAwayRef.current = true;
     };
     const onScrollKey = (event: Event) => {
-      if (!importInFlightRef.current) return;
-      const key = (event as KeyboardEvent).key;
-      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
-        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
-      if (document.activeElement !== document.body && event.target !== document.body) return;
-      importAwayRef.current = true;
+      // Guarded reads: a throwing `key` getter or throwing
+      // activeElement/body reads (foreign stub) must not escape this
+      // document listener — an unreadable read simply doesn't count.
+      try {
+        if (!importInFlightRef.current) return;
+        const key = (event as KeyboardEvent).key;
+        if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+          && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+        if (document.activeElement !== document.body && event.target !== document.body) return;
+        importAwayRef.current = true;
+      } catch { /* unreadable scroll-key read: not an away move */ }
     };
     const onEscapeDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || !suppressEscapeRepeatRef.current) return;
@@ -200,7 +227,7 @@ export const LocalImport: React.FC<{
     // and the failsafe timeout armed in the choosing effect bounds it
     // even when neither fires.
     const onWindowBlur = () => clearSuppressEscapeGuard();
-    const onVisibility = () => { if (document.visibilityState === 'hidden') clearSuppressEscapeGuard(); };
+    const onVisibility = () => { if (documentIsHidden()) clearSuppressEscapeGuard(); };
     document.addEventListener('pointerdown', onAway, true);
     document.addEventListener('wheel', onAway, true);
     document.addEventListener('touchmove', onAway, true);
@@ -285,7 +312,7 @@ export const LocalImport: React.FC<{
 
   useEffect(() => {
     if (!choosing) return;
-    const away = (event: Event) => { if (!root.current?.contains(event.target as Node)) setChoosing(false); };
+    const away = (event: Event) => { if (!safeContains(root.current, event.target)) setChoosing(false); };
     const key = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -322,17 +349,17 @@ export const LocalImport: React.FC<{
       // press blurts the focused item to null before the click — treating it
       // as internal lets that click toggle the menu closed on the first try
       // instead of closing on blur and reopening on click.
-      menuPointerDownRef.current = !!(target instanceof Node && root.current?.contains(target));
-      const item = target instanceof Element ? target.closest<HTMLElement>('.menu-popover .menu-item') : null;
+      menuPointerDownRef.current = safeContains(root.current, target);
+      const item = safeClosest<HTMLElement>(target, '.menu-popover .menu-item');
       pressedItemRef.current = item;
       // Track the press origin for ALL presses inside the root: an item
       // press uses the item element, a trigger/popover-padding press uses
       // the trigger/popover surface — so a drag-off release closes whenever
       // the press began inside the popover/trigger (the rect check in
       // pointerUp), not only for item-origin presses.
-      const insideEl = item && root.current?.contains(item) ? item
-        : target instanceof Element && root.current?.contains(target)
-          ? ((target.closest('.menu-popover') ?? triggerRef.current) as HTMLElement | null)
+      const insideEl = item && safeContains(root.current, item) ? item
+        : safeContains(root.current, target)
+          ? ((safeClosest(target, '.menu-popover') ?? triggerRef.current) as HTMLElement | null)
           : null;
       pressedInsideRef.current = insideEl;
       menuItemPressRef.current = !!item;
@@ -343,7 +370,7 @@ export const LocalImport: React.FC<{
       // with no item click to follow, stranding the open menu — close
       // now and restore focus to the trigger (the focusOut/pointerUp
       // guards below cover engines where the blur lands instead).
-      if (!item && insideEl?.classList?.contains('menu-popover')) {
+      if (!item && safeHasClass(insideEl, 'menu-popover')) {
         // Cancel the press's default BEFORE restoring focus: Chromium's
         // mousedown default on the non-focusable padding would otherwise
         // drop focus to <body> AFTER this capture-phase focus() (and the
@@ -370,7 +397,7 @@ export const LocalImport: React.FC<{
         body = document.body;
       } catch { return; }
       try {
-        if (active === body || (active instanceof Node && !!root.current?.contains(active))) {
+        if (active === body || safeContains(root.current, active)) {
           safeFocus(triggerRef.current);
         }
       } catch { /* contains guarded: focus restore is best-effort */ }
@@ -391,7 +418,7 @@ export const LocalImport: React.FC<{
       const pressedItem = pressedItemRef.current;
       if (menuItemPressRef.current && pressedItem) {
         const target = event.target;
-        const releaseItem = target instanceof Element ? target.closest('.menu-item') : null;
+        const releaseItem = safeClosest(target, '.menu-item');
         // Guarded rect: a throwing getBoundingClientRect reads as
         // outside (fail-safe close below, which clears the press state
         // incl. menuPointerDownRef) instead of escaping pointerup.
@@ -411,7 +438,7 @@ export const LocalImport: React.FC<{
       // no focus inside it (it would capture Escape later). Treat it as
       // outside-ish: close and restore focus to the trigger.
       const pressedInsideEarly = pressedInsideRef.current;
-      if (pressedInsideEarly && !menuItemPressRef.current && pressedInsideEarly.classList?.contains('menu-popover')) {
+      if (pressedInsideEarly && !menuItemPressRef.current && safeHasClass(pressedInsideEarly, 'menu-popover')) {
         clearItemPress();
         setChoosing(false);
         safeFocus(triggerRef.current);
@@ -478,8 +505,8 @@ export const LocalImport: React.FC<{
     // mousedown separately from pointerdown).
     const paddingMouseDown = (event: Event) => {
       const target = event.target;
-      if (!(target instanceof Element) || !root.current?.contains(target)) return;
-      if (!target.closest('.menu-popover') || target.closest('.menu-item')) return;
+      if (!safeContains(root.current, target)) return;
+      if (!safeClosest(target, '.menu-popover') || safeClosest(target, '.menu-item')) return;
       event.preventDefault();
     };
     // Release outside the window may never reach the document: window
@@ -488,7 +515,7 @@ export const LocalImport: React.FC<{
     // (or stranded on <body>) — otherwise the focused item unmounts and
     // focus is dropped with no recovery.
     const windowBlur = () => { clearItemPress(); setChoosing(false); restoreTriggerFocusIfInside(); };
-    const visibility = () => { if (document.hidden) { clearItemPress(); setChoosing(false); restoreTriggerFocusIfInside(); } };
+    const visibility = () => { if (documentIsHidden()) { clearItemPress(); setChoosing(false); restoreTriggerFocusIfInside(); } };
     const focusOut = (event: FocusEvent) => {
       // Tabbing past the last item (or focus leaving the popover any other way) closes it,
       // so aria-expanded never reports an open menu that focus has already left.
@@ -500,14 +527,14 @@ export const LocalImport: React.FC<{
       // the open menu — close it and restore focus to the trigger.
       if (!event.relatedTarget && menuPointerDownRef.current) {
         const pressedEl = pressedInsideRef.current;
-        if (pressedEl && !menuItemPressRef.current && pressedEl.classList?.contains('menu-popover')) {
+        if (pressedEl && !menuItemPressRef.current && safeHasClass(pressedEl, 'menu-popover')) {
           clearItemPress();
           setChoosing(false);
           safeFocus(triggerRef.current);
         }
         return;
       }
-      if (root.current && !(event.relatedTarget instanceof Node && root.current.contains(event.relatedTarget))) {
+      if (root.current && !safeContains(root.current, event.relatedTarget)) {
         clearItemPress();
         setChoosing(false);
       }
@@ -517,7 +544,7 @@ export const LocalImport: React.FC<{
     // a padding press dropped it to <body>), close instead of leaving a
     // stale menu that captures Escape later.
     const focusIn = (event: Event) => {
-      if (!(event.target instanceof Node && root.current?.contains(event.target))) {
+      if (!safeContains(root.current, event.target)) {
         clearItemPress();
         setChoosing(false);
       }
@@ -647,9 +674,13 @@ export const LocalImport: React.FC<{
             setChoosing(true);
             return;
           }
-          const items = [...(root.current?.querySelectorAll<HTMLElement>('.menu-popover .menu-item:not(:disabled)') ?? [])];
-          if (items.length === 0) return;
+          // preventDefault FIRST: the navigation keys must never scroll
+          // the page, even when the item query below throws or comes
+          // back empty.
           event.preventDefault();
+          let items: HTMLElement[] = [];
+          try { items = [...(root.current?.querySelectorAll<HTMLElement>('.menu-popover .menu-item:not(:disabled)') ?? [])]; } catch { items = []; }
+          if (items.length === 0) return;
           let at = -1;
           try { at = items.indexOf(document.activeElement as HTMLElement); } catch { at = -1; }
           const next = event.key === 'Home' ? 0

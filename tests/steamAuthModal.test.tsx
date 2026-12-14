@@ -558,6 +558,50 @@ describe('<SteamAuthModal />', () => {
     expect(invokeMock).not.toHaveBeenCalled();
   });
 
+  it('round-45 #94: QR all-light matrix — blank payload shows the retry button (no canvas, no "QR code ready"), and retry starts a session', async () => {
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true, qrMatrix: [[false, false], [false, false]] });
+      render(<SteamAuthModal />);
+    });
+    // All-light is NOT usable: no canvas painted, no ready announcement.
+    expect(document.querySelector('canvas')).toBeNull();
+    expect(screen.queryByText('QR code ready')).toBeNull();
+    expect(ctx.rects).toEqual([]);
+    const retry = screen.getByRole('button', { name: /QR code/ });
+    await act(async () => { fireEvent.click(retry); });
+    expect(invokeMock).toHaveBeenCalledWith('steam_login_qr', undefined);
+  });
+
+  it('round-45 #95: usableQrMatrix corrupt shapes — non-array/empty/empty-row/corrupt-row/all-light/single-light/throwing-cell all render the retry state, never a canvas', async () => {
+    const throwingCellRow: unknown[] = [true];
+    Object.defineProperty(throwingCellRow, '0', {
+      configurable: true,
+      enumerable: true,
+      get() { throw new Error('cell getter exploded45'); },
+    });
+    const corruptShapes: Array<{ label: string; matrix: unknown }> = [
+      { label: 'non-array matrix', matrix: 'nope' },
+      { label: 'empty matrix', matrix: [] },
+      { label: 'empty row', matrix: [[]] },
+      { label: 'corrupt second row', matrix: [[true], 'not-a-row'] },
+      { label: 'all-light', matrix: [[false, false]] },
+      { label: 'single light cell', matrix: [[false]] },
+      { label: 'throwing cell getter', matrix: [throwingCellRow] },
+      { label: 'null matrix', matrix: null },
+    ];
+    for (const { label, matrix } of corruptShapes) {
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true, qrMatrix: matrix as never });
+        render(<SteamAuthModal />);
+      });
+      expect(document.querySelector('canvas'), label).toBeNull();
+      expect(screen.queryByText('QR code ready'), label).toBeNull();
+      expect(screen.getByRole('button', { name: /QR code/ }), label).toBeTruthy();
+      cleanup();
+    }
+    expect(ctx.rects).toEqual([]);
+  });
+
   it('handles a full-size QR matrix (finder patterns included)', async () => {
     const matrix = buildDemoQrMatrix(29);
     await act(async () => {

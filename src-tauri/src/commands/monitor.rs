@@ -1745,6 +1745,16 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".config")
         || lower.ends_with(".vbs")
         || lower.ends_with(".vbe")
+        // VBScript / VBA sources a script host loads by path (`.vb`
+        // Visual Basic, `.bas` VBA/BASIC modules) alongside `.vbs` above.
+        || lower.ends_with(".vb")
+        || lower.ends_with(".bas")
+        // PowerShell type/session configuration data (`.ps2xml` type
+        // files, `.psc2` session-state cache): a PowerShell host loads
+        // them by path from the companion folder (`$PSHOME`/module dir),
+        // so their text is fingerprint-bound like `.ps1xml` above.
+        || lower.ends_with(".ps2xml")
+        || lower.ends_with(".psc2")
         || lower.ends_with(".js")
         || lower.ends_with(".jsx")
         || lower.ends_with(".jse")
@@ -1816,6 +1826,15 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".pif")
         || lower.ends_with(".application")
         || lower.ends_with(".appref-ms")
+        // Windows Settings/App launch artefacts (`.settingcontent-ms`,
+        // `.appcontent-ms`: XML the shell launches a Settings page/app
+        // from by path) and Windows Sandbox configurations (`.wsb`:
+        // names the sandbox image, mapped folders and logon command a
+        // host runs) — each names code/content to launch, so its text
+        // is fingerprint-bound like the artefacts above.
+        || lower.ends_with(".settingcontent-ms")
+        || lower.ends_with(".appcontent-ms")
+        || lower.ends_with(".wsb")
         // Remote Desktop connection files (`.rdp`): an `mstsc` host
         // loads one by path and it names the target/credentials/
         // gateways to connect with — bound like the launch artefacts
@@ -4879,11 +4898,51 @@ pub(crate) async fn show_photo(
     // to `None`, emit `current` as `Ok`, and the `Photo{None}` recovery
     // (draw a new photo) would never fire — the display stays blank.
     // Treating it as no current photo takes the draw path below instead.
-    let current = current.filter(|item| {
+    let mut current = current.filter(|item| {
         PathBuf::from(&item.file_path).is_file()
             && (!match_orientation
                 || crate::commands::photo::photo_matches_display(app, monitor_id, item))
     });
+    // Undecodable assigned photo: existence alone is not enough — a
+    // corrupt/truncated file decodes to `None` and would install
+    // `Photo{Some(path)}` with nothing drawn, and the `Photo{None}`
+    // recovery (draw a new photo) never fires for it. Decode once here
+    // (skipped when the photo is already on screen, whose in-memory
+    // image needs no decode) and treat a failed decode like a missing
+    // file at resume, taking the draw-new path below. A `None` decode
+    // with no live renderer attached is NOT a failure (`decode_for_desktop`
+    // returns `None` without one and the render thread decodes the path
+    // itself), so only a renderer-attached `None` counts as undecodable.
+    // The successful decode is reused by the resume branch below instead
+    // of paying for a second one.
+    let mut resume_predecoded = None;
+    let mut resume_prechecked = false;
+    let mut resume_undecodable = false;
+    if let Some(item) = &current {
+        let path = PathBuf::from(&item.file_path);
+        let routed = state.host.route_apply(monitor_id, true);
+        let on_screen = state.host.monitor(&routed).is_some_and(|rt| {
+            rt.active
+                == ActiveRuntime::Photo {
+                    path: Some(path.clone()),
+                }
+        });
+        if !on_screen {
+            let decoded = crate::commands::photo::decode_for_desktop(&state.host, &path).await;
+            if decoded.is_none() && state.host.live_renderer_attached() {
+                resume_undecodable = true;
+            } else {
+                resume_predecoded = decoded;
+                resume_prechecked = true;
+            }
+        }
+    }
+    if resume_undecodable {
+        tracing::warn!(
+            "assigned photo for {monitor_id} cannot be decoded; drawing a new photo instead"
+        );
+        current = None;
+    }
     match current {
         Some(item) => {
             let path = PathBuf::from(&item.file_path);
@@ -4902,8 +4961,15 @@ pub(crate) async fn show_photo(
                         path: Some(path.clone()),
                     }
             });
+            // Reuse the undecodable-check decode above when it ran (the
+            // routed entry may have been replaced since, in which case
+            // `on_screen` here is false and the pre-decode still names
+            // this path); decode here only when the pre-check was
+            // skipped because the photo was on screen *then*.
             let decoded = if on_screen {
                 None
+            } else if resume_prechecked {
+                resume_predecoded.clone()
             } else {
                 crate::commands::photo::decode_for_desktop(&state.host, &path).await
             };
@@ -4980,6 +5046,7 @@ pub(crate) async fn show_photo(
                 rotate_photo_for_locked_monitor(app, photo, monitor_id, draw_new).await
             {
                 tracing::warn!("no photo available for {monitor_id} yet: {err}");
+                let mut fallback_restored = false;
                 if let Some(item) = current_any.filter(|item| Path::new(&item.file_path).is_file())
                 {
                     let path = PathBuf::from(&item.file_path);
@@ -4999,9 +5066,18 @@ pub(crate) async fn show_photo(
                     });
                     let decoded = if on_screen {
                         None
+                    } else if resume_prechecked && PathBuf::from(&item.file_path) == path {
+                        resume_predecoded.clone()
                     } else {
                         crate::commands::photo::decode_for_desktop(&state.host, &path).await
                     };
+                    // Same undecodable rule as the resume pre-check above:
+                    // a renderer-attached `None` decode is a corrupt file,
+                    // not a photo to install blank — leave it unrestored
+                    // and fall through to the previous-source rollback
+                    // below instead of returning Ok over a blank display.
+                    let undecodable =
+                        !on_screen && decoded.is_none() && state.host.live_renderer_attached();
                     let (source, transition) = set_photo_host_source(state, monitor_id)?;
                     crate::commands::photo::set_host_caption(app, state, &item);
                     let routed_now = state.host.route_apply(monitor_id, true);
@@ -5011,7 +5087,7 @@ pub(crate) async fn show_photo(
                                 path: Some(path.clone()),
                             }
                     });
-                    if !on_screen_now {
+                    if !on_screen_now && !undecodable {
                         crate::commands::updater::ensure_not_updater_shutdown()?;
                         crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
                         let decoded_keep = decoded.clone();
@@ -5024,16 +5100,26 @@ pub(crate) async fn show_photo(
                             decoded_keep.as_deref(),
                         );
                     }
-                    // Like every other apply path: tell listeners what is on screen now.
-                    let _ = app.emit(
-                        EVENT_WALLPAPER_CHANGED,
-                        WallpaperChangedPayload {
-                            monitor_id,
-                            source: &source,
-                            current_item: Some(&item),
-                            transition_used: transition.as_str(),
-                        },
-                    );
+                    if undecodable {
+                        tracing::warn!(
+                            "current photo for {monitor_id} cannot be decoded; \
+                             not restoring it as a fallback"
+                        );
+                    } else {
+                        // Like every other apply path: tell listeners what is on screen now.
+                        let _ = app.emit(
+                            EVENT_WALLPAPER_CHANGED,
+                            WallpaperChangedPayload {
+                                monitor_id,
+                                source: &source,
+                                current_item: Some(&item),
+                                transition_used: transition.as_str(),
+                            },
+                        );
+                        fallback_restored = true;
+                    }
+                }
+                if fallback_restored {
                     return Ok(());
                 }
                 // Persist the source captured at rotate entry (above), not a
@@ -5834,6 +5920,21 @@ mod tests {
         assert!(is_executable_companion_name("main.mjs"));
         assert!(is_executable_companion_name("MAIN.CJS"));
         assert!(is_executable_companion_name("MAIN.MJS"));
+        // VB/VBA sources, PowerShell type/session data, Windows
+        // Settings/App launch artefacts and Sandbox configs bind.
+        for name in [
+            "mod.vb",
+            "mod.bas",
+            "types.ps2xml",
+            "session.psc2",
+            "page.settingcontent-ms",
+            "app.appcontent-ms",
+            "sandbox.wsb",
+            "MOD.VB",
+            "SANDBOX.WSB",
+        ] {
+            assert!(is_executable_companion_name(name), "{name} must bind");
+        }
         assert!(is_executable_companion_name("view.jsx"));
         assert!(is_executable_companion_name("app.tsx"));
         assert!(is_executable_companion_name("VIEW.JSX"));

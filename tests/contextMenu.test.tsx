@@ -1892,4 +1892,104 @@ describe('context menu', () => {
       field.remove();
     }
   });
+
+  it('round-45 #95: hidden-field MATRIX — every hidden/inert variant disables Cut/Copy/Paste/Select all; visible-override and fixed-null-offsetParent variants stay enabled', async () => {
+    const byLabel = (items: ReturnType<typeof contextMenuItems>, label: string) => items.find((i) => i.label === label)!;
+    const readText = vi.fn(async () => 'PASTE45');
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: vi.fn(async () => {}), readText },
+    });
+    const makeField = (rig: (field: HTMLInputElement, wrap: HTMLDivElement) => void) => {
+      const wrap = document.createElement('div');
+      const field = document.createElement('input');
+      field.type = 'text';
+      field.value = 'hello45';
+      rig(field, wrap);
+      wrap.appendChild(field);
+      document.body.appendChild(wrap);
+      try { field.setSelectionRange(1, 3); } catch { /* selection unavailable: Paste/SelectAll still pin inertness */ }
+      return { field, wrap };
+    };
+    const expectAllDisabled = (label: string, field: HTMLInputElement) => {
+      const items = contextMenuItems(field, actions());
+      for (const itemLabel of ['Cut', 'Copy', 'Paste', 'Select all']) {
+        expect(byLabel(items, itemLabel).disabled, `${label}: ${itemLabel}`).toBe(true);
+      }
+    };
+    const expectAllEnabled = (label: string, field: HTMLInputElement) => {
+      const items = contextMenuItems(field, actions());
+      // Paste/Select all key purely on inert/readonly state (selection
+      // present here, so Cut/Copy enable too).
+      expect(byLabel(items, 'Paste').disabled, `${label}: Paste`).toBeFalsy();
+      expect(byLabel(items, 'Select all').disabled, `${label}: Select all`).toBeFalsy();
+      expect(byLabel(items, 'Cut').disabled, `${label}: Cut`).toBeFalsy();
+      expect(byLabel(items, 'Copy').disabled, `${label}: Copy`).toBeFalsy();
+    };
+    const variants: Array<{ label: string; rig: (f: HTMLInputElement, w: HTMLDivElement) => void; enabled: boolean }> = [
+      { label: 'visible control', rig: () => {}, enabled: true },
+      { label: 'field display:none', rig: (f) => { f.style.display = 'none'; }, enabled: false },
+      { label: 'field visibility:hidden', rig: (f) => { f.style.visibility = 'hidden'; }, enabled: false },
+      { label: 'field visibility:collapse', rig: (f) => { f.style.visibility = 'collapse'; }, enabled: false },
+      { label: 'ancestor display:none', rig: (_f, w) => { w.style.display = 'none'; }, enabled: false },
+      { label: 'ancestor visibility:hidden', rig: (_f, w) => { w.style.visibility = 'hidden'; }, enabled: false },
+      { label: 'ancestor visibility:hidden + field visible override', rig: (f, w) => { w.style.visibility = 'hidden'; f.style.visibility = 'visible'; }, enabled: true },
+      { label: 'inert ancestor', rig: (_f, w) => { w.setAttribute('inert', ''); }, enabled: false },
+      { label: 'field inert property', rig: (f) => { (f as unknown as { inert: boolean }).inert = true; }, enabled: false },
+      { label: 'own null offsetParent', rig: (f) => { Object.defineProperty(f, 'offsetParent', { configurable: true, value: null }); }, enabled: false },
+      { label: 'own null offsetParent + fixed position', rig: (f) => { Object.defineProperty(f, 'offsetParent', { configurable: true, value: null }); f.style.position = 'fixed'; }, enabled: true },
+    ];
+    try {
+      for (const { label, rig, enabled } of variants) {
+        const { field, wrap } = makeField(rig);
+        try {
+          if (enabled) expectAllEnabled(label, field);
+          else expectAllDisabled(label, field);
+        } finally { wrap.remove(); }
+      }
+      // Run-level backstop: Paste.run() on a display:none field must not
+      // even READ the clipboard (guard returns before readText), mutate
+      // nothing, and toast nothing.
+      useFeedback.setState({ toasts: [] });
+      readText.mockClear();
+      const { field, wrap } = makeField((f) => { f.style.display = 'none'; });
+      try {
+        await byLabel(contextMenuItems(field, actions()), 'Paste').run();
+        expect(readText).not.toHaveBeenCalled();
+        expect(field.value).toBe('hello45');
+        expect(useFeedback.getState().toasts).toEqual([]);
+      } finally { wrap.remove(); }
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => '') } });
+    }
+  });
+
+  it('round-45 #95: ContextMenu button 1/2 legs — middle/right-button clicks on a menu item never run it (menu stays); left click runs', async () => {
+    const playbackNext = vi.fn(async () => {});
+    const setPlaybackPaused = vi.fn(async () => {});
+    render(<ContextMenu onOpenSettings={vi.fn()} />);
+    await act(async () => {
+      useAppStore.setState({
+        monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' } }] as never,
+        selectedMonitorId: 'M1',
+        playbackNext,
+        setPlaybackPaused,
+      });
+    });
+    await act(async () => { fireEvent.contextMenu(document.body); });
+    const nextItem = screen.getByRole('menuitem', { name: 'Next wallpaper' });
+    // Middle button (1): not an activation.
+    await act(async () => { fireEvent.click(nextItem, { button: 1 }); });
+    expect(playbackNext).not.toHaveBeenCalled();
+    expect(screen.getByRole('menu')).toBeTruthy();
+    // Right button (2): not an activation either (the contextmenu that
+    // opened the menu must not fall through into a click-run).
+    await act(async () => { fireEvent.click(nextItem, { button: 2 }); });
+    expect(playbackNext).not.toHaveBeenCalled();
+    expect(screen.getByRole('menu')).toBeTruthy();
+    // Left button (0) runs exactly once.
+    await act(async () => { fireEvent.click(nextItem, { button: 0 }); });
+    expect(playbackNext).toHaveBeenCalledTimes(1);
+    expect(playbackNext).toHaveBeenCalledWith('M1');
+  });
 });

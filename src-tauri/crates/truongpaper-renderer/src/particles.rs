@@ -1797,13 +1797,19 @@ impl ParticleSystemInstance {
                 op.apply_with_center_offset(p, dt, life_frac, time, &cps, center_offset);
             }
             // A NaN / inf from a bad expression would corrupt the vertex buffer.
+            // Age/lifetime ride along: a NaN lifetime never satisfies
+            // `age >= lifetime` (immortal particle feeding NaN life
+            // fractions into every operator and vertex), so the
+            // post-step filter is the only place it can die.
             let finite = p.position.is_finite()
                 && p.velocity.is_finite()
                 && p.size.is_finite()
                 && p.alpha.is_finite()
                 && p.rotation.is_finite()
                 && p.angular_velocity.is_finite()
-                && p.color.is_finite();
+                && p.color.is_finite()
+                && p.age.is_finite()
+                && p.lifetime.is_finite();
             if !finite {
                 // Non-finite removal is a death like any other: emit the
                 // death event (position sanitised per component, since
@@ -3596,6 +3602,7 @@ pub fn parse_vec3_str(s: &str, default: Vec3) -> Vec3 {
 fn parse_vec3_json(val: Option<&Value>, default: Vec3) -> Vec3 {
     match val {
         Some(Value::String(s)) => parse_vec3_str(s, default),
+        Some(Value::Array(items)) => parse_vec3_json_array(items, default),
         Some(Value::Number(n) | Value::BigNumber(n, _)) => {
             // Saturate like the `*_saturating` arm below: a huge numeric
             // component clamps to the signed f32 bound instead of dropping
@@ -3604,6 +3611,37 @@ fn parse_vec3_json(val: Option<&Value>, default: Vec3) -> Vec3 {
         }
         _ => default,
     }
+}
+
+/// Array spelling (`[1, 2, 3]`, numeric-string elements, `{value}`
+/// elements) of a vec3 field: tokens are rendered in order and fed
+/// through [`parse_vec3_str`], so component handling (saturating
+/// overflow, dropped non-numeric tokens shifting later components,
+/// 1-token splat, 2-token zero-fill) matches the string spelling
+/// exactly. BigNumber lexemes pass through verbatim so overflow
+/// tokens saturate instead of formatting through f64 infinity text.
+fn parse_vec3_json_array(items: &[Value], default: Vec3) -> Vec3 {
+    fn collect(v: &Value, depth: usize, out: &mut Vec<String>) {
+        if depth > 4 {
+            return;
+        }
+        match crate::scene_assets::unwrap_value(v) {
+            Value::Number(n) => out.push(n.to_string()),
+            Value::BigNumber(_, lex) => out.push(lex.clone()),
+            Value::String(s) => out.extend(s.split_whitespace().map(str::to_string)),
+            Value::Array(inner) => {
+                for item in inner {
+                    collect(item, depth + 1, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut tokens = Vec::new();
+    for item in items {
+        collect(item, 0, &mut tokens);
+    }
+    parse_vec3_str(&tokens.join(" "), default)
 }
 
 /// Like [`parse_vec3_json`], but components saturate to the f32 range
@@ -3617,6 +3655,7 @@ fn parse_vec3_json_saturating(val: Option<&Value>, default: Vec3) -> Vec3 {
         // numeric overflow tokens saturate — the inline copy kept
         // literal-inf components as ±f32::MAX and NaN as 0 in-slot.
         Some(Value::String(s)) => parse_vec3_str(s, default),
+        Some(Value::Array(items)) => parse_vec3_json_array(items, default),
         Some(Value::Number(n) | Value::BigNumber(n, _)) => Vec3::splat(clamp_f64_to_f32(*n)),
         _ => default,
     }

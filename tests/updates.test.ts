@@ -1022,4 +1022,30 @@ describe('services/updates', () => {
       unlisten();
     }
   });
+
+  it('round-45 #95: listener mutation isolation — a mutating listener poisons neither the next listener, concurrent callers, the check result, nor availableUpdate()', async () => {
+    const m = await freshModule();
+    checkMock.mockResolvedValue(fakeUpdate());
+    const pristine = {
+      version: '1.1.0', currentVersion: '1.0.0',
+      date: '2025-01-02T00:00:00Z', notes: 'Faster Liquid Glass transitions',
+    };
+    const seenSecond: unknown[] = [];
+    m.onUpdateChange((u) => {
+      if (u) { u.version = 'HACKED45'; u.notes = 'HACKED'; u.currentVersion = '0.0.0'; }
+    });
+    m.onUpdateChange((u) => { seenSecond.push(u ? { ...u } : u); });
+    const [callerA, callerB] = await Promise.all([m.checkForUpdate(), m.checkForUpdate()]);
+    // Per-listener clone: the second listener receives the pristine summary.
+    expect(seenSecond).toEqual([pristine]);
+    // Both concurrent callers receive pristine own clones.
+    expect(callerA).toEqual(pristine);
+    expect(callerB).toEqual(pristine);
+    expect(callerA).not.toBe(callerB);
+    // Caller-side mutation does not reach availableUpdate() or the peer caller.
+    callerA!.version = 'HACKED-CALLER45';
+    expect(m.availableUpdate()).toEqual(pristine);
+    expect(callerB!.version).toBe('1.1.0');
+    expect(seenSecond).toEqual([pristine]);
+  });
 });

@@ -3594,8 +3594,13 @@ impl SceneState {
         // Only sound-bound keys (a sound layer's visibility/volume binding)
         // dirty the sound flush: other property changes cannot move the
         // plans (script writes the apply pulled are caught by the flush
-        // gate's visibility-signature comparison instead).
-        self.sound_dirty =
+        // gate's visibility-signature comparison instead). OR, never
+        // assign: a still-pending replan (`sound_dirty` left set by the
+        // debounce gate or by a non-owner flush, which consume nothing —
+        // only a replan that actually ran clears it in
+        // `flush_pending_reload`) must survive a later non-sound apply
+        // instead of being overwritten back to false.
+        self.sound_dirty |=
             match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json) {
                 Ok(changed) => {
                     let bound = self.runtime.sound_bound_property_keys();
@@ -4749,6 +4754,28 @@ impl MonitorRenderer {
                     self.to = None;
                     self.transition_started = None;
                     self.compositor.invalidate_caches();
+                    // The dropped content must leave the surface this
+                    // pass: `dirty` (consumed by `present_clear`'s
+                    // `dirty = false`) is the only signal that repaints a
+                    // `Content::None` monitor, and nothing above set it —
+                    // the previous scene/photo frame stayed on screen for
+                    // a generation that will never submit a preview. Drop
+                    // the stale in-flight markers with it: a late
+                    // `finish_photo`/`finish_scene` for the replaced
+                    // load must not install (or keep the loop awake) for
+                    // this generation, and a preserved `ready_scene`
+                    // would strand the monitor presenting nothing. With
+                    // `awaiting_photo` cleared, the cleared surface also
+                    // engages `present_clear` in `frame` even though
+                    // `load_failed` was just reset above and the host
+                    // still names a (now nonexistent) preview.
+                    self.dirty = true;
+                    self.awaiting_photo = None;
+                    self.awaiting_scene_size = None;
+                    self.awaiting_photo_cap = None;
+                    if let Some(stale) = self.ready_scene.take() {
+                        discard(stale);
+                    }
                     return;
                 }
                 // Registered and showable on the re-read: fall through to
@@ -5376,8 +5403,20 @@ impl MonitorRenderer {
             return should_render;
         }
         if matches!(self.content, Content::None) {
+            // Clear when nothing is in flight either (`awaiting_photo`
+            // none): a load in flight (preview/scene decode submitted)
+            // keeps the previous frame on screen until it lands, but a
+            // synced-empty generation — no host runtime, a failed load,
+            // or a vanished preview label whose awaits were dropped in
+            // `sync_content` — has no coming frame to preserve for, so
+            // its cleared surface must present even though the host
+            // still names the vanished preview and `load_failed` was
+            // reset. (`present_clear` consumes `dirty`, so this fires
+            // once per drop, not every pass.)
             if self.dirty
-                && (self.load_failed || rt.is_none_or(|r| r.active == ActiveRuntime::None))
+                && (self.load_failed
+                    || self.awaiting_photo.is_none()
+                    || rt.is_none_or(|r| r.active == ActiveRuntime::None))
             {
                 self.present_clear(device, queue);
             }

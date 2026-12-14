@@ -42,15 +42,19 @@ precision highp float;
 #define CAST3(x) (vec3(x))
 #define CAST4(x) (vec4(x))
 #define CAST3X3(x) (mat3(x))
+#define float1 float
 #define float2 vec2
 #define float3 vec3
 #define float4 vec4
+#define int1 int
 #define int2 ivec2
 #define int3 ivec3
 #define int4 ivec4
+#define uint1 uint
 #define uint2 uvec2
 #define uint3 uvec3
 #define uint4 uvec4
+#define bool1 bool
 #define bool2 bvec2
 #define bool3 bvec3
 #define bool4 bvec4
@@ -235,13 +239,20 @@ fn prepare_shader_stage(
         }
     }
 
-    // Rule 3: Replace #require LightingV1 and gl_FragColor -> out_FragColor
+    // Rule 3: Replace #require LightingV1 and gl_FragColor -> out_FragColor.
+    // The LightingV1 stub defines a function, so it may be emitted only
+    // once per stage: a second `#require` (in the source or via an
+    // included header) emitted a duplicate definition naga rejects.
+    let mut lighting_v1_emitted = false;
     for line in expanded_body.lines() {
         if directive_rest(line.trim(), "require")
             .is_some_and(|rest| rest.split_whitespace().next() == Some("LightingV1"))
         {
-            out.push_str(LIGHTING_V1_STUB);
-            out.push('\n');
+            if !lighting_v1_emitted {
+                lighting_v1_emitted = true;
+                out.push_str(LIGHTING_V1_STUB);
+                out.push('\n');
+            }
         } else if stage == WeShaderStage::Fragment {
             out.push_str(&line.replace("gl_FragColor", "out_FragColor"));
             out.push('\n');
@@ -634,6 +645,7 @@ fn parse_varying_decl(core: &str) -> Option<(&str, usize, &str)> {
     }
     let ty = &masked[tok_s..tok_e];
     let width = match ty {
+        "float" | "int" | "uint" | "bool" | "float1" | "int1" | "uint1" | "bool1" => 1,
         "vec2" | "float2" | "ivec2" | "uvec2" | "bvec2" => 2,
         "vec3" | "float3" | "ivec3" | "uvec3" | "bvec3" => 3,
         "vec4" | "float4" | "ivec4" | "uvec4" | "bvec4" => 4,
@@ -964,7 +976,7 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
     for line in joined_varying_decl_lines(frag_src) {
         let line = line.as_str();
         let trimmed = line.trim();
-        let core = trimmed.split("//").next().unwrap_or(trimmed).trim();
+        let core = split_real_line_comment(trimmed, false).0.trim();
         // Statement-boundary segments: a declaration after a same-line
         // statement (`float x; varying vec4 v_X;`) parses from its own
         // segment, and the declarator list is split at its terminating
@@ -1022,7 +1034,7 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
         let line = owned_line.as_str();
         let trimmed = line.trim();
         let indent = &line[..line.len() - line.trim_start().len()];
-        let core = trimmed.split("//").next().unwrap_or(trimmed).trim();
+        let core = split_real_line_comment(trimmed, false).0.trim();
         let base_of = |seg: &str| {
             // Masked scan (see the fragment scan above): a comment-led
             // declarator segment's first token is the comment, not the name.
@@ -1078,7 +1090,13 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
                             // interpolation. `smooth` is the default and stays
                             // implicit (as in the 450 rewrite).
                             let interp_prefix: String = {
-                                let cleaned = strip_layout_parens(seg);
+                                // Masked scan: a block comment among the
+                                // head tokens (`varying /* flat */ vec2 …`)
+                                // read as the first token and ended the
+                                // qualifier run (or a comment token spelled
+                                // like a qualifier counted as one).
+                                let masked_seg = strip_comments(seg);
+                                let cleaned = strip_layout_parens(&masked_seg);
                                 let mut seen: Vec<&str> = Vec::new();
                                 for tok in cleaned.split_whitespace() {
                                     let tok = tok.trim_end_matches(';');
@@ -1136,8 +1154,8 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
         // Declaration upgrade. Grouped declarations are split into one line per
         // declarator so only the linked names change width (a grouped `vec2` type is
         // shared by every declarator in GLSL).
-        let comment = match line.split_once("//") {
-            Some((_, c)) => format!(" //{c}"),
+        let comment = match split_real_line_comment(line, false).1 {
+            Some(c) => format!(" //{c}"),
             None => String::new(),
         };
         let prefix = trimmed[..seg_start].trim_end();
@@ -1418,7 +1436,7 @@ fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
             }
         };
     let type_width = |ty: &str| match ty {
-        "float" | "int" | "uint" | "bool" => Some(1),
+        "float" | "int" | "uint" | "bool" | "float1" | "int1" | "uint1" | "bool1" => Some(1),
         "vec2" | "float2" | "int2" | "uint2" | "bool2" | "ivec2" | "uvec2" | "bvec2" => Some(2),
         "vec3" | "float3" | "int3" | "uint3" | "bool3" | "ivec3" | "uvec3" | "bvec3" => Some(3),
         "vec4" | "float4" | "int4" | "uint4" | "bool4" | "ivec4" | "uvec4" | "bvec4" => Some(4),
@@ -1585,7 +1603,7 @@ fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
 /// (`arr[0]` → element width) — the declared width alone cannot.
 fn declared_array_names(src: &str) -> HashMap<String, usize> {
     let type_width = |ty: &str| match ty {
-        "float" | "int" | "uint" | "bool" => Some(1),
+        "float" | "int" | "uint" | "bool" | "float1" | "int1" | "uint1" | "bool1" => Some(1),
         "vec2" | "float2" | "int2" | "uint2" | "bool2" | "ivec2" | "uvec2" | "bvec2" => Some(2),
         "vec3" | "float3" | "int3" | "uint3" | "bool3" | "ivec3" | "uvec3" | "bvec3" => Some(3),
         "vec4" | "float4" | "int4" | "uint4" | "bool4" | "ivec4" | "uvec4" | "bvec4" => Some(4),
@@ -1787,7 +1805,7 @@ fn declared_array_element_widths(src: &str) -> HashMap<String, (usize, usize)> {
     // conflicting shape (different dims/width, or a plain declaration
     // of the same name) drops the name, mirroring the base scans.
     let type_width = |ty: &str| match ty {
-        "float" | "int" | "uint" | "bool" => Some(1),
+        "float" | "int" | "uint" | "bool" | "float1" | "int1" | "uint1" | "bool1" => Some(1),
         "vec2" | "float2" | "int2" | "uint2" | "bool2" | "ivec2" | "uvec2" | "bvec2" => Some(2),
         "vec3" | "float3" | "int3" | "uint3" | "bool3" | "ivec3" | "uvec3" | "bvec3" => Some(3),
         "vec4" | "float4" | "int4" | "uint4" | "bool4" | "ivec4" | "uvec4" | "bvec4" => Some(4),
@@ -1895,7 +1913,7 @@ fn declared_array_element_widths(src: &str) -> HashMap<String, (usize, usize)> {
 /// legal GLSL, but cheap to guard) drop the name entirely.
 fn declared_function_return_widths(src: &str) -> HashMap<String, usize> {
     let type_width = |ty: &str| match ty {
-        "float" | "int" | "uint" | "bool" => Some(1),
+        "float" | "int" | "uint" | "bool" | "float1" | "int1" | "uint1" | "bool1" => Some(1),
         "vec2" | "float2" | "int2" | "uint2" | "bool2" | "ivec2" | "uvec2" | "bvec2" => Some(2),
         "vec3" | "float3" | "int3" | "uint3" | "bool3" | "ivec3" | "uvec3" | "bvec3" => Some(3),
         "vec4" | "float4" | "int4" | "uint4" | "bool4" | "ivec4" | "uvec4" | "bvec4" => Some(4),
@@ -1991,9 +2009,11 @@ fn declared_int_function_names(src: &str) -> HashSet<String> {
                 | "uvec3"
                 | "uvec4"
                 | "int2"
+                | "int1"
                 | "int3"
                 | "int4"
                 | "uint2"
+                | "uint1"
                 | "uint3"
                 | "uint4"
         )
@@ -2108,9 +2128,11 @@ fn declared_integer_names(src: &str) -> HashSet<String> {
                 | "uvec3"
                 | "uvec4"
                 | "int2"
+                | "int1"
                 | "int3"
                 | "int4"
                 | "uint2"
+                | "uint1"
                 | "uint3"
                 | "uint4"
         )
@@ -2125,9 +2147,11 @@ fn declared_integer_names(src: &str) -> HashSet<String> {
                     | "vec3"
                     | "vec4"
                     | "float2"
+                    | "float1"
                     | "float3"
                     | "float4"
                     | "bool2"
+                    | "bool1"
                     | "bool3"
                     | "bool4"
                     | "bvec2"
@@ -3737,7 +3761,7 @@ fn inside_sample_call(src: &str) -> Option<String> {
 fn declared_function_param_widths(src: &str) -> HashMap<String, Vec<Vec<usize>>> {
     let type_width = |ty: &str| -> Option<usize> {
         match ty {
-            "float" | "int" | "uint" | "bool" => Some(1),
+            "float" | "int" | "uint" | "bool" | "float1" | "int1" | "uint1" | "bool1" => Some(1),
             "vec2" | "float2" | "int2" | "uint2" | "bool2" | "ivec2" | "uvec2" | "bvec2" => Some(2),
             "vec3" | "float3" | "int3" | "uint3" | "bool3" | "ivec3" | "uvec3" | "bvec3" => Some(3),
             "vec4" | "float4" | "int4" | "uint4" | "bool4" | "ivec4" | "uvec4" | "bvec4" => Some(4),
@@ -4230,6 +4254,7 @@ fn texcoord_ctor_width(word: &str) -> Option<usize> {
         | "textureGrad" | "textureProjGrad" | "tex2D" | "tex2DLod" | "tex2DProj" | "tex2DGrad" => {
             Some(4)
         }
+        "float1" | "int1" | "uint1" | "bool1" => Some(1),
         "vec2" | "float2" | "int2" | "uint2" | "bool2" | "ivec2" | "uvec2" | "bvec2" | "CAST2" => {
             Some(2)
         }
@@ -5591,6 +5616,7 @@ pub fn apply_truncating_assignment_compatibility(src: &str) -> String {
             let mut parts = after_kind.splitn(2, char::is_whitespace);
             let Some(ty) = parts.next() else { continue };
             let w = match ty {
+                "float1" => 1,
                 "vec2" | "float2" => 2,
                 "vec3" | "float3" => 3,
                 "vec4" | "float4" => 4,
@@ -5850,12 +5876,15 @@ fn declared_scalar_types(src: &str) -> HashMap<String, String> {
                 | "vec3"
                 | "vec4"
                 | "float2"
+                | "float1"
                 | "float3"
                 | "float4"
                 | "int2"
+                | "int1"
                 | "int3"
                 | "int4"
                 | "uint2"
+                | "uint1"
                 | "uint3"
                 | "uint4"
                 | "ivec2"
@@ -6045,12 +6074,15 @@ fn function_return_ranges(src: &str) -> Vec<(usize, usize, usize, usize, String)
                 | "vec3"
                 | "vec4"
                 | "float2"
+                | "float1"
                 | "float3"
                 | "float4"
                 | "int2"
+                | "int1"
                 | "int3"
                 | "int4"
                 | "uint2"
+                | "uint1"
                 | "uint3"
                 | "uint4"
                 | "ivec2"
@@ -6347,15 +6379,19 @@ fn convert_plain_scalar_statement(
                     | "bvec3"
                     | "bvec4"
                     | "float2"
+                    | "float1"
                     | "float3"
                     | "float4"
                     | "int2"
+                    | "int1"
                     | "int3"
                     | "int4"
                     | "uint2"
+                    | "uint1"
                     | "uint3"
                     | "uint4"
                     | "bool2"
+                    | "bool1"
                     | "bool3"
                     | "bool4"
             ) || name.starts_with("CAST");
@@ -6693,14 +6729,19 @@ fn init_is_wrapped(init: &str, ty: &str) -> bool {
 /// or after `from`: `(open_paren, init_semicolon, close_paren)` byte
 /// indices. Headers without an init `;` are skipped.
 fn find_for_init(code: &str, from: usize) -> Option<(usize, usize, usize)> {
+    // Search the comment-masked twin (byte-length preserving, so the
+    // returned indices slice `code` directly): a `for`/`(`/`;` inside a
+    // comment (or a fake header in a block comment) must not read as a
+    // real loop header or truncate the init clause at a commented `;`.
+    let masked = strip_comments(code);
     let mut search = from;
-    while let Some(rel) = code[search..].find("for") {
+    while let Some(rel) = masked[search..].find("for") {
         let kw = search + rel;
-        let before_ok = code[..kw]
+        let before_ok = masked[..kw]
             .chars()
             .next_back()
             .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
-        let after = &code[kw + 3..];
+        let after = &masked[kw + 3..];
         let valid = before_ok
             && after
                 .find('(')
@@ -6710,10 +6751,10 @@ fn find_for_init(code: &str, from: usize) -> Option<(usize, usize, usize)> {
             continue;
         }
         let open = kw + 3 + after.find('(').unwrap_or(0);
-        let Some(close) = matching_close_after(code.as_bytes(), open, b'(', b')') else {
+        let Some(close) = matching_close_after(masked.as_bytes(), open, b'(', b')') else {
             return None;
         };
-        let bytes = code.as_bytes();
+        let bytes = masked.as_bytes();
         let (mut depth, mut semi) = (0i32, None);
         for i in open + 1..close {
             match bytes[i] {
@@ -6971,12 +7012,15 @@ fn convert_one_scalar_decl(
             | "vec3"
             | "vec4"
             | "float2"
+            | "float1"
             | "float3"
             | "float4"
             | "int2"
+            | "int1"
             | "int3"
             | "int4"
             | "uint2"
+            | "uint1"
             | "uint3"
             | "uint4"
             | "ivec2"
@@ -7804,9 +7848,11 @@ fn operand_is_integer_typed(op: &str, int_names: &HashSet<String>) -> bool {
                                 | "uvec3"
                                 | "uvec4"
                                 | "int2"
+                                | "int1"
                                 | "int3"
                                 | "int4"
                                 | "uint2"
+                                | "uint1"
                                 | "uint3"
                                 | "uint4"
                         );
@@ -7972,6 +8018,10 @@ fn modulo_operand_width_depth(
         ("int2", 2),
         ("uint2", 2),
         ("CAST2", 2),
+        ("float1", 1),
+        ("int1", 1),
+        ("uint1", 1),
+        ("bool1", 1),
     ] {
         if let Some(rest) = s.strip_prefix(name) {
             let rest = rest.trim_start();
@@ -8213,8 +8263,8 @@ fn operand_is_int_vector_ctor(op: &str) -> bool {
         }
     }
     for name in [
-        "ivec2", "ivec3", "ivec4", "uvec2", "uvec3", "uvec4", "int2", "int3", "int4", "uint2",
-        "uint3", "uint4",
+        "ivec2", "ivec3", "ivec4", "uvec2", "uvec3", "uvec4", "int1", "int2", "int3", "int4",
+        "uint1", "uint2", "uint3", "uint4",
     ] {
         if let Some(rest) = s.strip_prefix(name) {
             let rest = rest.trim_start();
@@ -9025,6 +9075,34 @@ fn unterminated_uniform_start(code: &str) -> bool {
         last = tok;
     }
     bare_uniform && last == "uniform"
+}
+
+/// Whether comment-stripped `code` ends with an unterminated global
+/// `const int` starter segment (segment after the last `;`/`}`, like
+/// [`unterminated_uniform_start`]): `const int N = 4,` and mid-line
+/// `float g = 1.0; const int A = 1,` both qualify, a terminated `…;`
+/// does not. The joining test for wrapped `const int` lines in the
+/// 450 rewrite: the needed-const stripper only saw the first physical
+/// line, so a needed declarator on a continuation line kept its
+/// original declaration (duplicate with the re-emitted copy) and a
+/// needed first declarator orphaned its continuation as a bare
+/// `A = 1;`.
+fn unterminated_const_int_start(code: &str) -> bool {
+    let seg = code.rsplit([';', '}']).next().unwrap_or(code).trim();
+    if seg.is_empty() {
+        return false;
+    }
+    if const_int_decl_rest(seg).is_some() {
+        return true;
+    }
+    // Bare-head starter (`const`, `const int`, `static const` alone on
+    // a line): `const_int_decl_rest` needs whitespace after `int`.
+    seg.split_whitespace().all(|tok| {
+        matches!(
+            tok,
+            "highp" | "mediump" | "lowp" | "static" | "const" | "int"
+        )
+    }) && seg.split_whitespace().any(|tok| tok == "const")
 }
 
 /// Whether `ty` is an opaque sampler/image type that can never live in the
@@ -11205,6 +11283,14 @@ fn upgrade_to_naga_glsl450(
     };
     let mut vert_needed_defines = stage_needed_defines(&vert_defines_only, &vert_int_defines);
     let mut frag_needed_defines = stage_needed_defines(&frag_defines_only, &frag_int_defines);
+    // Each stage's OWN needed-define names (before the cross-stage
+    // union below): the cross-form dedupe after the const union
+    // prefers a stage's own form when the same name arrives as a
+    // needed define in one stage and a needed const in the other.
+    let vert_own_define_names: HashSet<String> =
+        vert_needed_defines.iter().map(|(n, _)| n.clone()).collect();
+    let frag_own_define_names: HashSet<String> =
+        frag_needed_defines.iter().map(|(n, _)| n.clone()).collect();
     // The UBO block (and the packed scalar-array globals) are SHARED:
     // emitted ahead of BOTH stage bodies with the same bracket-length
     // text, so a size define resolved in only one stage's source must
@@ -11258,6 +11344,10 @@ fn upgrade_to_naga_glsl450(
     };
     let mut vert_needed_consts = stage_needed_consts(&vert_consts, &vert_defines_only);
     let mut frag_needed_consts = stage_needed_consts(&frag_consts, &frag_defines_only);
+    let vert_own_const_names: HashSet<String> =
+        vert_needed_consts.iter().map(|(n, _)| n.clone()).collect();
+    let frag_own_const_names: HashSet<String> =
+        frag_needed_consts.iter().map(|(n, _)| n.clone()).collect();
     // Shared-block union, like the defines above: emit each stage's
     // needed size consts in BOTH stages (the block is ahead of both
     // bodies), preferring a stage's own clean value. A name that is
@@ -11277,6 +11367,42 @@ fn upgrade_to_naga_glsl450(
     }
     vert_needed_consts.sort();
     frag_needed_consts.sort();
+    // Cross-form dedupe: the same name can arrive as a needed define
+    // (unioned from the other stage) AND a needed const (unioned the
+    // other way) — e.g. vertex `#define N 2` with fragment
+    // `const int N = 3;`. Emitting both in one stage breaks (the
+    // macro expands inside the const declaration). Prefer the
+    // stage's OWN form (its body stripping follows the kept form:
+    // a kept define strips the body's `#define`, a kept const strips
+    // the body's declaration); with both or neither own, prefer the
+    // const — a body `#define` after the emitted const is harmless,
+    // while a body const declaration after an emitted define is not.
+    // Either way a name is never emitted in both forms in one stage.
+    let dedupe_cross_forms = |defines: &mut Vec<(String, usize)>,
+                              consts: &mut Vec<(String, i64)>,
+                              own_defines: &HashSet<String>,
+                              own_consts: &HashSet<String>| {
+        let const_names: HashSet<String> = consts.iter().map(|(n, _)| n.clone()).collect();
+        defines.retain(|(n, _)| {
+            !(const_names.contains(n) && !(own_defines.contains(n) && !own_consts.contains(n)))
+        });
+        let define_names: HashSet<String> = defines.iter().map(|(n, _)| n.clone()).collect();
+        consts.retain(|(n, _)| {
+            !(define_names.contains(n) && !(own_consts.contains(n) && !own_defines.contains(n)))
+        });
+    };
+    dedupe_cross_forms(
+        &mut vert_needed_defines,
+        &mut vert_needed_consts,
+        &vert_own_define_names,
+        &vert_own_const_names,
+    );
+    dedupe_cross_forms(
+        &mut frag_needed_defines,
+        &mut frag_needed_consts,
+        &frag_own_define_names,
+        &frag_own_const_names,
+    );
     let vert_needed_names: std::collections::HashSet<String> =
         vert_needed_consts.iter().map(|(n, _)| n.clone()).collect();
     let frag_needed_names: std::collections::HashSet<String> =
@@ -11753,8 +11879,26 @@ fn upgrade_to_naga_glsl450(
                         // (`float g; uniform …`) carried in the
                         // pre-directive text must not be re-emitted
                         // with the resumed declarators.
-                        let full = resumed_decl_prefix(&strip_comments(acc))
-                            .unwrap_or_else(|| acc.clone());
+                        // Const-int heads resume through the `int` token
+                        // (mirroring the collector): `resumed_decl_prefix`
+                        // is shaped for storage heads and reads the first
+                        // declarator as the type after `const`, which
+                        // would duplicate it on the resumed line.
+                        let masked_acc = strip_comments(acc);
+                        let tail_seg_start = masked_acc.rfind([';', '}']).map_or(0, |at| at + 1);
+                        let raw_tail = &masked_acc[tail_seg_start..];
+                        let lead = raw_tail.len() - raw_tail.trim_start().len();
+                        let tail = raw_tail.trim_start();
+                        let full = match const_int_decl_rest(tail) {
+                            Some(rest) => {
+                                let mut p = masked_acc[tail_seg_start
+                                    ..tail_seg_start + lead + (tail.len() - rest.len())]
+                                    .to_string();
+                                p.push(' ');
+                                p
+                            }
+                            None => resumed_decl_prefix(&masked_acc).unwrap_or_else(|| acc.clone()),
+                        };
                         let seg_start = full.rfind([';', '}']).map_or(0, |at| at + 1);
                         let prefix = &full[seg_start..];
                         first_text = format!("{prefix}{first_text}");
@@ -11822,16 +11966,32 @@ fn upgrade_to_naga_glsl450(
                 let is_uniform_start = unterminated_uniform_start(&masked_first_code);
                 let is_attribute_start =
                     wrapped_decl_starter(&masked_first_code, &["attribute", "in"]);
+                // Wrapped global `const int` declarations join too
+                // (`const int A = 1,\n N = 4;`, after a same-line
+                // statement): the needed-const strip below runs on
+                // this logical line, so without joining it stripped
+                // only the first physical line's declarators.
+                let is_const_start = unterminated_const_int_start(&masked_first_code);
                 if ((is_varying_start || is_attribute_start) && !masked_first_code.contains(';'))
                     || is_uniform_start
+                    || is_const_start
                 {
                     let uniform_only = is_uniform_start && !is_varying_start && !is_attribute_start;
+                    let const_only = is_const_start
+                        && !is_varying_start
+                        && !is_attribute_start
+                        && !is_uniform_start;
                     let mut acc = first_code.to_string();
                     let mut j = line_idx;
                     let mut broke_at_directive = false;
                     while j < src_lines.len()
                         && if uniform_only {
                             unterminated_uniform_start(&mask_comments_strings(
+                                &acc,
+                                first_starts_in_block,
+                            ))
+                        } else if const_only {
+                            unterminated_const_int_start(&mask_comments_strings(
                                 &acc,
                                 first_starts_in_block,
                             ))
@@ -12075,7 +12235,13 @@ fn upgrade_to_naga_glsl450(
                 continue;
             }
             if !stage_needed_define_names.is_empty() {
-                if let Some(rest) = directive_rest(t, "define") {
+                // Masked line: a block-comment-led `#define`
+                // (`/*c*/ #define N …`) read `/*c*/` as the first token
+                // on the raw line and was never stripped (duplicate
+                // macro with the re-emitted folded copy), and a
+                // `#define` inside a multi-line block comment stripped
+                // as if it were code.
+                if let Some(rest) = directive_rest(masked_t, "define") {
                     if rest.starts_with(char::is_whitespace) {
                         let name = rest
                             .trim_start()
@@ -12100,6 +12266,10 @@ fn upgrade_to_naga_glsl450(
             // 0 at the line) and unneeded grouped declarators stay.
             // Branch-varying names are in no stage's needed set, so
             // their conditional originals stay in place entirely.
+            // Wrapped declarations were joined onto one logical line
+            // above and mid-line declarations are split into segment
+            // chunks by the midline split below, so this head parse
+            // sees every collected declarator exactly once.
             if !stage_needed_names.is_empty() && depth_before[logical_start] == 0 {
                 // `static` before or after `const` strips its twin too
                 // (same head parser as the collector). Head-parse the
@@ -12199,8 +12369,18 @@ fn upgrade_to_naga_glsl450(
                                 }
                             }
                             let first = rest.split_whitespace().next().unwrap_or("");
+                            // `const`/`static` starters split too: a
+                            // mid-line global `const int` after a `;`/`}`
+                            // (`float g; const int N = 4;`) must reach the
+                            // needed-const stripper as its own chunk —
+                            // the line-start head parse never saw it and
+                            // the re-emitted copy duplicated the original.
+                            // The brace-balance prefix test above keeps
+                            // function-local consts unsplit.
                             let is_start = first == "attribute"
                                 || first == "varying"
+                                || first == "const"
+                                || first == "static"
                                 || (is_vert && (first == "in" || first == "out"))
                                 || (!is_vert && first == "in");
                             if is_start && rest.split_whitespace().count() >= 2 {
@@ -12956,7 +13136,7 @@ pub(crate) fn std140_scalar_align_and_size(glsl_type: &str) -> (usize, usize) {
         return (16, size);
     }
     match glsl_type {
-        "float" | "int" | "uint" | "bool" => (4, 4),
+        "float" | "int" | "uint" | "bool" | "float1" | "int1" | "uint1" | "bool1" => (4, 4),
         "vec2" | "ivec2" | "uvec2" | "bvec2" | "float2" | "int2" | "uint2" | "bool2" => (8, 8),
         "vec3" | "ivec3" | "uvec3" | "bvec3" | "float3" | "int3" | "uint3" | "bool3" => (16, 12),
         "vec4" | "ivec4" | "uvec4" | "bvec4" | "float4" | "int4" | "uint4" | "bool4" => (16, 16),
@@ -13008,6 +13188,10 @@ pub(crate) fn parse_matrix_dims(glsl_type: &str) -> Option<(usize, usize)> {
 /// Maps the HLSL-style aliases from the preamble (`float2` .. `int4`) to their GLSL type names.
 fn normalize_glsl_type(ty: &str) -> &str {
     match ty {
+        "float1" => "float",
+        "int1" => "int",
+        "uint1" => "uint",
+        "bool1" => "bool",
         "float2" => "vec2",
         "float3" => "vec3",
         "float4" => "vec4",

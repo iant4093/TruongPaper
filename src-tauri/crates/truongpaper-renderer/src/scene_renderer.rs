@@ -1799,6 +1799,12 @@ pub struct SceneRenderer {
     full_frame: GpuTarget,
     /// True when `scene` has changed since the last copy into `full_frame` this frame.
     full_frame_stale: std::sync::atomic::AtomicBool,
+    /// Plain image layers drawn straight into the destination (the
+    /// direct-draw bypass, no FBO round trip) during the last
+    /// [`Self::render`]: reset at render entry, incremented by
+    /// `draw_direct`. Distinguishes the direct path from the FBO path
+    /// for A/B verification (identical pixels alone cannot).
+    direct_draw_count: std::sync::atomic::AtomicUsize,
     simple_layout: wgpu::BindGroupLayout,
     ubo_layout: wgpu::BindGroupLayout,
     color_blend_layout: wgpu::BindGroupLayout,
@@ -4310,6 +4316,7 @@ impl SceneRenderer {
             we_pass_pipelines: std::cell::RefCell::new(HashMap::new()),
             particle_refract: None,
             full_frame_stale: std::sync::atomic::AtomicBool::new(true),
+            direct_draw_count: std::sync::atomic::AtomicUsize::new(0),
             clamp_sampler,
             repeat_sampler,
             white,
@@ -5767,6 +5774,13 @@ impl SceneRenderer {
     /// textures or fonts). Deduplicated, at most 50 entries.
     pub fn diagnostics(&self) -> Vec<String> {
         self.diagnostics.to_vec()
+    }
+
+    /// Layers drawn via the direct-draw bypass (no FBO round trip)
+    /// during the last [`Self::render`] — see `direct_draw_count`.
+    pub fn direct_draw_count(&self) -> usize {
+        self.direct_draw_count
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Like [`Self::load`], but textures decoded ahead of time by [`predecode_textures`] (on a
@@ -7304,17 +7318,31 @@ impl SceneRenderer {
                             };
                         }
                         EffectStep::Copy {
+                            source,
                             target,
                             swap,
                             effect_index,
-                            ..
                         } => {
+                            // Resync the simulated current from the
+                            // copy's SOURCE before recording the
+                            // pre-effect buffer (mirrors the Pass arm's
+                            // slot-0 resync): bare swaps before the copy
+                            // left the simulation on the wrong ping-pong
+                            // buffer, so a failed effect whose first step
+                            // was a copy passthrough-sourced from the
+                            // stale buffer instead of its real input.
+                            let planner_before = match source {
+                                RenderTargetId::FboA | RenderTargetId::FboB => source.clone(),
+                                _ => current_pp.clone(),
+                            };
                             pre_effect
                                 .entry(*effect_index)
-                                .or_insert_with(|| current_pp.clone());
-                            if *swap {
-                                current_pp = target.clone();
-                            }
+                                .or_insert_with(|| planner_before.clone());
+                            current_pp = if *swap {
+                                target.clone()
+                            } else {
+                                planner_before
+                            };
                         }
                         EffectStep::Composite { .. } => {}
                     }
@@ -7923,6 +7951,8 @@ impl SceneRenderer {
         // The scene is cleared below, so `full_frame` is out of date at the start of a frame.
         self.full_frame_stale
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.direct_draw_count
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         // A non-finite frame input must not poison `last_pointer` (or the puppet pose
         // hash / clock) for every following frame.
         let finite_or = |v: f32, default: f32| if v.is_finite() { v } else { default };
@@ -8455,6 +8485,21 @@ impl SceneRenderer {
                 if !graph.effective_visible(li) || layer.alpha <= 0.0 {
                     return;
                 }
+                // Top-level `_rt_FullFrameBuffer` refresh (mirrors the
+                // `into_scene` gate in `render_effect_layer`): a model
+                // slot bound to the full-frame copy samples the scene
+                // so far, so copy it fresh before the draw when this
+                // layer draws straight into the scene. Nested (group
+                // target) draws keep the load-bound view refreshing via
+                // the group-entry gate.
+                if std::ptr::eq(dest, &self.scene)
+                    && model
+                        .texture_sources()
+                        .iter()
+                        .any(|s| matches!(s, Some(ModelTextureSource::FullFrame)))
+                {
+                    self.copy_scene_to_full_frame(encoder);
+                }
                 self.mark_drawn(dest);
                 res.draw_sized_with_color_identity(
                     device,
@@ -8656,6 +8701,8 @@ impl SceneRenderer {
         blend: BlendMode,
         dest: &GpuTarget,
     ) {
+        self.direct_draw_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.mark_drawn(dest);
         let vb = &fx.base_quad;
         if let Some(base) = &fx.base {

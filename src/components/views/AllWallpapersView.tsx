@@ -933,6 +933,9 @@ export const AllWallpapersView: React.FC<{
   // but the focused id stays B's and A's element refreshes from A's
   // own live card.
   const hadFocusInDownloadCardAtActivation = useCallback((workshopId: string): boolean => {
+    // Whole-body guard: a hostile DOM / throwing closest/getAttribute reads
+    // as "no focus proof" instead of escaping before the flight registers.
+    try {
     const activeEl = document.activeElement;
     const activeCard = activeEl instanceof Element ? activeEl.closest('.wallpaper-card.is-downloading') : null;
     const activeCardId = activeCard?.getAttribute('data-workshop-id') ?? null;
@@ -960,6 +963,7 @@ export const AllWallpapersView: React.FC<{
       return true;
     }
     return false;
+    } catch { return false; }
   }, []);
   const cancelDownload = useCallback((workshopId: string) => {
     // Shared registry: a cancel already in flight (from either surface, or
@@ -990,7 +994,13 @@ export const AllWallpapersView: React.FC<{
         endDownloadFlight(workshopId);
       }
     };
-    cancelWorkshopDownload(workshopId)
+    // Promise-normalize (synchronous call preserved): a synchronous throw
+    // lands in the catch below instead of escaping the click with the
+    // Cancelling… mark stranded.
+    let cancelPromise: Promise<boolean>;
+    try { cancelPromise = Promise.resolve(cancelWorkshopDownload(workshopId)); }
+    catch (err) { cancelPromise = Promise.reject(err); }
+    void cancelPromise
       .then((found) => {
         if (found) { endFlightUnlessRetrying(); return; }
         if (dismissHandledThisSettle()) { endFlightUnlessRetrying(); return; }
@@ -1028,7 +1038,12 @@ export const AllWallpapersView: React.FC<{
     // superseded by a cancel begun in a fresh instance must still clear
     // the shared mark when no newer retry owns it.
     sharedDownloadRetryOwnerGen.set(workshopId, flightGen);
-    downloadWorkshopItem(workshopId)
+    // Promise-normalize (synchronous call preserved): a synchronous throw
+    // lands in catch/finally below instead of stranding the Retrying… mark.
+    let retryPromise: Promise<void>;
+    try { retryPromise = Promise.resolve(downloadWorkshopItem(workshopId)); }
+    catch (err) { retryPromise = Promise.reject(err); }
+    void retryPromise
       .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
       .finally(() => {
         const genNow = downloadFlightGenRef.current.get(workshopId) ?? 0;
@@ -1107,11 +1122,17 @@ export const AllWallpapersView: React.FC<{
     // lost focus — a programmatic/unfocused initiation must not steal it.
     const activeAtStart = document.activeElement;
     const activeCardEl = activeAtStart instanceof Element ? activeAtStart.closest('.wallpaper-card') : null;
+    // This-card scoping: an active element inside ANOTHER wallpaper's card
+    // is not focus proof for THIS wallpaper (a dispatched activation for A
+    // while focus sits in B must not mint A's recovery or point A's flight
+    // at B's card). An id-less card cannot be attributed, so it still counts.
+    const activeCardId = activeCardEl?.getAttribute('data-wallpaper-id') ?? activeCardEl?.getAttribute('data-workshop-id') ?? null;
+    const thisCardEl = activeCardEl && (activeCardId === id || activeCardId === null) ? activeCardEl : null;
     // WKWebView star clicks never focus: fall back to the card this
     // wallpaper's latest root pointerdown landed in (recorded by
     // refreshLiveCardEls whether or not a flight existed yet).
     const pointerCardEl = favoritePointerCardRef.current.get(id) ?? null;
-    const cardEl = pointerCardEl ?? activeCardEl;
+    const cardEl = pointerCardEl ?? thisCardEl;
     const hadFocusAtInitiation = !!cardEl;
     // New write cycle for THIS wallpaper: a stale away record from before it
     // must not block this settle's recovery (away moves DURING the flight
@@ -1131,7 +1152,13 @@ export const AllWallpapersView: React.FC<{
       // this id resets it: the deferred rAF recovery below reads it after
       // this cleanup has run.
     };
-    return setWallpaperFavorite(id, next).then(
+    // Promise-normalize (synchronous call preserved): a synchronous throw
+    // lands in the rejection leg below (toast + settle cleanup) instead
+    // of escaping the caller.
+    let favoritePromise: Promise<void>;
+    try { favoritePromise = Promise.resolve(setWallpaperFavorite(id, next)); }
+    catch (err) { favoritePromise = Promise.reject(err); }
+    return favoritePromise.then(
       () => {
         toast.success(next ? 'Added to favorites' : 'Removed from favorites');
         // Un-starring under the Favorites filter unmounts the focused card: move
@@ -1181,8 +1208,12 @@ export const AllWallpapersView: React.FC<{
   // was actually lost to <body>) — never steal it from elsewhere.
   const dismissDownloadCard = useCallback((workshopId: string) => {
     const active = document.activeElement;
-    const insideCard = (active instanceof HTMLElement
-      && !!active.closest?.('.wallpaper-card.is-downloading, .wallpaper-card.is-failed'))
+    // This-card scoping: focus inside ANOTHER download card is not proof
+    // for THIS card's dismiss (an id-less card cannot be attributed, so it
+    // still counts).
+    const activeCardEl = active instanceof HTMLElement ? active.closest?.('.wallpaper-card.is-downloading, .wallpaper-card.is-failed') : null;
+    const activeCardId = activeCardEl?.getAttribute('data-workshop-id') ?? activeCardEl?.getAttribute('data-wallpaper-id') ?? null;
+    const insideCard = (!!activeCardEl && (activeCardId === workshopId || activeCardId === null))
       // WKWebView mouse clicks never focus the button, so activeElement
       // proves nothing: consult the pointerdown/focus had-focus records
       // for THIS card instead (set by the tracker above on the press).
@@ -1210,7 +1241,9 @@ export const AllWallpapersView: React.FC<{
     downloadFlightGenRef.current.set(workshopId, handledGen);
     downloadDismissHandledGenRef.current.set(workshopId, handledGen);
     if (!sharedFlight) beginDownloadFlight(workshopId);
-    dismissDownload(workshopId);
+    // Guarded dismiss: a synchronous throw from the store action must not
+    // strand the recovery/end-flight below — finally runs them either way.
+    try { dismissDownload(workshopId); } catch { /* guarded: cleanup in finally */ } finally {
     if (insideCard) requestAnimationFrame(() => {
       if (document.activeElement !== document.body) return;
       // Recheck the away/had-focus records AT FRAME TIME, like the sibling
@@ -1254,6 +1287,7 @@ export const AllWallpapersView: React.FC<{
       searchRef.current?.focus();
     });
     if (!sharedFlight) endDownloadFlight(workshopId);
+    }
   }, [dismissDownload, beginDownloadFlight, endDownloadFlight]);
   // Live card-element refresh from the event target: a virtualized remount
   // replaces the tile DOM node mid-flight, so a captured card element goes
@@ -1563,7 +1597,10 @@ export const AllWallpapersView: React.FC<{
               offlineRetryInFlightRef.current = true;
               setOfflineRetrying(true);
               offlineRetryAwayRef.current = false;
-              void retryPhotoNow()
+              let retryPromise2: Promise<void>;
+              try { retryPromise2 = Promise.resolve(retryPhotoNow()); }
+              catch (err) { retryPromise2 = Promise.reject(err); }
+              void retryPromise2
                 .catch((e) => toast.error(e, 'Could not reconnect'))
                 .finally(() => {
                   if (offlineRetryFlightRef.current !== flight) return;

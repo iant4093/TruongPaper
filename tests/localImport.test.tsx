@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 const invokeMock = vi.fn();
 const openMock = vi.fn();
@@ -961,4 +961,134 @@ it('item-origin rect branch with REAL PointerEvents: release ON the pressed item
   expect(invokeMock).toHaveBeenCalledWith('library_import_local', { path: '/Users/me/clip.mp4' });
   expect(screen.queryByRole('menu')).toBeNull();
   if (!hadNativePointerEvent) delete (globalThis as { PointerEvent?: unknown }).PointerEvent;
+});
+
+describe('round-45 #95 LocalImport throwing rect/timer doubles', () => {
+  // Real PointerEvent dispatch (clientX/Y + pointerId survive), the
+  // pattern of the round-24 rect-branch leg above.
+  const dispatchRealPointer = (type: string, target: Element, init: { pointerId: number; button?: number; clientX: number; clientY: number }) => {
+    const ev = new MouseEvent(type, {
+      bubbles: true, cancelable: true, composed: true,
+      button: init.button ?? 0, clientX: init.clientX, clientY: init.clientY,
+    }) as MouseEvent & { pointerId: number; pointerType: string };
+    Object.defineProperties(ev, {
+      pointerId: { value: init.pointerId },
+      pointerType: { value: 'mouse' },
+    });
+    act(() => { target.dispatchEvent(ev); });
+  };
+  const openMenu = () => {
+    const trigger = screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
+    fireEvent.click(trigger);
+    expect(screen.queryByRole('menu')).toBeTruthy();
+    return { trigger, items: screen.getAllByRole('menuitem') };
+  };
+
+  it('throwing getBoundingClientRect (item press + padding press): reads as outside — menu closes, focus restored, nothing escapes', () => {
+    render(<LocalImport />);
+    // Item-origin leg: release ON the pressed item at inside coords,
+    // but its rect read throws -> treated as outside -> close.
+    let { trigger, items } = openMenu();
+    const rectSpy = vi.spyOn(items[1], 'getBoundingClientRect').mockImplementation(() => { throw new Error('rect exploded45'); });
+    try {
+      dispatchRealPointer('pointerdown', items[1], { pointerId: 51, clientX: 0, clientY: 0 });
+      dispatchRealPointer('pointerup', items[1], { pointerId: 51, clientX: 0, clientY: 0 });
+    } finally { rectSpy.mockRestore(); }
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(trigger);
+    expect(invokeMock).not.toHaveBeenCalled();
+    // Padding-origin leg (pressedInside branch): press on the popover
+    // padding, its rect throws on release -> close + trigger focus.
+    ({ trigger, items } = openMenu());
+    const popover = document.querySelector('.menu-popover')!;
+    const padSpy = vi.spyOn(popover, 'getBoundingClientRect').mockImplementation(() => { throw new Error('padding rect exploded45'); });
+    try {
+      dispatchRealPointer('pointerdown', popover, { pointerId: 52, clientX: 0, clientY: 0 });
+      dispatchRealPointer('pointerup', popover, { pointerId: 52, clientX: 0, clientY: 0 });
+    } finally { padSpy.mockRestore(); }
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('throwing setTimeout doubles: (a) Escape-guard arm failure leaves the guard DISARMED (repeat passes, never swallowed forever)', async () => {
+    render(<><LocalImport /><div data-testid="drawer-sentinel45">Drawer</div></>);
+    const sentinel = screen.getByTestId('drawer-sentinel45');
+    const drawerEscapes = vi.fn();
+    sentinel.addEventListener('keydown', drawerEscapes);
+    try {
+      const { items } = openMenu();
+      items[0].focus();
+      expect(document.activeElement).toBe(items[0]);
+      const timerSpy = vi.spyOn(window, 'setTimeout').mockImplementation((() => { throw new Error('setTimeout exploded45'); }) as never);
+      try {
+        await act(async () => { fireEvent.keyDown(items[0], { key: 'Escape' }); });
+      } finally { timerSpy.mockRestore(); }
+      // Menu still closed on the genuine Escape…
+      expect(screen.queryByRole('menu')).toBeNull();
+      // …but the guard never armed (arming is flag-after-timer-install),
+      // so a held-key REPEAT reaches the drawer beneath instead of
+      // being swallowed by a timer-less latch forever.
+      await act(async () => { fireEvent.keyDown(sentinel, { key: 'Escape', repeat: true }); });
+      expect(drawerEscapes).toHaveBeenCalledTimes(1);
+    } finally {
+      sentinel.removeEventListener('keydown', drawerEscapes);
+    }
+  });
+
+  it('throwing setTimeout doubles: (b) pointerup clear-scheduling failure clears press state SYNCHRONOUSLY (a following untracked pointercancel cannot close)', async () => {
+    render(<LocalImport />);
+    const { trigger, items } = openMenu();
+    dispatchRealPointer('pointerdown', items[1], { pointerId: 61, clientX: 0, clientY: 0 });
+    const timerSpy = vi.spyOn(window, 'setTimeout').mockImplementation((() => { throw new Error('setTimeout exploded45'); }) as never);
+    try {
+      dispatchRealPointer('pointerup', items[1], { pointerId: 61, clientX: 0, clientY: 0 });
+    } finally { timerSpy.mockRestore(); }
+    // Inside-rect release keeps the menu…
+    expect(screen.queryByRole('menu')).toBeTruthy();
+    // …and the press state was cleared synchronously despite the throw:
+    // a stray pointercancel for that pointer is now UNTRACKED and must
+    // not close the menu (a stranded press state would let it close).
+    fireEvent.pointerCancel(document.body, { pointerId: 61, pointerType: 'mouse' });
+    expect(screen.queryByRole('menu')).toBeTruthy();
+    // The click still lands the pick afterwards.
+    openMock.mockResolvedValue('/Users/me/clip.mp4');
+    await act(async () => { fireEvent.click(items[1]); });
+    expect(invokeMock).toHaveBeenCalledWith('library_import_local', { path: '/Users/me/clip.mp4' });
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('throwing requestAnimationFrame double: refocus scheduling falls back to the synchronous settle (flight settles, second import cycle runs)', async () => {
+    const hadRaf = typeof (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame === 'function';
+    const origRaf = (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+    render(<LocalImport />);
+    const trigger = screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
+    openMock.mockResolvedValue('/Users/me/clip.mp4');
+    // Direct assignment (the uiFeatures stub pattern): spyOn(globalThis)
+    // does not intercept the window rAF the component reads.
+    globalThis.requestAnimationFrame = (() => { throw new Error('rAF exploded45'); }) as typeof globalThis.requestAnimationFrame;
+    try {
+      expect(() => globalThis.requestAnimationFrame(() => {})).toThrow('rAF exploded45');
+      fireEvent.click(trigger);
+      await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+    } finally {
+      if (!hadRaf) delete (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+      else (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame = origRaf;
+    }
+    expect(invokeMock).toHaveBeenCalledWith('library_import_local', { path: '/Users/me/clip.mp4' });
+    expect(screen.queryByRole('menu')).toBeNull();
+    // The flight SETTLED despite the scheduling throw (the guarded
+    // sync fallback in refocusTrigger's catch): a second import cycle
+    // runs cleanly — a stranded flight flag/busy mark would block it.
+    // (Focus landing itself is NOT pinned here: the synchronous
+    // fallback runs before the busy-clear re-render enables the
+    // trigger, so its focus() can legitimately no-op on the still-
+    // disabled button; the settle is the load-bearing behavior.)
+    invokeMock.mockClear();
+    openMock.mockResolvedValue('/Users/me/clip.mp4');
+    await act(async () => { fireEvent.click(trigger); });
+    await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+    expect(invokeMock).toHaveBeenCalledWith('library_import_local', { path: '/Users/me/clip.mp4' });
+  });
 });

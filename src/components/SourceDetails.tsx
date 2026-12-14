@@ -321,13 +321,17 @@ const safeJsonStringify = (value: unknown): string | undefined => {
  *  is skipped instead of throwing out of `.find` before the save's try. */
 const findStoredPlaylistById = (playlistId: unknown): Playlist | undefined => {
   try {
-    if (typeof playlistId !== 'string' || playlistId === '') return undefined;
+    // Trim-match (Rust trim BOTH sides): a padded stored playlistId still
+    // matches a padded lookup, like every other playlist-id comparison.
+    const targetId = typeof playlistId === 'string' ? rustTrim(playlistId) : '';
+    if (!targetId) return undefined;
     const list = useAppStore.getState().playlists;
     if (!Array.isArray(list)) return undefined;
     const found = list.find((entry) => {
       try {
-        return !!entry && typeof entry === 'object'
-          && (entry as { playlistId?: unknown }).playlistId === playlistId;
+        if (!entry || typeof entry !== 'object') return false;
+        const entryId: unknown = (entry as { playlistId?: unknown }).playlistId;
+        return typeof entryId === 'string' && rustTrim(entryId) === targetId;
       } catch { return false; }
     });
     return found as Playlist | undefined;
@@ -427,13 +431,13 @@ const drawnItemIdForMonitor = (state: ReturnType<typeof useAppStore.getState>, m
  *  routing mid-flight, so a routing flip (span toggled, source changed,
  *  pin landed) cannot falsely clear (or strand) the pending Next: only
  *  the captured entry's own item moving counts. */
-interface DrawnRoutingSnapshot {
+export interface DrawnRoutingSnapshot {
   drawnMonitorId: string | null;
   drawsSpan: boolean;
   routingEpoch: string;
   itemId: string | null;
 }
-const drawnRoutingSnapshotForMonitor = (state: ReturnType<typeof useAppStore.getState>, monitorId: string): DrawnRoutingSnapshot => {
+export const drawnRoutingSnapshotForMonitor = (state: ReturnType<typeof useAppStore.getState>, monitorId: string): DrawnRoutingSnapshot => {
   try {
     if (!Array.isArray(state.monitors)) return { drawnMonitorId: null, drawsSpan: false, routingEpoch: `${monitorId}:null`, itemId: null };
     const monitor = state.monitors.find((m) => { try { return !!m && m.monitorId === monitorId; } catch { return false; } });
@@ -479,7 +483,7 @@ const drawnRoutingSnapshotForMonitor = (state: ReturnType<typeof useAppStore.get
  *  state: the captured entry's own reported identity (activeWallpaperId,
  *  else its resolved/routed photo id under the CAPTURED drawsSpan flag)
  *  — current routing is never recomputed (PlaybackBar parity). */
-const capturedDrawnItemId = (state: ReturnType<typeof useAppStore.getState>, snap: DrawnRoutingSnapshot): string | null => {
+export const capturedDrawnItemId = (state: ReturnType<typeof useAppStore.getState>, snap: DrawnRoutingSnapshot): string | null => {
   try {
     if (!snap.drawnMonitorId || !Array.isArray(state.monitors)) return null;
     const entry = state.monitors.find((m) => { try { return !!m && m.monitorId === snap.drawnMonitorId; } catch { return false; } });
@@ -507,7 +511,7 @@ const capturedDrawnItemId = (state: ReturnType<typeof useAppStore.getState>, sna
  *  superseded, in which case the store is untouched. A rejection or an
  *  unreadable store reads inconclusive (false); a target monitor GONE
  *  after a readable landing is conclusive (a disconnect). */
-const refreshLiveLandedForNext = async (monitorId: string): Promise<boolean> => {
+export const refreshLiveLandedForNext = async (monitorId: string): Promise<boolean> => {
   let beforeTuple: string | null = null;
   try {
     const before = useAppStore.getState();
@@ -1105,7 +1109,11 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       } catch { return false; }
       let wantId: unknown;
       try { wantId = playlist.playlistId; } catch { return false; }
-      return kind === 'playlist' && pid === wantId;
+      // Trim-match (Rust trim BOTH sides): a padded stored playlist id on
+      // either side still counts as playing here.
+      const trimmedPid = typeof pid === 'string' ? rustTrim(pid) : null;
+      const trimmedWant = typeof wantId === 'string' ? rustTrim(wantId) : null;
+      return kind === 'playlist' && trimmedPid !== null && trimmedWant !== null && trimmedPid !== '' && trimmedPid === trimmedWant;
     } catch { return false; }
   });
   // Parked-draft seed (see parkedPlaylistDrafts above), consumed ONCE at

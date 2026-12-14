@@ -16,7 +16,7 @@ uniform vec3 g_PulseColor; // {"material":"color","label":"ui_editor_properties_
 void main() {
 	vec4 color = texSample2D(g_Texture0, v_TexCoord);
 	float mask = texSample2D(g_Texture1, v_TexCoord).r;
-	float wave = pow(0.5 + 0.5 * sin(g_Time * g_PulseSpeed * M_PI_2), g_PulseExponent) * g_PulseAmount * mask;
+	float wave = pow(0.5 + 0.5 * sin(g_Time * g_PulseSpeed * M_PI_2), max(g_PulseExponent, 0.01)) * g_PulseAmount * mask;
 #if MODE == 1
 	color.rgb *= 1.0 + wave;
 #elif MODE == 2

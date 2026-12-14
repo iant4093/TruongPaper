@@ -250,6 +250,18 @@ impl ChildGroup {
                                 }
                             }
                         }
+                        // Trim to the NEW spec's cap: a spec swap that
+                        // lowers maxcount preserved every live instance
+                        // over the new cap, and creation gates only stop
+                        // NEW spawns — the surplus kept stepping and
+                        // holding tree budget slots indefinitely (a
+                        // static child never drains). Earliest instances
+                        // survive (the live static/first follower sits
+                        // at the front); dropped slots return via Drop.
+                        let cap = (c.maxcount.max(1) as usize).min(MAX_GROUP_INSTANCES);
+                        if instances.len() > cap {
+                            instances.truncate(cap);
+                        }
                         instances
                     }
                     _ => Vec::new(),
@@ -312,6 +324,15 @@ impl ParticleSystemInstance {
         inst.prewarm_budget = self.prewarm_budget.clone();
         if burst {
             inst.emit_until = Some(BURST_SECS);
+        } else if self.prewarming || self.prewarm_driven {
+            // Created mid-outer-prewarm: do NOT run an independent
+            // prewarm loop here. The outer prewarm's chunk steps keep
+            // stepping this child (charging each step to the shared
+            // budget), so the child ages by exactly the remaining
+            // outer warm-up and shares the outer budget — an
+            // independent claim + loop at creation double-charged
+            // every remaining chunk and double-aged the child by its
+            // own starttime on top of the outer one.
         } else {
             // Prewarm at the live cursor (layer space; the child converts
             // by its own anchor in `step_self`), not at `ZERO`.
@@ -624,6 +645,20 @@ impl ParticleSystemInstance {
             if !p.alive {
                 continue;
             }
+            // Externally pushed particles never went through the
+            // post-step finite filter: a non-finite age/lifetime
+            // poisons `norm_age` (and non-finite velocity/rotation/
+            // color/alpha poison the vertex fields below) — drop
+            // the particle instead of emitting a poisoned vertex.
+            if !p.age.is_finite()
+                || !p.lifetime.is_finite()
+                || !p.velocity.is_finite()
+                || !p.rotation.is_finite()
+                || !p.color.is_finite()
+                || !p.alpha.is_finite()
+            {
+                continue;
+            }
             if geo.vertices.len() + 4 > u16::MAX as usize {
                 break;
             }
@@ -643,6 +678,9 @@ impl ParticleSystemInstance {
                 continue;
             }
             let norm_age = ((p.age / p.lifetime.max(0.0001) as f64).clamp(0.0, 1.0)) as f32;
+            if !norm_age.is_finite() {
+                continue;
+            }
             // Sprite sheets play through their frames `sequencemultiplier` times per lifetime.
             let frame = sheet.map(|s| {
                 let n = s.frame_count().max(1);

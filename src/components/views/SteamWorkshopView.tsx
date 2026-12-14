@@ -550,9 +550,9 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
         }
         if (focusedId && focusedId !== workshopId
           && downloadInFlightRef.current.has(focusedId)
-          && !downloadAwayByIdRef.current.get(focusedId)) return;
+          && !downloadAwayByIdRef.current.get(focusedId)) { clearMinted(); return; }
         for (const other of downloadInFlightRef.current) {
-          if (other !== workshopId && !downloadAwayByIdRef.current.get(other)) return;
+          if (other !== workshopId && !downloadAwayByIdRef.current.get(other)) { clearMinted(); return; }
         }
       }
       if (document.activeElement === document.body) {
@@ -722,7 +722,14 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
         endDownloadFlight(workshopId);
       }
     };
-    cancelWorkshopDownload(workshopId)
+    // Promise-normalize the invoke (synchronous call preserved): a
+    // synchronous throw must land in the catch below (clear + toast +
+    // recover + end flight) instead of escaping the click with the
+    // Cancelling… mark stranded.
+    let cancelPromise: Promise<boolean>;
+    try { cancelPromise = Promise.resolve(cancelWorkshopDownload(workshopId)); }
+    catch (err) { cancelPromise = Promise.reject(err); }
+    void cancelPromise
       .then((found) => {
         if (found) { endFlightUnlessRetrying(); return; }
         // Generation guard BEFORE clear(): a late first-cancel settling after
@@ -758,9 +765,11 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     downloadFlightGenRef.current.set(workshopId, handledGen);
     downloadDismissHandledGenRef.current.set(workshopId, handledGen);
     if (!sharedFlight) beginDownloadFlight(workshopId);
-    dismissDownload(workshopId);
-    recoverFocus(hadFocusAtInitiation, workshopId);
-    if (!sharedFlight) endDownloadFlight(workshopId);
+    try { dismissDownload(workshopId); }
+    finally {
+      recoverFocus(hadFocusAtInitiation, workshopId);
+      if (!sharedFlight) endDownloadFlight(workshopId);
+    }
   };
   if (active.length === 0) return null;
   return (
@@ -797,7 +806,13 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
                   sharedDownloadRetryOwnerGen.set(d.workshopId, flightGen);
                   // Keep the failed card until the retry makes progress (or fails again):
                   // the store replaces it with the downloading state on the first progress event.
-                  downloadWorkshopItem(d.workshopId)
+                  // Promise-normalize (synchronous call preserved): a
+                  // synchronous throw must route into catch/finally below
+                  // instead of escaping with the Retrying… mark stranded.
+                  let retryPromise: Promise<void>;
+                  try { retryPromise = Promise.resolve(downloadWorkshopItem(d.workshopId)); }
+                  catch (err) { retryPromise = Promise.reject(err); }
+                  void retryPromise
                     .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
                     .finally(() => {
                       const genNow = downloadFlightGenRef.current.get(d.workshopId) ?? 0;
@@ -1076,7 +1091,12 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   }, [activeMonitorId, applyMonitorSource]);
   const details = useCallback((id: string) => { selectWallpaper(id); onOpenDetails(); }, [selectWallpaper, onOpenDetails]);
   const favorite = useCallback((id: string, next: boolean) => {
-    return setWallpaperFavorite(id, next).catch((err) => { toast.error(err, 'Could not update favorites'); });
+    // Promise-normalize (synchronous call preserved): a synchronous throw
+    // lands in the catch (toast) instead of escaping the card's caller.
+    let favoritePromise: Promise<void>;
+    try { favoritePromise = Promise.resolve(setWallpaperFavorite(id, next)); }
+    catch (err) { favoritePromise = Promise.reject(err); }
+    return favoritePromise.catch((err) => { toast.error(err, 'Could not update favorites'); });
   }, [setWallpaperFavorite]);
 
   // A load-error Retry button (banner or empty state) unmounts on success:
@@ -1159,7 +1179,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   return (
     <div>
       <div className="workshop-installed-summary">{workshopCount} {workshopCount === 1 ? 'wallpaper' : 'wallpapers'}</div>
-      <DownloadsList onRecoverFocus={() => searchRef.current?.focus()} />
+      <DownloadsList onRecoverFocus={() => { if (active) searchRef.current?.focus(); }} />
       <div className="library-filters">
         <SegmentedControl label="Workshop filter" value={filter} options={FILTERS} onChange={setFilter} />
       </div>
@@ -1177,7 +1197,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
       {loadFailed && workshopCount > 0 && (
         <div role="alert" className="offline-notice" style={{ marginBottom: 12 }} data-focus-block="load-retry" onFocusCapture={() => { loadRetryHadFocusRef.current = true; }}>
           <span>Could not refresh your installed wallpapers — showing the last loaded list.</span>
-          <button type="button" className="button" onPointerDown={() => { loadRetryHadFocusRef.current = true; }} onClick={(event) => { const hadFocusAtInitiation = document.activeElement === event.currentTarget || loadRetryHadFocusRef.current; loadRetryHadFocusRef.current = hadFocusAtInitiation; loadRetryInitiationHadFocusRef.current = hadFocusAtInitiation; void refreshAll().catch(() => {}); }}>Retry</button>
+          <button type="button" className="button" onPointerDown={() => { loadRetryHadFocusRef.current = true; }} onClick={(event) => { const hadFocusAtInitiation = document.activeElement === event.currentTarget || loadRetryHadFocusRef.current; loadRetryHadFocusRef.current = hadFocusAtInitiation; loadRetryInitiationHadFocusRef.current = hadFocusAtInitiation; let refreshPromise: Promise<void>; try { refreshPromise = Promise.resolve(refreshAll()); } catch (err) { refreshPromise = Promise.reject(err); } void refreshPromise.catch(() => { loadRetryHadFocusRef.current = false; loadRetryInitiationHadFocusRef.current = false; }); }}>Retry</button>
         </div>
       )}
       <VirtualGrid items={items} getKey={(w) => w.wallpaperId} label="Installed Workshop wallpapers"
@@ -1206,7 +1226,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
             <button type="button" className="button button-primary" onClick={onBrowse}>Browse Discover</button>
             {/* Single Retry: with a stale list the banner above already carries
                 it, so the empty state only retries when there is no banner. */}
-            {loadFailed && workshopCount === 0 && <button type="button" className="button" onPointerDown={() => { loadRetryHadFocusRef.current = true; }} onClick={(event) => { const hadFocusAtInitiation = document.activeElement === event.currentTarget || loadRetryHadFocusRef.current; loadRetryHadFocusRef.current = hadFocusAtInitiation; loadRetryInitiationHadFocusRef.current = hadFocusAtInitiation; void refreshAll().catch(() => {}); }}>Retry</button>}
+            {loadFailed && workshopCount === 0 && <button type="button" className="button" onPointerDown={() => { loadRetryHadFocusRef.current = true; }} onClick={(event) => { const hadFocusAtInitiation = document.activeElement === event.currentTarget || loadRetryHadFocusRef.current; loadRetryHadFocusRef.current = hadFocusAtInitiation; loadRetryInitiationHadFocusRef.current = hadFocusAtInitiation; let refreshPromise: Promise<void>; try { refreshPromise = Promise.resolve(refreshAll()); } catch (err) { refreshPromise = Promise.reject(err); } void refreshPromise.catch(() => { loadRetryHadFocusRef.current = false; loadRetryInitiationHadFocusRef.current = false; }); }}>Retry</button>}
           </div>
         </div>
       )}

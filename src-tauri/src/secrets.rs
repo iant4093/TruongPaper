@@ -226,6 +226,11 @@ mod tests {
         assert!(vault.put("password", Some("x")).is_err());
         vault.put("steam_username", Some("   ")).unwrap();
         assert_eq!(*vault.store.value.lock().unwrap(), None);
+        // Blank-put on a seeded vault clears the existing value (not preserves).
+        *vault.store.value.lock().unwrap() = Some(r#"{"steam_username":"ian"}"#.into());
+        vault.put("steam_username", Some("   ")).unwrap();
+        assert_eq!(*vault.store.value.lock().unwrap(), None);
+        assert_eq!(vault.get("steam_username").unwrap(), None);
     }
 
     #[test]

@@ -594,10 +594,33 @@ impl Engine {
     /// COM and Media Foundation must be initialized on the calling thread,
     /// and every method of the returned engine must be called from that
     /// thread (same contract as [`Engine::create`]).
-    unsafe fn recreate_after_resource_lost(&mut self, path: &Path) -> Result<()> {
+    unsafe fn recreate_after_resource_lost(
+        &mut self,
+        path: &Path,
+        events: &Receiver<EngineEvent>,
+    ) -> Result<()> {
         // Release the dead engine (and its callback/device references)
         // before replacing the device it was bound to.
         let _ = self.engine.Shutdown();
+        // Post-shutdown drain (round-45): events the dead engine
+        // queued *during/after* `Shutdown` (its worker threads racing
+        // the shutdown) are stale like the pre-recreation snapshot,
+        // but the caller's pre-recreation drain ran before this
+        // `Shutdown`, so it cannot see them. Discard them here — after
+        // `Shutdown`, before the fresh engine exists (its events
+        // cannot have been queued yet: `SetSource` has not run), so
+        // no fresh-engine RESOURCELOST/ERROR/Ready is lost.
+        let mut post_shutdown_events: usize = 0;
+        while events.try_recv().is_ok() {
+            post_shutdown_events += 1;
+        }
+        if post_shutdown_events > 0 {
+            tracing::debug!(
+                "embedded video {} discarding {post_shutdown_events} \
+                 post-shutdown engine event(s) from the lost device",
+                path.display()
+            );
+        }
         self.targets = None;
         let (device, context) = create_device()?;
         let _ = device
@@ -784,7 +807,10 @@ impl Engine {
                 // recreation / fail the new engine, not be discarded
                 // by an unconditional post-recreation drain of the
                 // untagged channel. The count is kept for tracing so
-                // the snapshot itself is observable.
+                // the snapshot itself is observable. The recreation
+                // drains once more after its internal `Shutdown`
+                // (round-45), catching events queued during shutdown
+                // — still before the fresh engine can queue any.
                 let mut pre_recreation_events: usize = 0;
                 while events.try_recv().is_ok() {
                     pre_recreation_events += 1;
@@ -806,11 +832,13 @@ impl Engine {
                 // comparison below, skipping the reapply entirely.
                 *shared.applied_rate.lock() = 1.0;
                 // SAFETY: engine recreation on its own thread.
-                match unsafe { self.recreate_after_resource_lost(path) } {
+                match unsafe { self.recreate_after_resource_lost(path, events) } {
                     Ok(()) => {
-                        // Pre-recreation events were already drained at
-                        // the snapshot above (round-37): nothing is
-                        // drained here. Events queued by the fresh
+                        // Pre-recreation events were drained at the
+                        // snapshot above (round-37) and again inside
+                        // the recreation, post-`Shutdown` but before
+                        // the fresh engine existed (round-45): nothing
+                        // is drained here. Events queued by the fresh
                         // engine between its `SetSource` (inside the
                         // recreation) and now stay queued and process
                         // normally next iteration — a fresh

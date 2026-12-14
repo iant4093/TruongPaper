@@ -1052,8 +1052,17 @@ fn reveal_label(app: &AppHandle, label: &str) -> bool {
 
 /// Marks the registered window `label` not loaded (fresh-page sent-state
 /// reset) and wakes the bridge so the next pass replans against it.
-fn mark_not_loaded(label: &str) {
-    if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+/// Guarded by the caller's `(host_token, load_generation)` snapshot,
+/// compared inside the lock: a reload or replacement landing between the
+/// caller's currency check and this lock must not be marked not-loaded
+/// (its sent-state reset and generation bump) by a failure that belongs
+/// to the previous page.
+fn mark_not_loaded(label: &str, expected_token: &str, expected_generation: u64) {
+    if let Some(w) = WINDOWS.lock().values_mut().find(|w| {
+        w.label == label
+            && w.host_token == expected_token
+            && w.load_generation == expected_generation
+    }) {
         w.loaded = false;
         w.paused_sent = None;
         w.audio_sent = None;
@@ -1186,8 +1195,18 @@ fn home_after_finished_failure(window: &tauri::WebviewWindow, home_url: &tauri::
         mark_home_queued(label);
     } else {
         // Stay not loaded and dirty: the bridge replans this registered
-        // window instead of stranding it logged-only.
-        mark_not_loaded(label);
+        // window instead of stranding it logged-only. Pass the
+        // post-navigation currency snapshot: the guard inside
+        // `mark_not_loaded` rechecks it under the lock, closing the race
+        // between that snapshot and the mutation. No entry at snapshot
+        // time means nothing to mark (a window inserted since is a new
+        // load whose own handlers own its state); still wake the bridge.
+        match currency_now {
+            Some((token, generation)) => {
+                mark_not_loaded(label, &token, generation);
+            }
+            None => wake_bridge(),
+        }
     }
 }
 
@@ -3227,9 +3246,10 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                 // Candidates judged stale by the snapshot runtime. The
                 // destroy decision below re-reads the runtime (with no
                 // `WINDOWS` lock held, preserving the host-before-WINDOWS
-                // lock order) so a runtime change landing between the
-                // snapshot and the removal cannot condemn a window that
-                // matches again now.
+                // lock order) and rechecks the host epoch under the
+                // `WINDOWS` lock, so a runtime change landing between the
+                // snapshot (or the re-read) and the removal cannot
+                // condemn a window that matches again now.
                 let candidates: Vec<(String, String, String)> = WINDOWS
                     .lock()
                     .iter()
@@ -3248,10 +3268,27 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                     .collect();
                 let mut stale = Vec::new();
                 for (id, label, token) in candidates {
-                    // Re-read the runtime at the destroy decision.
+                    // Re-read the runtime at the destroy decision, with
+                    // the host epoch sampled *before* the read: any host
+                    // change landing between the read and the `WINDOWS`
+                    // lock below bumps the epoch, and the recheck under
+                    // that lock then abandons this removal (the next pass,
+                    // framed by the changed epoch, rejudges the window
+                    // against the fresh runtime). Without it, a `show()`
+                    // reuse re-activating this very window for the new
+                    // runtime (same token/label — the token recheck below
+                    // cannot see it) between the read and the lock was
+                    // judged against the stale runtime and destroyed.
+                    let epoch_before = host.epoch();
                     let rt = host.monitor(&id);
                     let attached_now = host.live_renderer_attached();
                     let mut windows = WINDOWS.lock();
+                    // `epoch()` is a bare atomic load (no host lock), so
+                    // reading it here does not invert the
+                    // host-before-WINDOWS lock order.
+                    if host.epoch() != epoch_before {
+                        continue;
+                    }
                     let Some(window) = windows.get_mut(&id) else {
                         continue;
                     };
@@ -3403,12 +3440,16 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                         .values()
                         .find(|w| w.label == label)
                         .map(|w| (w.host_token.clone(), w.load_generation, w.loaded));
-                    if still_current == Some((token, generation, true)) {
+                    if still_current == Some((token.clone(), generation, true)) {
                         tracing::warn!(
                             "wallpaper window {label} failed repeated evals and a liveness probe; \
                              marking it not loaded so it reloads home"
                         );
-                        mark_not_loaded(&label);
+                        // Pass the verified snapshot: `mark_not_loaded`
+                        // rechecks token+generation inside the lock, so a
+                        // reload/replacement landing between the check
+                        // above and that lock is not marked not-loaded.
+                        mark_not_loaded(&label, &token, generation);
                     }
                 }
             }
@@ -3867,9 +3908,15 @@ mod tests {
             wallpaper_data_key_hex("workshop:1"),
             wallpaper_data_key_hex("local:1")
         );
-        // The ready-token init script must not contain a literal token.
+        // The ready-token init script must not contain a literal token:
+        // the `?t=` value must be built from the closure-held `token`
+        // (`?t=' + token`) — required outright, not as one side of a
+        // disjunction a tokenless (or literal-token) script would pass.
         let script = ready_token_script();
-        assert!(!script.contains("__truongpaper_ready__?t=") || script.contains("?t=' + token"));
+        assert!(
+            script.contains("__truongpaper_ready__?t=' + token"),
+            "ready signal must carry the closure token as ?t=: {script}"
+        );
         assert!(script.contains("__truongpaper_set_ready_token"));
         // Hardened like the stage twin: `sent` latches only after the href
         // assignment, and `scheduled` only after both legs armed (or the

@@ -219,8 +219,18 @@
         // snapshot was appended BEFORE that play, so the play is
         // post-append intent the stale budget spares — covering the
         // never-drained element the drain baseline cannot reach.
+        // Removal mirror (round-45): a removed node ABSENT from a
+        // non-empty snapshot was already gone at that play, so the
+        // play is post-removal intent the fingerprint spare spares.
         lastPlayGen: -1,
         lastPlaySources: null,
+        // Ended-deferred restart (round-45): the current deferred
+        // intent was recorded by a wrapped `play()` issued while the
+        // element was `ended`, so at thaw it must seek to 0 and play
+        // (restart) instead of being skipped as spent ended media.
+        // Set only by that deferred-play recording; every other
+        // recording (host pause, reattach) and every clear resets it.
+        endedDeferredRestart: false,
       };
       mediaIntentStates.set(element, state);
     }
@@ -265,9 +275,14 @@
   // other recording (reattach, host pause) clears it, so the
   // fingerprint spare can never fire for intent recorded without a
   // play (the drain baseline remains the fallback for those).
-  function recordDeferredPlay(element, captureSources = false) {
+  function recordDeferredPlay(element, captureSources = false, restartIfEnded = false) {
     const state = mediaIntentState(element);
     state.gen += 1;
+    // Each recording supersedes the previous intent generation
+    // (round-45): only a deferred `play()` recorded while ended
+    // (the wrapped-play caller passes `restartIfEnded`) carries the
+    // ended-restart intent into the thaw.
+    state.endedDeferredRestart = !!restartIfEnded;
     if (captureSources) {
       try {
         state.lastPlaySources = collectPlaySourceNodes(element);
@@ -283,6 +298,12 @@
     playingMedia.add(element);
   }
   function clearDeferredPlay(element) {
+    // A withdrawn intent (reset/page pause) withdraws its
+    // ended-restart flag with it (round-45).
+    try {
+      const state = mediaIntentStates.get(element);
+      if (state) state.endedDeferredRestart = false;
+    } catch {}
     playingMedia.delete(element);
     unparkDetachedResume(element);
     // A page pause/resource reset also withdraws a was-playing park:
@@ -391,8 +412,13 @@
           if (trackable && sourceResetProcessedRecords.has(record)) continue;
           if (record.target instanceof HTMLMediaElement) {
             // Added-node legs may take the pure-append stale budget
-            // (round-32, item 2); removal legs never do — a removal
-            // discards the intent keyed at detection, as before.
+            // (round-32, item 2); removal legs never take that budget
+            // — a removal discards the intent keyed at detection, as
+            // before — but a removal leg may take the play-time
+            // fingerprint spare (round-45, mirroring the append leg):
+            // a `play()` recorded after the removal has the removed
+            // node absent from its snapshot (with other sources still
+            // present as positive snapshot evidence).
             for (const node of record.addedNodes ?? []) {
               if (node instanceof HTMLSourceElement) {
                 scheduleAsyncResetClear(record.target, true, detectionGens?.get(record.target), true, node);
@@ -403,7 +429,7 @@
             }
             for (const node of record.removedNodes ?? []) {
               if (node instanceof HTMLSourceElement) {
-                scheduleAsyncResetClear(record.target, true, detectionGens?.get(record.target), false);
+                scheduleAsyncResetClear(record.target, true, detectionGens?.get(record.target), false, null, node);
                 wrapSourceAttrMap(node, record.target);
               }
             }
@@ -416,7 +442,7 @@
       }
     } catch {}
   }
-  function scheduleAsyncResetClear(element, observerDetected, detectionGen, staleBudgetSpare, appendedSourceNode) {
+  function scheduleAsyncResetClear(element, observerDetected, detectionGen, staleBudgetSpare, appendedSourceNode, removedSourceNode) {
     if (!element) return;
     const state = mediaIntentState(element);
     // Episode captured at detection time (this call runs in the
@@ -491,9 +517,21 @@
       // the node in its snapshot. Cancel a pending clear an earlier
       // leg of this batch keyed on the same generation: the spare
       // decision covers the intent, whichever leg scheduled it.
-      if (staleBudgetSpare && appendedSourceNode
-          && state.lastPlayGen === state.gen
-          && state.lastPlaySources?.has(appendedSourceNode)) {
+      // Removal mirror (round-45): a `play()` recorded after THIS
+      // source was removed cannot have the removed node in its
+      // snapshot, so the play is post-removal intent for the
+      // remaining sources. Positive evidence is required, mirroring
+      // the append leg's empty-snapshot control: the snapshot must
+      // name at least one (other) source — an empty/null snapshot
+      // proves nothing about the removed node (the play may precede
+      // the removal, with the node simply never enumerated) and
+      // never spares. Removal legs do not take the stale-budget
+      // spare above, only this fingerprint.
+      if (state.lastPlayGen === state.gen && state.lastPlaySources
+          && ((staleBudgetSpare && appendedSourceNode
+                && state.lastPlaySources.has(appendedSourceNode))
+              || (removedSourceNode && state.lastPlaySources.size > 0
+                && !state.lastPlaySources.has(removedSourceNode)))) {
         if (state.pending && state.pending.gen === state.gen) {
           state.pending = null;
           pendingAsyncResetMedia.delete(element);
@@ -1620,7 +1658,15 @@
       try {
         if (!this.paused && !this.ended) pauseMedia(this);
       } catch {}
-      recordDeferredPlay(this, true);
+      // Ended-deferred restart (round-45): a `play()` issued while
+      // the element has ended is explicit restart intent — record
+      // it (guarded read; unknown counts as not ended) so the thaw
+      // seeks to 0 and plays instead of skipping ended media. A
+      // later non-ended recording supersedes it (see
+      // `recordDeferredPlay`).
+      let endedAtPlay = false;
+      try { endedAtPlay = !!this.ended; } catch {}
+      recordDeferredPlay(this, true, endedAtPlay);
       return Promise.resolve();
     }
     trackMedia(this);
@@ -3880,7 +3926,25 @@
       flushAllAsyncResetClears();
       for (const element of [...playingMedia]) {
         try {
-          if (!element.ended) element.play()?.catch(() => {});
+          // Ended-deferred restart (round-45): the deferred intent
+          // was recorded by a `play()` issued while ended, and the
+          // element is still ended at thaw — seek to 0 first so the
+          // replay restarts the resource (a plain `play()` at the
+          // end position would stay ended/spent), then play. The
+          // seek is guarded separately: a throwing seek must not
+          // skip the play (native `play()` on an ended element
+          // restarts in real engines). Ended media WITHOUT that
+          // recorded intent stays skipped, exactly as before. The
+          // flag is consumed here so it can never fire twice.
+          const state = mediaIntentStates.get(element);
+          const restartEnded = !!state?.endedDeferredRestart;
+          if (state) state.endedDeferredRestart = false;
+          if (restartEnded && element.ended) {
+            try { element.currentTime = 0; } catch {}
+            element.play()?.catch(() => {});
+          } else if (!element.ended) {
+            element.play()?.catch(() => {});
+          }
         } catch {
           clearDeferredPlay(element);
         }

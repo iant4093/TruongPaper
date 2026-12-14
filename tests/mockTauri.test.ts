@@ -4643,3 +4643,179 @@ describe('round-42 mockTauri legs (slice 91)', () => {
       .toThrow(`(${multibyteBytes} bytes)`);
   });
 });
+
+describe('round-45 #91 save-return mutation + relist legs', () => {
+  const NEON = 'workshop:2841928371';
+  it('preset save-return: mutating the returned preset (name/properties/adjustments) does not poison the stored row (relist clean)', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const saved = backend.handle('wallpaper_save_preset', { wallpaperId: NEON, presetName: 'Mut45' }) as {
+      presetId: string; name: string; properties: Record<string, unknown>; adjustments: Record<string, unknown>;
+    };
+    const snapshot = structuredClone(saved);
+    saved.name = 'MUTATED-NAME';
+    saved.properties.injected45 = 'MUTATED';
+    saved.adjustments.volume = 0.31337;
+    const relisted = (backend.handle('wallpaper_list_presets') as Record<string, Array<Record<string, unknown>>>)[NEON]
+      .find((p) => p.presetId === snapshot.presetId);
+    expect(relisted).toEqual(snapshot);
+  });
+
+  it('playlist save-return: mutating the returned playlist (name/items/interval) does not poison the stored row (relist clean)', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const saved = backend.handle('playlist_save', {
+      playlist: { playlistId: 'mut45-pl', name: 'Mut45 PL', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'workshop', wallpaperId: NEON }] },
+    }) as { playlistId: string; name: string; intervalSeconds: number; items: Array<Record<string, unknown>> };
+    const snapshot = structuredClone(saved);
+    saved.name = 'MUTATED-PL';
+    saved.intervalSeconds = 999;
+    saved.items.push({ kind: 'photo_api_draw' });
+    (saved.items[0] as Record<string, unknown>).wallpaperId = 'workshop:mutated';
+    const relisted = (backend.handle('playlist_list') as Array<Record<string, unknown>>)
+      .find((p) => p.playlistId === snapshot.playlistId);
+    expect(relisted).toEqual(snapshot);
+  });
+
+  it('album add-return: mutating the returned album (name/enabled/count) does not poison the stored row (relist clean)', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const saved = backend.handle('photo_add_album', { urlOrSlug: 'cape-horn-11-7' }) as {
+      albumSlug: string; displayName: string; isEnabled: boolean; imageCount: unknown;
+    };
+    const snapshot = structuredClone(saved);
+    saved.displayName = 'MUTATED-ALBUM';
+    saved.isEnabled = false;
+    saved.imageCount = 99999;
+    const relisted = (backend.handle('photo_list_albums') as Array<Record<string, unknown>>)
+      .find((a) => a.albumSlug === snapshot.albumSlug);
+    expect(relisted).toEqual(snapshot);
+  });
+});
+
+describe('round-45 #91 wallpaper://changed payload clone — other emit sites', () => {
+  const NEON = 'workshop:2841928371';
+  const changedPayloads = (events: Array<[string, unknown]>) =>
+    events.filter(([e]) => e === 'wallpaper://changed').map(([, p]) => p as {
+      monitorId: string; source: Record<string, unknown>;
+      currentItem: (Record<string, unknown> & { userProperties?: Record<string, unknown>; adjustments?: Record<string, unknown> }) | null;
+    });
+  it('monitor_apply workshop emit: mutating payload currentItem/source does not poison library or monitors', () => {
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'workshop', wallpaperId: NEON } });
+    const payload = changedPayloads(events).at(-1)!;
+    expect(payload.currentItem?.wallpaperId).toBe(NEON);
+    const libSnapshot = structuredClone(backend.handle('library_list_wallpapers'));
+    const monSnapshot = structuredClone(backend.handle('monitors_list'));
+    payload.currentItem!.userProperties!.injected45 = 'MUTATED';
+    payload.currentItem!.adjustments!.volume = 0.4242;
+    payload.currentItem!.title = 'MUTATED TITLE';
+    payload.source.kind = 'MUTATED-KIND';
+    payload.source.wallpaperId = 'workshop:mutated';
+    expect(backend.handle('library_list_wallpapers')).toEqual(libSnapshot);
+    expect(backend.handle('monitors_list')).toEqual(monSnapshot);
+  });
+
+  it('playlist apply emit: mutating the changed payload does not poison library, monitors, or the stored playlist', () => {
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+    backend.handle('playlist_save', {
+      playlist: { playlistId: 'chg45-pl', name: 'Chg45', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'workshop', wallpaperId: NEON }] },
+    });
+    const before = events.length;
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'playlist', playlistId: 'chg45-pl' } });
+    const payload = changedPayloads(events.slice(before)).at(-1)!;
+    expect(payload).toBeTruthy();
+    expect(payload.currentItem?.wallpaperId).toBe(NEON);
+    const libSnapshot = structuredClone(backend.handle('library_list_wallpapers'));
+    const monSnapshot = structuredClone(backend.handle('monitors_list'));
+    const plSnapshot = structuredClone(backend.handle('playlist_list'));
+    payload.currentItem!.userProperties!.injected45 = 'MUTATED';
+    payload.currentItem!.adjustments!.fitMode = 'MUTATED-FIT';
+    payload.source.kind = 'MUTATED-KIND';
+    delete payload.source.playlistId;
+    expect(backend.handle('library_list_wallpapers')).toEqual(libSnapshot);
+    expect(backend.handle('monitors_list')).toEqual(monSnapshot);
+    expect(backend.handle('playlist_list')).toEqual(plSnapshot);
+  });
+
+  it('none/photo_api apply emit: mutating the changed payload source does not poison monitors', () => {
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'none' } });
+    const payload = changedPayloads(events).at(-1)!;
+    expect(payload.source.kind).toBe('none');
+    expect(payload.currentItem).toBeNull();
+    const monSnapshot = structuredClone(backend.handle('monitors_list'));
+    payload.source.kind = 'MUTATED-KIND';
+    expect(backend.handle('monitors_list')).toEqual(monSnapshot);
+  });
+});
+
+describe('round-45 #91 padded NEL-resolve / FEFF-no-resolve — findWallpaper callers matrix', () => {
+  const NEON = 'workshop:2841928371';
+  const ADJ = { volume: 0.2, muted: false, audioSensitivity: 1, playbackSpeed: 1, fitMode: 'fill', zoom: 1, offsetX: 0, offsetY: 0, brightness: 0, contrast: 1, saturation: 1, hueShift: 0 };
+  const nel = (id: string) => `\u0085${id}\u0085`;
+  const feff = (id: string) => `\uFEFF${id}\uFEFF`;
+  const libraryRow = (backend: ReturnType<typeof createMockBackend>, id: string) =>
+    (backend.handle('library_list_wallpapers') as Array<{ wallpaperId: string; isFavorite?: boolean; userProperties: Record<string, unknown>; adjustments: Record<string, unknown> }>)
+      .find((w) => w.wallpaperId === id);
+
+  it('delete: NEL-padded id deletes the canonical row (+presets cascade); FEFF-padded throws and the row survives', () => {
+    const ok = createMockBackend(() => {}, () => {});
+    ok.handle('wallpaper_save_preset', { wallpaperId: NEON, presetName: 'Cascade45' });
+    expect(ok.handle('library_delete_wallpaper', { wallpaperId: nel(NEON) })).toBeNull();
+    expect(libraryRow(ok, NEON)).toBeUndefined();
+    expect((ok.handle('wallpaper_list_presets') as Record<string, unknown[]>)[NEON]).toBeUndefined();
+    const refused = createMockBackend(() => {}, () => {});
+    expect(() => refused.handle('library_delete_wallpaper', { wallpaperId: feff(NEON) })).toThrow(/not in the library/);
+    expect(libraryRow(refused, NEON)).toBeTruthy();
+  });
+
+  it('favorite: NEL-padded sets AND clears the canonical row; FEFF-padded favorite throws, FEFF-padded unfavorite is a no-op leaving the flag set', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    expect(backend.handle('library_set_favorite', { wallpaperId: nel(NEON), favorite: true })).toBeNull();
+    expect(libraryRow(backend, NEON)?.isFavorite).toBe(true);
+    expect(backend.handle('library_set_favorite', { wallpaperId: nel(NEON), favorite: false })).toBeNull();
+    expect(libraryRow(backend, NEON)?.isFavorite).toBeFalsy();
+    backend.handle('library_set_favorite', { wallpaperId: NEON, favorite: true });
+    expect(() => backend.handle('library_set_favorite', { wallpaperId: feff(NEON), favorite: true })).toThrow(/not in the library/);
+    // FEFF unfavorite resolves nothing: success-shaped no-op, flag stays set.
+    expect(backend.handle('library_set_favorite', { wallpaperId: feff(NEON), favorite: false })).toBeNull();
+    expect(libraryRow(backend, NEON)?.isFavorite).toBe(true);
+  });
+
+  it('preset save + apply: NEL-padded wallpaperId saves/applies on the canonical row; FEFF-padded refuses both', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const saved = backend.handle('wallpaper_save_preset', { wallpaperId: nel(NEON), presetName: 'Pad45' }) as { wallpaperId: string; presetId: string };
+    expect(saved.wallpaperId).toBe(NEON);
+    expect(() => backend.handle('wallpaper_save_preset', { wallpaperId: feff(NEON), presetName: 'Nope45' })).toThrow(/not in the library/);
+    // Change a value, then apply under the NEL-padded spelling: preset wins.
+    backend.handle('monitor_update_property', { wallpaperId: NEON, propKey: 'pad45_key', propValue: 'changed' });
+    expect(backend.handle('wallpaper_apply_preset', { wallpaperId: nel(NEON), presetId: saved.presetId })).toBeNull();
+    expect(libraryRow(backend, NEON)?.userProperties.pad45_key).toBeUndefined();
+    expect(() => backend.handle('wallpaper_apply_preset', { wallpaperId: feff(NEON), presetId: saved.presetId })).toThrow(/not in the library/);
+  });
+
+  it('property + adjustments: NEL-padded lands on the canonical row; FEFF-padded throws for both writers', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    expect(backend.handle('monitor_update_property', { wallpaperId: nel(NEON), propKey: 'pad45_prop', propValue: 'nel-value' })).toBeNull();
+    expect(libraryRow(backend, NEON)?.userProperties.pad45_prop).toBe('nel-value');
+    expect(() => backend.handle('monitor_update_property', { wallpaperId: feff(NEON), propKey: 'pad45_prop', propValue: 'feff-value' })).toThrow(/not in the library/);
+    expect(libraryRow(backend, NEON)?.userProperties.pad45_prop).toBe('nel-value');
+    expect(backend.handle('monitor_update_adjustments', { wallpaperId: nel(NEON), adjustments: { ...ADJ, volume: 0.45 } })).toBeNull();
+    expect(libraryRow(backend, NEON)?.adjustments.volume).toBeCloseTo(0.45);
+    expect(() => backend.handle('monitor_update_adjustments', { wallpaperId: feff(NEON), adjustments: { ...ADJ, volume: 0.99 } })).toThrow(/not in the library/);
+    expect(libraryRow(backend, NEON)?.adjustments.volume).toBeCloseTo(0.45);
+  });
+
+  it('workshop apply: NEL-padded source id applies and persists the CANONICAL source; FEFF-padded throws, monitor untouched', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    expect(backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'workshop', wallpaperId: nel(NEON) } })).toBeNull();
+    const monitors = backend.handle('monitors_list') as Array<{ monitorId: string; activeSource: { kind: string; wallpaperId?: string }; activeWallpaperId: string | null }>;
+    const d1 = monitors.find((m) => m.monitorId === 'DISPLAY-1')!;
+    expect(d1.activeSource).toEqual({ kind: 'workshop', wallpaperId: NEON });
+    expect(d1.activeWallpaperId).toBe(NEON);
+    const before = structuredClone(monitors);
+    expect(() => backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'workshop', wallpaperId: feff(NEON) } })).toThrow(/not in the library/);
+    expect(backend.handle('monitors_list')).toEqual(before);
+  });
+});

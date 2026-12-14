@@ -582,6 +582,228 @@ fn join_wrapped_const_decls(body: &str) -> String {
     out_lines.join("\n")
 }
 
+/// Whether `tok` is a declaration type token for the shadow scan
+/// (scalar/vector/matrix spellings incl. the `*1` aliases and `*m*`
+/// matrix forms, plus `void` for function names).
+fn is_shadow_decl_type(tok: &str) -> bool {
+    matches!(
+        tok,
+        "void"
+            | "float"
+            | "int"
+            | "uint"
+            | "bool"
+            | "float1"
+            | "int1"
+            | "uint1"
+            | "bool1"
+            | "vec2"
+            | "vec3"
+            | "vec4"
+            | "ivec2"
+            | "ivec3"
+            | "ivec4"
+            | "uvec2"
+            | "uvec3"
+            | "uvec4"
+            | "bvec2"
+            | "bvec3"
+            | "bvec4"
+            | "float2"
+            | "float3"
+            | "float4"
+            | "int2"
+            | "int3"
+            | "int4"
+            | "uint2"
+            | "uint3"
+            | "uint4"
+            | "bool2"
+            | "bool3"
+            | "bool4"
+            | "mat2"
+            | "mat3"
+            | "mat4"
+    ) || crate::shader_preprocessor::parse_matrix_dims(tok).is_some()
+}
+
+/// Text after any leading qualifiers and a balanced `layout(…)`
+/// prefix (either may repeat, in any order).
+fn skip_shadow_quals(mut rest: &str) -> &str {
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("layout") {
+            let after = after.trim_start();
+            if let Some(close) = after.strip_prefix('(').and_then(|inner| {
+                let mut depth = 1i32;
+                inner.char_indices().find_map(|(i, c)| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some(i);
+                            }
+                        }
+                        _ => {}
+                    }
+                    None
+                })
+            }) {
+                rest = after[close + 2..].trim_start();
+                continue;
+            }
+        }
+        let first = rest.split_whitespace().next().unwrap_or("");
+        if matches!(
+            first,
+            "static"
+                | "const"
+                | "highp"
+                | "mediump"
+                | "lowp"
+                | "flat"
+                | "smooth"
+                | "centroid"
+                | "noperspective"
+                | "sample"
+                | "inline"
+                | "extern"
+                | "in"
+                | "out"
+                | "inout"
+        ) && rest.len() > first.len()
+        {
+            rest = rest[first.len()..].trim_start();
+            continue;
+        }
+        return rest;
+    }
+}
+
+/// The declarator name of a `<type> <name>…` head in `text`, if the
+/// head token is a declaration type: `float k = …` / `vec2 m[3]` /
+/// `float k)` (a parameter tail) all yield their name; a call tail
+/// (`float(k)`, `k`) yields `None` because the type token is fused
+/// with its `(` or absent.
+fn shadow_head_name(text: &str) -> Option<String> {
+    let rest = skip_shadow_quals(text);
+    let mut toks = rest.split_whitespace();
+    let ty = toks.next()?;
+    if !is_shadow_decl_type(ty) {
+        return None;
+    }
+    let name_tok = toks.next()?;
+    let name: String = name_tok
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Names declared by `masked` (one finished output line, comments and
+/// strings masked) that are in `active`: statement-head declarations
+/// (grouped declarators included), function parameters and
+/// for-init declarators (the declaration tails after each `(`).
+fn shadow_decl_names(masked: &str, active: &HashSet<String>) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut note = |name: &str, found: &mut Vec<String>| {
+        if active.contains(name) && !found.iter().any(|n| n == name) {
+            found.push(name.to_string());
+        }
+    };
+    for seg in masked.split([';', '{', '}']) {
+        // Statement head: `<type> <declarators>` up to any `(` (a
+        // function name) — grouped lists split per declarator.
+        let rest = skip_shadow_quals(seg);
+        let mut toks = rest.split_whitespace();
+        if let Some(ty) = toks.next() {
+            if is_shadow_decl_type(ty) && rest.len() > ty.len() {
+                let decl_text = rest[ty.len()..].split('(').next().unwrap_or("");
+                for part in split_top_level(decl_text) {
+                    let part = part.trim().trim_start_matches('*').trim_start();
+                    let name: String = part
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if !name.is_empty() {
+                        note(&name, &mut found);
+                    }
+                }
+            }
+        }
+        // Declaration tails after each `(`: function parameters and
+        // for-init heads. A call argument never matches (no
+        // `<type> <name>` head after its `(`).
+        for tail in seg.split('(').skip(1) {
+            for part in split_top_level(tail) {
+                if let Some(name) = shadow_head_name(part) {
+                    note(&name, &mut found);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Emits `#undef <name>` before the first declaration shadowing each
+/// active macro in `text` (see `macro_defined_active` in
+/// [`fixup_hlsl_source`]), tracking `#define`/`#undef` pieces in
+/// output order. Pieces are the finished line's `\n`-separated
+/// segments; the mask carries block-comment state across them.
+fn undef_shadowed_macros(text: &str, active: &mut HashSet<String>) -> String {
+    if active.is_empty() && !text.contains("#define") {
+        // Still nothing to track: source `#define`s in this line are
+        // picked up below only when the text carries one.
+        let mut in_block = false;
+        let has_define = text.split('\n').any(|p| {
+            mask_comments_line_stateful(p, &mut in_block)
+                .trim_start()
+                .starts_with('#')
+        });
+        if !has_define {
+            return text.to_string();
+        }
+    }
+    let mut in_block = false;
+    let mut out: Vec<String> = Vec::new();
+    for piece in text.split('\n') {
+        let masked = mask_comments_line_stateful(piece, &mut in_block);
+        let trimmed = masked.trim_start();
+        if let Some(directive) = trimmed.strip_prefix('#') {
+            let directive = directive.trim_start();
+            for (kw, is_define) in [("define", true), ("undef", false)] {
+                if let Some(after) = directive.strip_prefix(kw) {
+                    if after.starts_with(char::is_whitespace) {
+                        let name: String = after
+                            .trim_start()
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        if !name.is_empty() {
+                            if is_define {
+                                active.insert(name);
+                            } else {
+                                active.remove(&name);
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            out.push(piece.to_string());
+            continue;
+        }
+        for name in shadow_decl_names(&masked, active) {
+            if active.remove(&name) {
+                out.push(format!("#undef {name}"));
+            }
+        }
+        out.push(piece.to_string());
+    }
+    out.join("\n")
+}
+
 /// Applies every source-level fix to an include-expanded shader body.
 pub fn fixup_hlsl_source(body: &str) -> String {
     let uniforms: HashSet<String> = uniform_names(body);
@@ -2251,12 +2473,23 @@ pub fn fixup_hlsl_source(body: &str) -> String {
     // same non-constant expression, so it must be treated as non-constant too even though
     // the token itself is neither a uniform nor `g_*`.
     let mut macro_converted: HashSet<String> = HashSet::new();
+    // Names this pass has emitted as `#define` and not yet `#undef`ed:
+    // a second conversion of the same name redefines the macro
+    // (rejected downstream), and a later shadowing declaration of the
+    // name expands through the macro — both get an `#undef` at the
+    // first such site (see the conversion sites and the per-line
+    // shadow scan at the loop tail).
+    let mut macro_defined_active: HashSet<String> = HashSet::new();
     // Brace depth of the innermost enclosing struct's field block
     // (`struct S { … }` fields sit one depth past the opening line):
     // a field named `main` is exempt from the `tp_main_var` rename
     // below (its `.main` accesses were already preserved, so
     // renaming the declaration broke the pair).
-    let mut struct_field_depth: Option<i32> = None;
+    // A stack, not a single slot: a nested struct definition
+    // (`struct Outer { struct Inner { … } … }`) overwrote the one
+    // slot, and closing the inner struct then cleared the outer
+    // field exemption for the fields that follow it.
+    let mut struct_field_depths: Vec<i32> = Vec::new();
     // Wrapped `const` declarations joined onto their first line (same
     // line count, continuations blanked) so the same-line const
     // conversion below sees them — see `join_wrapped_const_decls`.
@@ -2491,13 +2724,35 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             let mut pieces: Vec<String> = Vec::new();
             let mut rest = l.clone();
             loop {
-                let Some(c) = re!(r"^((?:.*?[;{})]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)??\s*)(?:float[234]?|vec[234]|ivec[234]|uvec[234]|bvec[234]|int[234]?|uint[234]?|bool[234]?|mat[234])\s+(\w+)\s*\[\s*\]\s*=\s*(\w+)\s*;(.*)$")
+                // The whole declarator list up to the first `;` is
+                // captured and split per declarator: a grouped alias
+                // (`float w[] = u_arr, v[] = u_arr2;`) converted only
+                // when a single declarator stood alone — the old
+                // pattern demanded `;` right after the first RHS
+                // identifier and left grouped aliases unconverted.
+                let Some(c) = re!(r"^((?:.*?[;{})]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)??\s*)(float[234]?|vec[234]|ivec[234]|uvec[234]|bvec[234]|int[234]?|uint[234]?|bool[234]?|mat[234])\s+([^;]+);(.*)$")
                     .captures(&rest)
                 else {
                     pieces.push(rest);
                     break;
                 };
-                macro_converted.insert(c[2].to_string());
+                let ty = c[2].to_string();
+                let mut defines: Vec<(String, String)> = Vec::new();
+                let mut kept: Vec<String> = Vec::new();
+                for declarator in split_top_level(&c[3]) {
+                    let declarator = declarator.trim();
+                    if declarator.is_empty() {
+                        continue;
+                    }
+                    match re!(r"^(\w+)\s*\[\s*\]\s*=\s*(\w+)$").captures(declarator) {
+                        Some(m) => defines.push((m[1].to_string(), m[2].to_string())),
+                        None => kept.push(declarator.to_string()),
+                    }
+                }
+                if defines.is_empty() {
+                    pieces.push(rest);
+                    break;
+                }
                 let prefix = c[1].trim_end();
                 if !prefix.trim().is_empty() {
                     // A prefix ending in `;`/`{`/`}` is a complete segment;
@@ -2509,7 +2764,20 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                         pieces.push(format!("{prefix} {{}}"));
                     }
                 }
-                pieces.push(format!("#define {} {}", &c[2], &c[3]));
+                for (name, rhs) in &defines {
+                    macro_converted.insert(name.clone());
+                    // A second conversion of the same name (branch
+                    // twins, repeated alias): `#undef` first so the
+                    // new `#define` is not a redefinition.
+                    if macro_defined_active.contains(name) {
+                        pieces.push(format!("#undef {name}"));
+                    }
+                    macro_defined_active.insert(name.clone());
+                    pieces.push(format!("#define {name} {rhs}"));
+                }
+                if !kept.is_empty() {
+                    pieces.push(format!("{ty} {};", kept.join(", ")));
+                }
                 rest = c[4].to_string();
                 if rest.trim().is_empty() {
                     break;
@@ -2564,10 +2832,10 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             // Struct state at this line: cleared once the brace
             // depth fell below the field block, (re)armed by a
             // `struct … {` opener on an earlier line.
-            if struct_field_depth.is_some_and(|d| depth < d) {
-                struct_field_depth = None;
+            while struct_field_depths.last().is_some_and(|&d| depth < d) {
+                struct_field_depths.pop();
             }
-            let in_struct_fields = struct_field_depth.is_some_and(|d| depth == d);
+            let in_struct_fields = struct_field_depths.iter().any(|&d| d == depth);
             // Struct-body spans on this line (`struct S { … }`): a field
             // `main` exemption applies only inside such a span (or the
             // multi-line field block). The old "struct opener anywhere
@@ -2636,8 +2904,14 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 }
                 last = m.end();
             }
-            if re!(r"\bstruct\s*(?:\w+\s*)?\{").is_match(&l) {
-                struct_field_depth = Some(depth + 1);
+            // Push one entry per struct opener on this line, each at
+            // the depth its own `{` opens (nested openers stack).
+            for &(body_start, _close) in &struct_body_ranges {
+                let open = body_start - 1;
+                let entry = depth + l[..open].matches('{').count() as i32
+                    - l[..open].matches('}').count() as i32
+                    + 1;
+                struct_field_depths.push(entry);
             }
             renamed.push_str(&l[last..]);
             l = renamed;
@@ -2863,7 +3137,16 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                     Some(if const_depth == 0 && array_suffix.is_empty() {
                         macro_converted.insert(base_name.to_string());
                         macro_converted.insert(name.to_string());
-                        format!("{indent}#define {name} ({rhs})")
+                        // A later global const of the same name reaching
+                        // this conversion (branch twins): `#undef` the
+                        // earlier macro first instead of redefining it.
+                        let undef = if macro_defined_active.contains(name) {
+                            format!("#undef {name}\n{indent}")
+                        } else {
+                            String::new()
+                        };
+                        macro_defined_active.insert(name.to_string());
+                        format!("{undef}#define {name} ({rhs})")
                     } else {
                         // Array consts must not macroize as
                         // `#define w[3] ({…})`: the macro name carries
@@ -3114,6 +3397,13 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         while fn_stack.last().is_some_and(|&(entry, _, _)| depth <= entry) {
             fn_stack.pop();
         }
+        // First shadowing declaration of a macro-converted name gets
+        // an `#undef` before it: the declaration's name token would
+        // otherwise expand through the macro (`float k = …` under
+        // `#define k (u_x)`). Runs on the finished line so same-line
+        // conversions (define piece before a trailing shadow piece)
+        // see the macro in output order.
+        l = undef_shadowed_macros(&l, &mut macro_defined_active);
         out_lines.push(l);
     }
 
@@ -8475,14 +8765,31 @@ fn is_scalar_typed_expr(
     expr: &str,
     widths: &HashMap<String, usize>,
     elem_widths: &HashMap<String, usize>,
+    nested_widths: &HashMap<String, usize>,
+    field_dims: &StructFieldDims,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
 ) -> bool {
-    is_scalar_typed_expr_depth(expr, widths, elem_widths, 0)
+    is_scalar_typed_expr_depth(
+        expr,
+        widths,
+        elem_widths,
+        nested_widths,
+        field_dims,
+        struct_fields,
+        var_structs,
+        0,
+    )
 }
 
 fn is_scalar_typed_expr_depth(
     expr: &str,
     widths: &HashMap<String, usize>,
     elem_widths: &HashMap<String, usize>,
+    nested_widths: &HashMap<String, usize>,
+    field_dims: &StructFieldDims,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
     depth: usize,
 ) -> bool {
     if depth >= 32 {
@@ -8513,7 +8820,18 @@ fn is_scalar_typed_expr_depth(
     {
         return true;
     }
-    if bare_chain_is_scalar(core, widths, elem_widths) {
+    // Typed chain check (struct fields / deeper indexes included):
+    // the bare-only check missed `s.f` / `arr[i][j]` scalar sources
+    // nested in parens, signs, wraps and arithmetic operands.
+    if bare_chain_is_scalar_typed(
+        core,
+        widths,
+        elem_widths,
+        nested_widths,
+        field_dims,
+        struct_fields,
+        var_structs,
+    ) {
         return true;
     }
     // A trailing single-component swizzle or index postfix on a call
@@ -8561,15 +8879,41 @@ fn is_scalar_typed_expr_depth(
             return true;
         }
     }
-    if is_scalar_wrapped_source_depth(core, widths, elem_widths, depth) {
+    if is_scalar_wrapped_source_depth(
+        core,
+        widths,
+        elem_widths,
+        nested_widths,
+        field_dims,
+        struct_fields,
+        var_structs,
+        depth,
+    ) {
         return true;
     }
     if has_top_level_comparison(core) {
         return true;
     }
     if let Some((then_b, else_b)) = split_top_level_ternary(core) {
-        return is_scalar_typed_expr_depth(then_b, widths, elem_widths, depth + 1)
-            && is_scalar_typed_expr_depth(else_b, widths, elem_widths, depth + 1);
+        return is_scalar_typed_expr_depth(
+            then_b,
+            widths,
+            elem_widths,
+            nested_widths,
+            field_dims,
+            struct_fields,
+            var_structs,
+            depth + 1,
+        ) && is_scalar_typed_expr_depth(
+            else_b,
+            widths,
+            elem_widths,
+            nested_widths,
+            field_dims,
+            struct_fields,
+            var_structs,
+            depth + 1,
+        );
     }
     if call_spans_whole_expression(core) {
         if let Some(open) = core.find('(') {
@@ -8682,9 +9026,18 @@ fn is_scalar_typed_expr_depth(
     }
     let operands = split_top_level_arithmetic(core);
     operands.len() >= 2
-        && operands
-            .iter()
-            .all(|o| is_scalar_typed_expr_depth(o, widths, elem_widths, depth + 1))
+        && operands.iter().all(|o| {
+            is_scalar_typed_expr_depth(
+                o,
+                widths,
+                elem_widths,
+                nested_widths,
+                field_dims,
+                struct_fields,
+                var_structs,
+                depth + 1,
+            )
+        })
 }
 
 /// Names of functions declared (defined or prototyped) in the
@@ -8793,8 +9146,21 @@ fn is_scalar_wrapped_source(
     core_in: &str,
     widths: &HashMap<String, usize>,
     elem_widths: &HashMap<String, usize>,
+    nested_widths: &HashMap<String, usize>,
+    field_dims: &StructFieldDims,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
 ) -> bool {
-    is_scalar_wrapped_source_depth(core_in, widths, elem_widths, 0)
+    is_scalar_wrapped_source_depth(
+        core_in,
+        widths,
+        elem_widths,
+        nested_widths,
+        field_dims,
+        struct_fields,
+        var_structs,
+        0,
+    )
 }
 
 /// [`is_scalar_wrapped_source`] with the caller's recursion depth
@@ -8808,6 +9174,10 @@ fn is_scalar_wrapped_source_depth(
     core_in: &str,
     widths: &HashMap<String, usize>,
     elem_widths: &HashMap<String, usize>,
+    nested_widths: &HashMap<String, usize>,
+    field_dims: &StructFieldDims,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
     depth: usize,
 ) -> bool {
     if depth >= 32 {
@@ -8885,11 +9255,28 @@ fn is_scalar_wrapped_source_depth(
         // source only exists because an earlier pass already typed the
         // inner expression as a scalar operand.
         if has_top_level_comparison(scalar_core)
-            || is_scalar_typed_expr_depth(scalar_core, widths, elem_widths, depth + 1)
+            || is_scalar_typed_expr_depth(
+                scalar_core,
+                widths,
+                elem_widths,
+                nested_widths,
+                field_dims,
+                struct_fields,
+                var_structs,
+                depth + 1,
+            )
         {
             return true;
         }
-        if bare_chain_is_scalar(scalar_core, widths, elem_widths) {
+        if bare_chain_is_scalar_typed(
+            scalar_core,
+            widths,
+            elem_widths,
+            nested_widths,
+            field_dims,
+            struct_fields,
+            var_structs,
+        ) {
             return true;
         }
     }
@@ -9932,8 +10319,8 @@ fn convert_vector_statement_typed_depth(
                             || core == "true"
                             || core == "false"
                             || is_scalar_chain
-                            || is_scalar_wrapped_source(core, widths, elem_widths)
-                            || is_scalar_typed_expr(core, widths, elem_widths))
+                            || is_scalar_wrapped_source(core, widths, elem_widths, nested_widths, struct_field_dims, struct_fields, var_structs)
+                            || is_scalar_typed_expr(core, widths, elem_widths, nested_widths, struct_field_dims, struct_fields, var_structs))
                     {
                         format!("{} = {vec_ty}({init})", name.trim())
                     } else {
@@ -10090,8 +10477,24 @@ fn convert_vector_statement_typed_depth(
                 || core == "true"
                 || core == "false"
                 || is_scalar_var
-                || is_scalar_wrapped_source(core, widths, elem_widths)
-                || is_scalar_typed_expr(core, widths, elem_widths)
+                || is_scalar_wrapped_source(
+                    core,
+                    widths,
+                    elem_widths,
+                    nested_widths,
+                    struct_field_dims,
+                    struct_fields,
+                    var_structs,
+                )
+                || is_scalar_typed_expr(
+                    core,
+                    widths,
+                    elem_widths,
+                    nested_widths,
+                    struct_field_dims,
+                    struct_fields,
+                    var_structs,
+                )
         } else {
             false
         };
@@ -11437,10 +11840,28 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     if init.is_empty() {
         return frag.to_string();
     }
-    let Some(at) = re!(r"\bvoid\s+main\s*\(\s*\)\s*\{")
-        .find(&result)
-        .map(|m| m.end())
-    else {
+    // Masked main-head search: a `void main() {` inside a comment or
+    // string literal must not become the injection point (the init
+    // block landed in the comment and the real main stayed
+    // uninitialised), and comments between the head tokens count as
+    // separators (`void/**/main/**/()/**/ {`). The mask is
+    // byte-preserving per piece, so the match end indexes `result`.
+    let at = {
+        let mut in_block = false;
+        let masked: String = result
+            .split('\n')
+            .map(|piece| mask_comments_line_stateful(piece, &mut in_block))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if masked.len() == result.len() {
+            re!(r"\bvoid\s+main\s*\(\s*\)\s*\{")
+                .find(&masked)
+                .map(|m| m.end())
+        } else {
+            None
+        }
+    };
+    let Some(at) = at else {
         return frag.to_string();
     };
     // The writable copies must be declared before every function that uses them, not

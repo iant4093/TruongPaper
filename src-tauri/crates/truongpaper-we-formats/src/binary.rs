@@ -761,10 +761,9 @@ pub fn decode_parsed_tex_mipmap_to_rgba8(tex: &ParsedTex, mipmap: &TexMipmap) ->
 /// for an embedded container the buffer is `decoded_width *
 /// decoded_height * 4`, which may differ from `mipmap.width/height`
 /// (callers creating a texture must use these returned dims, not the
-/// mipmap's). INTEGRATION NOTE (renderer-owned, not changed here):
-/// `scene_renderer`'s callers of `decode_tex_mipmap_to_rgba8` still
-/// size textures from the mipmap dims and should switch to the
-/// `_with_dims` entry points.
+/// mipmap's). Renderer callers (`scene_renderer`) already decode via
+/// the `_with_dims` entry points and size their textures from these
+/// returned dims.
 pub fn decode_parsed_tex_mipmap_to_rgba8_with_dims(
     tex: &ParsedTex,
     mipmap: &TexMipmap,
@@ -2963,6 +2962,18 @@ fn png_growth_peak(len: u64) -> u64 {
     cap.saturating_add(cap / 2)
 }
 
+/// Peak element slots while a push-grown Vec of entry structs reaches
+/// `count` entries: at the final doubling growth the old
+/// (half-capacity) buffer coexists with the new `next_pow2(count)`
+/// buffer, so the peak is `final_cap + final_cap / 2` slots — the
+/// element-count twin of [`png_growth_peak`]. Charged for the png
+/// iTXt Vec, whose push-reallocation transient the retained-capacity
+/// charge alone undercounts. Mirrors photo-api.
+fn png_vec_growth_peak_elems(count: u64) -> u64 {
+    let cap = png_capacity_bound(count);
+    cap.saturating_add(cap / 2)
+}
+
 /// Peak bytes while a whole-input `read_to_end` buffer grows to
 /// `len`: std Vec growth doubles capacity at the final reserve, so
 /// the old (half-capacity) and new (full-capacity) buffers coexist —
@@ -3059,6 +3070,22 @@ fn embedded_png_text_valid(data: &[u8], ty: &[u8]) -> bool {
     }
 }
 
+/// Actual Latin-1 -> UTF-8 expansion GROWTH of a text chunk's keyword:
+/// the count of bytes >= 0x80 before the keyword's NUL terminator
+/// (each becomes a 2-byte UTF-8 char in png's `decode_iso_8859_1`
+/// keyword `String`, growing it by one byte over its Latin-1 length —
+/// and that length is already inside the whole-chunk copy charge, so
+/// only this growth is charged on top). With no NUL in the first 79
+/// bytes (a truncated chunk whose keyword is not yet readable) the
+/// maximum valid-keyword growth (79) is charged fail-closed.
+fn embedded_png_keyword_growth(data: &[u8]) -> u64 {
+    let scan = &data[..data.len().min(79)];
+    match scan.iter().position(|&b| b == 0) {
+        Some(nul) => scan[..nul].iter().filter(|&&b| b >= 0x80).count() as u64,
+        None => 79,
+    }
+}
+
 /// Extra retained bytes an embedded PNG/JPEG/GIF holds beyond its native +
 /// RGBA buffers, mirroring photo-api's decoder prescan (same 512 MiB
 /// ceiling): a JPEG's whole-input copy plus APP metadata copies and
@@ -3071,12 +3098,14 @@ fn embedded_png_text_valid(data: &[u8], ty: &[u8]) -> bool {
 /// peaks (both buffers coexist through the inflate; after IDAT begins
 /// png rejects it, so it charges the raw-buffer growth delta alone),
 /// `zTXt`/`iTXt` at raw growth delta + retained compressed copy at its
-/// exact length (no phantom whole-chunk capacity charge), `tEXt` at raw growth delta + retained-text growth
+/// exact length plus the keyword String's actual expansion growth
+/// (high-byte count before the keyword NUL; no phantom whole-chunk
+/// capacity charge), `tEXt` at raw growth delta + retained-text growth
 /// peak (up to 2 B/byte expanded), `eXIf` at raw growth delta + cloned
 /// retained copy — every counted entry also charged
 /// [`PNG_ENTRY_OVERHEAD_BYTES`] (flat for `iCCP`/`eXIf`; for the text
-/// kinds `zTXt`/`iTXt`/`tEXt`, capacity-bound per kind Vec:
-/// `png_capacity_bound(entries) * PNG_ENTRY_OVERHEAD_BYTES` each), and
+/// kinds per-kind Vec: iTXt at its push-growth peak slots, `zTXt`/`tEXt`
+/// capacity-bound — each times `PNG_ENTRY_OVERHEAD_BYTES`), and
 /// the chunk walk capped at 1<<20 chunks (fail closed past it) like
 /// photo-api. The reused raw chunk buffer's growth is charged ONCE
 /// telescopically ([`raw_growth_delta`]), not per chunk. The one
@@ -3098,18 +3127,20 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
     }
     let mut bound = 0u64;
     let mut rel = 8usize;
-    // iTXt entries are retained in a Vec<ITXtChunk>: its CAPACITY
-    // (next power of two at/above the entry count, up to 2x entries)
-    // is retained through decode, so the per-entry overhead for iTXt
-    // is charged once at the end as
-    // `png_capacity_bound(entries) * PNG_ENTRY_OVERHEAD_BYTES`
-    // (PNG_ENTRY_OVERHEAD_BYTES is the ITXtChunk struct size) instead
-    // of a flat per-entry charge that undercounts the Vec capacity
-    // by up to ~44 MiB at 524289 entries.
+    // iTXt entries are retained in a Vec<ITXtChunk>: its push-grown
+    // capacity (next power of two at/above the entry count, up to 2x
+    // entries) is retained through decode, and at the final doubling
+    // growth the old half-capacity buffer coexists with the new one,
+    // so the per-entry overhead for iTXt is charged once at the end
+    // as the Vec growth PEAK in slots
+    // (`png_vec_growth_peak_elems(entries)`, capacity + capacity/2)
+    // times PNG_ENTRY_OVERHEAD_BYTES (the ITXtChunk struct size)
+    // instead of a flat per-entry or capacity-only charge that
+    // undercounts the Vec growth transient.
     let mut itxt_entries: u64 = 0;
     // zTXt/tEXt entries are likewise retained in per-kind Vecs in png:
     // their 112 B entry overhead is capacity-bound for each Vec
-    // (charged after the walk like iTXt), not flat per entry.
+    // (charged after the walk), not flat per entry.
     let mut ztxt_entries: u64 = 0;
     let mut txt_entries: u64 = 0;
     // png accepts only the FIRST iCCP (first wins, duplicates are
@@ -3130,13 +3161,19 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
     // is the single post-final chunk a one-frame decode peeks at
     // (header only) before stopping: it charges 0 and ends the walk,
     // so retained copies after the IDAT stream are never charged.
-    let final_idat_end: Option<usize> = {
+    // Budget-exhausted prescan: running the full `1 << 20` header budget
+    // without reaching IEND/EOF means the `final_idat_end` below may be
+    // stale (a later real IDAT/ancillary lies beyond the prescan), so
+    // stopping the main walk there would undercharge inter-IDAT
+    // ancillary that a one-frame decode retains. Fail closed at the cap
+    // instead (mirrors photo-api's `prescan_exhausted` return).
+    let (final_idat_end, prescan_exhausted): (Option<usize>, bool) = {
         let mut scan_rel = 8usize;
-        let mut scan_count = 0usize;
         let mut end: Option<usize> = None;
-        while scan_rel.saturating_add(8) <= raw.len() {
-            scan_count += 1;
-            if scan_count > (1 << 20) {
+        let mut exhausted = true;
+        for _ in 0..(1 << 20) {
+            if scan_rel.saturating_add(8) > raw.len() {
+                exhausted = false;
                 break;
             }
             let scan_len = u32::from_be_bytes([
@@ -3147,6 +3184,7 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
             ]) as usize;
             let scan_ty = &raw[scan_rel + 4..scan_rel + 8];
             if scan_ty == b"IEND" {
+                exhausted = false;
                 break;
             }
             let data_end = scan_rel.saturating_add(8).saturating_add(scan_len);
@@ -3155,12 +3193,19 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
             }
             let next = data_end.saturating_add(4);
             if next <= scan_rel {
+                exhausted = false;
                 break;
             }
             scan_rel = next;
         }
-        end
+        (end, exhausted)
     };
+    if prescan_exhausted {
+        // Fail closed at the cap (never the partial bound): the
+        // prescan's `final_idat_end` may predate the real final IDAT,
+        // so the post-final stop in the walk below must not use it.
+        return CAP;
+    }
     let mut seen_idat = false;
     // Reused raw chunk buffer: largest ancillary chunk length whose
     // growth peak has been charged so far (see `raw_growth_delta`).
@@ -3175,10 +3220,12 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
         if ty == b"IEND" {
             break;
         }
-        if seen_idat && final_idat_end.is_some_and(|end| rel >= end) {
+        if !prescan_exhausted && seen_idat && final_idat_end.is_some_and(|end| rel >= end) {
             // First post-final-IDAT chunk: its header is peeked, its
             // data is never read or retained. Charge header-only (0)
             // and stop — later chunks are never reached by the decode.
+            // (`prescan_exhausted` already returned CAP above; the flag
+            // guard keeps this stop from ever trusting a stale end.)
             break;
         }
         if ty == b"IDAT" {
@@ -3249,27 +3296,35 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
             }
             // Raw chunk buffer growth delta + retained compressed copy
             // at its exact length (the keyword slice is part of that
-            // copy — no phantom whole-chunk capacity charge); the entry
+            // copy — no phantom whole-chunk capacity charge) + the
+            // keyword String's actual Latin-1 -> UTF-8 expansion growth
+            // (high-byte count before the keyword NUL; its Latin-1
+            // length is already inside the copy above); the entry
             // overhead is capacity-bound for the whole Vec after the
             // walk (like iTXt). Invalid: compressed growth peak only.
             b"zTXt" => {
                 let raw_delta = raw_growth_delta(&mut max_raw_chunk_len, u64::from(chunk_len));
                 if text_valid {
                     ztxt_entries = ztxt_entries.saturating_add(1);
-                    raw_delta.saturating_add(u64::from(chunk_len))
+                    raw_delta
+                        .saturating_add(u64::from(chunk_len))
+                        .saturating_add(embedded_png_keyword_growth(&raw[data_start..data_end]))
                 } else {
                     raw_delta
                 }
             }
-            // iTXt: raw/copy charges as zTXt, but the entry
-            // overhead is capacity-bound for the whole Vec (charged
-            // after the walk from `itxt_entries`), not flat per entry.
+            // iTXt: raw/copy charges as zTXt (including the keyword
+            // expansion growth), but the entry overhead is the Vec
+            // growth PEAK for the whole Vec (charged after the walk
+            // from `itxt_entries`), not flat per entry.
             // Invalid: compressed growth peak only, and no Vec entry.
             b"iTXt" => {
                 let raw_delta = raw_growth_delta(&mut max_raw_chunk_len, u64::from(chunk_len));
                 if text_valid {
                     itxt_entries = itxt_entries.saturating_add(1);
-                    raw_delta.saturating_add(u64::from(chunk_len))
+                    raw_delta
+                        .saturating_add(u64::from(chunk_len))
+                        .saturating_add(embedded_png_keyword_growth(&raw[data_start..data_end]))
                 } else {
                     raw_delta
                 }
@@ -3318,10 +3373,13 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
             _ => break,
         }
     }
-    // Per-kind Vec capacity charges (see `itxt_entries` above): each
-    // text kind's Vec retains next-pow2 capacity slots at 112 B each.
+    // Per-kind Vec charges (see `itxt_entries` above): the iTXt Vec
+    // charges its push-growth PEAK slots at 112 B each; the other
+    // text kinds retain next-pow2 capacity slots at 112 B each.
     bound = bound
-        .saturating_add(png_capacity_bound(itxt_entries).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES))
+        .saturating_add(
+            png_vec_growth_peak_elems(itxt_entries).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES),
+        )
         .saturating_add(png_capacity_bound(ztxt_entries).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES))
         .saturating_add(png_capacity_bound(txt_entries).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES));
     bound.min(CAP)

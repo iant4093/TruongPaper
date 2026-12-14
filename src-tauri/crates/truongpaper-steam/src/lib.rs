@@ -30,7 +30,7 @@ pub use local_sync::{
 pub use metadata::{fetch_workshop_preview, parse_published_file_details, WorkshopPreview};
 pub use qr::parse_ascii_qr_to_matrix;
 pub use sidecar::{
-    detect_2fa_prompt, run_depot_downloader_sidecar, SidecarEvent, StderrPromptScanner,
-    StdoutParser, TwoFaPrompt,
+    await_pending_kills_pub, detect_2fa_prompt, run_depot_downloader_sidecar, SidecarEvent,
+    StderrPromptScanner, StdoutParser, TwoFaPrompt,
 };
 pub use workshop_id::{parse_workshop_id, parse_workshop_url_or_id};

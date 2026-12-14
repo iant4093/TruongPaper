@@ -73,7 +73,19 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       throw new TypeError(`Failed to execute '${method}' on 'Storage': Illegal invocation`);
     }
   }
-  const sessionStorageTarget = {
+  // Round-45 #98: Storage-like prototype/ctor parity — the stub's
+  // prototype is a `Storage.prototype`-shaped object whose `constructor`
+  // is a Storage-named constructor function (also exposed as the
+  // `Storage` global when absent, like Node 25+/browsers), instead of a
+  // plain object literal (Object.prototype proto, `constructor ===
+  // Object`, no instanceof). The constructor itself is illegal to call,
+  // like the native one. Methods live on the prototype (native shape:
+  // not own properties of the instance).
+  function StorageStub(this: unknown): void {
+    throw new TypeError('Illegal constructor');
+  }
+  Object.defineProperty(StorageStub, 'name', { value: 'Storage', configurable: true });
+  const sessionStorageProto = {
     getItem: function (...args: [key?: unknown]) {
       brandCheck.call(this, 'getItem');
       requiredArgs('getItem', 1, args.length);
@@ -110,6 +122,11 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
     },
     get length() { return data.size; },
   };
+  Object.defineProperty(sessionStorageProto, 'constructor', {
+    value: StorageStub, writable: true, configurable: true,
+  });
+  StorageStub.prototype = sessionStorageProto;
+  const sessionStorageTarget: object = Object.create(sessionStorageProto);
   // Round-44 #98: reserved-name parity — interface members WIN over
   // items for named reads. `length`, the Storage methods, and every
   // Object.prototype name (`toString`, `constructor`, `__proto__`, …)
@@ -125,6 +142,14 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
     ...Object.getOwnPropertyNames(Object.prototype),
   ]);
   const sessionStorageStub: object = new Proxy(sessionStorageTarget, {
+    // Round-45 #98: preventExtensions/seal/freeze parity — the native
+    // Storage (and jsdom's) refuses: Object.preventExtensions (and seal/
+    // freeze, which route through it) throws TypeError and the storage
+    // stays fully functional. Throwing here matches the native
+    // "Cannot prevent extensions" TypeError exactly in shape.
+    preventExtensions() {
+      throw new TypeError('Cannot prevent extensions');
+    },
     get(target, prop, receiver) {
       if (typeof prop === 'string' && !RESERVED_NAMES.has(prop) && data.has(prop)) return data.get(prop);
       return Reflect.get(target, prop, receiver);
@@ -185,4 +210,15 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
     writable: true,
     value: sessionStorageStub,
   });
+  // Round-45 #98: expose the Storage-shaped constructor alongside the
+  // stub (absent on Node 22 without --experimental-webstorage; present
+  // natively on Node 25+/browsers, where this branch never runs).
+  if (!('Storage' in g)) {
+    Object.defineProperty(g, 'Storage', {
+      configurable: true,
+      enumerable: true,
+      writable: true,
+      value: StorageStub,
+    });
+  }
 }

@@ -92,6 +92,27 @@ function removeAllFlagOccurrences(flag) {
 
 const notes = peekValueFlag('--notes') ?? '';
 removeAllFlagOccurrences('--notes');
+
+// `--help`/`-h`/`--version` (before the `--` terminator, so a runner
+// arg's help flag stays forwarded to Cargo) pass straight through to
+// the Tauri CLI and exit with its status — BEFORE any config/target
+// validation, the signing-key check, or the DepotDownloader bundle
+// step below, none of which a help/version print needs (and all of
+// which would otherwise run, then fail the missing-archive check
+// after the CLI already answered). The forwarded args are the same
+// `tauri build …args` shape the real build spawns at the bundle site.
+{
+  const end = flagEndIndex();
+  const passthrough = args
+    .slice(0, end)
+    .some((a) => a === '--help' || a === '-h' || a === '--version');
+  if (passthrough) {
+    const tauriCli = join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
+    const helpBuild = spawnSync(process.execPath, [tauriCli, 'build', ...args], { cwd: root, stdio: 'inherit' });
+    if (helpBuild.error) fail(`Failed to run the Tauri CLI: ${helpBuild.error.message}`);
+    process.exit(helpBuild.status ?? 1);
+  }
+}
 /**
  * The target triple as typed, in ANY form the Tauri CLI accepts: `--target v`,
  * `--target=v`, `-t v`, `-tv`, `-t=v`, and boolean-short clusters carrying `-t`
@@ -299,7 +320,23 @@ function parseTomlScalarOrComposite(text) {
     const out = {};
     if (inner) {
       for (const part of splitTopLevel(inner, ',')) {
-        const eq = part.indexOf('=');
+        // Quote-aware `=` search (mirrors the top-level key=value scan
+        // in parseTomlMinimal): a quoted key may itself contain `=`
+        // (`"a=b" = 1`), so the separator is the first `=` OUTSIDE any
+        // quoted string. Basic strings (") escape with backslash;
+        // literal strings (') do not.
+        let eq = -1;
+        let eqQuote = '';
+        for (let ei = 0; ei < part.length; ei += 1) {
+          const ech = part[ei];
+          if (eqQuote) {
+            if (ech === '\\' && eqQuote === '"') ei += 1;
+            else if (ech === eqQuote) eqQuote = '';
+            continue;
+          }
+          if (ech === '"' || ech === "'") { eqQuote = ech; continue; }
+          if (ech === '=') { eq = ei; break; }
+        }
         if (eq < 0) throw new Error(`unsupported TOML inline-table entry "${part.trim()}" (minimal TOML subset)`);
         const key = part.slice(0, eq).trim().replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1');
         assignTomlKeys(out, key, parseTomlScalarOrComposite(part.slice(eq + 1)));
@@ -592,6 +629,23 @@ function parseJson5Minimal(text, label) {
           if (esc === '0' && !/[0-9]/.test(withoutComments[i + 2] ?? '')) { noSingleQuotes += '\\u0000'; i += 2; continue; }
           if (esc === '\n' || esc === '\u2028' || esc === '\u2029') { i += 2; continue; } // line continuation: dropped
           if (esc === '\r') { i += withoutComments[i + 2] === '\n' ? 3 : 2; continue; }
+          if (/[0-9]/.test(esc)) {
+            // DecimalDigit escapes are EscapeCharacters, not
+            // NonEscapeCharacters (only \0 — handled above, and only
+            // when not followed by a digit — is valid): \1..\9 remain
+            // invalid in a double-quoted string, exactly as the
+            // single-quoted path below rejects them.
+            throw new Error(`${label}: invalid JSON5 \\${esc} escape in a double-quoted string (minimal subset)`);
+          }
+          if (!'"\\/bfnrtu'.includes(esc)) {
+            // JSON5 NonEscapeCharacter: a backslash before any other
+            // character stands for that character literally (\a, \e,
+            // \q, …). Emit it JSON-safely instead of copying the
+            // backslash through for strict JSON.parse to reject.
+            noSingleQuotes += JSON.stringify(esc).slice(1, -1);
+            i += 2;
+            continue;
+          }
           noSingleQuotes += c + esc;
           i += 2;
           continue;
@@ -1310,7 +1364,9 @@ const targetDirBase = cargoTargetDirArg
  *  likewise) so a `d` or `--profile` inside a value can never count.
  *  `-d` counts only before the `--` terminator (a runner arg's `-d` is
  *  Cargo's, not Tauri's); `--profile` is read anywhere (before `--` is
- *  Tauri-shaped, after it is the Cargo runner's). */
+ *  Tauri-shaped, after it is the Cargo runner's). After `--`, `-r` is
+ *  likewise Cargo's boolean `--release` (not Tauri's value-taking
+ *  `--runner`), so it consumes no following token there. */
 function scanDebugAndProfile() {
   const valueShorts = new Set(['c', 't', 'f', 'r']);
   const valueLongs = new Set(['--config', '--features', '--runner', '--target', '--target-dir']);
@@ -1358,6 +1414,12 @@ function scanDebugAndProfile() {
           continue;
         }
         if (ch === 'v') continue;
+        // After the `--` terminator the token is a CARGO runner arg,
+        // where `-r` is Cargo's boolean `--release` flag, not Tauri's
+        // value-taking `--runner`: it consumes NO following token
+        // (swallowing one would hide a following `--profile`/`-d`
+        // from this scan) and the rest of the cluster stays flags.
+        if (ch === 'r' && i >= end) continue;
         if (valueShorts.has(ch)) {
           // Rest of the cluster (after an optional '=') is the attached
           // value; with no rest, the NEXT token is the value. Either

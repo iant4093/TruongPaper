@@ -834,7 +834,10 @@ struct ForeignHtmlStack {
     elem_len_counts: std::collections::BTreeMap<usize, usize>,
     next_stamp: u64,
     counts: HashMap<usize, HashMap<String, usize>>,
-    depth_totals: HashMap<usize, usize>,
+    /// Live totals per foreign-root depth, keyed in order so the
+    /// deepest live depth (the `has_depth_gt` gate on an svg/math
+    /// close) is O(log n), never a scan of the distinct depths.
+    depth_totals: std::collections::BTreeMap<usize, usize>,
     depths_sorted: bool,
     /// The segment's TOPMOST SPECIAL element (the any-other end-tag
     /// blocker), cached PER SEGMENT DEPTH and SPECIAL-total
@@ -926,7 +929,7 @@ impl ForeignHtmlStack {
 
     fn uncount_in(
         counts: &mut HashMap<usize, HashMap<String, usize>>,
-        depth_totals: &mut HashMap<usize, usize>,
+        depth_totals: &mut std::collections::BTreeMap<usize, usize>,
         name: &str,
         depth: usize,
     ) {
@@ -1287,6 +1290,20 @@ impl ForeignHtmlStack {
     /// test): O(1) via the totals index.
     fn has_depth(&self, depth: usize) -> bool {
         self.depth_totals.contains_key(&depth)
+    }
+
+    /// Whether any entry sits at a depth greater than `pos`: the
+    /// svg/math close gate. An HTML entry in a DEEPER nested root
+    /// (depth > pos + 1) blocks the close exactly like one in the
+    /// root's own segment (depth pos + 1) — checking only
+    /// `has_depth(pos + 1)` let an outer close truncate through
+    /// HTML opened inside an inner root. O(log n) via the ordered
+    /// totals index (the maximum live depth decides).
+    fn has_depth_gt(&self, pos: usize) -> bool {
+        self.depth_totals
+            .keys()
+            .next_back()
+            .is_some_and(|&depth| depth > pos)
     }
 
     /// Index of the first entry with depth > `pos` (the old linear
@@ -3850,7 +3867,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 // closes at the `>` with the extra bracket as data; a single
                 // `]` or a `]` run followed by data does not).
                 // Character data here clears frameset-ok like ordinary
-                // foreign text (non-whitespace sets it "not ok"). A
+                // foreign text (non-whitespace sets it "not ok"), but a
+                // CDATA section inside TEMPLATE contents (entered from
+                // the template scanner, `template_depth > 0`) is inert
+                // template text, not body content: it must not latch
+                // `body_inserted`, or the first real in-body token after
+                // the template would skip the implicit-body frameset-ok
+                // reset (mirroring ordinary template text below, which
+                // touches neither flag). A
                 // mid-document U+FEFF is an ordinary character token here
                 // (only a LEADING BOM is skipped by the decoder, stripped
                 // in `parse_browse_page`), so its bytes clear the flag via
@@ -3869,7 +3893,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     _ => {
                         cdata_brackets = 0;
                         if !matches!(lower_bytes[i], b' ' | b'\t' | b'\n' | 0x0C | b'\r' | 0x00) {
-                            body_inserted = true;
+                            if template_depth == 0 {
+                                body_inserted = true;
+                            }
                             frameset_ok = false;
                         }
                         i += 1;
@@ -4665,7 +4691,15 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                             "a" => &["a"],
                                             "option" => &["option"],
                                             "optgroup" => &["option", "optgroup"],
-                                            "form" => &["form"],
+                                            // `form` is also a p-closer
+                                            // (its in-body rule closes a
+                                            // `p` in button scope unless a
+                                            // form is already open): the
+                                            // precheck must count a depth-0
+                                            // `p` as a target, or the
+                                            // auto-close below is skipped
+                                            // and the `p` stays open.
+                                            "form" => &["form", "p"],
                                             "select" | "input" | "keygen" | "textarea" => {
                                                 &["select"]
                                             }
@@ -4782,10 +4816,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         // Same current-node rule as the main
                                         // scanner (per-root): ignored while an
                                         // HTML element of THIS root's subtree
-                                        // is open inside it.
+                                        // is open inside it — in its own
+                                        // segment or any deeper root.
                                         if foreign_counts.contains_key(&tname) {
                                             if let Some(pos) = foreign_counts.rposition(&tname) {
-                                                if !foreign_html_stack.has_depth(pos + 1) {
+                                                if !foreign_html_stack.has_depth_gt(pos) {
                                                     if let Some(hpos) =
                                                         foreign_html_stack.first_depth_gt(pos)
                                                     {
@@ -4883,13 +4918,52 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 &mut foreign_html_stack,
                                             );
                                             if tname == "p" {
-                                                let matched = handle_foreign_html_end_tag(
-                                                    &mut foreign_html_stack,
-                                                    foreign_stack.len(),
-                                                    &tname,
-                                                    &SPECIAL_HTML_TAGS,
+                                                // Template twin of the main
+                                                // scanner's cross-stack
+                                                // nearest/scope precheck
+                                                // (bounded by the template
+                                                // base): an ordinary `p`
+                                                // nearer by ancestry seq
+                                                // than the segment `p`
+                                                // wins, and an ordinary
+                                                // button-scope stop above
+                                                // the segment `p` blocks
+                                                // the token outright.
+                                                let anc_base = template_html_base
+                                                    .min(html_ancestor_stack.len());
+                                                let seg_pos = foreign_html_stack
+                                                    .segment_rposition(foreign_stack.len(), "p");
+                                                let ord_pos = html_ancestor_counts
+                                                    .rposition_from("p", anc_base);
+                                                let ord_nearer = matches!(
+                                                    (seg_pos, ord_pos),
+                                                    (Some(sp), Some(op))
+                                                        if html_ancestor_seqs[op]
+                                                            > foreign_html_stack.seq_at(sp)
                                                 );
-                                                if !matched {
+                                                let seg_cross_blocked = seg_pos.is_some_and(|sp| {
+                                                    let seg_seq = foreign_html_stack.seq_at(sp);
+                                                    scope_stop_tags_for("p").iter().any(|stop| {
+                                                        html_ancestor_counts
+                                                            .rposition_from(stop, anc_base)
+                                                            .is_some_and(|spos| {
+                                                                html_ancestor_seqs[spos] > seg_seq
+                                                            })
+                                                    })
+                                                });
+                                                let mut matched = false;
+                                                let mut cross_blocked_token = false;
+                                                if seg_cross_blocked && !ord_nearer {
+                                                    cross_blocked_token = true;
+                                                } else if !ord_nearer {
+                                                    matched = handle_foreign_html_end_tag(
+                                                        &mut foreign_html_stack,
+                                                        foreign_stack.len(),
+                                                        &tname,
+                                                        &SPECIAL_HTML_TAGS,
+                                                    );
+                                                }
+                                                if !matched && !cross_blocked_token {
                                                     // Template twin of the main
                                                     // scanner: close an ordinary
                                                     // `p` below the popped roots
@@ -4903,8 +4977,6 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                     // segment `p`, and none above
                                                     // the ordinary `p` in ancestry
                                                     // order either.
-                                                    let anc_base = template_html_base
-                                                        .min(html_ancestor_stack.len());
                                                     let segment_blocked = foreign_html_stack
                                                         .segment_scope_blocked(
                                                             foreign_stack.len(),
@@ -5452,16 +5524,19 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         if tag_name == "svg" || tag_name == "math" {
                             // Only pop the matching foreign element when the
                             // current node is foreign: while an HTML element
-                            // of THIS root's subtree is still open, this end
-                            // tag is ignored and the root stays open.
+                            // of THIS root's subtree is still open — in its
+                            // own segment OR in any deeper nested root
+                            // (`has_depth_gt`, not just depth pos + 1) —
+                            // this end tag is ignored and the root stays open.
                             if foreign_counts.contains_key(&tag_name) {
                                 // Nearest-root lookup from the position
-                                // index: a BLOCKED close (HTML open at the
-                                // root's depth) truncates nothing, so the
-                                // old linear rposition rescanned every
-                                // nested root on each repeat.
+                                // index: a BLOCKED close (HTML open at or
+                                // below the root, in any deeper root)
+                                // truncates nothing, so the old linear
+                                // rposition rescanned every nested root
+                                // on each repeat.
                                 if let Some(pos) = foreign_counts.rposition(&tag_name) {
-                                    if !foreign_html_stack.has_depth(pos + 1) {
+                                    if !foreign_html_stack.has_depth_gt(pos) {
                                         if let Some(hpos) = foreign_html_stack.first_depth_gt(pos) {
                                             foreign_html_stack.truncate(hpos);
                                         }
@@ -5510,13 +5585,50 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                     &mut foreign_html_stack,
                                 );
                                 if tag_name == "p" {
-                                    let matched = handle_foreign_html_end_tag(
-                                        &mut foreign_html_stack,
-                                        foreign_stack.len(),
-                                        &tag_name,
-                                        &SPECIAL_HTML_TAGS,
+                                    // Cross-stack nearest/scope precheck
+                                    // BEFORE the segment handler: ancestry
+                                    // seqs order the combined stack, so the
+                                    // NEAREST `p` wins — an ordinary `p`
+                                    // opened after the segment `p` (depth-0
+                                    // segment entries and ordinary entries
+                                    // interleave across breakouts) must be
+                                    // closed by the ordinary fallback, not
+                                    // by popping the older segment `p` here.
+                                    // And an ordinary button-scope stop
+                                    // opened after the segment `p` blocks
+                                    // the segment close (and the whole
+                                    // token: the stop sits above every `p`
+                                    // below it in the combined search).
+                                    let seg_pos = foreign_html_stack
+                                        .segment_rposition(foreign_stack.len(), "p");
+                                    let ord_pos = html_ancestor_counts.rposition("p");
+                                    let ord_nearer = matches!(
+                                        (seg_pos, ord_pos),
+                                        (Some(sp), Some(op))
+                                            if html_ancestor_seqs[op]
+                                                > foreign_html_stack.seq_at(sp)
                                     );
-                                    if !matched {
+                                    let seg_cross_blocked = seg_pos.is_some_and(|sp| {
+                                        let seg_seq = foreign_html_stack.seq_at(sp);
+                                        scope_stop_tags_for("p").iter().any(|stop| {
+                                            html_ancestor_counts.rposition(stop).is_some_and(
+                                                |spos| html_ancestor_seqs[spos] > seg_seq,
+                                            )
+                                        })
+                                    });
+                                    let mut matched = false;
+                                    let mut cross_blocked_token = false;
+                                    if seg_cross_blocked && !ord_nearer {
+                                        cross_blocked_token = true;
+                                    } else if !ord_nearer {
+                                        matched = handle_foreign_html_end_tag(
+                                            &mut foreign_html_stack,
+                                            foreign_stack.len(),
+                                            &tag_name,
+                                            &SPECIAL_HTML_TAGS,
+                                        );
+                                    }
+                                    if !matched && !cross_blocked_token {
                                         // The open `p` may live in the
                                         // ORDINARY ancestor stack below
                                         // the foreign root(s) just popped

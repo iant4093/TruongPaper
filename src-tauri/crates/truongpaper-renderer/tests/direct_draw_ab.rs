@@ -70,13 +70,15 @@ fn tex_file(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     b
 }
 
-/// Renders `scene` once into a `size`x`size` Rgba16Float target and returns RGBA f32 pixels.
+/// Renders `scene` once into a `size`x`size` Rgba16Float target and returns RGBA f32 pixels,
+/// the combined load/render messages, and the renderer's direct-draw
+/// count for the render (distinguishable direct-vs-FBO path evidence).
 fn render_hdr_with(
     t: &TempDir,
     scene: &str,
     size: u32,
     bundled: bool,
-) -> Option<(Vec<f32>, Vec<String>)> {
+) -> Option<(Vec<f32>, Vec<String>, usize)> {
     let (device, queue) = device()?;
     t.write("scene.json", scene);
     let mut vfs = WeVirtualFileSystem::mount(t.path().to_path_buf(), t.path().join("core"));
@@ -157,7 +159,7 @@ fn render_hdr_with(
     // plain-copy fallback) as positive evidence the intended paths ran.
     let mut messages = load_warnings;
     messages.extend(renderer.diagnostics());
-    Some((px, messages))
+    Some((px, messages, renderer.direct_draw_count()))
 }
 
 /// Image layers through the effect layer (no effects, so the plan is a
@@ -191,14 +193,14 @@ fn direct_draw_matches_the_offscreen_path() {
           { "name": "C", "image": "models/img.json", "origin": "44 20 0", "size": "64 64",
             "color": "1 1 1", "brightness": 0.6, "alpha": 0.75 } ] }"#;
     std::env::remove_var("TRUONGPAPER_NO_DIRECT_DRAW");
-    let Some((direct, direct_diag)) = render_hdr_with(&t, scene, 64, true) else {
+    let Some((direct, direct_diag, direct_count)) = render_hdr_with(&t, scene, 64, true) else {
         eprintln!("no GPU adapter; skipping");
         return;
     };
     std::env::set_var("TRUONGPAPER_NO_DIRECT_DRAW", "1");
     let fbo = render_hdr_with(&t, scene, 64, true);
     std::env::remove_var("TRUONGPAPER_NO_DIRECT_DRAW");
-    let (fbo, fbo_diag) = fbo.expect("adapter vanished");
+    let (fbo, fbo_diag, fbo_count) = fbo.expect("adapter vanished");
     assert_eq!(direct.len(), fbo.len());
     // Positive intended-path evidence: neither render fell back (no
     // skipped pass / plain-copy diagnostics or load warnings), and the
@@ -210,6 +212,19 @@ fn direct_draw_matches_the_offscreen_path() {
         "direct render warnings: {direct_diag:?}"
     );
     assert!(fbo_diag.is_empty(), "fbo render warnings: {fbo_diag:?}");
+    // Distinguishable path evidence: the direct render must have taken
+    // the bypass for all three eligible layers, and the env-forced
+    // comparison render must have taken it for none — identical
+    // pixels with both counters at zero would mean both renders
+    // silently used the FBO path and the A/B proved nothing.
+    assert_eq!(
+        direct_count, 3,
+        "direct render should draw all 3 layers directly, drew {direct_count}"
+    );
+    assert_eq!(
+        fbo_count, 0,
+        "env-forced FBO render drew {fbo_count} layers directly"
+    );
     // Corner pixel: layer A (tint .8 .3 .1, opaque) with layer B
     // (.2 .9 .4 at alpha .5) blended over it => (.5, .6, .25); layer C
     // does not reach the corner. Anything near the (.1, .2, .3) clear

@@ -648,6 +648,20 @@ function hasAuthorRuleForPropertyUncached(el: Element, property: string): boolea
       } catch { /* CSS.supports unavailable: structural fallback below */ }
       return evalSupportsCondition(cond);
     };
+    // Sheet-level applicability: a DISABLED sheet's rules never cascade,
+    // and a sheet whose own media condition doesn't match (`<style
+    // media="print">`, a media-attributed link) likewise contributes
+    // nothing — both must be respected by the scan (and folded into the
+    // signature cache key below) instead of posing as live author rules.
+    const sheetApplies = (sheet: unknown): boolean => {
+      try {
+        const rec = sheet as Record<string, unknown> | null;
+        if (!rec || typeof rec !== 'object') return false;
+        try { if (rec.disabled === true) return false; } catch { /* unreadable disabled: keep scanning */ }
+        const sheetMedia = mediaTextOf(rec);
+        return sheetMedia === null || mediaMatches(sheetMedia);
+      } catch { return true; }
+    };
     const visitedImportSheets = new Set<unknown>(sheets);
     const seenRuleLists = new Set<object>();
     const visitRules = (rules: unknown, depth = 0): boolean => {
@@ -669,7 +683,7 @@ function hasAuthorRuleForPropertyUncached(el: Element, property: string): boolea
             let importSheet: unknown;
             try { importSheet = rec.styleSheet; } catch { importSheet = undefined; }
             if (importSheet && typeof importSheet === 'object') {
-              if (!visitedImportSheets.has(importSheet) && mediaMatches(mediaTextOf(recObj) ?? conditionTextOf(recObj))) {
+              if (!visitedImportSheets.has(importSheet) && sheetApplies(importSheet) && mediaMatches(mediaTextOf(recObj) ?? conditionTextOf(recObj))) {
                 visitedImportSheets.add(importSheet);
                 let importRules: unknown;
                 try { importRules = (importSheet as { cssRules?: unknown }).cssRules; } catch { importRules = undefined; }
@@ -699,8 +713,16 @@ function hasAuthorRuleForPropertyUncached(el: Element, property: string): boolea
               try {
                 const cssTextStr = typeof rec.cssText === 'string' ? rec.cssText : '';
                 const isSupports = rec.type === 12 || cssTextStr.startsWith('@supports');
+                // @media ONLY for media conditions: a bare conditionText
+                // (the @container/@supports shape) is NOT a media query
+                // and must never be fed to the media evaluator — media
+                // rules are identified by type 4 / @media text / a real
+                // media-condition field (mediaText/media), and only then
+                // does the media evaluator gate the descent. The
+                // conditionText fallback inside the media branch covers
+                // media-shaped fixtures that carry only that field.
                 const isMedia = rec.type === 4 || cssTextStr.startsWith('@media')
-                  || !isSupports && (mediaTextOf(recObj) !== null || conditionTextOf(recObj) !== null);
+                  || !isSupports && mediaTextOf(recObj) !== null;
                 if (isSupports) applies = supportsMatches(recObj);
                 else if (isMedia) applies = mediaMatches(mediaTextOf(recObj) ?? conditionTextOf(recObj));
               } catch { applies = true; }
@@ -721,6 +743,7 @@ function hasAuthorRuleForPropertyUncached(el: Element, property: string): boolea
       return false;
     };
     for (const sheet of sheets) {
+      if (!sheetApplies(sheet)) continue;
       let rules: unknown;
       try { rules = (sheet as { cssRules?: unknown }).cssRules; } catch { continue; }
       if (visitRules(rules)) return true;
@@ -754,6 +777,28 @@ const authorRuleConditionTextOf = (rec: Record<string, unknown>): string | null 
     const c = rec.condition;
     if (typeof c === 'string' && c.trim()) return c;
   } catch { /* keep looking */ }
+  try {
+    const direct = rec.mediaText;
+    if (typeof direct === 'string' && direct.trim()) return direct;
+  } catch { /* keep looking */ }
+  try {
+    const media = rec.media;
+    if (typeof media === 'string' && media.trim()) return media;
+    if (media && typeof media === 'object') {
+      const mt = (media as { mediaText?: unknown }).mediaText;
+      if (typeof mt === 'string' && mt.trim()) return mt;
+      try {
+        const first = (media as Record<number, unknown>)[0];
+        if (typeof first === 'string' && first.trim()) return first;
+      } catch { /* no indexed media */ }
+    }
+  } catch { /* no media condition */ }
+  return null;
+};
+/** Media-condition text ONLY (mediaText/media fields) — the signature
+ *  counterpart of the uncached scan's mediaTextOf: a bare conditionText
+ *  (@container/@supports shape) is not a media condition. */
+const authorRuleMediaTextOf = (rec: Record<string, unknown>): string | null => {
   try {
     const direct = rec.mediaText;
     if (typeof direct === 'string' && direct.trim()) return direct;
@@ -885,8 +930,14 @@ function authorRuleSignature(el: Element): string {
         if (cond !== null) {
           const ruleCssText = typeof rec.cssText === 'string' ? rec.cssText : '';
           const isSupports = rec.type === 12 || ruleCssText.startsWith('@supports');
+          // Fold the CURRENT media-match bit ONLY for actual @media rules
+          // (type 4 / @media text / a real media-condition field): a bare
+          // conditionText (@container/@supports shape) is not a media
+          // query and its text alone is hashed, mirroring the scan.
+          const isMedia = rec.type === 4 || ruleCssText.startsWith('@media')
+            || (!isSupports && authorRuleMediaTextOf(rec as Record<string, unknown>) !== null);
           conditionPart = `@${hashSample(cond)}`;
-          if (!isSupports) conditionPart += `:${authorRuleMediaMatches(cond) ? 1 : 0}`;
+          if (!isSupports && isMedia) conditionPart += `:${authorRuleMediaMatches(cond) ? 1 : 0}`;
         }
       } catch { conditionPart = '@?'; }
       let children = '';
@@ -934,6 +985,22 @@ function authorRuleSignature(el: Element): string {
       const sheetParts: string[] = [];
       for (const sheet of list as Iterable<unknown>) {
         count += 1;
+        // Sheet-level flag (scan parity): a DISABLED sheet or one whose
+        // own media condition does not match contributes no author rules,
+        // so toggling either must change the signature and invalidate
+        // the cached verdict just like a rule edit would.
+        let sheetFlag = '';
+        try {
+          const sheetRec = sheet as Record<string, unknown> | null;
+          let disabledFlag = '-';
+          try { disabledFlag = sheetRec?.disabled === true ? 'D' : '-'; } catch { disabledFlag = '?'; }
+          let mediaFlag = 'M-';
+          try {
+            const sheetMedia = sheetRec && typeof sheetRec === 'object' ? authorRuleMediaTextOf(sheetRec) : null;
+            mediaFlag = sheetMedia === null ? 'M-' : authorRuleMediaMatches(sheetMedia) ? 'M1' : 'M0';
+          } catch { mediaFlag = 'M?'; }
+          sheetFlag = `${disabledFlag}${mediaFlag}:`;
+        } catch { sheetFlag = '?:'; }
         try {
           const rules = (sheet as { cssRules?: unknown } | null)?.cssRules;
           const len = rules && typeof rules === 'object' ? (rules as { length?: unknown }).length : undefined;
@@ -944,12 +1011,12 @@ function authorRuleSignature(el: Element): string {
             // a bounded budget. A same-length content edit to a sampled
             // rule changes the signature and invalidates the cache; the
             // cost stays O(sheets × sample), never O(rules).
-            sheetParts.push(sampleRuleList(rules as never, 0, { left: MAX_SAMPLED_RULES_PER_SHEET }));
+            sheetParts.push(`${sheetFlag}${sampleRuleList(rules as never, 0, { left: MAX_SAMPLED_RULES_PER_SHEET })}`);
           } else {
             ruleTotal += -1;
-            sheetParts.push('?');
+            sheetParts.push(`${sheetFlag}?`);
           }
-        } catch { ruleTotal += -1; sheetParts.push('!'); }
+        } catch { ruleTotal += -1; sheetParts.push(`${sheetFlag}!`); }
       }
       parts.push(`${count}/${ruleTotal}:${sheetParts.join(';')}`);
     } catch { parts.push('?'); }
@@ -3079,8 +3146,27 @@ export function useModalFocus(
     // dialogRef.current here previously aborted the passive effect
     // AFTER the flush had placed its token — before the scope record
     // and listeners registered — leaking the placed token untrapped.
-    const layer = layerRef.current ?? (() => {
+    const layer = (() => {
+      let before: symbol | null = null;
+      try { before = layerRef.current; } catch { before = null; }
+      if (before) return before;
       const direct = pushEscapeLayer(safeDialogRefElement(dialogRef));
+      // Single incarnation: pushEscapeLayer's PRE-PUSH flush may have
+      // succeeded for THIS dialog — its assign installed the flush token
+      // in layerRef while the direct token was also placed. When that
+      // happened, return the FLUSH token as the layer and pop the direct
+      // duplicate; overwriting layerRef with the direct token (the old
+      // order) stranded the flush token as a phantom layer no cleanup
+      // ever popped (cleanup pops the live/captured/refreshed tokens).
+      let flushedToken: symbol | null = null;
+      try {
+        const now = layerRef.current;
+        if (now && now !== before && now !== direct) flushedToken = now;
+      } catch { flushedToken = null; }
+      if (flushedToken) {
+        try { popEscapeLayer(direct); } catch { /* duplicate pop guarded */ }
+        return flushedToken;
+      }
       try { layerRef.current = direct; } catch { /* ref write guarded */ }
       return direct;
     })();
@@ -3111,14 +3197,23 @@ export function useModalFocus(
       // lastFocused made a later restore focus the host instead of the
       // actual inner control. composedPath()[0] is the real target;
       // deepActiveElement is the fallback when no path is available.
-      let deepTarget: Element | null = target instanceof Element ? target : null;
+      // Deep resolution mirrors the focus-outside tracker: start from
+      // NO deep target so the deepActiveElement fallback is REACHABLE
+      // when composedPath is unavailable/empty (seeding deepTarget with
+      // the retargeted target made the fallback dead code — a shadow
+      // host stayed recorded instead of the inner control).
+      let deepTarget: Element | null = null;
       try {
         const first = typeof event.composedPath === 'function' ? event.composedPath()[0] : undefined;
         if (first instanceof Element) deepTarget = first;
-      } catch { /* keep the retargeted target */ }
+      } catch { deepTarget = null; }
       if (!deepTarget) {
-        try { deepTarget = deepActiveElement(document); } catch { deepTarget = null; }
+        try {
+          const active = deepActiveElement(document);
+          if (active && target instanceof Element && (active === target || composedContains(target, active))) deepTarget = active;
+        } catch { deepTarget = null; }
       }
+      if (!deepTarget) deepTarget = target instanceof Element ? target : null;
       if (dialog && deepTarget && composedContains(dialog, deepTarget)) {
         // Ignore focus inside a DESCENDANT scope: that focus is the child's
         // lastFocused, not this scope's. Recording it here made a child
@@ -3678,7 +3773,14 @@ export function useModalFocus(
       // parity): a throwing registration must leave the doc unattached
       // so a later scan/load can retry, instead of latching
       // attachedIframeDocs/docFrameOwner with no listener attached.
-      try { doc.addEventListener('keydown', handler, true); } catch { return; }
+      try { doc.addEventListener('keydown', handler, true); } catch {
+        // Registration-failed frame: no keydown listener landed, so this
+        // frame is boundary-only exactly like a cross-origin one — mark
+        // it inaccessible so the focus-boundary guard can rescue Tab
+        // exits through it (a later scan/rescue retries the install).
+        inaccessibleIframes.add(iframe);
+        return;
+      }
       attachedIframeDocs.add(doc);
       docFrameOwner.set(doc, iframe);
       const keyHandlers = frameKeyHandlers.get(iframe) ?? [];
@@ -4055,8 +4157,17 @@ export function useModalFocus(
       // Stale entry: the frame was detached by a rescan (moved out of the
       // dialog — its load watch and handlers are gone) since it was
       // entered; no boundary rescue through a frame this dialog no
-      // longer contains.
-      if (!loadWatchedFrames.has(frame)) return;
+      // longer contains. The guard keys off `inaccessibleIframes` (the
+      // boundary set detach clears), NOT the load-watcher latch: a frame
+      // whose load-watch registration FAILED (watchFrameLoad's throwing
+      // addEventListener) never latches loadWatchedFrames, and the old
+      // guard stranded its rescue. Retry the install now (load watch +
+      // attach): a registration that failed earlier may land this time;
+      // if it does, the frame's own keydown path drives from here on,
+      // and this rescue still completes for the exit already taken.
+      if (!inaccessibleIframes.has(frame)) return;
+      try { watchFrameLoad(frame); } catch { /* retry is best-effort */ }
+      try { attachIframeListeners(frame); } catch { /* retry is best-effort */ }
       const items = focusable();
       // Gathered-items exception (Tab-path parity): a body-portaled
       // popover's item is part of `items` (gathered in tabbableIn) even
@@ -4211,7 +4322,12 @@ export function useModalFocus(
       // phantom layer nobody else will ever pop.
       if (refreshedLayer && refreshedLayer !== currentLayer) popEscapeLayer(refreshedLayer);
       if (layer !== currentLayer) popEscapeLayer(layer);
-      if (layerRef.current === currentLayer || layerRef.current === refreshedLayer || layerRef.current === layer) layerRef.current = null;
+      // Any incarnation present: the scope record's token is retargeted
+      // by flush assigns independently — pop it too when it differs, so
+      // no incarnation of this dialog's layer survives cleanup.
+      const scopeLayer = scopeRecord.token;
+      if (scopeLayer && scopeLayer !== currentLayer && scopeLayer !== refreshedLayer && scopeLayer !== layer) popEscapeLayer(scopeLayer);
+      if (layerRef.current === currentLayer || layerRef.current === refreshedLayer || layerRef.current === layer || layerRef.current === scopeLayer) layerRef.current = null;
       const scopeAt = openModalScopes.indexOf(scopeRecord);
       if (scopeAt >= 0) openModalScopes.splice(scopeAt, 1);
       if (!newerOpen) {

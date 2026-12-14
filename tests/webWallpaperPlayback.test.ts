@@ -10226,3 +10226,187 @@ it('round-44 #93: subframe sync — a THROWING tagName getter on a container bef
   expect(good.state?.volume).toBe(0.6);
   expect(good.state?.adjustments).toMatchObject({ playbackSpeed: 3 });
 });
+
+it('round-45 #93: connect statechange registration throws (and missing addEventListener) — master routing still runs, connect returns destination', () => {
+  const { win, AudioNode } = page();
+  win.__truongpaper_set_volume(0.5);
+  // Throwing registration: master is built+registered before the
+  // guarded addEventListener, so the node->master hop must still run
+  // and the failure must not escape connect to the page.
+  const master = { gain: { value: 1 } };
+  let gainCreations = 0;
+  const throwingCtx = {
+    destination: {},
+    state: 'running',
+    createGain: vi.fn(() => { gainCreations += 1; return master; }),
+    addEventListener: vi.fn(() => { throw new Error('statechange registration exploded45'); }),
+    suspend: vi.fn(async () => {}),
+    resume: vi.fn(async () => {}),
+  };
+  const node = new AudioNode(throwingCtx);
+  AudioNode.nativeConnect.mockClear();
+  const port = { name: 'port45' };
+  expect(node.connect(throwingCtx.destination, port)).toBe(throwingCtx.destination);
+  expect(gainCreations).toBe(1);
+  expect(AudioNode.nativeConnect.mock.calls).toEqual([[throwingCtx.destination], [master, port]]);
+  // Second connect reuses the registered master (registration failure
+  // did not lose the masterNodes entry).
+  expect(node.connect(throwingCtx.destination)).toBe(throwingCtx.destination);
+  expect(gainCreations).toBe(1);
+  // Missing addEventListener entirely: same guarded outcome.
+  const bareCtx = {
+    destination: {},
+    state: 'running',
+    createGain: vi.fn(() => { gainCreations += 1; return master; }),
+    suspend: vi.fn(async () => {}),
+    resume: vi.fn(async () => {}),
+  };
+  const bareNode = new AudioNode(bareCtx);
+  expect(bareNode.connect(bareCtx.destination)).toBe(bareCtx.destination);
+  expect(gainCreations).toBe(2);
+});
+
+it('round-45 #93: connect + statechange callback under a THROWING state getter — suspend attempted while paused, callback body never escapes, closed cleanup recovers after heal', () => {
+  const { win, AudioNode } = page();
+  const master = { gain: { value: 1 } };
+  let gainCreations = 0;
+  let level = 'running';
+  let throwing = true;
+  const stateListeners: Array<() => void> = [];
+  const ctx: Record<string, unknown> = {
+    destination: {},
+    createGain: vi.fn(() => { gainCreations += 1; return master; }),
+    addEventListener: vi.fn((_type: string, cb: () => void) => { stateListeners.push(cb); }),
+    suspend: vi.fn(async () => {}),
+    resume: vi.fn(async () => {}),
+  };
+  Object.defineProperty(ctx, 'state', {
+    configurable: true,
+    get: () => { if (throwing) throw new Error('state getter exploded45'); return level; },
+    set: (v: string) => { level = v; },
+  });
+  win.__truongpaper_set_paused(true);
+  const node = new AudioNode(ctx);
+  AudioNode.nativeConnect.mockClear();
+  // While paused with an unreadable state: treated as running, so the
+  // host suspend is attempted and the node->master hop still runs —
+  // and none of it throws out of connect.
+  expect(() => node.connect(ctx.destination)).not.toThrow();
+  expect(ctx.suspend).toHaveBeenCalledTimes(1);
+  expect(AudioNode.nativeConnect.mock.calls).toEqual([[ctx.destination], [master]]);
+  expect(stateListeners).toHaveLength(1);
+  // Firing statechange while the getter still throws: the callback
+  // body is guarded — nothing escapes into the dispatcher.
+  expect(() => { for (const cb of stateListeners) cb(); }).not.toThrow();
+  // Heal to 'closed' and fire again: cleanup drops the master, so the
+  // next connect builds a fresh one.
+  throwing = false;
+  level = 'closed';
+  for (const cb of stateListeners) cb();
+  level = 'running';
+  const node2 = new AudioNode(ctx);
+  expect(() => node2.connect(ctx.destination)).not.toThrow();
+  expect(gainCreations).toBe(2);
+});
+
+it('round-45 #93: source-reset multi-record continuation — a hostile first record (throwing addedNodes) does not abort later records’ <source>-reset legs', async () => {
+  const p = page();
+  const { win, idle, playing } = p;
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  const source = new p.FakeSourceElement();
+  source.parentNode = idle;
+  const hostile: { target: typeof idle; removedNodes: unknown[] } = { target: idle, removedNodes: [] };
+  Object.defineProperty(hostile, 'addedNodes', {
+    configurable: true,
+    enumerable: true,
+    get() { throw new Error('addedNodes exploded45'); },
+  });
+  const good = { target: idle, addedNodes: [source], removedNodes: [] };
+  expect(() => p.mutationObservers[0].cb([hostile, good] as never)).not.toThrow();
+  win.__truongpaper_set_paused(false);
+  // The good record's reset leg ran despite the hostile first record:
+  // idle's deferred play was discarded; the control replays.
+  expect(idle.paused).toBe(true);
+  expect(playing.paused).toBe(false);
+});
+
+it('round-45 #93: observer addedNodes multi-record leg — a hostile first record does not abort later records’ shadow scans', () => {
+  const p = page();
+  const { win } = p;
+  const host = new p.FakeElement();
+  const shadow = host.attachShadow({ mode: 'open' });
+  const shadowAnim = {
+    id: 'shadow-anim45',
+    playState: 'running',
+    playbackRate: 1,
+    pause() { this.playState = 'paused'; },
+    play() { this.playState = 'running'; },
+  };
+  shadow.animations.push(shadowAnim);
+  const hostile: { target: unknown; removedNodes: unknown[] } = { target: new p.FakeElement(), removedNodes: [] };
+  Object.defineProperty(hostile, 'addedNodes', {
+    configurable: true,
+    enumerable: true,
+    get() { throw new Error('addedNodes exploded45'); },
+  });
+  expect(() => p.mutationObservers[0].cb([hostile, { target: new p.FakeElement(), addedNodes: [host] }] as never)).not.toThrow();
+  // The good record's added host was scanned + wired despite the
+  // hostile first record: its shadow animations join the sync sweep.
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  expect(shadowAnim.playbackRate).toBe(2);
+  win.__truongpaper_set_paused(true);
+  expect(shadowAnim.playState).toBe('paused');
+});
+
+it('round-45 #93: nested callHostSuspend — token save/restore keeps the outer host suspend classifying later direct suspends as host (not page) suspends', async () => {
+  const p = page();
+  const { win } = p;
+  type CtxInstance = InstanceType<typeof p.FakeAudioContext>;
+  const Ctx = win.AudioContext as unknown as new () => CtxInstance;
+  win.__truongpaper_set_paused(true);
+  // D: constructed while paused -> host-suspended set + suspended.
+  const D = new Ctx();
+  expect(D.state).toBe('suspended');
+  expect(D.suspendCalls).toBe(1);
+  const A = new Ctx();
+  expect(A.state).toBe('suspended');
+  const protoSuspend = p.FakeAudioContext.prototype.suspend;
+  let B: CtxInstance | null = null;
+  // Synchronous override: the host token covers the synchronous prefix
+  // of suspend() (callHostSuspend's finally restores it as soon as
+  // suspend() returns its promise), so the nested work must happen
+  // before any await — exactly like a page suspend() implementation
+  // that synchronously connects/constructs other contexts.
+  (A as unknown as { suspend: () => Promise<void> }).suspend = () => {
+    const selfResult = protoSuspend.call(A);
+    // Nested host suspend: constructing B while paused runs
+    // callHostSuspend(B) nested inside this outer callHostSuspend(A).
+    B = new Ctx();
+    // Still inside the OUTER host suspend's synchronous execution:
+    // this direct suspend of D must be classified as host-side (token
+    // restored by the nested call's finally), NOT recorded as a page
+    // suspend. A finally-clears-token mutant misclassifies it here.
+    const dResult = D.suspend();
+    return Promise.all([selfResult, dResult]).then(() => undefined);
+  };
+  // Re-arm A as running so the connect-while-paused leg re-suspends it
+  // through the override above.
+  (A as unknown as { state: string }).state = 'running';
+  const node = new p.AudioNode(A);
+  node.connect(A.destination);
+  // Flush the override's awaits (proto suspend -> nested ctor -> D suspend).
+  for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  expect(B).not.toBeNull();
+  expect((B as unknown as CtxInstance).state).toBe('suspended');
+  expect(D.suspendCalls).toBe(2); // ctor suspend + the direct in-flight suspend
+  win.__truongpaper_set_paused(false);
+  await Promise.resolve();
+  // Thaw resumes the whole host set; D was never page-recorded, so the
+  // nested-token misclassification (thaw skips D) cannot happen.
+  expect(D.resumeCalls).toBe(1);
+  expect(D.state).toBe('running');
+  expect((B as unknown as CtxInstance).resumeCalls).toBe(1);
+  expect(A.resumeCalls).toBe(1);
+});

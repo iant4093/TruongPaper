@@ -1586,6 +1586,29 @@ it('commitJumpIfLeavingPager while a load is IN FLIGHT: the loading guard skips 
   expect(browseCount()).toBe(2);
 });
 
+it('round-45 #95: jump-draft SAME-PAGE signature leg — a sort change landing back on page 1 still resyncs the uncommitted typed draft', async () => {
+  render(<WorkshopBrowser />);
+  await screen.findByRole('button', { name: 'Preview Test mountain' });
+  const box = screen.getByRole('textbox', { name: 'Workshop page number' }) as HTMLInputElement;
+  expect(box.value).toBe('1');
+  // Uncommitted draft typed on page 1.
+  fireEvent.change(box, { target: { value: '5' } });
+  expect(box.value).toBe('5');
+  // Sort change: query signature changes but the landing page is the
+  // SAME page number (1) — a draft resync keyed on the page number
+  // alone would leave the stale '5' in the box over the new query.
+  fireEvent.click(screen.getByRole('combobox', { name: 'Workshop sort' }));
+  await act(async () => { fireEvent.click(await screen.findByRole('option', { name: 'Newest' })); });
+  expectLastBrowse({ query: expect.objectContaining({ sort: 'newest', page: 1 }) });
+  // Re-query the box: the pager unmounts while the new query loads
+  // (no last-good for the new signature), so the originally captured
+  // input is a detached node still showing the stale draft.
+  await waitFor(() => {
+    const freshBox = screen.getByRole('textbox', { name: 'Workshop page number' }) as HTMLInputElement;
+    expect(freshBox.value).toBe('1');
+  });
+});
+
 it('round-41 #53: EMPTY-STRING browse error — "Unknown error" banner + Retry shows, and Retry recovers', async () => {
   // A browse rejecting with '' must not store verbatim: '' is falsy, so
   // the banner would never render and the failure would pose as empty

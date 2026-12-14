@@ -6972,3 +6972,158 @@ describe('round-42 store legs (slice 91)', () => {
     expect(calls().some(([cmd]) => cmd === 'application_set_trusted')).toBe(false);
   });
 });
+
+describe('round-45 #91 store/mock legs', () => {
+  it('albums non-array soft-fail DISTINCT leg: resolved non-array keeps savedAlbumsLoaded=false (vs reject-settled true), prior albums survive, no migration flag/legacy delete', async () => {
+    const priorAlbums = [{ albumSlug: 'keep-album-45', displayName: 'Keep 45', albumUrl: '', isEnabled: true, addedAt: 45 } as never];
+    const legacyJson = JSON.stringify([{ albumSlug: 'legacy-45', displayName: 'Legacy 45', albumUrl: '', isEnabled: true, addedAt: 44 }]);
+    localStorage.setItem('truongpaper.savedAlbums', legacyJson);
+    localStorage.removeItem('truongpaper.backendListsMigrated');
+    useAppStore.setState({ savedAlbums: priorAlbums, savedAlbumsLoaded: true, albumsLoadFailed: false });
+    responses.photo_list_albums = { bogus: 'not-an-array' } as never;
+    await expect(useAppStore.getState().refreshAll()).resolves.toBeUndefined();
+    const s = useAppStore.getState();
+    expect(s.loaded).toBe(true);
+    // DISTINCT from the caught-reject leg (savedAlbumsLoaded settles true
+    // there): a shape failure does not claim the slice loaded.
+    expect(s.savedAlbumsLoaded).toBe(false);
+    expect(s.albumsLoadFailed).toBe(true);
+    expect(s.savedAlbums).toEqual(priorAlbums);
+    // No migration on a malformed read: no add calls, flag unwritten,
+    // legacy key byte-identical.
+    expect(calls().some(([cmd]) => cmd === 'photo_add_album')).toBe(false);
+    expect(localStorage.getItem('truongpaper.backendListsMigrated')).toBeNull();
+    expect(localStorage.getItem('truongpaper.savedAlbums')).toBe(legacyJson);
+    delete responses.photo_list_albums;
+  });
+
+  it('catalog non-array leg: rejects, restores last successful catalog, and does NOT record the bogus payload as last-successful', async () => {
+    const good = [{ slug: 'good-45' }];
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_fetch_public_catalog') return good;
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().fetchPublicCatalog()).resolves.toEqual(good);
+    expect(useAppStore.getState().publicCatalog).toEqual(good);
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_fetch_public_catalog') return { not: 'an-array' };
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().fetchPublicCatalog()).rejects.toThrow(/malformed catalog/);
+    // Restored to the last successful catalog, never the bogus payload.
+    expect(useAppStore.getState().publicCatalog).toEqual(good);
+    // A later genuine failure restores the SAME good catalog — proving
+    // the bogus payload was not recorded as the last success.
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_fetch_public_catalog') throw new Error('catalog down 45');
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().fetchPublicCatalog()).rejects.toThrow('catalog down 45');
+    expect(useAppStore.getState().publicCatalog).toEqual(good);
+  });
+
+  it('migration truthy-nonbool legs: flag values 1 and "true" (JSON string) do NOT count as migrated — migration runs and writes boolean true', async () => {
+    for (const flagValue of ['1', '"true"']) {
+      invokeMock.mockClear();
+      localStorage.clear();
+      localStorage.setItem('truongpaper.backendListsMigrated', flagValue);
+      localStorage.setItem('truongpaper.savedAlbums', JSON.stringify([{ albumSlug: 'transient-album', displayName: 'Transient 45', albumUrl: '', isEnabled: true, addedAt: 1 }]));
+      useAppStore.setState({ savedAlbums: [], savedAlbumsLoaded: false, albumsLoadFailed: false });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'photo_list_albums') return [];
+        if (cmd === 'photo_add_album') return {};
+        return responses[cmd] ?? [];
+      });
+      await useAppStore.getState().refreshAll();
+      await vi.waitFor(() => expect(localStorage.getItem('truongpaper.backendListsMigrated')).toBe('true'));
+      expect(calls().filter(([cmd]) => cmd === 'photo_add_album').map(([, a]) => (a as { urlOrSlug: string }).urlOrSlug), flagValue).toEqual(['transient-album']);
+      expect(localStorage.getItem('truongpaper.savedAlbums'), flagValue).toBeNull();
+    }
+  });
+
+  it('addAlbum malformed ack legs: null / missing-slug / throwing getter all resolve a synthesized usable album (stored, never the malformed object)', async () => {
+    // null ack: backend committed, payload unusable -> synthesized from request.
+    responses.photo_add_album = null as never;
+    const fromNull = await useAppStore.getState().addAlbum('new-album-45', 'New Album 45');
+    expect(fromNull.albumSlug).toBe('new-album-45');
+    expect(fromNull.displayName).toBe('New Album 45');
+    expect(fromNull.albumUrl).toBe('https://iantruongphotography.com/album/new-album-45');
+    expect(fromNull.isEnabled).toBe(true);
+    expect(useAppStore.getState().savedAlbums.some((a) => a.albumSlug === 'new-album-45')).toBe(true);
+    // Missing-slug ack with usable sibling fields: synthesized slug from
+    // the request, usable fields preserved.
+    responses.photo_add_album = { displayName: 'Given Name 45', albumUrl: 'https://example.com/a45', isEnabled: false, coverThumbnailUrl: null, imageCount: 3, addedAt: 42 } as never;
+    const fromMissingSlug = await useAppStore.getState().addAlbum('missing-slug-45');
+    expect(fromMissingSlug.albumSlug).toBe('missing-slug-45');
+    expect(fromMissingSlug.displayName).toBe('Given Name 45');
+    expect(fromMissingSlug.albumUrl).toBe('https://example.com/a45');
+    expect(fromMissingSlug.isEnabled).toBe(false);
+    expect(fromMissingSlug.addedAt).toBe(42);
+    expect(useAppStore.getState().savedAlbums.some((a) => a.albumSlug === 'missing-slug-45')).toBe(true);
+    // Throwing albumSlug getter: the single guarded read degrades to
+    // null and the plain fallback is returned/stored — no post-commit throw.
+    const hostile: Record<string, unknown> = { displayName: 'Hostile 45' };
+    Object.defineProperty(hostile, 'albumSlug', {
+      configurable: true,
+      get() { throw new Error('slug getter exploded 45'); },
+    });
+    responses.photo_add_album = hostile as never;
+    const fromHostile = await useAppStore.getState().addAlbum('hostile-album-45');
+    expect(fromHostile.albumSlug).toBe('hostile-album-45');
+    expect(fromHostile).not.toBe(hostile);
+    expect(useAppStore.getState().savedAlbums.some((a) => a.albumSlug === 'hostile-album-45')).toBe(true);
+    // A following ordinary add for a previously-malformed slug still works
+    // (start stamp cleared finally-style: no stranded in-flight state).
+    responses.photo_add_album = { albumSlug: 'hostile-album-45', displayName: 'Hostile 45', albumUrl: '', isEnabled: true, addedAt: 43 } as never;
+    const again = await useAppStore.getState().addAlbum('hostile-album-45');
+    expect(again.albumSlug).toBe('hostile-album-45');
+    expect(useAppStore.getState().savedAlbums.filter((a) => a.albumSlug === 'hostile-album-45')).toHaveLength(1);
+  });
+
+  it('importLocal malformed ack legs: null synthesized from path, wrong-typed fields repaired, throwing getter degraded — all land + select without throwing', async () => {
+    // null ack -> fully synthesized from the request path.
+    responses.library_import_local = null as never;
+    const fromNull = await useAppStore.getState().importLocalWallpaper('/Users/me/My Folder/clip.mp4');
+    expect(fromNull.wallpaperId).toBe('local:clip');
+    expect(fromNull.title).toBe('clip');
+    expect(fromNull.type).toBe('video');
+    expect(useAppStore.getState().selectedWallpaperId).toBe('local:clip');
+    expect(useAppStore.getState().wallpapers.some((w) => w.wallpaperId === 'local:clip')).toBe(true);
+    // Wrong-typed fields on a usable id: repaired to synthesized values.
+    responses.library_import_local = {
+      wallpaperId: 'local:wt-45', title: 42, type: 'bogus', previewPath: 7, installDir: '',
+      bytes: -5, audioReactive: 'yes', windowsOnly: 'no', projectJson: 'nope',
+      userProperties: [], adjustments: null, isFavorite: 'yes', workshopId: 9,
+    } as never;
+    const repaired = await useAppStore.getState().importLocalWallpaper('/media/Repaired Scene');
+    expect(repaired.wallpaperId).toBe('local:wt-45');
+    expect(repaired.title).toBe('Repaired Scene');
+    expect(repaired.type).toBe('scene');
+    expect(repaired.previewPath).toBe('');
+    expect(repaired.installDir).toBe('/media/Repaired Scene');
+    expect(repaired.bytes).toBe(0);
+    expect(repaired.audioReactive).toBe(false);
+    expect(repaired.windowsOnly).toBe(false);
+    expect(repaired.projectJson).toMatchObject({ title: 'Repaired Scene', type: 'scene' });
+    expect(repaired.userProperties).toEqual({});
+    expect(repaired.adjustments).toMatchObject({ volume: 1, muted: false });
+    expect(repaired.isFavorite).toBeUndefined();
+    expect((repaired as unknown as Record<string, unknown>).workshopId).toBeUndefined();
+    expect(useAppStore.getState().selectedWallpaperId).toBe('local:wt-45');
+    // Throwing getter poisons the snapshot spread -> degraded to the
+    // path-synthesized item, no throw, still lands + selects.
+    const hostile: Record<string, unknown> = { wallpaperId: 'local:hostile-45' };
+    Object.defineProperty(hostile, 'title', {
+      configurable: true,
+      enumerable: true,
+      get() { throw new Error('title getter exploded 45'); },
+    });
+    responses.library_import_local = hostile as never;
+    const degraded = await useAppStore.getState().importLocalWallpaper('/media/Hostile Scene');
+    expect(degraded.wallpaperId).toBe('local:hostile-scene');
+    expect(degraded.title).toBe('Hostile Scene');
+    expect(useAppStore.getState().selectedWallpaperId).toBe('local:hostile-scene');
+    expect(useAppStore.getState().wallpapers.some((w) => w.wallpaperId === 'local:hostile-scene')).toBe(true);
+    delete responses.library_import_local;
+  });
+});

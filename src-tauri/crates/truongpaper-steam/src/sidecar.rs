@@ -425,6 +425,11 @@ fn download_failure_inner(output: &str, ignore_depot_info: bool) -> Option<&'sta
         Some("The Steam downloader could not write its files. Check that TruongPaper can write to its app data folder.")
     } else if output.contains("unable to locate manifest id for published file")
         || output.contains("failed to get published file details")
+        // The pubfile failure DepotDownloader actually prints when the
+        // published-file lookup fails carries this wording (the pinned
+        // binary/steam commands path): without it the run fell through
+        // to a generic/no failure instead of this mapping.
+        || output.contains("while retrieving file details for pubfile")
     {
         Some("Steam could not find downloadable files for this Workshop item.")
     } else if output.contains("could not connect to steam after") {
@@ -546,6 +551,23 @@ fn partial_line_progress(bytes: &[u8]) -> PartialProgress {
     // A bare (optionally signed) number may yet gain its `%`.
     let numeric = trimmed.strip_prefix('-').unwrap_or(trimmed);
     if !numeric.is_empty() && numeric.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return PartialProgress::Inconclusive;
+    }
+    // A bare non-finite token may yet gain its `%` too: a zero-total
+    // depot prints `NaN%`/`inf%` (0/0, 1/0), which the complete-line
+    // classifier above treats as progress-shaped (`percent_token_is_numeric`
+    // parses them as f32). A partial `Na`, `inf`, `-in`, … (or the whole
+    // bare token) is therefore still undecidable — buffer it instead of
+    // feeding its untrusted path tail to the prompt scanner as a
+    // non-progress line. Case-insensitive spellings, optional sign,
+    // and trailing whitespace (the `%` lands after the token) included;
+    // only a partial consisting solely of that token qualifies.
+    let bare = trimmed.trim_end().to_ascii_lowercase();
+    let unsigned = bare
+        .strip_prefix('-')
+        .or_else(|| bare.strip_prefix('+'))
+        .unwrap_or(&bare);
+    if !unsigned.is_empty() && ("nan".starts_with(unsigned) || "infinity".starts_with(unsigned)) {
         return PartialProgress::Inconclusive;
     }
     PartialProgress::NotProgress
@@ -2781,6 +2803,16 @@ async fn await_pending_kills() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// Host-facing drain for tracked sidecar kills: awaits kills detached by
+/// aborted/cancelled runs (registered in [`PENDING_KILLS`]) to completion
+/// within their shared budget. The host (app state/lib shutdown path)
+/// calls this when draining outstanding downloads at exit, so no tracked
+/// tree-kill is left running against a torn-down runtime; the next
+/// sidecar run's own `await_pending_kills` remains the backstop.
+pub async fn await_pending_kills_pub() {
+    await_pending_kills().await;
 }
 
 /// Kill-on-abort guard: `kill_on_drop(false)` on the child means a dropped/

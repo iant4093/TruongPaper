@@ -549,6 +549,7 @@ export const MonitorsView: React.FC = () => {
           // re-derive (its clearedPendingId was null), stranding the
           // stale untrusted label. A current loop's exit still retires
           // the watch, so the landing IPC cannot run indefinitely.
+          let timedOut = false;
           try {
             for (const delay of [0, 100, 250, 500, 1000, 2000]) {
               await new Promise((resolve) => { setTimeout(resolve, delay); });
@@ -561,8 +562,19 @@ export const MonitorsView: React.FC = () => {
                 }
               } catch { /* keep rechecking within the bound */ }
             }
+            timedOut = true;
           } finally {
-            if (alive && seq === sharedTrustCheckSeq) sharedTrustRecheckIds.delete(watchId);
+            if (alive && seq === sharedTrustCheckSeq) {
+              // Timeout deletion only when no park/prompt flight is pending
+              // for this id: while the shared trust park still exists for it,
+              // keep the landing watch — the monitors-landing effect below
+              // rechecks the park id regardless of this loop having ended.
+              let parkPending = false;
+              if (timedOut) {
+                try { parkPending = useAppStore.getState().pendingUntrustedApplication?.wallpaperId === watchId; } catch { parkPending = false; }
+              }
+              if (!parkPending) sharedTrustRecheckIds.delete(watchId);
+            }
           }
         })();
       }
@@ -577,9 +589,17 @@ export const MonitorsView: React.FC = () => {
   // park id is checked: an earlier park dropped here would stick forever
   // when its grant lands after a later park overwrote a single target.
   useEffect(() => {
-    if (sharedTrustRecheckIds.size === 0) return;
+    // Recheck the shared trust park id regardless of the timed-loop watch
+    // set: a timed-out loop keeps its id while the park exists (above),
+    // and a park recorded after any loop ended is still rechecked here on
+    // the next landing.
+    let parkId: string | null = null;
+    try { parkId = useAppStore.getState().pendingUntrustedApplication?.wallpaperId ?? null; } catch { parkId = null; }
+    const watchedIds = new Set(sharedTrustRecheckIds);
+    if (parkId) watchedIds.add(parkId);
+    if (watchedIds.size === 0) return;
     const wallpapersNow = useAppStore.getState().wallpapers;
-    const ids = [...sharedTrustRecheckIds].filter((id) => {
+    const ids = [...watchedIds].filter((id) => {
       if (wallpapersNow.some((w) => w.wallpaperId === id)) return true;
       sharedTrustRecheckIds.delete(id);
       return false;

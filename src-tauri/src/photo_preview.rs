@@ -252,7 +252,22 @@ fn sweep_stale_preview_temps(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(&pinned) else {
         return;
     };
-    let entries: Vec<_> = entries.flatten().collect();
+    // An iteration error is a failed entry, not a silent skip: discarding
+    // it with `flatten()` could drop a stale temp from consideration and
+    // still latch the dir swept below, stranding that temp for the whole
+    // process. Count it as a deletion failure so the dir stays unswept
+    // and a later request retries the listing.
+    let mut deletion_failures = 0usize;
+    // (Named apart from the iterator: shadowing `entries` here would
+    // make the loop scrutee the vec being built.)
+    let mut listings: Vec<_> = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => listings.push(entry),
+            Err(_) => deletion_failures += 1,
+        }
+    }
+    let entries = listings;
     // NOT recorded swept yet: the dir is latched as swept only after
     // every deletion below was attempted and succeeded (or found
     // already gone). A transient unlink/remove failure leaves it
@@ -262,7 +277,6 @@ fn sweep_stale_preview_temps(dir: &Path) {
     let current_pid = std::process::id();
     #[cfg(unix)]
     let pinned_dir_handle = open_no_follow_sync(&pinned).ok();
-    let mut deletion_failures = 0usize;
     for entry in entries {
         let name_os = entry.file_name();
         let Some(name) = name_os.to_str() else {

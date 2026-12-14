@@ -1071,6 +1071,24 @@ export const useAppStore = create<AppState>((set, get) => {
    *  a mismatch means a cache mirror landed after the payload arrived, so the fallback
    *  publish merges the latest confirmed cache limit into the payload. */
   let queuedSettingsCacheSeq = 0;
+  /** `settingsInvokeEnteredSeq` at the queued event's ARRIVAL (see its
+   *  declaration): the consumption fallback's supersede gate compares the
+   *  confirmed/synthesized seqs against THIS, so a chain-delayed write at
+   *  seq == the arrival's write seq (entered after the payload was
+   *  generated) supersedes the payload instead of being covered by it. */
+  let queuedSettingsInvokeEnteredSeq = 0;
+  /** `settingsInvokeInFlightSeq` at the queued event's ARRIVAL (0 = no
+   *  invoke pending): with the entered seq, distinguishes a write that is
+   *  chain-delayed behind a still-pending predecessor invoke at arrival
+   *  (its ==-consumed confirmation supersedes the payload) from one that
+   *  merely had not entered yet with nothing pending (payload fresher). */
+  let queuedSettingsInvokePendingSeq = 0;
+  /** Settings writes in flight at the queued event's ARRIVAL (>1 means a
+   *  predecessor write was still running when the latest write started —
+   *  with the entered seq below it, that write was chain-delayed behind
+   *  the predecessor even if the predecessor's invoke entry microtask had
+   *  not run yet at a synchronous arrival). */
+  let queuedSettingsInFlightAtArrival = 0;
   /** Bumped when the Steam account value lands locally (login success / logout), so a
    *  `loadAll` snapshot read before that landing cannot overwrite it with the old value. */
   let steamAccountLandedSeq = 0;
@@ -1087,10 +1105,9 @@ export const useAppStore = create<AppState>((set, get) => {
    *  + arrival seq) instead of dropped, so the write can re-read after it settles. */
   let settingsChangedSeq = 0;
   let queuedSettingsChangedSeq = 0;
-  /** `settingsSeq` at the queued event's ARRIVAL: a consumption fallback that
-   *  would publish the queued payload may only do so when no write started
-   *  after that arrival (such a write's own re-read is fresher than the
-   *  payload and already published). */
+  /** `settingsSeq` at the queued event's ARRIVAL: the consumption gate's
+   *  seq-equality boundary (a chain-delayed write AT this seq is not
+   *  covered by the payload — see `queuedSettingsInvokeEnteredSeq`). */
   let queuedSettingsWriteSeq = 0;
   let queuedSettingsPayload: AppSettings | null = null;
   /** Last backend-CONFIRMED settings (seeded from the local value when a write starts
@@ -1131,6 +1148,31 @@ export const useAppStore = create<AppState>((set, get) => {
    *  re-read, or they would publish the older payload verbatim over it and
    *  poison `confirmedSettings` (the rollback target) with the stale value. */
   let settingsSynthesizedSeq = 0;
+  /** Highest settings-write seq whose `settings_update` invoke has actually
+   *  been ENTERED (the chained callback ran and called the backend). A
+   *  `settings://changed` arrival captures this: a write whose seq is at or
+   *  below it had already reached the backend when the payload was
+   *  generated, so the payload is fresher than its landing; a write ABOVE
+   *  it was still chain-delayed behind a predecessor — its invoke commits
+   *  AFTER the payload was generated even though the write STARTED before
+   *  the arrival — so its later confirmation/synthesis (seq == the
+   *  arrival's write seq included) is NOT covered by the payload and
+   *  supersedes it. Coverage is therefore strict: only seqs `<=` the
+   *  entered-at-arrival seq are covered, never the ==-consumed
+   *  chain-delayed write. */
+  let settingsInvokeEnteredSeq = 0;
+  /** Seq whose `settings_update` invoke has ENTERED the backend and not yet
+   *  settled (0 = none; the global chain serializes invokes, so at most
+   *  one is ever in flight). Captured at a `settings://changed` arrival
+   *  alongside the entered seq: a write above the entered seq with a
+   *  predecessor invoke STILL PENDING at arrival is chain-delayed behind
+   *  that predecessor — its commit lands after the payload was generated
+   *  even though it started before the arrival. Without a pending
+   *  predecessor invoke, an above-entered write at arrival is merely a
+   *  write whose chained invoke callback has not run yet (no backend
+   *  delay exists yet), and the payload — generated after its entry in
+   *  backend order — stays fresher than its landing. */
+  let settingsInvokeInFlightSeq = 0;
   /** Global chain serializing `settings_update` invokes (like the per-wallpaper
    *  favorite chain): each write's invoke waits for the previous write's invoke
    *  to settle, so backend hits land in call order even when an older invoke is
@@ -1171,12 +1213,60 @@ export const useAppStore = create<AppState>((set, get) => {
     settingsWriteIdleWaiters = [];
     for (const resolve of waiters) resolve();
   };
+  /** Plain-object shape guard shared by every settings/photo/catalog/album
+   *  landing: null, arrays and primitives (and hostile proxies whose shape
+   *  probe throws) are NOT landable values. Landing sites soft-fail on a
+   *  failed guard — no partial mutation, no seq advance, prior value kept. */
+  const isPlainObjectValue = (value: unknown): value is Record<string, unknown> => {
+    try { return !!value && typeof value === 'object' && !Array.isArray(value); } catch { return false; }
+  };
+  const isValidSettingsValue = (value: unknown): value is AppSettings => isPlainObjectValue(value);
+  const isValidPhotoStatusValue = (value: unknown): value is PhotoStatus => isPlainObjectValue(value);
+  /** One catalog entry: a plain object (sparse seeded/partial rows are
+   *  accepted, as before), with a string `slug` when the field is present. */
+  const isValidCatalogEntry = (entry: unknown): boolean => {
+    try {
+      if (!isPlainObjectValue(entry)) return false;
+      if (Object.hasOwn(entry, 'slug')) {
+        const slug: unknown = entry.slug;
+        if (slug !== undefined && typeof slug !== 'string') return false;
+      }
+      return true;
+    } catch { return false; }
+  };
+  /** One saved-album entry: a plain object keyed by a non-empty string slug. */
+  const isValidAlbumEntry = (entry: unknown): boolean => {
+    try {
+      if (!isPlainObjectValue(entry)) return false;
+      const slug: unknown = entry.albumSlug;
+      return typeof slug === 'string' && slug.length > 0;
+    } catch { return false; }
+  };
+  const isValidCatalogList = (value: unknown): value is PublicCatalogAlbum[] => {
+    try { return Array.isArray(value) && value.every((entry) => isValidCatalogEntry(entry)); } catch { return false; }
+  };
+  const isValidAlbumList = (value: unknown): value is SavedAlbum[] => {
+    try { return Array.isArray(value) && value.every((entry) => isValidAlbumEntry(entry)); } catch { return false; }
+  };
   const noteConfirmedSettings = (seq: number, settings: AppSettings): void => {
+    // Shape guard FIRST (before ANY mutation): a null/array/string (or
+    // getter-throwing) payload must not partially mutate — no confirmed
+    // replacement, no seq advance, no cache-limit update, no patch prune.
+    // Every landing boundary already soft-fails such payloads; this guard
+    // is the last line so a malformed re-read can never poison the
+    // rollback target. The cache-limit field is read under its own guard
+    // BEFORE the assignment, so a throwing getter also leaves confirmed
+    // state untouched.
+    let cacheLimitBytes: unknown;
+    try {
+      if (!isValidSettingsValue(settings)) return;
+      cacheLimitBytes = settings.maxPhotoCacheBytes;
+    } catch { return; }
     if (seq >= confirmedSettingsSeq) {
       confirmedSettings = settings;
       confirmedSettingsSeq = seq;
-      if (typeof settings.maxPhotoCacheBytes === 'number') {
-        latestConfirmedCacheLimitBytes = settings.maxPhotoCacheBytes;
+      if (typeof cacheLimitBytes === 'number') {
+        latestConfirmedCacheLimitBytes = cacheLimitBytes;
       }
       // Prune landed-but-unverified patches this confirmed value supersedes:
       // a patch at or before this seq is already accounted for by the
@@ -1223,11 +1313,21 @@ export const useAppStore = create<AppState>((set, get) => {
    *  (its fetch started before the backend cache commit the mirror landed), so noting or
    *  publishing it verbatim would poison the confirmed rollback target / local settings
    *  with the old limit. Other fields keep the read's (backend-confirmed) values. */
-  const withLatestCacheLimit = (settings: AppSettings): AppSettings =>
-    (latestConfirmedCacheLimitBytes !== null
-      && settings.maxPhotoCacheBytes !== latestConfirmedCacheLimitBytes
-      ? { ...settings, maxPhotoCacheBytes: latestConfirmedCacheLimitBytes }
-      : settings);
+  const withLatestCacheLimit = (settings: AppSettings): AppSettings => {
+    // Shape guard: a null/array/string (or getter-throwing) value is
+    // returned UNCHANGED instead of being spread into a Franken-object or
+    // throwing on the field read — callers treat such values as failed
+    // reads / soft-failed slices and never publish them (see the landing
+    // boundaries, which validate before publishing).
+    try {
+      if (!isValidSettingsValue(settings)) return settings;
+      const currentLimit: unknown = settings.maxPhotoCacheBytes;
+      return (latestConfirmedCacheLimitBytes !== null
+        && currentLimit !== latestConfirmedCacheLimitBytes
+        ? { ...settings, maxPhotoCacheBytes: latestConfirmedCacheLimitBytes }
+        : settings);
+    } catch { return settings; }
+  };
   /** Land a backend-committed cache limit locally: bump both landed epochs (so
    *  load snapshots / consumption re-reads begun before the change see it as
    *  landed during their flight), patch ONLY the cache field of the confirmed
@@ -1338,6 +1438,12 @@ export const useAppStore = create<AppState>((set, get) => {
     const landedAtReadStart = settingsLandedSeq;
     try {
       const settings = await invoke<AppSettings>('settings_get');
+      // Shape guard: a malformed re-read soft-fails this converge — no
+      // landed/cache seq bump, no confirmed note, no publish (the local
+      // settings stay as they were; a later trigger reconverges). Throwing
+      // here would instead requeue through the retry chain on a value
+      // that may be permanently malformed.
+      if (!isValidSettingsValue(settings)) return;
       if (settingsInFlight > 0 || settingsWriteRuns > 0 || settingsSeq !== writeSeqAtReadStart) {
         scheduleCacheLimitConvergeRetry();
         return;
@@ -1514,6 +1620,10 @@ export const useAppStore = create<AppState>((set, get) => {
   const refreshPhotoStatus = async () => {
     const seq = ++photoStatusSeq;
     const photoStatus = await invoke<PhotoStatus>('photo_get_status');
+    // Shape guard: a null/non-object status is a NO-OP landing — no
+    // publish and no landed-seq bump (bumping would falsely invalidate
+    // fresher snapshots/fetches for a value that never landed).
+    if (!isValidPhotoStatusValue(photoStatus)) return;
     if (seq === photoStatusSeq) {
       livePhotoLandedSeq += 1;
       set({ photoStatus });
@@ -1841,6 +1951,67 @@ export const useAppStore = create<AppState>((set, get) => {
   const setSavedAlbums = (savedAlbums: SavedAlbum[]) => {
     albumsSeq += 1;
     set({ savedAlbums });
+  };
+
+  /** Landed-seq stamp compare for the album ops (add/toggle/remove): at
+   *  action START capture `albumsSeq` plus a snapshot of this slug's local
+   *  entry (presence + JSON). At landing time, a moved `albumsSeq` alone
+   *  does not suppress the landing (an unrelated album's landing merges
+   *  fine over the current list) — but a landing that TOUCHED this slug
+   *  (its entry changed/appeared/vanished since the snapshot, or a newer
+   *  same-slug mutation started after this op's start stamp) is fresher
+   *  than this op's backend flight, so the op's upsert/flip/filter must
+   *  NOT land over it. */
+  type AlbumLandingStamp = {
+    albumsSeqAtStart: number;
+    startedSeq: number;
+    entrySnapshot: string | null;
+    entryPresentAtStart: boolean;
+  };
+  const findAlbumEntryBySlugKeys = (list: unknown, keys: string[]): unknown => {
+    try {
+      if (!Array.isArray(list)) return undefined;
+      return list.find((a) => {
+        try {
+          if (!a || typeof a !== 'object') return false;
+          const slug: unknown = (a as { albumSlug?: unknown }).albumSlug;
+          return typeof slug === 'string' && keys.includes(slug);
+        } catch { return false; }
+      });
+    } catch { return undefined; }
+  };
+  const albumEntrySnapshot = (entry: unknown): string | null => {
+    if (entry === undefined) return null;
+    try { return JSON.stringify(entry) ?? null; } catch { return null; }
+  };
+  const captureAlbumLandingStamp = (albumSlug: string, startedSeq: number): AlbumLandingStamp => {
+    let entryPresentAtStart = false;
+    let entrySnapshot: string | null = null;
+    try {
+      const keys = albumSlugStampKeys(albumSlug);
+      const entry = findAlbumEntryBySlugKeys(get().savedAlbums, keys);
+      entryPresentAtStart = entry !== undefined;
+      entrySnapshot = albumEntrySnapshot(entry);
+    } catch { /* snapshot unavailable: the stamp compare falls back to seqs */ }
+    return { albumsSeqAtStart: albumsSeq, startedSeq, entrySnapshot, entryPresentAtStart };
+  };
+  const albumLandingSuperseded = (albumSlug: string, stamp: AlbumLandingStamp): boolean => {
+    try {
+      // A newer same-slug mutation started after this op's start stamp:
+      // it owns the slug's local landing now.
+      const keys = albumSlugStampKeys(albumSlug);
+      if (keys.some((k) => (albumMutationSeqBySlug.get(k) ?? 0) > stamp.startedSeq)) return true;
+      // No landing at all during the flight: land normally.
+      if (albumsSeq === stamp.albumsSeqAtStart) return false;
+      // Something landed during the flight: suppress only when that
+      // landing touched THIS slug (entry presence/value changed since the
+      // start snapshot). An untouched slug entry merges over the fresher
+      // list exactly as before.
+      const entry = findAlbumEntryBySlugKeys(get().savedAlbums, keys);
+      const presentNow = entry !== undefined;
+      if (presentNow !== stamp.entryPresentAtStart) return true;
+      return albumEntrySnapshot(entry) !== stamp.entrySnapshot;
+    } catch { return false; }
   };
 
   /** One-time move of albums kept only in localStorage into the backend.
@@ -2213,7 +2384,11 @@ export const useAppStore = create<AppState>((set, get) => {
           const albumsAtFetchStart = get().savedAlbums;
           try {
             const listedAlbums = await invoke<SavedAlbum[]>('photo_list_albums');
-            if (!Array.isArray(listedAlbums)) break;
+            // Whole-payload entry validation: a malformed ENTRY (null /
+            // non-object / slug-less) soft-fails the reload exactly like a
+            // non-array resolution — nothing lands, nothing is recorded as
+            // the last listed snapshot, prior albums survive.
+            if (!isValidAlbumList(listedAlbums)) break;
             lastListedAlbums = listedAlbums;
             lastListedMutationSeqBySlug = mutationSeqBySlugAtFetchStart;
             albumsAtLastListedFetch = albumsAtFetchStart;
@@ -2396,6 +2571,12 @@ export const useAppStore = create<AppState>((set, get) => {
         const wallpapersStale = liveWallpapersLandedSeq !== startWallpapersLandedSeq;
         const settingsStale = settingsSeq !== startSettingsSeq || settingsLandedSeq !== startSettingsLandedSeq
           || startSettingsInFlight > 0;
+        // Shape guards: a malformed photo/settings resolution soft-fails
+        // ONLY its slice (prior value kept, no landed-seq bump, no
+        // confirmed note) instead of publishing garbage or rejecting the
+        // whole load at the confirmed-settings note.
+        const photoStatusValid = isValidPhotoStatusValue(photoStatus);
+        const settingsValid = isValidSettingsValue(settings);
         // Displays this snapshot removes (captured pre-landing): their per-monitor
         // landed seqs bump with the landing too, so an in-flight per-display list
         // fetch for one cannot re-insert it (same rule as `refreshLive`).
@@ -2414,7 +2595,7 @@ export const useAppStore = create<AppState>((set, get) => {
           const effectiveWallpapers = wallpapersStale ? state.wallpapers : mergeListedWallpapers(state.wallpapers, wallpapers, pendingWrites);
           return {
             loaded: true,
-            photoStatus: photoStale && state.photoStatus ? state.photoStatus : photoStatus,
+            photoStatus: photoStale && state.photoStatus ? state.photoStatus : (photoStatusValid ? photoStatus : state.photoStatus),
             monitors: keepLiveMonitors ? state.monitors : mergeLiveMonitors(state.monitors, monitors, false, pendingVolumes, pendingVolumeSeq),
             policyStateByMonitor: keepLiveMonitors ? state.policyStateByMonitor : mergePolicySeed(state.policyStateByMonitor, monitors, startPolicySeq),
             wallpapers: effectiveWallpapers,
@@ -2429,7 +2610,7 @@ export const useAppStore = create<AppState>((set, get) => {
                   || (diagnosticsArrivalSeqById.get(id) ?? 0) > startDiagnosticsSeq
                   || !diagnosticsAtLoadStart.has(id)),
             ),
-            settings: settingsStale ? state.settings : settings,
+            settings: settingsStale || !settingsValid ? state.settings : settings,
             selectedMonitorId: keepLiveMonitors ? state.selectedMonitorId
               : monitors.some((m) => m.monitorId === state.selectedMonitorId)
                 ? state.selectedMonitorId
@@ -2444,7 +2625,7 @@ export const useAppStore = create<AppState>((set, get) => {
         // Landed epoch: this publish is fresher than any settings consumption
         // re-read that started before it, so bump `settingsLandedSeq` (the
         // consumption `stillCurrent` guard reads it) alongside confirming.
-        if (!settingsStale) { settingsLandedSeq += 1; noteConfirmedSettings(startSettingsSeq, settings); }
+        if (!settingsStale && settingsValid) { settingsLandedSeq += 1; noteConfirmedSettings(startSettingsSeq, settings); }
         // This authoritative snapshot actually landed for wallpapers: ids it carries
         // spend any earlier delete tombstone (a discarded/stale snapshot spends none).
         if (!wallpapersStale) spendDeletedWallpaperTombstones(wallpapers.map((w) => w.wallpaperId), deleteInFlightAtLoadStart);
@@ -2464,7 +2645,8 @@ export const useAppStore = create<AppState>((set, get) => {
         // Invalidate only live fetches that started *before* this load: a refresh
         // that started during the flight is fresher than this snapshot and may land
         // after it, so bumping unconditionally would drop the only copy of its data.
-        if (photoStatusSeq === startPhotoSeq) photoStatusSeq += 1;
+        // A malformed photo slice never landed, so it invalidates nothing.
+        if (photoStatusValid && photoStatusSeq === startPhotoSeq) photoStatusSeq += 1;
         if (refreshLiveSeq === startLiveSeq) refreshLiveSeq += 1;
         relaunchInvalidatedRefreshLive();
         return;
@@ -2489,7 +2671,12 @@ export const useAppStore = create<AppState>((set, get) => {
       let savedAlbums: SavedAlbum[] | null = null;
       let albumsShapeFailed = false;
       try {
-        if (Array.isArray(savedAlbumsRaw)) savedAlbums = savedAlbumsRaw;
+        // Whole-payload ENTRY validation (not sanitize-drop): a list whose
+        // ANY entry is malformed (null/non-object/slug-less) soft-fails
+        // exactly like a non-array resolution — prior albums survive, the
+        // slice does not claim loaded, success is not recorded, and
+        // migration is not called below.
+        if (isValidAlbumList(savedAlbumsRaw)) savedAlbums = savedAlbumsRaw;
         else if (savedAlbumsRaw !== null) albumsShapeFailed = true;
       } catch { albumsShapeFailed = true; }
       // A newer load started meanwhile; its snapshot is fresher than this one.
@@ -2505,6 +2692,10 @@ export const useAppStore = create<AppState>((set, get) => {
       const playlistsStale = playlistsSeq !== startPlaylistsSeq;
       const albumsStale = albumsSeq !== startAlbumsSeq;
       const presetsStale = presetsSeq !== startPresetsSeq;
+      // Shape guards (light-path rule): malformed photo/settings slices
+      // soft-fail in place — prior value kept, no seq bump, no note.
+      const photoStatusValid = isValidPhotoStatusValue(photoStatus);
+      const settingsValid = isValidSettingsValue(settings);
       // Displays this snapshot removes (captured pre-landing): bumped with the
       // landing below so an in-flight per-display fetch cannot re-insert them
       // (same rule as the light path / `refreshLive`).
@@ -2533,7 +2724,11 @@ export const useAppStore = create<AppState>((set, get) => {
         );
         return {
           loaded: true,
-          savedAlbums: albumsStale ? state.savedAlbums : (savedAlbums ?? state.savedAlbums),
+          // Albums land BELOW via `setSavedAlbums` (which bumps `albumsSeq`
+          // with the landing, so concurrent loads/ops captured at an older
+          // seq read this landing as fresher): the big publish keeps the
+          // prior list here and the dedicated landing replaces it.
+          savedAlbums: state.savedAlbums,
           // Per-slice soft-load flags (the PlaylistsView export/import gate
           // reads these names): a settled read is `loaded` whether it
           // succeeded or soft-failed (caught null), with `*LoadFailed`
@@ -2548,7 +2743,7 @@ export const useAppStore = create<AppState>((set, get) => {
           // the account value; this snapshot's read predates it.
           steamAccount: steamAccount === undefined || steamAccountLandedSeq !== startSteamAccountLandedSeq
             ? state.steamAccount : steamAccount,
-          photoStatus: photoStale && state.photoStatus ? state.photoStatus : photoStatus,
+          photoStatus: photoStale && state.photoStatus ? state.photoStatus : (photoStatusValid ? photoStatus : state.photoStatus),
           monitors: keepLiveMonitors ? state.monitors : mergeLiveMonitors(state.monitors, monitors, false, pendingVolumes, pendingVolumeSeq),
           policyStateByMonitor: keepLiveMonitors ? state.policyStateByMonitor : mergePolicySeed(state.policyStateByMonitor, monitors, startPolicySeq),
           // A display can disappear between refreshes, so drop a stale selection.
@@ -2566,7 +2761,7 @@ export const useAppStore = create<AppState>((set, get) => {
                 || !diagnosticsAtLoadStart.has(id)),
           ),
           selectedWallpaperId: effectiveWallpapers.some((w) => w.wallpaperId === state.selectedWallpaperId) ? state.selectedWallpaperId : null,
-          settings: settingsStale ? state.settings : settings,
+          settings: settingsStale || !settingsValid ? state.settings : settings,
           playlists: effectivePlaylists,
           // Exact gate for views normalizing a stored playlist filter: true only
           // when this load's `playlist_list` actually succeeded (null = soft
@@ -2579,6 +2774,11 @@ export const useAppStore = create<AppState>((set, get) => {
             : null,
         };
       });
+      // Albums landing through `setSavedAlbums` (bumps `albumsSeq`): only a
+      // valid, non-stale snapshot lands — a soft-failed/malformed slice
+      // keeps the prior list and bumps nothing. Done synchronously after
+      // the big publish (no await can interleave a fresher albums landing).
+      if (!albumsStale && savedAlbums !== null) setSavedAlbums(savedAlbums);
       // Landed-data epochs: this landing is fresher than any list fetch that
       // started before it (e.g. download completion), so those stale checks fire.
       // Per-monitor: only the displays this snapshot actually landed (not the
@@ -2588,12 +2788,12 @@ export const useAppStore = create<AppState>((set, get) => {
       liveWallpapersLandedSeq += 1;
       // This snapshot supersedes live fetches that started before it; one that
       // started during the flight may still land after (and fresher).
-      if (photoStatusSeq === startPhotoSeq) photoStatusSeq += 1;
+      if (photoStatusValid && photoStatusSeq === startPhotoSeq) photoStatusSeq += 1;
       if (refreshLiveSeq === startLiveSeq) refreshLiveSeq += 1;
       relaunchInvalidatedRefreshLive();
       // Landed epoch, like the light path: bump so a consumption re-read
       // started before this publish cannot overwrite it after the fact.
-      if (!settingsStale) { settingsLandedSeq += 1; noteConfirmedSettings(startSettingsSeq, settings); }
+      if (!settingsStale && settingsValid) { settingsLandedSeq += 1; noteConfirmedSettings(startSettingsSeq, settings); }
       if (!wallpapersStale) spendDeletedWallpaperTombstones(wallpapers.map((w) => w.wallpaperId), deleteInFlightAtLoadStart);
       emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
       // Monitor-removal / supersede landing (same rule as the light path):
@@ -2894,7 +3094,11 @@ export const useAppStore = create<AppState>((set, get) => {
         // (another window confirmed), and the apply below rechecks again before running.
         let trusted = false;
         try {
-          trusted = await invoke<boolean>('application_is_trusted', { wallpaperId });
+          // Strict `=== true`: a truthy NON-BOOLEAN answer (1, "true", an
+          // object from a foreign/bridge invoke) is NOT a trust
+          // confirmation — it must never take the already-trusted shortcut
+          // below and skip recording trust for the reviewed bytes.
+          trusted = (await invoke<boolean>('application_is_trusted', { wallpaperId })) === true;
         } catch {
           trusted = false;
         }
@@ -2928,7 +3132,9 @@ export const useAppStore = create<AppState>((set, get) => {
           let current: string | null = null;
           try {
             const fp = await invoke<string>('application_fingerprint', { wallpaperId });
-            current = typeof fp === 'string' && fp ? fp : null;
+            // Rust-trim-empty reads as MISSING, never as a fingerprint
+            // (a whitespace-only string must not shortcut or mismatch).
+            current = typeof fp === 'string' && rustTrim(fp).length > 0 ? fp : null;
           } catch { current = null; }
           if (current && !fingerprintMatches(expected, current)) {
             throw new Error('The Application executable changed since it was reviewed; refusing to trust it');
@@ -2967,7 +3173,7 @@ export const useAppStore = create<AppState>((set, get) => {
               const current = await invoke<string>('application_fingerprint', { wallpaperId });
               // Recheck AFTER the fingerprint await: a delete tombstone or a newer
               // apply landing during the flight must not resurface the refreshed slot.
-              if (typeof current === 'string' && current && canRestoreParked()) {
+              if (typeof current === 'string' && rustTrim(current).length > 0 && canRestoreParked()) {
                 refreshed = { ...pending, fingerprint: current, expectedFingerprint: current };
               }
             } catch { refreshed = null; }
@@ -3077,11 +3283,15 @@ export const useAppStore = create<AppState>((set, get) => {
         if (seq !== refreshLiveSeq) return;
         landedRefreshLiveSeq = Math.max(landedRefreshLiveSeq, seq);
         const photoLandedDuringFlight = livePhotoLandedSeq !== startLivePhotoLandedSeq;
+        // Shape guard: a malformed photo slice is a NO-OP landing — the
+        // live status stands and NEITHER photo seq bumps for it (the
+        // monitors slice still lands normally below).
+        const photoStatusValid = isValidPhotoStatusValue(photoStatus);
         // Invalidate only photo fetches that started *before* this refresh:
         // a fetch that started during the flight is fresher than this
         // snapshot and may still land after it (`loadAll`'s rule) — bumping
         // unconditionally would drop the only copy of its data.
-        if (photoStatusSeq === startPhotoStatusSeq) photoStatusSeq += 1;
+        if (photoStatusValid && photoStatusSeq === startPhotoStatusSeq) photoStatusSeq += 1;
         liveMonitorsLandedSeq += 1;
         // Displays this snapshot REMOVED count as landed too: bumping their
         // per-monitor seq makes an in-flight `applyMonitorSource` list fetch
@@ -3094,12 +3304,12 @@ export const useAppStore = create<AppState>((set, get) => {
         // This landing owns the photo slice only when no fresher photo
         // landing happened during the flight; otherwise the live value
         // stands (and already bumped the landed epoch itself).
-        if (!photoLandedDuringFlight) livePhotoLandedSeq += 1;
+        if (photoStatusValid && !photoLandedDuringFlight) livePhotoLandedSeq += 1;
         const selectedBeforeLanding = get().selectedMonitorId;
         const selectedWasKnownBeforeLanding = selectedBeforeLanding !== null
           && get().monitors.some((m) => m.monitorId === selectedBeforeLanding);
         set((state) => ({
-          photoStatus: photoLandedDuringFlight && state.photoStatus ? state.photoStatus : photoStatus,
+          photoStatus: photoLandedDuringFlight && state.photoStatus ? state.photoStatus : (photoStatusValid ? photoStatus : state.photoStatus),
           // A volume change still waiting to be sent wins over the value read just before it.
           monitors: mergeLiveMonitors(state.monitors, monitors, false, pendingVolumes, pendingVolumeSeq),
           // Same seeding as loadAll: a monitor first seen by a live refresh (plug/resize)
@@ -3152,11 +3362,43 @@ export const useAppStore = create<AppState>((set, get) => {
       const wallpaperErrorSeqByMonitor = new Map<string, number>();
 
       const subscriptions: Array<Promise<UnlistenFn>> = [
-        listen<WallpaperChangedPayload>('wallpaper://changed', ({ payload }) => {
+        listen<WallpaperChangedPayload>('wallpaper://changed', (event) => {
+          // Payload/currentItem guards: a null/array/string payload (or a
+          // missing/blank monitorId, or a non-object source) drops the
+          // event entirely BEFORE any seq bump — the old destructuring
+          // threw on null and the `in` checks threw on string items,
+          // escaping the listener. A malformed `currentItem` (string /
+          // array / non-object, or a non-string id field) degrades to
+          // "no item" while the monitor/source half still lands.
+          let monitorId: string;
+          let source: WallpaperSource;
+          let currentItem: unknown;
+          try {
+            const payload: unknown = (event as { payload?: unknown } | null | undefined)?.payload;
+            if (!isPlainObjectValue(payload)) return;
+            const mid: unknown = payload.monitorId;
+            const src: unknown = payload.source;
+            if (typeof mid !== 'string' || !mid) return;
+            if (!isPlainObjectValue(src)) return;
+            monitorId = mid;
+            source = src as unknown as WallpaperSource;
+            currentItem = payload.currentItem;
+          } catch { return; }
           const changedSeq = ++wallpaperEventSeq;
-          const { monitorId, source, currentItem } = payload;
-          const wallpaper = currentItem && 'wallpaperId' in currentItem ? currentItem : null;
-          const photo = currentItem && 'albumSlug' in currentItem ? currentItem : null;
+          let wallpaper: WallpaperItem | null = null;
+          let photo: PhotoItem | null = null;
+          try {
+            if (isPlainObjectValue(currentItem)) {
+              const wid: unknown = currentItem.wallpaperId;
+              if (typeof wid === 'string' && wid) wallpaper = currentItem as unknown as WallpaperItem;
+              const slug: unknown = currentItem.albumSlug;
+              if (typeof slug === 'string' && slug) photo = currentItem as unknown as PhotoItem;
+            }
+          } catch { wallpaper = null; photo = null; }
+          // Photo landed-epoch at ARRIVAL: a photo landing fresher than
+          // this event during a deferred flush owns the photo slice (see
+          // the flush gate below).
+          const photoLandedSeqAtArrival = livePhotoLandedSeq;
           // Favorite epochs at this payload's ARRIVAL (its snapshot point for
           // the frontend): the landing below may be deferred behind the
           // initial load (`updateDisplay` queue), and a favorite that
@@ -3166,12 +3408,21 @@ export const useAppStore = create<AppState>((set, get) => {
             ? favoriteEpochsFor(wallpaper.wallpaperId)
             : { seq: 0, settled: 0 };
           updateDisplay(() => {
+            // Photo landed-epoch gate: a photo landing that arrived after
+            // this event (landed seq advanced since ARRIVAL — e.g. during
+            // the deferred-flush wait behind the initial load) is fresher
+            // than this event's photo half. Skip the photo part entirely
+            // and do NOT bump `photoStatusSeq`/`livePhotoLandedSeq` for it:
+            // bumping would drop that fresher fetch's landing-in-flight
+            // successors and claim a photo landing that never happened.
+            // The monitor/wallpaper halves still land below.
+            const photoLandedSinceArrival = livePhotoLandedSeq !== photoLandedSeqAtArrival;
             // Fresher than any live fetch still in flight: stale responses must not land.
-            photoStatusSeq += 1;
+            if (!photoLandedSinceArrival) photoStatusSeq += 1;
             refreshLiveSeq += 1;
             liveMonitorsLandedSeq += 1;
             bumpMonitorsLanded([monitorId]);
-            livePhotoLandedSeq += 1;
+            if (!photoLandedSinceArrival) livePhotoLandedSeq += 1;
             // Tombstone guard for the wallpaper part of this event: tombstoned
             // with the delete already SETTLED → ignore the upsert/spend
             // entirely (a stale/queued event must not resurrect a deleted
@@ -3228,7 +3479,7 @@ export const useAppStore = create<AppState>((set, get) => {
                         favoriteEpochAtArrival,
                       )))
                 : state.wallpapers,
-              photoStatus: wallpaperBlocked ? state.photoStatus : state.photoStatus && {
+              photoStatus: wallpaperBlocked || photoLandedSinceArrival ? state.photoStatus : state.photoStatus && {
                 ...state.photoStatus,
                 currentPhotoByMonitor: {
                   ...state.photoStatus.currentPhotoByMonitor,
@@ -3305,20 +3556,45 @@ export const useAppStore = create<AppState>((set, get) => {
           void get().refreshLive().catch(() => {});
         }),
         listen<PhotoStatus>('photo-queue://updated', (event) => {
+          // Landed-epoch at ARRIVAL + shape guard: a malformed payload is
+          // a no-op (no seq bumps at all); a deferred flush whose landed
+          // seq advanced since arrival (a fresher photo landing during
+          // the wait) is SKIPPED entirely — landing it would overwrite
+          // the fresher status, and bumping `photoStatusSeq` would drop
+          // fresher in-flight fetches.
+          let payload: unknown;
+          try { payload = event?.payload; } catch { return; }
+          if (!isValidPhotoStatusValue(payload)) return;
+          const photoLandedSeqAtArrival = livePhotoLandedSeq;
           updateDisplay(() => {
+            if (livePhotoLandedSeq !== photoLandedSeqAtArrival) return;
             photoStatusSeq += 1;
             refreshLiveSeq += 1;
             livePhotoLandedSeq += 1;
-            set({ photoStatus: event.payload });
+            set({ photoStatus: payload });
           });
         }),
-        listen<AppSettings>('settings://changed', ({ payload }) => {
+        listen<AppSettings>('settings://changed', (event) => {
+          // Shape guard FIRST (before any seq bump): a null/array/string
+          // payload soft-fails this slice — no arrival seq, no queueing,
+          // no landed/published bump, no confirmed note, no publish — so a
+          // malformed broadcast can neither reject the deferred flush
+          // (boot) nor poison the rollback target.
+          let payload: AppSettings;
+          try {
+            const rawPayload: unknown = (event as { payload?: unknown } | null | undefined)?.payload;
+            if (!isValidSettingsValue(rawPayload)) return;
+            payload = rawPayload;
+          } catch { return; }
           const arrivalSeq = ++settingsChangedSeq;
           // Seq-ordered confirmed settings: attribute this payload to the
           // write seq at ARRIVAL, never to whatever seq is current when a
           // deferred landing eventually runs.
           const seqAtArrival = settingsSeq;
           const cacheLandedSeqAtArrival = settingsCacheLandedSeq;
+          const invokeEnteredSeqAtArrival = settingsInvokeEnteredSeq;
+          const invokePendingSeqAtArrival = settingsInvokeInFlightSeq;
+          const inFlightAtArrival = settingsInFlight;
           if (settingsInFlight > 0) {
             // Don't flicker the optimistic value mid-write, but don't drop the change
             // either: queue the latest one so the settling write re-reads after publish.
@@ -3327,6 +3603,9 @@ export const useAppStore = create<AppState>((set, get) => {
               queuedSettingsChangedSeq = arrivalSeq;
               queuedSettingsWriteSeq = seqAtArrival;
               queuedSettingsCacheSeq = cacheLandedSeqAtArrival;
+              queuedSettingsInvokeEnteredSeq = invokeEnteredSeqAtArrival;
+              queuedSettingsInvokePendingSeq = invokePendingSeqAtArrival;
+              queuedSettingsInFlightAtArrival = inFlightAtArrival;
               queuedSettingsPayload = payload;
             }
             return;
@@ -3354,11 +3633,36 @@ export const useAppStore = create<AppState>((set, get) => {
                 queuedSettingsChangedSeq = arrivalSeq;
                 queuedSettingsWriteSeq = seqAtArrival;
                 queuedSettingsCacheSeq = cacheLandedSeqAtArrival;
+                queuedSettingsInvokeEnteredSeq = invokeEnteredSeqAtArrival;
+                queuedSettingsInvokePendingSeq = invokePendingSeqAtArrival;
+              queuedSettingsInFlightAtArrival = inFlightAtArrival;
                 queuedSettingsPayload = payload;
               }
               return;
             }
-            if (settingsWriteConfirmedSeq > seqAtArrival || settingsSynthesizedSeq > seqAtArrival || arrivalSeq <= publishedSettingsSeq) {
+            // Re-validate at the flush (the payload reference could have
+            // been mutated while deferred): a malformed value soft-fails
+            // here with no landed/published bump and no confirmed note.
+            if (!isValidSettingsValue(payload)) return;
+            // Strict coverage: a write CONFIRMED/SYNTHESIZED past the
+            // backend-entry seq captured at ARRIVAL supersedes this
+            // payload — including a chain-delayed write at seq ==
+            // `seqAtArrival` whose invoke was still blocked behind a
+            // predecessor invoke pending at arrival (its commit, and its
+            // read, land after this payload was generated; seq-equality
+            // alone must not cover it). A write that had already entered
+            // before the payload was generated (seq <=
+            // `invokeEnteredSeqAtArrival`), or above it with NO invoke
+            // pending at arrival (not chain-delayed — the payload, from a
+            // backend commit after its entry in backend order, is
+            // fresher), IS covered and the payload lands.
+            const chainDelayedAtArrival = invokeEnteredSeqAtArrival < seqAtArrival
+              && (invokePendingSeqAtArrival !== 0 || inFlightAtArrival > 1);
+            const confirmedSupersedes = settingsWriteConfirmedSeq > invokeEnteredSeqAtArrival
+              && (settingsWriteConfirmedSeq > seqAtArrival || chainDelayedAtArrival);
+            const synthesizedSupersedes = settingsSynthesizedSeq > invokeEnteredSeqAtArrival
+              && (settingsSynthesizedSeq > seqAtArrival || chainDelayedAtArrival);
+            if (confirmedSupersedes || synthesizedSupersedes || arrivalSeq <= publishedSettingsSeq) {
               // Also drop when a NEWER settings event already published:
               // this older deferred payload must never republish over it
               // (and poison the rollback target via `noteConfirmedSettings`).
@@ -3583,14 +3887,17 @@ export const useAppStore = create<AppState>((set, get) => {
       const seq = ++catalogSeq;
       try {
         const publicCatalog = await invoke<PublicCatalogAlbum[]>('photo_fetch_public_catalog');
-        // Shape guard: a non-array resolution is a fetch FAILURE, never a
-        // success — do not record it as the last successful catalog and do
+        // Shape guard: a non-array resolution — or ANY malformed ENTRY
+        // (null/non-object/array/string entry, whole-payload fail rather
+        // than a sanitize-drop that would keep success semantics for a
+        // payload the backend never sent) — is a fetch FAILURE, never a
+        // success: do not record it as the last successful catalog and do
         // not publish it over `publicCatalog` (the catch below restores the
         // last successful catalog for the newest fetch and rethrows, so a
         // caller waiting on ready/error sees the failure, not a bogus ready).
-        let catalogIsArray = false;
-        try { catalogIsArray = Array.isArray(publicCatalog); } catch { catalogIsArray = false; }
-        if (!catalogIsArray) throw new Error('photo_fetch_public_catalog returned a non-array catalog');
+        let catalogShapeValid = false;
+        try { catalogShapeValid = isValidCatalogList(publicCatalog); } catch { catalogShapeValid = false; }
+        if (!catalogShapeValid) throw new Error('photo_fetch_public_catalog returned a malformed catalog');
         // Record the newest success: a newer fetch failing later falls back to
         // it, and an older success resolving after that failure still lands
         // (its seq is then the newest success). A stale success resolving after
@@ -3620,6 +3927,9 @@ export const useAppStore = create<AppState>((set, get) => {
       // post-invoke stamp below additionally covers the returned slug.
       const stampsBeforeStart = snapshotAlbumStamps(urlOrSlug);
       const startedSeq = noteAlbumMutation(urlOrSlug);
+      // Landed-seq stamp at action start (see `captureAlbumLandingStamp`):
+      // compared before the post-commit upsert lands.
+      const landingStamp = captureAlbumLandingStamp(urlOrSlug, startedSeq);
       let album: SavedAlbum;
       try {
         album = await invoke<SavedAlbum>('photo_add_album', { urlOrSlug, displayName });
@@ -3672,6 +3982,15 @@ export const useAppStore = create<AppState>((set, get) => {
         } catch { return fallback; }
       })();
       try {
+        // Landed-seq stamp compare BEFORE stamping/landing (our own
+        // post-invoke stamp must not self-supersede): a fresher landing
+        // that touched THIS slug during the flight (or a newer same-slug
+        // mutation) wins locally — skip the upsert instead of resurrecting
+        // /overwriting it. The committed stamps below still record this
+        // op's backend commit for the migration guards.
+        const landingSuperseded = albumLandingSuperseded(urlOrSlug, landingStamp)
+          || (resolvedSlug !== null && resolvedSlug !== urlOrSlug
+            && albumSlugStampKeys(resolvedSlug).some((k) => (albumMutationSeqBySlug.get(k) ?? 0) > startedSeq));
         if (resolvedSlug !== null) {
           noteAlbumMutation(resolvedSlug);
           noteAlbumCommitted(urlOrSlug);
@@ -3680,7 +3999,7 @@ export const useAppStore = create<AppState>((set, get) => {
           noteAlbumMutation(urlOrSlug);
           noteAlbumCommitted(urlOrSlug);
         }
-        setSavedAlbums(upsertSavedAlbum(get().savedAlbums, usableAlbum));
+        if (!landingSuperseded) setSavedAlbums(upsertSavedAlbum(get().savedAlbums, usableAlbum));
         // Refresh status like `toggleAlbum`: the backend refill emit cannot be
         // relied on here (it is refused+swallowed during the updater install
         // window), so the add's status change would otherwise never land
@@ -3703,12 +4022,17 @@ export const useAppStore = create<AppState>((set, get) => {
       // migration toggles it back over the user's committed op.
       const stampsBeforeStart = snapshotAlbumStamps(albumSlug);
       const startedSeq = noteAlbumMutation(albumSlug, false, enabled === false);
+      const landingStamp = captureAlbumLandingStamp(albumSlug, startedSeq);
       try {
         await invoke('photo_toggle_album', { albumSlug, enabled });
       } catch (error) {
         clearAlbumMutationStart(albumSlug, startedSeq, stampsBeforeStart);
         throw error;
       }
+      // Landed-seq stamp compare BEFORE stamping/landing (see `addAlbum`):
+      // a fresher same-slug landing/mutation during the flight wins — skip
+      // the flip instead of reverting it.
+      const landingSuperseded = albumLandingSuperseded(albumSlug, landingStamp);
       noteAlbumMutation(albumSlug, false, enabled === false);
       noteAlbumCommitted(albumSlug);
       // The backend canonicalizes the slug (URL/case/whitespace spellings all
@@ -3716,7 +4040,7 @@ export const useAppStore = create<AppState>((set, get) => {
       // too — an exact-only match would leave the canonical row's `isEnabled`
       // stale (and a legacy non-canonical row untouched) until the next load.
       const canonicalSlug = parseCanonicalAlbumSlug(albumSlug);
-      setSavedAlbums(
+      if (!landingSuperseded) setSavedAlbums(
         get().savedAlbums.map((a) => (
           a.albumSlug === albumSlug
             || (canonicalSlug !== null && typeof a.albumSlug === 'string'
@@ -3738,19 +4062,24 @@ export const useAppStore = create<AppState>((set, get) => {
       // the migration resurrects the album on the next launch.
       const stampsBeforeStart = snapshotAlbumStamps(albumSlug);
       const startedSeq = noteAlbumMutation(albumSlug, true);
+      const landingStamp = captureAlbumLandingStamp(albumSlug, startedSeq);
       try {
         await invoke('photo_remove_album', { albumSlug });
       } catch (error) {
         clearAlbumMutationStart(albumSlug, startedSeq, stampsBeforeStart);
         throw error;
       }
+      // Landed-seq stamp compare BEFORE stamping/landing (see `addAlbum`):
+      // a fresher same-slug landing/mutation during the flight wins — skip
+      // the filter instead of deleting under it.
+      const landingSuperseded = albumLandingSuperseded(albumSlug, landingStamp);
       noteAlbumMutation(albumSlug, true);
       noteAlbumCommitted(albumSlug);
       // Canonical-slug match like `toggleAlbum`: the backend removes the
       // canonical row for any URL/case/whitespace spelling, so an exact-only
       // local filter would leave a ghost card behind.
       const canonicalSlug = parseCanonicalAlbumSlug(albumSlug);
-      setSavedAlbums(get().savedAlbums.filter((a) => !(
+      if (!landingSuperseded) setSavedAlbums(get().savedAlbums.filter((a) => !(
         a.albumSlug === albumSlug
         || (canonicalSlug !== null && typeof a.albumSlug === 'string'
           && parseCanonicalAlbumSlug(a.albumSlug) === canonicalSlug)
@@ -4675,7 +5004,9 @@ export const useAppStore = create<AppState>((set, get) => {
           // confirm and throw CancelledError so callers show no spurious error toast.
           let trusted = false;
           try {
-            trusted = await invoke<boolean>('application_is_trusted', { wallpaperId: wallpaper.wallpaperId });
+            // Strict `=== true` only skips the park: a truthy non-boolean
+            // answer must still park for the trust prompt.
+            trusted = (await invoke<boolean>('application_is_trusted', { wallpaperId: wallpaper.wallpaperId })) === true;
           } catch {
             trusted = false;
           }
@@ -4686,7 +5017,8 @@ export const useAppStore = create<AppState>((set, get) => {
             let fingerprint: string | null = null;
             try {
               const current = await invoke<string>('application_fingerprint', { wallpaperId: wallpaper.wallpaperId });
-              fingerprint = typeof current === 'string' && current ? current : null;
+              // Rust-trim-empty reads as MISSING: never park a blank fingerprint.
+              fingerprint = typeof current === 'string' && rustTrim(current).length > 0 ? current : null;
             } catch { fingerprint = null; }
             if (!fingerprint) {
               // Superseded during the fingerprint await: cancelled, not a spurious error.
@@ -4714,12 +5046,12 @@ export const useAppStore = create<AppState>((set, get) => {
           let fingerprint: string | null = null;
           try {
             const current = await invoke<string>('application_fingerprint', { wallpaperId: source.wallpaperId });
-            fingerprint = typeof current === 'string' && current ? current : null;
+            fingerprint = typeof current === 'string' && rustTrim(current).length > 0 ? current : null;
           } catch { fingerprint = null; }
           if (fingerprint) {
             let trusted = false;
             try {
-              trusted = await invoke<boolean>('application_is_trusted', { wallpaperId: source.wallpaperId });
+              trusted = (await invoke<boolean>('application_is_trusted', { wallpaperId: source.wallpaperId })) === true;
             } catch {
               trusted = false;
             }
@@ -5119,7 +5451,22 @@ export const useAppStore = create<AppState>((set, get) => {
         // `settings_update` invoke to settle (the optimistic value above is
         // already shown). The chain tail never rejects, so a failed predecessor
         // does not block this write.
-        const chainedUpdate = settingsUpdateChain.then(() => invoke('settings_update', { settings: partialSnapshot }));
+        const chainedUpdate = settingsUpdateChain.then(() => {
+          // Record backend entry for THIS write seq (see
+          // `settingsInvokeEnteredSeq`): `settings://changed` arrivals
+          // capture it to tell a write that had already reached the
+          // backend at payload generation from a chain-delayed write
+          // whose commit lands after it.
+          settingsInvokeEnteredSeq = Math.max(settingsInvokeEnteredSeq, seq);
+          settingsInvokeInFlightSeq = seq;
+          return invoke('settings_update', { settings: partialSnapshot });
+        });
+        // Clear the in-flight marker when THIS invoke settles (a newer
+        // write's entry overwrites it by then and must stand).
+        const clearSettingsInvokeInFlight = (): void => {
+          if (settingsInvokeInFlightSeq === seq) settingsInvokeInFlightSeq = 0;
+        };
+        void chainedUpdate.then(clearSettingsInvokeInFlight, clearSettingsInvokeInFlight);
         settingsUpdateChain = chainedUpdate.then(() => undefined, () => undefined);
         await chainedUpdate;
         updateLanded = true;
@@ -5130,6 +5477,11 @@ export const useAppStore = create<AppState>((set, get) => {
         const cacheLandedBeforeSuccessRead = settingsCacheLandedSeq;
         const landedBeforeSuccessRead = settingsLandedSeq;
         const settings = await invoke<AppSettings>('settings_get');
+        // Shape guard BEFORE any mutation (no confirmed note, no
+        // confirmed-seq advance, no patch prune, no publish): a malformed
+        // re-read is a read FAILURE, so the catch below runs the rollback
+        // re-read / synthesis path exactly like a rejected `settings_get`.
+        if (!isValidSettingsValue(settings)) throw new Error('settings_get returned a malformed settings value');
         // A cache-limit mirror (or other fresher settings landing) during this
         // read: the read predates it, so its cache field is stale — merge the
         // latest confirmed limit before noting/publishing, or this read would
@@ -5184,6 +5536,11 @@ export const useAppStore = create<AppState>((set, get) => {
           const queuedChangedSeqBeforeRollbackRead = queuedSettingsChangedSeq;
           try {
             const settings = await invoke<AppSettings>('settings_get');
+            // Shape guard BEFORE any mutation (see the success read): a
+            // malformed rollback re-read lands in the inner catch below
+            // (synthesis for a landed write / rollback otherwise) instead
+            // of advancing the confirmed seq over a garbage value.
+            if (!isValidSettingsValue(settings)) throw new Error('settings_get returned a malformed settings value');
             // A cache-limit landing during this re-read: the read predates the
             // backend cache commit, so merge the latest confirmed limit before
             // noting/publishing — verbatim, this stale read would poison
@@ -5385,8 +5742,11 @@ export const useAppStore = create<AppState>((set, get) => {
           && (queuedSettingsChangedSeq > startChangedSeq || queuedSettingsChangedSeq > publishedSettingsSeq)) {
           const consumedSeq = queuedSettingsChangedSeq;
           const consumedPayload = queuedSettingsPayload;
-          const consumedWriteSeq = queuedSettingsWriteSeq;
           const consumedCacheSeq = queuedSettingsCacheSeq;
+          const consumedInvokeEnteredSeq = queuedSettingsInvokeEnteredSeq;
+          const consumedInvokePendingSeq = queuedSettingsInvokePendingSeq;
+          const consumedInFlightAtArrival = queuedSettingsInFlightAtArrival;
+          const consumedWriteSeq = queuedSettingsWriteSeq;
           const settingsSeqAtConsume = settingsSeq;
           const settingsLandedSeqAtConsume = settingsLandedSeq;
           const settingsCacheLandedSeqAtConsume = settingsCacheLandedSeq;
@@ -5412,11 +5772,19 @@ export const useAppStore = create<AppState>((set, get) => {
               queuedSettingsChangedSeq = 0;
               queuedSettingsWriteSeq = 0;
               queuedSettingsCacheSeq = 0;
+              queuedSettingsInvokeEnteredSeq = 0;
+              queuedSettingsInvokePendingSeq = 0;
+              queuedSettingsInFlightAtArrival = 0;
               queuedSettingsPayload = null;
             }
           };
           try {
             const settings = await invoke<AppSettings>('settings_get');
+            // Shape guard BEFORE any mutation: a malformed re-read is a
+            // read failure — it must not clear the queue, bump the landed
+            // seq, note confirmed, or publish. Throwing routes to the
+            // payload-fallback catch below (stillCurrent-guarded there).
+            if (!isValidSettingsValue(settings)) throw new Error('settings_get returned a malformed settings value');
             if (stillCurrent()) {
               clearIfOurs();
               settingsLandedSeq += 1;
@@ -5436,16 +5804,29 @@ export const useAppStore = create<AppState>((set, get) => {
             // Otherwise leave it queued: the write that started during the re-read
             // reconsumes it from its own finally when it settles.
           } catch {
-            if (stillCurrent() && consumedPayload
-              && (settingsSeqAtConsume === consumedWriteSeq
-                || settingsWriteConfirmedSeq <= consumedWriteSeq)
-              && settingsSynthesizedSeq <= consumedWriteSeq) {
-              // No write started after the queued arrival, OR the intervening
-              // write(s) started after it but never actually confirmed a
-              // re-read (double-failed/rolled back to the pre-write confirmed
-              // value) AND none of them synthesized a landed value: the
-              // payload is the freshest known backend value, so it is the
-              // fallback publish. Only when a superseding write truly
+            // Strict coverage gate: a confirmed/synthesized seq PAST the
+            // backend-entry seq captured at the payload's arrival
+            // supersedes it when it is either past the arrival's write seq
+            // OR a chain-delayed write AT that seq (its invoke was still
+            // blocked behind a predecessor invoke pending at arrival, so
+            // its commit and read land after the payload was generated —
+            // seq-equality must not cover it). Writes already entered at
+            // arrival (seq <= the captured entered seq), or above it with
+            // no invoke pending at arrival (not chain-delayed), are
+            // covered: the payload postdates their backend entry.
+            const chainDelayedAtArrival = consumedInvokeEnteredSeq < consumedWriteSeq
+              && (consumedInvokePendingSeq !== 0 || consumedInFlightAtArrival > 1);
+            const supersededByPostEntryWrite = (settingsWriteConfirmedSeq > consumedInvokeEnteredSeq
+              || settingsSynthesizedSeq > consumedInvokeEnteredSeq)
+              && (settingsWriteConfirmedSeq > consumedWriteSeq
+                || settingsSynthesizedSeq > consumedWriteSeq
+                || chainDelayedAtArrival);
+            if (stillCurrent() && consumedPayload && isValidSettingsValue(consumedPayload)
+              && !supersededByPostEntryWrite) {
+              // No write confirmed/synthesized past the arrival's
+              // backend-entry seq (see the strict gate above): the payload
+              // is the freshest known backend value, so it is the fallback
+              // publish. Only when a superseding write truly
               // confirmed/re-read — or landed backend-side with both reads
               // failing, i.e. SYNTHESIZED its intended value without
               // advancing `settingsWriteConfirmedSeq` (the distinct
@@ -5465,11 +5846,11 @@ export const useAppStore = create<AppState>((set, get) => {
               noteConfirmedSettings(settingsSeqAtConsume, payloadToPublish);
               set({ settings: payloadToPublish });
             } else if (stillCurrent() && consumedPayload) {
-              // Superseded fallback — gated on the intervening write having
-              // ACTUALLY confirmed/re-read (`settingsWriteConfirmedSeq`
-              // past the arrival's write seq) or landed-and-synthesized
-              // (`settingsSynthesizedSeq` past it; synthesis deliberately
-              // does not advance the confirmed seq) so a merely
+              // Superseded fallback — the intervening write ACTUALLY
+              // confirmed/re-read or landed-and-synthesized PAST the
+              // arrival's backend-entry seq (see the strict gate above;
+              // synthesis deliberately does not advance the confirmed seq,
+              // hence the distinct synthesized seq), so a merely
               // double-failed intervening write cannot drop this backend
               // change: clear without publishing the stale payload over
               // that confirmed/synthesized value.

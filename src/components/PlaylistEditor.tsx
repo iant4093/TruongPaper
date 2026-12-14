@@ -260,7 +260,11 @@ export const PlaylistEditor: React.FC<{
     const draftWorkshop = draft.items.filter((i) => i.kind === 'workshop');
     const draftPhotos = draft.items.filter((i) => i.kind === 'photo_api_draw');
     const fullWorkshop = fullList(draftWorkshop, stash.workshop);
-    const effectivePhotos = draftPhotos.length > 0 ? fullList(draftPhotos, stash.photos) : stash.photos;
+    // A synthetic fallback draw on screen (mixed fallback / photos_only
+    // forced draw, see isHintSyntheticDraw) is NOT a pick: capture the
+    // stash's real (empty) photos instead of committing the fallback as
+    // an explicit pick.
+    const effectivePhotos = isHintSyntheticDraw ? stash.photos : draftPhotos.length > 0 ? fullList(draftPhotos, stash.photos) : stash.photos;
     // Toggle-on guard considers the FULL stash lists (not the capped view):
     // the view can sit under the cap while the full lists are already at it
     // (past-cap items the view would admit on the next rebuild), and adding
@@ -294,10 +298,13 @@ export const PlaylistEditor: React.FC<{
   const switchMode = (mode: Playlist['mode']) => {
     if (mode === draft.mode) return;
     const currentWorkshop = draft.items.filter((i) => i.kind === 'workshop');
-    // A forced photos_only draw is synthetic (see below): on the way out it is
-    // not a real pick, so the stash's photos/explicit flag stay authoritative
-    // instead of the forced draw overwriting an explicit zero.
-    const leavingSyntheticDraw = isSyntheticForcedDraw;
+    // A synthetic draw is not a real pick (see isSyntheticForcedDraw /
+    // isMixedFallbackDraw above): the photos_only forced draw AND the
+    // mixed-mode fallback draw. On the way out neither becomes an
+    // explicit stash pick — the stash's photos/explicit flag stay
+    // authoritative instead (an explicit zero survives, a fallback never
+    // poses as a pick).
+    const leavingSyntheticDraw = isHintSyntheticDraw;
     const currentPhotos = leavingSyntheticDraw
       ? []
       : draft.items.filter((i) => i.kind === 'photo_api_draw');
@@ -513,17 +520,29 @@ const trimRustWs = rustTrim;
  *  its id rejections: a blank (after Rust trim) or >512-char workshop item
  *  id, or a >512-char playlist id, is refused. */
 export const playlistIsValid = (p: Playlist) => {
-  const name = trimRustWs(p.name);
-  const modeOk = p.mode === 'photos_only'
-    ? p.items.some((i) => i.kind === 'photo_api_draw')
-    : p.mode === 'workshop_only'
-      ? p.items.some((i) => i.kind === 'workshop')
-      : p.items.length > 0;
-  const idsOk = [...trimRustWs(p.playlistId)].length <= 512
-    && p.items.every((i) => {
-      if (i.kind !== 'workshop') return true;
-      const wallpaperId = trimRustWs(i.wallpaperId);
-      return wallpaperId !== '' && [...wallpaperId].length <= 512;
-    });
-  return modeOk && idsOk && p.items.length <= MAX_PLAYLIST_ITEMS && name !== '' && [...name].length <= MAX_PLAYLIST_NAME_LENGTH;
+  // Exception-safe: render sites call this on a possibly foreign-seeded
+  // draft (non-string name/id, non-array items, throwing getters) — any
+  // unreadable shape reads as invalid instead of throwing out of render.
+  try {
+    if (!p || typeof p !== 'object') return false;
+    if (typeof p.name !== 'string' || typeof p.playlistId !== 'string') return false;
+    const items: unknown = p.items;
+    if (!Array.isArray(items)) return false;
+    const name = trimRustWs(p.name);
+    const modeOk = p.mode === 'photos_only'
+      ? items.some((i) => (i as PlaylistItem | null)?.kind === 'photo_api_draw')
+      : p.mode === 'workshop_only'
+        ? items.some((i) => (i as PlaylistItem | null)?.kind === 'workshop')
+        : items.length > 0;
+    const idsOk = [...trimRustWs(p.playlistId)].length <= 512
+      && items.every((i) => {
+        const item = i as PlaylistItem | null;
+        if (!item || typeof item !== 'object') return false;
+        if (item.kind !== 'workshop') return true;
+        if (typeof item.wallpaperId !== 'string') return false;
+        const wallpaperId = trimRustWs(item.wallpaperId);
+        return wallpaperId !== '' && [...wallpaperId].length <= 512;
+      });
+    return modeOk && idsOk && items.length <= MAX_PLAYLIST_ITEMS && name !== '' && [...name].length <= MAX_PLAYLIST_NAME_LENGTH;
+  } catch { return false; }
 };

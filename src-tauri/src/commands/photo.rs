@@ -2119,6 +2119,53 @@ async fn rotate_photo_targets(
                     displayed_ids.push(chosen.id.clone());
                     attempts += 1;
                     if attempts < MAX_DECODE_ATTEMPTS {
+                        // Reload the filter after the decode/drop awaits:
+                        // a settings/filter edit landing during them must
+                        // govern this replacement pick, not the stale
+                        // pick-time filter (mirrors the pick-time reload).
+                        match state.load_active_filter(None) {
+                            Ok((_, fresh, _, fresh_displayed)) => {
+                                active_filter = fresh;
+                                active_filter.image_width =
+                                    Some(photo_width_for_displays(app, state));
+                                for id in fresh_displayed {
+                                    if !displayed_ids.contains(&id) {
+                                        displayed_ids.push(id);
+                                    }
+                                }
+                                match reload_skip_mismatched_setting(state) {
+                                    Ok(fresh_skip) => skip_mismatched = fresh_skip,
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            "photo rotation for {mid} failed to reload skip-mismatched for replacement: {err}"
+                                        );
+                                        if first_recording_error.is_none() {
+                                            first_recording_error = Some(err);
+                                        }
+                                    }
+                                }
+                                if skip_mismatched {
+                                    let portrait_now = live_monitor_orientations(app)
+                                        .iter()
+                                        .find(|(live_id, _)| live_id == mid)
+                                        .map(|(_, portrait)| *portrait)
+                                        .unwrap_or(*is_portrait);
+                                    active_filter.required_orientation =
+                                        Some(display_orientation(portrait_now).as_str().into());
+                                } else {
+                                    active_filter.required_orientation = None;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "photo rotation for {mid} failed to reload its filter for replacement: {err}"
+                                );
+                                if first_recording_error.is_none() {
+                                    first_recording_error = Some(err);
+                                }
+                                break;
+                            }
+                        }
                         item = match state.rotation_candidate(&active_filter, &displayed_ids, false)
                         {
                             Ok(candidate) => candidate,
@@ -2434,6 +2481,52 @@ async fn rotate_photo_targets(
                 displayed_ids.push(chosen.id.clone());
                 attempts += 1;
                 if attempts < MAX_DECODE_ATTEMPTS {
+                    // Reload the filter after the show/unshow awaits: a
+                    // settings/filter edit landing during them must
+                    // govern this replacement pick, not the stale
+                    // pick-time filter (mirrors the pick-time reload).
+                    match state.load_active_filter(None) {
+                        Ok((_, fresh, _, fresh_displayed)) => {
+                            active_filter = fresh;
+                            active_filter.image_width = Some(photo_width_for_displays(app, state));
+                            for id in fresh_displayed {
+                                if !displayed_ids.contains(&id) {
+                                    displayed_ids.push(id);
+                                }
+                            }
+                            match reload_skip_mismatched_setting(state) {
+                                Ok(fresh_skip) => skip_mismatched = fresh_skip,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "photo rotation for {mid} failed to reload skip-mismatched for replacement: {err}"
+                                    );
+                                    if first_recording_error.is_none() {
+                                        first_recording_error = Some(err);
+                                    }
+                                }
+                            }
+                            if skip_mismatched {
+                                let portrait_now = live_monitor_orientations(app)
+                                    .iter()
+                                    .find(|(live_id, _)| live_id == mid)
+                                    .map(|(_, portrait)| *portrait)
+                                    .unwrap_or(*is_portrait);
+                                active_filter.required_orientation =
+                                    Some(display_orientation(portrait_now).as_str().into());
+                            } else {
+                                active_filter.required_orientation = None;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "photo rotation for {mid} failed to reload its filter for replacement: {err}"
+                            );
+                            if first_recording_error.is_none() {
+                                first_recording_error = Some(err);
+                            }
+                            break;
+                        }
+                    }
                     item = match state.rotation_candidate(&active_filter, &displayed_ids, false) {
                         Ok(candidate) => candidate,
                         Err(err) => {
@@ -3410,11 +3503,19 @@ pub async fn photo_remove_album(
     let was_enabled = {
         let conn = state.db.lock();
         let slug = resolve_stored_album_slug(&conn, &album_slug)?;
-        let was_enabled = list_saved_albums(&conn)
-            .map_err(e)?
-            .iter()
-            .find(|row| row.album_slug == slug)
-            .is_some_and(|row| row.is_enabled);
+        // Any-equivalent, not first-match: legacy twin rows stored
+        // under equivalent spellings of this slug can sit beside the
+        // resolved row, and an enabled twin anywhere in the equivalent
+        // set means removing this album changes the enabled filter
+        // set (the refill/quiet-clear below must fire). A find-first
+        // on the exact resolved slug could miss it behind a disabled
+        // twin listed first.
+        let canonical = canonical_album_slug(&slug).ok();
+        let was_enabled = list_saved_albums(&conn).map_err(e)?.iter().any(|row| {
+            row.is_enabled
+                && (row.album_slug == slug
+                    || canonical.as_deref() == parse_album_slug(&row.album_slug).as_deref())
+        });
         remove_saved_album(&conn, &slug).map_err(e)?;
         was_enabled
     };
@@ -3770,6 +3871,13 @@ pub async fn photo_blacklist_and_skip(
     photo_id: String,
 ) -> Result<(), String> {
     crate::commands::updater::ensure_not_updater_shutdown()?;
+    // Held for the whole command span (file removal, replacement
+    // rotations, and the no-replacement clear install below): the
+    // clear install at the tail runs *after* the failed rotation's own
+    // guard has dropped, so without this entry guard the updater
+    // drain could observe zero photo applies in flight and proceed to
+    // teardown while this clear is still about to install.
+    let _photo_guard = PhotoApplyGuard::new();
     // Trim once at entry: every use below (blacklist write, showing
     // lookup, file-stem fallback, assignment clear, cache-row restore)
     // keys off this one canonical spelling, so a padded caller id

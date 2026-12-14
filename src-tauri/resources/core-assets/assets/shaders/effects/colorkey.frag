@@ -16,7 +16,7 @@ void main() {
 	vec4 color = texSample2D(g_Texture0, v_TexCoord);
 	vec3 d = abs(color.rgb - g_KeyColor);
 	float distance = d.r + d.g + d.b;
-	float keep = smoothstep(g_KeyTolerance, g_KeyTolerance + g_KeyFuzz + 0.001, distance);
+	float keep = smoothstep(g_KeyTolerance, g_KeyTolerance + max(g_KeyFuzz, 0.0) + 0.001, distance);
 #if INVERT == 1
 	keep = 1.0 - keep;
 #endif

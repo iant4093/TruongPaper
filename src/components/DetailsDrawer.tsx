@@ -48,6 +48,15 @@ const canonicalWallpaperTypeLabel = (type: unknown): string => {
   return typeof type === 'string' && type ? type : key;
 };
 
+/** Trim-match for ids (Rust trim BOTH sides): a padded stored id still
+ *  matches its trimmed counterpart; a blank/empty trimmed id never
+ *  matches (two empty ids are not the same entity). */
+const trimmedIdEquals = (a: unknown, b: unknown): boolean => {
+  try {
+    return typeof a === 'string' && typeof b === 'string' && rustTrim(a) !== '' && rustTrim(a) === rustTrim(b);
+  } catch { return false; }
+};
+
 /** Shared apply-in-flight registry for THIS drawer, keyed by wallpaper
  *  id (the WallpaperCard favorite/removing registry pattern): a drawer
  *  apply started by an instance that has since unmounted (selection
@@ -341,9 +350,13 @@ export const DetailsDrawer: React.FC<{
   // (before the apply-settle effect below) so the effect can depend on it: an
   // EXTERNAL apply (another surface) flips this while Apply is focused,
   // swapping the button for the "Current" span with no settle of our own.
-  const current = photoSource ? monitor.sourceKind === 'photo_api'
-    : playlist ? monitor.sourcePlaylistId === playlist.playlistId
-      : monitor.sourceKind === 'workshop' && monitor.sourceWallpaperId === selected?.wallpaperId;
+  const current = ((): boolean => {
+    try {
+      if (photoSource) return monitor.sourceKind === 'photo_api';
+      if (playlist) return trimmedIdEquals(monitor.sourcePlaylistId, playlist.playlistId);
+      return monitor.sourceKind === 'workshop' && trimmedIdEquals(monitor.sourceWallpaperId, selected?.wallpaperId);
+    } catch { return false; }
+  })();
   const prevCurrentRef = useRef<{ key: string; monitorId: string | undefined; current: boolean }>({ key: selectionKey, monitorId: monitor.id, current });
   const externalCurrentRef = useRef(false);
   // Selection/monitor the external flip was RECORDED under: consumption
@@ -725,7 +738,21 @@ export const DetailsDrawer: React.FC<{
   const playlistItemCount = ((): number => {
     try { return playlist && Array.isArray(playlist.items) ? playlist.items.length : 0; } catch { return 0; }
   })();
-  const title = photoSource ? 'Ian Truong Photography' : playlist ? playlist.name : selected!.title;
+  // Non-string guard: a foreign playlist/wallpaper entry with a numeric/
+  // object (or throwing-getter) name/title must fall back to a generic
+  // label instead of crashing the <h3> render (or toasting "[object
+  // Object]" on apply).
+  const title = ((): string => {
+    try {
+      if (photoSource) return 'Ian Truong Photography';
+      if (playlist) {
+        const playlistName: unknown = playlist.name;
+        return typeof playlistName === 'string' && playlistName !== '' ? playlistName : 'Playlist';
+      }
+      const wallpaperTitle: unknown = selected!.title;
+      return typeof wallpaperTitle === 'string' && wallpaperTitle !== '' ? wallpaperTitle : 'Wallpaper';
+    } catch { return photoSource ? 'Ian Truong Photography' : playlist ? 'Playlist' : 'Wallpaper'; }
+  })();
   const source: WallpaperSource = photoSource ? { kind: 'photo_api' }
     : playlist ? { kind: 'playlist', playlistId: playlist.playlistId } : { kind: 'workshop', wallpaperId: selected!.wallpaperId };
   const apply = async () => {

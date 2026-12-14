@@ -590,6 +590,39 @@ fn png_text_chunk_validity<R: BufRead + Seek>(
     }
 }
 
+/// Actual Latin-1 -> UTF-8 expansion GROWTH of a text chunk's keyword:
+/// the count of bytes >= 0x80 before the keyword's NUL terminator
+/// (each such byte becomes a 2-byte UTF-8 char, growing the keyword
+/// `String` by exactly one byte over its Latin-1 length — and that
+/// Latin-1 length is already inside the whole-chunk copy charge, so
+/// only this growth is charged on top). Parses the keyword directly
+/// (at most the 80 bytes a valid 1..=79-byte keyword plus its NUL can
+/// occupy) instead of bounding the expansion by the whole chunk.
+/// `None` when no NUL is found within the chunk/first 80 bytes or the
+/// bytes cannot be read — callers keep the fail-closed full bound.
+fn png_text_keyword_high_count<R: BufRead + Seek>(
+    reader: &mut R,
+    payload_abs: u64,
+    chunk_len: u64,
+) -> Option<usize> {
+    if reader.seek(SeekFrom::Start(payload_abs)).is_err() {
+        return None;
+    }
+    let mut high = 0usize;
+    let limit = chunk_len.min(80);
+    for _ in 0..limit {
+        let mut b = [0u8; 1];
+        reader.read_exact(&mut b).ok()?;
+        if b[0] == 0 {
+            return Some(high);
+        }
+        if b[0] >= 0x80 {
+            high += 1;
+        }
+    }
+    None
+}
+
 /// Retained-size bound for the PNG decoder's ancillary handling,
 /// counting every ancillary chunk up to the FINAL IDAT (the walk runs
 /// to `IEND` otherwise): the streaming decoder parses ancillary
@@ -617,7 +650,9 @@ fn png_text_chunk_validity<R: BufRead + Seek>(
 ///   COMPRESSED copy at its exact length (`to_vec` of the text slice,
 ///   never decompressed on the decode path; the keyword slice is part
 ///   of that exact copy — no phantom growth-peak/capacity charge on
-///   the whole chunk) plus per-entry overhead.
+///   the whole chunk) plus the keyword `String`'s actual Latin-1 ->
+///   UTF-8 expansion growth (high-byte count before the keyword NUL)
+///   plus per-entry overhead.
 /// - `tEXt`: raw chunk buffer growth plus the retained Latin-1
 ///   `String` growth peak on its up-to-2B/byte UTF-8 expansion plus
 ///   per-entry overhead.
@@ -891,17 +926,31 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                         itxt_entries = itxt_entries.saturating_add(1);
                     }
                     // Retained text copy (whole-chunk proxy above) PLUS
-                    // the keyword `String` png builds by Latin-1 ->
-                    // UTF-8 decoding (`decode_iso_8859_1` collect):
+                    // only the keyword `String`'s actual Latin-1 -> UTF-8
+                    // expansion GROWTH (`decode_iso_8859_1` collect):
                     // every keyword byte >= 0x80 becomes a 2-byte UTF-8
-                    // char, so the expanded keyword is at most
-                    // `keyword_len + count_high` bytes. Bounded without
-                    // parsing the keyword by 2 * chunk_len (keyword_len
-                    // and the >= 0x80 count are both <= chunk_len), so
-                    // charge that full expanded bound per entry.
+                    // char, growing the keyword by one byte per high
+                    // byte over its Latin-1 length — and that length is
+                    // already inside the whole-chunk copy above, so the
+                    // growth (the actual high-byte count before the
+                    // keyword NUL, parsed directly) is all that is
+                    // charged on top. A parse failure, or an `Unknown`
+                    // (truncated) validity where the keyword cannot be
+                    // trusted, keeps the fail-closed 2 * chunk_len bound.
+                    let keyword_growth = if validity == PngTextValidity::Valid {
+                        png_text_keyword_high_count(
+                            reader,
+                            start.saturating_add(rel).saturating_add(8),
+                            chunk_len,
+                        )
+                        .map(|n| n as u64)
+                        .unwrap_or_else(|| chunk_len.saturating_mul(2))
+                    } else {
+                        chunk_len.saturating_mul(2)
+                    };
                     raw_delta
                         .saturating_add(chunk_len)
-                        .saturating_add(chunk_len.saturating_mul(2))
+                        .saturating_add(keyword_growth)
                 };
                 if charge(&mut bound, extra) {
                     return MAX_DECODE_BYTES;
@@ -3946,8 +3995,8 @@ mod tests {
             .saturating_add(png_growth_peak(700_000))
             .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
             .saturating_add(ztxt_len as u64)
-            // Keyword UTF-8 expansion bound: 2 * chunk_len.
-            .saturating_add(2 * ztxt_len as u64)
+            // Keyword UTF-8 expansion growth: the keyword is "k" (no
+            // byte >= 0x80 before its NUL), so growth is 0.
             .saturating_add(png_growth_peak(2000))
             .saturating_add(2000)
             .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)

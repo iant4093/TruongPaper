@@ -395,6 +395,9 @@ pub(crate) fn macos_window_list_or_unknown(
 /// bounds is incomplete and returns `None`, as is (round-44) a list
 /// that skipped a window whose `kCGWindowLayer` was missing or
 /// unreadable — its layer is unknown, so it may be a layer-0 cover.
+/// Likewise (round-45) a non-dictionary element, an unreadable layer
+/// value, or an unreadable `kCGWindowIsOnscreen`/`kCGWindowAlpha`
+/// value on a layer-0 window makes the list incomplete.
 #[cfg(target_os = "macos")]
 pub fn query_normal_window_bounds_macos() -> Option<Vec<ScreenRect>> {
     use core_foundation::array::CFArray;
@@ -423,8 +426,12 @@ pub fn query_normal_window_bounds_macos() -> Option<Vec<ScreenRect>> {
     if arr_ptr.is_null() {
         return None;
     }
-    let arr: CFArray<CFDictionary<CFString, CFType>> =
-        unsafe { CFArray::wrap_under_create_rule(arr_ptr as _) };
+    // Element type is the untyped `CFType` (round-45): the list is
+    // typed `CFDictionary` only per element below, after an
+    // `instance_of` check — blindly typing the whole array as
+    // dictionaries would cast any non-dict element to `CFDictionary`
+    // (UB on access).
+    let arr: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(arr_ptr as _) };
     let k_layer = CFString::from_static_string("kCGWindowLayer");
     let k_onscreen = CFString::from_static_string("kCGWindowIsOnscreen");
     let k_alpha = CFString::from_static_string("kCGWindowAlpha");
@@ -434,7 +441,20 @@ pub fn query_normal_window_bounds_macos() -> Option<Vec<ScreenRect>> {
     let k_w = CFString::from_static_string("Width");
     let k_h = CFString::from_static_string("Height");
 
-    for dict in arr.iter() {
+    for element in arr.iter() {
+        // Element type-check (round-45): a non-dictionary element
+        // blindly cast to `CFDictionary` would be UB on access. Its
+        // layer/bounds are unknown, so it may be a layer-0 cover:
+        // count it incomplete (the whole list reads unknown) instead
+        // of skipping it as if known to be a non-normal window.
+        // (`instance_of` type-id check — same shape as the bounds
+        // check below.)
+        if !element.instance_of::<CFDictionary<CFString, CFType>>() {
+            skipped_incomplete += 1;
+            continue;
+        }
+        let dict: CFDictionary<CFString, CFType> =
+            unsafe { CFDictionary::wrap_under_get_rule(element.as_CFTypeRef() as _) };
         // Missing/unreadable layer (round-44): the window's layer is
         // UNKNOWN, so it may be an on-screen layer-0 cover — count it
         // incomplete (the list reads `None`) instead of silently
@@ -447,8 +467,17 @@ pub fn query_normal_window_bounds_macos() -> Option<Vec<ScreenRect>> {
             skipped_incomplete += 1;
             continue;
         };
-        if layer_num.to_i32() != Some(0) {
-            continue;
+        // Layer value unreadable as `i32` (round-45): `None` is NOT a
+        // known non-zero layer — the layer is unknown, so it may be
+        // layer 0. Only a successfully read non-zero value is a known
+        // non-normal window to skip.
+        match layer_num.to_i32() {
+            Some(0) => {}
+            Some(_) => continue,
+            None => {
+                skipped_incomplete += 1;
+                continue;
+            }
         }
         // Only windows actually ordered on screen count as covers: a
         // minimized window or one on another Space keeps stale bounds
@@ -467,16 +496,44 @@ pub fn query_normal_window_bounds_macos() -> Option<Vec<ScreenRect>> {
                         continue;
                     }
                 } else if let Some(onscreen) = onscreen_ref.downcast::<CFNumber>() {
-                    if onscreen.to_i64() == Some(0) {
-                        continue;
+                    // Unreadable numeric value (round-45): `to_i64()`
+                    // `None` is unknown on-screen state, not "on
+                    // screen" — incomplete like the other unreadable
+                    // fields, instead of falling through as a cover.
+                    match onscreen.to_i64() {
+                        Some(0) => continue,
+                        Some(_) => {}
+                        None => {
+                            skipped_incomplete += 1;
+                            continue;
+                        }
                     }
+                } else {
+                    // Present but neither boolean nor number
+                    // (round-45): on-screen state is unreadable, so
+                    // this layer-0 window may or may not cover —
+                    // incomplete instead of silently counting it.
+                    skipped_incomplete += 1;
+                    continue;
                 }
             }
         }
         // Fully transparent windows (alpha 0 overlays) must not count as occluding covers.
         if let Some(alpha_ref) = dict.find(&k_alpha) {
-            if let Some(alpha) = alpha_ref.downcast::<CFNumber>().and_then(|n| n.to_f64()) {
-                if alpha <= 0.0 {
+            // Unreadable alpha (round-45): a present alpha that is not
+            // a readable number (non-number, `to_f64()` `None`, or
+            // NaN) is unknown transparency — it may be a fully
+            // transparent overlay or an opaque cover, so incomplete
+            // instead of silently counting it as opaque.
+            match alpha_ref
+                .downcast::<CFNumber>()
+                .and_then(|n| n.to_f64())
+                .filter(|alpha| !alpha.is_nan())
+            {
+                Some(alpha) if alpha <= 0.0 => continue,
+                Some(_) => {}
+                None => {
+                    skipped_incomplete += 1;
                     continue;
                 }
             }

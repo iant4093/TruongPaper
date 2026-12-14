@@ -1179,6 +1179,99 @@ describe('PresetBar', () => {
     }
   });
 
+  it('round-45 #94: settle-away WHEEL/TOUCHMOVE/SCROLL legs — each outside gesture during the disabled window cancels the reclaim; a no-gesture cycle reclaims again', async () => {
+    useAppStore.setState({
+      presetsByWallpaper: { 'workshop:1': [
+        { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} } as never,
+      ] },
+    });
+    invokeMock.mockImplementation(async () => null);
+    render(<PresetBar wallpaperId="workshop:1" />);
+    const nameInput = () => screen.getByLabelText('Preset name') as HTMLInputElement;
+    const strandFocusToBodyInsideBar = () => {
+      const bar = document.querySelector('.preset-bar')!;
+      const temp = document.createElement('button');
+      temp.type = 'button';
+      temp.textContent = 'tmp45';
+      bar.appendChild(temp);
+      temp.focus();
+      temp.blur();
+      temp.remove();
+    };
+    const awayEvents: Array<{ label: string; fire: () => void }> = [
+      { label: 'wheel', fire: () => { fireEvent.wheel(document.body); } },
+      { label: 'touchmove', fire: () => { fireEvent.touchMove(document.body); } },
+      { label: 'scroll', fire: () => { fireEvent.scroll(document.body); } },
+    ];
+    try {
+      for (const { label, fire } of awayEvents) {
+        await act(async () => { nameInput().focus(); });
+        expect(document.activeElement, label).toBe(nameInput());
+        await act(async () => { setPlaylistsBusy({ savingDraft: true }); });
+        expect(nameInput().disabled, label).toBe(true);
+        await act(async () => { fire(); });
+        strandFocusToBodyInsideBar();
+        expect(document.activeElement, label).toBe(document.body);
+        await act(async () => { setPlaylistsBusy({ savingDraft: false }); });
+        await act(async () => {});
+        // Away by THIS gesture type: no reclaim (a mutant registering
+        // only pointerdown away-tracking would reclaim here).
+        expect(document.activeElement, `${label}: no reclaim`).toBe(document.body);
+        expect(document.activeElement, `${label}: not name`).not.toBe(nameInput());
+      }
+      // Control cycle (no away gesture): the stale away record resets
+      // at cycle start, so the settle DOES reclaim to the name control.
+      await act(async () => { nameInput().focus(); });
+      await act(async () => { setPlaylistsBusy({ savingDraft: true }); });
+      strandFocusToBodyInsideBar();
+      expect(document.activeElement).toBe(document.body);
+      await act(async () => { setPlaylistsBusy({ savingDraft: false }); });
+      await waitFor(() => expect(document.activeElement).toBe(nameInput()));
+    } finally {
+      await act(async () => { setPlaylistsBusy({ savingDraft: false, importingPlaylists: false, deletingPlaylist: false }); });
+    }
+  });
+
+  it('round-45 #94: onSave ENTRY-GUARD submit leg — savingDraft held by others refuses the form submit silently (no invoke, no message, name kept); clearing releases the save', async () => {
+    useAppStore.setState({
+      presetsByWallpaper: { 'workshop:1': [
+        { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} } as never,
+      ] },
+    });
+    const savedNames: string[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'wallpaper_save_preset') {
+        const name = (args as { presetName: string }).presetName;
+        savedNames.push(name);
+        return { presetId: 'p-guard45', wallpaperId: 'workshop:1', name, properties: {}, adjustments: {} };
+      }
+      return null;
+    });
+    render(<PresetBar wallpaperId="workshop:1" />);
+    const nameInput = () => screen.getByLabelText('Preset name') as HTMLInputElement;
+    fireEvent.change(nameInput(), { target: { value: 'GuardSave45' } });
+    try {
+      // savingDraft held by OTHERS (ownPresetClaims === 0): the submit
+      // entry guard refuses BEFORE any claim/save — a mutant checking
+      // only the post-chain recheck would invoke savePreset here.
+      await act(async () => { setPlaylistsBusy({ savingDraft: true }); });
+      await act(async () => { fireEvent.submit(nameInput().closest('form')!); });
+      await act(async () => {});
+      expect(savedNames).toEqual([]);
+      expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'wallpaper_save_preset')).toBe(false);
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(screen.queryByRole('status')).toBeNull();
+      expect(nameInput().value).toBe('GuardSave45');
+      // Released: the same submit now saves and confirms.
+      await act(async () => { setPlaylistsBusy({ savingDraft: false }); });
+      await act(async () => { fireEvent.submit(nameInput().closest('form')!); });
+      await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Saved "GuardSave45"'));
+      expect(savedNames).toEqual(['GuardSave45']);
+    } finally {
+      await act(async () => { setPlaylistsBusy({ savingDraft: false, importingPlaylists: false, deletingPlaylist: false }); });
+    }
+  });
+
   it('round-44 #94: busy-by-others CHOICE-TIME guard — savingDraft ALONE (seeded same-tick before the pick) refuses synchronously: selection unchanged, no claim, no apply; clearing it, the next pick selects SYNCHRONOUSLY at choice time', async () => {
     useAppStore.setState({
       presetsByWallpaper: { 'workshop:1': [
@@ -2198,5 +2291,85 @@ describe('Playlist export', () => {
     await waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'success' && t.message === 'Playlists saved to a file')).toBe(true));
     // Released on settle — including the claim this export made itself.
     expect(getPlaylistsBusyState()).toEqual({ savingDraft: false, importingPlaylists: false, deletingPlaylist: false });
+  });
+
+  it('round-45 #94: dup-export TAIL leg — 7 distinct duplicate playlist ids show the first 5 labels + "+2 more" tail, pronoun them', async () => {
+    const dups = Array.from({ length: 7 }, (_, i) => ([
+      { playlistId: `dup-tail-${i + 1}`, name: `Tail${i + 1}`, mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] } as never,
+      { playlistId: `dup-tail-${i + 1}`, name: `Tail${i + 1}`, mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] } as never,
+    ])).flat();
+    useAppStore.setState({
+      playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true,
+      playlists: dups, presetsByWallpaper: {}, savedAlbums: [],
+    });
+    render(<PlaylistsView />);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
+    await waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'error')).toBe(true));
+    const messages = useFeedback.getState().toasts.filter((t) => t.tone === 'error').map((t) => t.message);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain('Duplicate playlist ids');
+    expect(messages[0]).toContain('“Tail1” (dup-tail-1)');
+    expect(messages[0]).toContain('“Tail5” (dup-tail-5)');
+    expect(messages[0]).not.toContain('“Tail6”');
+    expect(messages[0]).toContain('+2 more');
+    expect(messages[0]).toContain('Remove or rename them first');
+    expect(saveMock).not.toHaveBeenCalled();
+  });
+
+  it('round-45 #94: dup-export pronoun/tail OCCURRENCE legs — 3 same-id playlists: ONE deduped label, NO tail, pronoun them (2 occurrences); exactly-2 twin: pronoun it', async () => {
+    const triple = { playlistId: 'dup-same-45', name: 'Same45', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] } as never;
+    useAppStore.setState({
+      playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true,
+      playlists: [triple, triple, triple], presetsByWallpaper: {}, savedAlbums: [],
+    });
+    render(<PlaylistsView />);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
+    await waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'error')).toBe(true));
+    let messages = useFeedback.getState().toasts.filter((t) => t.tone === 'error').map((t) => t.message);
+    expect(messages).toHaveLength(1);
+    // One deduped label, no "+N more" tail over raw occurrences…
+    expect(messages[0]).toContain('“Same45” (dup-same-45)');
+    expect(messages[0]).not.toContain('more');
+    // …but TWO duplicate occurrences, so the pronoun is THEM (a
+    // labels-length-counting mutant reads 'it' here).
+    expect(messages[0]).toContain('Remove or rename them first');
+    expect(saveMock).not.toHaveBeenCalled();
+    cleanup();
+    useFeedback.setState({ toasts: [], confirm: null, confirmQueue: [] });
+    // Singular twin: exactly one duplicate occurrence -> 'it'.
+    saveMock.mockClear();
+    useAppStore.setState({
+      playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true,
+      playlists: [triple, triple], presetsByWallpaper: {}, savedAlbums: [],
+    });
+    render(<PlaylistsView />);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
+    await waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'error')).toBe(true));
+    messages = useFeedback.getState().toasts.filter((t) => t.tone === 'error').map((t) => t.message);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain('Remove or rename it first');
+    expect(messages[0]).not.toContain('more');
+    expect(saveMock).not.toHaveBeenCalled();
+  });
+
+  it('round-45 #94: dup-export preset pronoun/tail twin — 3 same-name presets (one wallpaper): one label, no tail, "Rename them first"', async () => {
+    const dupPreset = (id: string) => ({ presetId: id, wallpaperId: 'workshop:1', name: 'DupPreset45', properties: {}, adjustments: {} } as never);
+    useAppStore.setState({
+      playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true,
+      playlists: [{ playlistId: 'pl-dup45', name: 'Ref45', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'workshop', wallpaperId: 'workshop:1' }] } as never],
+      presetsByWallpaper: { 'workshop:1': [dupPreset('pd1'), dupPreset('pd2'), dupPreset('pd3')] },
+      savedAlbums: [],
+    });
+    render(<PlaylistsView />);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
+    await waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'error')).toBe(true));
+    const messages = useFeedback.getState().toasts.filter((t) => t.tone === 'error').map((t) => t.message);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain('Duplicate preset names');
+    expect(messages[0]).toContain('“DupPreset45”');
+    expect(messages[0]).not.toContain('more');
+    expect(messages[0]).toContain('Rename them first');
+    expect(saveMock).not.toHaveBeenCalled();
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'playlist_export')).toBe(false);
   });
 });

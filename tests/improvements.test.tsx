@@ -213,6 +213,32 @@ describe('wallpaper load errors', () => {
     expect(useAppStore.getState().wallpaperErrors['DISPLAY-2']).toMatchObject({ message: 'GPU lost twice' });
   });
 
+  it('round-45 #96: PlaybackBar retry with REJECTING refreshLive — inconclusive re-reads loop 3x, the ORIGINAL apply error toasts (not the refresh error), card survives, retrying clears', async () => {
+    await act(async () => { render(<App />); });
+    await screen.findByRole('button', { name: 'Details for Neon Rain City' });
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const failingApply = vi.fn(async () => { throw new Error('retry backend down96'); });
+    const rejectingRefreshLive = vi.fn(async () => { throw new Error('refreshLive exploded96'); });
+    await act(async () => { useAppStore.setState({ applyMonitorSource: failingApply, refreshLive: rejectingRefreshLive }); });
+    await fail('GPU lost96');
+    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
+    rejectingRefreshLive.mockClear();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+    await vi.waitFor(() => expect(useFeedback.getState().toasts.map((t) => t.message))
+      .toContain('Could not set wallpaper: retry backend down96'));
+    // Each of the 3 conclusive-loop attempts re-reads (and rejects):
+    // a rejection is inconclusive (false), never landed, never fatal.
+    expect(rejectingRefreshLive).toHaveBeenCalledTimes(3);
+    expect(failingApply).toHaveBeenCalledWith('DISPLAY-2', { kind: 'workshop', wallpaperId: NEON });
+    // The toast carries the APPLY error verbatim — the refreshLive
+    // rejection must not mask it or escape as its own toast.
+    expect(useFeedback.getState().toasts.map((t) => t.message).join(' | ')).not.toContain('refreshLive exploded96');
+    // Card + captured failure survive; retrying mark cleared (button live).
+    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
+    expect(useAppStore.getState().wallpaperErrors['DISPLAY-2']).toMatchObject({ message: 'GPU lost96' });
+    expect((screen.getByRole('button', { name: /^Try again:/ }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it('shows the same line in the tray popover and its Try again retries the display source', async () => {
     await act(async () => { render(<TrayApp />); });
     await screen.findByRole('button', { name: 'Next photo' });

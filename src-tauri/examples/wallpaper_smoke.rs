@@ -903,6 +903,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let graph = truongpaper_renderer::SceneGraph::load(&vfs, "scene.json", None, monitor)
                 .map_err(|e| format!("production WE scene load failed: {e}"))?;
+            if !graph.warnings.is_empty() {
+                return Err(
+                    format!("production WE scene graph warnings: {:?}", graph.warnings).into(),
+                );
+            }
+            if !graph.diagnostics.as_slice().is_empty() {
+                return Err(format!(
+                    "production WE scene graph diagnostics: {:?}",
+                    graph.diagnostics.as_slice()
+                )
+                .into());
+            }
             let mut renderer = truongpaper_renderer::SceneRenderer::new(
                 &device,
                 &queue,
@@ -912,6 +924,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let warnings = renderer.load(&device, &queue, &vfs, &graph);
             if !warnings.is_empty() {
                 return Err(format!("production WE pass load warnings: {warnings:?}").into());
+            }
+            let render_diagnostics = renderer.diagnostics();
+            if !render_diagnostics.is_empty() {
+                return Err(
+                    format!("production WE renderer diagnostics: {render_diagnostics:?}").into(),
+                );
             }
             let target = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("smoke_we_target"),
@@ -924,7 +942,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: truongpaper_renderer::scene_renderer::HDR_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             let view = target.create_view(&Default::default());
@@ -938,8 +956,81 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &truongpaper_renderer::CameraState::new(),
                 &truongpaper_renderer::FrameUniformInputs::default(),
             );
+            // Read the HDR target back: the group's white child must
+            // land tinted red by the bundled tint effect — a clean
+            // load that silently never drew the effect (or drew the
+            // child untinted) fails here, not just on warnings.
+            let row_bytes = 64 * 8;
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("smoke_we_readback"),
+                size: (row_bytes * 64) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture {
+                    texture: &target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::ImageCopyBuffer {
+                    buffer: &buffer,
+                    layout: wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row_bytes),
+                        rows_per_image: Some(64),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+            );
             queue.submit(Some(encoder.finish()));
+            let slice = buffer.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
             device.poll(wgpu::Maintain::Wait);
+            let f16_to_f32 = |bits: u16| -> f32 {
+                let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+                let exp = ((bits >> 10) & 0x1f) as i32;
+                let frac = (bits & 0x3ff) as f32;
+                match exp {
+                    0 => sign * frac * 2f32.powi(-24),
+                    31 => {
+                        if frac == 0.0 {
+                            sign * f32::INFINITY
+                        } else {
+                            f32::NAN
+                        }
+                    }
+                    _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+                }
+            };
+            let (tinted_red, max_red) = {
+                let data = slice.get_mapped_range();
+                let mut tinted_red = false;
+                let mut max_red = 0.0f32;
+                for px in data.chunks_exact(8) {
+                    let r = f16_to_f32(u16::from_le_bytes([px[0], px[1]]));
+                    let g = f16_to_f32(u16::from_le_bytes([px[2], px[3]]));
+                    let b = f16_to_f32(u16::from_le_bytes([px[4], px[5]]));
+                    if r.is_finite() && r > max_red {
+                        max_red = r;
+                    }
+                    if r > 0.5 && g < 0.25 && b < 0.25 {
+                        tinted_red = true;
+                    }
+                }
+                (tinted_red, max_red)
+            };
+            if !tinted_red {
+                return Err(format!(
+                    "production WE tint pixel not found in readback (max_red={max_red})"
+                )
+                .into());
+            }
             // `_smoke_guard` removes the temp dir at block exit.
         }
         drop(pipelines);

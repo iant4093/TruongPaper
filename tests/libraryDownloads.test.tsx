@@ -1205,6 +1205,27 @@ describe('DownloadCard', () => {
     expect(screen.getByRole('progressbar', { name: 'Downloading ClampTitle' }).getAttribute('aria-valuenow')).toBe('43');
   });
 
+  it('round-45 #96: NaN/Infinity percents — non-finite values render 0 (never NaN%/100%): label, aria-valuenow and bar width all read 0', () => {
+    const { rerender } = render(<DownloadCard workshopId="9" title="NanTitle" preview={null} percent={Number.NaN}
+      onCancel={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />);
+    for (const percent of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      rerender(<DownloadCard workshopId="9" title="NanTitle" preview={null} percent={percent}
+        onCancel={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />);
+      const bar = screen.getByRole('progressbar', { name: 'Downloading NanTitle' });
+      // isFinite gate: +Infinity is 0, NOT clamped-to-100 (a clamp-only
+      // mutant reads Math.min(100, Infinity) === 100 here).
+      expect(bar.getAttribute('aria-valuenow'), String(percent)).toBe('0');
+      expect(screen.getByText('Downloading 0%'), String(percent)).toBeTruthy();
+      expect(screen.getByRole('img', { name: 'NanTitle, downloading 0%' }), String(percent)).toBeTruthy();
+      const fill = bar.firstElementChild as HTMLElement;
+      expect(fill.style.width, String(percent)).toBe('0%');
+    }
+    // Finite control still rounds/clamps (the gate does not zero finite):
+    rerender(<DownloadCard workshopId="9" title="NanTitle" preview={null} percent={55.4}
+      onCancel={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />);
+    expect(screen.getByRole('progressbar', { name: 'Downloading NanTitle' }).getAttribute('aria-valuenow')).toBe('55');
+  });
+
   it('round-42 #96: aria-busy — downloading card is busy, failed card is not (retry button carries its own retrying busy)', () => {
     const { rerender } = render(<DownloadCard workshopId="9" title="BusyTitle" preview={null} percent={10}
       onCancel={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />);

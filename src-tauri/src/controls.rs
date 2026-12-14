@@ -234,11 +234,41 @@ fn monitor_id_migration_pending_result(
 
 /// `(GDI name, stable id)` for every connected Windows display whose id changed.
 pub fn legacy_monitor_id_renames() -> Vec<(String, String)> {
-    truongpaper_platform::display_identity::display_identities()
-        .into_iter()
-        .filter(|d| d.gdi_name != d.stable_id)
-        .map(|d| (d.gdi_name, d.stable_id))
-        .collect()
+    renames_from_identities(&truongpaper_platform::display_identity::display_identities())
+}
+
+/// [`legacy_monitor_id_renames`] over a given identity set. Cloned
+/// displays share one GDI source, so several per-target identities
+/// legitimately carry the same GDI name with different stable ids:
+/// emitting one rename per identity let enumeration order pick the
+/// migration target (the first pair applied wins in
+/// [`migrate_monitor_ids`]), which need not be the display the live
+/// resolution names. Dedupe by GDI name (case-insensitive, like
+/// `stable_id_for_gdi_name`) to that resolution's winner — the smallest
+/// stable id for the name — so migrated data lands under the id the
+/// live monitor actually resolves to, deterministically.
+fn renames_from_identities(
+    identities: &[truongpaper_platform::display_identity::DisplayIdentity],
+) -> Vec<(String, String)> {
+    use truongpaper_platform::display_identity::stable_id_for_gdi_name;
+    let mut seen: Vec<String> = Vec::new();
+    let mut renames = Vec::new();
+    for identity in identities {
+        if seen
+            .iter()
+            .any(|gdi| gdi.eq_ignore_ascii_case(&identity.gdi_name))
+        {
+            continue;
+        }
+        seen.push(identity.gdi_name.clone());
+        let Some(winner) = stable_id_for_gdi_name(identities, &identity.gdi_name) else {
+            continue;
+        };
+        if winner != identity.gdi_name {
+            renames.push((identity.gdi_name.clone(), winner.to_string()));
+        }
+    }
+    renames
 }
 
 /// Applies the persisted pause and display volumes to the host, and seeds
@@ -1819,6 +1849,48 @@ mod tests {
             state.monitor_id = None;
             state.seq = 0;
         }
+    }
+
+    #[test]
+    fn legacy_renames_dedupe_cloned_gdi_to_smallest_stable_id() {
+        use truongpaper_platform::display_identity::DisplayIdentity;
+        let identity = |gdi: &str, stable_id: &str| DisplayIdentity {
+            gdi_name: gdi.to_string(),
+            stable_id: stable_id.to_string(),
+            friendly_name: None,
+        };
+        // Cloned displays: one GDI name, several stable ids. The rename
+        // must name the live-resolution winner (smallest stable id),
+        // emitted once, regardless of enumeration order.
+        let identities = vec![
+            identity(r"\\.\DISPLAY1", "DISPLAY#ZZZ"),
+            identity(r"\\.\DISPLAY1", "DISPLAY#AAA"),
+            identity(r"\\.\DISPLAY1", "DISPLAY#MMM"),
+            identity(r"\\.\DISPLAY2", r"\\.\DISPLAY2"),
+            identity(r"\\.\DISPLAY3", "DISPLAY#ONE"),
+        ];
+        assert_eq!(
+            renames_from_identities(&identities),
+            vec![
+                (r"\\.\DISPLAY1".to_string(), "DISPLAY#AAA".to_string()),
+                (r"\\.\DISPLAY3".to_string(), "DISPLAY#ONE".to_string()),
+            ]
+        );
+        let mut reversed = identities;
+        reversed.reverse();
+        let renames = renames_from_identities(&reversed);
+        assert_eq!(
+            renames
+                .iter()
+                .filter(|(gdi, _)| gdi == r"\\.\DISPLAY1")
+                .count(),
+            1,
+            "one rename per GDI name: {renames:?}"
+        );
+        assert!(
+            renames.contains(&(r"\\.\DISPLAY1".to_string(), "DISPLAY#AAA".to_string())),
+            "winner is the smallest stable id in any order: {renames:?}"
+        );
     }
 
     #[test]

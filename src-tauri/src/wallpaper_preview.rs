@@ -984,9 +984,14 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                 if len < 2 || at + len > bytes.len() {
                     return false;
                 }
-                if marker == 0xDB {
+                // An empty table segment (`len == 2`: the length field
+                // alone, no table payload) describes no table at all,
+                // so it must not satisfy the SOS gate's saw-flags — only
+                // a segment carrying payload counts as the table our
+                // encoder emits.
+                if marker == 0xDB && len > 2 {
                     saw_dqt = true;
-                } else if marker == 0xC4 {
+                } else if marker == 0xC4 && len > 2 {
                     saw_dht = true;
                 }
                 if matches!(marker, 0xC0 | 0xC2) {
@@ -1580,6 +1585,21 @@ mod tests {
             assert!(
                 !is_jpeg(&mutated),
                 "missing table marker {table_marker:#x} must reject"
+            );
+        }
+        // An EMPTY table segment (length field only, no payload) does
+        // not count as the table: removing every real segment of a kind
+        // and splicing in only an empty `FF <marker> 00 02` segment must
+        // still fail the SOS gate.
+        for table_marker in [0xDBu8, 0xC4] {
+            let mut mutated = bytes.clone();
+            while let Some((start, end)) = segment_range(&mutated, table_marker) {
+                mutated.drain(start..end);
+            }
+            mutated.splice(2..2, [0xFF, table_marker, 0, 2]);
+            assert!(
+                !is_jpeg(&mutated),
+                "empty table marker {table_marker:#x} must not satisfy the SOS gate"
             );
         }
         // A second SOF segment spliced after the first rejects.

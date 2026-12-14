@@ -4155,6 +4155,17 @@ globalThis.__WEColor = {
         // change it, exactly as they never change `prevSig`.
         let prevIsValue43 = false;
         const tplBrace = [];
+        // Round-45: brace/paren kinds for regex context, plus pending
+        // function/class declaration-name charging (see below).
+        const __braceKind45 = [];
+        const __parenControl45 = [];
+        const __ternaryDepths45 = [];
+        let __bracketDepth45 = 0;
+        let __lastColonBlock45 = false;
+        let __pendingDeclName45 = '';
+        let __arrowBody45 = false;
+        let __asyncCtx45 = null;
+        let __forAwait45 = false;
         // Round-43: JS Unicode separators beyond ASCII space: the Zs
         // category (NBSP, OGHAM, EN/EM spaces, NNBSP, MMSP, IDEOGRAPHIC)
         // plus ZWNBSP/BOM and the two non-ASCII LineTerminators. These
@@ -4244,6 +4255,30 @@ globalThis.__WEColor = {
                 fr.mode = 'binding';
                 fr.afterColon = true;
             }
+        };
+        // Round-45 #1: a `{` is a block (statement/function/class body)
+        // or an object/pattern literal; only a block close leaves a
+        // following `/` in regex position. Colon kind (case/label vs
+        // object/ternary) is tracked in the ':' branch via ternary
+        // depths.
+        const __braceTop45 = () => (__braceKind45.length ? __braceKind45[__braceKind45.length - 1] : '');
+        const __braceKindForOpen45 = () => {
+            if (__arrowBody45) return 'block';
+            if (prevSig === '' || prevSig === ';' || prevSig === '}' || prevSig === ')' || prevSig === 'else' || prevSig === 'do' || prevSig === 'try' || prevSig === 'finally' || prevSig === 'catch') return 'block';
+            if (prevSig === '{') return __braceTop45() === 'object' ? 'object' : 'block';
+            if (prevSig === ':') return __lastColonBlock45 ? 'block' : 'object';
+            if (prevIsValue43) return 'block';
+            return 'object';
+        };
+        // Round-45 #3: statement-position test for the token before a
+        // function/class keyword (value-complete token, or a statement
+        // starter); `extends` introduces a heritage expression.
+        const __isStmtPos45 = (sig45, val45, brace45, colon45) => {
+            if (sig45 === 'extends') return false;
+            if (sig45 === '' || sig45 === ';' || sig45 === '}' || sig45 === ')' || sig45 === 'else' || sig45 === 'do' || sig45 === 'export' || sig45 === 'default') return true;
+            if (sig45 === '{') return brace45 !== 'object';
+            if (sig45 === ':') return !!colon45;
+            return val45;
         };
         // Round-44 #2: parameter counting in a parallel bracket-frame
         // stack (same single pass, so strings/comments/regex/templates
@@ -4357,6 +4392,15 @@ globalThis.__WEColor = {
                     }
                 }
             }
+            // Round-45 #2: a catch clause is not a parameter list, but
+            // its binding(s) are declarators: charge the frame count
+            // (identifier or destructured pattern, patternExtra included)
+            // toward the declarator cap instead of the param cap.
+            if (fr.prevSigBefore === 'catch' && !fr.memberCall44 && !fr.synthetic44) {
+                const catchCount45 = __paramFrameCount44(fr);
+                for (let catchIdx45 = 0; catchIdx45 < catchCount45; catchIdx45++) __bumpDecl35();
+                countIt44 = false;
+            }
             if (countIt44) __bumpParams44(__paramFrameCount44(fr));
             const parent44 = __paramTop44();
             if (parent44 && parent44.mode === 'binding') { parent44.mode = 'afterBinding'; parent44.afterColon = false; }
@@ -4406,13 +4450,13 @@ globalThis.__WEColor = {
             if (mode === 'single' || mode === 'double') {
                 const quote = mode === 'single' ? '\'' : '"';
                 if (ch === '\\') { i += 2; continue; }
-                if (ch === quote || ch === '\n') { mode = 'code'; regexAllowed = false; prevSig = quote; prevIsValue43 = true; i++; continue; }
+                if (ch === quote || ch === '\n') { mode = 'code'; __pendingDeclName45 = ''; __arrowBody45 = false; regexAllowed = false; prevSig = quote; prevIsValue43 = true; i++; continue; }
                 i++; continue;
             }
             if (mode === 'template') {
                 if (ch === '\\') { i += 2; continue; }
-                if (ch === '`') { mode = 'code'; regexAllowed = false; prevSig = '`'; prevIsValue43 = true; i++; continue; }
-                if (ch === '$' && src[i + 1] === '{') { tplBrace.push(0); __bracketStack44.push({ opener: '{', kind: 'template', mode: 'initializer', afterColon: false, elemStarted: false }); mode = 'code'; regexAllowed = true; prevSig = '${'; prevIsValue43 = false; i += 2; continue; }
+                if (ch === '`') { mode = 'code'; __pendingDeclName45 = ''; __arrowBody45 = false; regexAllowed = false; prevSig = '`'; prevIsValue43 = true; i++; continue; }
+                if (ch === '$' && src[i + 1] === '{') { tplBrace.push(0); __bracketStack44.push({ opener: '{', kind: 'template', mode: 'initializer', afterColon: false, elemStarted: false }); mode = 'code'; __pendingDeclName45 = ''; __arrowBody45 = false; regexAllowed = true; prevSig = '${'; prevIsValue43 = false; i += 2; continue; }
                 i++; continue;
             }
             // Round-43: a // comment ends at ANY LineTerminator
@@ -4426,32 +4470,38 @@ globalThis.__WEColor = {
                 if (ch === '[') { regexClass = true; i++; continue; }
                 if (ch === ']') { regexClass = false; i++; continue; }
                 if (ch === '\n') { mode = 'code'; regexAllowed = true; i++; continue; }
-                if (ch === '/' && !regexClass) { mode = 'code'; regexAllowed = false; prevSig = '/'; prevIsValue43 = true; i++; while (i < n && isIdChar(src.charCodeAt(i))) i++; continue; }
+                if (ch === '/' && !regexClass) { mode = 'code'; __pendingDeclName45 = ''; __arrowBody45 = false; regexAllowed = false; prevSig = '/'; prevIsValue43 = true; i++; while (i < n && isIdChar(src.charCodeAt(i))) i++; continue; }
                 i++; continue;
             }
             if (ch === '/' && src[i + 1] === '/') { mode = 'lineComment'; i += 2; continue; }
             if (ch === '/' && src[i + 1] === '*') { mode = 'blockComment'; i += 2; continue; }
             if (ch === '/') {
+                __pendingDeclName45 = ''; __arrowBody45 = false;
                 if (regexAllowed) { mode = 'regex'; regexClass = false; __paramMark44(); __paramPendingFn44 = false; i++; continue; }
                 __paramMark44(); __paramPendingFn44 = false;
                 prevSig = '/'; regexAllowed = true; prevIsValue43 = false; i++; continue;
             }
-            if (ch === '\'') { mode = 'single'; __paramMark44(); __paramPendingFn44 = false; i++; continue; }
-            if (ch === '"') { mode = 'double'; __paramMark44(); __paramPendingFn44 = false; i++; continue; }
-            if (ch === '`') { mode = 'template'; __paramMark44(); __paramPendingFn44 = false; i++; continue; }
-            if (ch === '{') { if (tplBrace.length) tplBrace[tplBrace.length - 1]++; __declOpen35('{'); __paramOpen44('{'); prevSig = '{'; regexAllowed = true; prevIsValue43 = false; i++; continue; }
+            if (ch === '\'') { mode = 'single'; __paramMark44(); __paramPendingFn44 = false; __pendingDeclName45 = ''; __arrowBody45 = false; i++; continue; }
+            if (ch === '"') { mode = 'double'; __paramMark44(); __paramPendingFn44 = false; __pendingDeclName45 = ''; __arrowBody45 = false; i++; continue; }
+            if (ch === '`') { mode = 'template'; __paramMark44(); __paramPendingFn44 = false; __pendingDeclName45 = ''; __arrowBody45 = false; i++; continue; }
+            if (ch === '{') { if (tplBrace.length) tplBrace[tplBrace.length - 1]++; const braceKind45 = __braceKindForOpen45(); __braceKind45.push(braceKind45); __bracketDepth45++; __declOpen35('{'); __paramOpen44('{'); __pendingDeclName45 = ''; __arrowBody45 = false; prevSig = '{'; regexAllowed = true; prevIsValue43 = false; i++; continue; }
             if (ch === '}') {
-                if (tplBrace.length && tplBrace[tplBrace.length - 1] === 0) { tplBrace.pop(); __paramClose44('}'); mode = 'template'; i++; continue; }
+                if (tplBrace.length && tplBrace[tplBrace.length - 1] === 0) { tplBrace.pop(); __paramClose44('}'); __pendingDeclName45 = ''; __arrowBody45 = false; mode = 'template'; i++; continue; }
                 if (tplBrace.length) tplBrace[tplBrace.length - 1]--;
                 __declClose35('}');
                 __paramPendingFn44 = false; __paramClose44('}');
-                prevSig = '}'; regexAllowed = false; prevIsValue43 = true; i++; continue;
+                // Round-45 #1: only a block close leaves `/` in regex position.
+                const braceKind45 = __braceKind45.length ? __braceKind45.pop() : 'object';
+                if (__bracketDepth45 > 0) __bracketDepth45--;
+                __pendingDeclName45 = ''; __arrowBody45 = false;
+                prevSig = '}'; regexAllowed = braceKind45 === 'block'; prevIsValue43 = braceKind45 !== 'block'; i++; continue;
             }
             if (isIdStart(cc)) {
                 let j = i + 1;
                 while (j < n && isIdChar(src.charCodeAt(j))) j++;
                 const word = src.slice(i, j);
                 const prevSigBefore44 = prevSig;
+                const prevIsValueBefore45 = prevIsValue43;
                 const after = j < n ? src[j] : '';
                 const isDeclKw35 = word === 'let' || word === 'const' || word === 'var';
                 let bindingSlot35 = false;
@@ -4483,9 +4533,37 @@ globalThis.__WEColor = {
                     fm1.afterColon = false;
                 }
                 __paramIdent44();
-                if (word === 'function' && prevSigBefore44 !== '.') __paramPendingFn44 = true;
+                // Round-45 #3: the name token after a statement-position
+                // function/class keyword (generator `*` intervening is
+                // preserved by the fallthrough) is one declaration unit.
+                // `async` is judged by the context before it.
+                const isFnClassKw45 = (word === 'function' || word === 'class') && prevSigBefore44 !== '.';
+                let wasDeclName45 = false;
+                if (__pendingDeclName45 && !isFnClassKw45) {
+                    wasDeclName45 = true;
+                    if (!(__pendingDeclName45 === 'class' && word === 'extends')) __bumpDecl35();
+                    __pendingDeclName45 = '';
+                } else if (__pendingDeclName45) {
+                    __pendingDeclName45 = '';
+                }
+                if (word === 'async' && !wasDeclName45) {
+                    __asyncCtx45 = prevSigBefore44 !== '.' ? [prevSigBefore44, prevIsValueBefore45, __braceTop45(), __lastColonBlock45] : null;
+                }
+                if (word === 'await') __forAwait45 = prevSigBefore44 === 'for';
+                if (isFnClassKw45) {
+                    if (word === 'function') __paramPendingFn44 = true;
+                    let effSig45 = prevSigBefore44;
+                    let effVal45 = prevIsValueBefore45;
+                    let effBrace45 = __braceTop45();
+                    let effColon45 = __lastColonBlock45;
+                    if (word === 'function' && effSig45 === 'async' && __asyncCtx45) {
+                        effSig45 = __asyncCtx45[0]; effVal45 = __asyncCtx45[1]; effBrace45 = __asyncCtx45[2]; effColon45 = __asyncCtx45[3];
+                    }
+                    if (__isStmtPos45(effSig45, effVal45, effBrace45, effColon45)) __pendingDeclName45 = word;
+                }
                 __paramLastIdentMember44 = prevSigBefore44 === '.';
-                if (word === 'return' || word === 'typeof' || word === 'new' || word === 'delete' || word === 'void' || word === 'in' || word === 'instanceof' || word === 'case' || word === 'await' || word === 'yield' || word === 'else' || word === 'do' || word === 'let' || word === 'const' || word === 'var') { regexAllowed = true; prevIsValue43 = false; }
+                __arrowBody45 = false;
+                if (word === 'return' || word === 'typeof' || word === 'new' || word === 'delete' || word === 'void' || word === 'in' || word === 'instanceof' || word === 'case' || word === 'await' || word === 'yield' || word === 'else' || word === 'do' || word === 'let' || word === 'const' || word === 'var' || (word === 'throw' && prevSigBefore44 !== '.')) { regexAllowed = true; prevIsValue43 = false; }
                 else { regexAllowed = false; prevIsValue43 = true; }
                 prevSig = word;
                 i = j; continue;
@@ -4493,7 +4571,7 @@ globalThis.__WEColor = {
             if (cc >= 48 && cc <= 57) {
                 let j = i + 1;
                 while (j < n && (isIdChar(src.charCodeAt(j)) || src[j] === '.')) j++;
-                __paramMark44(); __paramPendingFn44 = false;
+                __paramMark44(); __paramPendingFn44 = false; __pendingDeclName45 = ''; __arrowBody45 = false;
                 prevSig = '0'; regexAllowed = false; prevIsValue43 = true; i = j; continue;
             }
             if (ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t' || ch === '\v' || ch === '\f' || isUnicodeSep43(cc)) {
@@ -4523,17 +4601,19 @@ globalThis.__WEColor = {
                 }
                 i++; continue;
             }
-            if (ch === '[') { __declOpen35('['); __paramOpen44('['); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
-            if (ch === '(') { __declOpen35('('); __paramOpen44('('); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
-            if (ch === ')' || ch === ']') { __declClose35(ch); __paramPendingFn44 = false; __paramClose44(ch); prevSig = ch; regexAllowed = false; prevIsValue43 = true; i++; continue; }
-            if (ch === ',') { __declComma35(); __paramPendingFn44 = false; __paramComma44(); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
+            if (ch === '[') { __bracketDepth45++; __pendingDeclName45 = ''; __arrowBody45 = false; __declOpen35('['); __paramOpen44('['); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
+            if (ch === '(') { __parenControl45.push(!__paramLastIdentMember44 && (prevSig === 'if' || prevSig === 'for' || prevSig === 'while' || prevSig === 'with' || prevSig === 'catch' || (prevSig === 'await' && __forAwait45))); __bracketDepth45++; __pendingDeclName45 = ''; __arrowBody45 = false; __declOpen35('('); __paramOpen44('('); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
+            if (ch === ')' || ch === ']') { __declClose35(ch); __paramPendingFn44 = false; __paramClose44(ch); __pendingDeclName45 = ''; __arrowBody45 = false; if (__bracketDepth45 > 0) __bracketDepth45--; let isControlParen45 = false; if (ch === ')') isControlParen45 = __parenControl45.length ? __parenControl45.pop() : false; prevSig = ch; regexAllowed = isControlParen45; prevIsValue43 = !isControlParen45; i++; continue; }
+            if (ch === ',') { __declComma35(); __paramPendingFn44 = false; __paramComma44(); __pendingDeclName45 = ''; __arrowBody45 = false; prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
             if (ch === ';') {
                 if (__declStack35.length && !__declStack35[__declStack35.length - 1].brackets.length) __declStack35.pop();
-                __paramPendingFn44 = false; __paramMark44();
+                __paramPendingFn44 = false; __paramMark44(); __pendingDeclName45 = ''; __arrowBody45 = false;
                 prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue;
             }
             if (ch === '=') {
+                __pendingDeclName45 = ''; __arrowBody45 = false;
                 if (src[i + 1] === '>') {
+                    __arrowBody45 = true;
                     // Single-identifier arrow parameter (`x =>`, also
                     // `async x =>`): the `)` case was already charged
                     // by __paramClose44's lookahead, so only an
@@ -4547,7 +4627,17 @@ globalThis.__WEColor = {
                 }
                 prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue;
             }
-            if (ch === ':') { __declColon35(); __paramPendingFn44 = false; __paramColon44(); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
+            if (ch === ':') { let colonBlock45 = false; if (__ternaryDepths45.length && __ternaryDepths45[__ternaryDepths45.length - 1] === __bracketDepth45) { __ternaryDepths45.pop(); colonBlock45 = false; } else if (__braceTop45() !== 'object') colonBlock45 = true; __lastColonBlock45 = colonBlock45; __pendingDeclName45 = ''; __arrowBody45 = false; __declColon35(); __paramPendingFn44 = false; __paramColon44(); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
+            // Round-45 #1: ternary `?` depths classify the matching ':'
+            // (and thus a following `{`); `??`/`?.` are not ternaries.
+            if (ch === '?') {
+                __pendingDeclName45 = ''; __arrowBody45 = false;
+                if (src[i + 1] === '?') { __paramPendingFn44 = false; __paramMark44(); prevSig = '??'; regexAllowed = true; prevIsValue43 = false; i += 2; continue; }
+                if (src[i + 1] === '.' && !(src[i + 2] >= '0' && src[i + 2] <= '9')) { __paramPendingFn44 = false; prevSig = '.'; regexAllowed = true; prevIsValue43 = false; i += 2; continue; }
+                __ternaryDepths45.push(__bracketDepth45);
+                __paramPendingFn44 = false; __paramMark44();
+                prevSig = '?'; regexAllowed = true; prevIsValue43 = false; i++; continue;
+            }
             // Round-43: ++/-- are ONE token here. Postfix position
             // (previous significant token is a value: identifier,
             // literal, `)`, `]`, `}`, or a postfix ++/--) means the
@@ -4562,7 +4652,7 @@ globalThis.__WEColor = {
             // between the operand and ++ do not reset prevIsValue43.
             if ((ch === '+' || ch === '-') && src[i + 1] === ch) {
                 const postfix43 = prevIsValue43;
-                __paramPendingFn44 = false; __paramMark44();
+                __paramPendingFn44 = false; __paramMark44(); __pendingDeclName45 = ''; __arrowBody45 = false;
                 prevSig = ch + ch;
                 regexAllowed = !postfix43;
                 prevIsValue43 = postfix43;
@@ -4573,6 +4663,8 @@ globalThis.__WEColor = {
             // A '.' never marks an element started (so `...[a]` still
             // opens a rest pattern), matching the open handler.
             if (ch !== '*') __paramPendingFn44 = false;
+            if (ch !== '*') __pendingDeclName45 = '';
+            if (!(ch === '>' && src[i - 1] === '=')) __arrowBody45 = false;
             if (ch !== '.') __paramMark44();
             regexAllowed = true;
             prevIsValue43 = false;
@@ -10324,7 +10416,8 @@ impl LogLimiter {
 /// bidi controls (U+202A..U+202E, U+2066..U+2069) are not `Cc`, so
 /// `char::is_control` misses them even though they can spoof line structure
 /// or audience/log text direction when written raw; they are escaped as
-/// `\u{XXXX}` instead of being emitted verbatim.
+/// `\u{XXXX}` instead of being emitted verbatim. Round-45 #4 adds the
+/// remaining directional marks U+061C, U+200E and U+200F.
 pub fn sanitize_log_message(msg: &str) -> String {
     // O(kept output): stop at the cap instead of counting the whole (possibly multi-MB,
     // script-controlled) message first.
@@ -10340,7 +10433,7 @@ pub fn sanitize_log_message(msg: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push(' '),
-            c if matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') => {
+            c if matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{061c}' | '\u{200e}' | '\u{200f}') => {
                 out.push_str(&format!("\\u{{{:04X}}}", c as u32))
             }
             c if c.is_control() => out.push('?'),
@@ -14749,6 +14842,11 @@ export function update(v) { return v; }",
             sanitize_log_message("x\u{202a}y\u{202e}z\u{2066}w\u{2069}"),
             "x\\u{202A}y\\u{202E}z\\u{2066}w\\u{2069}"
         );
+        // Round-45 #4: ALM/LRM/RLM are escaped the same way.
+        assert_eq!(
+            sanitize_log_message("a\u{061c}b\u{200e}c\u{200f}d"),
+            "a\\u{061C}b\\u{200E}c\\u{200F}d"
+        );
     }
 
     #[test]
@@ -15488,11 +15586,14 @@ export function update(v) { return v; }",
         e.register_property_script(
             "spam",
             "L",
-            "export function update(v) { for (let i = 0; i < 500; i++) console.log('line\\nx' + i); return v; }",
+            "export function update(v) { for (let i = 0; i < 500; i++) console.log('line\\nx' + i); return v + 1; }",
             "0",
         )
         .unwrap();
-        step(&e);
+        // Round-45 #5: the flood frame completes (`v + 1` -> "1") and
+        // the slot is not disabled: the next frame still runs (-> "2").
+        assert_eq!(step(&e)["spam"], "1");
+        assert_eq!(step(&e)["spam"], "2");
     }
 
     #[test]
@@ -19944,6 +20045,102 @@ export function update(v) { return v; }",
         )
         .unwrap();
         assert_eq!(step(&e)["ok"], "1");
+    }
+
+    #[test]
+    fn round45_eval_scanner_regex_contexts_catch_and_decl_names() {
+        // Round-45 #1: `/` after `throw`, after a block close and after
+        // a control header is a regex (fake declarators inside it do
+        // not count), while after an object close it is division (real
+        // declarators after it do count). #2: catch destructuring
+        // bindings count as declarators. #3: function/class declaration
+        // names count as declaration units.
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(30));
+        let out1 = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 parts.push(att(() => String(eval('try{throw /let ' + names(1200) + '/}catch(e){e.source.slice(0,3)}'))));
+                 parts.push(att(() => String(eval('function zz45(){} /let ' + names(1200) + '/.source.slice(0,3)'))));
+                 parts.push(att(() => String(eval('if(true){} /let ' + names(1200) + '/.source.slice(0,3)'))));
+                 parts.push(att(() => String(eval('if(true) /let ' + names(1200) + '/.source.slice(0,3); else 0'))));
+                 parts.push(att(() => String(eval('for(let i=0;i<0;) /let ' + names(1200) + '/; 7'))));
+                 parts.push(att(() => String(eval('while(false) /let ' + names(1200) + '/; 7'))));
+                 parts.push(att(() => String(eval('with({}) /let ' + names(1200) + '/.source.slice(0,3)'))));
+                 parts.push(att(() => String(eval('try{throw 9}catch(e){ /let ' + names(1200) + '/.source.slice(0,3) }'))));
+                 parts.push(att(() => String(eval('async function af45(){ for await (const x45 of []) /let ' + names(1200) + '/; return 7 } typeof af45'))));
+                 parts.push(att(() => String(eval('try{}catch({' + names(2000) + '}){1}'))));
+                 parts.push(att(() => String(eval('try{}catch({a:{' + names(1500) + '}}){1}'))));
+                 parts.push(att(() => String(eval('let q45={a:8}/2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let q46=false?{a:8}:{a:4}/2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('try{throw {a:1,b:{c:2}}}catch({a,b:{c}}){a+c}'))));
+                 parts.push(att(() => String(eval('let q48={a:8}/2; String(q48)'))));
+                 return parts.join('|');
+               }"#,
+        );
+        let out2 = run(
+            &e,
+            "r",
+            "L2",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 parts.push(att(() => String(eval(Array.from({ length: 2000 }, (_, i) => 'function a' + i + '(){}').join(' ')))));
+                 parts.push(att(() => String(eval(Array.from({ length: 2000 }, (_, i) => 'function* a' + i + '(){}').join(' ')))));
+                 parts.push(att(() => String(eval(Array.from({ length: 2000 }, (_, i) => 'async function a' + i + '(){}').join(' ')))));
+                 parts.push(att(() => String(eval(Array.from({ length: 2000 }, (_, i) => 'class C' + i + '{}').join(' ')))));
+                 parts.push(att(() => String(eval(Array.from({ length: 2000 }, (_, i) => 'l' + i + ': function a' + i + '(){}').join(' ')))));
+                 parts.push(att(() => String(eval('function foo45(){return 7} foo45()'))));
+                 parts.push(att(() => String(eval('function* gen45(){yield 7} [...gen45()][0]'))));
+                 parts.push(att(() => String(eval('async function h45(){return 7} typeof h45'))));
+                 parts.push(att(() => String(eval('class C45{} typeof C45'))));
+                 parts.push(att(() => String(eval('let f45=function fact45(n){return n<=1?1:n*fact45(n-1)}; f45(5)'))));
+                 parts.push(att(() => String(eval('let r45=0; { function inner45(){return 5} r45=inner45(); } r45'))));
+                 parts.push(att(() => String(eval('let o45={function(){return 3},class(){return 4}}; o45.function()+o45.class()'))));
+                 parts.push(att(() => String(eval('let fs45=[function(){return 1},function(){return 2}]; fs45[1]()'))));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            format!("{out1}|{out2}"),
+            "let|let|let|let|7|7|let|let|function|XRangeError|XRangeError|XRangeError|XRangeError|3|NaN|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|7|7|function|function|120|5|7|2"
+        );
+        // #3 through the registration prescan too.
+        let err = e
+            .register_property_script(
+                "bigfn45",
+                "L",
+                &format!(
+                    "{} export function update(v) {{ return v; }}",
+                    (0..2000)
+                        .map(|i| format!("function f{i}(){{}}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let err = e
+            .register_property_script(
+                "bigclass45",
+                "L",
+                &format!(
+                    "{} export function update(v) {{ return v; }}",
+                    (0..2000)
+                        .map(|i| format!("class C{i}{{}}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
     }
     #[test]
     fn round36_concat_and_to_locale_string_cap_spreadable_and_preserve_legit() {

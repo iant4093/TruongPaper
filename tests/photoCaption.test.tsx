@@ -746,3 +746,88 @@ describe('round-42 #95 PhotosApi canonical merge / tombstone / featured-landed',
     }
   });
 });
+
+describe('round-45 #95 albums Retry legs (PhotosApiView host)', () => {
+  const retryAlbum = { albumSlug: 'retry-album-45', displayName: 'Retry Album45', albumUrl: '', isEnabled: true, coverThumbnailUrl: null, imageCount: 2, addedAt: 1 };
+  const seedHost = () => {
+    const seed = settings();
+    backendSettings = structuredClone(seed) as unknown as Record<string, unknown>;
+    useAppStore.setState({
+      settings: structuredClone(seed),
+      monitors: two,
+      photoStatus: {
+        filterMode: 'all', featuredOnly: false, unusedQueue: [], favoritePhotos: [], currentPhotoByMonitor: {},
+        cachedBytes: 0, maxCacheBytes: 1, historyCount: 0, blacklistCount: 0, isRefilling: false,
+        rateLimitRemaining: 100, offline: false, showingCachedOnly: false,
+      } as never,
+      savedAlbums: [],
+    });
+    useFeedback.setState({ toasts: [], confirm: null });
+  };
+  const retryButton = () => document.querySelector('[data-settle-key="saved-albums-retry"]') as HTMLButtonElement | null;
+
+  it('albums REJECT leg: failed load shows the Retry banner (not stuck Loading…); healed retry merges the albums', async () => {
+    seedHost();
+    let albumsDown = true;
+    invokeMock.mockImplementation((async (cmd: string, args?: { settings?: Record<string, unknown> }) => {
+      if (cmd === 'settings_update') { backendSettings = { ...backendSettings, ...(args?.settings ?? {}) }; return null; }
+      if (cmd === 'settings_get') return structuredClone(backendSettings);
+      if (cmd === 'photo_list_albums') {
+        if (albumsDown) throw new Error('albums backend down45');
+        return [retryAlbum];
+      }
+      return null;
+    }) as never);
+    try {
+      render(<PhotosApiView />);
+      await waitFor(() => expect(screen.getByText(/Your saved albums could not be loaded\./)).toBeTruthy());
+      expect(retryButton()).toBeTruthy();
+      expect(screen.queryByText('Retry Album45')).toBeNull();
+      albumsDown = false;
+      await act(async () => { fireEvent.click(retryButton()!); });
+      await waitFor(() => expect(screen.getByText('Retry Album45')).toBeTruthy());
+      expect(screen.queryByText(/Your saved albums could not be loaded\./)).toBeNull();
+      expect(useAppStore.getState().savedAlbums.some((a) => a.albumSlug === 'retry-album-45')).toBe(true);
+    } finally {
+      invokeMock.mockImplementation((async (cmd: string, args?: { settings?: Record<string, unknown> }) => {
+        if (cmd === 'settings_update') { backendSettings = { ...backendSettings, ...(args?.settings ?? {}) }; return null; }
+        if (cmd === 'settings_get') return structuredClone(backendSettings);
+        if (cmd === 'photo_list_albums') return [];
+        return null;
+      }) as never);
+    }
+  });
+
+  it('albums SYNC-THROW leg: a synchronous invoke throw (bridge down) normalizes into failed+Retry instead of stranding the load; healed retry merges', async () => {
+    seedHost();
+    let syncBoom = true;
+    invokeMock.mockImplementation(((cmd: string, args?: { settings?: Record<string, unknown> }) => {
+      if (cmd === 'photo_list_albums') {
+        if (syncBoom) throw new Error('sync albums boom45');
+        return Promise.resolve([retryAlbum]);
+      }
+      if (cmd === 'settings_update') { backendSettings = { ...backendSettings, ...(args?.settings ?? {}) }; return Promise.resolve(null); }
+      if (cmd === 'settings_get') return Promise.resolve(structuredClone(backendSettings));
+      return Promise.resolve(null);
+    }) as never);
+    try {
+      render(<PhotosApiView />);
+      // Promise-normalized at the effect: failed state + Retry, never an
+      // escaped throw stranding 'unknown'/Loading… forever.
+      await waitFor(() => expect(screen.getByText(/Your saved albums could not be loaded\./)).toBeTruthy());
+      expect(retryButton()).toBeTruthy();
+      syncBoom = false;
+      await act(async () => { fireEvent.click(retryButton()!); });
+      await waitFor(() => expect(screen.getByText('Retry Album45')).toBeTruthy());
+      expect(screen.queryByText(/Your saved albums could not be loaded\./)).toBeNull();
+      expect(useAppStore.getState().savedAlbums.some((a) => a.albumSlug === 'retry-album-45')).toBe(true);
+    } finally {
+      invokeMock.mockImplementation((async (cmd: string, args?: { settings?: Record<string, unknown> }) => {
+        if (cmd === 'settings_update') { backendSettings = { ...backendSettings, ...(args?.settings ?? {}) }; return null; }
+        if (cmd === 'settings_get') return structuredClone(backendSettings);
+        if (cmd === 'photo_list_albums') return [];
+        return null;
+      }) as never);
+    }
+  });
+});

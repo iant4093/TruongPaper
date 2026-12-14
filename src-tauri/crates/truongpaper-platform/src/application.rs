@@ -1620,7 +1620,14 @@ mod imp {
         /// window behind the desktop icons once it appears.
         pub fn spawn(exe_path: &Path, monitor: MonitorRect) -> anyhow::Result<Self> {
             let mut cmd = Command::new(exe_path);
-            cmd.current_dir(exe_path.parent().unwrap_or_else(|| Path::new(".")))
+            // Bare filename (round-45): `parent()` is `Some("")`, and
+            // `current_dir("")` fails the spawn — fall back to "." for
+            // an empty parent exactly like the no-parent case.
+            let cwd = exe_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            cmd.current_dir(cwd)
                 .args(application_launch_args(monitor.width, monitor.height));
             Self::spawn_command(cmd, monitor)
         }

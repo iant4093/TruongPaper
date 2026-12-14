@@ -305,13 +305,36 @@ fn parse_combos(v: &Value) -> HashMap<String, i32> {
     };
     let raw = v.get("combos");
     let unwrapped = get_unwrapped(v, "combos");
+    // Unwrapped preference when every raw key is binding-shaped
+    // (mirrors `parse_constants`): `{"user": 1, "value": {"MASK": 1}}`
+    // parses raw to a spurious numeric `user` combo, which the
+    // raw-first fallback below would return without ever trying the
+    // unwrapped map. A legit combo literally named `value` keeps the
+    // raw spelling because its unwrapped form is a scalar, not a map.
+    let raw_entries = match raw {
+        Some(Value::Object(entries)) => Some(entries),
+        _ => None,
+    };
+    let is_binding_key =
+        |k: &String| matches!(k.trim(), "value" | "user" | "script" | "scriptproperties");
+    let use_unwrapped = raw_entries.is_some_and(|entries| {
+        !entries.is_empty()
+            && entries.iter().all(|(k, _)| is_binding_key(k))
+            && matches!(unwrapped, Some(Value::Object(_)))
+    });
     let mut candidates: Vec<&Vec<(String, Value)>> = Vec::new();
-    if let Some(Value::Object(entries)) = raw {
-        candidates.push(entries);
-    }
-    if let Some(Value::Object(entries)) = unwrapped {
-        if !candidates.iter().any(|c| std::ptr::eq(*c, entries)) {
+    if use_unwrapped {
+        if let Some(Value::Object(entries)) = unwrapped {
             candidates.push(entries);
+        }
+    } else {
+        if let Some(Value::Object(entries)) = raw {
+            candidates.push(entries);
+        }
+        if let Some(Value::Object(entries)) = unwrapped {
+            if !candidates.iter().any(|c| std::ptr::eq(*c, entries)) {
+                candidates.push(entries);
+            }
         }
     }
     let mut out = HashMap::new();
@@ -780,7 +803,22 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
                 _ => {}
             }
             if !tmp.is_empty() {
-                let only_value = sole_value_wrapper && tmp.iter().all(|c| c.name == "value");
+                // Usability guard: a `value`-named condition carrying
+                // an explicit comparison op is a LEGITIMATE condition
+                // on a combo literally named `value`
+                // (`{"value": {"op": "ge", "value": 4}}`), not the
+                // spurious wrapper entry — demoting it promoted the
+                // unwrapped parse, which reads the comparison object
+                // as entries and silently dropped the op (eq instead
+                // of ge). The `never` marker and default-eq forms keep
+                // the demotion (wrapper-around-a-list / scalar forms).
+                let legit_value_with_op = tmp.iter().any(|c| {
+                    c.name == "value"
+                        && matches!(c.op.as_str(), "ge" | "gt" | "le" | "lt" | "ne" | "in")
+                });
+                let only_value = sole_value_wrapper
+                    && tmp.iter().all(|c| c.name == "value")
+                    && !legit_value_with_op;
                 // The unwrapped candidate's `value`-named condition is
                 // LEGITIMATE (an entry literally named `value` in the
                 // inner map/list the wrapper stripped to): when the

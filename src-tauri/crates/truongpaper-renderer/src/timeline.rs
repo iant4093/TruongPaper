@@ -66,8 +66,11 @@ struct PlayState {
     /// or advanced past it: `pause()` then preserves it verbatim
     /// instead of recomputing from the f32 offset seconds.
     frozen_frame_held_exact: bool,
-    /// Accumulated effective seconds while playing.
-    offset: f32,
+    /// Accumulated effective seconds while playing, in f64: the
+    /// f32 field lost precision on every sample's roundtrip (each
+    /// `offset as f64 + delta` was cast back to f32), so a long
+    /// playing timeline drifted off its exact accumulated time.
+    offset: f64,
     /// Last `seconds` argument seen (NaN before the first sample).
     last: f32,
     /// Last frame actually shown by a playing TimeOfDay sample (NaN before
@@ -467,9 +470,9 @@ impl Timeline {
             s.frozen = Some(frozen_secs);
             s.frozen_frame = frozen_frame;
             s.frozen_frame_held_exact = s.frozen_frame.is_some();
-            s.offset = s.frozen.unwrap_or(0.0);
+            s.offset = s.frozen.unwrap_or(0.0) as f64;
         } else {
-            s.frozen = Some(s.offset);
+            s.frozen = Some(s.offset.clamp(0.0, f32::MAX as f64) as f32);
             s.frozen_frame = if s.frozen_frame_held_exact {
                 // Pausing from playing-without-a-sample after
                 // `set_frame`: the stored exact frame is authoritative;
@@ -477,7 +480,7 @@ impl Timeline {
                 // discards it (drift / `None` for large frames).
                 s.frozen_frame
             } else if self.fps.is_finite() && self.fps > 0.0 {
-                exact_frame_index(s.offset as f64 * self.fps as f64, f64::INFINITY)
+                exact_frame_index(s.offset * self.fps as f64, f64::INFINITY)
             } else {
                 None
             };
@@ -554,18 +557,18 @@ impl Timeline {
                 // preserved index, which playing samples may have left
                 // stale (see the non-finite branch above).
                 let exact = if self.fps.is_finite() && self.fps > 0.0 {
-                    exact_frame_index(s.offset as f64 * self.fps as f64, f64::INFINITY)
+                    exact_frame_index(s.offset * self.fps as f64, f64::INFINITY)
                 } else {
                     None
                 };
-                (Some(s.offset), exact)
+                (Some(s.offset.clamp(0.0, f32::MAX as f64) as f32), exact)
             };
         s.frozen = frozen_secs;
         s.frozen_frame = frozen_frame;
         // This setter's exact frame stays authoritative until a
         // playing sample consumes it (see `pause`).
         s.frozen_frame_held_exact = frozen_frame.is_some();
-        s.offset = s.frozen.unwrap_or(0.0);
+        s.offset = s.frozen.unwrap_or(0.0) as f64;
         // Invalidate any stale wall-clock frame from an earlier TimeOfDay
         // sample: a `pause()` after `set_frame` + `play()` with no sample in
         // between must freeze at the set frame, not jump back to the frame
@@ -594,8 +597,8 @@ impl Timeline {
             if seconds.is_finite() {
                 s.last = seconds;
                 if s.playing {
-                    s.offset = seconds.max(0.0);
-                    s.frozen = Some(s.offset);
+                    s.offset = seconds.max(0.0) as f64;
+                    s.frozen = Some(s.offset.clamp(0.0, f32::MAX as f64) as f32);
                 }
             }
             // A non-finite sample holds the frozen frame (the last finite
@@ -615,10 +618,12 @@ impl Timeline {
         if s.last.is_finite() {
             if s.playing {
                 let delta = (seconds - s.last).max(0.0);
-                // Clamp the accumulated clock to the f32 range: a huge `seconds`
-                // delta must not overflow the f32 offset to infinity.
-                s.offset = (s.offset as f64 + delta as f64).clamp(0.0, f32::MAX as f64) as f32;
-                s.frozen = Some(s.offset);
+                // Accumulate in f64 (the field's native precision):
+                // a huge `seconds` delta saturates at the f64 bound
+                // via the clamp instead of overflowing to infinity;
+                // the f32 `frozen` mirror clamps to the f32 range.
+                s.offset = (s.offset + delta as f64).clamp(0.0, f64::MAX);
+                s.frozen = Some(s.offset.clamp(0.0, f32::MAX as f64) as f32);
                 // Playback advanced past the held frame: it is stale. A
                 // zero-delta sample consumed nothing, so the held-exact
                 // frame stays authoritative for this sample.

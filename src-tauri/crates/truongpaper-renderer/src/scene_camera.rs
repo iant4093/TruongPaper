@@ -891,10 +891,11 @@ fn active_camera_inner(
             (out, emax)
         };
         // `A * v` for the eye, whose components carry PER-COMPONENT
-        // pow2 exponents (`true_v[i] = v[i] × 2^v_exp[i]`): the factored
-        // exponent is `emax = max_i(v_exp[i] + a_exp[i])` over nonzero
-        // components, each term divided by its own
-        // `2^(emax - (v_exp[i] + a_exp[i]))` in chunks. A tiny eye
+        // pow2 exponents (`true_v[i] = v[i] × 2^v_exp[i]`): each
+        // output row factors its OWN exponent
+        // `emax_row = max_i(v_exp[i] + a_exp[i])` over that row's
+        // contributing terms, each term divided by its own
+        // `2^(emax_row - (v_exp[i] + a_exp[i]))` in chunks. A tiny eye
         // component therefore keeps its own exponent through the apply
         // (and the origin addition below) instead of being flushed by
         // a shared cumulative-scale division.
@@ -902,22 +903,30 @@ fn active_camera_inner(
                                 a_exp: &[i32; 3],
                                 v: [f64; 3],
                                 v_exp: &[i32; 3]|
-         -> ([f64; 3], i32) {
-            let emax = (0..3)
-                .filter(|&i| v[i] != 0.0)
-                .map(|i| v_exp[i].saturating_add(a_exp[i]))
-                .max()
-                .unwrap_or(0);
+         -> ([f64; 3], [i32; 3]) {
+            // Per-ROW factored exponents (no global emax): a component
+            // whose terms all carry tiny exponents keeps its own
+            // exponent instead of being divided down by a sibling
+            // component's huge exponent into f64 underflow — a later
+            // opposite-huge ancestor can still restore it. Each row's
+            // emax covers only that row's contributing terms.
             let mut out = [0.0f64; 3];
+            let mut out_exp = [0i32; 3];
             for row in 0..3 {
+                let emax = (0..3)
+                    .filter(|&i| v[i] != 0.0 && a_scaled[i][row] != 0.0)
+                    .map(|i| v_exp[i].saturating_add(a_exp[i]))
+                    .max()
+                    .unwrap_or(0);
                 let mut sum = 0.0f64;
                 for i in 0..3 {
                     sum += a_scaled[i][row]
                         * div_pow2_exp(v[i], emax - v_exp[i].saturating_add(a_exp[i]));
                 }
                 out[row] = sum;
+                out_exp[row] = emax;
             }
-            (out, emax)
+            (out, out_exp)
         };
         let attachment_of =
             |idx: usize| -> Vec3 { sane(attachments.get(idx).copied().unwrap_or(Vec3::ZERO)) };
@@ -973,7 +982,7 @@ fn active_camera_inner(
             // origin per component (rotated term is zero), with the
             // per-component exponents reset by the normalization.
             for i in 0..3 {
-                let (m, e) = add_pow2_scaled(rotated[i], rotated_exp, origin_true[i], 0);
+                let (m, e) = add_pow2_scaled(rotated[i], rotated_exp[i], origin_true[i], 0);
                 eye64[i] = m;
                 eye_exp[i] = e;
             }

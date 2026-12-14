@@ -209,6 +209,25 @@ describe('photo album helpers', () => {
       .toBe('https://iantruongphotography.com/album/%F0%9F%98%80');
   });
 
+  it('round-45 #96: reserved-char EXACT encoding asserts — full canonical URL equality for combined reserved, unicode, and unreserved-mark slugs', () => {
+    // Combined reserved set in ONE slug: every reserved char is
+    // percent-encoded exactly once; unreserved marks (! ~ * ' ( )) pass
+    // through encodeURIComponent verbatim. Hardcoded literals (never
+    // derived via encodeURIComponent in the test) so a double-encode or
+    // under-encode mutant fails string equality.
+    expect(safeAlbumUrl({
+      albumSlug: "a?b#c d&e=f+g%h/i\\j:k;l@m,n$o!p~q*r's(t)u",
+      albumUrl: 'not a url',
+    })).toBe("https://iantruongphotography.com/album/a%3Fb%23c%20d%26e%3Df%2Bg%25h%2Fi%5Cj%3Ak%3Bl%40m%2Cn%24o!p~q*r's(t)u");
+    // Unicode slug: UTF-8 percent-encoding per code point.
+    expect(safeAlbumUrl({ albumSlug: 'café-☃-日本', albumUrl: 'not a url' }))
+      .toBe('https://iantruongphotography.com/album/caf%C3%A9-%E2%98%83-%E6%97%A5%E6%9C%AC');
+    // Pure unreserved-mark slug (incl. dots that are not a pure-dot slug):
+    // encodeURIComponent leaves the segment byte-identical.
+    expect(safeAlbumUrl({ albumSlug: "AZaz09-_.!~*'()", albumUrl: 'not a url' }))
+      .toBe("https://iantruongphotography.com/album/AZaz09-_.!~*'()");
+  });
+
   it('does not report a declined confirmation as an error', () => {
     const before = useFeedback.getState().toasts.length;
     toast.error(new CancelledError());

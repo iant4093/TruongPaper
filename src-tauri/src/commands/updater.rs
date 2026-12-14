@@ -225,35 +225,65 @@ fn substitute_updater_endpoint(template: &str, app: &tauri::AppHandle) -> Option
     )
 }
 
-/// Whether `value` is shaped like the updater plugin's `RemoteRelease`
-/// *and* usable by this install: the exact deserialization the plugin
-/// itself performs on a 200 response
-/// (`serde_json::from_value::<RemoteRelease>`), requiring a parseable
-/// `version` (or its `name` alias) plus either a `platforms` map of
-/// `{url, signature}` entries or a dynamic `url` + `signature` pair. A
-/// bare JSON object (a captive portal's or wrong endpoint's health
-/// payload) is not a healthy feed, however valid its JSON is.
-///
-/// The `ok` verdict additionally requires a current-platform entry,
-/// mirroring the plugin's `TargetsNotFound`: a static release whose
-/// `platforms` map holds neither `{os}-{arch}-{installer}` nor
-/// `{os}-{arch}` for this install can never produce an update here,
-/// so the feed is not healthy *for this client* even though it
-/// parses. A dynamic (server-resolved) release carries its url/
-/// signature at top level and applies to every platform.
-fn manifest_is_remote_release(value: &serde_json::Value) -> bool {
+/// Probe verdict for a 200 feed body (see [`manifest_verdict_for`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManifestVerdict {
+    /// A usable `RemoteRelease` for this install (or no update to
+    /// offer): the feed is healthy.
+    Ok,
+    /// A well-shaped static release with no entry for this platform,
+    /// at a version *newer* than the running build: the plugin's
+    /// `TargetsNotFound` case. Distinct from an unparseable manifest —
+    /// the feed itself is fine, it just carries no release here.
+    NoPlatformRelease,
+    /// Not shaped like the plugin's `RemoteRelease` at all (the exact
+    /// deserialization the plugin performs on a 200 fails): a captive
+    /// portal / wrong-endpoint payload, however valid its JSON.
+    Unparseable,
+}
+
+/// Classifies a feed body for `platform_keys` (the plugin's
+/// `{os}-{arch}-{installer}`/`{os}-{arch}` lookup keys for this
+/// install) against `current_version`: a `RemoteRelease`-shaped
+/// static manifest with no platform entry is
+/// [`ManifestVerdict::NoPlatformRelease`] *only* when its version is
+/// newer than the running build — mirroring the plugin, where a
+/// not-an-update release with no entry for the target is quietly "no
+/// update", not an error. A dynamic (server-resolved) release carries
+/// its url/signature at top level and applies to every platform.
+fn manifest_verdict_for(
+    value: &serde_json::Value,
+    platform_keys: &[String],
+    current_version: &str,
+) -> ManifestVerdict {
     let Ok(release) = serde_json::from_value::<tauri_plugin_updater::RemoteRelease>(value.clone())
     else {
-        return false;
+        return ManifestVerdict::Unparseable;
     };
     match &release.data {
-        tauri_plugin_updater::RemoteReleaseInner::Dynamic(_) => true,
+        tauri_plugin_updater::RemoteReleaseInner::Dynamic(_) => ManifestVerdict::Ok,
         tauri_plugin_updater::RemoteReleaseInner::Static { platforms } => {
-            current_platform_target_keys()
-                .iter()
-                .any(|key| platforms.contains_key(key))
+            if platform_keys.iter().any(|key| platforms.contains_key(key)) {
+                return ManifestVerdict::Ok;
+            }
+            // Parse into the release version's own type (inferred from
+            // the comparison and the fallback clone): an unparseable
+            // running version cannot be newer than anything.
+            let current = current_version
+                .parse()
+                .unwrap_or_else(|_| release.version.clone());
+            if release.version > current {
+                ManifestVerdict::NoPlatformRelease
+            } else {
+                ManifestVerdict::Ok
+            }
         }
     }
+}
+
+/// [`manifest_verdict_for`] for this install's actual platform keys.
+fn manifest_verdict(value: &serde_json::Value, current_version: &str) -> ManifestVerdict {
+    manifest_verdict_for(value, &current_platform_target_keys(), current_version)
 }
 
 #[tauri::command]
@@ -348,8 +378,25 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
                 if body_ok && chunk_failure.is_none() && !body.is_empty() {
                     match serde_json::from_slice::<serde_json::Value>(&body) {
                         Ok(value) => {
-                            if value.is_object() && manifest_is_remote_release(&value) {
-                                return "ok".into();
+                            if value.is_object() {
+                                match manifest_verdict(
+                                    &value,
+                                    &app.package_info().version.to_string(),
+                                ) {
+                                    ManifestVerdict::Ok => return "ok".into(),
+                                    ManifestVerdict::NoPlatformRelease => {
+                                        // Well-shaped feed, just no release
+                                        // for this platform: a distinct
+                                        // diagnostic, not "unparseable".
+                                        // Recorded as the first failure; the
+                                        // next endpoint still gets its turn.
+                                        if first_failure.is_none() {
+                                            first_failure =
+                                                Some("no release for this platform".into());
+                                        }
+                                    }
+                                    ManifestVerdict::Unparseable => {}
+                                }
                             }
                             // Valid JSON, wrong shape: record the
                             // diagnostic and let the next endpoint try.
@@ -864,31 +911,38 @@ fn macos_app_bundle_root(exe: &std::path::Path) -> Option<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::manifest_is_remote_release;
+    use super::{manifest_verdict_for, ManifestVerdict};
 
     #[test]
     fn remote_release_shape_requires_version_and_platforms_or_url() {
-        // Static form: version + platforms map with url/signature,
-        // keyed for THIS install's platform (the bare `{os}-{arch}`).
-        let platform_key = super::current_platform_target_keys()
-            .into_iter()
-            .next_back()
-            .unwrap_or_else(|| "darwin-aarch64".to_string());
+        // Platform-independent: fixed lookup keys and an explicit
+        // current version, so the verdicts are identical on every
+        // host platform (including ones with no updater target keys).
+        let keys = vec!["darwin-aarch64".to_string()];
         let mut platforms = serde_json::Map::new();
         platforms.insert(
-            platform_key.clone(),
+            "darwin-aarch64".to_string(),
             serde_json::json!({
                 "url": "https://example.com/app.tar.gz",
                 "signature": "sig"
             }),
         );
-        assert!(manifest_is_remote_release(&serde_json::json!({
-            "version": "1.2.3",
-            "platforms": platforms,
-        })));
-        // A static manifest with no entry for this platform is not a
-        // healthy feed for this client (the plugin's TargetsNotFound).
-        assert!(!manifest_is_remote_release(&serde_json::json!({
+        // Static form with a platform entry: healthy.
+        assert_eq!(
+            manifest_verdict_for(
+                &serde_json::json!({
+                    "version": "1.2.3",
+                    "platforms": platforms,
+                }),
+                &keys,
+                "1.0.0",
+            ),
+            ManifestVerdict::Ok
+        );
+        // Static form with no entry for the platform at a NEWER
+        // version: the distinct platform-missing verdict (the
+        // plugin's TargetsNotFound), not unparseable.
+        let no_platform = serde_json::json!({
             "version": "1.2.3",
             "platforms": {
                 "other-target": {
@@ -896,33 +950,66 @@ mod tests {
                     "signature": "sig"
                 }
             }
-        })));
+        });
+        assert_eq!(
+            manifest_verdict_for(&no_platform, &keys, "1.0.0"),
+            ManifestVerdict::NoPlatformRelease
+        );
+        // The same no-platform manifest at or below the running
+        // version is not an update, so the missing entry does not
+        // matter (the plugin treats it as a quiet no-update).
+        assert_eq!(
+            manifest_verdict_for(&no_platform, &keys, "1.2.3"),
+            ManifestVerdict::Ok
+        );
+        assert_eq!(
+            manifest_verdict_for(&no_platform, &keys, "2.0.0"),
+            ManifestVerdict::Ok
+        );
         // Dynamic form: version + top-level url/signature.
-        assert!(manifest_is_remote_release(&serde_json::json!({
-            "version": "1.2.3",
-            "url": "https://example.com/app.tar.gz",
-            "signature": "sig"
-        })));
+        assert_eq!(
+            manifest_verdict_for(
+                &serde_json::json!({
+                    "version": "1.2.3",
+                    "url": "https://example.com/app.tar.gz",
+                    "signature": "sig"
+                }),
+                &keys,
+                "1.0.0",
+            ),
+            ManifestVerdict::Ok
+        );
         // `name` is the plugin's version alias.
-        assert!(manifest_is_remote_release(&serde_json::json!({
-            "name": "1.2.3",
-            "url": "https://example.com/app.tar.gz",
-            "signature": "sig"
-        })));
+        assert_eq!(
+            manifest_verdict_for(
+                &serde_json::json!({
+                    "name": "1.2.3",
+                    "url": "https://example.com/app.tar.gz",
+                    "signature": "sig"
+                }),
+                &keys,
+                "1.0.0",
+            ),
+            ManifestVerdict::Ok
+        );
         // A bare object, a missing platform/url, an unparseable version,
-        // and non-objects are not healthy feeds.
-        assert!(!manifest_is_remote_release(&serde_json::json!({})));
-        assert!(!manifest_is_remote_release(
-            &serde_json::json!({"version": "1.2.3"})
-        ));
-        assert!(!manifest_is_remote_release(&serde_json::json!({
-            "version": "not-a-version",
-            "url": "https://example.com/app.tar.gz",
-            "signature": "sig"
-        })));
-        assert!(!manifest_is_remote_release(&serde_json::json!([
-            {"version": "1.2.3"}
-        ])));
-        assert!(!manifest_is_remote_release(&serde_json::json!("ok")));
+        // and non-objects are unparseable.
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({"version": "1.2.3"}),
+            serde_json::json!({
+                "version": "not-a-version",
+                "url": "https://example.com/app.tar.gz",
+                "signature": "sig"
+            }),
+            serde_json::json!([{"version": "1.2.3"}]),
+            serde_json::json!("ok"),
+        ] {
+            assert_eq!(
+                manifest_verdict_for(&value, &keys, "1.0.0"),
+                ManifestVerdict::Unparseable,
+                "{value}"
+            );
+        }
     }
 }

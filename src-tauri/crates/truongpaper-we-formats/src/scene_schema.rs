@@ -217,10 +217,15 @@ where
 /// Whether `value` converts to `T` through its authored binding
 /// chain (no fallback): used by `bound_option`, where a nested
 /// binding whose authored default converts must yield `Some`
-/// instead of being dropped to `None`.
+/// instead of being dropped to `None`, and by `unbound`'s plain
+/// path (the `bound_value_or_depth` logic with a `None` fallback:
+/// single-key/binding unwraps before conversion, tolerant-int and
+/// authored-string coercions, then the multi-key `{"value": …}`
+/// failure-unwrap before giving up). No `Default` bound: the
+/// fallback is `None`, never `T::default()`.
 fn authored_convertible<T>(value: &serde_json::Value, depth: usize) -> Option<T>
 where
-    T: DeserializeOwned + Default + Serialize,
+    T: DeserializeOwned + Serialize,
 {
     if depth < 32 {
         if let Some(inner) = binding_authored_value(value) {
@@ -384,18 +389,7 @@ where
                 _ => None,
             }
         }
-        other => match serde_json::from_value::<T>(other.clone()) {
-            Ok(v) if !is_nonfinite_poison(&v, &other) => Some(UserBoundValue::Plain(v)),
-            // Plain-path tolerant fallback (mirroring the bound path's
-            // `bound_value_or`): integer strings / integer-valued floats
-            // (`"2"`, `2.0` for an `i32`/`f32` field) convert through the
-            // tolerant-int form instead of dropping the whole field, and
-            // fractional numeric / bool strings (`"0.5"`, `"false"`,
-            // `"1.0"`) through the authored string coercion.
-            _ => int_float_fallback::<T>(&other)
-                .or_else(|| string_scalar_fallback::<T>(&other))
-                .map(UserBoundValue::Plain),
-        },
+        other => authored_convertible::<T>(&other, 0).map(UserBoundValue::Plain),
     })
 }
 
@@ -1576,16 +1570,15 @@ where
         }
     }
     // One mistyped known field must not abort the whole scene parse: treat it as missing.
-    // Integer strings convert through the tolerant fallback first (an
-    // `f32` mintime/maxtime authored as `"2"` is `Some(2.0)`, not missing):
-    // serde_json refuses a string for a numeric target, so retry through
-    // the integer form the bound paths already accept. Fractional
-    // numeric strings (`"1.5"`) and bool encodings then convert through
-    // the authored string coercion.
-    Ok(serde_json::from_value(v.clone())
-        .ok()
-        .or_else(|| int_float_fallback::<T>(&v))
-        .or_else(|| string_scalar_fallback::<T>(&v)))
+    // Reuse the `bound_value_or_depth` conversion logic with a `None`
+    // fallback (`authored_convertible`): direct conversion first, then
+    // tolerant-int (an `f32` mintime/maxtime authored as `"2"` is
+    // `Some(2.0)`, not missing) and authored-string coercions
+    // (`"1.5"`, bool encodings), then — for a multi-key object that
+    // merely carries a `value` member alongside other keys — the
+    // failure-unwrap of that member, recursively, instead of dropping
+    // the field to `None`.
+    Ok(authored_convertible::<T>(&v, 0))
 }
 
 /// Model dimensions (`width`/`height`): like [`unbound`] (a user-property binding

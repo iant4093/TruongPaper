@@ -312,6 +312,87 @@ describe('node-env storage globals (no jsdom window)', () => {
     expect(s.length).toBe(0);
   });
 
+  it('round-45 #98: preventExtensions/seal/freeze throw TypeError and leave the storage fully functional on BOTH providers', () => {
+    // Native Storage (Node 25+) and jsdom's refuse to be made
+    // non-extensible; the setup.ts stub must match via its
+    // preventExtensions trap. A permissive Proxy stub (default trap
+    // forwards to a plain target) silently ACCEPTS preventExtensions,
+    // after which named writes/descriptors diverge from native.
+    const s = nodeGlobal.sessionStorage as StorageLike & Record<string, unknown>;
+    s.clear();
+    s.setItem('probe', 'v');
+    expect(() => Object.preventExtensions(s)).toThrow(TypeError);
+    expect(() => Object.seal(s)).toThrow(TypeError);
+    expect(() => Object.freeze(s)).toThrow(TypeError);
+    // Nothing changed: still extensible, items intact, every write
+    // path (setItem, named, defineProperty, delete) still works.
+    expect(Object.isExtensible(s)).toBe(true);
+    expect(Object.isSealed(s)).toBe(false);
+    expect(Object.isFrozen(s)).toBe(false);
+    expect(s.getItem('probe')).toBe('v');
+    s.setItem('after', '2');
+    expect(s.getItem('after')).toBe('2');
+    s['named-after'] = '3';
+    expect(s.getItem('named-after')).toBe('3');
+    Object.defineProperty(s, 'def-after', { value: '4', enumerable: true, configurable: true });
+    expect(s.getItem('def-after')).toBe('4');
+    expect(delete (s as unknown as Record<string, unknown>)['probe']).toBe(true);
+    expect(s.getItem('probe')).toBeNull();
+    // A second attempt still throws (no one-time poisoned state).
+    expect(() => Object.preventExtensions(s)).toThrow(TypeError);
+    s.clear();
+    expect(s.length).toBe(0);
+  });
+
+  it('round-45 #98: proto/ctor/instanceof parity — Storage-shaped prototype, illegal constructor, methods on the prototype (BOTH providers)', () => {
+    const s = nodeGlobal.sessionStorage as StorageLike & Record<string, unknown>;
+    const StorageCtor = (globalThis as unknown as { Storage?: new () => unknown }).Storage;
+    expect(typeof StorageCtor).toBe('function');
+    expect(StorageCtor!.name).toBe('Storage');
+    // Instanceof + prototype identity: a plain-object stub (Object.prototype
+    // proto, constructor === Object) fails every one of these.
+    expect(s instanceof (StorageCtor as never)).toBe(true);
+    const proto = Object.getPrototypeOf(s) as Record<string, unknown>;
+    // Boolean identity asserts (not expect(proto).toBe(...)): passing
+    // the native Storage.prototype object itself to the matcher makes
+    // its inspector read the brand-checked `length` getter with the
+    // wrong receiver (Illegal invocation) on Node's native Storage.
+    expect(proto === (StorageCtor as unknown as { prototype: object }).prototype).toBe(true);
+    expect(proto === Object.prototype).toBe(false);
+    expect(s.constructor === StorageCtor).toBe(true);
+    expect(proto.constructor === StorageCtor).toBe(true);
+    // The constructor is illegal to invoke, like the native one.
+    expect(() => new StorageCtor!()).toThrow(/Illegal constructor/);
+    // Methods live on the prototype, never as own instance properties.
+    for (const method of ['getItem', 'setItem', 'removeItem', 'clear', 'key']) {
+      expect(Object.prototype.hasOwnProperty.call(s, method), method).toBe(false);
+      expect(typeof proto[method], method).toBe('function');
+    }
+    expect(Object.getOwnPropertyDescriptor(s, 'getItem')).toBeUndefined();
+    s.clear();
+  });
+
+  it('round-45 #98: key-order tolerant pin — own-key SET equality (not order) for multi-key stub/native parity', () => {
+    // Storage key ORDER is insertion order in the spec'd Map-backed
+    // model, but the pin contract for the stub is the SET of keys:
+    // assert set equality (plus exact length) rather than array order,
+    // so a provider legitimately iterating differently does not
+    // false-fail while a missing/extra key still does.
+    const s = nodeGlobal.sessionStorage as StorageLike & Record<string, unknown>;
+    s.clear();
+    s.setItem('order-b', '2');
+    s.setItem('order-a', '1');
+    s.setItem('order-c', '3');
+    const keys = Object.keys(s);
+    expect(new Set(keys)).toEqual(new Set(['order-b', 'order-a', 'order-c']));
+    expect(keys).toHaveLength(3);
+    expect(new Set(Object.getOwnPropertyNames(s))).toEqual(new Set(['order-b', 'order-a', 'order-c']));
+    // key(i) still walks the same set (values landed intact).
+    expect(new Set([s.key(0), s.key(1), s.key(2)])).toEqual(new Set(['order-a', 'order-b', 'order-c']));
+    s.clear();
+    expect(Object.keys(s)).toEqual([]);
+  });
+
   it('round-43 #98: destructured Storage methods throw Illegal invocation (brand check) on BOTH providers', () => {
     // Native Storage methods require the Storage receiver: a
     // destructured call must throw TypeError, not silently operate on

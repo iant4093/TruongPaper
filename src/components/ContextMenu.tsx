@@ -6,7 +6,7 @@ import { ClipboardPaste, Copy, Pause, Play, Scissors, Settings, SkipForward, Tex
 import { useAppStore } from '../store/useAppStore';
 import { toast } from '../store/feedback';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
-import { endPlaybackNext, isPlaybackNextPending, tryBeginPlaybackNext, usePlaybackNextPending } from './SourceDetails';
+import { capturedDrawnItemId, drawnRoutingSnapshotForMonitor, endPlaybackNext, isPlaybackNextPending, refreshLiveLandedForNext, tryBeginPlaybackNext, usePlaybackNextPending, type DrawnRoutingSnapshot } from './SourceDetails';
 
 export interface ContextMenuItem {
   label: string;
@@ -198,6 +198,14 @@ function insertText(field: Editable, text: string) {
   // menu must never be written through any path below (native setter +
   // synthetic input would corrupt it).
   if (!fieldStillEditable(field)) return;
+  // Writable recheck (readOnly/disabled): the fallbacks below write the
+  // value DIRECTLY (setRangeText / native setter), bypassing the native
+  // editing gates — a field flipped readOnly behind the menu (or by a
+  // focus handler during focusField below) must never be written.
+  const fieldStillWritable = (): boolean => {
+    try { return !field.readOnly && !field.disabled; } catch { return false; }
+  };
+  if (!fieldStillWritable()) return;
   // Native paste respects maxLength; the fallbacks below do not, so
   // truncate like native paste: the inserted text may fill only what the
   // selection replacement leaves of the limit (a whole-value native-setter
@@ -238,6 +246,9 @@ function insertText(field: Editable, text: string) {
   // (hidden/inert) would otherwise let insertText replace the selection
   // of whatever element actually holds focus.
   if (!focusField(field)) return;
+  // Focus handlers fired by focusField may have flipped the field
+  // readOnly/disabled: recheck before any write path.
+  if (!fieldStillWritable()) return;
   let inserted = false;
   try { inserted = document.execCommand('insertText', false, execText); } catch { inserted = false; }
   if (inserted) return;
@@ -246,6 +257,7 @@ function insertText(field: Editable, text: string) {
   // execCommand attempt above may have moved focus (or failed because
   // focus never landed) — neither fallback may write then.
   if (!focusLanded(field)) return;
+  if (!fieldStillWritable()) return;
   // Number/email (and similar) inputs have no usable selection/setRangeText API:
   // reading selectionStart or calling setRangeText throws InvalidStateError
   // (or yields null) there, which used to surface as a spurious "Could not
@@ -281,6 +293,7 @@ function insertText(field: Editable, text: string) {
     // setRangeText failure path (or a focus yank during it) must not
     // convert into a direct value write on an unfocused field.
     if (!focusLanded(field)) return;
+    if (!fieldStillWritable()) return;
     if (descriptor?.set) descriptor.set.call(field, truncated);
     else field.value = truncated;
   }
@@ -515,7 +528,18 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   // the monitors slice + the shared Next-pending registry (PlaybackBar
   // parity) and refresh those items while the menu stays open.
   const liveMonitors = useAppStore((s) => s.monitors);
-  const liveNextPending = usePlaybackNextPending(menu?.wallpaperMonitorId ?? null);
+  // Drawn-keyed pending (PlaybackBar parity): the shared Next claim is
+  // keyed by the DRAWN monitor (strong-evidence span source when
+  // spanning), not the menu's carrier — resolved inside the selector
+  // from live state so a routing flip re-keys the subscription.
+  const menuCarrierMonitorId = menu?.wallpaperMonitorId ?? null;
+  const drawnNextMonitorId = useAppStore((s) => {
+    try {
+      if (!menuCarrierMonitorId) return null;
+      return drawnRoutingSnapshotForMonitor(s, menuCarrierMonitorId).drawnMonitorId ?? menuCarrierMonitorId;
+    } catch { return menuCarrierMonitorId; }
+  });
+  const liveNextPending = usePlaybackNextPending(drawnNextMonitorId);
   // Open-instance counter: the escape-layer effect keys on this identity,
   // NOT the menu object — an in-menu right-click reposition replaces the
   // object and would otherwise pop/re-push the layer, stealing top from a
@@ -588,12 +612,25 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       try { return menuRef.current?.wallpaperMonitorId ?? buildMonitorId; } catch { return buildMonitorId; }
     })();
     if (!liveMonitorId) return;
+    // Routing snapshot at CLAIM time (PlaybackBar/SourceDetails parity):
+    // the shared claim is keyed by the DRAWN monitor (strong-evidence
+    // span source when spanning), not the menu's carrier — keying the
+    // carrier let both this menu and another surface advance the drawn
+    // source. The advance itself still targets the carrier; clearance
+    // below compares only against this captured drawn entry.
+    let routingSnap: DrawnRoutingSnapshot;
+    try {
+      routingSnap = drawnRoutingSnapshotForMonitor(useAppStore.getState(), liveMonitorId);
+    } catch {
+      routingSnap = { drawnMonitorId: liveMonitorId, drawsSpan: false, routingEpoch: `${liveMonitorId}:?`, itemId: null };
+    }
+    const claimMonitorId = routingSnap.drawnMonitorId ?? liveMonitorId;
     // Shared per-monitor Next claim (SourceDetails registry): a Next
     // already in flight from the drawer/PlaybackBar must not be
     // double-advanced by this menu. A claim begun meanwhile toasts
     // instead of silently returning (the menu may already have
     // closed by activation time).
-    const claim = tryBeginPlaybackNext(liveMonitorId);
+    const claim = tryBeginPlaybackNext(claimMonitorId);
     if (claim === null) {
       toast.error(new Error('A wallpaper advance is already in progress for this display.'), 'Next wallpaper');
       return;
@@ -606,22 +643,62 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     let failsafeReleased = false;
     const failsafeTimer = window.setTimeout(() => {
       failsafeReleased = true;
-      endPlaybackNext(liveMonitorId, claim);
+      endPlaybackNext(claimMonitorId, claim);
     }, 8000);
     let nextResult: Promise<void>;
     try {
       nextResult = useAppStore.getState().playbackNext(liveMonitorId);
     } catch (err) {
       window.clearTimeout(failsafeTimer);
-      endPlaybackNext(liveMonitorId, claim);
+      endPlaybackNext(claimMonitorId, claim);
       toast.error(err, 'Could not go to the next one');
       return;
     }
     Promise.resolve(nextResult)
-      .catch((err) => { if (!failsafeReleased) toast.error(err, 'Could not go to the next one'); })
+      .catch(async (err) => {
+        // Landed-verification loop before any toast/release (PlaybackBar
+        // parity): a rejected advance may have LANDED with only its
+        // follow-up report failing — toasting + releasing immediately
+        // would false-error over a working advance. Re-read live state
+        // until a snapshot lands: landed+missing carrier = disconnect
+        // (suppress); landed with a moved DRAWN item identity = the
+        // advance worked (warn only); landed with the same identity is
+        // a real failure (fall through to the toast). Attempts exhausted
+        // without landing also fall through to the error. The failsafe
+        // releasing the claim mid-loop makes this catch stale: return
+        // silently instead of toasting over a newer attempt.
+        if (failsafeReleased) return;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          const landed = await refreshLiveLandedForNext(liveMonitorId);
+          if (failsafeReleased) return;
+          let freshItem: string | null = routingSnap.itemId;
+          let freshMonitorMissing = false;
+          try {
+            const fresh = useAppStore.getState();
+            const freshMonitor = Array.isArray(fresh.monitors)
+              ? fresh.monitors.find((x) => { try { return !!x && x.monitorId === liveMonitorId; } catch { return false; } })
+              : undefined;
+            if (!freshMonitor) {
+              freshMonitorMissing = true;
+            } else {
+              freshItem = capturedDrawnItemId(fresh, routingSnap);
+            }
+          } catch { freshMonitorMissing = false; }
+          if (freshMonitorMissing) {
+            if (landed) return;
+            continue;
+          }
+          if (freshItem !== routingSnap.itemId) {
+            console.warn('Advanced but the next-item report failed', err);
+            return;
+          }
+          if (landed) break;
+        }
+        if (!failsafeReleased) toast.error(err, 'Could not go to the next one');
+      })
       .finally(() => {
         window.clearTimeout(failsafeTimer);
-        endPlaybackNext(liveMonitorId, claim);
+        endPlaybackNext(claimMonitorId, claim);
       });
   }, []);
 
@@ -742,10 +819,16 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     let canNextLive = false;
     try {
       pausedLive = liveMonitors.length > 0 && liveMonitors.every((m) => { try { return !!m?.userPaused; } catch { return false; } });
-      const mon = liveMonitors.find((m) => { try { return !!m && m.monitorId === monitorId; } catch { return false; } });
+      // Drawn-keyed kind/pending (PlaybackBar parity): the drawn entry's
+      // source kind decides rotatability and the drawn monitor's shared
+      // claim decides pending — the carrier's own kind/claim would miss
+      // a span-routed draw (and falsely hit an unrelated carrier claim).
+      const drawnSnap = drawnRoutingSnapshotForMonitor(useAppStore.getState(), monitorId);
+      const drawnId = drawnSnap.drawnMonitorId ?? monitorId;
+      const mon = liveMonitors.find((m) => { try { return !!m && m.monitorId === drawnId; } catch { return false; } });
       let kind: unknown;
       try { kind = mon?.activeSource?.kind; } catch { kind = undefined; }
-      canNextLive = !!mon && (kind === 'photo_api' || kind === 'playlist') && !isPlaybackNextPending(monitorId);
+      canNextLive = !!mon && (kind === 'photo_api' || kind === 'playlist') && !isPlaybackNextPending(drawnId);
     } catch { return; }
     let changed = false;
     let hasWallpaperItem = false;
@@ -863,7 +946,8 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     if (item.label === 'Next wallpaper') {
       try {
         const mid = menuRef.current?.wallpaperMonitorId ?? null;
-        if (mid && isPlaybackNextPending(mid)) {
+        const drawnMid = mid ? (drawnRoutingSnapshotForMonitor(useAppStore.getState(), mid).drawnMonitorId ?? mid) : null;
+        if (drawnMid && isPlaybackNextPending(drawnMid)) {
           toast.error(new Error('A wallpaper advance is already in progress for this display.'), 'Next wallpaper');
           return;
         }
@@ -1002,8 +1086,23 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
           return byPrimary ?? monitorsRaw[0];
         } catch { return undefined; }
       })();
-      const kind = ((): unknown => { try { return monitor?.activeSource?.kind; } catch { return undefined; } })();
       const buildMonitorId = ((): string | null => { try { return monitor?.monitorId ?? null; } catch { return null; } })();
+      // Drawn-keyed kind/pending at build (PlaybackBar parity): resolve
+      // the drawn entry for the build carrier (strong-evidence span
+      // source when spanning) and read ITS source kind + claim key.
+      const drawnBuildId = ((): string | null => {
+        try {
+          if (!buildMonitorId) return null;
+          return drawnRoutingSnapshotForMonitor(s, buildMonitorId).drawnMonitorId ?? buildMonitorId;
+        } catch { return buildMonitorId; }
+      })();
+      const drawnBuildMonitor = ((): ReturnType<typeof useAppStore.getState>['monitors'][number] | undefined => {
+        try {
+          if (!drawnBuildId || !Array.isArray(s.monitors)) return undefined;
+          return s.monitors.find((m) => { try { return !!m && m.monitorId === drawnBuildId; } catch { return false; } });
+        } catch { return undefined; }
+      })();
+      const kind = ((): unknown => { try { return drawnBuildMonitor?.activeSource?.kind; } catch { return undefined; } })();
       const paused = ((): boolean => {
         try {
           const monitorsRaw: unknown = s.monitors;
@@ -1015,7 +1114,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
         // Disabled while a shared Next advance is already in flight for
         // this monitor (another surface owns it): choosing it would
         // silently no-op at the claim instead of advancing.
-        canNext: !!buildMonitorId && (kind === 'photo_api' || kind === 'playlist') && !isPlaybackNextPending(buildMonitorId),
+        canNext: !!buildMonitorId && (kind === 'photo_api' || kind === 'playlist') && !isPlaybackNextPending(drawnBuildId ?? buildMonitorId),
         // Live-monitor runner (see buildNextRun): resolves the monitor
         // from menu state at call time, so a monitor re-derived by the
         // refresh after a null build still advances instead of silently

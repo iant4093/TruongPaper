@@ -51,7 +51,11 @@ const MIN_PHOTO_ACCENT_LEVEL: u32 = 96;
 /// large grey rock. Very dark results are brightened, keeping the hue. `None` for no pixels.
 pub fn photo_accent(width: u32, height: u32, rgba: &[u8]) -> Option<[u8; 3]> {
     let (w, h) = (width as usize, height as usize);
-    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+    // Checked: `w * h * 4` for maximal u32 dimensions overflows even a
+    // 64-bit `usize` (and panics in debug), so an unchecked length gate
+    // could wrap to a small bound and read out of the slice below.
+    let needed = w.checked_mul(h).and_then(|n| n.checked_mul(4))?;
+    if w == 0 || h == 0 || rgba.len() < needed {
         return None;
     }
     // About 64 x 64 samples, whatever the image size.
@@ -850,7 +854,17 @@ mod imp {
             }
         };
         if let ActiveRuntime::Photo { path: Some(path) } = &runtime.active {
-            photo_color_tracked(app, &state, path, None, seq);
+            // Drawn-holds recheck (the photo mirror of the wallpaper
+            // check below): the stable snapshot paired the runtime at
+            // capture time, but a runtime landing between the loop and
+            // here (one that does not bump `PHOTO_SEQ`) must not let
+            // this snapshot's photo drive the accent over whatever the
+            // primary actually draws now.
+            if drawn_entry_holds_photo(&state, &primary.id, path) {
+                photo_color_tracked(app, &state, path, None, seq);
+            } else {
+                supersede_queued_broadcasts_gated(Some(seq));
+            }
             return;
         }
         let photo_seq = seq;

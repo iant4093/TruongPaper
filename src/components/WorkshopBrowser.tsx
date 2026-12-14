@@ -168,6 +168,15 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     }
     void browsePromise.then((page) => {
       if (!cancelled) {
+        // Shape guard: a null page or non-array items is a failed browse,
+        // not an empty result — surface the error+Retry path (and clear
+        // any previous page) instead of storing a page the render map
+        // would throw on.
+        let pageItems: unknown;
+        try { pageItems = page?.items; } catch { pageItems = undefined; }
+        if (!page || !Array.isArray(pageItems)) {
+          setData(null); setError('Unexpected response from Steam Workshop.'); setLoading(false); return;
+        }
         setData(page); setLoading(false);
         setLastGoodTagGroups(page.tagGroups ?? []);
         // Remember the last good pagination (retained across a later
@@ -194,7 +203,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   }, [query, retry]);
 
   useEffect(() => {
-    if (data?.items.length) void loadGuestAvailability(data.items.map((item) => item.workshopId));
+    if (Array.isArray(data?.items) && data.items.length) void loadGuestAvailability(data.items.map((item) => item.workshopId));
   }, [data, loadGuestAvailability]);
 
   // Loading unmounts the result tiles and disables pagination: focus held
@@ -288,7 +297,12 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     // Resubmitting the unchanged search at page 1 is a no-op: don't mint a new
     // query object (which would refetch) when nothing actually changed.
     const next = { ...query, ...partial, page: 1 };
-    if (JSON.stringify(next) === JSON.stringify(query)) return;
+    if (JSON.stringify(next) === JSON.stringify(query)) {
+      // Unchanged-search resubmit of a FAILED page retries that page
+      // instead of no-oping (the error banner's Retry made explicit).
+      if (error) setRetry((n) => n + 1);
+      return;
+    }
     setQuery(next);
   };
   const effectiveTagGroups = data?.tagGroups ?? lastGoodTagGroups;
@@ -434,7 +448,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
       {/^(sign in to steam|steam login required)/i.test(previewError) && <button className="button" onClick={openAuth}>Sign in</button>}</div>}
     <div ref={gridRef} className="wallpaper-grid workshop-browse-grid" aria-busy={loading}
       style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
-      {!loading && !error && data?.items.map((item) => <button key={item.workshopId} type="button" className="workshop-result card" data-workshop-tile={item.workshopId} aria-label={`Preview ${item.title}`} aria-describedby={`workshop-tile-desc-${item.workshopId}`} onClick={() => void preview(item.workshopId)} disabled={!!previewing}>
+      {!loading && !error && Array.isArray(data?.items) && data.items.map((item) => <button key={item.workshopId} type="button" className="workshop-result card" data-workshop-tile={item.workshopId} aria-label={`Preview ${item.title}`} aria-describedby={`workshop-tile-desc-${item.workshopId}`} onClick={() => void preview(item.workshopId)} disabled={!!previewing}>
         <Thumb src={safeWorkshopPreviewUrl(item.previewUrl)} alt={item.title} height={150} lazy />
         {/* The aria-label above would otherwise suppress this metadata for
             assistive tech (a button's name replaces its contents): the
@@ -448,7 +462,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
       </button>)}
       {loading && Array.from({ length: cols * 2 }, (_, i) => <div className="workshop-skeleton card" key={i}><div /><span /></div>)}
     </div>
-    {!loading && !error && data?.items.length === 0 && <div className="workshop-empty">No wallpapers match these filters. Try a different search or clear the filters.</div>}
+    {!loading && !error && Array.isArray(data?.items) && data.items.length === 0 && <div className="workshop-empty">No wallpapers match these filters. Try a different search or clear the filters.</div>}
     {showPager && <div className="workshop-pagination">
       {/* On error the pagination reflects the failed query page (e.g. page 1 after
           a filter change), not the stale last-good data.page. Previous steps back

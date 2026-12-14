@@ -383,7 +383,17 @@ fn startup_fail_with_handle(
     err: impl std::fmt::Display,
 ) {
     tracing::error!("startup failed while {what}: {err}");
-    eprintln!("TruongPaper could not start ({what}): {err}");
+    {
+        // `writeln!` with the result ignored, not `eprintln!`: a failed
+        // stderr write (broken pipe / closed console) panics in
+        // `eprintln!`, and here that panic would strand the failure
+        // before the latch below and the dialog-thread spawn.
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "TruongPaper could not start ({what}): {err}"
+        );
+    }
     // Latched before the dialog thread spawns (and before setup returns
     // `Ok(())` into the event loop): any `ExitRequested` from closing the
     // Studio window in this window is prevented in `run`, so the process
@@ -540,12 +550,13 @@ fn spawn_workshop_watcher(
                 }
             }
             if let Some(state) = app.try_state::<AppState>() {
-                if state.watcher_consumer_cancelled() {
+                let Some(_sync_guard) = state.begin_watcher_consumer_sync() else {
                     break;
-                }
+                };
                 if let Err(err) = commands::steam::sync_library(&app, &state).await {
                     tracing::warn!("workshop watcher sync failed: {err}");
                 }
+                drop(_sync_guard);
             }
             if closed {
                 break;
@@ -1051,7 +1062,16 @@ pub fn run() {
                 }
             }
             tracing::error!("error while building TruongPaper Tauri application: {err}");
-            eprintln!("TruongPaper could not build its application ({err})");
+            {
+                // Ignored-result `writeln!`, not `eprintln!` (see
+                // `startup_fail_with_handle`): a failed stderr write
+                // must not panic ahead of the `exit(1)` below.
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "TruongPaper could not build its application ({err})"
+                );
+            }
             std::process::exit(1);
         });
 

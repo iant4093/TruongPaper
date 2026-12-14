@@ -8,7 +8,7 @@ pub use error::{CoreError, CoreResult};
 pub use models::*;
 pub use repo::*;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -572,10 +572,12 @@ fn sweep_stale_backup_temps(db_path: &Path) {
 /// as the "oldest valid backup" would let the migration overwrite
 /// the very file the snapshot resolves to. Distinctness is canonical
 /// path inequality, plus (where the platform exposes it) differing
-/// device/inode identity, which also catches the hard-link spelling
-/// canonical paths cannot. When either path cannot be canonicalized
-/// or statted, distinctness cannot be disproven and the paths are
-/// treated as distinct (the pre-existing behavior for odd layouts).
+/// file identity (Unix device/inode; Windows volume serial + file
+/// index via `GetFileInformationByHandle`), which also catches the
+/// hard-link spelling canonical paths cannot. When either path cannot
+/// be canonicalized or statted, distinctness cannot be disproven and
+/// the paths are treated as distinct (the pre-existing behavior for
+/// odd layouts).
 fn backup_is_distinct_from_live(backup: &Path, db_path: &Path) -> bool {
     if let (Ok(canon_backup), Ok(canon_db)) = (backup.canonicalize(), db_path.canonicalize()) {
         if canon_backup == canon_db {
@@ -593,7 +595,101 @@ fn backup_is_distinct_from_live(backup: &Path, db_path: &Path) -> bool {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        // Windows has no dev/ino in std metadata, and the canonical
+        // compare above cannot see a hard link: two paths naming one
+        // file on one volume. `GetFileInformationByHandle`'s
+        // (volume serial, file index) pair is the Windows file
+        // identity — equal pairs are the same file however spelled.
+        if let (Some(backup_id), Some(db_id)) = (
+            windows_file_identity(backup),
+            windows_file_identity(db_path),
+        ) {
+            if backup_id == db_id {
+                return false;
+            }
+        }
+    }
     true
+}
+
+/// `(volume serial, file index)` for `path` via
+/// `GetFileInformationByHandle`, or `None` when the file cannot be
+/// opened or inspected (distinctness then just cannot be disproven,
+/// mirroring the `metadata` fallbacks above).
+#[cfg(windows)]
+fn windows_file_identity(path: &Path) -> Option<(u32, u64)> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut std::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut std::ffi::c_void,
+        ) -> *mut std::ffi::c_void;
+        fn GetFileInformationByHandle(
+            h_file: *mut std::ffi::c_void,
+            lp_file_information: *mut u8,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+    }
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path living for
+    // the call; the returned handle is closed on every path below.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle as isize == -1 {
+        return None;
+    }
+    // BY_HANDLE_FILE_INFORMATION (52 bytes): file attributes (0),
+    // three FILETIMEs (4, 12, 20), volume serial (28), file index
+    // high/low (32, 36).
+    let mut info = [0u8; 52];
+    // SAFETY: `info` outlives the call and is sized for the struct.
+    let ok = unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) };
+    // SAFETY: `handle` came from the CreateFileW above, closed once.
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok == 0 {
+        return None;
+    }
+    let word = |offset: usize| {
+        u32::from_le_bytes([
+            info[offset],
+            info[offset + 1],
+            info[offset + 2],
+            info[offset + 3],
+        ])
+    };
+    let volume = word(28);
+    let index = ((u64::from(word(32))) << 32) | u64::from(word(36));
+    Some((volume, index))
 }
 
 /// Snapshot of the pre-migration database, published as `<db>.bak-v<old_version>`.
@@ -766,55 +862,296 @@ fn stamped_schema_tables_exist(conn: &Connection) -> rusqlite::Result<bool> {
 }
 
 /// Every index the stamped schema (version [`SCHEMA_VERSION`]) must contain,
-/// as `(index name, owning table)` — mirroring [`indexes_sql`].
-const EXPECTED_INDEXES: &[(&str, &str)] = &[
-    ("idx_photos_unused_queue", "photos_cache"),
-    ("idx_photos_unused_fifo", "photos_cache"),
-    ("idx_photos_history_filter", "photos_history"),
-    ("idx_photo_deck_order", "photo_deck"),
+/// as `(index name, owning table, index columns in order)` — mirroring
+/// [`indexes_sql`].
+const EXPECTED_INDEXES: &[(&str, &str, &[&str])] = &[
+    (
+        "idx_photos_unused_queue",
+        "photos_cache",
+        &[
+            "file_present",
+            "last_shown_at",
+            "orientation",
+            "featured",
+            "album_slug",
+        ],
+    ),
+    ("idx_photos_unused_fifo", "photos_cache", &["downloaded_at"]),
+    (
+        "idx_photos_history_filter",
+        "photos_history",
+        &["album_slug", "featured", "orientation"],
+    ),
+    (
+        "idx_photo_deck_order",
+        "photo_deck",
+        &["filter_key", "sort_order"],
+    ),
 ];
+
+/// The primary key of every stamped-schema table, as
+/// `(table, PK columns in key order)` — mirroring [`tables_sql`]. A
+/// stamped table whose PK is missing or altered is an identity defect:
+/// the heal path's `ADD COLUMN`/`CREATE TABLE IF NOT EXISTS` cannot
+/// restore a primary key on an existing table, so `migrate` must fail
+/// closed instead of stamping over it.
+const EXPECTED_PRIMARY_KEYS: &[(&str, &[&str])] = &[
+    ("photos_cache", &["id"]),
+    ("photo_deck", &["filter_key", "photo_id"]),
+    ("photo_deck_meta", &["filter_key"]),
+    ("photos_history", &["photo_id"]),
+    ("photos_blacklist", &["photo_id"]),
+    ("saved_albums", &["album_slug"]),
+    ("wallpaper_configs", &["wallpaper_id"]),
+    ("wallpaper_presets", &["preset_id"]),
+    ("playlists", &["playlist_id"]),
+    ("monitor_assignments", &["monitor_id"]),
+    ("settings", &["key"]),
+    ("wallpaper_favorites", &["wallpaper_id"]),
+    ("playlist_positions", &["monitor_id"]),
+];
+
+/// Verdict of the stamped-schema check (see [`stamped_schema_check`]).
+enum SchemaIntact {
+    /// Every table, column (name and type affinity), primary key,
+    /// unique index and named index definition matches the stamp.
+    Intact,
+    /// Something is missing that the heal path can recreate in place
+    /// (a table, a non-PK column via `ADD COLUMN`, a named index).
+    Healable,
+    /// A PK, unique index, column type affinity, or named-index
+    /// definition is missing/wrong on an existing table — shapes the
+    /// heal path cannot repair without rebuilding the table, so
+    /// `migrate` fails closed with this description.
+    IdentityDefect(String),
+}
+
+/// Whether a declared column `type` carries the affinity of the
+/// expected definition's type (`TEXT`/`INTEGER` in
+/// [`EXPECTED_COLUMNS`]): SQLite affinity rules — a declared type
+/// containing `INT` has INTEGER affinity; one containing `CHAR`,
+/// `CLOB` or `TEXT` has TEXT affinity.
+fn type_affinity_matches(declared: &str, definition: &str) -> bool {
+    let expected = definition.split_whitespace().next().unwrap_or_default();
+    let declared = declared.to_ascii_uppercase();
+    if expected.eq_ignore_ascii_case("INTEGER") {
+        declared.contains("INT")
+    } else if expected.eq_ignore_ascii_case("TEXT") {
+        declared.contains("TEXT") || declared.contains("CHAR") || declared.contains("CLOB")
+    } else {
+        true
+    }
+}
+
+/// `(name, declared type, pk position)` for every column of `table`
+/// via `PRAGMA table_xinfo` (`pk` is 0 for non-PK columns, else the
+/// column's 1-based position in the primary key).
+fn table_xinfo(conn: &Connection, table: &str) -> rusqlite::Result<Vec<(String, String, i64)>> {
+    let mut stmt = conn.prepare("SELECT name, type, pk FROM pragma_table_xinfo(?1)")?;
+    let rows = stmt.query_map([table], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    rows.collect()
+}
+
+/// `(name, unique, origin)` for every index on `table` via
+/// `PRAGMA index_list` (`origin` is `c` for CREATE INDEX, `pk`/`u` for
+/// a PK/UNIQUE-constraint autoindex). `table` always comes from the
+/// const expectations above, never user input (the pragma takes no
+/// bound parameter).
+fn index_list(conn: &Connection, table: &str) -> rusqlite::Result<Vec<(String, i64, String)>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA index_list({table})"))?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    rows.collect()
+}
+
+/// The column names of `index` in key order via
+/// `PRAGMA index_xinfo` (expression columns, which have no name, read
+/// as empty and so never match an expected column list). The rowid
+/// pseudo-column row (`cid = -1`, present on rowid-table autoindexes)
+/// is skipped: it is not an indexed column.
+fn index_columns(conn: &Connection, index: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT cid, name FROM pragma_index_xinfo(?1) ORDER BY seqno")?;
+    let rows = stmt.query_map([index], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+        ))
+    })?;
+    let mut columns = Vec::new();
+    for row in rows {
+        let (cid, name) = row?;
+        if cid >= 0 {
+            columns.push(name);
+        }
+    }
+    Ok(columns)
+}
 
 /// Whether a database stamped at [`SCHEMA_VERSION`] actually carries the
 /// full stamped schema: every expected table, every [`EXPECTED_COLUMNS`]
-/// column (via `PRAGMA table_info`), and every expected index (via
-/// `PRAGMA index_list`). The stamp alone used to be trusted after only a
-/// table-presence check, so a v4 database with a dropped column or index
+/// column with the right type affinity, every primary key (via
+/// `PRAGMA table_xinfo`'s `pk` positions *and* its unique `pk`-origin
+/// index in `PRAGMA index_list`), and every expected index with the
+/// right uniqueness, origin and columns (`index_list` + `index_xinfo`).
+/// The stamp alone used to be trusted after only a table-presence
+/// check, so a v4 database with a dropped column or index
 /// (corruption, a partial manual edit) passed `migrate` untouched and
-/// failed later queries instead. A `false` verdict routes `migrate` into
-/// the heal path below (create missing tables, add missing columns,
-/// recreate indexes, re-stamp) instead of erroring or trusting the stamp.
-fn stamped_schema_is_intact(conn: &Connection) -> rusqlite::Result<bool> {
+/// failed later queries instead. Missing tables/columns/indexes route
+/// `migrate` into the heal path below (create missing tables, add
+/// missing columns, recreate indexes, re-stamp); missing/altered
+/// primary keys, unique indexes, column types or index definitions on
+/// existing tables are [`SchemaIntact::IdentityDefect`] — the heal
+/// path cannot restore those in place, so `migrate` fails closed.
+fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
     if !stamped_schema_tables_exist(conn)? {
-        return Ok(false);
+        return Ok(SchemaIntact::Healable);
     }
-    for (table, column, _) in EXPECTED_COLUMNS {
-        // Case-insensitive column-name match (see
-        // `stamped_schema_tables_exist`).
-        let present: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2 COLLATE NOCASE",
-            [table, column],
-            |r| r.get(0),
-        )?;
-        if present == 0 {
-            return Ok(false);
-        }
-    }
-    for (index, table) in EXPECTED_INDEXES {
-        // `PRAGMA index_list` takes a table name, not a bound parameter;
-        // both values come from the const list above, never user input.
-        let mut stmt = conn.prepare(&format!("PRAGMA index_list({table})"))?;
-        let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
-        let mut found = false;
-        for name in names {
-            if name?.eq_ignore_ascii_case(index) {
-                found = true;
+    // Primary keys + their unique autoindexes first: a defect here is
+    // unhealable, and it outranks a merely-missing column (a missing
+    // *PK* column is a defect, not an `ADD COLUMN` heal).
+    for (table, pk_columns) in EXPECTED_PRIMARY_KEYS {
+        let columns = table_xinfo(conn, table)?;
+        for (position, expected) in pk_columns.iter().enumerate() {
+            let position = position as i64 + 1;
+            match columns
+                .iter()
+                .find(|(name, _, _)| name.eq_ignore_ascii_case(expected))
+            {
+                Some((_, _, pk)) if *pk == position => {}
+                Some((name, _, pk)) => {
+                    return Ok(SchemaIntact::IdentityDefect(format!(
+                        "table {table} primary key column {name} is at position {pk}, expected {position}"
+                    )));
+                }
+                None => {
+                    return Ok(SchemaIntact::IdentityDefect(format!(
+                        "table {table} is missing its primary key column {expected}"
+                    )));
+                }
             }
         }
-        if !found {
-            return Ok(false);
+        // Exact PK membership: no column outside the expected key may
+        // carry a `pk` position.
+        for (name, _, pk) in &columns {
+            if *pk > 0
+                && !pk_columns
+                    .iter()
+                    .any(|expected| expected.eq_ignore_ascii_case(name))
+            {
+                return Ok(SchemaIntact::IdentityDefect(format!(
+                    "table {table} column {name} unexpectedly carries primary key position {pk}"
+                )));
+            }
+        }
+        // The PK's unique autoindex: origin `pk`, unique, covering
+        // exactly the expected columns in order.
+        let pk_index = index_list(conn, table)?
+            .into_iter()
+            .find(|(_, _, origin)| origin.eq_ignore_ascii_case("pk"));
+        match pk_index {
+            Some((index_name, unique, _)) if unique == 1 => {
+                let indexed = index_columns(conn, &index_name)?;
+                let expected: Vec<String> = pk_columns.iter().map(|c| c.to_string()).collect();
+                if indexed.len() != expected.len()
+                    || indexed
+                        .iter()
+                        .zip(&expected)
+                        .any(|(actual, expected)| !actual.eq_ignore_ascii_case(expected))
+                {
+                    return Ok(SchemaIntact::IdentityDefect(format!(
+                        "table {table} primary key index {index_name} covers \
+                         [{}], expected [{}]",
+                        indexed.join(", "),
+                        expected.join(", ")
+                    )));
+                }
+            }
+            Some(_) => {
+                return Ok(SchemaIntact::IdentityDefect(format!(
+                    "table {table} primary key index is not unique"
+                )));
+            }
+            None => {
+                return Ok(SchemaIntact::IdentityDefect(format!(
+                    "table {table} has no primary key index"
+                )));
+            }
         }
     }
-    Ok(true)
+    for (table, column, definition) in EXPECTED_COLUMNS {
+        // Case-insensitive column-name match (see
+        // `stamped_schema_tables_exist`), with the declared type's
+        // affinity verified against the expected definition.
+        let declared: Option<String> = conn
+            .query_row(
+                "SELECT type FROM pragma_table_xinfo(?1) WHERE name = ?2 COLLATE NOCASE",
+                [table, column],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match declared {
+            None => return Ok(SchemaIntact::Healable),
+            Some(declared) if !type_affinity_matches(&declared, definition) => {
+                return Ok(SchemaIntact::IdentityDefect(format!(
+                    "table {table} column {column} has type '{declared}', \
+                     expected a {}-affinity type",
+                    definition.split_whitespace().next().unwrap_or_default()
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    for (index, table, expected_columns) in EXPECTED_INDEXES {
+        // `PRAGMA index_list` takes a table name, not a bound parameter;
+        // both values come from the const list above, never user input.
+        let found = index_list(conn, table)?
+            .into_iter()
+            .find(|(name, _, _)| name.eq_ignore_ascii_case(index));
+        match found {
+            None => return Ok(SchemaIntact::Healable),
+            Some((actual_name, unique, origin)) => {
+                if unique != 0 || !origin.eq_ignore_ascii_case("c") {
+                    return Ok(SchemaIntact::IdentityDefect(format!(
+                        "index {index} on {table} has unique={unique} origin='{origin}', \
+                         expected a non-unique CREATE INDEX"
+                    )));
+                }
+                let indexed = index_columns(conn, &actual_name)?;
+                if indexed.len() != expected_columns.len()
+                    || indexed
+                        .iter()
+                        .zip(*expected_columns)
+                        .any(|(actual, expected)| !actual.eq_ignore_ascii_case(expected))
+                {
+                    return Ok(SchemaIntact::IdentityDefect(format!(
+                        "index {index} on {table} covers [{}], expected [{}]",
+                        indexed.join(", "),
+                        expected_columns.join(", ")
+                    )));
+                }
+            }
+        }
+    }
+    Ok(SchemaIntact::Intact)
+}
+
+/// Whether a database stamped at [`SCHEMA_VERSION`] actually carries the
+/// full stamped schema (see [`stamped_schema_check`]): missing or
+/// altered definitions of any kind read as not intact.
+#[allow(dead_code)] // test/diagnostic wrapper; `migrate` uses the detailed check
+fn stamped_schema_is_intact(conn: &Connection) -> rusqlite::Result<bool> {
+    Ok(matches!(stamped_schema_check(conn)?, SchemaIntact::Intact))
 }
 
 fn schema_version_error(message: String) -> rusqlite::Error {
@@ -834,10 +1171,32 @@ pub fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
             "database schema version {version} is newer than this build supports ({SCHEMA_VERSION})"
         )));
     }
-    if version == SCHEMA_VERSION && stamped_schema_is_intact(conn)? {
-        // Stamped current *and* verified: every expected table, column
-        // and index is present, so the stamp can be trusted as-is.
-        return Ok(());
+    if version == SCHEMA_VERSION {
+        match stamped_schema_check(conn)? {
+            SchemaIntact::Intact => {
+                // Stamped current *and* verified: every expected table,
+                // column, primary key and index definition matches, so
+                // the stamp can be trusted as-is.
+                return Ok(());
+            }
+            SchemaIntact::IdentityDefect(defect) => {
+                // Fail closed: a missing/altered primary key, unique
+                // index, column type or index definition on an
+                // existing table cannot be restored by the heal path
+                // below (`ADD COLUMN` cannot add a primary key,
+                // `CREATE TABLE IF NOT EXISTS` cannot fix an existing
+                // table, `CREATE INDEX IF NOT EXISTS` cannot fix a
+                // wrong-definition index), so healing would silently
+                // re-stamp a schema that still is not the stamped one.
+                return Err(schema_version_error(format!(
+                    "database schema is stamped at version {SCHEMA_VERSION} but its \
+                     identity definitions are missing or altered ({defect}); \
+                     refusing to heal in place — restore the database from a \
+                     backup or recreate it"
+                )));
+            }
+            SchemaIntact::Healable => {}
+        }
     }
     // Stamped current but the schema is not intact (missing table/column/
     // index): fall through to the heal path below — the transaction
@@ -1624,6 +1983,72 @@ mod tests {
             .unwrap();
         assert_eq!(n, 1, "dropped index recreated by the heal path");
         assert_eq!(user_version(&conn).unwrap(), SCHEMA_VERSION);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn stamped_db_missing_pk_or_wrong_index_definition_fails_closed() {
+        // Missing primary key on a stamped table: the heal path cannot
+        // restore it in place, so migrate must error (clearly) instead
+        // of re-stamping over it.
+        let path = temp_db_path("stamped-nopk");
+        let mut conn = Connection::open(&path).unwrap();
+        conn.execute_batch(SQLITE_SCHEMA_SQL).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        conn.execute_batch(
+            "DROP TABLE wallpaper_presets;
+             DROP TABLE wallpaper_configs;
+             CREATE TABLE wallpaper_configs (
+                 wallpaper_id TEXT NOT NULL,
+                 workshop_id TEXT,
+                 title TEXT NOT NULL,
+                 wallpaper_type TEXT NOT NULL,
+                 install_dir TEXT NOT NULL,
+                 preview_path TEXT,
+                 bytes INTEGER NOT NULL DEFAULT 0,
+                 audio_reactive INTEGER NOT NULL DEFAULT 0,
+                 user_properties_json TEXT NOT NULL DEFAULT '{}',
+                 adjustments_json TEXT NOT NULL DEFAULT '{}',
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE wallpaper_presets (
+                 preset_id TEXT PRIMARY KEY,
+                 wallpaper_id TEXT NOT NULL,
+                 preset_name TEXT NOT NULL,
+                 user_properties_json TEXT NOT NULL,
+                 adjustments_json TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 FOREIGN KEY (wallpaper_id) REFERENCES wallpaper_configs(wallpaper_id) ON DELETE CASCADE
+             );
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+        assert!(!stamped_schema_is_intact(&conn).unwrap());
+        let err = migrate(&mut conn).unwrap_err();
+        assert!(
+            err.to_string().contains("identity definitions"),
+            "clear fail-closed error: {err}"
+        );
+        drop(conn);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // A named index present but covering the wrong columns is
+        // likewise unhealable (`CREATE INDEX IF NOT EXISTS` cannot fix
+        // it) and must fail closed rather than heal-stamp over it.
+        let path = temp_db_path("stamped-badindex");
+        let mut conn = open_and_initialize_db(&path).unwrap();
+        conn.execute_batch(
+            "DROP INDEX idx_photo_deck_order;
+             CREATE INDEX idx_photo_deck_order ON photo_deck (sort_order);",
+        )
+        .unwrap();
+        assert!(!stamped_schema_is_intact(&conn).unwrap());
+        let err = migrate(&mut conn).unwrap_err();
+        assert!(
+            err.to_string().contains("identity definitions"),
+            "clear fail-closed error: {err}"
+        );
+        drop(conn);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

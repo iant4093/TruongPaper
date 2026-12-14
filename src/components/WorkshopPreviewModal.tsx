@@ -687,8 +687,8 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   })();
   const externalAttemptSource: WorkshopDownloadSource =
     (preview ? startingById.get(preview.workshopId) : undefined)
-    ?? (preview ? storeDownloadSourceFor(preview.workshopId, storeDownloadSources) : null)
     ?? (preview ? lastStartSourceByWorkshop.get(preview.workshopId) : undefined)
+    ?? (preview ? storeDownloadSourceFor(preview.workshopId, storeDownloadSources) : null)
     ?? entrySource
     ?? 'steam';
   const startingForPreview: WorkshopDownloadSource | null = preview
@@ -1083,7 +1083,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
                     </button>
                   )}
                   <button className="button" disabled={!!startingForPreview} onClick={(event) => void startDownload('steam', event.currentTarget)}>
-                    {startingForPreview === 'steam' ? 'Starting download…' : progress?.state === 'error' ? 'Retry with Steam' : 'Download with Steam'}
+                    {startingForPreview === 'steam' ? 'Starting download…' : progress?.state === 'error' && startingForPreview !== 'ggnetwork' ? 'Retry with Steam' : 'Download with Steam'}
                   </button>
                   {startingForPreview && (
                     <button type="button" className="button" disabled={cancelling}

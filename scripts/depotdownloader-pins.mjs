@@ -12,7 +12,7 @@
 // copied into the bundle.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { closeSync, openSync, readSync } from 'node:fs';
 
 export const DEPOTDOWNLOADER_VERSION = '3.4.0';
 
@@ -267,9 +267,39 @@ export function sha256Bytes(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-/** @param {string} path @returns {string} */
+/** Hard cap for a hashed file (mirrors the bundler's download cap):
+ *  a pinned sidecar is far smaller, and an over-cap file is a mismatch,
+ *  never a whole-file memory load. */
+const MAX_HASH_BYTES = 512 * 1024 * 1024;
+
+/**
+ * Streaming SHA-256 of a file: hashes incrementally in fixed-size
+ * chunks instead of reading the whole file into memory (the pinned
+ * executable is tens of MiB), with the total capped mid-stream —
+ * past the cap the hash fails closed with an error instead of
+ * growing memory without bound (a file growing during the read is
+ * counted as it goes, like the bundler's cached-file check).
+ * @param {string} path @returns {string}
+ */
 export function sha256File(path) {
-  return sha256Bytes(readFileSync(path));
+  const hash = createHash('sha256');
+  const fd = openSync(path, 'r');
+  try {
+    const buf = Buffer.alloc(64 * 1024);
+    let total = 0;
+    for (;;) {
+      const bytesRead = readSync(fd, buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > MAX_HASH_BYTES) {
+        throw new Error(`File too large to hash (${total} bytes so far, cap ${MAX_HASH_BYTES}): ${path}`);
+      }
+      hash.update(buf.subarray(0, bytesRead));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest('hex');
 }
 
 /**

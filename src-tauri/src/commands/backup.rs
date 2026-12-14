@@ -465,6 +465,24 @@ fn trim_pending_blob_to_cap(pending: &mut PendingWallpaperCustomizations) -> boo
     }
 }
 
+/// Destination wallpaper spellings keyed by canonical id (trimmed, with
+/// numeric workshop ids zero-stripped — the same convergence
+/// `db::resolve_stored_wallpaper_id` applies): a backup/pending id
+/// keyed by its canonical form finds the stored row even when that
+/// row's own spelling is padded or zero-padded, and the mapped value
+/// is the stored spelling direct writes must use.
+fn existing_wallpaper_spellings(conn: &Connection) -> Result<BTreeMap<String, String>, String> {
+    Ok(db::list_wallpapers(conn)?
+        .into_iter()
+        .map(|row| {
+            (
+                db::wallpaper_id_canonical_key(&row.wallpaper_id),
+                row.wallpaper_id,
+            )
+        })
+        .collect())
+}
+
 /// Reapplies backup customizations deferred by an earlier import for
 /// wallpapers that were not yet in the destination, now that they exist
 /// (the download-missing completion path: the Workshop download commit
@@ -495,10 +513,7 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
     if pending.wallpapers.is_empty() && pending.monitor_sources.is_empty() {
         return Ok((0, Vec::new()));
     }
-    let existing: BTreeSet<String> = db::list_wallpapers(conn)?
-        .into_iter()
-        .map(|r| r.wallpaper_id)
-        .collect();
+    let existing: BTreeMap<String, String> = existing_wallpaper_spellings(conn)?;
     let known_playlists: BTreeSet<String> = db::list_playlists(conn)?
         .into_iter()
         .map(|p| p.playlist_id)
@@ -510,12 +525,19 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
     let sources_before = db::monitor_sources(conn)?;
     let mut applied = 0usize;
     let mut changed = false;
-    let ready_wallpapers: Vec<String> = pending
-        .wallpapers
-        .keys()
-        .filter(|id| existing.contains(*id))
-        .cloned()
-        .collect();
+    // Ready = the pending id resolves to a stored row. Resolution is
+    // the canonical map above — the same winner spelling
+    // `db::resolve_stored_wallpaper_id` returns for the canonical key
+    // (the map is built from the deduped listing winners) — rather
+    // than a per-id resolve call, whose miss scan would re-read every
+    // config id for each not-yet-present pending id. Writes below use
+    // that resolved stored spelling.
+    let mut ready_wallpapers: Vec<(String, String)> = Vec::new();
+    for id in pending.wallpapers.keys() {
+        if let Some(stored_id) = existing.get(&db::wallpaper_id_canonical_key(id)) {
+            ready_wallpapers.push((id.clone(), stored_id.clone()));
+        }
+    }
     // Drop tallies for the cleaning/caps below, mirroring the direct
     // import path: reapply runs the same validation, so an over-cap or
     // oversized deferred entry must warn (once per category) instead
@@ -533,13 +555,13 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
     // record with many wallpapers/sources blow past the import totals.
     let mut applied_presets_total = 0usize;
     let mut dropped_excess_presets_total = 0usize;
-    for id in ready_wallpapers {
+    for (id, stored_id) in ready_wallpapers {
         let Some(entry) = pending.wallpapers.remove(&id) else {
             continue;
         };
         changed = true;
         if entry.favorite {
-            db::set_wallpaper_favorite(conn, &id, true)?;
+            db::set_wallpaper_favorite(conn, &stored_id, true)?;
         }
         if let Some(props) = &entry.properties {
             // Same cleaning/caps as the direct import path.
@@ -562,7 +584,7 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
                     conn.execute(
                         "UPDATE wallpaper_configs SET user_properties_json = ?1, updated_at = ?2
                          WHERE wallpaper_id = ?3",
-                        params![blob, now_ms(), id],
+                        params![blob, now_ms(), stored_id],
                     )
                     .map_err(s)?;
                 } else {
@@ -571,7 +593,7 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
             }
         }
         if let Some(adj) = &entry.adjustments {
-            db::set_adjustments(conn, &id, &adj.sanitized())?;
+            db::set_adjustments(conn, &stored_id, &adj.sanitized())?;
         }
         // Same per-preset validation/caps as the direct import path.
         let mut stored_presets = 0usize;
@@ -630,7 +652,7 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![
                         preset_id,
-                        id,
+                        stored_id,
                         name,
                         props_blob,
                         serde_json::to_string(&p.adjustments.sanitized()).map_err(s)?,
@@ -719,7 +741,9 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
             continue;
         };
         let source_ready = match &entry.source {
-            WallpaperSource::Workshop { wallpaper_id } => existing.contains(wallpaper_id),
+            WallpaperSource::Workshop { wallpaper_id } => {
+                existing.contains_key(&db::wallpaper_id_canonical_key(wallpaper_id))
+            }
             WallpaperSource::Playlist { playlist_id } => known_playlists.contains(playlist_id),
             WallpaperSource::PhotoApi | WallpaperSource::None => true,
         };
@@ -764,8 +788,20 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
             );
             continue;
         }
-        db::set_monitor_source(conn, &monitor_id, &entry.source)?;
-        materialized_sources.push((monitor_id.clone(), entry.source.clone()));
+        // Write the resolved stored spelling (a pending source keyed by
+        // a trimmed/zero-padded id for a legacy padded row persists the
+        // row's own spelling, so later exact lookups find it).
+        let resolved_source = match &entry.source {
+            WallpaperSource::Workshop { wallpaper_id } => existing
+                .get(&db::wallpaper_id_canonical_key(wallpaper_id))
+                .map(|stored_id| WallpaperSource::Workshop {
+                    wallpaper_id: stored_id.clone(),
+                })
+                .unwrap_or_else(|| entry.source.clone()),
+            other => other.clone(),
+        };
+        db::set_monitor_source(conn, &monitor_id, &resolved_source)?;
+        materialized_sources.push((monitor_id.clone(), resolved_source));
         applied += 1;
         applied_sources_total += 1;
     }
@@ -1880,10 +1916,7 @@ pub fn apply_backup(
     conn: &Connection,
     backup: &Backup,
 ) -> Result<(BackupSummary, AppliedSources), String> {
-    let existing: BTreeSet<String> = db::list_wallpapers(conn)?
-        .into_iter()
-        .map(|r| r.wallpaper_id)
-        .collect();
+    let existing: BTreeMap<String, String> = existing_wallpaper_spellings(conn)?;
     let mut summary = BackupSummary::default();
     // Customizations for wallpapers not yet in the destination are deferred
     // (recorded pending below, like photo pending favorites) instead of
@@ -1970,7 +2003,7 @@ pub fn apply_backup(
             if id.is_empty() || !seen.insert(id.to_string()) {
                 continue;
             }
-            if !existing.contains(id) {
+            let Some(stored_id) = existing.get(&db::wallpaper_id_canonical_key(id)) else {
                 // Not yet downloaded: defer the favorite instead of
                 // dropping it (cap counts distinct deferred ids only).
                 // Overlong deferred ids are dropped at staging (tallied
@@ -1999,7 +2032,7 @@ pub fn apply_backup(
                     }
                 }
                 continue;
-            }
+            };
             if summary.favorites >= MAX_IMPORT_FAVORITES {
                 // Over-cap direct-apply entries are skipped, but scanning
                 // CONTINUES: a later not-yet-present wallpaper must still
@@ -2008,7 +2041,7 @@ pub fn apply_backup(
                 favorites_truncated = true;
                 continue;
             }
-            db::set_wallpaper_favorite(conn, id, true)?;
+            db::set_wallpaper_favorite(conn, stored_id, true)?;
             summary.favorites += 1;
         }
         if favorites_truncated {
@@ -2035,7 +2068,7 @@ pub fn apply_backup(
     for (raw_id, props) in &backup.wallpaper_properties {
         // Trimmed at lookup/storage: an untrimmed map key would never match a library row.
         let id = raw_id.trim();
-        if !existing.contains(id) {
+        let Some(stored_id) = existing.get(&db::wallpaper_id_canonical_key(id)) else {
             // Defer raw (cleaning/caps re-run at reapply time); first
             // trimmed entry wins, like the direct path's stored rule.
             if id.is_empty() {
@@ -2069,7 +2102,7 @@ pub fn apply_backup(
                 }
             }
             continue;
-        }
+        };
         // Seen is only recorded once this id is actually stored (below): an
         // entry whose cleaned properties come out empty, or whose blob is
         // oversized, must not mark the id seen — a later whitespace-colliding
@@ -2111,7 +2144,7 @@ pub fn apply_backup(
         conn.execute(
             "UPDATE wallpaper_configs SET user_properties_json = ?1, updated_at = ?2
              WHERE wallpaper_id = ?3",
-            params![blob, now_ms(), id],
+            params![blob, now_ms(), stored_id],
         )
         .map_err(s)?;
         touched.insert(id.to_string());
@@ -2150,7 +2183,7 @@ pub fn apply_backup(
         let mut adjustments_truncated = false;
         for (raw_id, adj) in &backup.wallpaper_adjustments {
             let id = raw_id.trim();
-            if !existing.contains(id) {
+            let Some(stored_id) = existing.get(&db::wallpaper_id_canonical_key(id)) else {
                 if !id.is_empty()
                     && id.chars().count() <= MAX_DEFERRED_ID_CHARS
                     && !deferred_adjustments.contains_key(id)
@@ -2179,7 +2212,7 @@ pub fn apply_backup(
                     deferred_truncated = true;
                 }
                 continue;
-            }
+            };
             if !seen_adjustment_ids.insert(id.to_string()) {
                 continue;
             }
@@ -2190,7 +2223,7 @@ pub fn apply_backup(
                 adjustments_truncated = true;
                 continue;
             }
-            db::set_adjustments(conn, id, &adj.sanitized())?;
+            db::set_adjustments(conn, stored_id, &adj.sanitized())?;
             touched.insert(id.to_string());
             stored_adjustments += 1;
         }
@@ -2225,7 +2258,7 @@ pub fn apply_backup(
     let mut seen_preset_ids: BTreeSet<String> = BTreeSet::new();
     for (raw_id, presets) in &backup.wallpaper_presets {
         let id = raw_id.trim();
-        if !existing.contains(id) {
+        let Some(stored_id) = existing.get(&db::wallpaper_id_canonical_key(id)) else {
             // Defer raw (validation/caps re-run at reapply time); first
             // trimmed entry wins, total deferred presets capped.
             if !id.is_empty() && !deferred_presets.contains_key(id) {
@@ -2274,7 +2307,7 @@ pub fn apply_backup(
                 }
             }
             continue;
-        }
+        };
         for p in presets {
             // Validate before the caps: invalid entries (blank/overlong name,
             // empty/overlong preset id — the backend generates preset ids
@@ -2345,7 +2378,7 @@ pub fn apply_backup(
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![
                         preset_id,
-                        id,
+                        stored_id,
                         name,
                         props_blob,
                         serde_json::to_string(&p.adjustments.sanitized()).map_err(s)?,
@@ -2434,7 +2467,7 @@ pub fn apply_backup(
         // Trim everywhere (mirroring the monitor-key trim below): an untrimmed inner
         // workshop/playlist id would never match a library row/playlist, and storing
         // it verbatim would leave a source no live lookup can resolve.
-        let clean_source = match source {
+        let mut clean_source = match source {
             WallpaperSource::Workshop { wallpaper_id } => WallpaperSource::Workshop {
                 wallpaper_id: wallpaper_id.trim().to_string(),
             },
@@ -2443,9 +2476,24 @@ pub fn apply_backup(
             },
             WallpaperSource::PhotoApi | WallpaperSource::None => source.clone(),
         };
+        // Persist the resolved stored spelling for a workshop source
+        // naming a legacy padded/zero-padded row (canonical lookup).
+        let resolved_workshop_id = match &clean_source {
+            WallpaperSource::Workshop { wallpaper_id } => existing
+                .get(&db::wallpaper_id_canonical_key(wallpaper_id))
+                .cloned(),
+            _ => None,
+        };
+        if let Some(stored_id) = resolved_workshop_id {
+            clean_source = WallpaperSource::Workshop {
+                wallpaper_id: stored_id,
+            };
+        }
         let ok = match &clean_source {
             WallpaperSource::PhotoApi | WallpaperSource::None => true,
-            WallpaperSource::Workshop { wallpaper_id } => existing.contains(wallpaper_id.as_str()),
+            WallpaperSource::Workshop { wallpaper_id } => {
+                existing.contains_key(&db::wallpaper_id_canonical_key(wallpaper_id))
+            }
             WallpaperSource::Playlist { playlist_id } => {
                 known_playlists.contains(playlist_id.as_str())
             }
@@ -2765,7 +2813,7 @@ pub fn apply_backup(
     let mut dropped_missing_ids = 0usize;
     let mut missing_truncated = false;
     for entry in &backup.library_index {
-        if existing.contains(entry.wallpaper_id.trim()) {
+        if existing.contains_key(&db::wallpaper_id_canonical_key(&entry.wallpaper_id)) {
             continue;
         }
         let Some(raw_id) = entry.workshop_id.as_ref() else {
@@ -4478,6 +4526,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("truongpaper-bk-{}", now_ms()));
         let file = backup_database(&conn, &dir).unwrap();
         assert!(file.is_file());
+        // Reopen the snapshot as a database and assert the seeded row
+        // actually landed in it — an existing-but-empty/corrupt file
+        // must not pass as a valid pre-import snapshot.
+        let snapshot = Connection::open(&file).unwrap();
+        let rows = db::list_wallpapers(&snapshot).unwrap();
+        assert_eq!(rows.len(), 1, "snapshot holds the seeded row: {rows:?}");
+        assert_eq!(rows[0].wallpaper_id, "workshop:1");
+        assert_eq!(rows[0].title, "T");
+        drop(snapshot);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -16,19 +16,20 @@ import {
   Trash2,
   Monitor as MonitorIcon,
 } from 'lucide-react';
-import { compareSavedAlbums, currentWallpaperForMonitor, parseCanonicalAlbumSlug, useAppStore } from '../../store/useAppStore';
+import { compareSavedAlbums, currentWallpaperForMonitor, isApplicationWallpaperType, parseCanonicalAlbumSlug, useAppStore } from '../../store/useAppStore';
 import { confirmAction, toast } from '../../store/feedback';
 import { parseImportLink } from '../../lib/importLinks';
 import { ALL_DISPLAYS, captionFor, captionOverrides, captionPatch, followDefaultCaptionPatch, hasOwnCaption } from '../../lib/photoCaption';
 import { FIT_MODE_HINT, FIT_MODE_LABEL, GB, MB, OFFLINE_NOTICE, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, formatBytes, formatOfflinePhotoCount, offlinePhotosForDisplay, photoAlbumTitle, photoPreviewSrc, plural, rustTrim, safeAlbumUrl, sourceKey } from '../../lib/format';
-import type { AppSettings, FitMode, MonitorInfo, PhotoCaptionParts, PhotoItem, PhotoStatus, SavedAlbum } from '../../types/ipc';
+import type { AppSettings, FilterMode, FitMode, MonitorInfo, PhotoCaptionParts, PhotoItem, PhotoStatus, SavedAlbum } from '../../types/ipc';
 import { Badge, SectionTitle, SegmentedControl, Thumb, ToggleRow, ViewHeader, cardGrid } from '../ui';
 import { Dropdown } from '../Dropdown';
 import { ColorPicker, normalizeHex } from '../ColorPicker';
 import { isWindowsPlatform } from '../WindowControls';
-import { PhotoTransitionControls, albumsFeaturedOnlyAtSend, isAlbumsFeaturedWritePending, persistedAlbumsFeaturedOnly, rememberAlbumsFeaturedOnly, storedAlbumsFeaturedOnly, useAlbumsFeaturedWritePending } from '../SourceDetails';
+import { PhotoTransitionControls, albumsFeaturedOnlyAtSend, endPlaybackNext, isAlbumsFeaturedWritePending, persistedAlbumsFeaturedOnly, rememberAlbumsFeaturedOnly, storedAlbumsFeaturedOnly, tryBeginPlaybackNext, useAlbumsFeaturedWritePending, usePlaybackNextPending } from '../SourceDetails';
 import { bumpSavingCount, isBackupImporting } from '../settingsBusy';
-import { isSpanEligibleMonitor, spanSourceMonitor } from './MonitorsView';
+import { canonicalMonitorWallpaperType, isSpanEligibleMonitor, spanSourceMonitor } from './MonitorsView';
+import { drawnPlaybackFor } from '../PlaybackBar';
 
 const MIN_CACHE = 100 * MB;
 const MAX_CACHE = 10 * GB;
@@ -647,7 +648,12 @@ export const PhotosApiView: React.FC = () => {
   }, [albumsRetry]);
 
   // Unknown/legacy enum values fall back to a choice that exists, so pickers never look empty.
-  const mode = PHOTO_POOL_OPTIONS.some(([key]) => key === photoStatus?.filterMode) ? photoStatus!.filterMode : 'all';
+  // While photoStatus is still null the mode is UNKNOWN: use a loading
+  // sentinel (SourceDetails parity) that matches no option, so no segment
+  // poses as selected ('all') before the status lands.
+  const mode: FilterMode = photoStatus === null
+    ? '__loading_photo_status__' as FilterMode
+    : PHOTO_POOL_OPTIONS.some(([key]) => key === photoStatus.filterMode) ? photoStatus.filterMode : 'all';
   const rotationSeconds = settings?.rotationIntervalSeconds ?? 1800;
   const rotationOptions = PHOTO_ROTATION_INTERVALS.some((r) => r.seconds === rotationSeconds)
     ? PHOTO_ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const)
@@ -702,6 +708,16 @@ export const PhotosApiView: React.FC = () => {
   const storageLoading = settings === null || photoStatus === null;
   const activeMonitor = monitors.find((monitor) => monitor.monitorId === selectedMonitorId) ?? monitors[0];
   const activeMonitorId = activeMonitor?.monitorId;
+  // Shared playback-Next claim, keyed by the DRAWN monitor (PlaybackBar
+  // parity via drawnPlaybackFor): a Next in flight from the bar/drawer/menu
+  // for the display this view actually draws disables Next/Show-next here,
+  // and this view's Next takes the same claim so no surface double-advances.
+  const drawnNextMonitorId = ((): string | null => {
+    if (!activeMonitorId) return null;
+    try { return drawnPlaybackFor(useAppStore.getState(), activeMonitorId).monitor?.monitorId ?? activeMonitorId; }
+    catch { return activeMonitorId; }
+  })();
+  const sharedNextPending = usePlaybackNextPending(drawnNextMonitorId);
   // Own-entry reads only: a monitor id like '__proto__'/'constructor'/
   // 'toString' must not resolve through Object.prototype to a non-photo
   // inherited member.
@@ -738,7 +754,7 @@ export const PhotosApiView: React.FC = () => {
     const drawnIsNonPhoto = (m: MonitorInfo): boolean => {
       const item = currentWallpaperForMonitor(m, wallpapers, photoStatus).wallpaper;
       if (!item) return false;
-      if (item.type !== 'photo') return true;
+      if (canonicalMonitorWallpaperType(item.type) !== 'photo') return true;
       // A static-photo library item (workshop/local) drawn by a playlist is
       // still library content on screen, not a photo_api draw: its 'photo'
       // type must not let a retained API assignment pose as current (Hide
@@ -912,6 +928,25 @@ export const PhotosApiView: React.FC = () => {
       pendingActionsRef.current = Math.max(0, pendingActionsRef.current - 1);
       setPendingActions((n) => n - 1);
     }
+  };
+
+  // Next/Show-next through the shared per-monitor claim (see
+  // tryBeginPlaybackNext), keyed by the DRAWN monitor at click time like
+  // PlaybackBar: a claim already held for the drawn display refuses the
+  // click instead of double-advancing with another surface's Next. The
+  // claim releases when the rotate action settles (runPhotoAction toasts
+  // failures), with an 8s failsafe so a hung rotate cannot wedge it.
+  const runSharedNextPhoto = (clickedMonitorId: string | undefined) => {
+    if (!clickedMonitorId) return;
+    let claimMonitorId = clickedMonitorId;
+    try {
+      claimMonitorId = drawnPlaybackFor(useAppStore.getState(), clickedMonitorId).monitor?.monitorId ?? clickedMonitorId;
+    } catch { claimMonitorId = clickedMonitorId; }
+    const claim = tryBeginPlaybackNext(claimMonitorId);
+    if (claim === null) return;
+    const failsafe = window.setTimeout(() => endPlaybackNext(claimMonitorId, claim), 8000);
+    void runPhotoAction(() => rotateNextPhoto(clickedMonitorId))
+      .finally(() => { window.clearTimeout(failsafe); endPlaybackNext(claimMonitorId, claim); });
   };
 
   // Settings writes go through the same backup-import gate as SettingsView:
@@ -1106,7 +1141,8 @@ export const PhotosApiView: React.FC = () => {
       const landedItem = landed
         ? currentWallpaperForMonitor(landed, landedState.wallpapers, landedState.photoStatus).wallpaper
         : undefined;
-      const pinnedNative = !!landedItem && (landedItem.type === 'video' || landedItem.type === 'web' || landedItem.type === 'application');
+      const landedType = landedItem ? canonicalMonitorWallpaperType(landedItem.type) : '';
+      const pinnedNative = !!landedItem && (landedType === 'video' || landedType === 'web' || isApplicationWallpaperType(landedItem.type));
       // Span-eligibility gate (MonitorsView's landed check): only a span-
       // eligible span source's source is what a spanned secondary draws.
       // When the span source is not span-eligible (e.g. pinned to a
@@ -1357,8 +1393,8 @@ export const PhotosApiView: React.FC = () => {
               {photoDims(currentPhoto)} · {formatBytes(currentPhoto.bytes)}
             </div>
             <div className="photo-actions">
-              <button type="button" className="button" disabled={!activeMonitorId || photoActionPending} data-settle-key="next-photo"
-                onClick={() => { settleFocusKeyRef.current = 'next-photo'; void runPhotoAction(() => rotateNextPhoto(activeMonitorId)); }}>
+              <button type="button" className="button" disabled={!activeMonitorId || photoActionPending || sharedNextPending} data-settle-key="next-photo"
+                onClick={() => { settleFocusKeyRef.current = 'next-photo'; runSharedNextPhoto(activeMonitorId); }}>
                 <SkipForward size={14} /> Next photo
               </button>
               <button
@@ -1718,8 +1754,8 @@ export const PhotosApiView: React.FC = () => {
                   type="button"
                   className="button button-primary"
                   data-settle-key="show-next-photo"
-                  disabled={photoActionPending || !activeMonitorId || !onPhotos}
-                  onClick={() => { settleFocusKeyRef.current = 'show-next-photo'; void runPhotoAction(() => rotateNextPhoto(activeMonitorId)); }}
+                  disabled={photoActionPending || !activeMonitorId || !onPhotos || sharedNextPending}
+                  onClick={() => { settleFocusKeyRef.current = 'show-next-photo'; runSharedNextPhoto(activeMonitorId); }}
                 >
                   <SkipForward size={12} /> Show next
                 </button>

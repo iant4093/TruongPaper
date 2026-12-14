@@ -383,6 +383,106 @@ describe('load', () => {
     expect(localStorage.getItem('truongpaper.savedAlbums')).toBeNull();
     expect(localStorage.getItem('truongpaper.presets')).toBeNull();
   });
+
+  it('round-45 #94 (round12): non-array albums round12 leg — resolved non-array soft-fails DISTINCTLY (savedAlbumsLoaded false), prior albums survive, no flag/legacy delete', async () => {
+    const priorAlbums = [{ albumSlug: 'keep-45', displayName: 'Keep 45', albumUrl: '', isEnabled: true, addedAt: 1 } as never];
+    const legacyJson = JSON.stringify([{ albumSlug: 'legacy-45', displayName: 'Legacy 45', albumUrl: '', isEnabled: true, addedAt: 1 }]);
+    localStorage.setItem('truongpaper.savedAlbums', legacyJson);
+    useAppStore.setState({ savedAlbums: priorAlbums, savedAlbumsLoaded: true, albumsLoadFailed: false });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_list_albums') return { not: 'an-array' };
+      return [];
+    });
+    await expect(useAppStore.getState().refreshAll()).resolves.toBeUndefined();
+    const s = useAppStore.getState();
+    expect(s.loaded).toBe(true);
+    expect(s.savedAlbumsLoaded).toBe(false);
+    expect(s.albumsLoadFailed).toBe(true);
+    expect(s.savedAlbums).toEqual(priorAlbums);
+    expect(invokeMock.mock.calls.some((c) => c[0] === 'photo_add_album')).toBe(false);
+    expect(localStorage.getItem('truongpaper.backendListsMigrated')).toBeNull();
+    expect(localStorage.getItem('truongpaper.savedAlbums')).toBe(legacyJson);
+  });
+
+  it('round-45 #94 (round12): truthy migration flag legs — stored 1 and "true" do NOT count as migrated; migration runs and writes boolean true', async () => {
+    for (const flagValue of ['1', '"true"']) {
+      invokeMock.mockClear();
+      localStorage.clear();
+      localStorage.setItem('truongpaper.backendListsMigrated', flagValue);
+      localStorage.setItem('truongpaper.savedAlbums', JSON.stringify([{ albumSlug: 'transient-album', displayName: 'Transient 45', albumUrl: '', isEnabled: true, addedAt: 1 }]));
+      useAppStore.setState({ savedAlbums: [], savedAlbumsLoaded: false, albumsLoadFailed: false });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'photo_list_albums') return [];
+        if (cmd === 'photo_add_album') return {};
+        return [];
+      });
+      await useAppStore.getState().refreshAll();
+      await vi.waitFor(() => expect(localStorage.getItem('truongpaper.backendListsMigrated')).toBe('true'));
+      expect(invokeMock.mock.calls.filter((c) => c[0] === 'photo_add_album').map((c) => (c[1] as { urlOrSlug: string }).urlOrSlug), flagValue)
+        .toEqual(['transient-album']);
+      expect(localStorage.getItem('truongpaper.savedAlbums'), flagValue).toBeNull();
+    }
+  });
+
+  it('round-45 #94 (round12): light-load persist/emit + empty-null legs — known-removed repair persists+emits; unknown/null and empty-list landings persist/emit nothing', async () => {
+    const { emit } = await import('@tauri-apps/api/event');
+    const emitMock = vi.mocked(emit);
+    const monitors = [
+      { monitorId: 'M-first', name: 'First Monitor', userPaused: false },
+      { monitorId: 'M-second', name: 'Second Monitor', userPaused: false },
+    ];
+    const lightImpl = (monitorsList: unknown) => async (cmd: string) => {
+      if (cmd === 'photo_get_status') return { filterMode: 'all', cachedBytes: 1 };
+      if (cmd === 'monitors_list') return monitorsList;
+      if (cmd === 'library_list_wallpapers') return [];
+      if (cmd === 'settings_get') return { fpsCap: 60 };
+      return {};
+    };
+    // Known-but-removed: repair PERSISTS (localStorage) and EMITS.
+    invokeMock.mockImplementation(lightImpl(monitors));
+    emitMock.mockClear();
+    localStorage.setItem('truongpaper.selectedMonitor', JSON.stringify('M-gone'));
+    useAppStore.setState({
+      selectedMonitorId: 'M-gone',
+      monitors: [{ monitorId: 'M-gone', name: 'Gone', userPaused: false }] as never,
+    });
+    await useAppStore.getState().refreshAll({ light: true });
+    expect(useAppStore.getState().selectedMonitorId).toBe('M-first');
+    expect(JSON.parse(localStorage.getItem('truongpaper.selectedMonitor')!)).toBe('M-first');
+    expect(emitMock.mock.calls.filter(([e]) => e === 'ui://selected-monitor'))
+      .toEqual([['ui://selected-monitor', expect.objectContaining({ monitorId: 'M-first', seq: expect.any(Number) })]]);
+    // Unknown selection (never known): local repair only — NO persist,
+    // NO emit (the backend migrated selection must not be overwritten).
+    invokeMock.mockImplementation(lightImpl(monitors));
+    emitMock.mockClear();
+    localStorage.setItem('truongpaper.selectedMonitor', JSON.stringify('M-gone'));
+    useAppStore.setState({ selectedMonitorId: 'M-gone', monitors: [] });
+    await useAppStore.getState().refreshAll({ light: true });
+    expect(useAppStore.getState().selectedMonitorId).toBe('M-first');
+    expect(JSON.parse(localStorage.getItem('truongpaper.selectedMonitor')!)).toBe('M-gone');
+    expect(emitMock.mock.calls.filter(([e]) => e === 'ui://selected-monitor')).toEqual([]);
+    // Null selection: seeded to first locally, still no persist/emit.
+    emitMock.mockClear();
+    useAppStore.setState({ selectedMonitorId: null, monitors: [] });
+    await useAppStore.getState().refreshAll({ light: true });
+    expect(useAppStore.getState().selectedMonitorId).toBe('M-first');
+    expect(JSON.parse(localStorage.getItem('truongpaper.selectedMonitor')!)).toBe('M-gone');
+    expect(emitMock.mock.calls.filter(([e]) => e === 'ui://selected-monitor')).toEqual([]);
+    // Empty-null: an empty monitor list lands selection null (known id
+    // removed into nothing) with no persist/emit.
+    invokeMock.mockImplementation(lightImpl([]));
+    emitMock.mockClear();
+    useAppStore.setState({
+      selectedMonitorId: 'M-known',
+      monitors: [{ monitorId: 'M-known', name: 'Known', userPaused: false }] as never,
+    });
+    await useAppStore.getState().refreshAll({ light: true });
+    expect(useAppStore.getState().monitors).toEqual([]);
+    expect(useAppStore.getState().selectedMonitorId).toBeNull();
+    expect(useAppStore.getState().loaded).toBe(true);
+    expect(JSON.parse(localStorage.getItem('truongpaper.selectedMonitor')!)).toBe('M-gone');
+    expect(emitMock.mock.calls.filter(([e]) => e === 'ui://selected-monitor')).toEqual([]);
+  });
 });
 
 describe('VirtualGrid first render', () => {

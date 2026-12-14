@@ -903,6 +903,16 @@ impl SteamSession {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
         }
+        // Aborted runs hand their tree-kill to a detached tracker (the task
+        // finished already); drain those kills here so no DepotDownloader
+        // child outlives the quiesce (it could still hold the sidecar binary
+        // on Windows or write staging after cleanup). Bounded: the tracker
+        // itself caps at its kill deadlines.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            truongpaper_steam::await_pending_kills_pub(),
+        )
+        .await;
     }
 }
 
@@ -2498,9 +2508,14 @@ fn upsert_synced(
     // Canonicalized comparison (verbatim tombstones must still match the row paths).
     for w in found {
         // A folder whose removal is in flight is never resurrected here,
-        // even if its tombstone was already cleared by the removal.
+        // even if its tombstone was already cleared by the removal; nor
+        // is a folder mid-import upserted over the import's own commit
+        // (the post-upsert recheck below already protects its row from
+        // the missing-file delete — the pre-upsert check keeps this
+        // sync from overwriting/refreshing that row first).
         if !crate::commands::library::tombstone_covers(&pending, &w.install_dir)
             && !crate::commands::library::wallpaper_deleting_contains(&w.install_dir)
+            && !crate::commands::library::wallpaper_importing_contains(&w.install_dir)
         {
             db::upsert_discovered(conn, w)?;
             upserted.push((w.wallpaper_id.clone(), w.install_dir.clone()));
@@ -2509,6 +2524,7 @@ fn upsert_synced(
     for w in local {
         if !crate::commands::library::tombstone_covers(&pending, &w.install_dir)
             && !crate::commands::library::wallpaper_deleting_contains(&w.install_dir)
+            && !crate::commands::library::wallpaper_importing_contains(&w.install_dir)
         {
             crate::commands::library::upsert_local(conn, w)?;
             upserted.push((w.wallpaper_id.clone(), w.install_dir.clone()));
@@ -3639,7 +3655,29 @@ async fn save_signed_in_account(
         // `account_write_lock` without bumping the generation) — its token would
         // otherwise survive the switch we are about to write over it.
         loop {
-            let Some(previous) = state.steam.account().filter(|previous| {
+            // Previous discovery: the account file first, then — when
+            // `account()` reports none — a raw vault read. `account()`
+            // returns `None` without consulting the vault once the
+            // legacy migration is marked checked (the account file is
+            // empty/absent), yet the vault can still hold the previous
+            // account's name (e.g. its clear failed at sign-out): its
+            // DepotDownloader token must be forgotten by that name
+            // before the switch overwrites the account file, exactly
+            // like the logout path's vault discovery. A vault read
+            // error discovers nothing here (the final vault clear
+            // below still runs and logs its own failure).
+            let discovered_previous =
+                state
+                    .steam
+                    .account()
+                    .or_else(|| match VAULT.get(SECRET_STEAM_USERNAME) {
+                        Ok(Some(raw_name)) => {
+                            let name = raw_name.trim().to_string();
+                            (!name.is_empty()).then_some(name)
+                        }
+                        _ => None,
+                    });
+            let Some(previous) = discovered_previous.filter(|previous| {
                 !previous.eq_ignore_ascii_case(account)
                     && !forgotten_previous
                         .iter()

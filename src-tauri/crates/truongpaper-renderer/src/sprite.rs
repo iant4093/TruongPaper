@@ -140,12 +140,27 @@ impl SpriteSheet {
                     }
                     outside
                 };
-                let (origin, u_axis, v_axis) =
-                    if wholly_outside || (u_axis_raw == Vec2::ZERO && v_axis_raw == Vec2::ZERO) {
-                        (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO)
-                    } else {
-                        (origin, u_axis, v_axis)
-                    };
+                // Any zero axis — or same-direction collinear axes —
+                // collapses the frame to a point: the old both-zero
+                // test left a single-axis (line-degenerate) rect
+                // mapping the whole quad onto a one-texel streak along
+                // the edge. The cross/dot products run in f64 like the
+                // SAT test. Antiparallel axes keep the clamp-fold
+                // handling above (the skewed-frame case): their folds
+                // still land every corner inside the texture.
+                let degenerate = u_axis_raw == Vec2::ZERO
+                    || v_axis_raw == Vec2::ZERO
+                    || ((u_axis_raw.x as f64 * v_axis_raw.y as f64
+                        - u_axis_raw.y as f64 * v_axis_raw.x as f64)
+                        == 0.0
+                        && (u_axis_raw.x as f64 * v_axis_raw.x as f64
+                            + u_axis_raw.y as f64 * v_axis_raw.y as f64)
+                            > 0.0);
+                let (origin, u_axis, v_axis) = if wholly_outside || degenerate {
+                    (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO)
+                } else {
+                    (origin, u_axis, v_axis)
+                };
                 SpriteFrame {
                     origin,
                     u_axis,

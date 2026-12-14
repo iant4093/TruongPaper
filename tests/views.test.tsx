@@ -945,11 +945,24 @@ describe('Main studio window', () => {
         }>('photo_get_status');
         expect(restoredStatus.currentPhotoByMonitor['DISPLAY-1']?.id).toBe(beforePhoto.id);
         expect(restoredStatus.favoritePhotos.some((p) => p.id === beforePhoto.id)).toBe(wasFavorite);
+        // Round-45 #92: DISPLAY-2 favorite-flag verify (both branches) —
+        // the restore above re-settles beforeDisplay2's flag in every
+        // branch, so the backend flag must read display2WasFavorite
+        // again, not merely the photo/source.
+        if (beforeDisplay2) {
+          expect(restoredStatus.favoritePhotos.some((p) => p.id === beforeDisplay2.id)).toBe(display2WasFavorite);
+        }
         if (display2SourceBeforeCopy?.kind === 'photo_api') {
           expect(restoredStatus.currentPhotoByMonitor['DISPLAY-2']?.id).toBe(beforeDisplay2?.id);
         } else if (display2SourceBeforeCopy) {
           const restoredMonitors = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
           expect(restoredMonitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource).toEqual(display2SourceBeforeCopy);
+          // Falsy-photo branch: DISPLAY-2 originally showed NO photo
+          // (workshop/none source) — restoring that source must leave
+          // no current photo behind from the seeded photo_api leg.
+          if (!beforeDisplay2) {
+            expect(restoredStatus.currentPhotoByMonitor['DISPLAY-2']?.id).toBeUndefined();
+          }
         }
       });
     }
@@ -1126,9 +1139,22 @@ describe('Main studio window', () => {
       if (display2SourceBeforeCopy?.kind === 'photo_api' && beforeDisplay2) {
         expect(restoredStatus.currentPhotoByMonitor['DISPLAY-2']?.id).toBe(beforeDisplay2.id);
       }
+      // Round-45 #92: DISPLAY-2 favorite-flag verify + falsy branches —
+      // the flag restore above runs in every branch when a photo
+      // existed; the falsy-photo branch must leave no current photo
+      // (only the restored source), and the falsy-source branch must
+      // at least leave DISPLAY-2 present on its seeded source kind.
+      if (beforeDisplay2) {
+        expect(restoredStatus.favoritePhotos.some((f) => f.id === beforeDisplay2.id)).toBe(display2WasFavorite);
+      }
       const restoredMonitors = await invoke<Array<{ monitorId: string; activeSource: { kind: string; playlistId?: string } }>>('monitors_list');
       if (display2SourceBeforeCopy && display2SourceBeforeCopy.kind !== 'photo_api') {
         expect(restoredMonitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource).toEqual(display2SourceBeforeCopy);
+        if (!beforeDisplay2) {
+          expect(restoredStatus.currentPhotoByMonitor['DISPLAY-2']?.id).toBeUndefined();
+        }
+      } else if (display2SourceBeforeCopy?.kind === 'photo_api' && !beforeDisplay2) {
+        expect(restoredMonitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource.kind).toBe('photo_api');
       }
     }
   });
@@ -1197,6 +1223,11 @@ describe('Tray popover', () => {
       expect(screen.getByRole('button', { name: /Favorite/ }).textContent).toBe(otherFavLabel);
     } finally {
       await restoreFavoriteByBackend();
+      // Round-45 #92: tray-favorite finally BACKEND assert — the restore
+      // above is best-effort (swallows its own errors), so pin the
+      // backend flag directly after it: a swallowed restore failure
+      // must fail loudly here instead of leaking the flipped flag.
+      expect(await backendFavoriteFlag()).toBe(trayPhoto.isFavorite);
     }
   });
 
@@ -1242,6 +1273,165 @@ describe('Tray popover', () => {
         const restored = await invoke<{ currentPhotoByMonitor: Record<string, { id: string } | null> }>('photo_get_status');
         expect(restored.currentPhotoByMonitor['DISPLAY-1']?.id).toBe(beforePhoto.id);
       });
+    }
+  });
+
+  it('round-45 #92: Tray Next DISPLAY-2 (photo_api seeded) — pinned per-monitor tuple + busy-engaged legs', async () => {
+    const tray = await act(async () => render(<TrayApp />));
+    const trayUi = within(tray.container);
+    await trayUi.findByRole('button', { name: 'Next photo' });
+    const display2SourceBefore = useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource;
+    const display2SourceBeforeCopy = display2SourceBefore ? { ...display2SourceBefore } : undefined;
+    const beforeDisplay2AtStart = useAppStore.getState().photoStatus?.currentPhotoByMonitor['DISPLAY-2'] ?? null;
+    const display2WasFavoriteAtStart = beforeDisplay2AtStart
+      ? (useAppStore.getState().photoStatus!.favoritePhotos ?? []).some((f) => f.id === beforeDisplay2AtStart.id)
+      : false;
+    const realNext = useAppStore.getState().playbackNext;
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+    const nextSpy = vi.fn(async (monitorId: string) => { await gate; return realNext(monitorId); });
+    let seededDisplay2Id = '';
+    try {
+      // Seed DISPLAY-2 as photo_api in the BACKEND (like the rotate
+      // legs above): a local-only seed would leave the backend target
+      // on its workshop source and the advance below would refuse.
+      await act(async () => { useAppStore.setState({ playbackNext: nextSpy }); });
+      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-2', { kind: 'photo_api' }); });
+      await vi.waitFor(async () => {
+        const backendMonitors = await invoke<Array<{ monitorId: string; activeSource: { kind: string } }>>('monitors_list');
+        expect(backendMonitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource.kind).toBe('photo_api');
+        expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-2']).toBeTruthy();
+      });
+      seededDisplay2Id = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-2']!.id;
+      expect(seededDisplay2Id).toBeTruthy();
+      // Drive the tray Display combobox to Monitor 2 (UI-real switch).
+      const combo = trayUi.getByRole('combobox', { name: 'Display' });
+      fireEvent.click(combo);
+      await act(async () => { fireEvent.click(await screen.findByRole('option', { name: /Monitor 2/ })); });
+      await vi.waitFor(() => expect(useAppStore.getState().selectedMonitorId).toBe('DISPLAY-2'));
+      await trayUi.findByRole('button', { name: 'Next photo' });
+      const loadingBtn = () => [...tray.container.querySelectorAll('button')]
+        .find((b) => b.textContent?.includes('Loading')) as HTMLButtonElement | undefined;
+      // Click Next: the wrapper is gated, so the busy mark engages and
+      // STAYS (pinned tuple) — a settle-clearing mutant re-enables here.
+      await act(async () => { fireEvent.click(trayUi.getByRole('button', { name: 'Next photo' })); });
+      await vi.waitFor(() => expect(nextSpy).toHaveBeenCalledTimes(1));
+      expect(nextSpy).toHaveBeenCalledWith('DISPLAY-2');
+      await vi.waitFor(() => expect(loadingBtn()?.disabled).toBe(true));
+      // Second click while busy-engaged: no second advance.
+      await act(async () => { fireEvent.click(loadingBtn()!); });
+      expect(nextSpy).toHaveBeenCalledTimes(1);
+      // A DISPLAY-1-only tuple change (local landing) must NOT clear
+      // DISPLAY-2's pinned busy mark.
+      await act(async () => {
+        useAppStore.setState((s) => ({
+          photoStatus: s.photoStatus ? {
+            ...s.photoStatus,
+            currentPhotoByMonitor: {
+              ...s.photoStatus.currentPhotoByMonitor,
+              'DISPLAY-1': { ...s.photoStatus.currentPhotoByMonitor['DISPLAY-1']!, id: 'local-only-d1-45' },
+            },
+          } : s.photoStatus,
+        }));
+      });
+      await act(async () => {});
+      expect(loadingBtn()?.disabled).toBe(true);
+      expect(nextSpy).toHaveBeenCalledTimes(1);
+      // Release: the real advance lands backend-side for DISPLAY-2 and
+      // the tuple change clears the busy mark.
+      await act(async () => { releaseGate(); });
+      await vi.waitFor(() => {
+        const moved = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-2'];
+        expect(moved).toBeTruthy();
+        expect(moved!.id).not.toBe(seededDisplay2Id);
+      });
+      const backendStatus = await invoke<{ currentPhotoByMonitor: Record<string, { id: string } | null> }>('photo_get_status');
+      expect(backendStatus.currentPhotoByMonitor['DISPLAY-2']?.id)
+        .toBe(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-2']!.id);
+      await vi.waitFor(() => {
+        const btn = trayUi.getByRole('button', { name: 'Next photo' }) as HTMLButtonElement;
+        expect(btn.disabled).toBe(false);
+      });
+    } finally {
+      releaseGate();
+      await restoreEachInOwnTry([
+        async () => { useAppStore.setState({ playbackNext: realNext }); },
+        ...(display2SourceBeforeCopy?.kind === 'photo_api' && beforeDisplay2AtStart ? [
+          async () => { await invoke('photo_set_favorite', { photoId: beforeDisplay2AtStart.id, favorite: true }); },
+          async () => { await invoke('photo_apply_favorite', { monitorId: 'DISPLAY-2', photoId: beforeDisplay2AtStart.id }); },
+          async () => { await invoke('photo_set_favorite', { photoId: beforeDisplay2AtStart.id, favorite: display2WasFavoriteAtStart }); },
+        ] : beforeDisplay2AtStart ? [
+          async () => { await invoke('photo_set_favorite', { photoId: beforeDisplay2AtStart.id, favorite: display2WasFavoriteAtStart }); },
+        ] : []),
+        ...(display2SourceBeforeCopy && display2SourceBeforeCopy.kind !== 'photo_api' ? [
+          async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-2', display2SourceBeforeCopy); },
+        ] : []),
+      ]);
+      // Verified restore: DISPLAY-2 back on its original source/photo.
+      await vi.waitFor(async () => {
+        const restoredMonitors = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
+        if (display2SourceBeforeCopy) {
+          expect(restoredMonitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource).toEqual(display2SourceBeforeCopy);
+        }
+        if (display2SourceBeforeCopy?.kind === 'photo_api' && beforeDisplay2AtStart) {
+          const restoredStatus = await invoke<{ currentPhotoByMonitor: Record<string, { id: string } | null> }>('photo_get_status');
+          expect(restoredStatus.currentPhotoByMonitor['DISPLAY-2']?.id).toBe(beforeDisplay2AtStart.id);
+        }
+      });
+    }
+  });
+
+  it('round-45 #96: Tray run() landed-suppression GATED leg — a stale action’s late landed=false re-read must not overwrite the newer action’s error', async () => {
+    const tray = await act(async () => render(<TrayApp />));
+    const trayUi = within(tray.container);
+    await trayUi.findByRole('button', { name: 'Next photo' });
+    const realRetry = useAppStore.getState().retryPhotoNow;
+    const realRefreshLive = useAppStore.getState().refreshLive;
+    // refreshLive #1 (for the FIRST retry) is gated; #2 resolves fast.
+    let releaseFirstRefresh!: () => void;
+    const firstRefreshGate = new Promise<void>((resolve) => { releaseFirstRefresh = resolve; });
+    let refreshCalls = 0;
+    const refreshLiveStub = vi.fn(async () => {
+      refreshCalls += 1;
+      if (refreshCalls === 1) await firstRefreshGate;
+      // Landed check reads offline — stays true in both re-reads, so
+      // neither action is landed-suppressed on the merits.
+      useAppStore.setState((s) => ({ photoStatus: s.photoStatus ? { ...s.photoStatus, offline: true } : s.photoStatus }));
+    });
+    let retryCalls = 0;
+    const retryStub = vi.fn(async () => {
+      retryCalls += 1;
+      throw new Error(retryCalls === 1 ? 'first-boom45' : 'second-boom45');
+    });
+    try {
+      await act(async () => {
+        useAppStore.setState({
+          retryPhotoNow: retryStub,
+          refreshLive: refreshLiveStub,
+          photoStatus: { ...useAppStore.getState().photoStatus!, offline: true },
+        });
+      });
+      const retryNowBtn = () => trayUi.getByRole('button', { name: 'Retry now' });
+      await trayUi.findByRole('button', { name: 'Retry now' });
+      // Action 1 (seq N): rejects; its catch parks on gated refreshLive #1.
+      await act(async () => { fireEvent.click(retryNowBtn()); });
+      await vi.waitFor(() => expect(refreshLiveStub).toHaveBeenCalledTimes(1));
+      // Action 2 (seq N+1, superseding): rejects; its refreshLive #2
+      // resolves immediately (landed=false) -> its error publishes.
+      await act(async () => { fireEvent.click(retryNowBtn()); });
+      await vi.waitFor(() => expect(document.querySelector('.tray-wallpaper-error')?.textContent).toContain('second-boom45'));
+      // Now the STALE action 1 re-read settles (landed=false): the seq
+      // gate must keep it from overwriting the newer error with its own.
+      await act(async () => { releaseFirstRefresh(); });
+      await act(async () => {});
+      expect(document.querySelector('.tray-wallpaper-error')?.textContent).toContain('second-boom45');
+      expect(document.querySelector('.tray-wallpaper-error')?.textContent).not.toContain('first-boom45');
+      expect(retryStub).toHaveBeenCalledTimes(2);
+    } finally {
+      releaseFirstRefresh();
+      await restoreEachInOwnTry([
+        async () => { useAppStore.setState({ retryPhotoNow: realRetry, refreshLive: realRefreshLive }); },
+      ]);
     }
   });
 
@@ -1442,3 +1632,9 @@ describe('Tray popover', () => {
     }
   });
 });
+
+// Round-45 #92 settings-platform fresh-import leg lives in
+// tests/settingsPlatformImport.test.tsx (its own mock-free file: with
+// the browser-preview mocks installed, the runner surfaces a
+// module-evaluation throw as an unhandled error that no catch can
+// intercept — verified empirically in scratch files).

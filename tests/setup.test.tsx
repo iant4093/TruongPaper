@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { clearMocks } from '@tauri-apps/api/mocks';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { emit, emitTo, listen } from '@tauri-apps/api/event';
 import {
   installBrowserPreviewMocksIfNeeded,
@@ -286,5 +287,137 @@ describe('round-42 #98 browser-preview installer reset', () => {
     const pp = photoPreviewSrc({ id: 'photo-9', filePath: '/local/photo.jpg', downloadedAt: 777 } as never);
     expect(pp).toContain('photo-preview');
     expect(pp).toContain('?v=777');
+  });
+
+  it('round-45 #96: reserved-char EXACT asset encoding — toAssetUrl returns the exact single-encoded asset URL (hardcoded literal, no double-encoding)', () => {
+    installBrowserPreviewMocksIfNeeded();
+    // encodeURIComponent('/a b/c?d&e#f%g+h.jpg') spelled out literally:
+    // a double-encode mutant (%2520…) or a raw pass-through fails equality.
+    expect(toAssetUrl('/a b/c?d&e#f%g+h.jpg'))
+      .toBe('asset://localhost/%2Fa%20b%2Fc%3Fd%26e%23f%25g%2Bh.jpg');
+    expect(toAssetUrl('/café/日本.jpg'))
+      .toBe('asset://localhost/%2Fcaf%C3%A9%2F%E6%97%A5%E6%9C%AC.jpg');
+  });
+
+  it('round-45 #98: event-internals unregisterListener deletion — install REPAIRS it (marker survives, listen/emit/unlisten work end-to-end)', async () => {
+    installBrowserPreviewMocksIfNeeded();
+    await invoke('settings_update', { settings: { fpsCap: 120 } });
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+    const eventInternalsOf = () => (window as unknown as {
+      __TAURI_EVENT_PLUGIN_INTERNALS__: Record<string, unknown>;
+    }).__TAURI_EVENT_PLUGIN_INTERNALS__;
+    expect(typeof eventInternalsOf().unregisterListener).toBe('function');
+    delete eventInternalsOf().unregisterListener;
+    expect(typeof eventInternalsOf().unregisterListener).not.toBe('function');
+    expect(() => installBrowserPreviewMocksIfNeeded()).not.toThrow();
+    // Repair, not reinstall: the seeded marker survives (the cheap
+    // windows/convert repair class), and unregisterListener is back.
+    expect(typeof eventInternalsOf().unregisterListener).toBe('function');
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+    // Unlisten goes through __TAURI_EVENT_PLUGIN_INTERNALS__.unregisterListener
+    // (event.js): with the field deleted it threw TypeError; repaired, the
+    // full listen → emit → unlisten → emit cycle works.
+    let delivered = 0;
+    const un = await listen('round45-unregister-repair', () => { delivered += 1; });
+    try {
+      await emit('round45-unregister-repair', {});
+      expect(delivered).toBe(1);
+      expect(() => un()).not.toThrow();
+      await emit('round45-unregister-repair', {});
+      expect(delivered).toBe(1);
+    } finally {
+      try { un(); } catch { /* already unlistened */ }
+    }
+  });
+
+  it('round-45 #98: metadata split-object legs — only currentWindow / only currentWebview / windowLabel-only metadata all REPAIR (marker survives, both window+webview labels read)', async () => {
+    const metadataOf = () => (window as unknown as {
+      __TAURI_INTERNALS__: { metadata: Record<string, unknown> };
+    }).__TAURI_INTERNALS__.metadata as Record<string, { label?: unknown; windowLabel?: unknown } | undefined>;
+    const legs: Array<{ label: string; breakIt: (metadata: Record<string, { label?: unknown; windowLabel?: unknown } | undefined>) => void }> = [
+      { label: 'only currentWindow', breakIt: (md) => { delete md.currentWebview; } },
+      { label: 'only currentWebview', breakIt: (md) => { delete md.currentWindow; } },
+      { label: 'windowLabel-only (no label anywhere)', breakIt: (md) => { delete md.currentWindow; md.currentWebview = { windowLabel: 'main' }; } },
+    ];
+    for (const { label, breakIt } of legs) {
+      installBrowserPreviewMocksIfNeeded();
+      await invoke('settings_update', { settings: { fpsCap: 120 } });
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap, label).toBe(120);
+      breakIt(metadataOf());
+      expect(() => installBrowserPreviewMocksIfNeeded(), label).not.toThrow();
+      // Repair (mockWindows class), not reinstall: marker survives.
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap, `${label}: marker survives`).toBe(120);
+      // Complete metadata restored: BOTH currentWindow and currentWebview
+      // (label + windowLabel) read the current label.
+      expect(getCurrentWindow().label, label).toBe('main');
+      expect(getCurrentWebview().label, label).toBe('main');
+      expect(metadataOf().currentWindow?.label, label).toBe('main');
+      expect(metadataOf().currentWebview?.label, label).toBe('main');
+      expect(metadataOf().currentWebview?.windowLabel, label).toBe('main');
+    }
+  });
+
+  it('round-45 #98: inert callback legs — noop transformCallback/runCallback and array callbacks force a FRESH reinstall (seed restored, delivery works)', async () => {
+    const internalsOf = () => (window as unknown as {
+      __TAURI_INTERNALS__: Record<string, unknown>;
+    }).__TAURI_INTERNALS__;
+    // A noop is typeof 'function', so the presence probe alone passes it
+    // (and an array passes the registry object check) — but event
+    // delivery through inert fields is dead. Correct behavior treats
+    // inert fields as missing: full reinstall, fresh backend.
+    const inertBreakages: Array<{ label: string; breakIt: (i: Record<string, unknown>) => void }> = [
+      { label: 'noop transformCallback', breakIt: (i) => { i.transformCallback = () => undefined; } },
+      { label: 'noop runCallback', breakIt: (i) => { i.runCallback = () => undefined; } },
+      { label: 'array callbacks registry', breakIt: (i) => { i.callbacks = []; } },
+    ];
+    for (const { label, breakIt } of inertBreakages) {
+      installBrowserPreviewMocksIfNeeded();
+      await invoke('settings_update', { settings: { fpsCap: 120 } });
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap, label).toBe(120);
+      breakIt(internalsOf());
+      expect(() => installBrowserPreviewMocksIfNeeded(), label).not.toThrow();
+      const internals = internalsOf();
+      expect(internals.callbacks instanceof Map, `${label}: registry is a Map again`).toBe(true);
+      // Fresh singleton: marker gone, delivery through the new fields works.
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap, `${label}: fresh seed`).toBe(60);
+      let delivered = 0;
+      const un = await listen(`round45-inert-${label}`, () => { delivered += 1; });
+      try {
+        await emit(`round45-inert-${label}`, {});
+        expect(delivered, label).toBe(1);
+      } finally {
+        un();
+      }
+    }
+  });
+
+  it('round-45 #98/#95: WINDOW-level throwing __TAURI_INTERNALS__ getter — installer must not throw and must land a usable fresh install', async () => {
+    installBrowserPreviewMocksIfNeeded();
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(60);
+    // Hostile window-level accessor (single home for the #95 twin):
+    // even READING window.__TAURI_INTERNALS__ throws. The probe catches
+    // it (invoke missing), but the wholesale-replace leg must then
+    // redefine the field instead of assigning through mockWindows'
+    // mockInternals (getter-only assignment throws out of install).
+    Object.defineProperty(window, '__TAURI_INTERNALS__', {
+      configurable: true,
+      enumerable: true,
+      get() { throw new Error('window internals getter exploded (round-45)'); },
+    });
+    expect(() => (window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__).toThrow(/window internals getter exploded/);
+    expect(() => installBrowserPreviewMocksIfNeeded()).not.toThrow();
+    const internals = (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__;
+    expect(typeof internals.invoke).toBe('function');
+    expect(typeof internals.transformCallback).toBe('function');
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(60);
+    expect(getCurrentWindow().label).toBe('main');
+    let delivered = 0;
+    const un = await listen('round45-window-getter', () => { delivered += 1; });
+    try {
+      await emit('round45-window-getter', {});
+      expect(delivered).toBe(1);
+    } finally {
+      un();
+    }
   });
 });

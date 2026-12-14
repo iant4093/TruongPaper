@@ -2270,7 +2270,11 @@ describe('Playlists', () => {
       // Restore the real save action first, then delete by the RETURNED ids
       // captured above (deduped; the Evening Mix re-save inside the try also
       // flowed through the wrapper and must NOT be deleted).
-      useAppStore.setState({ savePlaylist: realSavePlaylist });
+      // Round-45 #92: own try/act — the restore setState was NAKED here:
+      // outside act it warns, and a throw would abort the rest of the
+      // finally cleanup (deletes/restores below) silently. Each op in
+      // this finally gets its own try/act like the cleanupOp legs.
+      try { await act(async () => { useAppStore.setState({ savePlaylist: realSavePlaylist }); }); } catch { /* keep cleaning up the rest */ }
       for (const id of [...new Set(savedIds)].filter((savedId) => savedId !== eveningBefore?.playlistId)) {
         await cleanupOp(async () => { await useAppStore.getState().deletePlaylist(id); });
       }
@@ -2286,6 +2290,18 @@ describe('Playlists', () => {
       expect(restoredMonitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource).toEqual(display2Before);
       const restoredSettings = await invoke<{ rotationIntervalSeconds: number }>('settings_get');
       expect(restoredSettings.rotationIntervalSeconds).toBe(rotationBefore);
+      // Round-45 #92: playlist_list verify — the by-returned-id deletes
+      // above must have actually removed this test's playlists
+      // backend-side (a swallowed delete failure previously leaked them
+      // into later tests behind the catch), and the Evening Mix sample
+      // must be present again for later tests.
+      const restoredPlaylists = await invoke<Array<{ playlistId: string }>>('playlist_list');
+      for (const id of [...new Set(savedIds)].filter((savedId) => savedId !== eveningBefore?.playlistId)) {
+        expect(restoredPlaylists.some((p) => p.playlistId === id), `deleted playlist ${id} gone backend-side`).toBe(false);
+      }
+      if (eveningBefore) {
+        expect(restoredPlaylists.some((p) => p.playlistId === eveningBefore.playlistId)).toBe(true);
+      }
     }
   }, 15000);
 
@@ -3802,7 +3818,13 @@ describe('Workshop page', () => {
       // may still be pending on timers: cancel and AWAIT it settled so no
       // progress events land after this test (or into a later test's store).
       await act(async () => { await useAppStore.getState().cancelWorkshopDownload(RETRY_ID).catch(() => false); });
-      useAppStore.setState({ downloadWorkshopItem: realDownload });
+      await act(async () => { useAppStore.setState({ downloadWorkshopItem: realDownload }); });
+      // Round-45 #92: completion-settle verify — the cancel above must
+      // have SETTLED the retry download (no longer 'downloading'): a
+      // still-downloading entry would keep reporting progress on timers
+      // into later tests. Wait for the terminal/absent state explicitly
+      // instead of assuming the cancel landed it.
+      await vi.waitFor(() => expect(useAppStore.getState().downloadsById[RETRY_ID]?.state).not.toBe('downloading'));
       // If it completed, remove the downloaded sample from the shared backend.
       // Find it in the BACKEND list first (the local store may lag the
       // completion landing or have been reset), falling back to the local

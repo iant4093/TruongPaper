@@ -5,7 +5,7 @@
 // the copy into src-tauri/bin/ — both verified before anything is executed.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { chmodSync, copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -207,7 +207,10 @@ async function downloadFile(url, destPath, expectedSha256) {
   } catch (err) {
     clearTimeout(deadlineTimer);
     try { controller.abort(); } catch { /* already aborted */ }
-    try { bodyIterator.return?.(); } catch { /* best effort */ }
+    // `return()` on an async iterator / stream reader returns a promise:
+    // swallow its rejection too, or a failed return surfaces as an
+    // unhandled rejection that masks the real download error.
+    try { bodyIterator.return?.()?.catch?.(() => {}); } catch { /* best effort */ }
     // `cancel()` returns a promise: swallow its rejection too (the
     // sync catch alone left an unhandled rejection on cancel failure).
     try { response.body.cancel?.()?.catch(() => {}); } catch { /* best effort */ }
@@ -259,7 +262,14 @@ async function ensureLicenses() {
   };
   if (licenseOk()) return;
   // Wrong/truncated/stale copy: refetch it rather than shipping it as the license.
-  if (existsSync(licensePath)) unlinkSync(licensePath);
+  // A directory in place of the license file is removed whole (unlink
+  // would throw EISDIR and abort the refetch); anything else unlinks.
+  if (existsSync(licensePath)) {
+    let isDir = false;
+    try { isDir = statSync(licensePath).isDirectory(); } catch { /* racing removal: plain unlink below tolerates it */ }
+    if (isDir) rmSync(licensePath, { recursive: true, force: true });
+    else unlinkSync(licensePath);
+  }
   await downloadFile(
     `https://raw.githubusercontent.com/SteamRE/DepotDownloader/DepotDownloader_${version}/LICENSE`,
     licensePath,

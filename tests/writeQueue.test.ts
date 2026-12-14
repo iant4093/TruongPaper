@@ -167,6 +167,41 @@ describe('round-43 #96 WriteQueue second-prefix isolation', () => {
     expect(q.keysScheduledSince('adj:', 0)).toEqual(['adj:w:zoom']);
   });
 
+  it('round-45 #96: seq-boundary STRICT — scheduledSince/keysScheduledSince use > (at-boundary excluded, boundary+1 included), settled writes retained', async () => {
+    const q = new WriteQueue(60_000);
+    const gen0 = q.scheduleGeneration();
+    expect(gen0).toBe(0);
+    const writeA = vi.fn(async () => {});
+    const doneA = q.schedule('prop:w:a', writeA);
+    const gen1 = q.scheduleGeneration();
+    expect(gen1).toBe(1);
+    const writeB = vi.fn(async () => {});
+    const doneB = q.schedule('prop:w:b', writeB);
+    const gen2 = q.scheduleGeneration();
+    expect(gen2).toBe(2);
+    // scheduledSince: strictly after the boundary seq.
+    expect(q.scheduledSince('prop:w:a', gen0)).toBe(true);
+    expect(q.scheduledSince('prop:w:a', gen1)).toBe(false); // AT boundary: excluded (>= mutant fails)
+    expect(q.scheduledSince('prop:w:b', gen1)).toBe(true);
+    expect(q.scheduledSince('prop:w:b', gen2)).toBe(false);
+    expect(q.scheduledSince('prop:w:unknown', gen0)).toBe(false);
+    expect(q.scheduledSince('prop:w:unknown', gen2)).toBe(false);
+    // keysScheduledSince: same strict boundary, prefix-scoped.
+    expect(q.keysScheduledSince('prop:', gen1)).toEqual(['prop:w:b']);
+    expect(q.keysScheduledSince('prop:', gen2)).toEqual([]);
+    expect([...q.keysScheduledSince('prop:', gen0)].sort()).toEqual(['prop:w:a', 'prop:w:b']);
+    expect(q.keysScheduledSince('adj:', gen0)).toEqual([]);
+    // Settled writes are RETAINED in the schedule record (the write-start
+    // counterpart), however long ago they settled.
+    q.flush('prop:');
+    await expect(doneA).resolves.toBeUndefined();
+    await expect(doneB).resolves.toBeUndefined();
+    expect(q.hasPending('prop:')).toBe(false);
+    expect(q.scheduledSince('prop:w:a', gen0)).toBe(true);
+    expect(q.scheduledSince('prop:w:a', gen1)).toBe(false);
+    expect(q.keysScheduledSince('prop:', gen1)).toEqual(['prop:w:b']);
+  });
+
   it('a failure settling during drain(adj:) while drain(prop:) waits does not reject the prop drain', async () => {
     const q = new WriteQueue(60_000);
     let releaseProp!: () => void;

@@ -7,7 +7,7 @@ import { DetailsDrawer } from './components/DetailsDrawer';
 import { FeedbackHost, StatusBanner } from './components/Feedback';
 import { PlaybackBar } from './components/PlaybackBar';
 import { ResourceUsage } from './components/ResourceUsage';
-import { WindowControls, WindowsCaptionButtons, isWindowsPlatform } from './components/WindowControls';
+import { WindowControls, WindowsCaptionButtons } from './components/WindowControls';
 import { AllWallpapersView } from './components/views/AllWallpapersView';
 import { useAppStore } from './store/useAppStore';
 import { toast, useFeedback } from './store/feedback';
@@ -338,11 +338,13 @@ const moduleEvalPlatform = (): string => {
     return typeof platform === 'string' ? platform : '';
   } catch { return ''; }
 };
-const nativeMacTitlebar = /Mac/.test(moduleEvalPlatform());
-let windowsCaption = false;
-try {
-  windowsCaption = !nativeMacTitlebar && isWindowsPlatform();
-} catch { windowsCaption = false; }
+// Single platform read decides BOTH variants: a per-read-varying
+// `navigator.platform` getter must not pair one read's Mac verdict with a
+// second read's Windows verdict (the old `isWindowsPlatform()` re-read the
+// getter), producing a shell variant neither read alone would choose.
+const moduleEvalPlatformValue = moduleEvalPlatform();
+const nativeMacTitlebar = /Mac/.test(moduleEvalPlatformValue);
+const windowsCaption = !nativeMacTitlebar && /Win/.test(moduleEvalPlatformValue);
 
 /** True from the first time `flag` is true: keeps a lazily loaded modal mounted after it closes. */
 function useEverTrue(flag: boolean) {
@@ -367,9 +369,17 @@ export const App: React.FC = () => {
       return Array.isArray(value) ? value : EMPTY_FEEDBACK_TOASTS;
     } catch { return EMPTY_FEEDBACK_TOASTS; }
   });
-  const [feedbackShowEpoch, setFeedbackShowEpoch] = useState(0);
+  // Epoch seeded from the CURRENT visibility: mounting already-visible
+  // must not mint a spurious "show" on the first effect pass (that post-
+  // mount resetKey change could clear a freshly latched shell boundary).
+  // Only a genuine hide→show TRANSITION bumps it.
+  const [feedbackShowEpoch, setFeedbackShowEpoch] = useState(() => (pageVisible ? 1 : 0));
+  const prevPageVisibleRef = useRef(pageVisible);
   useEffect(() => {
-    if (pageVisible) setFeedbackShowEpoch((n) => n + 1);
+    let wasVisible = pageVisible;
+    try { wasVisible = !!prevPageVisibleRef.current; } catch { wasVisible = pageVisible; }
+    try { prevPageVisibleRef.current = pageVisible; } catch { /* ref write guarded */ }
+    if (pageVisible && !wasVisible) setFeedbackShowEpoch((n) => n + 1);
   }, [pageVisible]);
   useEffect(() => {
     const bumpShowEpoch = (): void => {
@@ -414,12 +424,29 @@ export const App: React.FC = () => {
   // Length-prefixed encoding (`<idLen>:<id>|<nameLen>:<name>` per display):
   // control characters (or `|`/`:`) inside an id/name can never be mistaken
   // for structure, unlike a separator-join/split encoding.
-  const monitorKey = useAppStore((s) => (Array.isArray(s.monitors) ? s.monitors : [])
-    .map((m) => {
-      const id = String(m?.monitorId ?? '');
-      const name = String(m?.name ?? '');
-      return `${id.length}:${id}|${name.length}:${name}`;
-    }).join(''));
+  const monitorKey = useAppStore((s) => {
+    // Guarded element reads: a monitor entry whose `monitorId`/`name`
+    // getter throws (or whose value stringifies throwing) degrades that
+    // field to '' instead of escaping the selector into render — the
+    // length-prefixed encoding stays parseable for the other displays.
+    try {
+      const list: unknown = s.monitors;
+      const monitors = Array.isArray(list) ? list : [];
+      return monitors.map((m) => {
+        let id = '';
+        let name = '';
+        try {
+          const value: unknown = m?.monitorId;
+          id = value === null || value === undefined ? '' : String(value);
+        } catch { id = ''; }
+        try {
+          const value: unknown = m?.name;
+          name = value === null || value === undefined ? '' : String(value);
+        } catch { name = ''; }
+        return `${id.length}:${id}|${name.length}:${name}`;
+      }).join('');
+    } catch { return ''; }
+  });
   const monitors = useMemo((): Array<[string, string]> => {
     const out: Array<[string, string]> = [];
     let pos = 0;
@@ -446,12 +473,46 @@ export const App: React.FC = () => {
   }, [monitorKey]);
   const selectedMonitorId = useAppStore((s) => s.selectedMonitorId);
   const selectMonitor = useAppStore((s) => s.selectMonitor);
+  // Guarded Dropdown `onChange` wrapper: a throwing `selectMonitor`
+  // (foreign store action / throwing subscriber) must neither escape the
+  // Dropdown's choose path nor strand its menu open with focus lost —
+  // swallowing here lets `choose` run its close + trigger-focus restore
+  // in its normal finally-like tail, leaving the shell usable.
+  const handleSelectMonitor = useCallback((monitorId: string) => {
+    try {
+      selectMonitor(monitorId);
+    } catch { /* selection failed; the dropdown still closes/restores */ }
+  }, [selectMonitor]);
   const writeError = useAppStore((s) => s.writeError);
   const dismissWriteError = useAppStore((s) => s.dismissWriteError);
   const photoSourceSelected = useAppStore((s) => s.selectedPhotoSource);
-  const wallpaperSelected = useAppStore((s) => (Array.isArray(s.wallpapers) ? s.wallpapers : []).some((w) => w?.wallpaperId === s.selectedWallpaperId));
-  const playlistSelected = useAppStore((s) => (Array.isArray(s.playlists) ? s.playlists : []).some((p) => p?.playlistId === s.selectedPlaylistId));
-  const cachedBytes = useAppStore((s) => s.photoStatus?.cachedBytes ?? 0);
+  // Guarded selectors: a throwing element getter (or a throwing state
+  // read) degrades to the false/0 default for that element/read instead
+  // of escaping the selector into render.
+  const wallpaperSelected = useAppStore((s) => {
+    try {
+      const list: unknown = s.wallpapers;
+      const selectedId: unknown = s.selectedWallpaperId;
+      return (Array.isArray(list) ? list : []).some((w) => {
+        try { return w?.wallpaperId === selectedId; } catch { return false; }
+      });
+    } catch { return false; }
+  });
+  const playlistSelected = useAppStore((s) => {
+    try {
+      const list: unknown = s.playlists;
+      const selectedId: unknown = s.selectedPlaylistId;
+      return (Array.isArray(list) ? list : []).some((p) => {
+        try { return p?.playlistId === selectedId; } catch { return false; }
+      });
+    } catch { return false; }
+  });
+  const cachedBytes = useAppStore((s) => {
+    try {
+      const value: unknown = s.photoStatus?.cachedBytes;
+      return typeof value === 'number' ? value : 0;
+    } catch { return 0; }
+  });
   const authOpen = useEverTrue(useAppStore((s) => s.authModalOpen));
   const previewOpen = useEverTrue(useAppStore((s) => !!s.inspectedWorkshop));
   const [activeTab, setActiveTab] = useState<StudioTab>('all');
@@ -673,15 +734,39 @@ export const App: React.FC = () => {
   const openDetails = useCallback(() => setDetailsOpen(true), []);
   // The top-right button always shows the wallpaper on screen for the chosen display.
   const showingCurrent = useAppStore((s) => {
-    const list = Array.isArray(s.monitors) ? s.monitors : [];
-    const m = list.find((x) => x?.monitorId === s.selectedMonitorId) ?? list[0];
-    if (!m) return false;
-    const source = m.activeSource;
-    if (!source) return false;
-    if (source.kind === 'playlist') return s.selectedPlaylistId === source.playlistId;
-    if (source.kind === 'workshop') return s.selectedWallpaperId === source.wallpaperId;
-    // 'none' shows the system wallpaper: neither the photo source nor any selection is current.
-    return source.kind === 'photo_api' ? s.selectedPhotoSource : false;
+    // Guarded reads (see the selectors above): a throwing monitor/source
+    // getter degrades to "not current" instead of escaping render.
+    try {
+      const list: unknown = s.monitors;
+      const monitors = Array.isArray(list) ? list : [];
+      const selectedMonitorId: unknown = s.selectedMonitorId;
+      let m: unknown;
+      for (const x of monitors) {
+        try {
+          if (x?.monitorId === selectedMonitorId) { m = x; break; }
+        } catch { /* keep scanning: a hostile entry is simply not the match */ }
+      }
+      if (m === undefined) {
+        try { m = monitors[0]; } catch { m = undefined; }
+      }
+      if (!m) return false;
+      let source: unknown;
+      try { source = (m as { activeSource?: unknown }).activeSource; } catch { return false; }
+      if (!source) return false;
+      let kind: unknown;
+      try { kind = (source as { kind?: unknown }).kind; } catch { return false; }
+      if (kind === 'playlist') {
+        try { return s.selectedPlaylistId === (source as { playlistId?: unknown }).playlistId; } catch { return false; }
+      }
+      if (kind === 'workshop') {
+        try { return s.selectedWallpaperId === (source as { wallpaperId?: unknown }).wallpaperId; } catch { return false; }
+      }
+      // 'none' shows the system wallpaper: neither the photo source nor any selection is current.
+      if (kind === 'photo_api') {
+        try { return !!s.selectedPhotoSource; } catch { return false; }
+      }
+      return false;
+    } catch { return false; }
   });
   const steamModalOpen = useAppStore((s) => s.authModalOpen);
   // Steam-modal lazy-retry nonce, failed-only like the views: the boundary
@@ -720,36 +805,50 @@ export const App: React.FC = () => {
   const previewErroredCloseRef = useRef(false);
   const prevPreviewWorkshopIdRef = useRef<string | null>(previewWorkshopId);
   const previewWorkshopIdRef = useRef(previewWorkshopId);
-  previewWorkshopIdRef.current = previewWorkshopId;
+  // Guarded render write: a throwing ref write must never escape render
+  // into the shell boundary (the exit handler reads it guarded too).
+  try { previewWorkshopIdRef.current = previewWorkshopId; } catch { /* ref write guarded */ }
   const rotatePreviewBoundaryKey = useCallback(() => {
-    previewBoundarySeqRef.current += 1;
-    setPreviewBoundaryKey(`preview:episode-${previewBoundarySeqRef.current}`);
+    let seq = 0;
+    try { seq = previewBoundarySeqRef.current || 0; } catch { seq = 0; }
+    try { previewBoundarySeqRef.current = seq + 1; } catch { /* ref write guarded */ }
+    setPreviewBoundaryKey(`preview:episode-${seq + 1}`);
   }, []);
   useEffect(() => {
-    const prevId = prevPreviewWorkshopIdRef.current;
-    prevPreviewWorkshopIdRef.current = previewWorkshopId;
+    // Every preview-boundary ref read/write is guarded: a throwing ref
+    // degrades to its false/null default instead of escaping the effect
+    // into the root boundary.
+    let prevId: string | null = null;
+    try { prevId = prevPreviewWorkshopIdRef.current; } catch { prevId = null; }
+    try { prevPreviewWorkshopIdRef.current = previewWorkshopId; } catch { /* ref write guarded */ }
+    const readPreviewRef = (ref: { current: unknown }): boolean => {
+      try { return !!ref.current; } catch { return false; }
+    };
+    const writePreviewRef = (ref: { current: unknown }, value: unknown): void => {
+      try { ref.current = value; } catch { /* ref write guarded */ }
+    };
     if (prevId && !previewWorkshopId) {
-      if (previewErroredCloseRef.current) {
+      if (readPreviewRef(previewErroredCloseRef)) {
         // The boundary latched an error and its cleanup closed the
         // preview: no AnimatePresence exit will ever complete (children
         // already unmounted), so the exit is not pending — the next
         // open rotates the key to reset the latch.
-        previewErroredCloseRef.current = false;
-        previewExitPendingRef.current = false;
-        previewBoundaryDirtyRef.current = true;
+        writePreviewRef(previewErroredCloseRef, false);
+        writePreviewRef(previewExitPendingRef, false);
+        writePreviewRef(previewBoundaryDirtyRef, true);
       } else {
-        previewExitPendingRef.current = true;
+        writePreviewRef(previewExitPendingRef, true);
       }
-    } else if (!prevId && previewWorkshopId && (previewBoundaryDirtyRef.current || previewErroredCloseRef.current)) {
+    } else if (!prevId && previewWorkshopId && (readPreviewRef(previewBoundaryDirtyRef) || readPreviewRef(previewErroredCloseRef))) {
       // Also consume a latch set by an error AFTER the close transition
       // already passed (boundary threw while the exit was pending): no
       // later id->null transition will ever set the dirty flag for it, so
       // the next open must rotate here directly or the latched Reload
       // fallback never remounts.
-      previewBoundaryDirtyRef.current = false;
-      if (previewErroredCloseRef.current) {
-        previewErroredCloseRef.current = false;
-        previewExitPendingRef.current = false;
+      writePreviewRef(previewBoundaryDirtyRef, false);
+      if (readPreviewRef(previewErroredCloseRef)) {
+        writePreviewRef(previewErroredCloseRef, false);
+        writePreviewRef(previewExitPendingRef, false);
       }
       rotatePreviewBoundaryKey();
     }
@@ -757,16 +856,25 @@ export const App: React.FC = () => {
     // same key: no remount mid-open, no remount away from a live exit.
   }, [previewWorkshopId, rotatePreviewBoundaryKey]);
   const handlePreviewExitComplete = useCallback(() => {
-    previewExitPendingRef.current = false;
+    // Guarded ref reads/writes (see the effect above): a throwing ref
+    // degrades to its false/null default instead of escaping the exit
+    // handler into the boundary that hosted the modal.
+    try { previewExitPendingRef.current = false; } catch { /* ref write guarded */ }
     // A preview opened during the exit re-entered the same AnimatePresence
     // child; only a genuinely closed modal may rotate the boundary key,
     // and a HEALTHY exit does not rotate it at all (failed-only rotation:
     // the dirty/error latch is what a failure sets, consumed here exactly
     // when the failed episode's exit completes).
-    if (previewWorkshopIdRef.current) return;
-    if (previewBoundaryDirtyRef.current || previewErroredCloseRef.current) {
-      previewBoundaryDirtyRef.current = false;
-      previewErroredCloseRef.current = false;
+    let currentPreviewId: string | null = null;
+    try { currentPreviewId = previewWorkshopIdRef.current; } catch { currentPreviewId = null; }
+    if (currentPreviewId) return;
+    let dirty = false;
+    let errored = false;
+    try { dirty = !!previewBoundaryDirtyRef.current; } catch { dirty = false; }
+    try { errored = !!previewErroredCloseRef.current; } catch { errored = false; }
+    if (dirty || errored) {
+      try { previewBoundaryDirtyRef.current = false; } catch { /* ref write guarded */ }
+      try { previewErroredCloseRef.current = false; } catch { /* ref write guarded */ }
       rotatePreviewBoundaryKey();
     }
   }, [rotatePreviewBoundaryKey]);
@@ -801,30 +909,75 @@ export const App: React.FC = () => {
     toast.error(err, kind === 'steam' ? 'Steam sign-in could not be loaded' : 'Workshop preview could not be loaded');
   }, []);
   const openCurrentDetails = useCallback(() => {
-    const s = useAppStore.getState();
-    const monitorList = Array.isArray(s.monitors) ? s.monitors : [];
-    const m = monitorList.find((x) => x?.monitorId === s.selectedMonitorId) ?? monitorList[0];
-    const source = m?.activeSource;
+    // Guarded getState + reads: a throwing `getState()` (foreign store) or
+    // a throwing monitor/source/element getter degrades to "nothing
+    // inspectable" (drawer latch cleared) instead of escaping the click.
+    let s: ReturnType<typeof useAppStore.getState> | null = null;
+    try { s = useAppStore.getState(); } catch { s = null; }
+    if (!s) { setDetailsOpen(false); return; }
+    let monitorList: unknown[] = [];
+    try {
+      const list: unknown = s.monitors;
+      monitorList = Array.isArray(list) ? list : [];
+    } catch { monitorList = []; }
+    const selectedMonitorId: unknown = (() => {
+      try { return s.selectedMonitorId; } catch { return null; }
+    })();
+    let m: unknown;
+    for (const x of monitorList) {
+      try {
+        if ((x as { monitorId?: unknown } | null | undefined)?.monitorId === selectedMonitorId) { m = x; break; }
+      } catch { /* keep scanning */ }
+    }
+    if (m === undefined) {
+      try { m = monitorList[0]; } catch { m = undefined; }
+    }
+    let source: { kind?: unknown; wallpaperId?: unknown; playlistId?: unknown } | null = null;
+    try {
+      const activeSource: unknown = (m as { activeSource?: unknown } | undefined)?.activeSource;
+      source = activeSource && typeof activeSource === 'object'
+        ? activeSource as { kind?: unknown; wallpaperId?: unknown; playlistId?: unknown }
+        : null;
+    } catch { source = null; }
     // No monitor at all: clear any latched drawer instead of leaving it open.
     if (!source) { setDetailsOpen(false); return; }
+    // Capture the kind ONCE (guarded): a per-read-varying or throwing
+    // `kind` getter must not pair one read's verdict with another's reads.
+    let kind: unknown;
+    try { kind = source.kind; } catch { setDetailsOpen(false); return; }
     // 'none' has no selection of its own: don't latch the drawer open onto
     // whatever stale selection happens to exist.
-    if (source.kind === 'none') return;
+    if (kind === 'none') return;
     // Only select (and latch open) when the target is actually inspectable
     // (loaded): selecting first would destroy the prior selection for an
     // unloaded id that selects nothing showable. Checking first keeps it.
-    const inspectable = source.kind === 'photo_api'
-      || (source.kind === 'workshop' && (Array.isArray(s.wallpapers) ? s.wallpapers : []).some((w) => w?.wallpaperId === source.wallpaperId))
-      || (source.kind === 'playlist' && (Array.isArray(s.playlists) ? s.playlists : []).some((p) => p?.playlistId === source.playlistId));
+    let inspectable = false;
+    try {
+      if (kind === 'photo_api') {
+        inspectable = true;
+      } else if (kind === 'workshop') {
+        const wallpaperId: unknown = source.wallpaperId;
+        const wallpapers: unknown = s.wallpapers;
+        inspectable = (Array.isArray(wallpapers) ? wallpapers : []).some((w) => {
+          try { return w?.wallpaperId === wallpaperId; } catch { return false; }
+        });
+      } else if (kind === 'playlist') {
+        const playlistId: unknown = source.playlistId;
+        const playlists: unknown = s.playlists;
+        inspectable = (Array.isArray(playlists) ? playlists : []).some((p) => {
+          try { return p?.playlistId === playlistId; } catch { return false; }
+        });
+      }
+    } catch { inspectable = false; }
     if (!inspectable) { setDetailsOpen(false); return; }
     // Guarded store actions: a throwing select (foreign store action or a
     // throwing subscriber) must neither escape the click handler nor
     // strand the drawer closed — the drawer still opens below (the
     // selection simply stays whatever it was).
     try {
-      if (source.kind === 'workshop') s.selectWallpaper(source.wallpaperId);
-      else if (source.kind === 'playlist') s.selectPlaylist(source.playlistId);
-      else if (source.kind === 'photo_api') s.selectPhotoSource();
+      if (kind === 'workshop') s.selectWallpaper(source.wallpaperId as string);
+      else if (kind === 'playlist') s.selectPlaylist(source.playlistId as string);
+      else if (kind === 'photo_api') s.selectPhotoSource();
     } catch { /* selection failed; the drawer still opens */ }
     setDetailsOpen(true);
   }, []);
@@ -879,7 +1032,11 @@ export const App: React.FC = () => {
   // opener is in the old view and may unmount, so focus lands on the
   // destination heading instead (waiting out a lazily loaded chunk).
   useEffect(() => {
-    if (!pendingNavFocusRef.current) return;
+    // Guarded opening read: a throwing ref read degrades to "no pending
+    // navigation" instead of escaping the effect into the root boundary.
+    let pendingNav = false;
+    try { pendingNav = !!pendingNavFocusRef.current; } catch { pendingNav = false; }
+    if (!pendingNav) return;
     let cancelled = false;
     const tryFocus = (): boolean => {
       // Every read/focus below is individually guarded: a throwing
@@ -1022,31 +1179,70 @@ export const App: React.FC = () => {
   // The selected/first display's source can be inspected only when it is not
   // 'none' and (for workshop/playlist) actually loaded.
   const currentInspectable = useAppStore((s) => {
-    const list = Array.isArray(s.monitors) ? s.monitors : [];
-    const m = list.find((x) => x?.monitorId === s.selectedMonitorId) ?? list[0];
-    const source = m?.activeSource;
-    if (!source) return false;
-    if (source.kind === 'photo_api') return true;
-    if (source.kind === 'workshop') return (Array.isArray(s.wallpapers) ? s.wallpapers : []).some((w) => w?.wallpaperId === source.wallpaperId);
-    if (source.kind === 'playlist') return (Array.isArray(s.playlists) ? s.playlists : []).some((p) => p?.playlistId === source.playlistId);
-    return false;
+    // Guarded reads (see `showingCurrent`): hostile getters degrade to
+    // "not inspectable" instead of escaping render.
+    try {
+      const list: unknown = s.monitors;
+      const monitors = Array.isArray(list) ? list : [];
+      const selectedMonitorId: unknown = s.selectedMonitorId;
+      let m: unknown;
+      for (const x of monitors) {
+        try {
+          if (x?.monitorId === selectedMonitorId) { m = x; break; }
+        } catch { /* keep scanning */ }
+      }
+      if (m === undefined) {
+        try { m = monitors[0]; } catch { m = undefined; }
+      }
+      let source: unknown;
+      try { source = (m as { activeSource?: unknown } | undefined)?.activeSource; } catch { return false; }
+      if (!source) return false;
+      let kind: unknown;
+      try { kind = (source as { kind?: unknown }).kind; } catch { return false; }
+      if (kind === 'photo_api') return true;
+      if (kind === 'workshop') {
+        let wallpaperId: unknown;
+        try { wallpaperId = (source as { wallpaperId?: unknown }).wallpaperId; } catch { return false; }
+        let wallpapers: unknown;
+        try { wallpapers = s.wallpapers; } catch { return false; }
+        return (Array.isArray(wallpapers) ? wallpapers : []).some((w) => {
+          try { return w?.wallpaperId === wallpaperId; } catch { return false; }
+        });
+      }
+      if (kind === 'playlist') {
+        let playlistId: unknown;
+        try { playlistId = (source as { playlistId?: unknown }).playlistId; } catch { return false; }
+        let playlists: unknown;
+        try { playlists = s.playlists; } catch { return false; }
+        return (Array.isArray(playlists) ? playlists : []).some((p) => {
+          try { return p?.playlistId === playlistId; } catch { return false; }
+        });
+      }
+      return false;
+    } catch { return false; }
   });
   const activeId = monitors.find(([id]) => id === selectedMonitorId)?.[0] ?? monitors[0]?.[0] ?? '';
   // Shared navigation focus landing: switching views moves focus to the
   // destination heading (the pending-nav effect above) instead of dropping
   // it to <body> when the outgoing view unmounts.
+  // Guarded arming write: a throwing ref write must never block the tab
+  // switch itself — the switch still happens below, only the pending
+  // heading landing is skipped.
+  const armPendingNavFocus = (): void => {
+    try { pendingNavFocusRef.current = true; } catch { /* ref write guarded */ }
+  };
   const navigate = (tab: StudioTab) => {
     // Same-tab navigation changes nothing: arming the pending-focus flag
     // would linger and land focus on a heading at some later unrelated
     // drawer/tab effect instead of this switch.
     if (tab === activeTab) return;
-    pendingNavFocusRef.current = true;
+    armPendingNavFocus();
     setActiveTab(tab);
   };
   const navigateFromDrawer = (tab: StudioTab) => {
     // Not closeDetails: refocusing the opener would strand focus on the
     // outgoing view. The pending flag lands it on the destination heading.
-    pendingNavFocusRef.current = true;
+    armPendingNavFocus();
     setDetailsOpen(false);
     setActiveTab(tab);
   };
@@ -1054,7 +1250,7 @@ export const App: React.FC = () => {
   // the same heading landing as navigate() instead of dropping focus.
   const openSettings = useCallback(() => {
     if (activeTab === 'settings') return;
-    pendingNavFocusRef.current = true;
+    armPendingNavFocus();
     setActiveTab('settings');
   }, [activeTab]);
   // A playlist deleted from the details drawer must not leave the Playlists
@@ -1108,7 +1304,7 @@ export const App: React.FC = () => {
         </Suspense>
       </ModalErrorBoundary>
       <ModalErrorBoundary key={previewBoundaryKey}
-        onError={(err) => { previewErroredCloseRef.current = true; reportModalError('preview', err, closeWorkshopPreview); }}>
+        onError={(err) => { try { previewErroredCloseRef.current = true; } catch { /* ref write guarded */ } reportModalError('preview', err, closeWorkshopPreview); }}>
         <Suspense fallback={null}>
           {previewOpen && <><WorkshopPreviewModal onExitComplete={handlePreviewExitComplete} /><ModalLoadSuccess onSuccess={clearPreviewModalErrorEpisode} /></>}
         </Suspense>
@@ -1138,7 +1334,7 @@ export const App: React.FC = () => {
             <Monitor size={14} aria-hidden="true" />
             <span className="workspace-label">Display:</span>
             <Dropdown className="display-select" label="Active display" value={activeId} options={monitors}
-              onChange={selectMonitor} placeholder="No displays connected" />
+              onChange={handleSelectMonitor} placeholder="No displays connected" />
           </div>
           {(() => {
             // Closing via this button only applies when it represents the

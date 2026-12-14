@@ -594,12 +594,15 @@ fn home_dir_candidates() -> Vec<PathBuf> {
 /// (callers keep the env-derived roots).
 /// Thread-local COM apartment for `SHGetKnownFolderPath`, initialized
 /// once per thread via `CoInitializeEx(APARTMENTTHREADED)` and balanced
-/// by `CoUninitialize` at thread exit — but only when THIS call
-/// performed the initialization (`S_OK`). `S_FALSE` (already initialized
-/// on this thread) and `RPC_E_CHANGED_MODE` (already initialized with a
-/// different model) are tolerated: the apartment exists either way for
-/// the known-folder call, and the initialization is someone else's to
-/// balance, so the guard stays disarmed for both.
+/// by `CoUninitialize` at thread exit. Both success returns arm the
+/// guard: `S_OK` (this call performed the initialization) and
+/// `S_FALSE` (already initialized on this thread with the same model —
+/// the call still incremented the thread's initialization count, so
+/// leaving it disarmed would leak one balance and keep the apartment
+/// (and anything it pins) alive past thread exit). `RPC_E_CHANGED_MODE`
+/// (already initialized with a different model) is a failure the
+/// apartment nonetheless exists for the known-folder call; this call
+/// did not increment the count, so the guard stays disarmed for it.
 #[cfg(windows)]
 struct WindowsComInit(bool);
 
@@ -620,10 +623,13 @@ impl Drop for WindowsComInit {
 thread_local! {
     static WINDOWS_COM_INIT: WindowsComInit = {
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-        // SAFETY: plain COM initialization on the current thread; the
-        // `S_OK` check records whether we own the initialization.
+        // SAFETY: plain COM initialization on the current thread. Arm on
+        // either success (`S_OK` == 0, `S_FALSE` == 1): both incremented
+        // this thread's initialization count and must be balanced by the
+        // guard's `CoUninitialize` at thread exit. A failure HRESULT
+        // (e.g. `RPC_E_CHANGED_MODE`) incremented nothing.
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        WindowsComInit(hr.0 == 0)
+        WindowsComInit(hr.0 == 0 || hr.0 == 1)
     };
 }
 

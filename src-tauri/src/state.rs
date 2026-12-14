@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use rusqlite::Connection;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use truongpaper_core::{get_setting, set_setting, AppSettings, CoreResult};
 
@@ -61,6 +61,27 @@ pub struct AppState {
     /// abandons it. Shared (`Arc`) so the consumer can hold a clone
     /// captured at spawn if it prefers it over the managed state.
     pub workshop_watcher_cancelled: Arc<AtomicBool>,
+    /// Workshop-watcher consumer syncs currently in flight. The
+    /// cancelled flag above only stops a sync from *starting*; a sync
+    /// already running when shutdown begins keeps writing DB rows, so
+    /// the consumer increments this before each `sync_library` (via
+    /// [`Self::begin_watcher_consumer_sync`]'s guard, decremented on
+    /// drop) and `stop_workshop_watcher` drains it to zero (bounded)
+    /// before the shutdown WAL checkpoint that follows.
+    pub workshop_watcher_consumer_in_flight: Arc<AtomicUsize>,
+}
+
+/// RAII in-flight marker for one watcher-consumer `sync_library` call:
+/// dropping it decrements the state's counter (see
+/// [`AppState::workshop_watcher_consumer_in_flight`]).
+pub struct WatcherConsumerSyncGuard {
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl Drop for WatcherConsumerSyncGuard {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl AppState {
@@ -84,6 +105,7 @@ impl AppState {
             library: Arc::default(),
             workshop_watcher_token: Mutex::new(None),
             workshop_watcher_cancelled: Arc::new(AtomicBool::new(false)),
+            workshop_watcher_consumer_in_flight: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -137,14 +159,65 @@ impl AppState {
             .store(true, Ordering::SeqCst);
         let token = self.workshop_watcher_token.lock().take();
         drop(token);
+        // Drain, bounded: a consumer sync already in flight when the
+        // flag was set keeps writing rows across the shutdown
+        // checkpoint below unless waited out. Poll the in-flight
+        // counter to zero (the consumer decrements its guard when the
+        // sync returns); past the bound, proceed with a warning rather
+        // than hanging shutdown on a wedged sync — the checkpoint is
+        // best-effort belt-and-braces (see `checkpoint_db`).
+        const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + DRAIN_TIMEOUT;
+        while self
+            .workshop_watcher_consumer_in_flight
+            .load(Ordering::SeqCst)
+            > 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if self
+            .workshop_watcher_consumer_in_flight
+            .load(Ordering::SeqCst)
+            > 0
+        {
+            tracing::warn!(
+                "workshop watcher consumer sync still in flight after {DRAIN_TIMEOUT:?}; \
+                 proceeding with shutdown anyway"
+            );
+        }
+    }
+
+    /// Registers one watcher-consumer sync as in flight, or returns
+    /// `None` when shutdown has begun (the consumer must abandon the
+    /// sync). Increment-then-recheck closes the race with
+    /// `stop_workshop_watcher`: a sync that increments after the stop
+    /// flag is set sees the flag on the recheck, decrements, and never
+    /// starts — so no sync can begin once stopping begins, and the
+    /// stop-side drain (which runs after setting the flag) either
+    /// observes the increment and waits for the guard's drop, or the
+    /// would-be sync backs itself out before writing anything.
+    pub fn begin_watcher_consumer_sync(&self) -> Option<WatcherConsumerSyncGuard> {
+        self.workshop_watcher_consumer_in_flight
+            .fetch_add(1, Ordering::SeqCst);
+        if self.watcher_consumer_cancelled() {
+            self.workshop_watcher_consumer_in_flight
+                .fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(WatcherConsumerSyncGuard {
+            in_flight: Arc::clone(&self.workshop_watcher_consumer_in_flight),
+        })
     }
 
     /// Whether workshop-watcher shutdown has begun: the consumer loop
     /// (`lib.rs`, hosts-owned) must check this before each
-    /// `sync_library` and abandon the sync instead of writing DB rows
-    /// across the shutdown checkpoint. Set once by
-    /// `stop_workshop_watcher`, never cleared (a stopped watcher is
-    /// not restarted within this state's lifetime).
+    /// `sync_library` (via [`Self::begin_watcher_consumer_sync`], which
+    /// also registers the sync as in flight for the stop-side drain)
+    /// and abandon the sync instead of writing DB rows across the
+    /// shutdown checkpoint. Set once by `stop_workshop_watcher`, never
+    /// cleared (a stopped watcher is not restarted within this state's
+    /// lifetime).
     pub fn watcher_consumer_cancelled(&self) -> bool {
         self.workshop_watcher_cancelled.load(Ordering::SeqCst)
     }

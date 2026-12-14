@@ -1602,6 +1602,11 @@ impl SceneRuntime {
         let mut groups = Vec::new();
         let mut group_objects: Vec<(usize, String)> = Vec::new();
         let mut group_synced: HashMap<String, LayerState> = HashMap::new();
+        // Per-object live visibility (script-written visibility when
+        // present, else the authored/user-bound `visible`): a
+        // pseudo-group registered always-visible misreports a group
+        // the scene authored hidden (or a script hid) to `getLayer`.
+        let object_states = self.graph.camera_node_states();
         let mut parents = Vec::new();
         // Child keys already emitted into `parents`, for the O(1) cycle check
         // below (the old linear scan over `parents` made registration
@@ -1642,7 +1647,11 @@ impl SceneRuntime {
                         size: [0.0; 2],
                         color: [1.0; 3],
                         alpha: 1.0,
-                        visible: true,
+                        visible: object_states
+                            .get(p)
+                            .and_then(|state| *state)
+                            .map(|state| state.3)
+                            .unwrap_or(true),
                         text: String::new(),
                     };
                     group_synced.insert(key.clone(), group_state.clone());
@@ -1717,6 +1726,19 @@ impl SceneRuntime {
     /// over from the last synced state, exactly like script layers in
     /// `push_layers` (a group's text is never graph state).
     fn group_layer_state(&self, object_index: usize, key: &str) -> LayerState {
+        // Live authored/scripted visibility for this object when the
+        // graph still has it; `None` (object gone) falls back to the
+        // last synced visibility below. Carrying the synced value only
+        // as that fallback — not over a live graph value — keeps
+        // host-side visibility changes (user-bound `visible`, script
+        // writes pulled into the node) detectable by the push
+        // change-check against `group_synced`.
+        let authored_visible = self
+            .graph
+            .camera_node_states()
+            .get(object_index)
+            .and_then(|state| *state)
+            .map(|state| state.3);
         let mut state = match self.graph.object_node(object_index) {
             Some((_, t)) => LayerState {
                 name: key.to_string(),
@@ -1726,7 +1748,7 @@ impl SceneRuntime {
                 size: [0.0; 2],
                 color: [1.0; 3],
                 alpha: 1.0,
-                visible: true,
+                visible: authored_visible.unwrap_or(true),
                 text: String::new(),
             },
             None => LayerState {
@@ -1737,12 +1759,15 @@ impl SceneRuntime {
                 size: [0.0; 2],
                 color: [1.0; 3],
                 alpha: 1.0,
-                visible: true,
+                visible: authored_visible.unwrap_or(true),
                 text: String::new(),
             },
         };
         if let Some(prev) = self.group_synced.get(key).or_else(|| self.synced.get(key)) {
             state.text = prev.text.clone();
+            if authored_visible.is_none() {
+                state.visible = prev.visible;
+            }
         }
         state
     }
@@ -2753,6 +2778,43 @@ mod tests {
             [110.0, 20.0, 0.0],
             "last-pushed group state tracks the confirmed push"
         );
+    }
+
+    #[test]
+    fn hidden_group_registers_and_pushes_invisible() {
+        let t = TempDir::new("grouphidden");
+        t.write(
+            "models/solid.json",
+            br#"{ "solidlayer": true, "width": 100, "height": 50 }"#,
+        );
+        t.write(
+            "scene.json",
+            br#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+            "objects": [
+                { "id": 1, "name": "Group", "origin": "10 20 0", "visible": false },
+                { "id": 2, "name": "Child", "image": "models/solid.json", "parent": 1, "origin": "0 0 0" }
+            ] }"#,
+        );
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        // Registration carries the authored visibility, not always-true.
+        let st = rt.engine.layer_state("Group").unwrap().unwrap();
+        assert!(!st.visible, "hidden group registered invisible: {st:?}");
+        assert!(!rt.group_synced["Group"].visible);
+        // A host-side visibility flip is detected and pushed.
+        assert!(rt.graph.apply_layer_state(
+            "Group",
+            [10.0, 20.0, 0.0].into(),
+            [1.0, 1.0, 1.0].into(),
+            [0.0, 0.0, 0.0].into(),
+            [0.0, 0.0].into(),
+            [1.0, 1.0, 1.0].into(),
+            1.0,
+            true,
+        ));
+        assert!(rt.push_layers().is_ok());
+        let st = rt.engine.layer_state("Group").unwrap().unwrap();
+        assert!(st.visible, "shown group pushed visible: {st:?}");
+        assert!(rt.group_synced["Group"].visible);
     }
 
     #[test]

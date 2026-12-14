@@ -228,15 +228,20 @@ const canonicalizePlaylist = (p: unknown): Playlist | null => {
 
 const isValidPlaylist = (p: unknown): p is Playlist => canonicalizePlaylist(p) !== null;
 
-const isValidPreset = (p: unknown): p is WallpaperPreset =>
-  isPlainRecord(p) &&
-  typeof p.presetId === 'string' && rustTrim(p.presetId) !== '' &&
-  typeof p.wallpaperId === 'string' && rustTrim(p.wallpaperId) !== '' &&
-  typeof p.name === 'string' && rustTrim(p.name) !== '' && charCount(rustTrim(p.name)) <= MAX_NAME_CHARS &&
-  isPlainRecord(p.properties) &&
-  Object.keys(p.properties).length <= MAX_PRESET_PROPERTIES &&
-  Object.entries(p.properties).every(([k, v]) => isValidPropertyValue(k, v)) &&
-  isValidAdjustments(p.adjustments);
+const isValidPreset = (p: unknown): p is WallpaperPreset => {
+  // Exception-safe (a throwing getter / hostile properties map must read
+  // as invalid, never throw out of the export validity scan).
+  try {
+    return isPlainRecord(p) &&
+      typeof p.presetId === 'string' && rustTrim(p.presetId) !== '' &&
+      typeof p.wallpaperId === 'string' && rustTrim(p.wallpaperId) !== '' &&
+      typeof p.name === 'string' && rustTrim(p.name) !== '' && charCount(rustTrim(p.name)) <= MAX_NAME_CHARS &&
+      isPlainRecord(p.properties) &&
+      Object.keys(p.properties).length <= MAX_PRESET_PROPERTIES &&
+      Object.entries(p.properties).every(([k, v]) => isValidPropertyValue(k, v)) &&
+      isValidAdjustments(p.adjustments);
+  } catch { return false; }
+};
 
 /** Slug form used everywhere albums are compared: the backend
  *  `parse_album_slug` canonicalization (the literal frontend port in the
@@ -523,7 +528,12 @@ const livePlaylistsDraftRef: { current: Playlist | null } = { current: null };
 type SliceStateLike = { loaded: boolean; loadFailed: boolean; playlistsLoaded: boolean } & Record<string, unknown>;
 const sliceBooleanFlag = (rec: Record<string, unknown>, names: readonly string[]): boolean | undefined => {
   for (const name of names) {
-    const value = rec[name];
+    // Per-field guarded read: a throwing getter for ONE flag name skips
+    // to the next candidate instead of throwing out of the selector /
+    // gate that consulted it (render and the export/import gates must
+    // degrade to the fallback flag, never crash).
+    let value: unknown;
+    try { value = rec?.[name]; } catch { continue; }
     if (typeof value === 'boolean') return value;
     if (typeof value === 'string') {
       const v = value.trim().toLowerCase();
@@ -557,7 +567,9 @@ const sliceLoadReady = (s: SliceStateLike, loadedNames: readonly string[], faile
   // NEITHER per-slice flag is exposed (both undefined).
   const loadedFlag = sliceBooleanFlag(s, loadedNames);
   const failedFlag = sliceBooleanFlag(s, failedNames);
-  if (loadedFlag === undefined && failedFlag === undefined) return s.loaded && !s.loadFailed;
+  if (loadedFlag === undefined && failedFlag === undefined) {
+    try { return !!s.loaded && !s.loadFailed; } catch { return false; }
+  }
   if (failedFlag === true) return false;
   if (loadedFlag !== undefined) return loadedFlag;
   return !failedFlag;
@@ -567,16 +579,18 @@ const albumsPresetsLoadReady = (s: SliceStateLike): boolean => {
   // are present: after a successful load a FAILED REFRESH sets loadFailed
   // while the per-slice loaded flags stay true over the stale snapshot —
   // export/import must not present that snapshot as authoritative.
-  return s.playlistsLoaded && !s.loadFailed
-    && sliceLoadReady(s, ALBUMS_LOADED_FLAG_NAMES, ALBUMS_FAILED_FLAG_NAMES)
-    && sliceLoadReady(s, PRESETS_LOADED_FLAG_NAMES, PRESETS_FAILED_FLAG_NAMES);
+  try {
+    return !!s.playlistsLoaded && !s.loadFailed
+      && sliceLoadReady(s, ALBUMS_LOADED_FLAG_NAMES, ALBUMS_FAILED_FLAG_NAMES)
+      && sliceLoadReady(s, PRESETS_LOADED_FLAG_NAMES, PRESETS_FAILED_FLAG_NAMES);
+  } catch { return false; }
 };
 /** Which slices are not ready, named for the soft-failure alert: a generic
  *  "Could not load your playlists" over an albums/presets-only failure
  *  sends the user (and Retry) after the wrong slice. */
 const softFailedSliceLabels = (s: SliceStateLike): string[] => {
   const labels: string[] = [];
-  if (!s.playlistsLoaded) labels.push('playlists');
+  try { if (!s.playlistsLoaded) labels.push('playlists'); } catch { labels.push('playlists'); }
   if (!sliceLoadReady(s, ALBUMS_LOADED_FLAG_NAMES, ALBUMS_FAILED_FLAG_NAMES)) labels.push('albums');
   if (!sliceLoadReady(s, PRESETS_LOADED_FLAG_NAMES, PRESETS_FAILED_FLAG_NAMES)) labels.push('presets');
   return labels;
@@ -877,7 +891,26 @@ export const PlaylistsView: React.FC<{
     const originalJson = safeJsonStringify(draftOriginal);
     if (draftJson === undefined || originalJson === undefined) return true;
     if (draftJson !== originalJson) return true;
-    if (!draftStash || draftStash.playlistId !== draftOriginal.playlistId) return false;
+    // Guarded stash snapshot: read the stash fields ONCE here (a throwing
+    // getter or a foreign stash object must never throw out of render).
+    // A null/non-object stash, or one for a different playlist, is the
+    // clean no-stash case; an UNREADABLE stash cannot prove the draft
+    // clean, so it reads dirty (discard prompts still fire).
+    let stashWorkshop: unknown;
+    let stashPhotos: unknown;
+    let stashPhotosExplicit: boolean | undefined;
+    try {
+      if (!draftStash || typeof draftStash !== 'object') return false;
+      let stashPlaylistId: unknown;
+      let originalPlaylistId: unknown;
+      try { stashPlaylistId = draftStash.playlistId; } catch { return true; }
+      try { originalPlaylistId = draftOriginal.playlistId; } catch { return true; }
+      if (stashPlaylistId !== originalPlaylistId) return false;
+      stashWorkshop = draftStash.workshop;
+      stashPhotos = draftStash.photos;
+      const explicitRaw: unknown = draftStash.photosExplicit;
+      stashPhotosExplicit = typeof explicitRaw === 'boolean' ? explicitRaw : undefined;
+    } catch { return true; }
     // Guarded items access: a non-array/malformed items list cannot prove
     // the stash clean against a derived seed, so it reads dirty (with a
     // stash present) instead of throwing `.some`/`.filter` in render.
@@ -906,7 +939,7 @@ export const PlaylistsView: React.FC<{
         photosExplicit: loneDraw ? false : (photosExplicit ?? derivedPhotosExplicit),
       });
     };
-    const stashNorm = norm(draftStash.workshop ?? [], draftStash.photos ?? [], draftStash.photosExplicit);
+    const stashNorm = norm(stashWorkshop as Playlist['items'], stashPhotos as Playlist['items'], stashPhotosExplicit);
     const derivedNorm = norm(
       originalItems.filter((i) => itemKind(i) === 'workshop') as Playlist['items'],
       originalItems.filter((i) => itemKind(i) === 'photo_api_draw') as Playlist['items'],
@@ -1073,7 +1106,22 @@ export const PlaylistsView: React.FC<{
       // ref: after a tab-switch remount this instance may be the dead one
       // whose frozen ref still matches, while the live draft is a newer one.
       if (livePlaylistsDraftRef.current === draftAtStart) closeDraft();
-      toast.success(`Saved playlist “${saved.name}”. Set it from Library.`);
+      // Guarded toast name: a malformed save result (null/non-object, a
+      // non-string or throwing `name`) must not throw here and turn a
+      // landed save into an error toast — fall back to the submitted
+      // draft's trimmed name, then to a nameless success.
+      let savedName: string | null = null;
+      try {
+        const returnedName: unknown = (saved as { name?: unknown } | null)?.name;
+        if (typeof returnedName === 'string' && rustTrim(returnedName)) savedName = rustTrim(returnedName);
+      } catch { savedName = null; }
+      if (!savedName) {
+        try {
+          const draftName: unknown = (draftAtStart as { name?: unknown } | null)?.name;
+          if (typeof draftName === 'string' && rustTrim(draftName)) savedName = rustTrim(draftName);
+        } catch { savedName = null; }
+      }
+      toast.success(savedName ? `Saved playlist “${savedName}”. Set it from Library.` : 'Saved playlist. Set it from Library.');
     } catch (err) {
       toast.error(err);
     } finally {
@@ -1193,7 +1241,9 @@ export const PlaylistsView: React.FC<{
     // with a success toast would clobber a good backup with an empty one.
     // The albums/presets slices soft-fail the same way (empty sections in
     // the export), so they gate the export too.
-    if (!playlistsLoaded || !useAppStore.getState().playlistsLoaded || !exportImportReadyNow()) {
+    let exportGateReady = false;
+    try { exportGateReady = !!playlistsLoaded && !!useAppStore.getState().playlistsLoaded && exportImportReadyNow(); } catch { exportGateReady = false; }
+    if (!exportGateReady) {
       toast.error(new Error('Your playlists have not loaded yet — try exporting again in a moment.'));
       return;
     }
@@ -1302,14 +1352,30 @@ export const PlaylistsView: React.FC<{
     // cap, or presets whose properties together blow the aggregate budget
     // would each be rejected/dropped on re-import, so refuse the export
     // instead of toasting success over an unimportable file.
-    const overItemCap = livePlaylists.find((p) => safePlaylistItems(p).length > MAX_PLAYLIST_ITEMS);
-    if (overItemCap) {
-      toast.error(new Error(`Playlist “${overItemCap.name}” has too many items to export (${safePlaylistItems(overItemCap).length}, limit ${MAX_PLAYLIST_ITEMS}): this file could not be loaded back. Remove some items first.`), 'Could not save the playlists');
+    // Guarded entry label for the cap/invalid refusals below (defined HERE,
+    // before the caps, so every refusal names its entry the same guarded
+    // way): trimmed name, else trimmed id, else its 1-based index — a
+    // non-string/throwing name can neither crash the message nor pose as
+    // a plausible-looking "[object Object]".
+    const invalidEntryLabel = (entry: unknown, index: number): string => {
+      try {
+        const rec = entry as { name?: unknown; playlistId?: unknown; presetId?: unknown } | null;
+        if (typeof rec?.name === 'string' && rustTrim(rec.name)) return rustTrim(rec.name);
+        if (typeof rec?.playlistId === 'string' && rustTrim(rec.playlistId)) return rustTrim(rec.playlistId);
+        if (typeof rec?.presetId === 'string' && rustTrim(rec.presetId)) return rustTrim(rec.presetId);
+      } catch { /* unreadable entry: fall through to its index label */ }
+      return `#${index + 1}`;
+    };
+    const overItemCapIndex = livePlaylists.findIndex((p) => safePlaylistItems(p).length > MAX_PLAYLIST_ITEMS);
+    if (overItemCapIndex >= 0) {
+      const overItemCap = livePlaylists[overItemCapIndex];
+      toast.error(new Error(`Playlist “${invalidEntryLabel(overItemCap, overItemCapIndex)}” has too many items to export (${safePlaylistItems(overItemCap).length}, limit ${MAX_PLAYLIST_ITEMS}): this file could not be loaded back. Remove some items first.`), 'Could not save the playlists');
       return;
     }
-    const overPropertyCap = exportPresets.find((preset) => safePresetPropertyCount(preset) > MAX_PRESET_PROPERTIES);
-    if (overPropertyCap) {
-      toast.error(new Error(`Preset “${overPropertyCap.name}” has too many properties to export (${safePresetPropertyCount(overPropertyCap)}, limit ${MAX_PRESET_PROPERTIES}): this file could not be loaded back. Remove some preset properties first.`), 'Could not save the playlists');
+    const overPropertyCapIndex = exportPresets.findIndex((preset) => safePresetPropertyCount(preset) > MAX_PRESET_PROPERTIES);
+    if (overPropertyCapIndex >= 0) {
+      const overPropertyCap = exportPresets[overPropertyCapIndex];
+      toast.error(new Error(`Preset “${invalidEntryLabel(overPropertyCap, overPropertyCapIndex)}” has too many properties to export (${safePresetPropertyCount(overPropertyCap)}, limit ${MAX_PRESET_PROPERTIES}): this file could not be loaded back. Remove some preset properties first.`), 'Could not save the playlists');
       return;
     }
     const totalPresetProperties = exportPresets.reduce((sum, preset) => sum + safePresetPropertyCount(preset), 0);
@@ -1355,15 +1421,6 @@ export const PlaylistsView: React.FC<{
     // import validators would be written to the file, toasted as saved, and
     // then silently dropped on re-import — refuse the export up front,
     // naming the offending entries, instead of backing up a lossy file.
-    const invalidEntryLabel = (entry: Playlist | WallpaperPreset, index: number): string => {
-      try {
-        const rec = entry as unknown as { name?: unknown; playlistId?: unknown; presetId?: unknown } | null;
-        if (typeof rec?.name === 'string' && rustTrim(rec.name)) return rustTrim(rec.name);
-        if (typeof rec?.playlistId === 'string' && rustTrim(rec.playlistId)) return rustTrim(rec.playlistId);
-        if (typeof rec?.presetId === 'string' && rustTrim(rec.presetId)) return rustTrim(rec.presetId);
-      } catch { /* unreadable entry: fall through to its index label */ }
-      return `#${index + 1}`;
-    };
     const invalidPlaylists = livePlaylists.map((p, i) => ({ p, i })).filter(({ p }) => !isValidPlaylist(p));
     if (invalidPlaylists.length > 0) {
       const shown = invalidPlaylists.slice(0, 5).map(({ p, i }) => `“${invalidEntryLabel(p, i)}”`).join(', ');
@@ -1684,6 +1741,18 @@ export const PlaylistsView: React.FC<{
     // writeProps never reached (after a throwing write) was never made
     // live, so counting it would disclose a phantom leftover.
     const writtenImportedKeys = new Set<string>();
+    // During-restore edits captured at rewrite time (see the rewrite loop
+    // below): an edit landing during restore-prep (after the snapshot
+    // above, before savePreset) is overwritten in the BACKEND by the
+    // imported-value rewrite that makes savePreset snapshot the file —
+    // capturing it BY VALUE here lets the rollback re-apply it live
+    // afterwards even when a later store refresh no longer shows it (the
+    // rollback's fresh re-read alone would then see the imported value
+    // and lose the edit). The preset still snapshots the file values;
+    // the live wallpaper ends on the user's during-restore edit, and
+    // keys preserved this way are never counted as missing (below).
+    const preservedPropEdits: Record<string, string | number | boolean> = Object.create(null);
+    const preservedAdjustmentEdits: Record<string, unknown> = Object.create(null);
     const writeProps = async (props: Record<string, string | number | boolean>, continueOnError = false) => {
       let firstError: unknown = null;
       let failed = false;
@@ -1713,11 +1782,54 @@ export const PlaylistsView: React.FC<{
     // during-restore edit (and preserved instead of rolled back).
     const sameValue = (a: unknown, b: unknown): boolean =>
       typeof a === 'number' && typeof b === 'number' ? Math.fround(a) === Math.fround(b) : a === b;
+    // Capture edits landed during restore-prep into the preserved maps
+    // above (called in the rewrite loop AFTER its drain, BEFORE the
+    // imported-value rewrite): a fresh value differing from BOTH the
+    // imported value and the pre-restore snapshot is a during-restore
+    // edit. Later captures overwrite earlier ones for a key (newest edit
+    // wins); keys no longer showing an edit keep their earlier capture.
+    const capturePreservedEdits = (): void => {
+      let fresh: ReturnType<typeof findWallpaperById>;
+      try { fresh = findWallpaperById(useAppStore.getState(), preset.wallpaperId); } catch { return; }
+      if (!fresh) return;
+      try {
+        const freshUserProperties = safeUserProperties(fresh);
+        for (const key of Object.keys(importedProps)) {
+          let freshValue: unknown;
+          try { freshValue = Object.hasOwn(freshUserProperties, key) ? freshUserProperties[key] : undefined; } catch { continue; }
+          if (freshValue !== undefined
+            && (typeof freshValue === 'string' || typeof freshValue === 'number' || typeof freshValue === 'boolean')
+            && !sameValue(freshValue, importedProps[key]) && !sameValue(freshValue, rollbackProps[key])) {
+            preservedPropEdits[key] = freshValue as string | number | boolean;
+          }
+        }
+      } catch { /* property capture is best-effort: the rollback re-read below still applies */ }
+      try {
+        const freshAdjustmentsRaw: unknown = (fresh as { adjustments?: unknown }).adjustments;
+        const freshAdjustments = freshAdjustmentsRaw && typeof freshAdjustmentsRaw === 'object' && !Array.isArray(freshAdjustmentsRaw)
+          ? freshAdjustmentsRaw as Record<string, unknown>
+          : {};
+        const snapshotRecord = snapshotAdjustments as unknown as Record<string, unknown>;
+        const importedRecord = preset.adjustments as unknown as Record<string, unknown>;
+        const keys = new Set([...Object.keys(snapshotRecord), ...Object.keys(importedRecord), ...Object.keys(freshAdjustments)]);
+        for (const key of keys) {
+          let freshValue: unknown;
+          try { freshValue = freshAdjustments[key]; } catch { continue; }
+          if (freshValue !== undefined && !sameValue(freshValue, importedRecord[key]) && !sameValue(freshValue, snapshotRecord[key])) {
+            preservedAdjustmentEdits[key] = freshValue;
+          }
+        }
+      } catch { /* adjustment capture is best-effort: the rollback merge below still applies */ }
+    };
     const rollback = async (): Promise<boolean> => {
       try {
         const fresh = findWallpaperById(useAppStore.getState(), preset.wallpaperId);
         const effectiveRollback: Record<string, string | number | boolean> = Object.create(null);
         for (const [k, v] of Object.entries(rollbackProps)) effectiveRollback[k] = v;
+        // Edits captured at rewrite time outrank the pre-restore snapshot
+        // (and count as restored, never missing, below): the fresh re-read
+        // further down still wins when it shows an even newer edit.
+        for (const [k, v] of Object.entries(preservedPropEdits)) effectiveRollback[k] = v;
         let effectiveMissing = 0;
         if (fresh) {
           for (const key of Object.keys(importedProps)) {
@@ -1759,6 +1871,11 @@ export const PlaylistsView: React.FC<{
               }
             }
           }
+          // Edits captured at rewrite time outrank the merge above: a
+          // fresh read that no longer shows them (store refreshed to the
+          // imported adjustments) must not resurrect the imported value
+          // over a during-restore edit.
+          for (const [k, v] of Object.entries(preservedAdjustmentEdits)) merged[k] = v;
           return merged;
         };
         const readFreshAdjustments = (): Record<string, unknown> | undefined => {
@@ -1862,6 +1979,12 @@ export const PlaylistsView: React.FC<{
       let rewriteQuiescent = false;
       for (let attempt = 0; attempt < 25 && !rewriteQuiescent; attempt += 1) {
         await drainWritesQuiescent();
+        // Capture edits that landed during restore-prep BEFORE the
+        // imported-value rewrite below overwrites them in the backend:
+        // the rollback re-applies these live (see preservedPropEdits), so
+        // the rewrite never ultimately overwrites a during-restore edit
+        // even though the preset must snapshot the file values here.
+        capturePreservedEdits();
         // Quiescence includes debounce timers: a write scheduled during the
         // rewrite may debounce, land AND settle before the hasPending check
         // below (its entry leaving the pending maps while it overwrote the
@@ -1999,7 +2122,9 @@ export const PlaylistsView: React.FC<{
     // is absent from the snapshot, with no prompt at all. The albums/
     // presets slices gate too: their existing-entry checks below would
     // otherwise judge against empty maps.
-    if (!playlistsLoaded || !useAppStore.getState().playlistsLoaded || !exportImportReadyNow()) {
+    let importGateReady = false;
+    try { importGateReady = !!playlistsLoaded && !!useAppStore.getState().playlistsLoaded && exportImportReadyNow(); } catch { importGateReady = false; }
+    if (!importGateReady) {
       toast.error(new Error('Your playlists have not loaded yet — try loading the file again in a moment.'));
       if (fileRef.current) fileRef.current.value = '';
       return;

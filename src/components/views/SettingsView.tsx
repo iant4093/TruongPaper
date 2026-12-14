@@ -449,9 +449,21 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
   const offerable = usableList.filter((a) => {
     try { return rustTrim(a.name) !== '' && [...a.name].length <= 200; } catch { return false; }
   });
+  const gpuKindLabel = (a: GpuAdapterInfo): string => {
+    try {
+      const k: unknown = a.kind;
+      return typeof k === 'string' && Object.hasOwn(GPU_KIND_LABEL, k)
+        ? GPU_KIND_LABEL[k as keyof typeof GPU_KIND_LABEL]
+        : 'other';
+    } catch { return 'other'; }
+  };
   const options: Array<readonly [string, string]> = offerable.length === 0
     ? [['auto', 'Automatic (recommended)']]
-    : offerable.map((a) => [keyOf(a), `${a.name} (${GPU_KIND_LABEL[a.kind]}${a === recommended && offerable.length > 1 ? ', recommended' : ''})`] as const);
+    : offerable.flatMap((a) => {
+        try {
+          return [[keyOf(a), `${a.name} (${gpuKindLabel(a)}${a === recommended && offerable.length > 1 ? ', recommended' : ''})`] as const];
+        } catch { return []; }
+      });
   // 'auto' is always offered: when the recommended adapter itself is not
   // offerable (invalid name), no mapped option carries the 'auto' key.
   if (!options.some(([key]) => key === 'auto')) options.unshift(['auto', 'Automatic (recommended)']);
@@ -1085,11 +1097,23 @@ export const SettingsView: React.FC = () => {
           <button type="button" className="button" disabled={backupBusy || installing}
             onFocus={() => { signOutHadFocusRef.current = true; }}
             onBlur={(event) => {
+              // Modal exemption: a blur into (or while) the sign-out confirm
+              // dialog is opening is part of THIS flow, not a move away —
+              // clearing the record there stranded the post-logout refocus
+              // on <body>. The click handler clears the record itself on a
+              // declined/gated/failed settle.
+              const related = event.relatedTarget;
+              if (related instanceof Element && related.closest?.('[aria-modal="true"], .modal-backdrop, .confirm-dialog')) return;
+              if (!(related instanceof Node)) {
+                try {
+                  if (document.querySelector('[aria-modal="true"], .modal-backdrop, .confirm-dialog')) return;
+                } catch { /* no dialog present: fall through to the clear */ }
+              }
               // Mirror the sibling guards: a blur whose relatedTarget is not
               // inside this button — null (lost to <body>) included — is a
               // deliberate move away and clears the record. Keeping it on a
               // null blur let a later unrelated logout steal focus.
-              if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) signOutHadFocusRef.current = false;
+              if (!(related instanceof Node && event.currentTarget.contains(related))) signOutHadFocusRef.current = false;
             }}
             onClick={async () => {
             // Live recheck (backup/installing) before anything starts: a

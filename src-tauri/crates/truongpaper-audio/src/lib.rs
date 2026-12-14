@@ -724,13 +724,79 @@ mod cpal_backend {
         }
     }
 
+    /// Format preference for capture configs, best first: the formats
+    /// the loopback path converts natively, in the order `cpal` itself
+    /// prefers them (float, then the common integer widths), with the
+    /// remaining integer formats after. `None` for a format this cpal
+    /// version does not list (non-exhaustive enum) — such a config is
+    /// never handed to `build_capture_stream`.
+    fn sample_format_preference(format: SampleFormat) -> Option<u32> {
+        match format {
+            SampleFormat::F32 => Some(0),
+            SampleFormat::I16 => Some(1),
+            SampleFormat::U16 => Some(2),
+            SampleFormat::I32 => Some(3),
+            SampleFormat::U8 => Some(4),
+            SampleFormat::F64 => Some(5),
+            SampleFormat::I64 => Some(6),
+            SampleFormat::U32 => Some(7),
+            SampleFormat::I8 => Some(8),
+            SampleFormat::U64 => Some(9),
+            _ => None,
+        }
+    }
+
+    /// Searches a device's supported INPUT configs for the best
+    /// capturable one: highest-format-precedence range (see
+    /// [`sample_format_preference`]), materialized at 48 kHz clamped
+    /// into the range. A device whose DEFAULT config is an exotic
+    /// format (or one `build_input_stream` rejects) is then still
+    /// usable — the older code took the default config blindly and
+    /// failed the whole capture with "unsupported loopback sample
+    /// format". `None` when the device enumerates no supported input
+    /// config (callers keep their default-config fallback).
+    fn preferred_input_config(device: &cpal::Device) -> Option<cpal::SupportedStreamConfig> {
+        let configs = device.supported_input_configs().ok()?;
+        let mut best: Option<(u32, cpal::SupportedStreamConfig)> = None;
+        for range in configs {
+            if range.channels() == 0 {
+                continue;
+            }
+            let Some(rank) = sample_format_preference(range.sample_format()) else {
+                continue;
+            };
+            if best
+                .as_ref()
+                .is_some_and(|(best_rank, _)| rank >= *best_rank)
+            {
+                continue;
+            }
+            let mut rate = 48_000u32;
+            if rate < range.min_sample_rate().0 {
+                rate = range.min_sample_rate().0;
+            } else if rate > range.max_sample_rate().0 {
+                rate = range.max_sample_rate().0;
+            }
+            if let Some(cfg) = range.try_with_sample_rate(cpal::SampleRate(rate)) {
+                let is_best = rank == 0;
+                best = Some((rank, cfg));
+                if is_best {
+                    break;
+                }
+            }
+        }
+        best.map(|(_, cfg)| cfg)
+    }
+
     #[cfg(target_os = "windows")]
     fn find_device(host: &cpal::Host) -> Option<(cpal::Device, cpal::SupportedStreamConfig)> {
         let dev = host.default_output_device()?;
-        let cfg = dev
-            .default_output_config()
-            .or_else(|_| dev.default_input_config())
-            .ok()?;
+        // Prefer a searched supported input config in a capturable
+        // format; fall back to the device defaults (the WASAPI loopback
+        // input may not enumerate on every driver).
+        let cfg = preferred_input_config(&dev)
+            .or_else(|| dev.default_output_config().ok())
+            .or_else(|| dev.default_input_config().ok())?;
         Some((dev, cfg))
     }
 
@@ -746,7 +812,9 @@ mod cpal_backend {
                 || name.contains("loopback")
                 || name.contains("soundflower")
             {
-                if let Ok(cfg) = dev.default_input_config() {
+                if let Some(cfg) =
+                    preferred_input_config(&dev).or_else(|| dev.default_input_config().ok())
+                {
                     return Some((dev, cfg));
                 }
             }
@@ -754,7 +822,13 @@ mod cpal_backend {
         None
     }
 
-    /// Builds a stream supporting F32, I16 and U16 sample formats, pushing normalized f32 frames.
+    /// Builds a stream supporting every `cpal` sample format this
+    /// version lists (F32/F64 pass through; the integer formats are
+    /// normalized to [-1, 1] f32), pushing normalized f32 frames. A
+    /// device whose only/default format is e.g. I32 or U8 previously
+    /// failed the whole capture as "unsupported loopback sample
+    /// format"; converting here (with the config search in
+    /// `find_device` preferring the plain formats) keeps it usable.
     fn build_capture_stream(
         device: &cpal::Device,
         config: &cpal::SupportedStreamConfig,
@@ -768,6 +842,25 @@ mod cpal_backend {
             failed.store(true, Ordering::Relaxed);
         };
 
+        macro_rules! converted_stream {
+            ($ty:ty, $to_f32:expr) => {{
+                let mut scratch: Vec<f32> = Vec::new();
+                let to_f32 = $to_f32;
+                device
+                    .build_input_stream(
+                        &stream_config,
+                        move |data: &[$ty], _: &cpal::InputCallbackInfo| {
+                            scratch.clear();
+                            scratch.extend(data.iter().map(|&s| to_f32(s)));
+                            push_from_callback(&ring, &scratch, channels);
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .ok()
+            }};
+        }
+
         match config.sample_format() {
             SampleFormat::F32 => device
                 .build_input_stream(
@@ -779,36 +872,27 @@ mod cpal_backend {
                     None,
                 )
                 .ok(),
-            SampleFormat::I16 => {
-                let mut scratch: Vec<f32> = Vec::new();
-                device
-                    .build_input_stream(
-                        &stream_config,
-                        move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                            scratch.clear();
-                            scratch.extend(data.iter().map(|&s| s as f32 / 32768.0));
-                            push_from_callback(&ring, &scratch, channels);
-                        },
-                        err_fn,
-                        None,
-                    )
-                    .ok()
+            SampleFormat::F64 => converted_stream!(f64, |s: f64| s as f32),
+            SampleFormat::I8 => converted_stream!(i8, |s: i8| s as f32 / 128.0),
+            SampleFormat::I16 => converted_stream!(i16, |s: i16| s as f32 / 32768.0),
+            SampleFormat::I32 => {
+                converted_stream!(i32, |s: i32| (s as f64 / 2_147_483_648.0) as f32)
             }
+            SampleFormat::I64 => {
+                converted_stream!(i64, |s: i64| (s as f64 / 9_223_372_036_854_775_808.0)
+                    as f32)
+            }
+            SampleFormat::U8 => converted_stream!(u8, |s: u8| (s as f32 - 128.0) / 128.0),
             SampleFormat::U16 => {
-                let mut scratch: Vec<f32> = Vec::new();
-                device
-                    .build_input_stream(
-                        &stream_config,
-                        move |data: &[u16], _: &cpal::InputCallbackInfo| {
-                            scratch.clear();
-                            scratch.extend(data.iter().map(|&s| (s as f32 - 32768.0) / 32768.0));
-                            push_from_callback(&ring, &scratch, channels);
-                        },
-                        err_fn,
-                        None,
-                    )
-                    .ok()
+                converted_stream!(u16, |s: u16| (s as f32 - 32768.0) / 32768.0)
             }
+            SampleFormat::U32 => converted_stream!(u32, |s: u32| ((s as f64 - 2_147_483_648.0)
+                / 2_147_483_648.0)
+                as f32),
+            SampleFormat::U64 => converted_stream!(u64, |s: u64| ((s as f64
+                - 9_223_372_036_854_775_808.0)
+                / 9_223_372_036_854_775_808.0)
+                as f32),
             _ => None,
         }
     }

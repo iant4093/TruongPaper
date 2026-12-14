@@ -5988,7 +5988,7 @@ mod tests {
         for i in 0..(MAX_PENDING_MANUAL_NOTES + 10) {
             note_manual_rotation(Some(&format!("BOUND-X-{i}")), false);
         }
-        assert!(take_manual_notes().len() <= MAX_PENDING_MANUAL_NOTES);
+        assert_eq!(take_manual_notes().len(), MAX_PENDING_MANUAL_NOTES);
     }
 
     #[test]
@@ -6020,10 +6020,15 @@ mod tests {
 
     #[test]
     fn forced_next_requests_are_bounded() {
+        // Under the shared manual-notes lock (like the other draining
+        // tests) with a pre-drain, so no concurrent tick drain can
+        // shrink the queue between the flood and the exact-cap assert.
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let _ = take_forced_next();
         for _ in 0..(MAX_PENDING_MANUAL_NOTES + 10) {
             request_next("X");
         }
-        assert!(take_forced_next().len() <= MAX_PENDING_MANUAL_NOTES);
+        assert_eq!(take_forced_next().len(), MAX_PENDING_MANUAL_NOTES);
     }
 
     #[test]

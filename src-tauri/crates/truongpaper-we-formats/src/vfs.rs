@@ -1539,7 +1539,13 @@ impl WeVirtualFileSystem {
             // name instead of carrying a literal `。` segment past the
             // reserved-name guard to a loose/pkg file. Multi-dot folds
             // (`..`, `...`) still reject below as traversal.
-            if seg_folded == "." {
+            // A comma-only segment folds the same way: a folded
+            // length-1 junk char (`,` — including fullwidth/cedilla
+            // forms folding to it) is stripped to empty by DOS
+            // trailing-comma normalization, so it drops like `.`
+            // rather than slipping past the trailing-junk reject
+            // below (which exempts length-1 segments for the dot).
+            if seg_folded == "." || seg_folded == "," {
                 continue;
             }
             // Trim leading DOS junk (space/tab/dot/comma and Zs spaces,

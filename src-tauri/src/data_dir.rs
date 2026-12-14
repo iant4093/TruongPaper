@@ -79,7 +79,22 @@ fn read_marker(new_dir: &Path) -> MarkerRead {
     // the first-line parse to at most 16 MiB + 1 read bytes.
     use std::io::Read as _;
     let read_result: std::io::Result<String> = (|| {
-        let mut file = open_no_follow(&marker_path(new_dir))?;
+        // `lstat` BEFORE any open: opening a FIFO (or other non-regular
+        // file planted at the marker path) blocks until a writer
+        // appears, so the post-open `is_file` check below could never
+        // run for one. A non-regular path (FIFO, device, symlink,
+        // directory) is present-but-corrupt here — reported
+        // unreadable (pending move retained), never absent; a missing
+        // path propagates its `NotFound` to the `Absent` arm below.
+        // The post-open recheck stays for a swap racing this stat.
+        let marker = marker_path(new_dir);
+        if !std::fs::symlink_metadata(&marker)?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "migration marker is not a regular file",
+            ));
+        }
+        let mut file = open_no_follow(&marker)?;
         if !file.metadata()?.is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -2126,61 +2141,54 @@ fn read_valid_persisted_link_manifest(new_dir: &Path) -> Option<Vec<Vec<String>>
     (!rels.is_empty() && rels.iter().all(|rel| !rel.is_empty())).then_some(rels)
 }
 
-/// Reads the persisted pre-move snapshot under `new_dir` (empty when
-/// absent/unreadable/oversized — the in-process snapshot and live captures
-/// still apply).
-fn read_persisted_link_manifest(new_dir: &Path) -> Vec<Vec<String>> {
-    const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
-    let path = new_dir.join(LINK_RELS_MANIFEST);
-    match std::fs::metadata(&path) {
-        Ok(meta) if meta.is_file() && meta.len() <= MAX_MANIFEST_BYTES => {}
-        _ => return Vec::new(),
-    }
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    serde_json::from_str::<Vec<Vec<String>>>(&text).unwrap_or_default()
-}
-
-/// The rewrite's link-relative context: the pre-move snapshot, plus
-/// interior links captured live from the old root. Live new-root links
-/// are *intersected* with the pre-move snapshot instead of unioned: a
-/// symlink that only exists under the new root (created there after
-/// the move, or pre-existing there) was never a moved link, and
-/// treating it as one preserves `link\..\` tails through it verbatim
-/// against the wrong target. The old-root live capture is trusted
-/// unconditionally — it is also the crash-resume path (no in-process
-/// snapshot after a restart; whatever links remain under the old root
-/// are by construction pre-move links).
+/// The rewrite's link-relative context: the pre-move snapshot (the
+/// in-process capture and/or the persisted manifest — either is the
+/// complete pre-move set and short-circuits the live walks), plus, only
+/// when neither snapshot exists, interior links captured live from the
+/// old root (the crash-resume/direct-call fallback: whatever links
+/// remain under the old root are by construction pre-move links). Live
+/// new-root links are never consulted: a symlink that only exists
+/// under the new root (created there after the move, or pre-existing
+/// there) was never a moved link, and treating it as one preserves
+/// `link\..\` tails through it verbatim against the wrong target.
 fn rewrite_link_rels(old_dir: &Path, new_dir: &Path) -> Vec<Vec<String>> {
     // In-process snapshot first, then the persisted manifest from a
     // previous (crashed) process: on a crash-restart resume the
     // process-local snapshot is gone, but the manifest written before
     // the move still records every pre-move link rel.
-    let mut snapshot: Vec<Vec<String>> = PREMOVE_LINK_RELS
-        .lock()
-        .ok()
-        .and_then(|guard| guard.get(&old_dir.display().to_string()).cloned())
-        .unwrap_or_default();
-    for rel in read_persisted_link_manifest(new_dir) {
-        if !snapshot.contains(&rel) {
-            snapshot.push(rel);
-        }
-    }
-    let mut rels: Vec<Vec<String>> = snapshot.clone();
-    for (link, _) in capture_interior_links(old_dir) {
-        if let Some(rel) = link_rel_segments(old_dir, &link) {
-            if !rels.contains(&rel) {
-                rels.push(rel);
+    let in_process_snapshot = PREMOVE_LINK_RELS.lock().ok().and_then(|guard| {
+        guard
+            .get(&old_dir.display().to_string())
+            .map(|rels| rels.clone())
+    });
+    let mut snapshot: Vec<Vec<String>> = in_process_snapshot.clone().unwrap_or_default();
+    // A *valid* persisted manifest (parseable, non-empty — see
+    // `read_valid_persisted_link_manifest`) is likewise a complete
+    // pre-move snapshot: `persist_premove_link_manifest` writes it
+    // before any entry is renamed.
+    let persisted_snapshot = read_valid_persisted_link_manifest(new_dir);
+    if let Some(persisted) = &persisted_snapshot {
+        for rel in persisted {
+            if !snapshot.contains(rel) {
+                snapshot.push(rel.clone());
             }
         }
     }
-    for (link, _) in capture_interior_links(new_dir) {
-        if let Some(rel) = link_rel_segments(new_dir, &link) {
-            // Intersect, don't union: keep a live new-root rel only when
-            // the pre-move snapshot already recorded it (it is then in
-            // `rels` by construction above).
-            if snapshot.contains(&rel) && !rels.contains(&rel) {
+    // Early exit when the snapshot covers the move: either source above
+    // is by construction the COMPLETE pre-move link set, so the live
+    // walks below can only re-derive it — the old-root walk is the
+    // fallback for a resume with no snapshot at all (direct callers,
+    // an absent/corrupt manifest), and the new-root walk was dead
+    // (it intersected with the snapshot the result already contained,
+    // so it could never add a rel). Skipping both walks keeps the
+    // rewrite off a full-tree scan on the normal move path.
+    if in_process_snapshot.is_some() || persisted_snapshot.is_some() {
+        return snapshot;
+    }
+    let mut rels: Vec<Vec<String>> = snapshot;
+    for (link, _) in capture_interior_links(old_dir) {
+        if let Some(rel) = link_rel_segments(old_dir, &link) {
+            if !rels.contains(&rel) {
                 rels.push(rel);
             }
         }
@@ -2421,16 +2429,17 @@ fn make_relative_path(from_dir: &Path, to: &Path) -> Option<PathBuf> {
 
 /// The rewritten target for a *relative* link that escapes the old
 /// root's interior, or `None` to keep the link text verbatim. The
-/// target is resolved lexically against the link's OLD directory: a
-/// resolution still inside `old_root` (or at it) moves with the tree,
-/// so the same relative text resolves to the new-root counterpart and
-/// is kept. A resolution outside the interior (the relative text
-/// climbs out of the old root) would resolve to a different place
-/// from the link's NEW directory whenever the new root sits at a
-/// different depth/location, so it is rewritten as the relative path
-/// from the new link directory to the original resolved target (an
-/// absolute original target when no relative spelling crosses, e.g.
-/// different drives).
+/// target is resolved lexically against the link's OLD directory, then
+/// canonicalized (longest existing ancestor) for both the inside test
+/// and the relativize: a resolution still inside `old_root` (or at it)
+/// moves with the tree, so the same relative text resolves to the
+/// new-root counterpart and is kept. A resolution outside the interior
+/// (the relative text climbs out of the old root) would resolve to a
+/// different place from the link's NEW directory whenever the new root
+/// sits at a different depth/location, so it is rewritten as the
+/// relative path from the new link directory (canonical form) to the
+/// original resolved target (an absolute original target when no
+/// relative spelling crosses, e.g. different drives).
 fn relative_escaping_link_target(
     old_link_dir: &Path,
     new_link_dir: &Path,
@@ -2441,21 +2450,34 @@ fn relative_escaping_link_target(
         return None;
     }
     let resolved = lexical_normalize_path(&old_link_dir.join(target));
+    // Canonical forms for the inside test and the relativize below: the
+    // supplied old/new spellings may reach the same folders through
+    // alias (junction/symlink) components whose physical depth differs
+    // from the spelled depth, so a purely lexical compare/relativize
+    // miscounts `..` steps (an interior target reads as escaping, or
+    // the rewritten relative path lands in the wrong folder). The
+    // canonical-or-lexical form resolves the longest existing ancestor
+    // (the old tree may already be renamed away) and appends the tail.
+    let resolved_canonical = canonical_or_lexical_path(&resolved);
     let roots = [
         lexical_normalize_path(old_root),
         lexical_normalize_path(&PathBuf::from(canonical_dir_string(old_root))),
+        canonical_or_lexical_path(old_root),
     ];
     if roots
         .iter()
         .any(|root| resolved == *root || resolved.starts_with(root))
+        || roots
+            .iter()
+            .any(|root| resolved_canonical == *root || resolved_canonical.starts_with(root))
     {
         return None;
     }
-    let new_dir = lexical_normalize_path(new_link_dir);
-    match make_relative_path(&new_dir, &resolved) {
+    let new_dir = canonical_or_lexical_path(new_link_dir);
+    match make_relative_path(&new_dir, &resolved_canonical) {
         Some(relative) if relative != target => Some(relative),
         Some(_) => None,
-        None => Some(resolved),
+        None => Some(resolved_canonical),
     }
 }
 
@@ -2545,6 +2567,179 @@ fn remove_link_at(path: &Path, is_dir: bool) -> std::io::Result<()> {
     std::fs::remove_file(path)
 }
 
+/// Creates a directory junction at `link` pointing at `target`
+/// (Windows `FSCTL_SET_REPARSE_POINT` with `IO_REPARSE_TAG_MOUNT_POINT`).
+/// A junction needs no privilege (unlike `symlink_dir`, which requires
+/// Developer Mode or elevation), which is what recreating a moved
+/// interior dir link must not depend on. Junctions only carry absolute
+/// targets, so a relative `target` is resolved (lexically) against the
+/// link's parent first — the created junction then names the same
+/// folder the relative text named at creation time.
+#[cfg(windows)]
+fn create_junction(target: &Path, link: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut std::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut std::ffi::c_void,
+        ) -> *mut std::ffi::c_void;
+        fn DeviceIoControl(
+            h_device: *mut std::ffi::c_void,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const std::ffi::c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut std::ffi::c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+    }
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    // FSCTL_SET_REPARSE_POINT: CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 41,
+    // METHOD_BUFFERED, FILE_ANY_ACCESS).
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    // IO_REPARSE_TAG_MOUNT_POINT (junction).
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+    let absolute = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        let joined = link.parent().unwrap_or_else(|| Path::new("")).join(target);
+        let joined = if joined.is_absolute() {
+            joined
+        } else {
+            std::env::current_dir()?.join(joined)
+        };
+        lexical_normalize_path(&joined)
+    };
+    let print_name = strip_verbatim_prefix(&absolute.to_string_lossy());
+    let substitute_name = if let Some(rest) = print_name.strip_prefix(r"\\") {
+        format!(r"\??\UNC\{rest}")
+    } else {
+        format!(r"\??\{print_name}")
+    };
+    let substitute_utf16: Vec<u16> = substitute_name.encode_utf16().collect();
+    let print_utf16: Vec<u16> = print_name.encode_utf16().collect();
+    let mut path_buffer: Vec<u16> =
+        Vec::with_capacity(substitute_utf16.len() + print_utf16.len() + 2);
+    path_buffer.extend(&substitute_utf16);
+    path_buffer.push(0);
+    path_buffer.extend(&print_utf16);
+    path_buffer.push(0);
+    let path_buffer_bytes = path_buffer.len().checked_mul(2).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "junction target path too long",
+        )
+    })?;
+    let substitute_length = u16::try_from(substitute_utf16.len() * 2).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "junction target path too long",
+        )
+    })?;
+    let print_length = u16::try_from(print_utf16.len() * 2).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "junction target path too long",
+        )
+    })?;
+    let print_offset = substitute_length.checked_add(2).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "junction target path too long",
+        )
+    })?;
+    // ReparseDataLength covers everything after the tag/length/reserved
+    // header: the four name-offset/length fields plus the path buffer.
+    let reparse_data_length = u16::try_from(8 + path_buffer_bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "junction target path too long",
+        )
+    })?;
+    let mut buffer: Vec<u8> = Vec::with_capacity(8 + 8 + path_buffer_bytes);
+    buffer.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buffer.extend_from_slice(&reparse_data_length.to_le_bytes());
+    buffer.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    buffer.extend_from_slice(&0u16.to_le_bytes()); // SubstituteNameOffset
+    buffer.extend_from_slice(&substitute_length.to_le_bytes());
+    buffer.extend_from_slice(&print_offset.to_le_bytes());
+    buffer.extend_from_slice(&print_length.to_le_bytes());
+    for unit in &path_buffer {
+        buffer.extend_from_slice(&unit.to_le_bytes());
+    }
+
+    // The reparse point is set on a freshly created directory at `link`.
+    std::fs::create_dir(link)?;
+    let wide: Vec<u16> = link
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path living for the
+    // call; the handle is closed on every path below, and is removed
+    // again (as the plain empty directory just created) on failure.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle as isize == -1 {
+        let err = std::io::Error::last_os_error();
+        let _ = std::fs::remove_dir(link);
+        return Err(err);
+    }
+    let mut bytes_returned: u32 = 0;
+    // SAFETY: `buffer` outlives the call and holds exactly the
+    // REPARSE_DATA_BUFFER bytes described above; no output buffer is
+    // passed (FSCTL_SET_REPARSE_POINT returns none).
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_REPARSE_POINT,
+            buffer.as_ptr().cast::<std::ffi::c_void>(),
+            buffer.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        )
+    };
+    let io_err = if ok == 0 {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
+    };
+    // SAFETY: `handle` came from the CreateFileW above and is closed once.
+    unsafe {
+        CloseHandle(handle);
+    }
+    match io_err {
+        Some(err) => {
+            let _ = std::fs::remove_dir(link);
+            Err(err)
+        }
+        None => Ok(()),
+    }
+}
+
 fn create_link_at(target: &Path, link: &Path, is_dir: bool) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -2554,7 +2749,21 @@ fn create_link_at(target: &Path, link: &Path, is_dir: bool) -> std::io::Result<(
     #[cfg(windows)]
     {
         if is_dir {
-            std::os::windows::fs::symlink_dir(target, link)
+            // Junction, not `symlink_dir`: recreating a moved dir link
+            // must not require Developer Mode/elevation, and the
+            // restore path in `remap_one_link` goes through this same
+            // helper, so a failed remap restores a junction too. Only
+            // if the junction itself cannot be created (e.g. the
+            // target path is not expressible as a mount point) fall
+            // back to a directory symlink, surfacing the junction
+            // error when that also fails.
+            match create_junction(target, link) {
+                Ok(()) => Ok(()),
+                Err(junction_err) => match std::os::windows::fs::symlink_dir(target, link) {
+                    Ok(()) => Ok(()),
+                    Err(_) => Err(junction_err),
+                },
+            }
         } else {
             std::os::windows::fs::symlink_file(target, link)
         }

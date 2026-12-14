@@ -305,8 +305,9 @@ fn open_project_json_no_follow(path: &Path, install_dir: &Path) -> Option<std::f
 }
 
 /// Parses `project.json` (tolerating a UTF-8 BOM). Oversized files are refused before reading,
-/// and a non-object document (e.g. JSON `null`) becomes an empty object so callers that index
-/// `general`/`file` never dereference null.
+/// and a non-object document (e.g. JSON `null`, an array, a bare string) is *unreadable*
+/// (`None`), matching the crate-side scan: substituting an empty object would let a corrupt
+/// document masquerade as a valid one with default metadata.
 pub fn read_project_json(install_dir: &Path) -> Option<Value> {
     let path = install_dir.join("project.json");
     // Bounded, confined read: the file is opened no-follow inside its
@@ -328,11 +329,7 @@ pub fn read_project_json(install_dir: &Path) -> Option<Value> {
         return None;
     }
     let value: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
-    Some(if value.is_object() {
-        value
-    } else {
-        Value::Object(Map::new())
-    })
+    value.is_object().then_some(value)
 }
 
 /// App-owned wallpaper folders whose file deletion is still pending (crash/failure between the
@@ -537,21 +534,29 @@ fn wallpaper_ids_equivalent(a: &str, b: &str) -> bool {
             .is_some_and(|canonical| Some(canonical) == canonical_workshop_wallpaper_id(b))
 }
 
+/// Winner rank of a stored spelling `id` against the trimmed/canonical
+/// target `trimmed`, shared by [`sorted_wallpaper_ids_equivalent`] (the
+/// `resolve_stored_wallpaper_id` ordering) and `list_wallpapers`' winner
+/// pick so both choose the same row: exact spelling first, then
+/// trim-equal, then canonical-only (zero-padded) matches — the
+/// trim-equal rank deliberately precedes the canonical-only rank —
+/// each by length then lexicographically.
+fn wallpaper_id_winner_rank(id: &str, trimmed: &str) -> (usize, usize, usize, String) {
+    (
+        usize::from(id != trimmed),
+        usize::from(id.trim() != trimmed),
+        id.len(),
+        id.to_string(),
+    )
+}
+
 /// `ids` filtered to those equivalent to `trimmed` (already trimmed),
 /// exact spelling first, then trim-equivalent, then canonical-only
 /// (zero-padded) matches, each by length then lexicographically.
 fn sorted_wallpaper_ids_equivalent(mut ids: Vec<String>, trimmed: &str) -> Vec<String> {
     ids.retain(|id| wallpaper_ids_equivalent(id, trimmed));
     ids.sort_by(|a, b| {
-        let rank = |id: &String| {
-            (
-                usize::from(id.as_str() != trimmed),
-                usize::from(id.trim() != trimmed),
-                id.len(),
-                id.clone(),
-            )
-        };
-        rank(a).cmp(&rank(b))
+        wallpaper_id_winner_rank(a, trimmed).cmp(&wallpaper_id_winner_rank(b, trimmed))
     });
     ids.dedup();
     ids
@@ -598,15 +603,11 @@ pub fn list_wallpapers(conn: &Connection) -> DbResult<Vec<WallpaperRow>> {
         let challenger_wins = match winner_by_trimmed.get(&key) {
             None => true,
             Some(&incumbent_idx) => {
-                let rank = |id: &String| {
-                    (
-                        usize::from(id.trim() != id.as_str()),
-                        usize::from(wallpaper_id_canonical_key(id) != id.trim()),
-                        id.len(),
-                        id.clone(),
-                    )
-                };
-                rank(&row.wallpaper_id) < rank(&rows[incumbent_idx].wallpaper_id)
+                // Same winner ordering as the resolve path
+                // (`wallpaper_id_winner_rank`, keyed on the canonical
+                // target): exact, then trim-equal, then canonical-only.
+                wallpaper_id_winner_rank(&row.wallpaper_id, &key)
+                    < wallpaper_id_winner_rank(&rows[incumbent_idx].wallpaper_id, &key)
             }
         };
         if challenger_wins {
@@ -1652,6 +1653,9 @@ pub fn scrub_wallpaper_from_playlists(
     // Trimmed once: playlist items are read-sanitized to trimmed ids, so
     // a padded argument (`" workshop:1 "`) must compare trimmed or the
     // scrub misses every playlist the rotation would still land on.
+    // Equivalence is the full wallpaper-id equivalence (trim *and*
+    // canonical numeric workshop form), so a zero-padded item spelling
+    // (`workshop:001`) scrubs too, at both sites below.
     let target_id = wallpaper_id.trim();
     let changed: Vec<Playlist> = list_playlists(conn)?
         .into_iter()
@@ -1660,7 +1664,7 @@ pub fn scrub_wallpaper_from_playlists(
                 matches!(
                     item,
                     crate::models::PlaylistItem::Workshop { wallpaper_id: id }
-                    if id.trim() == target_id
+                    if wallpaper_ids_equivalent(id, target_id)
                 )
             })
         })
@@ -1678,7 +1682,7 @@ pub fn scrub_wallpaper_from_playlists(
                 !matches!(
                     item,
                     crate::models::PlaylistItem::Workshop { wallpaper_id: id }
-                    if id.trim() == target_id
+                    if wallpaper_ids_equivalent(id, target_id)
                 )
             });
             changed_ids.push(playlist.playlist_id.clone());

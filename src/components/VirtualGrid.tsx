@@ -151,9 +151,16 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     // the bound scroller and rebind whenever a scheduled pass finds a different parent,
     // and also listen to window scroll for the document-scrolling case.
     let boundScroller = scrollParent(node);
+    // Guarded rAF/cancel: a throwing animation-frame implementation must
+    // not escape the scroll/resize/observer handler (or the unmount
+    // cleanup) that scheduled through it.
+    const safeCancelFrame = (id: number) => { try { cancelAnimationFrame(id); } catch { /* guarded */ } };
+    const safeRequestFrame = (cb: FrameRequestCallback): number => {
+      try { return requestAnimationFrame(cb); } catch { return 0; }
+    };
     const schedule = () => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => {
+      safeCancelFrame(frame);
+      frame = safeRequestFrame(() => {
         const next = scrollParent(ref.current);
         if (next !== boundScroller) {
           boundScroller?.removeEventListener('scroll', schedule);
@@ -169,7 +176,7 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     const observer = typeof ResizeObserver !== 'undefined' && node ? new ResizeObserver(schedule) : null;
     if (node) observer?.observe(node);
     return () => {
-      cancelAnimationFrame(frame);
+      safeCancelFrame(frame);
       boundScroller?.removeEventListener('scroll', schedule);
       window.removeEventListener('scroll', schedule);
       window.removeEventListener('resize', schedule);

@@ -159,7 +159,39 @@ fn normal_matrix(model: Mat4) -> Mat4 {
     // every entry passes. Either bound failing takes the rescaled
     // cofactor path below (a positive uniform rescale preserving every
     // direction at magnitudes the shader handles).
-    let exact_ok = exact.iter().all(|v| v.is_finite())
+    // Smallest-singular-value / conditioning check (f64 singular
+    // approx): row/col norms of the exact matrix alone miss a
+    // near-singular model whose rows are nearly dependent (every
+    // row/col norm moderate, one singular direction squashed below
+    // the shader's normalisation floor). Two estimates gate the exact
+    // path: the adjugate condition `|det| / ∏ row norms` of the model
+    // (Hadamard ratio — 1 for orthogonal rows, ~0 for dependent rows)
+    // must not be tiny, and the inverse-norm condition product
+    // `max row norm(model) * max row norm(exact)` (an upper estimate
+    // of `σmax/σmin`) must stay within the 1e12 anisotropy budget the
+    // per-axis rescale below already uses. Either failing takes the
+    // rescaled cofactor path, whose entries are bounded and centred.
+    let a_rows: [[f64; 3]; 3] = [[a, b, c], [d, e, f], [g, h, i]];
+    let row_norm = |r: &[f64]| r[0].hypot(r[1]).hypot(r[2]);
+    let a_row_norms: [f64; 3] = a_rows
+        .iter()
+        .map(|r| row_norm(r))
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let a_row_prod = a_row_norms[0] * a_row_norms[1] * a_row_norms[2];
+    let det_ratio = if a_row_prod > 0.0 && a_row_prod.is_finite() {
+        det.abs() / a_row_prod
+    } else {
+        0.0
+    };
+    let a_max_row = a_row_norms.iter().copied().fold(0.0f64, f64::max);
+    let exact_max_row = (0..3)
+        .map(|row| row_norm(&exact_f64[row * 3..row * 3 + 3]))
+        .fold(0.0f64, f64::max);
+    let well_conditioned = det_ratio >= 1e-12 && a_max_row * exact_max_row <= 1e12;
+    let exact_ok = well_conditioned
+        && exact.iter().all(|v| v.is_finite())
         && (0..3).all(|col| {
             let norm = ((0..3)
                 .map(|row| exact_f64[row * 3 + col].powi(2))

@@ -14,6 +14,7 @@ import {
   assertFileSha256,
   pinForTarget,
   sha256Bytes,
+  sha256File,
 } from './depotdownloader-pins.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -164,10 +165,22 @@ async function downloadFile(url, destPath, expectedSha256) {
   // Manual body iteration so each chunk read races a stall timer: no
   // bytes for DOWNLOAD_STALL_TIMEOUT_MS aborts the fetch (and the
   // catch below removes the temp file). A web-stream reader and an
-  // async iterator both yield `{ done, value }` from `next()`.
+  // async iterator both yield `{ done, value }` from `next()`. The
+  // `getReader()` fallback has `read()`, not `next()` — adapt it to
+  // the async-iterator shape (`read()` resolves the same
+  // `{ done, value }` record; `cancel()` stands in for `return()`).
   const bodyIterator = /** @type {any} */ (typeof response.body[Symbol.asyncIterator] === 'function'
     ? response.body[Symbol.asyncIterator]()
-    : response.body.getReader());
+    : (() => {
+        const reader = response.body.getReader();
+        return {
+          next: () => reader.read(),
+          return: async () => {
+            try { await reader.cancel(); } catch { /* best effort */ }
+            return { done: true, value: undefined };
+          },
+        };
+      })());
   const nextChunk = async () => {
     /** @type {ReturnType<typeof setTimeout> | undefined} */
     let stallTimer;
@@ -230,7 +243,15 @@ async function downloadFile(url, destPath, expectedSha256) {
       throw new Error(`SHA-256 mismatch for ${url}: expected ${expectedSha256}, got ${digest}`);
     }
   }
-  renameSync(tmpPath, destPath);
+  // Guard the final rename: on failure (destination locked on Windows,
+  // transient FS error) remove the temp file instead of orphaning it,
+  // and surface the original error.
+  try {
+    renameSync(tmpPath, destPath);
+  } catch (err) {
+    try { unlinkSync(tmpPath); } catch { /* best effort */ }
+    throw err;
+  }
 }
 
 /**
@@ -268,7 +289,14 @@ async function ensureLicenses() {
     let isDir = false;
     try { isDir = statSync(licensePath).isDirectory(); } catch { /* racing removal: plain unlink below tolerates it */ }
     if (isDir) rmSync(licensePath, { recursive: true, force: true });
-    else unlinkSync(licensePath);
+    else {
+      // Tolerate ENOENT (a racing removal between the exists/stat
+      // checks and here must not abort the refetch); surface anything
+      // else.
+      try { unlinkSync(licensePath); } catch (/** @type {any} */ err) {
+        if (err?.code !== 'ENOENT') throw err;
+      }
+    }
   }
   await downloadFile(
     `https://raw.githubusercontent.com/SteamRE/DepotDownloader/DepotDownloader_${version}/LICENSE`,
@@ -338,9 +366,12 @@ if (windows) {
   // again after the loop before any locked-stale error is thrown.
   const extractedMatchesPin = () => {
     try {
+      // Streaming capped hash (`sha256File`), never a whole-file read:
+      // the extracted exe is tens of MiB and a racing writer could
+      // grow it past the cap mid-read (over-cap fails closed here).
       return existsSync(extractedPath)
         && statSync(extractedPath).size > 0
-        && sha256Bytes(readFileSync(extractedPath)) === exeSha256;
+        && sha256File(extractedPath) === exeSha256;
     } catch {
       return false;
     }
@@ -352,7 +383,7 @@ if (windows) {
       lockedStalePath = null;
     } catch {
       let matches = false;
-      try { matches = sha256Bytes(readFileSync(extractedPath)) === exeSha256; } catch { matches = false; }
+      try { matches = sha256File(extractedPath) === exeSha256; } catch { matches = false; }
       if (matches) {
         extracted = true;
       } else {

@@ -1028,6 +1028,11 @@ export const AllWallpapersView: React.FC<{
     // flight for this download owns the away record — beginning a fresh
     // flight here must not erase it.
     const cancelFlightShared = downloadInFlightRef.current.has(workshopId) && isDownloadCancelling(workshopId);
+    // Snapshot the cancelling mark at retry start: a cancel begun DURING
+    // this retry (the card swaps to downloading and its Cancel shows while
+    // the retry promise is still pending) owns the mark/flight at settle —
+    // this settle must not clear either (see the finally below).
+    const cancellingAtRetryStart = isDownloadCancelling(workshopId);
     if (!cancelFlightShared) beginDownloadFlight(workshopId);
     markDownloadRetrying(workshopId);
     // Same generation guard as cancel: a dismiss that handled this
@@ -1071,8 +1076,9 @@ export const AllWallpapersView: React.FC<{
         // flight owns that mark, so this settle ends the shared record
         // itself; a superseded settle (ownsFlight false) leaves both the
         // mark and the flight to the newer cancel, as before.
-        if (ownsFlight) clearDownloadCancelling(workshopId);
-        if (!isDownloadCancelling(workshopId) && ownsFlight) endDownloadFlight(workshopId);
+        const cancelBegunDuringRetry = !cancellingAtRetryStart && isDownloadCancelling(workshopId);
+        if (ownsFlight && !cancelBegunDuringRetry) clearDownloadCancelling(workshopId);
+        if (!isDownloadCancelling(workshopId) && ownsFlight && !cancelBegunDuringRetry) endDownloadFlight(workshopId);
       });
   }, [downloadWorkshopItem, recoverDownloadFocus, beginDownloadFlight, endDownloadFlight, hadFocusInDownloadCardAtActivation]);
 
@@ -1120,19 +1126,32 @@ export const AllWallpapersView: React.FC<{
     // Had-focus initiation guard (mirrors the download recovery): only a
     // settle whose initiation actually had focus inside a card may reclaim
     // lost focus — a programmatic/unfocused initiation must not steal it.
-    const activeAtStart = document.activeElement;
-    const activeCardEl = activeAtStart instanceof Element ? activeAtStart.closest('.wallpaper-card') : null;
-    // This-card scoping: an active element inside ANOTHER wallpaper's card
-    // is not focus proof for THIS wallpaper (a dispatched activation for A
-    // while focus sits in B must not mint A's recovery or point A's flight
-    // at B's card). An id-less card cannot be attributed, so it still counts.
-    const activeCardId = activeCardEl?.getAttribute('data-wallpaper-id') ?? activeCardEl?.getAttribute('data-workshop-id') ?? null;
-    const thisCardEl = activeCardEl && (activeCardId === id || activeCardId === null) ? activeCardEl : null;
-    // WKWebView star clicks never focus: fall back to the card this
-    // wallpaper's latest root pointerdown landed in (recorded by
-    // refreshLiveCardEls whether or not a flight existed yet).
-    const pointerCardEl = favoritePointerCardRef.current.get(id) ?? null;
-    const cardEl = pointerCardEl ?? thisCardEl;
+    // DOM derivation guarded as a whole: a hostile/throwing DOM read
+    // (activeElement/closest/getAttribute, a throwing pointer-record
+    // element) must read as "no focus proof" — the flight below still
+    // registers and the write still runs (its settle just recovers no
+    // focus), instead of the throw escaping before either happens.
+    let cardEl: Element | null = null;
+    try {
+      const activeAtStart = document.activeElement;
+      const activeCardEl = activeAtStart instanceof Element ? activeAtStart.closest('.wallpaper-card') : null;
+      // This-card scoping: an active element inside ANOTHER wallpaper's card
+      // is not focus proof for THIS wallpaper (a dispatched activation for A
+      // while focus sits in B must not mint A's recovery or point A's flight
+      // at B's card). An id-less card cannot be attributed, so it still counts.
+      const activeCardId = activeCardEl?.getAttribute('data-wallpaper-id') ?? activeCardEl?.getAttribute('data-workshop-id') ?? null;
+      const thisCardEl = activeCardEl && (activeCardId === id || activeCardId === null) ? activeCardEl : null;
+      // WKWebView star clicks never focus: fall back to the card this
+      // wallpaper's latest root pointerdown landed in (recorded by
+      // refreshLiveCardEls whether or not a flight existed yet). A recorded
+      // element whose live card id names ANOTHER wallpaper is stale proof
+      // for this id (a move to that other card supersedes it — see
+      // refreshLiveCardEls) and is ignored.
+      const recordedPointerEl = favoritePointerCardRef.current.get(id) ?? null;
+      const pointerCardId = recordedPointerEl?.getAttribute('data-wallpaper-id') ?? recordedPointerEl?.getAttribute('data-workshop-id') ?? null;
+      const pointerCardEl = recordedPointerEl && (pointerCardId === id || pointerCardId === null) ? recordedPointerEl : null;
+      cardEl = pointerCardEl ?? thisCardEl;
+    } catch { cardEl = null; }
     const hadFocusAtInitiation = !!cardEl;
     // New write cycle for THIS wallpaper: a stale away record from before it
     // must not block this settle's recovery (away moves DURING the flight
@@ -1207,17 +1226,23 @@ export const AllWallpapersView: React.FC<{
   // search box only when focus was inside the card being dismissed (and
   // was actually lost to <body>) — never steal it from elsewhere.
   const dismissDownloadCard = useCallback((workshopId: string) => {
-    const active = document.activeElement;
-    // This-card scoping: focus inside ANOTHER download card is not proof
-    // for THIS card's dismiss (an id-less card cannot be attributed, so it
-    // still counts).
-    const activeCardEl = active instanceof HTMLElement ? active.closest?.('.wallpaper-card.is-downloading, .wallpaper-card.is-failed') : null;
-    const activeCardId = activeCardEl?.getAttribute('data-workshop-id') ?? activeCardEl?.getAttribute('data-wallpaper-id') ?? null;
-    const insideCard = (!!activeCardEl && (activeCardId === workshopId || activeCardId === null))
-      // WKWebView mouse clicks never focus the button, so activeElement
-      // proves nothing: consult the pointerdown/focus had-focus records
-      // for THIS card instead (set by the tracker above on the press).
-      || (downloadCardHadFocusRef.current && focusedDownloadIdRef.current === workshopId);
+    // Derivation guarded as a whole: a hostile/throwing DOM read must read
+    // as "no focus proof" (insideCard false) — the flight/dismiss below
+    // still register and run, instead of the throw escaping before either.
+    let insideCard = false;
+    try {
+      const active = document.activeElement;
+      // This-card scoping: focus inside ANOTHER download card is not proof
+      // for THIS card's dismiss (an id-less card cannot be attributed, so it
+      // still counts).
+      const activeCardEl = active instanceof HTMLElement ? active.closest?.('.wallpaper-card.is-downloading, .wallpaper-card.is-failed') : null;
+      const activeCardId = activeCardEl?.getAttribute('data-workshop-id') ?? activeCardEl?.getAttribute('data-wallpaper-id') ?? null;
+      insideCard = (!!activeCardEl && (activeCardId === workshopId || activeCardId === null))
+        // WKWebView mouse clicks never focus the button, so activeElement
+        // proves nothing: consult the pointerdown/focus had-focus records
+        // for THIS card instead (set by the tracker above on the press).
+        || (downloadCardHadFocusRef.current && focusedDownloadIdRef.current === workshopId);
+    } catch { insideCard = false; }
     if (insideCard) {
       // Establish the had-focus record at click time (activeElement inside
       // the card is ground truth even when a stray wheel-away had cleared
@@ -1301,13 +1326,23 @@ export const AllWallpapersView: React.FC<{
     // pointerdown record the WKWebView favorite recovery depends on.
     const card = event.target instanceof Element ? event.target.closest?.('.wallpaper-card') : null;
     if (!card) {
-      // A pointer press outside every card supersedes any earlier
-      // pointerdown-inside record for the favorite initiation check.
-      if (event.type === 'pointerdown') favoritePointerCardRef.current.clear();
+      // A pointer press (or a focus move) outside every card supersedes any
+      // earlier pointerdown-inside record for the favorite initiation check:
+      // the WKWebView proof must not survive a genuine move elsewhere.
+      if (event.type === 'pointerdown' || event.type === 'focusin' || event.type === 'focus') favoritePointerCardRef.current.clear();
       return;
     }
     const id = card.getAttribute('data-workshop-id') ?? card.getAttribute('data-wallpaper-id');
     if (!id) return;
+    // A pointer press / focus move landing in THIS card supersedes every
+    // other card's pointer record: a later dispatched favorite for A must
+    // not mint its recovery from a pointer that landed in B (this-card
+    // scoping, live at initiation as well as here).
+    if (event.type === 'pointerdown' || event.type === 'focusin' || event.type === 'focus') {
+      for (const otherId of [...favoritePointerCardRef.current.keys()]) {
+        if (otherId !== id) favoritePointerCardRef.current.delete(otherId);
+      }
+    }
     // Record the press for the favorite path even when no flight exists
     // yet (initiation reads it — see `favorite`); existing flights refresh
     // as before.

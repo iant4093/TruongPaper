@@ -198,13 +198,42 @@ fn write_marker(new_dir: &Path, old_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn clear_marker(new_dir: &Path) {
-    let _ = std::fs::remove_file(marker_path(new_dir));
+/// Removes one file, surfacing failures (except an already-gone
+/// `NotFound`) after one immediate retry for a transient lock. Used by
+/// [`clear_marker`] so a removal failure is never silently read as
+/// "migration complete" while the marker still stands.
+fn remove_file_surface(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        },
+    }
+}
+
+/// Clears the migration marker (and the persisted link manifest).
+/// Removal errors are logged and returned: callers that report the
+/// migration complete must not do so while the marker remains — the
+/// next launch retries the move/rewrite from the retained marker.
+fn clear_marker(new_dir: &Path) -> std::io::Result<()> {
+    let marker_result = remove_file_surface(&marker_path(new_dir));
     // The persisted pre-move link snapshot (see
     // `persist_premove_link_manifest`) is only needed while the migration
     // is pending; clear it with the marker so a later, unrelated move
     // never inherits a stale snapshot from a completed one.
-    let _ = std::fs::remove_file(new_dir.join(LINK_RELS_MANIFEST));
+    let manifest_result = remove_file_surface(&new_dir.join(LINK_RELS_MANIFEST));
+    let result = marker_result.and(manifest_result);
+    if let Err(err) = &result {
+        tracing::error!(
+            "could not clear the app data migration marker in {} ({err}); \
+             the marker remains so the migration is retried on the next launch",
+            new_dir.display()
+        );
+    }
+    result
 }
 
 /// Folds one char for case-insensitive comparison the way Unicode case folding
@@ -1139,9 +1168,19 @@ fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
         const O_NOFOLLOW: i32 = 0x2_0000;
         #[cfg(target_os = "linux")]
         const O_CLOEXEC: i32 = 0x8_0000;
+        #[cfg(target_os = "macos")]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(target_os = "linux")]
+        const O_NONBLOCK: i32 = 0o4000;
+        // O_NONBLOCK: a FIFO swapped in at `path` after the caller's
+        // lstat would otherwise block this open until a writer appears,
+        // before the post-open `is_file` fstat check can ever run. The
+        // flag is inert for regular files (every caller here fstats the
+        // handle and rejects non-regular files before reading), so the
+        // open returns and the fstat check fails closed instead.
         return std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(O_NOFOLLOW | O_CLOEXEC)
+            .custom_flags(O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
             .open(path);
     }
     #[cfg(windows)]
@@ -1253,6 +1292,10 @@ fn remove_verified_file(path: &Path, expected: VerifiedFileIdentity) -> std::io:
     const O_CLOEXEC: std::ffi::c_int = 0x8_0000;
     #[cfg(target_os = "linux")]
     const O_DIRECTORY: std::ffi::c_int = 0x1_0000;
+    #[cfg(target_os = "macos")]
+    const O_NONBLOCK: std::ffi::c_int = 0x0004;
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: std::ffi::c_int = 0o4000;
     const O_RDONLY: std::ffi::c_int = 0;
 
     let parent = path
@@ -1280,7 +1323,14 @@ fn remove_verified_file(path: &Path, expected: VerifiedFileIdentity) -> std::io:
     // SAFETY: plain openat/unlinkat on a NUL-terminated name relative to the
     // opened parent dirfd; the opened fd is wrapped in a File immediately.
     unsafe {
-        let fd = openat(dirfd, name_c.as_ptr(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        // O_NONBLOCK so a FIFO swapped in under this name cannot block
+        // the open here either: the fstat `is_file` check right below
+        // rejects it (the flag is inert for regular files).
+        let fd = openat(
+            dirfd,
+            name_c.as_ptr(),
+            O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK,
+        );
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -1641,7 +1691,12 @@ pub fn choose_and_migrate(
     // and clear any migration marker: its recorded old folder is this folder,
     // so the pending move it describes is already complete by definition.
     if same_canonical_dir(old_dir, new_dir) {
-        clear_marker(new_dir);
+        // A failed clear leaves the marker for the next launch's retry:
+        // keep using the old spelling (the same physical folder) this
+        // launch instead of reporting the migration complete.
+        if clear_marker(new_dir).is_err() {
+            return (old_dir.to_path_buf(), None);
+        }
         return (new_dir.to_path_buf(), None);
     }
     // A marker means a previous launch died somewhere in the move/rewrite sequence. Resume
@@ -1658,7 +1713,10 @@ pub fn choose_and_migrate(
                 old.display(),
                 old_dir.display()
             );
-            clear_marker(new_dir);
+            // Not this launch's marker: a failed clear is already
+            // logged by `clear_marker` and must not gate this launch's
+            // own (separate) migration decision on a stale marker.
+            let _ = clear_marker(new_dir);
             None
         }
         MarkerRead::Absent => None,
@@ -1688,7 +1746,9 @@ pub fn choose_and_migrate(
         // complete, so clear it and finish instead of moving a folder into
         // itself (see `same_canonical_dir`).
         if same_canonical_dir(&marker_old, new_dir) {
-            clear_marker(new_dir);
+            if clear_marker(new_dir).is_err() {
+                return (old_dir.to_path_buf(), None);
+            }
             return (new_dir.to_path_buf(), None);
         }
         // Presence distinguishes clean NotFound absence from other
@@ -1800,7 +1860,12 @@ pub fn choose_and_migrate(
                 if err.kind() == std::io::ErrorKind::NotFound
                     && path_gone_or_dangling_symlink(&marker_old)
                 {
-                    clear_marker(new_dir);
+                    // A failed clear keeps the marker: report the old
+                    // folder so the caller's rewrite re-runs (and its
+                    // clear retries) instead of claiming completion.
+                    if clear_marker(new_dir).is_err() {
+                        return (new_dir.to_path_buf(), Some(marker_old));
+                    }
                     return (new_dir.to_path_buf(), None);
                 }
                 tracing::warn!(
@@ -1812,7 +1877,12 @@ pub fn choose_and_migrate(
                 return (new_dir.to_path_buf(), None);
             }
         }
-        clear_marker(new_dir);
+        // As above: a failed clear must not report the migration done
+        // while the marker stands — route through the rewrite, whose
+        // own clear surfaces the error for a next-launch retry.
+        if clear_marker(new_dir).is_err() {
+            return (new_dir.to_path_buf(), Some(marker_old));
+        }
         return (new_dir.to_path_buf(), None);
     }
     // Clean absence (NotFound) only: a transient metadata error on
@@ -2030,52 +2100,64 @@ static PREMOVE_LINK_RELS: std::sync::LazyLock<
 /// restarted rewrite must still preserve `link\..\` tails from rels that
 /// no longer exist under the old root. Returns the snapshot it persisted.
 fn persist_premove_link_manifest(root: &Path, new_dir: &Path) -> std::io::Result<Vec<Vec<String>>> {
-    // Crash-resume guard: a manifest left by the crashed attempt is the
-    // COMPLETE pre-move snapshot. Re-capturing now (some links already
-    // moved out of the old root) and overwriting it — or overwriting the
-    // in-process snapshot — would lose the moved links' rels. Keep the
-    // existing persisted snapshot (and any in-process snapshot) intact;
-    // the manifest is cleared only after a successful rewrite
-    // (`clear_marker`). Fresh moves (no manifest yet) capture below.
-    let manifest_path = new_dir.join(LINK_RELS_MANIFEST);
-    if std::fs::symlink_metadata(&manifest_path).is_ok_and(|meta| meta.is_file()) {
-        // Only a *valid* manifest (parseable and non-empty) is trusted
-        // as the complete pre-move snapshot: a torn/corrupt/empty
-        // leftover (interrupted temp rename, truncated write) read
-        // back as `[]` and silently suppressed the recapture below,
-        // losing the moved links' rels the rewrite needs. Invalid
-        // manifests fall through and are recaptured (and overwritten
-        // by the rename below).
-        if let Some(existing) = read_valid_persisted_link_manifest(new_dir) {
-            if let Ok(mut guard) = PREMOVE_LINK_RELS.lock() {
-                guard
-                    .entry(root.display().to_string())
-                    .or_insert_with(|| existing.clone());
-            }
-            return Ok(existing);
-        }
-    }
     // Cap the collected snapshot at ~15 MiB of estimated serialized
     // bytes (the reader refuses manifests over 16 MiB): a pathological
     // tree of interior links must not force an unbounded allocation /
     // manifest write before the move even starts.
     const MAX_MANIFEST_ESTIMATE_BYTES: usize = 15 * 1024 * 1024;
+    let rel_bytes_of = |rel: &[String]| -> usize {
+        rel.iter()
+            .map(|seg| seg.len() + 3)
+            .sum::<usize>()
+            .saturating_add(4)
+    };
     let mut rels: Vec<Vec<String>> = Vec::new();
     let mut estimated_bytes = 2usize;
+    // Crash-resume union (not persisted-only trust): a valid manifest
+    // left by the crashed attempt covers the links that already moved
+    // out of the old root (a fresh capture cannot see them), while
+    // links still unmoved under `root` are recaptured below and
+    // unioned in — the persisted-only shortcut lost any rel the
+    // crashed attempt's snapshot did not carry (e.g. links created
+    // after it, or a manifest written by an older capture pass). Only
+    // a *valid* manifest (parseable and non-empty) is seeded: a
+    // torn/corrupt/empty leftover must not masquerade as a complete
+    // snapshot and suppress the recapture. When the union adds
+    // nothing, the manifest and any in-process snapshot stay intact
+    // (the manifest is cleared only after a successful rewrite, see
+    // `clear_marker`); when it grows, the union is persisted below by
+    // the same temp+rename write.
+    let mut resumed_existing: Option<Vec<Vec<String>>> = None;
+    let manifest_path = new_dir.join(LINK_RELS_MANIFEST);
+    if std::fs::symlink_metadata(&manifest_path).is_ok_and(|meta| meta.is_file()) {
+        if let Some(existing) = read_valid_persisted_link_manifest(new_dir) {
+            estimated_bytes = estimated_bytes
+                .saturating_add(existing.iter().map(|rel| rel_bytes_of(rel)).sum::<usize>());
+            rels.clone_from(&existing);
+            resumed_existing = Some(existing);
+        }
+    }
     for (link, _) in capture_interior_links(root) {
         let Some(rel) = link_rel_segments(root, &link) else {
             continue;
         };
-        let rel_bytes: usize = rel
-            .iter()
-            .map(|seg| seg.len() + 3)
-            .sum::<usize>()
-            .saturating_add(4);
+        if rels.contains(&rel) {
+            continue;
+        }
+        let rel_bytes = rel_bytes_of(&rel);
         if estimated_bytes.saturating_add(rel_bytes) > MAX_MANIFEST_ESTIMATE_BYTES {
             break;
         }
         estimated_bytes = estimated_bytes.saturating_add(rel_bytes);
         rels.push(rel);
+    }
+    if resumed_existing.as_ref() == Some(&rels) {
+        if let Ok(mut guard) = PREMOVE_LINK_RELS.lock() {
+            guard
+                .entry(root.display().to_string())
+                .or_insert_with(|| rels.clone());
+        }
+        return Ok(rels);
     }
     if let Ok(mut guard) = PREMOVE_LINK_RELS.lock() {
         guard.insert(root.display().to_string(), rels.clone());
@@ -2131,12 +2213,26 @@ fn persist_premove_link_manifest(root: &Path, new_dir: &Path) -> std::io::Result
 /// rather than masquerade as a complete snapshot of zero links).
 fn read_valid_persisted_link_manifest(new_dir: &Path) -> Option<Vec<Vec<String>>> {
     const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+    // No-follow, capped read (mirroring `read_marker`): a symlink at the
+    // manifest path must never be followed to an attacker-sized target,
+    // and a file growing between the size check and the read cannot
+    // exceed the cap (never more than cap + 1 bytes are pulled in).
+    use std::io::Read as _;
     let path = new_dir.join(LINK_RELS_MANIFEST);
-    match std::fs::metadata(&path) {
-        Ok(meta) if meta.is_file() && meta.len() <= MAX_MANIFEST_BYTES => {}
-        _ => return None,
+    let mut file = open_no_follow(&path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_MANIFEST_BYTES {
+        return None;
     }
-    let text = std::fs::read_to_string(&path).ok()?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
     let rels: Vec<Vec<String>> = serde_json::from_str(&text).ok()?;
     (!rels.is_empty() && rels.iter().all(|rel| !rel.is_empty())).then_some(rels)
 }
@@ -2428,52 +2524,70 @@ fn make_relative_path(from_dir: &Path, to: &Path) -> Option<PathBuf> {
 }
 
 /// The rewritten target for a *relative* link that escapes the old
-/// root's interior, or `None` to keep the link text verbatim. The
-/// target is resolved lexically against the link's OLD directory, then
-/// canonicalized (longest existing ancestor) for both the inside test
-/// and the relativize: a resolution still inside `old_root` (or at it)
-/// moves with the tree, so the same relative text resolves to the
-/// new-root counterpart and is kept. A resolution outside the interior
-/// (the relative text climbs out of the old root) would resolve to a
-/// different place from the link's NEW directory whenever the new root
-/// sits at a different depth/location, so it is rewritten as the
-/// relative path from the new link directory (canonical form) to the
-/// original resolved target (an absolute original target when no
-/// relative spelling crosses, e.g. different drives).
+/// root's interior, or `None` to keep the link text verbatim. Resolution
+/// is canonical-first: the link's OLD directory is canonicalized
+/// (longest existing ancestor) *before* the target text is joined, so
+/// a `symlink/..` tail resolves physically (the symlink target's
+/// parent) instead of lexically collapsing the symlink's own spelling
+/// (its parent) — and both the inside test and the relativize below
+/// use canonical forms, whose `..` counts are physical. A resolution
+/// still lexically *and* canonically inside `old_root` moves with the
+/// tree, so the same relative text resolves to the new-root
+/// counterpart and is kept. Two other shapes are rewritten from the
+/// link's NEW directory (canonical form):
+/// - canonical-outside (the text climbs out, or escapes physically
+///   through a symlink component): rewritten to the original resolved
+///   target (relative, or absolute when no relative spelling crosses,
+///   e.g. different drives);
+/// - canonical-inside via an external symlink re-entering the old
+///   root (lexically outside, physically in): the verbatim text would
+///   re-enter the *old* root from the new location, so the canonical
+///   target is mapped into its new-root counterpart first.
 fn relative_escaping_link_target(
     old_link_dir: &Path,
     new_link_dir: &Path,
     target: &Path,
     old_root: &Path,
+    new_root: &Path,
 ) -> Option<PathBuf> {
     if target.is_absolute() {
         return None;
     }
-    let resolved = lexical_normalize_path(&old_link_dir.join(target));
-    // Canonical forms for the inside test and the relativize below: the
-    // supplied old/new spellings may reach the same folders through
-    // alias (junction/symlink) components whose physical depth differs
-    // from the spelled depth, so a purely lexical compare/relativize
-    // miscounts `..` steps (an interior target reads as escaping, or
-    // the rewritten relative path lands in the wrong folder). The
-    // canonical-or-lexical form resolves the longest existing ancestor
-    // (the old tree may already be renamed away) and appends the tail.
-    let resolved_canonical = canonical_or_lexical_path(&resolved);
-    let roots = [
-        lexical_normalize_path(old_root),
-        lexical_normalize_path(&PathBuf::from(canonical_dir_string(old_root))),
-        canonical_or_lexical_path(old_root),
-    ];
-    if roots
-        .iter()
-        .any(|root| resolved == *root || resolved.starts_with(root))
-        || roots
-            .iter()
-            .any(|root| resolved_canonical == *root || resolved_canonical.starts_with(root))
-    {
+    // Canonical-first resolution (see doc): canonicalize the old link
+    // directory before joining, then canonicalize the joined target
+    // (longest existing ancestor; the old tree may already be renamed
+    // away, in which case the tail's `..` resolve lexically over the
+    // canonical ancestor).
+    let old_dir_canonical = canonical_or_lexical_path(old_link_dir);
+    let resolved_canonical = canonical_or_lexical_path(&old_dir_canonical.join(target));
+    let root_canonical = canonical_or_lexical_path(old_root);
+    let canonical_inside =
+        resolved_canonical == root_canonical || resolved_canonical.starts_with(&root_canonical);
+    // The purely lexical resolution, used only to tell a plain interior
+    // link (keep verbatim) from a re-enter (canonical inside, lexical
+    // outside).
+    let resolved_lexical = lexical_normalize_path(&old_link_dir.join(target));
+    let root_lexical = lexical_normalize_path(old_root);
+    let lexical_inside =
+        resolved_lexical == root_lexical || resolved_lexical.starts_with(&root_lexical);
+    let new_dir = canonical_or_lexical_path(new_link_dir);
+    if canonical_inside && lexical_inside {
         return None;
     }
-    let new_dir = canonical_or_lexical_path(new_link_dir);
+    if canonical_inside {
+        // Re-enter via an external symlink: map the canonical target
+        // into its new-root counterpart, then relativize from the new
+        // link directory.
+        let suffix = resolved_canonical
+            .strip_prefix(&root_canonical)
+            .unwrap_or_else(|_| Path::new(""));
+        let mapped = canonical_or_lexical_path(new_root).join(suffix);
+        return match make_relative_path(&new_dir, &mapped) {
+            Some(relative) if relative != target => Some(relative),
+            Some(_) => None,
+            None => Some(mapped),
+        };
+    }
     match make_relative_path(&new_dir, &resolved_canonical) {
         Some(relative) if relative != target => Some(relative),
         Some(_) => None,
@@ -2567,14 +2681,39 @@ fn remove_link_at(path: &Path, is_dir: bool) -> std::io::Result<()> {
     std::fs::remove_file(path)
 }
 
+/// The absolute target a junction at `link` must store for `target`.
+/// Junctions only carry absolute targets, so a relative `target` text
+/// is resolved against the link's *canonical* parent (longest existing
+/// ancestor), not its lexical parent: a lexical parent reached through
+/// an alias component sits at a different physical depth, and a stored
+/// absolute spelling resolved lexically against it would name a
+/// different folder than the relative text named at creation time
+/// (`alias/../x` physically climbs from the alias target's parent).
+#[allow(dead_code)] // Windows junction creation (see `create_junction`)
+fn junction_absolute_target(target: &Path, link: &Path) -> PathBuf {
+    if target.is_absolute() {
+        return target.to_path_buf();
+    }
+    let parent_path: PathBuf = match link
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        Some(parent) => parent.to_path_buf(),
+        None => std::env::current_dir().unwrap_or_default(),
+    };
+    let canonical_parent = canonical_or_lexical_path(&parent_path);
+    canonical_or_lexical_path(&canonical_parent.join(target))
+}
+
 /// Creates a directory junction at `link` pointing at `target`
 /// (Windows `FSCTL_SET_REPARSE_POINT` with `IO_REPARSE_TAG_MOUNT_POINT`).
 /// A junction needs no privilege (unlike `symlink_dir`, which requires
 /// Developer Mode or elevation), which is what recreating a moved
 /// interior dir link must not depend on. Junctions only carry absolute
-/// targets, so a relative `target` is resolved (lexically) against the
-/// link's parent first — the created junction then names the same
-/// folder the relative text named at creation time.
+/// targets, so a relative `target` is resolved against the link's
+/// canonical parent first (see [`junction_absolute_target`]) — the
+/// created junction then names the same folder the relative text named
+/// at creation time.
 #[cfg(windows)]
 fn create_junction(target: &Path, link: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
@@ -2611,17 +2750,7 @@ fn create_junction(target: &Path, link: &Path) -> std::io::Result<()> {
     // IO_REPARSE_TAG_MOUNT_POINT (junction).
     const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 
-    let absolute = if target.is_absolute() {
-        target.to_path_buf()
-    } else {
-        let joined = link.parent().unwrap_or_else(|| Path::new("")).join(target);
-        let joined = if joined.is_absolute() {
-            joined
-        } else {
-            std::env::current_dir()?.join(joined)
-        };
-        lexical_normalize_path(&joined)
-    };
+    let absolute = junction_absolute_target(target, link);
     let print_name = strip_verbatim_prefix(&absolute.to_string_lossy());
     let substitute_name = if let Some(rest) = print_name.strip_prefix(r"\\") {
         format!(r"\??\UNC\{rest}")
@@ -2846,9 +2975,9 @@ fn remap_descendant_links(
                     };
                     (mapped, target.clone())
                 } else {
-                    let Some(mapped) =
-                        relative_escaping_link_target(&dir_old, &dir_new, &target, old_root)
-                    else {
+                    let Some(mapped) = relative_escaping_link_target(
+                        &dir_old, &dir_new, &target, old_root, new_root,
+                    ) else {
                         continue;
                     };
                     let probe = dir_new.join(&mapped);
@@ -2943,6 +3072,7 @@ fn rename_entry_maybe_remap_link(
             to.parent().unwrap_or_else(|| Path::new("")),
             target,
             old_root,
+            new_root,
         ) {
             result = remap_one_link(to, target, *target_is_dir, &mapped);
         }
@@ -3584,7 +3714,18 @@ pub fn rewrite_moved_paths(
         );
         return Ok(changed);
     }
-    clear_marker(new_dir);
+    // Surface a failed clear instead of reporting the rewrite (and the
+    // migration) complete while the marker still stands: the caller
+    // logs the error and the next launch retries from the marker.
+    clear_marker(new_dir).map_err(|err| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+            Some(format!(
+                "could not clear the app data migration marker in {}: {err}",
+                new_dir.display()
+            )),
+        )
+    })?;
     Ok(changed)
 }
 
@@ -4893,6 +5034,68 @@ mod tests {
             resolved,
             lexical_normalize_path(&root.join("shared.txt")),
             "escaping relative link rewritten to reach the original target: {rewritten:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_reenter_via_external_symlink_maps_to_new_root() {
+        let root = temp("relative-reenter");
+        let old = root.join("old");
+        let new = root.join("deep").join("new");
+        std::fs::create_dir_all(old.join("wallpaper")).unwrap();
+        std::fs::create_dir_all(old.join("linkdir")).unwrap();
+        std::fs::create_dir_all(new.join("linkdir")).unwrap();
+        std::fs::write(old.join("wallpaper/w.txt"), "x").unwrap();
+        // External symlink re-entering the old root: lexically the
+        // target below sits at `<root>/external/...` (outside), but
+        // physically it is `<old>/wallpaper/w.txt`.
+        std::os::unix::fs::symlink(&old, root.join("external")).unwrap();
+        let target = PathBuf::from("../../external/wallpaper/w.txt");
+        let mapped = relative_escaping_link_target(
+            &old.join("linkdir"),
+            &new.join("linkdir"),
+            &target,
+            &old,
+            &new,
+        )
+        .expect("re-enter link is rewritten, not kept verbatim");
+        assert_eq!(
+            lexical_normalize_path(&new.join("linkdir").join(&mapped)),
+            lexical_normalize_path(&new.join("wallpaper/w.txt")),
+            "re-enter rewritten to the new-root counterpart: {mapped:?}"
+        );
+        // A plain interior relative link under the same roots is kept.
+        assert_eq!(
+            relative_escaping_link_target(
+                &old.join("linkdir"),
+                &new.join("linkdir"),
+                Path::new("../wallpaper/w.txt"),
+                &old,
+                &new,
+            ),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn junction_relative_target_resolves_against_canonical_parent() {
+        let root = temp("junction-canonical-parent");
+        let real_sub = root.join("real/sub");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        std::fs::create_dir_all(root.join("real/sibling")).unwrap();
+        std::os::unix::fs::symlink(&real_sub, root.join("alias")).unwrap();
+        // Lexically `alias/../sibling` would name `<root>/sibling`;
+        // physically the alias resolves to `real/sub`, so the junction
+        // must store `<root>/real/sibling`.
+        let stored = junction_absolute_target(Path::new("../sibling"), &root.join("alias/junc"));
+        assert_eq!(
+            stored,
+            root.join("real/sibling").canonicalize().unwrap(),
+            "{stored:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

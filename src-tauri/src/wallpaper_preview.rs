@@ -895,6 +895,10 @@ fn is_jpeg(bytes: &[u8]) -> bool {
     // not a preview we wrote (see the SOS gate below).
     let mut saw_dqt = false;
     let mut saw_dht = false;
+    // DHT tables actually defined (DC/AC by table id 0..=3), for the
+    // SOS Td/Ta selector check below.
+    let mut dht_dc_defined = [false; 4];
+    let mut dht_ac_defined = [false; 4];
     // SOF component ids/count, for the SOS component-relation checks.
     let mut sof_components: Vec<u8> = Vec::new();
     while pos + 1 < bytes.len() {
@@ -957,6 +961,21 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                     {
                         return false;
                     }
+                    // Td/Ta selectors (high/low nibbles of the byte
+                    // after Cs): JPEG defines only table ids 0..=3, and
+                    // the selected DC/AC Huffman tables must actually
+                    // have been defined by a DHT segment before this
+                    // SOS — a selector naming an undefined table is not
+                    // a decodable scan.
+                    let selector = bytes[at + 3 + 2 * i + 1];
+                    let (td, ta) = (selector >> 4, selector & 0x0F);
+                    if td > 3
+                        || ta > 3
+                        || !dht_dc_defined[td as usize]
+                        || !dht_ac_defined[ta as usize]
+                    {
+                        return false;
+                    }
                 }
                 saw_sos = true;
                 // Entropy scan: FF00 is a stuffed FF, FFDn are restarts,
@@ -984,14 +1003,76 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                 if len < 2 || at + len > bytes.len() {
                     return false;
                 }
-                // An empty table segment (`len == 2`: the length field
-                // alone, no table payload) describes no table at all,
-                // so it must not satisfy the SOS gate's saw-flags — only
-                // a segment carrying payload counts as the table our
-                // encoder emits.
-                if marker == 0xDB && len > 2 {
+                // Frame-header markers other than the SOF0/SOF2 our
+                // encoder emits (extended/differential/lossless/
+                // arithmetic sequential+progressive frames) are not a
+                // preview we wrote: a spliced `FFC1` beside a real frame
+                // must reject, not walk as an opaque segment.
+                if matches!(
+                    marker,
+                    0xC1 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
+                ) {
+                    return false;
+                }
+                // Table segments must actually describe tables (an empty
+                // `len == 2` segment, or a truncated/over-declared one,
+                // describes none): every DQT/DHT table in the segment
+                // is walked and range-checked, and only a fully valid
+                // segment counts toward the SOS gate's saw-flags.
+                if marker == 0xDB {
+                    // DQT: per table, 1 id byte (Pq<<4|Tq, Pq 0/1,
+                    // Tq 0..=3) + 64 (8-bit) or 128 (16-bit) values.
+                    let end = at + len;
+                    let mut off = at + 2;
+                    let mut tables = 0usize;
+                    while off < end {
+                        let pq_tq = bytes[off];
+                        let (pq, tq) = (pq_tq >> 4, pq_tq & 0x0F);
+                        if pq > 1 || tq > 3 {
+                            return false;
+                        }
+                        let values = if pq == 1 { 128 } else { 64 };
+                        if off + 1 + values > end {
+                            return false;
+                        }
+                        off += 1 + values;
+                        tables += 1;
+                    }
+                    if tables == 0 {
+                        return false;
+                    }
                     saw_dqt = true;
-                } else if marker == 0xC4 && len > 2 {
+                } else if marker == 0xC4 {
+                    // DHT: per table, 1 class/id byte (Tc<<4|Th,
+                    // Tc 0/1, Th 0..=3) + 16 code-length counts + the
+                    // symbols they declare (at least one).
+                    let end = at + len;
+                    let mut off = at + 2;
+                    let mut tables = 0usize;
+                    while off < end {
+                        if off + 17 > end {
+                            return false;
+                        }
+                        let (class, id) = (bytes[off] >> 4, (bytes[off] & 0x0F) as usize);
+                        if class > 1 || id > 3 {
+                            return false;
+                        }
+                        let symbols: usize =
+                            bytes[off + 1..off + 17].iter().map(|&c| c as usize).sum();
+                        if symbols == 0 || off + 17 + symbols > end {
+                            return false;
+                        }
+                        if class == 0 {
+                            dht_dc_defined[id] = true;
+                        } else {
+                            dht_ac_defined[id] = true;
+                        }
+                        off += 17 + symbols;
+                        tables += 1;
+                    }
+                    if tables == 0 {
+                        return false;
+                    }
                     saw_dht = true;
                 }
                 if matches!(marker, 0xC0 | 0xC2) {
@@ -1006,6 +1087,10 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                     // both dimensions are non-zero. A bare `FFC0 0002`
                     // bookend segment claimed a frame it never described.
                     if len < 8 {
+                        return false;
+                    }
+                    // Our encoder writes 8-bit samples only.
+                    if bytes[at + 2] != 8 {
                         return false;
                     }
                     let height = u16::from_be_bytes([bytes[at + 3], bytes[at + 4]]);
@@ -1025,10 +1110,35 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                     // bare count byte with no component specs) is not the
                     // frame our encoder wrote.
                     let components = bytes[at + 7] as usize;
-                    if components == 0 || len != 8 + 3 * components {
+                    if components == 0 || components > 4 || len != 8 + 3 * components {
                         return false;
                     }
-                    sof_components = (0..components).map(|i| bytes[at + 8 + 3 * i]).collect();
+                    // Per-component specs must be in valid ranges:
+                    // distinct ids, sampling factors H/V each 1..=4
+                    // with their sum of products within the JPEG
+                    // limit of 10, and a quantization table id 0..=3.
+                    let mut ids: Vec<u8> = Vec::with_capacity(components);
+                    let mut sampling_sum = 0usize;
+                    for i in 0..components {
+                        let base = at + 8 + 3 * i;
+                        let (id, sampling, quant) = (bytes[base], bytes[base + 1], bytes[base + 2]);
+                        if ids.contains(&id) {
+                            return false;
+                        }
+                        ids.push(id);
+                        let (h_factor, v_factor) = (sampling >> 4, sampling & 0x0F);
+                        if !(1..=4).contains(&h_factor) || !(1..=4).contains(&v_factor) {
+                            return false;
+                        }
+                        sampling_sum += usize::from(h_factor) * usize::from(v_factor);
+                        if quant > 3 {
+                            return false;
+                        }
+                    }
+                    if sampling_sum > 10 {
+                        return false;
+                    }
+                    sof_components = ids;
                     saw_sof = true;
                 }
                 pos = at + len;

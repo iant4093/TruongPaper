@@ -194,6 +194,27 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode; 
 
 const EMPTY_FEEDBACK_TOASTS: never[] = [];
 
+/** Stable no-op fallback for store-action selectors: a throwing action
+ *  getter (or a foreign non-function replacement) degrades to this single
+ *  identity instead of escaping the selector into render or handing
+ *  callers a non-callable. */
+const NOOP_ACTION = (): void => {};
+
+/** First usable monitor entry of a list: the fallback when no entry
+ *  matches the selected id is the first VALID entry, not blindly `[0]` —
+ *  a null/primitive/array entry at the head is treated as missing and
+ *  skipped instead of posing as the fallback display. Each entry probe
+ *  is individually guarded (a throwing proxy/`Array.isArray` reads as
+ *  missing and the scan continues). */
+const firstValidMonitorEntry = (list: readonly unknown[]): unknown => {
+  for (const entry of list) {
+    try {
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) return entry;
+    } catch { /* hostile entry: keep scanning for the first valid one */ }
+  }
+  return undefined;
+};
+
 /**
  * Isolation boundary for the shell feedback surfaces (`FeedbackHost`,
  * `StatusBanner`): they sit OUTSIDE the view/modal boundaries, so without
@@ -229,6 +250,14 @@ export class ShellFeedbackErrorBoundary extends React.Component<
   private lastCatchResetKey: unknown = undefined;
   private lastCatchToasts: unknown = undefined;
   private lastCatchStoreToasts: unknown = undefined;
+  // Catch-time confirm/trust identities: the feedback surface renders the
+  // confirm dialog and the untrusted-application prompt too, so a change
+  // to either slot AFTER the catch is a fresh reset signal exactly like a
+  // toasts change (a latch cleared only by toasts would strand a confirm/
+  // trust-caused throw forever). Recorded per-field guarded below.
+  private lastCatchConfirm: unknown = undefined;
+  private lastCatchConfirmQueue: unknown = undefined;
+  private lastCatchTrust: unknown = undefined;
   private hasCatchRecord = false;
 
   private clearCatchRecord(): void {
@@ -237,13 +266,25 @@ export class ShellFeedbackErrorBoundary extends React.Component<
     this.lastCatchResetKey = undefined;
     this.lastCatchToasts = undefined;
     this.lastCatchStoreToasts = undefined;
+    this.lastCatchConfirm = undefined;
+    this.lastCatchConfirmQueue = undefined;
+    this.lastCatchTrust = undefined;
   }
+
+  /** Guarded single-field store read for the catch record / subscriptions:
+   *  a throwing getter (or a nullish state) reads as `undefined`. */
+  private readStoreField = (read: () => unknown): unknown => {
+    try { return read(); } catch { return undefined; }
+  };
 
   componentDidCatch(error: unknown): void {
     this.lastCatchError = error;
     try { this.lastCatchResetKey = this.props.resetKey; } catch { this.lastCatchResetKey = undefined; }
     try { this.lastCatchToasts = this.props.toasts; } catch { this.lastCatchToasts = undefined; }
     try { this.lastCatchStoreToasts = useFeedback.getState()?.toasts; } catch { this.lastCatchStoreToasts = undefined; }
+    this.lastCatchConfirm = this.readStoreField(() => useFeedback.getState()?.confirm);
+    this.lastCatchConfirmQueue = this.readStoreField(() => useFeedback.getState()?.confirmQueue);
+    this.lastCatchTrust = this.readStoreField(() => useAppStore.getState()?.pendingUntrustedApplication);
     this.hasCatchRecord = true;
     safeConsoleError('A TruongPaper feedback surface failed', error);
   }
@@ -279,36 +320,83 @@ export class ShellFeedbackErrorBoundary extends React.Component<
   // mounted around a feedback surface without props still clears its
   // latch when the toasts list identity changes AFTER the catch. This is
   // also the ONLY reset path while no catch record exists (see above).
+  // The confirm slot (and its queue) are reset signals too: FeedbackHost
+  // renders the confirm dialog, so a latch caused by a confirm entry must
+  // clear when the confirm changes, not only when a toast arrives. The
+  // app store's trust slot (`pendingUntrustedApplication`, also rendered
+  // by FeedbackHost) gets the same treatment via its own subscription.
   private unsubscribeToasts: (() => void) | null = null;
+  private unsubscribeTrust: (() => void) | null = null;
+
+  /** Clear the latch exactly once for a verified post-catch signal.
+   *  Guarded like the componentDidUpdate path: the record is cleared only
+   *  after a successful setState, so a throwing setState leaves the record
+   *  in place for a later retry signal; this catch can never reset twice. */
+  private resetLatchFromSignal = (): void => {
+    try { this.setState({ hasError: false }); } catch { return; }
+    this.clearCatchRecord();
+  };
 
   componentDidMount(): void {
     try {
       this.unsubscribeToasts = useFeedback.subscribe((state, prevState) => {
         try {
           if (!this.state.hasError) return;
-          const next: unknown = state?.toasts;
-          const prev: unknown = prevState?.toasts;
-          if (next === prev) return;
-          // Same-commit suppression: the store change that produced the
-          // throwing commit is the catch-recorded identity — not a signal.
-          if (this.hasCatchRecord && next !== undefined
-            && (next === this.lastCatchStoreToasts
-              || (this.lastCatchToasts !== undefined && next === this.lastCatchToasts))) return;
-          // Refresh the record at the reset so this catch can never
-          // reset twice, then clear the latch exactly once. Guarded like
-          // the componentDidUpdate path: the record is cleared only after
-          // a successful setState, so a throwing setState leaves the
-          // record in place for a later retry signal.
-          try { this.setState({ hasError: false }); } catch { return; }
-          this.clearCatchRecord();
+          const nextToasts: unknown = this.readStoreField(() => state?.toasts);
+          const prevToasts: unknown = this.readStoreField(() => prevState?.toasts);
+          const nextConfirm: unknown = this.readStoreField(() => state?.confirm);
+          const prevConfirm: unknown = this.readStoreField(() => prevState?.confirm);
+          const nextQueue: unknown = this.readStoreField(() => state?.confirmQueue);
+          const prevQueue: unknown = this.readStoreField(() => prevState?.confirmQueue);
+          const toastsChanged = nextToasts !== prevToasts;
+          const confirmChanged = nextConfirm !== prevConfirm;
+          const queueChanged = nextQueue !== prevQueue;
+          if (!toastsChanged && !confirmChanged && !queueChanged) return;
+          // Same-commit suppression per signal: the store change that
+          // produced the throwing commit is the catch-recorded identity —
+          // not a signal. A signal is fresh when its changed identity
+          // differs from the catch record (an `undefined` next value is
+          // never suppression-equal, mirroring the toasts sentinel guard).
+          if (this.hasCatchRecord) {
+            const toastsFresh = toastsChanged && nextToasts !== undefined
+              && nextToasts !== this.lastCatchStoreToasts
+              && !((this.lastCatchToasts !== undefined) && nextToasts === this.lastCatchToasts);
+            const confirmFresh = confirmChanged && nextConfirm !== undefined
+              && nextConfirm !== this.lastCatchConfirm;
+            const queueFresh = queueChanged && nextQueue !== undefined
+              && nextQueue !== this.lastCatchConfirmQueue;
+            // A changed-but-undefined identity cannot be proven same-commit
+            // either; treat it as fresh (the subscription verified a change).
+            const anyFresh = toastsFresh || confirmFresh || queueFresh
+              || (toastsChanged && nextToasts === undefined)
+              || (confirmChanged && nextConfirm === undefined)
+              || (queueChanged && nextQueue === undefined);
+            if (!anyFresh) return;
+          }
+          this.resetLatchFromSignal();
         } catch { /* a hostile store shape never escapes the subscription */ }
       });
     } catch { /* subscription unavailable: the latch holds until remount */ }
+    try {
+      this.unsubscribeTrust = useAppStore.subscribe((state, prevState) => {
+        try {
+          if (!this.state.hasError) return;
+          const next: unknown = this.readStoreField(() => state?.pendingUntrustedApplication);
+          const prev: unknown = this.readStoreField(() => prevState?.pendingUntrustedApplication);
+          if (next === prev) return;
+          // Same-commit suppression, mirroring the toasts guard above.
+          if (this.hasCatchRecord && next !== undefined && next === this.lastCatchTrust) return;
+          this.resetLatchFromSignal();
+        } catch { /* a hostile store shape never escapes the subscription */ }
+      });
+    } catch { /* trust subscription unavailable: toasts/confirm resets still apply */ }
   }
 
   componentWillUnmount(): void {
     try { this.unsubscribeToasts?.(); } catch { /* already gone */ }
     this.unsubscribeToasts = null;
+    try { this.unsubscribeTrust?.(); } catch { /* already gone */ }
+    this.unsubscribeTrust = null;
   }
 
   render(): React.ReactNode {
@@ -471,8 +559,21 @@ export const App: React.FC = () => {
     }
     return out;
   }, [monitorKey]);
-  const selectedMonitorId = useAppStore((s) => s.selectedMonitorId);
-  const selectMonitor = useAppStore((s) => s.selectMonitor);
+  // Guarded selectors: a throwing state/action getter (or a foreign
+  // non-string/non-function replacement) degrades to null/no-op instead
+  // of escaping the selector into render.
+  const selectedMonitorId = useAppStore((s) => {
+    try {
+      const value: unknown = s.selectedMonitorId;
+      return typeof value === 'string' ? value : null;
+    } catch { return null; }
+  });
+  const selectMonitor = useAppStore((s) => {
+    try {
+      const value: unknown = s.selectMonitor;
+      return typeof value === 'function' ? value as typeof s.selectMonitor : NOOP_ACTION;
+    } catch { return NOOP_ACTION; }
+  });
   // Guarded Dropdown `onChange` wrapper: a throwing `selectMonitor`
   // (foreign store action / throwing subscriber) must neither escape the
   // Dropdown's choose path nor strand its menu open with focus lost —
@@ -483,9 +584,21 @@ export const App: React.FC = () => {
       selectMonitor(monitorId);
     } catch { /* selection failed; the dropdown still closes/restores */ }
   }, [selectMonitor]);
-  const writeError = useAppStore((s) => s.writeError);
-  const dismissWriteError = useAppStore((s) => s.dismissWriteError);
-  const photoSourceSelected = useAppStore((s) => s.selectedPhotoSource);
+  const writeError = useAppStore((s) => {
+    try {
+      const value: unknown = s.writeError;
+      return typeof value === 'string' ? value : null;
+    } catch { return null; }
+  });
+  const dismissWriteError = useAppStore((s) => {
+    try {
+      const value: unknown = s.dismissWriteError;
+      return typeof value === 'function' ? value as typeof s.dismissWriteError : NOOP_ACTION;
+    } catch { return NOOP_ACTION; }
+  });
+  const photoSourceSelected = useAppStore((s) => {
+    try { return !!s.selectedPhotoSource; } catch { return false; }
+  });
   // Guarded selectors: a throwing element getter (or a throwing state
   // read) degrades to the false/0 default for that element/read instead
   // of escaping the selector into render.
@@ -493,8 +606,15 @@ export const App: React.FC = () => {
     try {
       const list: unknown = s.wallpapers;
       const selectedId: unknown = s.selectedWallpaperId;
+      // Require a STRING id match on both sides: an undefined selected id
+      // must never "match" a null/primitive/id-less entry (both read
+      // `undefined` through `?.`), which would pose a phantom selection.
+      if (typeof selectedId !== 'string' || !selectedId) return false;
       return (Array.isArray(list) ? list : []).some((w) => {
-        try { return w?.wallpaperId === selectedId; } catch { return false; }
+        try {
+          const entryId: unknown = w?.wallpaperId;
+          return typeof entryId === 'string' && entryId === selectedId;
+        } catch { return false; }
       });
     } catch { return false; }
   });
@@ -502,8 +622,12 @@ export const App: React.FC = () => {
     try {
       const list: unknown = s.playlists;
       const selectedId: unknown = s.selectedPlaylistId;
+      if (typeof selectedId !== 'string' || !selectedId) return false;
       return (Array.isArray(list) ? list : []).some((p) => {
-        try { return p?.playlistId === selectedId; } catch { return false; }
+        try {
+          const entryId: unknown = p?.playlistId;
+          return typeof entryId === 'string' && entryId === selectedId;
+        } catch { return false; }
       });
     } catch { return false; }
   });
@@ -513,8 +637,12 @@ export const App: React.FC = () => {
       return typeof value === 'number' ? value : 0;
     } catch { return 0; }
   });
-  const authOpen = useEverTrue(useAppStore((s) => s.authModalOpen));
-  const previewOpen = useEverTrue(useAppStore((s) => !!s.inspectedWorkshop));
+  const authOpen = useEverTrue(useAppStore((s) => {
+    try { return !!s.authModalOpen; } catch { return false; }
+  }));
+  const previewOpen = useEverTrue(useAppStore((s) => {
+    try { return !!s.inspectedWorkshop; } catch { return false; }
+  }));
   const [activeTab, setActiveTab] = useState<StudioTab>('all');
   // Failed-only lazy-retry nonces, per view: a nonce rotates ONLY after
   // that view's boundary actually caught an error (see
@@ -747,7 +875,9 @@ export const App: React.FC = () => {
         } catch { /* keep scanning: a hostile entry is simply not the match */ }
       }
       if (m === undefined) {
-        try { m = monitors[0]; } catch { m = undefined; }
+        // First VALID entry is the fallback: a null/primitive head entry
+        // is missing, not the display to inspect.
+        m = firstValidMonitorEntry(monitors);
       }
       if (!m) return false;
       let source: unknown;
@@ -768,7 +898,9 @@ export const App: React.FC = () => {
       return false;
     } catch { return false; }
   });
-  const steamModalOpen = useAppStore((s) => s.authModalOpen);
+  const steamModalOpen = useAppStore((s) => {
+    try { return !!s.authModalOpen; } catch { return false; }
+  });
   // Steam-modal lazy-retry nonce, failed-only like the views: the boundary
   // records a failed nonce when it catches, and the active nonce rotates
   // to it ONLY at the next false→true open (the boundary-reset moment), so
@@ -787,7 +919,13 @@ export const App: React.FC = () => {
   const handleSteamBoundaryError = useCallback((nonceAtError: number) => {
     setSteamFailedNonce((prev) => (prev > nonceAtError ? prev : nonceAtError + 1));
   }, []);
-  const previewWorkshopId = useAppStore((s) => s.inspectedWorkshop?.workshopId ?? null);
+  const previewWorkshopId = useAppStore((s) => {
+    try {
+      const inspected: unknown = s.inspectedWorkshop;
+      const value: unknown = (inspected as { workshopId?: unknown } | null | undefined)?.workshopId;
+      return typeof value === 'string' ? value : null;
+    } catch { return null; }
+  });
   // The preview boundary key must stay stable while the modal's exit
   // animation is pending: `previewOpen` (useEverTrue) keeps
   // WorkshopPreviewModal mounted after close precisely so its internal
@@ -878,8 +1016,18 @@ export const App: React.FC = () => {
       rotatePreviewBoundaryKey();
     }
   }, [rotatePreviewBoundaryKey]);
-  const closeSteamAuthModal = useAppStore((s) => s.closeSteamAuthModal);
-  const closeWorkshopPreview = useAppStore((s) => s.closeWorkshopPreview);
+  const closeSteamAuthModal = useAppStore((s) => {
+    try {
+      const value: unknown = s.closeSteamAuthModal;
+      return typeof value === 'function' ? value as typeof s.closeSteamAuthModal : NOOP_ACTION;
+    } catch { return NOOP_ACTION; }
+  });
+  const closeWorkshopPreview = useAppStore((s) => {
+    try {
+      const value: unknown = s.closeWorkshopPreview;
+      return typeof value === 'function' ? value as typeof s.closeWorkshopPreview : NOOP_ACTION;
+    } catch { return NOOP_ACTION; }
+  });
   // One error toast per modal failure episode: a failed lazy chunk also throws
   // again when the cleanup above flips the open flag and remounts the boundary
   // (the rejection is cached), so the same failure must not toast twice. The
@@ -924,13 +1072,19 @@ export const App: React.FC = () => {
       try { return s.selectedMonitorId; } catch { return null; }
     })();
     let m: unknown;
-    for (const x of monitorList) {
-      try {
-        if ((x as { monitorId?: unknown } | null | undefined)?.monitorId === selectedMonitorId) { m = x; break; }
-      } catch { /* keep scanning */ }
-    }
+    // OUTER guard around the whole scan: the per-entry reads are guarded
+    // individually, but the ITERATION itself (a hostile `Symbol.iterator`
+    // step between entries) throws OUTSIDE any per-entry try — that must
+    // degrade to the fallback below instead of escaping the click handler.
+    try {
+      for (const x of monitorList) {
+        try {
+          if ((x as { monitorId?: unknown } | null | undefined)?.monitorId === selectedMonitorId) { m = x; break; }
+        } catch { /* keep scanning */ }
+      }
+    } catch { /* iteration failure: fall through to the first-valid fallback */ }
     if (m === undefined) {
-      try { m = monitorList[0]; } catch { m = undefined; }
+      m = firstValidMonitorEntry(monitorList);
     }
     let source: { kind?: unknown; wallpaperId?: unknown; playlistId?: unknown } | null = null;
     try {
@@ -952,20 +1106,27 @@ export const App: React.FC = () => {
     // (loaded): selecting first would destroy the prior selection for an
     // unloaded id that selects nothing showable. Checking first keeps it.
     let inspectable = false;
+    // SINGLE-READ captured ids: the id checked for inspectability is the
+    // very id selected below, captured ONCE into a local — a
+    // per-read-varying `wallpaperId`/`playlistId` getter must never pair
+    // one read's inspectable verdict with a different second read's id
+    // (selecting a wallpaper that was never checked inspectable).
+    let capturedWallpaperId: unknown;
+    let capturedPlaylistId: unknown;
     try {
       if (kind === 'photo_api') {
         inspectable = true;
       } else if (kind === 'workshop') {
-        const wallpaperId: unknown = source.wallpaperId;
+        capturedWallpaperId = source.wallpaperId;
         const wallpapers: unknown = s.wallpapers;
         inspectable = (Array.isArray(wallpapers) ? wallpapers : []).some((w) => {
-          try { return w?.wallpaperId === wallpaperId; } catch { return false; }
+          try { return w?.wallpaperId === capturedWallpaperId; } catch { return false; }
         });
       } else if (kind === 'playlist') {
-        const playlistId: unknown = source.playlistId;
+        capturedPlaylistId = source.playlistId;
         const playlists: unknown = s.playlists;
         inspectable = (Array.isArray(playlists) ? playlists : []).some((p) => {
-          try { return p?.playlistId === playlistId; } catch { return false; }
+          try { return p?.playlistId === capturedPlaylistId; } catch { return false; }
         });
       }
     } catch { inspectable = false; }
@@ -973,10 +1134,11 @@ export const App: React.FC = () => {
     // Guarded store actions: a throwing select (foreign store action or a
     // throwing subscriber) must neither escape the click handler nor
     // strand the drawer closed — the drawer still opens below (the
-    // selection simply stays whatever it was).
+    // selection simply stays whatever it was). The selects use ONLY the
+    // captured locals above, never a re-read of the source getters.
     try {
-      if (kind === 'workshop') s.selectWallpaper(source.wallpaperId as string);
-      else if (kind === 'playlist') s.selectPlaylist(source.playlistId as string);
+      if (kind === 'workshop' && typeof capturedWallpaperId === 'string') s.selectWallpaper(capturedWallpaperId);
+      else if (kind === 'playlist' && typeof capturedPlaylistId === 'string') s.selectPlaylist(capturedPlaylistId);
       else if (kind === 'photo_api') s.selectPhotoSource();
     } catch { /* selection failed; the drawer still opens */ }
     setDetailsOpen(true);
@@ -1192,7 +1354,9 @@ export const App: React.FC = () => {
         } catch { /* keep scanning */ }
       }
       if (m === undefined) {
-        try { m = monitors[0]; } catch { m = undefined; }
+        // First VALID entry is the fallback: a null/primitive head entry
+        // is missing, not the display to inspect.
+        m = firstValidMonitorEntry(monitors);
       }
       let source: unknown;
       try { source = (m as { activeSource?: unknown } | undefined)?.activeSource; } catch { return false; }
@@ -1203,19 +1367,29 @@ export const App: React.FC = () => {
       if (kind === 'workshop') {
         let wallpaperId: unknown;
         try { wallpaperId = (source as { wallpaperId?: unknown }).wallpaperId; } catch { return false; }
+        // String-id match only (see `wallpaperSelected`): an undefined
+        // source id must never match a null/id-less entry.
+        if (typeof wallpaperId !== 'string' || !wallpaperId) return false;
         let wallpapers: unknown;
         try { wallpapers = s.wallpapers; } catch { return false; }
         return (Array.isArray(wallpapers) ? wallpapers : []).some((w) => {
-          try { return w?.wallpaperId === wallpaperId; } catch { return false; }
+          try {
+            const entryId: unknown = w?.wallpaperId;
+            return typeof entryId === 'string' && entryId === wallpaperId;
+          } catch { return false; }
         });
       }
       if (kind === 'playlist') {
         let playlistId: unknown;
         try { playlistId = (source as { playlistId?: unknown }).playlistId; } catch { return false; }
+        if (typeof playlistId !== 'string' || !playlistId) return false;
         let playlists: unknown;
         try { playlists = s.playlists; } catch { return false; }
         return (Array.isArray(playlists) ? playlists : []).some((p) => {
-          try { return p?.playlistId === playlistId; } catch { return false; }
+          try {
+            const entryId: unknown = p?.playlistId;
+            return typeof entryId === 'string' && entryId === playlistId;
+          } catch { return false; }
         });
       }
       return false;

@@ -4166,6 +4166,19 @@ globalThis.__WEColor = {
         let __arrowBody45 = false;
         let __asyncCtx45 = null;
         let __forAwait45 = false;
+        // Round-46: brace-depth/class-head tracking for function/class
+        // EXPRESSION bodies (their close is a value, so a following `/`
+        // is division), the body kind carried by a just-closed function
+        // parameter list, and the pending restricted production
+        // (return/yield) plus whether a LineTerminator has been seen
+        // since it (see __braceKindForOpen45 and the identifier branch).
+        let __braceDepth46 = 0;
+        const __classHead46 = [];
+        let __pendingFnBodyKind46 = '';
+        let __closedParenBodyKind46 = '';
+        let __closedParenMethod46 = false;
+        let __restricted46 = '';
+        let __restrictedLT46 = false;
         // Round-43: JS Unicode separators beyond ASCII space: the Zs
         // category (NBSP, OGHAM, EN/EM spaces, NNBSP, MMSP, IDEOGRAPHIC)
         // plus ZWNBSP/BOM and the two non-ASCII LineTerminators. These
@@ -4261,12 +4274,55 @@ globalThis.__WEColor = {
         // following `/` in regex position. Colon kind (case/label vs
         // object/ternary) is tracked in the ':' branch via ternary
         // depths.
+        // Round-46 #2: function/class EXPRESSION bodies (including
+        // async/generator variants, and arrow bodies) are 'exprBlock':
+        // their close is a value, so a following `/` is division. The
+        // kind is decided by the context of the function/class keyword
+        // (statement position => declaration 'block', expression
+        // position => 'exprBlock'). For functions it rides the
+        // parameter-list frame (see __paramOpen44/__paramClose44) and
+        // is consumed by the first `{` after that `)`; for classes a
+        // head entry pushed at the `class` keyword is consumed by the
+        // body `{` at the same bracket depths (a `{` right after
+        // `extends` is a heritage object literal, not the body).
+        // Round-46 #4: a `{` after return/yield is an object literal
+        // only on the same line; with a LineTerminator since the
+        // keyword (whitespace, or inside a comment) it is a block.
         const __braceTop45 = () => (__braceKind45.length ? __braceKind45[__braceKind45.length - 1] : '');
+        const __pruneClassHead46 = () => {
+            while (__classHead46.length) {
+                const h46 = __classHead46[__classHead46.length - 1];
+                if (h46.braceDepth > __braceDepth46 || h46.bracketDepth > __bracketDepth45 || h46.tplDepth > tplBrace.length) { __classHead46.pop(); continue; }
+                break;
+            }
+        };
+        const __classHeadTop46 = () => { __pruneClassHead46(); return __classHead46.length ? __classHead46[__classHead46.length - 1] : null; };
         const __braceKindForOpen45 = () => {
-            if (__arrowBody45) return 'block';
+            __pruneClassHead46();
+            if (__arrowBody45) return 'exprBlock';
+            if (prevSig === ')' && __closedParenBodyKind46) return __closedParenBodyKind46;
+            if (__classHead46.length) {
+                const h46 = __classHead46[__classHead46.length - 1];
+                if (h46.braceDepth === __braceDepth46 && h46.bracketDepth === __bracketDepth45 && h46.tplDepth === tplBrace.length && (prevSig !== 'extends' || h46.stage === 'heritage')) {
+                    __classHead46.pop();
+                    return h46.kind;
+                }
+            }
+            // Round-46 #2: an object/class method body (a method-like
+            // parameter list just closed, inside an object literal or
+            // a class body) is likewise a value-side brace, not a
+            // statement block; its close does not leave `/` in regex
+            // position. Class bodies carry 'classBlock'/
+            // 'classExprBlock' kinds so they can be told apart from
+            // statement/function blocks here.
+            if (prevSig === ')' && __closedParenMethod46) {
+                const top46 = __braceTop45();
+                if (top46 === 'object' || top46 === 'classBlock' || top46 === 'classExprBlock') return 'exprBlock';
+            }
             if (prevSig === '' || prevSig === ';' || prevSig === '}' || prevSig === ')' || prevSig === 'else' || prevSig === 'do' || prevSig === 'try' || prevSig === 'finally' || prevSig === 'catch') return 'block';
             if (prevSig === '{') return __braceTop45() === 'object' ? 'object' : 'block';
             if (prevSig === ':') return __lastColonBlock45 ? 'block' : 'object';
+            if ((prevSig === 'return' || prevSig === 'yield') && __restricted46 === prevSig) return __restrictedLT46 ? 'block' : 'object';
             if (prevIsValue43) return 'block';
             return 'object';
         };
@@ -4299,6 +4355,10 @@ globalThis.__WEColor = {
         const __bracketStack44 = [];
         let __paramPendingFn44 = false;
         let __paramLastIdentMember44 = false;
+        // Round-46 #2: __pendingFnBodyKind46 (declared above) is set
+        // alongside __paramPendingFn44 at a `function` keyword and
+        // consumed by the parameter-list frame at its `(` (only while
+        // that definite flag survives, exactly like the flag itself).
         const __bumpParams44 = (n44) => { paramCount44 += n44; if (paramCount44 > MAX_GENERATED_PARAMS44) throw new RangeError('Generated code too large'); };
         const __paramTop44 = () => (__bracketStack44.length ? __bracketStack44[__bracketStack44.length - 1] : null);
         // Pattern frames carry their enclosing paren frame directly
@@ -4340,9 +4400,11 @@ globalThis.__WEColor = {
             if (opener === '(') {
                 if (parent && parent.kind === 'paren') { parent.hasContent = true; parent.elemStarted = true; parent.lastComma = false; }
                 const definite44 = __paramPendingFn44;
+                const fnBodyKind46 = definite44 ? (__pendingFnBodyKind46 || 'block') : '';
                 __paramPendingFn44 = false;
+                __pendingFnBodyKind46 = '';
                 __bracketStack44.push({
-                    opener, kind: 'paren', definite: definite44, prevSigBefore: prevSig,
+                    opener, kind: 'paren', definite: definite44, fnBodyKind46, prevSigBefore: prevSig,
                     memberCall44: __paramLastIdentMember44,
                     commas: 0, patternExtra: 0, hasContent: false, elemStarted: false, lastComma: false,
                     mode: 'binding', afterColon: false,
@@ -4378,6 +4440,7 @@ globalThis.__WEColor = {
                 return;
             }
             if (fr.kind !== 'paren') return;
+            __closedParenBodyKind46 = fr.fnBodyKind46 || '';
             let countIt44 = fr.definite;
             if (!countIt44) {
                 const k44 = __paramLookaheadAfter44(i + 1);
@@ -4401,6 +4464,7 @@ globalThis.__WEColor = {
                 for (let catchIdx45 = 0; catchIdx45 < catchCount45; catchIdx45++) __bumpDecl35();
                 countIt44 = false;
             }
+            __closedParenMethod46 = countIt44 && !fr.fnBodyKind46;
             if (countIt44) __bumpParams44(__paramFrameCount44(fr));
             const parent44 = __paramTop44();
             if (parent44 && parent44.mode === 'binding') { parent44.mode = 'afterBinding'; parent44.afterColon = false; }
@@ -4463,8 +4527,8 @@ globalThis.__WEColor = {
             // (\r, U+2028, U+2029 as well as \n), not just \n —
             // otherwise code after a CR/LS/PS-terminated comment was
             // scanned as comment text and its declarators escaped.
-            if (mode === 'lineComment') { if (isLineTerm43(ch)) mode = 'code'; i++; continue; }
-            if (mode === 'blockComment') { if (ch === '*' && src[i + 1] === '/') { mode = 'code'; i += 2; continue; } i++; continue; }
+            if (mode === 'lineComment') { if (isLineTerm43(ch)) { mode = 'code'; if (__restricted46) __restrictedLT46 = true; } i++; continue; }
+            if (mode === 'blockComment') { if (isLineTerm43(ch) && __restricted46) __restrictedLT46 = true; if (ch === '*' && src[i + 1] === '/') { mode = 'code'; i += 2; continue; } i++; continue; }
             if (mode === 'regex') {
                 if (ch === '\\') { i += 2; continue; }
                 if (ch === '[') { regexClass = true; i++; continue; }
@@ -4484,17 +4548,22 @@ globalThis.__WEColor = {
             if (ch === '\'') { mode = 'single'; __paramMark44(); __paramPendingFn44 = false; __pendingDeclName45 = ''; __arrowBody45 = false; i++; continue; }
             if (ch === '"') { mode = 'double'; __paramMark44(); __paramPendingFn44 = false; __pendingDeclName45 = ''; __arrowBody45 = false; i++; continue; }
             if (ch === '`') { mode = 'template'; __paramMark44(); __paramPendingFn44 = false; __pendingDeclName45 = ''; __arrowBody45 = false; i++; continue; }
-            if (ch === '{') { if (tplBrace.length) tplBrace[tplBrace.length - 1]++; const braceKind45 = __braceKindForOpen45(); __braceKind45.push(braceKind45); __bracketDepth45++; __declOpen35('{'); __paramOpen44('{'); __pendingDeclName45 = ''; __arrowBody45 = false; prevSig = '{'; regexAllowed = true; prevIsValue43 = false; i++; continue; }
+            if (ch === '{') { if (tplBrace.length) tplBrace[tplBrace.length - 1]++; const braceKind45 = __braceKindForOpen45(); __braceKind45.push(braceKind45); __bracketDepth45++; __braceDepth46++; __restricted46 = ''; __restrictedLT46 = false; __declOpen35('{'); __paramOpen44('{'); __pendingDeclName45 = ''; __arrowBody45 = false; prevSig = '{'; regexAllowed = true; prevIsValue43 = false; i++; continue; }
             if (ch === '}') {
                 if (tplBrace.length && tplBrace[tplBrace.length - 1] === 0) { tplBrace.pop(); __paramClose44('}'); __pendingDeclName45 = ''; __arrowBody45 = false; mode = 'template'; i++; continue; }
                 if (tplBrace.length) tplBrace[tplBrace.length - 1]--;
                 __declClose35('}');
                 __paramPendingFn44 = false; __paramClose44('}');
-                // Round-45 #1: only a block close leaves `/` in regex position.
+                // Round-45 #1: only a declaration/block close leaves `/`
+                // in regex position. Round-46 #2: an 'exprBlock' close
+                // (function/class expression or arrow body) is a value,
+                // like an object close, so the following `/` divides.
                 const braceKind45 = __braceKind45.length ? __braceKind45.pop() : 'object';
                 if (__bracketDepth45 > 0) __bracketDepth45--;
+                if (__braceDepth46 > 0) __braceDepth46--;
+                __restricted46 = ''; __restrictedLT46 = false;
                 __pendingDeclName45 = ''; __arrowBody45 = false;
-                prevSig = '}'; regexAllowed = braceKind45 === 'block'; prevIsValue43 = braceKind45 !== 'block'; i++; continue;
+                prevSig = '}'; regexAllowed = braceKind45 === 'block' || braceKind45 === 'classBlock'; prevIsValue43 = !(braceKind45 === 'block' || braceKind45 === 'classBlock'); i++; continue;
             }
             if (isIdStart(cc)) {
                 let j = i + 1;
@@ -4502,6 +4571,12 @@ globalThis.__WEColor = {
                 const word = src.slice(i, j);
                 const prevSigBefore44 = prevSig;
                 const prevIsValueBefore45 = prevIsValue43;
+                // Round-46 #1: a word after a member `.`/`?.` (which
+                // preserves the left-hand value context, unlike spread
+                // `...` dots, whose expression-expecting context is
+                // already false) or after `#` is a property/private
+                // name, never a keyword. See the `.`/`?.` branches.
+                const memberPrefix45 = prevSigBefore44 === '#' || (prevSigBefore44 === '.' && prevIsValueBefore45);
                 const after = j < n ? src[j] : '';
                 const isDeclKw35 = word === 'let' || word === 'const' || word === 'var';
                 let bindingSlot35 = false;
@@ -4518,7 +4593,7 @@ globalThis.__WEColor = {
                 // otherwise `let<NBSP>a0,a1,...` (and the comment
                 // forms) counted zero declarators and froze native
                 // compile past the cap.
-                if (isDeclKw35 && prevSig !== '.'
+                if (isDeclKw35 && !memberPrefix45
                     && (after === '' || after === '{' || after === '[' || after === ' ' || after === '\n' || after === '\r' || after === '\t' || after === '\v' || after === '\f'
                         || isUnicodeSep43(after.charCodeAt(0))
                         || (after === '/' && (src[j + 1] === '/' || src[j + 1] === '*')))
@@ -4537,7 +4612,7 @@ globalThis.__WEColor = {
                 // function/class keyword (generator `*` intervening is
                 // preserved by the fallthrough) is one declaration unit.
                 // `async` is judged by the context before it.
-                const isFnClassKw45 = (word === 'function' || word === 'class') && prevSigBefore44 !== '.';
+                const isFnClassKw45 = (word === 'function' || word === 'class') && !memberPrefix45;
                 let wasDeclName45 = false;
                 if (__pendingDeclName45 && !isFnClassKw45) {
                     wasDeclName45 = true;
@@ -4547,23 +4622,90 @@ globalThis.__WEColor = {
                     __pendingDeclName45 = '';
                 }
                 if (word === 'async' && !wasDeclName45) {
-                    __asyncCtx45 = prevSigBefore44 !== '.' ? [prevSigBefore44, prevIsValueBefore45, __braceTop45(), __lastColonBlock45] : null;
+                    __asyncCtx45 = !memberPrefix45 ? [prevSigBefore44, prevIsValueBefore45, __braceTop45(), __lastColonBlock45, __restricted46, __restrictedLT46] : null;
                 }
                 if (word === 'await') __forAwait45 = prevSigBefore44 === 'for';
                 if (isFnClassKw45) {
-                    if (word === 'function') __paramPendingFn44 = true;
                     let effSig45 = prevSigBefore44;
                     let effVal45 = prevIsValueBefore45;
                     let effBrace45 = __braceTop45();
                     let effColon45 = __lastColonBlock45;
+                    // Round-46 #4: a LineTerminator since return/yield
+                    // ends that statement, so a function/class keyword
+                    // after it starts a declaration statement, not an
+                    // expression operand (the async snapshot carries
+                    // the same flag across an intervening `async`).
+                    let restrictedLT45 = __restricted46 === effSig45 ? __restrictedLT46 : false;
                     if (word === 'function' && effSig45 === 'async' && __asyncCtx45) {
                         effSig45 = __asyncCtx45[0]; effVal45 = __asyncCtx45[1]; effBrace45 = __asyncCtx45[2]; effColon45 = __asyncCtx45[3];
+                        restrictedLT45 = __asyncCtx45.length > 5 && __asyncCtx45[4] === effSig45 ? !!__asyncCtx45[5] : false;
                     }
-                    if (__isStmtPos45(effSig45, effVal45, effBrace45, effColon45)) __pendingDeclName45 = word;
+                    const stmtPos45 = (restrictedLT45 && (effSig45 === 'return' || effSig45 === 'yield')) || __isStmtPos45(effSig45, effVal45, effBrace45, effColon45);
+                    if (stmtPos45) __pendingDeclName45 = word;
+                    // Round-46 #2: remember this function/class body's
+                    // kind for its opening `{` (async context above,
+                    // generator `*` preserved by the fallthrough and by
+                    // __paramPendingFn44's own survival rules).
+                    if (word === 'function') {
+                        __paramPendingFn44 = true;
+                        __pendingFnBodyKind46 = stmtPos45 ? 'block' : 'exprBlock';
+                    } else if (!__paramPendingFn44) {
+                        // A `class` word that is a function name keeps
+                        // __paramPendingFn44 set; property/method uses
+                        // are followed by `:`, `(`, `,`, `}`, `=`...
+                        // A real class head is followed by a name,
+                        // `extends`, or the body `{`.
+                        const afterClass46 = __paramLookaheadAfter44(j);
+                        const afterCh46 = afterClass46 < n ? src[afterClass46] : '';
+                        if (afterCh46 === '{' || (afterCh46 && isIdStart(afterCh46.charCodeAt(0)))) {
+                            __classHead46.push({ kind: stmtPos45 ? 'classBlock' : 'classExprBlock', stage: 'head', braceDepth: __braceDepth46, bracketDepth: __bracketDepth45, tplDepth: tplBrace.length });
+                        }
+                    }
                 }
                 __paramLastIdentMember44 = prevSigBefore44 === '.';
                 __arrowBody45 = false;
-                if (word === 'return' || word === 'typeof' || word === 'new' || word === 'delete' || word === 'void' || word === 'in' || word === 'instanceof' || word === 'case' || word === 'await' || word === 'yield' || word === 'else' || word === 'do' || word === 'let' || word === 'const' || word === 'var' || (word === 'throw' && prevSigBefore44 !== '.')) { regexAllowed = true; prevIsValue43 = false; }
+                // Round-46 #4: any identifier token ends a pending
+                // restricted production; return/yield re-arm it below.
+                // Whitespace/comments raise __restrictedLT46 meanwhile.
+                __restricted46 = '';
+                __restrictedLT46 = false;
+                // Round-46 #1/#3: after a member prefix the whole
+                // keyword list is property names (value context, `/`
+                // divides). default is expression-expecting only in
+                // export/statement position, `of` only after a
+                // completed for-of binding (an ordinary `of` identifier
+                // follows an operator/opener, so prevIsValueBefore45
+                // is false there), and `extends` only as a class
+                // heritage marker (a head-stage class entry at this
+                // depth, or a completed class name before it); in
+                // those positions prevIsValue43=false also makes a
+                // following `{` an object literal, not a block.
+                let exprExpecting46 = false;
+                if (!memberPrefix45) {
+                    if (word === 'return' || word === 'typeof' || word === 'new' || word === 'delete' || word === 'void' || word === 'in' || word === 'instanceof' || word === 'case' || word === 'await' || word === 'yield' || word === 'else' || word === 'do' || word === 'let' || word === 'const' || word === 'var' || word === 'throw') exprExpecting46 = true;
+                    else if (word === 'default' && (prevSigBefore44 === 'export' || ((prevSigBefore44 === '' || prevSigBefore44 === ';' || prevSigBefore44 === '{' || prevSigBefore44 === '}' || prevSigBefore44 === ':') && __braceTop45() !== 'object'))) exprExpecting46 = true;
+                    else if (word === 'of' && prevIsValueBefore45) exprExpecting46 = true;
+                    else if (word === 'extends') {
+                        const head46 = __classHeadTop46();
+                        const headAt46 = head46 && head46.braceDepth === __braceDepth46 && head46.bracketDepth === __bracketDepth45 && head46.tplDepth === tplBrace.length ? head46 : null;
+                        if ((headAt46 && headAt46.stage === 'head' && (prevSigBefore44 === 'class' || (prevSigBefore44 && isIdStart(prevSigBefore44.charCodeAt(0))))) || (prevIsValueBefore45 && prevSigBefore44 !== 'extends')) {
+                            exprExpecting46 = true;
+                            if (headAt46 && headAt46.stage === 'head') headAt46.stage = 'heritageStart';
+                        } else if (headAt46 && headAt46.stage === 'heritageStart' && prevSigBefore44 === 'extends') {
+                            // A second `extends` word is the heritage
+                            // identifier itself, not the keyword.
+                            headAt46.stage = 'heritage';
+                        }
+                    }
+                }
+                // A member `extends` at the class-head depth is part of
+                // the heritage expression (its `{` body follows it).
+                if (word === 'extends' && memberPrefix45) {
+                    const head46m = __classHeadTop46();
+                    if (head46m && head46m.stage === 'heritageStart' && head46m.braceDepth === __braceDepth46 && head46m.bracketDepth === __bracketDepth45 && head46m.tplDepth === tplBrace.length) head46m.stage = 'heritage';
+                }
+                if (!memberPrefix45 && (word === 'return' || word === 'yield')) __restricted46 = word;
+                if (exprExpecting46) { regexAllowed = true; prevIsValue43 = false; }
                 else { regexAllowed = false; prevIsValue43 = true; }
                 prevSig = word;
                 i = j; continue;
@@ -4575,6 +4717,10 @@ globalThis.__WEColor = {
                 prevSig = '0'; regexAllowed = false; prevIsValue43 = true; i = j; continue;
             }
             if (ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t' || ch === '\v' || ch === '\f' || isUnicodeSep43(cc)) {
+                // Round-46 #4: record a LineTerminator seen since a
+                // pending return/yield (the comment branches above do
+                // the same for terminators inside/ending comments).
+                if (isLineTerm43(ch) && __restricted46) __restrictedLT46 = true;
                 // Round-43: U+2028/U+2029 are LineTerminators, so the
                 // newline-ASI frame pop fires for them exactly as \n.
                 if ((ch === '\n' || ch === '\u2028' || ch === '\u2029') && __declStack35.length) {
@@ -4633,7 +4779,8 @@ globalThis.__WEColor = {
             if (ch === '?') {
                 __pendingDeclName45 = ''; __arrowBody45 = false;
                 if (src[i + 1] === '?') { __paramPendingFn44 = false; __paramMark44(); prevSig = '??'; regexAllowed = true; prevIsValue43 = false; i += 2; continue; }
-                if (src[i + 1] === '.' && !(src[i + 2] >= '0' && src[i + 2] <= '9')) { __paramPendingFn44 = false; prevSig = '.'; regexAllowed = true; prevIsValue43 = false; i += 2; continue; }
+                // Round-46 #1: `?.` preserves prevIsValue43 like `.`.
+                if (src[i + 1] === '.' && !(src[i + 2] >= '0' && src[i + 2] <= '9')) { __paramPendingFn44 = false; prevSig = '.'; regexAllowed = true; i += 2; continue; }
                 __ternaryDepths45.push(__bracketDepth45);
                 __paramPendingFn44 = false; __paramMark44();
                 prevSig = '?'; regexAllowed = true; prevIsValue43 = false; i++; continue;
@@ -4667,7 +4814,12 @@ globalThis.__WEColor = {
             if (!(ch === '>' && src[i - 1] === '=')) __arrowBody45 = false;
             if (ch !== '.') __paramMark44();
             regexAllowed = true;
-            prevIsValue43 = false;
+            // Round-46 #1: a member `.` preserves the value context of
+            // its left-hand side (spread `...` dots already sit in an
+            // expression-expecting, prevIsValue43=false context and
+            // preserve that), so the identifier branch can tell a
+            // property name after `.` from a keyword after `...`.
+            if (ch !== '.') prevIsValue43 = false;
             prevSig = ch; i++;
         }
         if (paramString44) {
@@ -20055,6 +20207,13 @@ export function update(v) { return v; }",
         // declarators after it do count). #2: catch destructuring
         // bindings count as declarators. #3: function/class declaration
         // names count as declaration units.
+        // Round-46: keywords after `.`/`?.`/`#` are property names
+        // (division follows), function/class/arrow EXPRESSION bodies
+        // close as values (division follows) while declaration bodies
+        // close as blocks (regex follows), contextual default/of/
+        // extends are expression-expecting only in their keyword
+        // positions, and a `{` after return/yield with a
+        // LineTerminator since the keyword is a block, not an object.
         let e = engine();
         e.set_frame_budget(Duration::from_secs(30));
         let out1 = run(
@@ -20106,9 +20265,66 @@ export function update(v) { return v; }",
                  return parts.join('|');
                }"#,
         );
+        let out3 = run(
+            &e,
+            "r",
+            "L3",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 parts.push(att(() => String(eval('let o46={await:8}; o46.await/2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let o46={await:8}; o46?.await/2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let o46={in:8}; o46.in/2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let o46={return:9}; o46.return/2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let o46={typeof:8}; o46.typeof/2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('class C46{#await=8; m(){return this.#await/2}}; let ' + names(2000) + '; 1'))));
+                 parts.push(String(eval('let o46={await:8,in:2}; o46.await/2+o46.in')));
+                 parts.push(att(() => String(eval('(async function(){ function f46(...a){return a[0]}; return f46(...await /let ' + names(1200) + '/.source) })()'))));
+                 parts.push(att(() => String(eval('let f46=function(){} /2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let f46=async function(){} /2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let f46=function*(){} /2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let f46=async function*(){} /2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let a46=[function fact46(){} /2]; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let C46=class{} /2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let C46=class extends Object{} /2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let f46=()=>{} /2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('class C46{} /let ' + names(1200) + '/.source.slice(0,3)'))));
+                 parts.push(String(eval('let f46=function(){return 9}; f46()/3')));
+                 parts.push(eval('let C46=class{}; typeof C46'));
+                 return parts.join('|');
+               }"#,
+        );
+        let out4 = run(
+            &e,
+            "r",
+            "L4",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 parts.push(att(() => String(eval('for(let x46 of {a:8}/2) 0; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('for(let x46 of /let ' + names(1200) + '/) 0'))));
+                 parts.push(att(() => String(eval('let of=8; of/2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let o46={of:8}; o46.of/2; let ' + names(2000) + '; 1'))));
+                 parts.push(String(eval('let s46=0; switch(2){default: s46=/let ' + names(1200) + '/.source.slice(0,3)} s46')));
+                 parts.push(att(() => String(eval('let C46=class extends {a:{b:8}/2} {}; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let C46=class extends /let ' + names(1200) + '/ {}; 1'))));
+                 parts.push(att(() => String(eval('let o46={extends:8}; o46.extends/2; let ' + names(2000) + '; 1'))));
+                 parts.push(String(eval('function f46(){ return\n{} /let ' + names(1200) + '/.source.slice(0,3); } typeof f46')));
+                 parts.push(String(eval('function f46(){ return /*x\ny*/ {} /let ' + names(1200) + '/.source.slice(0,3); } typeof f46')));
+                 parts.push(String(eval('function f46(){ return\r\n{} /let ' + names(1200) + '/.source.slice(0,3); } typeof f46')));
+                 parts.push(String(eval('function f46(){ return\u2028{} /let ' + names(1200) + '/.source.slice(0,3); } typeof f46')));
+                 parts.push(String(eval('function f46(){ return //x\n{} /let ' + names(1200) + '/.source.slice(0,3); } typeof f46')));
+                 parts.push(String(eval('function* g46(){ yield\n{} /let ' + names(1200) + '/.source.slice(0,3); } typeof g46')));
+                 parts.push(att(() => String(eval('function f46(){ return {a:8}/2; let ' + names(2000) + '; } typeof f46'))));
+                 parts.push(att(() => String(eval('function* g46(){ yield {a:8}/2; let ' + names(2000) + '; } typeof g46'))));
+                 return parts.join('|');
+               }"#,
+        );
         assert_eq!(
-            format!("{out1}|{out2}"),
-            "let|let|let|let|7|7|let|let|function|XRangeError|XRangeError|XRangeError|XRangeError|3|NaN|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|7|7|function|function|120|5|7|2"
+            format!("{out1}|{out2}|{out3}|{out4}"),
+            "let|let|let|let|7|7|let|let|function|XRangeError|XRangeError|XRangeError|XRangeError|3|NaN|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|7|7|function|function|120|5|7|2|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|6|[object Promise]|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|let|3|function|XRangeError|XTypeError|XRangeError|XRangeError|let|XRangeError|XTypeError|XRangeError|function|function|function|function|function|function|XRangeError|XRangeError"
         );
         // #3 through the registration prescan too.
         let err = e
@@ -20141,6 +20357,38 @@ export function update(v) { return v; }",
             )
             .unwrap_err();
         assert!(err.to_string().contains("RangeError"), "{err}");
+        // Round-46 #3 through the prescan: `export default` expects an
+        // expression, so the object after it is an object literal (the
+        // nested division after it counts the declarators behind it)
+        // and a regex after it hides its fake declarators.
+        let err = e
+            .register_property_script(
+                "bigdef46",
+                "L",
+                &format!(
+                    "export default {{a:{{b:8}}/2}}; let {}; export function update(v) {{ return v; }}",
+                    (0..2000)
+                        .map(|i| format!("a{i}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        e.register_property_script(
+            "okdef46",
+            "L",
+            &format!(
+                "export default /let {}/; export function update(v) {{ return v; }}",
+                (0..1200)
+                    .map(|i| format!("a{i}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            "0",
+        )
+        .unwrap();
     }
     #[test]
     fn round36_concat_and_to_locale_string_cap_spreadable_and_preserve_legit() {

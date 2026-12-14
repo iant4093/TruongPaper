@@ -11,7 +11,7 @@ use crate::accent::{abgr, accent_palette, accent_palette_bytes, argb};
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{
     GetLastError, SetLastError, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, HWND, LPARAM,
-    WPARAM,
+    RECT, WPARAM,
 };
 use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_BINARY, REG_DWORD,
@@ -23,8 +23,9 @@ use windows::Win32::System::Registry::{
 /// caller's fresh writes).
 static SET_ACCENT_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowThreadProcessId, SendMessageTimeoutW, HWND_BROADCAST,
-    SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG,
+    WM_SETTINGCHANGE,
 };
 
 const ACCENT_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent");
@@ -235,12 +236,59 @@ fn send_setting_change(hwnd: HWND, timeout_ms: u32) -> Result<(), String> {
 /// deduping on the handle alone would mistake that new window for an
 /// already-attempted one and never deliver to it. The full key only
 /// matches the same window enumerated again.
+///
+/// Round-46: even that key can collide for a recycled handle reused by
+/// a new window of the same pid/tid/class (e.g. a same-process
+/// successor window). Win32 has no window-creation-time API, so the
+/// key adds the two best available creation discriminators captured
+/// at enumeration: a hash of the window title text and its window
+/// rect. A genuinely new window reusing the handle will differ in at
+/// least one of them in all but contrived cases (same process/class,
+/// same title, same rect, created and enumerated within the same
+/// broadcast); a title/rect change on the *same* window between
+/// enumerations merely risks one duplicate idempotent
+/// `WM_SETTINGCHANGE` to it, and the shared broadcast deadline still
+/// bounds the loop.
 #[derive(Clone, PartialEq)]
 struct BroadcastWindow {
     hwnd: HWND,
     pid: u32,
     tid: u32,
     class: String,
+    /// FNV-1a hash (with the copied length mixed in) of the window
+    /// title's UTF-16 units at enumeration; see the type doc.
+    title_hash: u64,
+    /// `(left, top, right, bottom)` from `GetWindowRect` at
+    /// enumeration (all zero when the query fails).
+    rect: (i32, i32, i32, i32),
+}
+
+/// Hashes `hwnd`'s title text (round-46 dedupe discriminator): reads
+/// a bounded prefix of the title (the reported length clamped to the
+/// buffer, mirroring the class-name read) and FNV-1a hashes its
+/// UTF-16 units plus the copied length. An unreadable/empty title
+/// hashes to the hash of an empty input — indistinguishable from a
+/// genuinely empty title, which is fine: the other key fields (and
+/// the rect) still discriminate.
+fn window_title_hash(hwnd: HWND) -> u64 {
+    // SAFETY: read-only length query on `hwnd`; a negative return is
+    // an error (length 0).
+    let reported = (unsafe { GetWindowTextLengthW(hwnd) }.max(0) as usize).min(512);
+    let mut buf = [0u16; 512];
+    // SAFETY: `buf` is a writable UTF-16 buffer of its length.
+    let copied = (unsafe { GetWindowTextW(hwnd, &mut buf) }.max(0) as usize)
+        .min(reported)
+        .min(buf.len());
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &unit in &buf[..copied] {
+        hash ^= u64::from(unit);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    // Mix the length so a trailing-NUL/zero-unit difference still
+    // discriminates titles of different lengths sharing a prefix.
+    hash ^= copied as u64;
+    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    hash
 }
 
 impl BroadcastWindow {
@@ -255,11 +303,18 @@ impl BroadcastWindow {
         // SAFETY: `class_buf` is a writable UTF-16 buffer of its length.
         let len =
             (unsafe { GetClassNameW(hwnd, &mut class_buf) }.max(0) as usize).min(class_buf.len());
+        let title_hash = window_title_hash(hwnd);
+        let mut rect = RECT::default();
+        // SAFETY: `rect` outlives the call and is sized for it; a
+        // failed query leaves the zero rect.
+        let _ = unsafe { GetWindowRect(hwnd, &mut rect) };
         Self {
             hwnd,
             pid,
             tid,
             class: String::from_utf16_lossy(&class_buf[..len]),
+            title_hash,
+            rect: (rect.left, rect.top, rect.right, rect.bottom),
         }
     }
 }
@@ -386,9 +441,9 @@ fn broadcast_setting_change(deadline: std::time::Instant) -> Result<(), String> 
                 return Err(err);
             }
         };
-        // Dedupe on the full `(HWND, pid, tid, class)` key
-        // (round-45): a reused `HWND` belonging to a new window
-        // (different pid/tid/class) is fresh and must be sent to,
+        // Dedupe on the full `(HWND, pid, tid, class, title_hash,
+        // rect)` key (round-45, extended round-46): a reused `HWND`
+        // belonging to a new window is fresh and must be sent to,
         // while the same window re-enumerated matches its key.
         let fresh: Vec<BroadcastWindow> = now_windows
             .into_iter()

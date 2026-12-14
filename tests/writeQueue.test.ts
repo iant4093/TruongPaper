@@ -296,6 +296,84 @@ describe('round-44 #96 WriteQueue sibling-prefix boundary + key constructors', (
     release12();
     await done12;
   });
+
+  it('round-46 #96: reschedule SAME KEY while PENDING — the coalesced reschedule bumps the schedule generation again (scheduledSince/keysScheduledSince see the LATEST seq, key listed once), only the newest write runs', async () => {
+    const q = new WriteQueue(60_000);
+    const gen0 = q.scheduleGeneration();
+    const write1 = vi.fn(async () => {});
+    const done1 = q.schedule('prop:w:resched', write1);
+    const gen1 = q.scheduleGeneration();
+    expect(gen1).toBe(gen0 + 1);
+    // Reschedule the SAME key before the first write ever ran (pending
+    // coalesce): generation bumps AGAIN and the key's latest seq moves.
+    const write2 = vi.fn(async () => {});
+    const done2 = q.schedule('prop:w:resched', write2);
+    const gen2 = q.scheduleGeneration();
+    expect(gen2).toBe(gen1 + 1);
+    expect(q.scheduledSince('prop:w:resched', gen1)).toBe(true); // latest seq is past gen1
+    expect(q.scheduledSince('prop:w:resched', gen2)).toBe(false);
+    expect(q.keysScheduledSince('prop:', gen1)).toEqual(['prop:w:resched']); // once, not twice
+    expect(q.keysScheduledSince('prop:', gen0)).toEqual(['prop:w:resched']);
+    q.flush('prop:');
+    await expect(done1).resolves.toBeUndefined(); // coalesced waiter settles with the newest write
+    await expect(done2).resolves.toBeUndefined();
+    expect(write1).not.toHaveBeenCalled();
+    expect(write2).toHaveBeenCalledTimes(1);
+    // The schedule record survives settlement (write-start counterpart).
+    expect(q.scheduledSince('prop:w:resched', gen1)).toBe(true);
+  });
+
+  it('round-46 #96: reschedule SAME KEY while RUNNING — the in-flight write’s later failure is SUPERSEDED (waiters resolve, no failure recorded, drain resolves once the rescheduled write lands)', async () => {
+    const q = new WriteQueue(60_000);
+    let rejectFirst!: (e: unknown) => void;
+    const firstGate = new Promise<unknown>((_resolve, reject) => { rejectFirst = reject; });
+    const write1 = vi.fn(() => firstGate);
+    const done1 = q.schedule('prop:w:running', write1);
+    const done1Outcome = done1.then(() => 'resolved', (e: unknown) => e);
+    q.flush('prop:'); // write1 starts + runs (gated)
+    expect(write1).toHaveBeenCalledTimes(1);
+    const genAfterFirst = q.scheduleGeneration();
+    // Reschedule while RUNNING: a fresh pending entry with the next seq.
+    const write2 = vi.fn(async () => {});
+    const done2 = q.schedule('prop:w:running', write2);
+    expect(q.scheduleGeneration()).toBe(genAfterFirst + 1);
+    expect(q.scheduledSince('prop:w:running', genAfterFirst)).toBe(true);
+    // The running write now FAILS — superseded by the reschedule, so its
+    // waiter resolves quietly and NO failure is recorded for drain.
+    rejectFirst(new Error('superseded in-flight failure46'));
+    await expect(done1Outcome).resolves.toBe('resolved');
+    expect(q.failureGeneration()).toBe(0);
+    expect(q.firstFailureSince('prop:', 0)).toBeUndefined();
+    // The rescheduled write lands; drain resolves (not the stale failure).
+    q.flush('prop:');
+    await expect(done2).resolves.toBeUndefined();
+    expect(write2).toHaveBeenCalledTimes(1);
+    await expect(q.drain('prop:')).resolves.toBeUndefined();
+    expect(q.failureGeneration()).toBe(0);
+  });
+
+  it('round-46 #96: reschedule after a RECORDED failure — a later success on the same key clears the failure record (firstFailureSince goes undefined) without rewinding the failure generation', async () => {
+    const q = new WriteQueue(60_000);
+    const boom = new Error('first write failed46');
+    const done1 = q.schedule('prop:w:retry', vi.fn(async () => { throw boom; }));
+    const done1Outcome = done1.then(() => 'resolved', (e: unknown) => e);
+    // Drain STARTS before the failure settles (a drain begun after the
+    // failure recorded only sees failures newer than its start seq).
+    const drainOutcome = q.drain('prop:').then(() => 'resolved', (e: unknown) => e);
+    q.flush('prop:');
+    await expect(done1Outcome).resolves.toBe(boom); // latest write failed: waiter rejects
+    await expect(drainOutcome).resolves.toBe(boom);
+    expect(q.failureGeneration()).toBe(1);
+    expect(q.firstFailureSince('prop:', 0)).toEqual({ error: boom, seq: 1, writeSeq: 1 });
+    // Reschedule the same key and succeed: the recorded failure is
+    // superseded/cleared, drain resolves again, generation stays monotonic.
+    const done2 = q.schedule('prop:w:retry', vi.fn(async () => {}));
+    q.flush('prop:');
+    await expect(done2).resolves.toBeUndefined();
+    await expect(q.drain('prop:')).resolves.toBeUndefined();
+    expect(q.firstFailureSince('prop:', 0)).toBeUndefined();
+    expect(q.failureGeneration()).toBe(1);
+  });
 });
 
 // Flush pending microtasks without advancing any timer.

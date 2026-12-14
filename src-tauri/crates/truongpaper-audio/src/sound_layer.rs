@@ -169,16 +169,34 @@ enum ProbeKind {
     Mp3,
 }
 
+/// Whether `pos` starts a bare 2-byte MPEG sync — symphonia's MPA probe
+/// marker set (`0xFF` followed by `111vvlc` with version != reserved
+/// (01) and layer != reserved (00): FF FA/FB, FF FC/FD, FF FE/FF,
+/// FF F2..F7, FF E2..E7). The probe selects its reader at the first such
+/// sync WITHOUT validating the rest of the frame header; the MPA
+/// demuxer's resync then scans on to the first parseable frame. A
+/// candidate gate that additionally required a fully valid header here
+/// let a planted `fLaC`/`OggS`/`RIFF` marker sitting between an invalid
+/// sync and the first valid frame win recognition (and its small bound)
+/// while the probe actually decoded the MP3 stream behind it.
+fn mp3_sync_candidate(bytes: &[u8], pos: usize) -> bool {
+    bytes.get(pos) == Some(&0xFF)
+        && bytes.get(pos + 1).is_some_and(|b| {
+            (b & 0xE0) == 0xE0 && ((b >> 3) & 0x03) != 0x01 && ((b >> 1) & 0x03) != 0x00
+        })
+}
+
 /// Earliest probe-visible container signature starting within symphonia's
 /// 1 MiB probe search window (`PROBE_SEARCH_LIMIT` in symphonia-core:
 /// the probe scans byte-by-byte for a registered marker and instantiates
 /// that format reader at the marker, so a 256 KiB-1 MiB junk prefix before
-/// `fLaC`/`OggS`/an MPEG sync still decodes). MP3 candidates must be valid
-/// MPEG Layer I/II/III frame headers (a superset of the probe's 2-byte
-/// sync markers that also passes bitrate/sample-rate validation). RIFF counts only
-/// with its WAVE subtype at +8. `search_limit` bounds the window
-/// (callers pass the full probe limit, or an ID3 tag's offset when
-/// deciding whether a format marker precedes the tag).
+/// `fLaC`/`OggS`/an MPEG sync still decodes). MP3 candidates are bare
+/// 2-byte syncs (see [`mp3_sync_candidate`]), mirroring the probe's
+/// markers exactly; the bound walk then gates on fully valid frame
+/// headers. RIFF counts only with its WAVE subtype at +8.
+/// `search_limit` bounds the window (callers pass the full probe limit,
+/// or an ID3 tag's offset when deciding whether a format marker
+/// precedes the tag).
 fn probe_window_marker(slice: &[u8], search_limit: usize) -> Option<(usize, ProbeKind)> {
     let limit = slice.len().min(search_limit).min(PROBE_SEARCH_LIMIT);
     let find = |needle: &[u8]| -> Option<usize> {
@@ -206,7 +224,7 @@ fn probe_window_marker(slice: &[u8], search_limit: usize) -> Option<(usize, Prob
     // No FORM/AIFF consideration: symphonia registers no AIFF reader
     // under the enabled features (see `ProbeKind`), so the probe would
     // scan past an AIFF header to the first registered marker instead.
-    if let Some(o) = (0..limit).find(|&o| mp3_frame_header(slice, o).is_some()) {
+    if let Some(o) = (0..limit).find(|&o| mp3_sync_candidate(slice, o)) {
         consider(Some((o, ProbeKind::Mp3)));
     }
     best
@@ -659,9 +677,17 @@ fn decoded_size_bound(bytes: &[u8]) -> u64 {
                         .unwrap_or(u64::MAX)
                 }
             }
+            // Sync-only probe recognition (see `mp3_sync_candidate`):
+            // bound by the frame walk from the sync, which resyncs to
+            // the first gate-valid frame within the 1 MiB window and
+            // counts every frame after it. No gate-valid frame in the
+            // window means the demuxer's resync finds nothing to decode
+            // there — the encoded*8 fallback bounds that case instead
+            // of failing closed, and any sync present still wins over a
+            // planted header that would otherwise be recognised first.
             ProbeKind::Mp3 => mp3_decoded_bound(sub)
                 .map(|b| b.saturating_add(charge))
-                .unwrap_or(u64::MAX),
+                .unwrap_or(fallback),
             ProbeKind::Wav => {
                 if wav_any_fmt_zero_rate(sub) {
                     u64::MAX
@@ -3450,9 +3476,9 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
     let mut packet_count: u64 = 0;
     let mut is_opus = false;
     // Vorbis ident blocksize exponents (byte 28: low nibble bs0, high
-    // nibble bs1): the smallest decodable block determines the
-    // per-packet output floor below. 0 = not (validly) seen.
-    let mut vorbis_min_block_frames: u64 = 0;
+    // nibble bs1): the per-packet output floor below is charged at the
+    // LONG block (see the ident parse). 0 = not (validly) seen.
+    let mut vorbis_packet_block_frames: u64 = 0;
     // OggFLAC (`fLaC` native mapping or the legacy 0x7F+"FLAC" mapping):
     // frame headers inside the packets declare their block samples
     // exactly like a native FLAC stream, including constant-subframe
@@ -3486,17 +3512,23 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
                 sample_rate = u64::from(le32(&body[12..16]));
                 if body.len() >= 29 {
                     // Blocksize byte: exps 6..=13 are the valid ident
-                    // range (bs0 <= bs1), so the smallest block is
-                    // `1 << min_exp` samples and yields half that many
-                    // output frames (50% window overlap) — the same
-                    // `(1 << bs0_exp) >> 1` minimum the Vorbis setup
-                    // validation derives. Outside the valid range the
+                    // range. The per-packet floor charges the LONG
+                    // block (`1 << max_exp` samples, half that many
+                    // output frames with 50% window overlap), NOT the
+                    // smallest block: a crafted stream may declare a
+                    // tiny short block (bs0) while every packet is a
+                    // long block (bs1), each emitting `(1 << bs1_exp)
+                    // >> 1` frames from a handful of payload bytes —
+                    // charging `min` undercounted those packets by up
+                    // to 128x. Short packets in a mixed stream are
+                    // over-counted, which is the safe direction for an
+                    // upper bound. Outside the valid range the
                     // historical 32-frame floor below stands.
                     let bs0_exp = u32::from(body[28] & 0x0F);
                     let bs1_exp = u32::from(body[28] >> 4);
-                    let min_exp = bs0_exp.min(bs1_exp);
-                    if (6..=13).contains(&min_exp) {
-                        vorbis_min_block_frames = 1u64 << (min_exp - 1);
+                    let max_exp = bs0_exp.max(bs1_exp);
+                    if (6..=13).contains(&bs0_exp) && (6..=13).contains(&bs1_exp) {
+                        vorbis_packet_block_frames = 1u64 << (max_exp - 1);
                     }
                 }
             } else if body.starts_with(b"OpusHead") && body.len() >= 16 {
@@ -3521,22 +3553,21 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
     };
     // Packet-count floor: the 100x ratio charge is not conservative
     // for crafted silent blocks (many tiny packets, forged low
-    // granules): each packet still decodes to at least the format's
-    // minimum block output — Vorbis: half the ident's smallest block
-    // (`(1 << min_bs_exp) >> 1` frames, 32 for the classic 64-sample
-    // short block up to 4096 for a 8192-sample minimum block, instead
-    // of the old flat 32 that undercharged streams whose ident
-    // declares only long blocks), Opus 2.5 ms (120 frames at 48 kHz) —
-    // at 8 B/frame regardless of channel count: the decoded-frame unit
-    // everywhere in this bound (and in kira's always-stereo `Frame`)
-    // is 8 B/frame, so a mono stream charged at channels×4 undercounted
-    // its floor by 2×. Header packets
-    // (ident/comment/setup) are counted too; there are only a handful
-    // per stream.
+    // granules): each packet is charged at the format's long-block
+    // output — Vorbis: half the ident's largest block
+    // (`(1 << max_bs_exp) >> 1` frames, up to 4096 for an 8192-sample
+    // long block; charging the smallest block instead undercharged
+    // long-block packets behind a tiny declared short block), Opus
+    // 2.5 ms (120 frames at 48 kHz) — at 8 B/frame regardless of
+    // channel count: the decoded-frame unit everywhere in this bound
+    // (and in kira's always-stereo `Frame`) is 8 B/frame, so a mono
+    // stream charged at channels×4 undercounted its floor by 2×.
+    // Header packets (ident/comment/setup) are counted too; there are
+    // only a handful per stream.
     let min_block_frames: u64 = if is_opus {
         120
-    } else if vorbis_min_block_frames > 0 {
-        vorbis_min_block_frames
+    } else if vorbis_packet_block_frames > 0 {
+        vorbis_packet_block_frames
     } else {
         32
     };
@@ -6188,6 +6219,19 @@ mod tests {
         assert_eq!(
             ogg_decoded_bound(&page),
             Some(101 * 4096 * DECODED_FRAME_BYTES)
+        );
+        // Same stream behind a tiny declared SHORT block (bs0_exp=6,
+        // bs1_exp=13): the floor charges the LONG block per packet, so
+        // a crafted long-block stream cannot hide behind `min`.
+        let mut ident_short = ident.clone();
+        ident_short[28] = 0xD6;
+        let mut body_short = ident_short;
+        body_short.extend_from_slice(&vec![0u8; 100]);
+        let page_short = ogg_page_with_segments(&segments, &body_short, 0);
+        assert_eq!(
+            ogg_decoded_bound(&page_short),
+            Some(101 * 4096 * DECODED_FRAME_BYTES),
+            "packet floor charges the long block (max), not the short block (min)"
         );
 
         // OggFLAC: three constant-subframe-style frames whose headers

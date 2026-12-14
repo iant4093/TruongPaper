@@ -831,3 +831,107 @@ describe('round-45 #95 albums Retry legs (PhotosApiView host)', () => {
     }
   });
 });
+
+describe('round-46 #95 PhotosApiView Next claim + null status', () => {
+  const photoBefore = {
+    id: 'photo-before46', albumSlug: 'bald-mountain-11-1', albumUrl: '',
+    filePath: '/tmp/before46.jpg', width: 6000, height: 4000, bytes: 100,
+    featured: false, isFavorite: false, downloadedAt: 0, lastShownAt: null,
+  };
+  const seedStatus = (currentId: string) => ({
+    filterMode: 'all', featuredOnly: false, unusedQueue: [], favoritePhotos: [],
+    currentPhotoByMonitor: { A: { ...photoBefore, id: currentId } },
+    cachedBytes: 100, maxCacheBytes: 1, historyCount: 0, blacklistCount: 0, isRefilling: false,
+    rateLimitRemaining: 100, offline: false, showingCachedOnly: false,
+  }) as never;
+  const seedHost = () => {
+    const seed = settings();
+    backendSettings = structuredClone(seed) as unknown as Record<string, unknown>;
+    useAppStore.setState({
+      settings: structuredClone(seed),
+      monitors: two,
+      selectedMonitorId: 'A',
+      photoStatus: seedStatus('photo-before46'),
+      savedAlbums: [],
+    });
+    useFeedback.setState({ toasts: [], confirm: null });
+  };
+
+  it('held-claim double-advance leg: a fast rotate ack does NOT release the shared claim — Next stays disabled and a second click does not re-advance until the drawn item identity changes', async () => {
+    seedHost();
+    const realRotate = useAppStore.getState().rotateNextPhoto;
+    const rotateCalls: string[] = [];
+    // Fast-acking rotate: resolves immediately but the drawn item does
+    // not change (the landing is simulated separately below).
+    const rotateStub = vi.fn(async (monitorId?: string) => { rotateCalls.push(monitorId ?? ''); });
+    useAppStore.setState({ rotateNextPhoto: rotateStub });
+    try {
+      render(<PhotosApiView />);
+      const nextBtn = () => screen.getByRole('button', { name: 'Next photo' }) as HTMLButtonElement;
+      await waitFor(() => expect(nextBtn().disabled).toBe(false));
+      await act(async () => { fireEvent.click(nextBtn()); });
+      await waitFor(() => expect(rotateCalls).toEqual(['A']));
+      // The ack settled (runPhotoAction done) but the claim is HELD until
+      // the drawn identity changes: Next stays disabled on the claim
+      // alone (photoActionPending is back to 0).
+      await act(async () => {});
+      expect(nextBtn().disabled).toBe(true);
+      // Second click while held: the shared claim refuses — no double-advance.
+      await act(async () => { fireEvent.click(nextBtn()); });
+      await act(async () => {});
+      expect(rotateCalls).toEqual(['A']);
+      expect(nextBtn().disabled).toBe(true);
+      // The landing: drawn item identity changes → subscription releases.
+      await act(async () => { useAppStore.setState({ photoStatus: seedStatus('photo-after46') }); });
+      await waitFor(() => expect(nextBtn().disabled).toBe(false));
+      await act(async () => { fireEvent.click(nextBtn()); });
+      expect(rotateCalls).toEqual(['A', 'A']);
+    } finally {
+      await act(async () => { useAppStore.setState({ rotateNextPhoto: realRotate }); });
+    }
+  });
+
+  it('null-status no-segment leg: while photoStatus is null no pool segment poses as selected (all aria-pressed false, all disabled); landing status presses exactly its segment', async () => {
+    const seed = settings();
+    backendSettings = structuredClone(seed) as unknown as Record<string, unknown>;
+    useAppStore.setState({
+      settings: structuredClone(seed),
+      monitors: two,
+      selectedMonitorId: 'A',
+      photoStatus: null,
+      savedAlbums: [],
+    });
+    useFeedback.setState({ toasts: [], confirm: null });
+    render(<PhotosApiView />);
+    const group = await screen.findByRole('group', { name: 'Photo source' });
+    const segments = () => Array.from(group.querySelectorAll('button'));
+    await waitFor(() => expect(segments()).toHaveLength(3));
+    // Loading sentinel matches NO option: nothing poses as selected
+    // (a fallback to 'all' here would fake a known filter mode), and
+    // the control is disabled until the status lands.
+    for (const btn of segments()) {
+      expect(btn.getAttribute('aria-pressed')).toBe('false');
+      expect((btn as HTMLButtonElement).disabled).toBe(true);
+    }
+    // The current-photo subtitle reads Loading… (not "No photo … yet"):
+    // status-null renders the loading branch, pinning WHY no segment
+    // can be known-selected yet.
+    expect(Array.from(document.querySelectorAll('.view-subtitle')).some((el) => el.textContent === 'Loading…')).toBe(true);
+    // Status lands (featured): exactly that segment presses, others
+    // release, and the control enables.
+    await act(async () => {
+      const landedStatus = seedStatus('photo-before46') as unknown as Record<string, unknown>;
+      useAppStore.setState({
+        photoStatus: { ...landedStatus, filterMode: 'featured' } as never,
+      });
+    });
+    await waitFor(() => {
+      const byLabel = new Map(segments().map((b) => [b.textContent, b]));
+      expect(byLabel.get('Featured photos only')?.getAttribute('aria-pressed')).toBe('true');
+    });
+    const byLabel = new Map(segments().map((b) => [b.textContent, b]));
+    expect(byLabel.get('All public photos')?.getAttribute('aria-pressed')).toBe('false');
+    expect(byLabel.get('Selected saved albums')?.getAttribute('aria-pressed')).toBe('false');
+    expect((byLabel.get('All public photos') as HTMLButtonElement).disabled).toBe(false);
+  });
+});

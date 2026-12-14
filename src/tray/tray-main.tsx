@@ -44,11 +44,19 @@ export function safeConsoleError(...args: unknown[]): void {
   try { console.error(...args); } catch { /* logging never breaks the boundary */ }
 }
 
-/** Last-resort boot UI (plain DOM) when even mounting React fails — never a blank popover. */
+/** Last-resort boot UI (plain DOM) when even mounting React fails — never a blank popover.
+ *  Every DOM touch is guarded (mirrors `showBootError` in `src/main.tsx`): a
+ *  throwing root/body lookup, a `replaceChildren` that throws, or an
+ *  `append` that throws must never escape this last resort — fall back to
+ *  appending to `<body>` (then `<html>`) under its own guard. */
 function showBootError(error: unknown): void {
   const message = safeErrorText(error) || 'Unknown error';
-  const root = document.getElementById('tray-root') ?? document.body;
-  root.replaceChildren();
+  let root: Element | null = null;
+  try { root = document.getElementById('tray-root'); } catch { root = null; }
+  if (!root) {
+    try { root = document.body; } catch { root = null; }
+  }
+  try { root?.replaceChildren(); } catch { /* append below is still attempted */ }
   const box = document.createElement('div');
   box.setAttribute('role', 'alert');
   box.style.cssText =
@@ -66,8 +74,20 @@ function showBootError(error: unknown): void {
     'background-color:#f9fafb;color:#111827;border:0;border-radius:4px;padding:8px 16px;font-family:system-ui,sans-serif;cursor:pointer';
   button.textContent = 'Reload TruongPaper';
   button.addEventListener('click', () => window.location.reload());
-  box.append(title, body, button);
-  root.append(box);
+  try { box.append(title, body, button); } catch { /* the box still appends below */ }
+  let appended = false;
+  try {
+    if (root) { root.append(box); appended = true; }
+  } catch { appended = false; }
+  if (!appended) {
+    try {
+      document.body?.append(box);
+      appended = true;
+    } catch { appended = false; }
+  }
+  if (!appended) {
+    try { document.documentElement?.append(box); } catch { /* nothing left to paint on */ }
+  }
 }
 
 /** Render-error boundary (mirrors the main window's `ErrorBoundary` in
@@ -86,7 +106,95 @@ export class TrayErrorBoundary extends React.Component<{ children: React.ReactNo
     }
   }
 
+  // Reset signals (mirroring `StatusBannerErrorBoundary` below): a latched
+  // tray failure must not hide TrayApp for the popover's whole lifetime —
+  // a NEW toasts array (a toast arrived/left) or a genuine popover show
+  // (window focus / becoming visible again) clears the latch exactly once
+  // per catch. The catch-time toasts identity is recorded so the very
+  // store change that produced the throwing commit is suppressed (a
+  // persistently throwing child cannot retry-loop on its own signal),
+  // and a reset in flight drops duplicate signals for the same catch.
+  lastCatchError: unknown = undefined;
+  private lastCatchToasts: unknown = undefined;
+  private hasCatchRecord = false;
+  private latchResetPending = false;
+  private unsubscribeToasts: (() => void) | null = null;
+
+  private clearCatchRecord(): void {
+    this.hasCatchRecord = false;
+    this.lastCatchError = undefined;
+    this.lastCatchToasts = undefined;
+  }
+
+  private resetLatchOnce = (force: boolean, nextToasts?: unknown, isStoreSignal = false): void => {
+    try {
+      if (!this.state.hasError) {
+        this.latchResetPending = false;
+        return;
+      }
+      if (this.latchResetPending) return;
+      if (!force && isStoreSignal && this.hasCatchRecord
+        && nextToasts !== undefined && nextToasts === this.lastCatchToasts) return;
+      this.latchResetPending = true;
+      const savedCatchError = this.lastCatchError;
+      const savedToasts = this.lastCatchToasts;
+      const savedHasRecord = this.hasCatchRecord;
+      this.clearCatchRecord();
+      let setStateFailed = false;
+      try {
+        this.setState({ hasError: false });
+      } catch {
+        setStateFailed = true;
+        this.lastCatchError = savedCatchError;
+        this.lastCatchToasts = savedToasts;
+        this.hasCatchRecord = savedHasRecord;
+      } finally {
+        if (setStateFailed) this.latchResetPending = false;
+      }
+    } catch { /* a hostile state read never escapes a signal path */ }
+  };
+
+  private onShowSignal = (): void => {
+    try {
+      if (document.hidden) return;
+    } catch { /* visibility unreadable: treat the signal as a show */ }
+    this.resetLatchOnce(true);
+  };
+
+  componentDidMount(): void {
+    try {
+      this.unsubscribeToasts = useFeedback.subscribe((state, prevState) => {
+        try {
+          if (!this.state.hasError) return;
+          const next: unknown = state?.toasts;
+          const prev: unknown = prevState?.toasts;
+          if (next === prev) return;
+          this.resetLatchOnce(false, next, true);
+        } catch { /* a hostile store shape never escapes the subscription */ }
+      });
+    } catch { /* subscription unavailable: the show reset still applies */ }
+    try { document.addEventListener('visibilitychange', this.onShowSignal); } catch { /* no document events */ }
+    try { window.addEventListener('focus', this.onShowSignal); } catch { /* no window events */ }
+  }
+
+  componentDidUpdate(): void {
+    try {
+      if (!this.state.hasError) this.latchResetPending = false;
+    } catch { /* a hostile state read never escapes the update */ }
+  }
+
+  componentWillUnmount(): void {
+    try { this.unsubscribeToasts?.(); } catch { /* already gone */ }
+    this.unsubscribeToasts = null;
+    try { document.removeEventListener('visibilitychange', this.onShowSignal); } catch { /* already gone */ }
+    try { window.removeEventListener('focus', this.onShowSignal); } catch { /* already gone */ }
+  }
+
   componentDidCatch(error: unknown): void {
+    this.lastCatchError = error;
+    try { this.lastCatchToasts = useFeedback.getState()?.toasts; } catch { this.lastCatchToasts = undefined; }
+    this.hasCatchRecord = true;
+    this.latchResetPending = false;
     safeConsoleError('TruongPaper tray hit a render error', error);
   }
 

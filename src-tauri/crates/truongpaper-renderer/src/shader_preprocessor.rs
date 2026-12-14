@@ -243,12 +243,127 @@ fn prepare_shader_stage(
     // The LightingV1 stub defines a function, so it may be emitted only
     // once per stage: a second `#require` (in the source or via an
     // included header) emitted a duplicate definition naga rejects.
+    // Only a LIVE require latches the emission: a require inside a
+    // `#if 0` (or otherwise provably inactive) branch, or inside a
+    // comment, must not emit the stub there (the preprocessor would
+    // drop it with the dead branch / it is not code at all) nor latch
+    // the flag that suppresses a later live require's stub. Directive
+    // and conditional tracking therefore runs on the whole-source
+    // comment-masked twin (block-comment state carried across lines),
+    // mirroring the 450 rewrite's activity tracking: unprovable
+    // conditions stay active (the pre-existing behaviour).
+    let masked_body = strip_comments(&expanded_body);
+    let masked_lines: Vec<&str> = masked_body.lines().collect();
+    let mut defined_macros: HashSet<String> = combos.keys().cloned().collect();
+    let mut seq_int_defines: HashMap<String, i64> =
+        combos.iter().map(|(k, &v)| (k.clone(), v as i64)).collect();
+    // `(parent_active, branch_active, branch_taken)` per `#if` level.
+    let mut cond_frames: Vec<(bool, bool, bool)> = Vec::new();
     let mut lighting_v1_emitted = false;
-    for line in expanded_body.lines() {
-        if directive_rest(line.trim(), "require")
-            .is_some_and(|rest| rest.split_whitespace().next() == Some("LightingV1"))
-        {
-            if !lighting_v1_emitted {
+    for (line_idx, line) in expanded_body.lines().enumerate() {
+        let masked_line = masked_lines.get(line_idx).copied().unwrap_or(line);
+        let masked_trimmed = masked_line.trim();
+        let is_require = directive_rest(masked_trimmed, "require")
+            .is_some_and(|rest| rest.split_whitespace().next() == Some("LightingV1"));
+        // Conditional tracking on the masked line (a directive inside a
+        // block/line comment is blanked there and never pushes/pops).
+        if let Some(directive) = masked_trimmed.strip_prefix('#') {
+            let directive = directive.trim_start();
+            let kw_end = directive
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(directive.len());
+            let kw = &directive[..kw_end];
+            let arg = directive[kw_end..].trim();
+            let parent_active = cond_frames.last().is_none_or(|f| f.0);
+            let currently_active = cond_frames.iter().all(|f| f.1);
+            match kw {
+                "if" | "ifdef" | "ifndef" => {
+                    let first_word = arg
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .next()
+                        .unwrap_or("");
+                    let cond = match kw {
+                        "ifdef" => Some(defined_macros.contains(first_word)),
+                        "ifndef" => Some(!defined_macros.contains(first_word)),
+                        _ => simple_preproc_cond(arg, &defined_macros, &seq_int_defines),
+                    };
+                    let active = parent_active && cond.unwrap_or(true);
+                    cond_frames.push((parent_active, active, active));
+                }
+                "elif" => {
+                    if let Some(f) = cond_frames.last_mut() {
+                        if !f.0 || f.2 {
+                            f.1 = false;
+                        } else {
+                            f.1 = simple_preproc_cond(arg, &defined_macros, &seq_int_defines)
+                                .unwrap_or(true);
+                            f.2 = f.1;
+                        }
+                    }
+                }
+                "else" => {
+                    if let Some(f) = cond_frames.last_mut() {
+                        f.1 = f.0 && !f.2;
+                        f.2 = true;
+                    }
+                }
+                "endif" => {
+                    cond_frames.pop();
+                }
+                "define" => {
+                    if currently_active {
+                        let name = arg
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .next()
+                            .unwrap_or("");
+                        if !name.is_empty() {
+                            defined_macros.insert(name.to_string());
+                            let rest = arg[name.len()..].trim_start();
+                            let function_like = arg.as_bytes().get(name.len()) == Some(&b'(');
+                            let value = if function_like {
+                                None
+                            } else {
+                                let expr = split_real_line_comment(rest, false).0.trim();
+                                let as_usize: HashMap<String, usize> = seq_int_defines
+                                    .iter()
+                                    .filter_map(|(k, &v)| {
+                                        usize::try_from(v).ok().map(|u| (k.clone(), u))
+                                    })
+                                    .collect();
+                                eval_int_expr(expr, &as_usize)
+                            };
+                            match value {
+                                Some(v) => {
+                                    seq_int_defines.insert(name.to_string(), v);
+                                }
+                                None => {
+                                    seq_int_defines.remove(name);
+                                }
+                            }
+                        }
+                    }
+                }
+                "undef" => {
+                    if currently_active {
+                        let name = arg
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .next()
+                            .unwrap_or("");
+                        if !name.is_empty() {
+                            defined_macros.remove(name);
+                            seq_int_defines.remove(name);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if is_require {
+            // Live requires emit (once); dead requires are dropped with
+            // the branch/comment they sat in and never latch the flag,
+            // so a later live require still emits its stub.
+            let live = cond_frames.iter().all(|f| f.1);
+            if live && !lighting_v1_emitted {
                 lighting_v1_emitted = true;
                 out.push_str(LIGHTING_V1_STUB);
                 out.push('\n');
@@ -973,10 +1088,17 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
     // Joined logical lines: a wrapped grouped declaration's continuation
     // declarators (`varying vec4 v_A,\n v_B;`) are on the list too.
     let mut frag_vec4_varyings: Vec<String> = Vec::new();
-    for line in joined_varying_decl_lines(frag_src) {
-        let line = line.as_str();
-        let trimmed = line.trim();
-        let core = split_real_line_comment(trimmed, false).0.trim();
+    // Whole-source masked twin of the joined lines (aligned 1:1):
+    // block-comment state carried across pass-through lines blanks a
+    // declaration sitting on a continuation line of a multi-line
+    // `/* … */`, which a per-line strip (starting outside every block
+    // comment on each line) read as live code and registered as a
+    // vec4 varying. `//` tails are blanked there too.
+    let joined_frag = joined_varying_decl_lines(frag_src);
+    let masked_frag_src = strip_comments(&joined_frag.join("\n"));
+    let masked_frag_lines: Vec<&str> = masked_frag_src.split('\n').collect();
+    for (line_idx, _line) in joined_frag.iter().enumerate() {
+        let masked_line = masked_frag_lines.get(line_idx).copied().unwrap_or("");
         // Statement-boundary segments: a declaration after a same-line
         // statement (`float x; varying vec4 v_X;`) parses from its own
         // segment, and the declarator list is split at its terminating
@@ -985,7 +1107,7 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
         // Masked split: a `;`/`{`/`}` inside a block comment is not a
         // boundary (offsets are irrelevant here — names come from the
         // masked segments themselves).
-        for seg in strip_comments(core).split([';', '{', '}']) {
+        for seg in masked_line.split([';', '{', '}']) {
             if let Some((_, _, rest)) = parse_varying_decl(seg.trim())
                 .filter(|decl| decl.1 == 4 && matches!(decl.0, "varying" | "in"))
             {
@@ -2481,6 +2603,22 @@ fn widening_rhs_width_depth(
         ("uvec2(", 2),
         ("bvec2(", 2),
         ("bool2(", 2),
+        // Scalar constructors are width 1: without them a `float(x)` /
+        // `int(x)` RHS fell through to the unknown-call width-4 fail
+        // closed below and wrapped a scalar in a 3-component vec4.
+        ("float(", 1),
+        ("int(", 1),
+        ("uint(", 1),
+        ("bool(", 1),
+        ("vec1(", 1),
+        ("float1(", 1),
+        ("int1(", 1),
+        ("uint1(", 1),
+        ("bool1(", 1),
+        ("ivec1(", 1),
+        ("uvec1(", 1),
+        ("bvec1(", 1),
+        ("CAST1(", 1),
     ] {
         // Whitespace-flexible: `vec4 (` is the same constructor as `vec4(`.
         let ctor_name = prefix.trim_end_matches('(');
@@ -2748,6 +2886,27 @@ fn widening_rhs_width_depth(
                     if let Some(w) = best {
                         return Some(w);
                     }
+                }
+                // Scalar constructors (`float(x)`, `float1(x)`, …) are
+                // width 1, not unknown calls: the fail-closed vec4
+                // below wrapped a scalar RHS in filler components.
+                if matches!(
+                    name,
+                    "float"
+                        | "int"
+                        | "uint"
+                        | "bool"
+                        | "vec1"
+                        | "float1"
+                        | "int1"
+                        | "uint1"
+                        | "bool1"
+                        | "ivec1"
+                        | "uvec1"
+                        | "bvec1"
+                        | "CAST1"
+                ) {
+                    return Some(1);
                 }
                 return Some(fn_returns.get(name).copied().unwrap_or(4));
             }
@@ -3587,9 +3746,16 @@ pub fn apply_fragment_texcoord_compatibility(frag_src: &str) -> String {
     // Scan every declarator: in a grouped `varying vec4 a, v_TexCoord;` the wide
     // texcoord is not the first name. Joined logical lines, so a wrapped
     // continuation declarator (`varying vec4 a,\n v_TexCoord;`) counts too.
-    let is_wide_texcoord = joined_varying_decl_lines(frag_src).iter().any(|l| {
+    let joined_frag = joined_varying_decl_lines(frag_src);
+    // Block-comment start state per joined line: the real-`//` split
+    // must not treat a `//` inside a carried-over `/* … */` span as a
+    // line comment (the naive `split("//")` truncated code after such
+    // a `//` and hid/misread the declaration segment).
+    let joined_frag_starts = line_block_comment_starts(&joined_frag.join("\n"));
+    let is_wide_texcoord = joined_frag.iter().enumerate().any(|(line_idx, l)| {
         let t = l.trim();
-        let core = t.split("//").next().unwrap_or(t).trim();
+        let starts_in_block = joined_frag_starts.get(line_idx).copied().unwrap_or(false);
+        let core = split_real_line_comment(t, starts_in_block).0.trim();
         // Statement-boundary segments, like the linked-varying scan: a
         // declaration sharing its line after a completed statement
         // (`stmt; varying vec4 v_TexCoord;`) never parses whole-line,
@@ -4509,6 +4675,18 @@ struct PrefixTracker {
     b_last_ws: bool,
     next_frame_id: usize,
     call_totals: HashMap<usize, usize>,
+    // Comment/string awareness: bytes inside `//`/`/* … */` comments
+    // or string literals never move the frame stacks (a paren/comma/
+    // call name inside a comment previously opened/closed phantom
+    // calls). The opener byte (`/` or `"`) acts as a whitespace
+    // separator — exactly as the byte-preserving masked twin reads —
+    // so `textureProj /*c*/ (` still resolves its call name.
+    in_line_comment: bool,
+    in_block_comment: bool,
+    in_string: bool,
+    string_escaped: bool,
+    pending_slash: bool,
+    block_prev_byte: u8,
 }
 
 #[derive(Clone)]
@@ -4540,6 +4718,12 @@ impl PrefixTracker {
             b_last_ws: false,
             next_frame_id: 0,
             call_totals: HashMap::new(),
+            in_line_comment: false,
+            in_block_comment: false,
+            in_string: false,
+            string_escaped: false,
+            pending_slash: false,
+            block_prev_byte: 0,
         }
     }
 
@@ -4550,6 +4734,74 @@ impl PrefixTracker {
     }
 
     fn feed_byte(&mut self, b: u8) {
+        // Comment/string state (carried across feed calls and lines):
+        // comment/string bytes are ignored except for the terminator
+        // scan, while `pos` still advances per byte so argument-start
+        // offsets stay aligned with the fed text.
+        if self.in_line_comment {
+            if b == b'\n' {
+                self.in_line_comment = false;
+                // Fall through: the newline itself is ordinary
+                // whitespace for the lookback/sample state below (the
+                // tail increments `pos` for it).
+            } else {
+                self.pos += 1;
+                return;
+            }
+        } else if self.in_block_comment {
+            let closes = self.block_prev_byte == b'*' && b == b'/';
+            self.block_prev_byte = b;
+            if closes {
+                self.in_block_comment = false;
+            }
+            self.pos += 1;
+            return;
+        } else if self.in_string {
+            self.pos += 1;
+            if self.string_escaped {
+                self.string_escaped = false;
+            } else if b == b'\\' {
+                self.string_escaped = true;
+            } else if b == b'"' || b == b'\n' {
+                self.in_string = false;
+            }
+            return;
+        } else if self.pending_slash {
+            self.pending_slash = false;
+            if b == b'/' {
+                self.in_line_comment = true;
+                self.pos += 1;
+                return;
+            }
+            if b == b'*' {
+                self.in_block_comment = true;
+                // Sentinel: the opener's `*` must not pair with a
+                // following `/` to close an empty comment (`/*/`).
+                self.block_prev_byte = 0;
+                self.pos += 1;
+                return;
+            }
+            // A lone `/` (division): fall through and process `b`
+            // normally (the slash itself was fed as a separator).
+        }
+        if b == b'/' || b == b'"' {
+            // Possible comment opener (next byte decides for `/`) or a
+            // string opener: treat as a whitespace separator (flush a
+            // pending identifier run / sample word exactly like a
+            // masked-twin space) and defer the stack-processing of
+            // this byte, which would be a no-op match arm anyway.
+            if b == b'/' {
+                self.pending_slash = true;
+            } else {
+                self.in_string = true;
+                self.string_escaped = false;
+            }
+            self.b_last_ws = true;
+            self.b_last_ident = false;
+            self.feed_sample_byte(b' ');
+            self.pos += 1;
+            return;
+        }
         // `innermost_*`-style stack first (its `(` word lookback reads
         // the run state of *previous* bytes).
         match b {
@@ -10902,8 +11154,12 @@ fn collect_global_const_ints(
             // (depth 0 after the `}`), while a function-local shadow
             // (depth > 0 at its segment start) still does not.
             let mut seg_depth = depth;
-            let mut seg_offset = 0usize;
-            for segment in code.split_inclusive([';', '}']) {
+            // Segment boundaries from the MASKED line, not the raw
+            // code: a `;`/`}` inside a block comment (blanked in the
+            // mask) must not split the segment — the raw split cut a
+            // commented declaration at its comment-internal `;` and
+            // read the tail as a fresh segment head.
+            for masked_segment in masked_code.split_inclusive([';', '}']) {
                 // Advance depth for this segment up front: the
                 // `continue`s in the const-acceptance path below must
                 // not skip the update (a skipped `{` would read the
@@ -10911,12 +11167,8 @@ fn collect_global_const_ints(
                 // are counted on the comment-masked segment, never the
                 // raw text.
                 let seg_depth_before = seg_depth;
-                let masked_segment = masked_code
-                    .get(seg_offset..seg_offset + segment.len())
-                    .unwrap_or(segment);
                 seg_depth += masked_segment.matches('{').count() as i32
                     - masked_segment.matches('}').count() as i32;
-                seg_offset += segment.len();
                 if seg_depth_before == 0 {
                     // Head-parse the comment-MASKED segment: a leading
                     // block comment (`/* note */ const int N = 4;`)

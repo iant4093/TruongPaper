@@ -4750,6 +4750,130 @@ describe('round-45 #91 wallpaper://changed payload clone — other emit sites', 
   });
 });
 
+describe('round-46 #91 wallpaper://changed payload clone — remaining emit sites + sync/tray pins', () => {
+  const changedPayloads = (events: Array<[string, unknown]>) =>
+    events.filter(([e]) => e === 'wallpaper://changed').map(([, p]) => p as {
+      monitorId: string; source: Record<string, unknown>;
+      currentItem: (Record<string, unknown>) | null;
+    });
+  const statusOf = (backend: ReturnType<typeof createMockBackend>) =>
+    backend.handle('photo_get_status') as {
+      currentPhotoByMonitor: Record<string, Record<string, unknown> | null>;
+      favoritePhotos: Array<Record<string, unknown>>;
+    };
+
+  it('photo_api apply emit: mutating payload currentItem/source does not poison status or monitors (fall-through reuse, same photo)', () => {
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+    const beforeId = statusOf(backend).currentPhotoByMonitor['DISPLAY-1']!.id;
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'photo_api' } });
+    const payload = changedPayloads(events).at(-1)!;
+    // Fall-through leg: the already-current photo is re-emitted, not redrawn.
+    expect(payload.currentItem?.id).toBe(beforeId);
+    const statusSnapshot = structuredClone(statusOf(backend));
+    const monSnapshot = structuredClone(backend.handle('monitors_list'));
+    payload.currentItem!.id = 'MUTATED-PAYLOAD-ID';
+    payload.currentItem!.albumSlug = 'mutated-album-46';
+    payload.currentItem!.filePath = '/mutated/path46.jpg';
+    payload.source.kind = 'MUTATED-KIND';
+    expect(statusOf(backend)).toEqual(statusSnapshot);
+    expect(backend.handle('monitors_list')).toEqual(monSnapshot);
+  });
+
+  it('favorite apply emit: mutating payload currentItem/source does not poison status (favorites/current) or monitors', () => {
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+    const favoriteId = statusOf(backend).favoritePhotos[0].id as string;
+    backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' }); // pool the favorite so it can apply cleanly
+    const before = events.length;
+    backend.handle('photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId: favoriteId });
+    const payload = changedPayloads(events.slice(before)).at(-1)!;
+    expect(payload).toBeTruthy();
+    expect(payload.currentItem?.id).toBe(favoriteId);
+    const statusSnapshot = structuredClone(statusOf(backend));
+    const monSnapshot = structuredClone(backend.handle('monitors_list'));
+    payload.currentItem!.id = 'MUTATED-FAV-PAYLOAD-ID';
+    payload.currentItem!.albumSlug = 'mutated-fav-album-46';
+    payload.currentItem!.filePath = '/mutated/fav46.jpg';
+    payload.source.kind = 'MUTATED-KIND';
+    expect(statusOf(backend)).toEqual(statusSnapshot);
+    expect(backend.handle('monitors_list')).toEqual(monSnapshot);
+  });
+
+  it('playlist-photo reuse emit: mutating payload currentItem/source does not poison status, monitors, or the stored playlist', () => {
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+    const beforeId = statusOf(backend).currentPhotoByMonitor['DISPLAY-1']!.id;
+    backend.handle('playlist_save', {
+      playlist: { playlistId: 'chg46-photo-pl', name: 'Chg46 Photo', mode: 'photos_only', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] },
+    });
+    const before = events.length;
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'playlist', playlistId: 'chg46-photo-pl' } });
+    const payload = changedPayloads(events.slice(before)).at(-1)!;
+    expect(payload).toBeTruthy();
+    // Reuse leg: the on-screen photo becomes the playlist runtime unchanged.
+    expect(payload.currentItem?.id).toBe(beforeId);
+    expect(payload.source).toEqual({ kind: 'playlist', playlistId: 'chg46-photo-pl' });
+    const statusSnapshot = structuredClone(statusOf(backend));
+    const monSnapshot = structuredClone(backend.handle('monitors_list'));
+    const plSnapshot = structuredClone(backend.handle('playlist_list'));
+    payload.currentItem!.id = 'MUTATED-PL-PAYLOAD-ID';
+    payload.currentItem!.albumSlug = 'mutated-pl-album-46';
+    payload.currentItem!.filePath = '/mutated/pl46.jpg';
+    payload.source.kind = 'MUTATED-KIND';
+    delete payload.source.playlistId;
+    expect(statusOf(backend)).toEqual(statusSnapshot);
+    expect(backend.handle('monitors_list')).toEqual(monSnapshot);
+    expect(backend.handle('playlist_list')).toEqual(plSnapshot);
+  });
+
+  it('blacklist fallback emit: with no replacement drawable, mutating the null-current changed payload source does not poison monitors/status', () => {
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+    const status = () => statusOf(backend) as ReturnType<typeof statusOf> & { unusedQueue: Array<{ id: string }> };
+    // Albums-filter matching nothing + no favorites: a blacklist skip draw
+    // cannot refill, reuse, or fall back to any photo.
+    for (const album of backend.handle('photo_list_albums') as Array<{ albumSlug: string; isEnabled: boolean }>) {
+      if (album.isEnabled) backend.handle('photo_toggle_album', { albumSlug: album.albumSlug, enabled: false });
+    }
+    for (const fav of [...status().favoritePhotos]) {
+      backend.handle('photo_set_favorite', { photoId: fav.id as string, favorite: false });
+    }
+    backend.handle('photo_set_filter', { mode: 'albums', featuredOnly: false });
+    const onScreenId = status().currentPhotoByMonitor['DISPLAY-1']!.id as string;
+    const before = events.length;
+    backend.handle('photo_blacklist_and_skip', { photoId: onScreenId });
+    const payload = changedPayloads(events.slice(before)).at(-1)!;
+    expect(payload).toBeTruthy();
+    expect(payload.currentItem).toBeNull();
+    expect(status().currentPhotoByMonitor['DISPLAY-1']).toBeNull();
+    const monSnapshot = structuredClone(backend.handle('monitors_list'));
+    const statusSnapshot = structuredClone(status());
+    payload.source.kind = 'MUTATED-KIND';
+    (payload.source as Record<string, unknown>).playlistId = 'mutated-pl-46';
+    expect(backend.handle('monitors_list')).toEqual(monSnapshot);
+    expect(status()).toEqual(statusSnapshot);
+  });
+
+  it('steam_sync_local_folders return pin: equals the library list, clone-isolated; tray_is_reopenable returns strict true', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const synced = backend.handle('steam_sync_local_folders') as Array<Record<string, unknown>>;
+    const listed = backend.handle('library_list_wallpapers') as Array<Record<string, unknown>>;
+    expect(Array.isArray(synced)).toBe(true);
+    expect(synced.length).toBeGreaterThan(0);
+    expect(synced).toEqual(listed);
+    // Clone isolation: mutating the sync result must not poison the library.
+    const snapshot = structuredClone(listed);
+    (synced[0] as { title?: unknown }).title = 'MUTATED-SYNC-TITLE';
+    expect(backend.handle('library_list_wallpapers')).toEqual(snapshot);
+    expect(backend.handle('steam_sync_local_folders')).toEqual(snapshot);
+    // tray_is_reopenable: the mock's transport pin is the literal `true`
+    // (WindowControls hide-vs-quit reads it as a strict boolean).
+    expect(backend.handle('tray_is_reopenable')).toBe(true);
+    expect(typeof backend.handle('tray_is_reopenable')).toBe('boolean');
+  });
+});
+
 describe('round-45 #91 padded NEL-resolve / FEFF-no-resolve — findWallpaper callers matrix', () => {
   const NEON = 'workshop:2841928371';
   const ADJ = { volume: 0.2, muted: false, audioSensitivity: 1, playbackSpeed: 1, fitMode: 'fill', zoom: 1, offsetX: 0, offsetY: 0, brightness: 0, contrast: 1, saturation: 1, hueShift: 0 };

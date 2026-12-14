@@ -353,6 +353,17 @@ describe('Main studio window', () => {
         async () => { await realAdjustments(scene.wallpaperId, scene.adjustments); },
         async () => { await realSettings({ defaultFitMode: photoFitOriginal }); },
       ]);
+      // Round-46 #92: OUTER-finally backend verify — the inner attempt's
+      // settings restore is asserted in the body above, but THIS outer
+      // finally's real restores (scene adjustments + photo default) were
+      // unverified: a swallowed failure here would leak the DISTINCT
+      // seeded fits into later tests behind the catch.
+      await vi.waitFor(async () => {
+        const savedSettings = await invoke<{ defaultFitMode: string }>('settings_get');
+        expect(savedSettings.defaultFitMode).toBe(photoFitOriginal);
+        const savedScene = await invoke<Array<{ wallpaperId: string; adjustments: { fitMode?: string } }>>('library_list_wallpapers');
+        expect(savedScene.find((w) => w.wallpaperId === scene.wallpaperId)?.adjustments.fitMode).toBe(scene.adjustments.fitMode);
+      });
     }
   });
 
@@ -1269,9 +1280,19 @@ describe('Tray popover', () => {
       ]);
       // Round-44 #92: VERIFIED restore — backend shows the original
       // photo on DISPLAY-1 again.
+      // Round-46 #92: favorite-flag backend assert — the finally's
+      // set-favorite-back op is swallowed by restoreEachInOwnTry, so pin
+      // the flag itself backend-side (a swallowed failure would leak the
+      // forced-true flag into later tests behind the photo-id check).
       await vi.waitFor(async () => {
-        const restored = await invoke<{ currentPhotoByMonitor: Record<string, { id: string } | null> }>('photo_get_status');
+        const restored = await invoke<{
+          currentPhotoByMonitor: Record<string, { id: string; isFavorite?: boolean } | null>;
+          favoritePhotos?: Array<{ id: string }>;
+        }>('photo_get_status');
         expect(restored.currentPhotoByMonitor['DISPLAY-1']?.id).toBe(beforePhoto.id);
+        const restoredFavorite = (restored.favoritePhotos?.some((p) => p.id === beforePhoto.id) ?? false)
+          || restored.currentPhotoByMonitor['DISPLAY-1']?.isFavorite === true;
+        expect(restoredFavorite).toBe(wasFavorite);
       });
     }
   });
@@ -1368,14 +1389,30 @@ describe('Tray popover', () => {
         ] : []),
       ]);
       // Verified restore: DISPLAY-2 back on its original source/photo.
+      // Round-46 #92: favorite-flag backend assert (for the original
+      // DISPLAY-2 photo, whose flag the finally's set-favorite-back op
+      // restores inside the swallowing helper) + no-photo state assert
+      // (a workshop/none original must leave NO photo assigned to
+      // DISPLAY-2 — the photo this test seeded there must not linger).
       await vi.waitFor(async () => {
         const restoredMonitors = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
         if (display2SourceBeforeCopy) {
           expect(restoredMonitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource).toEqual(display2SourceBeforeCopy);
         }
+        const restoredStatus = await invoke<{
+          currentPhotoByMonitor: Record<string, { id: string; isFavorite?: boolean } | null>;
+          favoritePhotos?: Array<{ id: string }>;
+        }>('photo_get_status');
         if (display2SourceBeforeCopy?.kind === 'photo_api' && beforeDisplay2AtStart) {
-          const restoredStatus = await invoke<{ currentPhotoByMonitor: Record<string, { id: string } | null> }>('photo_get_status');
           expect(restoredStatus.currentPhotoByMonitor['DISPLAY-2']?.id).toBe(beforeDisplay2AtStart.id);
+        }
+        if (beforeDisplay2AtStart) {
+          const restoredFavorite = (restoredStatus.favoritePhotos?.some((p) => p.id === beforeDisplay2AtStart.id) ?? false)
+            || restoredStatus.currentPhotoByMonitor['DISPLAY-2']?.isFavorite === true;
+          expect(restoredFavorite).toBe(display2WasFavoriteAtStart);
+        }
+        if (display2SourceBeforeCopy?.kind === 'workshop' || display2SourceBeforeCopy?.kind === 'none') {
+          expect(restoredStatus.currentPhotoByMonitor['DISPLAY-2'] ?? null).toBeNull();
         }
       });
     }

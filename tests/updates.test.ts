@@ -1048,4 +1048,66 @@ describe('services/updates', () => {
     expect(callerB!.version).toBe('1.1.0');
     expect(seenSecond).toEqual([pristine]);
   });
+
+  it('round-46 #95: late progress after download RESOLVES — plugin progress events arriving after settle (during/after install) never reach onProgress again', async () => {
+    const m = await freshModule();
+    let progressCb: ((e: unknown) => void) | null = null;
+    let releaseDownload!: () => void;
+    const downloadGate = new Promise<void>((resolve) => { releaseDownload = resolve; });
+    const update = fakeUpdate();
+    update.download = vi.fn(async (cb: (e: unknown) => void) => {
+      progressCb = cb;
+      cb({ event: 'Started', data: { contentLength: 100 } });
+      cb({ event: 'Progress', data: { chunkLength: 40 } });
+      await downloadGate;
+    }) as never;
+    checkMock.mockResolvedValue(update);
+    await m.checkForUpdate();
+    const onProgress = vi.fn();
+    const installing = m.installUpdate(onProgress);
+    await vi.waitFor(() => expect(progressCb).not.toBeNull());
+    await vi.waitFor(() => expect(onProgress.mock.calls).toEqual([[0, 100], [40, 100]]));
+    // Download settles (install then runs to completion + restart invoke).
+    releaseDownload();
+    await installing;
+    expect(update.install).toHaveBeenCalledTimes(1);
+    expect(invokeMock.mock.calls).toContainEqual(['restart_app_after_update']);
+    const settledCalls = onProgress.mock.calls.length;
+    // LATE plugin events after settle: the settled gate swallows them
+    // (reporting progress for a finished download would mislead the UI).
+    progressCb!({ event: 'Progress', data: { chunkLength: 10 } });
+    progressCb!({ event: 'Started', data: { contentLength: 999 } });
+    progressCb!({ event: 'Progress', data: { chunkLength: 1000 } });
+    expect(onProgress).toHaveBeenCalledTimes(settledCalls);
+  });
+
+  it('round-46 #95: late progress after download REJECTS — events arriving after the rejection never reach onProgress; the download error propagates', async () => {
+    const m = await freshModule();
+    let progressCb: ((e: unknown) => void) | null = null;
+    let releaseDownload!: () => void;
+    const downloadGate = new Promise<void>((resolve) => { releaseDownload = resolve; });
+    const update = fakeUpdate();
+    update.download = vi.fn(async (cb: (e: unknown) => void) => {
+      progressCb = cb;
+      cb({ event: 'Started', data: { contentLength: 50 } });
+      cb({ event: 'Progress', data: { chunkLength: 25 } });
+      await downloadGate;
+      throw new Error('download failed46');
+    }) as never;
+    checkMock.mockResolvedValue(update);
+    await m.checkForUpdate();
+    const onProgress = vi.fn();
+    const installing = m.installUpdate(onProgress);
+    const installingAssert = expect(installing).rejects.toThrow('download failed46');
+    await vi.waitFor(() => expect(progressCb).not.toBeNull());
+    await vi.waitFor(() => expect(onProgress.mock.calls).toEqual([[0, 50], [25, 50]]));
+    releaseDownload();
+    await installingAssert;
+    expect(update.install).not.toHaveBeenCalled();
+    const settledCalls = onProgress.mock.calls.length;
+    // Late events after the REJECTION settle: still gated out.
+    progressCb!({ event: 'Progress', data: { chunkLength: 25 } });
+    progressCb!({ event: 'Progress', data: { chunkLength: 25 } });
+    expect(onProgress).toHaveBeenCalledTimes(settledCalls);
+  });
 });

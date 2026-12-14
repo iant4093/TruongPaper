@@ -181,8 +181,14 @@ const hasStrongSpanEvidence = (state: ReturnType<typeof useAppStore.getState>, s
         } catch { return false; }
       }).length
     : 0;
+  // Non-undefined guard on the geometry clause: an unreadable origin
+  // (or an origin/source monitor without an id) must never read as a
+  // match — undefined === undefined would otherwise manufacture
+  // strong span evidence out of two missing ids.
+  let geometryOriginId: unknown;
+  try { geometryOriginId = geometryOriginMonitor(state.monitors)?.monitorId; } catch { geometryOriginId = undefined; }
   return backendStampMatches
-    || geometryOriginMonitor(state.monitors)?.monitorId === spanSource.monitorId
+    || (geometryOriginId !== undefined && geometryOriginId !== null && geometryOriginId === spanSource.monitorId)
     || routedGroupSize >= 2;
 };
 
@@ -250,7 +256,9 @@ export const DetailsDrawer: React.FC<{
       const list: unknown = s.wallpapers;
       if (!Array.isArray(list)) return undefined;
       const id = s.selectedWallpaperId;
-      return list.find((w) => { try { return !!w && (w as { wallpaperId?: unknown }).wallpaperId === id; } catch { return false; } }) as typeof s.wallpapers[number] | undefined;
+      // Trim-match (both sides): a padded selected/stored id still
+      // resolves to its wallpaper instead of dropping the selection.
+      return list.find((w) => { try { return !!w && trimmedIdEquals((w as { wallpaperId?: unknown }).wallpaperId, id); } catch { return false; } }) as typeof s.wallpapers[number] | undefined;
     } catch { return undefined; }
   });
   const playlist = useAppStore((s) => {
@@ -258,7 +266,7 @@ export const DetailsDrawer: React.FC<{
       const list: unknown = s.playlists;
       if (!Array.isArray(list)) return undefined;
       const id = s.selectedPlaylistId;
-      return list.find((p) => { try { return !!p && (p as { playlistId?: unknown }).playlistId === id; } catch { return false; } }) as typeof s.playlists[number] | undefined;
+      return list.find((p) => { try { return !!p && trimmedIdEquals((p as { playlistId?: unknown }).playlistId, id); } catch { return false; } }) as typeof s.playlists[number] | undefined;
     } catch { return undefined; }
   });
   const monitor = useAppStore(useShallow((s) => {
@@ -753,6 +761,18 @@ export const DetailsDrawer: React.FC<{
       return typeof wallpaperTitle === 'string' && wallpaperTitle !== '' ? wallpaperTitle : 'Wallpaper';
     } catch { return photoSource ? 'Ian Truong Photography' : playlist ? 'Playlist' : 'Wallpaper'; }
   })();
+  // Guarded facts reads: a foreign wallpaper entry with throwing
+  // `type`/`bytes`/`windowsOnly` getters must degrade to empty
+  // labels instead of throwing out of the render.
+  const factsTypeLabel = ((): string => {
+    try { return canonicalWallpaperTypeLabel(selected?.type); } catch { return ''; }
+  })();
+  const factsBytesLabel = ((): string => {
+    try { return formatBytes(selected?.bytes as number); } catch { return '0 MB'; }
+  })();
+  const factsWindowsOnly = ((): boolean => {
+    try { return !!selected?.windowsOnly; } catch { return false; }
+  })();
   const source: WallpaperSource = photoSource ? { kind: 'photo_api' }
     : playlist ? { kind: 'playlist', playlistId: playlist.playlistId } : { kind: 'workshop', wallpaperId: selected!.wallpaperId };
   const apply = async () => {
@@ -779,7 +799,10 @@ export const DetailsDrawer: React.FC<{
     setApplying(true);
     try {
       if (selected && isApplicationWallpaperType(selected.type) && !await ensureApplicationTrusted(selected)) {
-        toast.info(`“${selected.title}” was not run — it needs your trust first.`);
+        // Guarded title (the render-time `title` above): a throwing
+        // `title` getter must not turn this info toast into the
+        // catch's error toast.
+        toast.info(`“${title}” was not run — it needs your trust first.`);
         return;
       }
       // A removal may have started while the trust prompt was up: never
@@ -902,7 +925,7 @@ export const DetailsDrawer: React.FC<{
         {playlist && <div className="inspector-facts">Playlist · {plural(playlistItemCount, 'item')}</div>}
         {selected && (
           <div className="inspector-facts">
-            {canonicalWallpaperTypeLabel(selected.type)} · {formatBytes(selected.bytes)}{selected.windowsOnly ? ' · Windows only' : ''}
+            {factsTypeLabel} · {factsBytesLabel}{factsWindowsOnly ? ' · Windows only' : ''}
           </div>
         )}
         <div className="inspector-buttons">
@@ -956,7 +979,7 @@ export const DetailsDrawer: React.FC<{
         <PlaylistDetails key={playlist.playlistId} playlist={playlist} onClose={onClose} onMore={() => onNavigate('playlists')} onPlaylistDeleted={onPlaylistDeleted} active={active} />
       ) : selected && (
         <>
-          <div className="inspector-preview"><Thumb src={wallpaperPreviewSrc(selected)} alt={selected.title} height={150} /></div>
+          <div className="inspector-preview"><Thumb src={wallpaperPreviewSrc(selected)} alt={title} height={150} /></div>
           <SceneReport messages={diagnostics} />
           <PresetBar key={`presets:${selected.wallpaperId}`} wallpaperId={selected.wallpaperId} />
           <PropertyInspector key={`properties:${selected.wallpaperId}`} active={active} wallpaperId={selected.wallpaperId}

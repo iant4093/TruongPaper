@@ -4,11 +4,20 @@ import ReactDOM from 'react-dom/client';
 import App, { ErrorBoundary, safeErrorText } from './App';
 import './styles/theme.css';
 
-/** Last-resort boot UI (plain DOM) when even mounting React fails — never a white screen. */
+/** Last-resort boot UI (plain DOM) when even mounting React fails — never a white screen.
+ *  Every DOM touch is guarded: a throwing `getElementById`/`document.body`
+ *  lookup, a `replaceChildren` that throws, or an `append` that throws must
+ *  never escape this last resort (which would leave a white screen AND
+ *  swallow the original boot error) — fall back to appending to `<body>`
+ *  (then `<html>`) under its own guard. */
 function showBootError(error: unknown): void {
   const message = safeErrorText(error) || 'Unknown error';
-  const root = document.getElementById('root') ?? document.body;
-  root.replaceChildren();
+  let root: Element | null = null;
+  try { root = document.getElementById('root'); } catch { root = null; }
+  if (!root) {
+    try { root = document.body; } catch { root = null; }
+  }
+  try { root?.replaceChildren(); } catch { /* append below is still attempted */ }
   const box = document.createElement('div');
   box.setAttribute('role', 'alert');
   box.style.cssText =
@@ -26,8 +35,20 @@ function showBootError(error: unknown): void {
     'background-color:#f9fafb;color:#111827;border:0;border-radius:4px;padding:8px 16px;font-family:system-ui,sans-serif;cursor:pointer';
   button.textContent = 'Reload TruongPaper';
   button.addEventListener('click', () => window.location.reload());
-  box.append(title, body, button);
-  root.append(box);
+  try { box.append(title, body, button); } catch { /* the box still appends below */ }
+  let appended = false;
+  try {
+    if (root) { root.append(box); appended = true; }
+  } catch { appended = false; }
+  if (!appended) {
+    try {
+      document.body?.append(box);
+      appended = true;
+    } catch { appended = false; }
+  }
+  if (!appended) {
+    try { document.documentElement?.append(box); } catch { /* nothing left to paint on */ }
+  }
 }
 
 async function boot() {

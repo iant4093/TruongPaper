@@ -107,8 +107,17 @@ let photoStatusLandedStamp = 0;
 /** Per-write sequence token for tracked featured writes: the latest
  *  write's token identifies the current send, so a superseded write
  *  (even a newer SAME-value one, which boolean equality cannot tell
- *  apart from the older) never restamps or restores over it. */
+ *  apart from the older) never restamps or restores over it.
+ *  The per-write records below chain each send to the mirror it
+ *  replaced (value + stamp): a failure restore walks that chain past
+ *  any already-failed predecessors, because the newest write's
+ *  "previous sent" may itself be a failed optimistic send (two
+ *  overlapping failures must land back on the pre-chain value, in
+ *  either settle order). Records are dropped when no write is in
+ *  flight — no unsettled write can reference them any more. */
 let albumsFeaturedWriteSeq = 0;
+const albumsFeaturedWritePrevBySeq = new Map<number, { sentStamp: number; previousSent: boolean | null; previousStamp: number }>();
+const albumsFeaturedFailedWriteSeqs = new Set<number>();
 try {
   if (useAppStore.getState().photoStatus) photoStatusLandedStamp = ++albumsFeaturedClock;
 } catch { /* no status yet: stamp 0 (older than any send) */ }
@@ -151,8 +160,10 @@ const ensurePhotoFilterWriteTracking = (): void => {
       const previousSent = lastSentAlbumsFeaturedOnly;
       const previousStamp = lastSentAlbumsFeaturedStamp;
       const landedStampAtSend = photoStatusLandedStamp;
+      const sentStamp = ++albumsFeaturedClock;
+      albumsFeaturedWritePrevBySeq.set(writeSeq, { sentStamp, previousSent, previousStamp });
       lastSentAlbumsFeaturedOnly = featuredOnly;
-      lastSentAlbumsFeaturedStamp = ++albumsFeaturedClock;
+      lastSentAlbumsFeaturedStamp = sentStamp;
       albumsFeaturedWritePendingCount += 1;
       notifyAlbumsFeaturedWrite();
       try {
@@ -188,16 +199,43 @@ const ensurePhotoFilterWriteTracking = (): void => {
         }
       } catch (err) {
         // Failed write: its optimistic sent value must not linger as
-        // the preference — restore only if this write is still the
-        // latest (token check: boolean equality cannot distinguish a
-        // newer same-value write that superseded this one).
-        if (writeSeq === albumsFeaturedWriteSeq) {
-          lastSentAlbumsFeaturedOnly = previousSent;
-          lastSentAlbumsFeaturedStamp = previousStamp;
+        // the preference. Restore when this write still OWNS the
+        // mirror — either it is the latest send, or a newer write's
+        // failure already restored the mirror back to THIS write's
+        // sent stamp (the mirror stamp is compared, not the value:
+        // boolean equality cannot distinguish same-value writes).
+        // The restore target walks the previous-sent chain past any
+        // predecessor already marked failed: with two overlapping
+        // failures the newest failure's "previous" is the older
+        // write's optimistic send, which must not become the
+        // preference once that older write fails too — in either
+        // settle order the chain lands on the pre-chain value.
+        albumsFeaturedFailedWriteSeqs.add(writeSeq);
+        const ownRecord = albumsFeaturedWritePrevBySeq.get(writeSeq);
+        if (writeSeq === albumsFeaturedWriteSeq || (ownRecord !== undefined && lastSentAlbumsFeaturedStamp === ownRecord.sentStamp)) {
+          let targetSent: boolean | null = previousSent;
+          let targetStamp = previousStamp;
+          let originSeq = writeSeq - 1;
+          while (originSeq >= 1 && albumsFeaturedFailedWriteSeqs.has(originSeq)) {
+            const origin = albumsFeaturedWritePrevBySeq.get(originSeq);
+            if (!origin) break;
+            targetSent = origin.previousSent;
+            targetStamp = origin.previousStamp;
+            originSeq -= 1;
+          }
+          lastSentAlbumsFeaturedOnly = targetSent;
+          lastSentAlbumsFeaturedStamp = targetStamp;
         }
         throw err;
       } finally {
         albumsFeaturedWritePendingCount = Math.max(0, albumsFeaturedWritePendingCount - 1);
+        if (albumsFeaturedWritePendingCount === 0) {
+          // No write in flight: no unsettled failure can walk these
+          // records, and the next send re-derives its previous from
+          // the settled mirror — drop the chain.
+          albumsFeaturedWritePrevBySeq.clear();
+          albumsFeaturedFailedWriteSeqs.clear();
+        }
         notifyAlbumsFeaturedWrite();
       }
     };
@@ -367,8 +405,14 @@ const hasStrongSpanEvidence = (state: ReturnType<typeof useAppStore.getState>, s
         } catch { return false; }
       }).length
     : 0;
+  // Non-undefined guard on the geometry clause: an unreadable origin
+  // (or an origin/source monitor without an id) must never read as a
+  // match — undefined === undefined would otherwise manufacture
+  // strong span evidence out of two missing ids.
+  let geometryOriginId: unknown;
+  try { geometryOriginId = geometryOriginMonitor(state.monitors)?.monitorId; } catch { geometryOriginId = undefined; }
   return backendStampMatches
-    || geometryOriginMonitor(state.monitors)?.monitorId === spanSource.monitorId
+    || (geometryOriginId !== undefined && geometryOriginId !== null && geometryOriginId === spanSource.monitorId)
     || routedGroupSize >= 2;
 };
 
@@ -1680,7 +1724,16 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // the incoming publish) includes the backend-normalized form instead
       // of warning "changed elsewhere" over our own save; an untouched
       // draft adopts it outright (trimmed name, normalized items).
-      advanceBaseJson(playlistJson(returned), returned.playlistId);
+      // Guarded returned-id read: a malformed save result (null /
+      // non-object, a throwing `playlistId` getter) must not throw
+      // THIS success path into the catch as a failed save — fall
+      // back to the saved playlist's own id for the base token.
+      let returnedPlaylistId = savingFor;
+      try {
+        const returnedId: unknown = (returned as { playlistId?: unknown } | null)?.playlistId;
+        if (typeof returnedId === 'string' && rustTrim(returnedId)) returnedPlaylistId = returnedId;
+      } catch { returnedPlaylistId = savingFor; }
+      advanceBaseJson(playlistJson(returned), returnedPlaylistId);
       // Mid-save unmount park (see the unmount effect): it still holds the
       // PRE-save draft, and the setDraft below only reaches this (possibly
       // unmounted) instance's refs — a remount would reseed the submitted
@@ -1717,7 +1770,22 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         });
       }
       if (playlistJson(draftRef.current) === playlistJson(submittedDraft)) setDraft(sanitizePlaylistDraft(returned));
-      toast.success(`Saved “${returned.name}”`);
+      // Guarded toast name (PlaylistsView save parity): a malformed
+      // save result (non-string/blank/throwing `name`) must not throw
+      // here and turn a landed save into an error — fall back to the
+      // submitted draft's trimmed name, then a nameless success.
+      let savedPlaylistName: string | null = null;
+      try {
+        const returnedName: unknown = (returned as { name?: unknown } | null)?.name;
+        if (typeof returnedName === 'string' && rustTrim(returnedName)) savedPlaylistName = rustTrim(returnedName);
+      } catch { savedPlaylistName = null; }
+      if (!savedPlaylistName) {
+        try {
+          const submittedName: unknown = (submittedDraft as { name?: unknown } | null)?.name;
+          if (typeof submittedName === 'string' && rustTrim(submittedName)) savedPlaylistName = rustTrim(submittedName);
+        } catch { savedPlaylistName = null; }
+      }
+      toast.success(savedPlaylistName ? `Saved “${savedPlaylistName}”` : 'Saved playlist');
     }
     catch (err) { toast.error(err, 'Could not save the playlist'); }
     finally {
@@ -1804,12 +1872,29 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         && now.selectedPhotoSource === selectionAtStart.photo;
       return stillShowing || ownScrub;
     };
-    if (!(await confirmAction(`Delete the playlist “${playlist.name}”?`, 'Delete playlist'))) return;
+    // Dirty-draft detail in the confirmation itself (PlaylistsView
+    // parity): a dirty draft open for this playlist is discarded by
+    // the delete and is NOT what Undo restores (Undo re-saves the
+    // stored copy) — say so before the user confirms.
+    const dirtyDraftDetail = dirty
+      ? 'You have unsaved edits to this playlist open — deleting it will discard them, and Undo restores the saved version, not your edits.'
+      : undefined;
+    if (!(await confirmAction(`Delete the playlist “${playlist.name}”?`, 'Delete playlist', dirtyDraftDetail))) return;
     if (savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
     // Post-confirm load-gate recheck: a refresh failing while the confirm
     // was up must stop the stale delete from proceeding.
     if (!playlistsLoadGateOk()) {
       toast.error(new Error('Your playlists have not loaded yet — try again in a moment.'), 'Playlists not loaded');
+      return;
+    }
+    // Post-confirm existence recheck (PlaylistsView parity): the
+    // playlist may have been deleted elsewhere while the confirm was
+    // up — abort with a toast BEFORE the backend delete instead of
+    // erroring on a missing id. playlistStillExistsInStore fails
+    // closed (an unreadable list reads as exists), so this only
+    // aborts on a provable absence.
+    if (!playlistStillExistsInStore(playlist)) {
+      toast.error(new Error('This playlist was already deleted elsewhere, so it was not deleted again.'), 'Playlist deleted elsewhere');
       return;
     }
     let deletedOk = false;
@@ -1829,6 +1914,13 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         // throwing a TypeError out of rustTrim and losing the Undo.
         if (playlistStillExistsInStore(playlist)) {
           throw new Error(`“${playlist.name}” already exists again, so undo did not overwrite it.`);
+        }
+        // Live load gate before the write (PlaylistsView parity): a
+        // refresh failing while the Undo toast sat up must stop the
+        // stale resurrect from overwriting backend changes (throwing
+        // keeps the toast for a retry once the list loads again).
+        if (!playlistsLoadGateOk()) {
+          throw new Error('Your playlists have not loaded yet — undo is not available yet. Try again in a moment.');
         }
         await savePlaylist(playlist);
       } finally { setPlaylistsBusy({ deletingPlaylist: false }); }

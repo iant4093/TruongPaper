@@ -400,6 +400,55 @@ let sharedPickerInFlight: Promise<void> | null = null;
 const sharedPickerFlightsByMonitor = new Map<string, Set<Promise<void>>>();
 const sharedPickerFlights = (): Promise<void>[] =>
   [...sharedPickerFlightsByMonitor.values()].flatMap((flights) => [...flights]);
+/** Confirm flights still running for a wallpaper id, tracked in this view:
+ *  (a) `ensureApplicationTrusted` flights this view itself starts (picker /
+ *  clone-to-all trust prompts — counted, overlapping starts included), and
+ *  (b) global store confirms, inferred from the park slot clearing (the
+ *  store clears the slot at confirm START, before trust is recorded, so a
+ *  cleared park with no restored park is a confirm possibly still running;
+ *  a dismiss clears the same way, so this leg is bounded by a failsafe and
+ *  closed early on a restored park / proven trust). The timed trust
+ *  recheck below must not retire its landing watch while either is in
+ *  flight: the grant may land after the bounded loop times out, and the
+ *  monitors-landing recheck is the remaining path that clears the stale
+ *  "(Application — not trusted)" label. */
+const sharedTrustConfirmInFlightCounts = new Map<string, number>();
+const beginTrustConfirmFlight = (wallpaperId: string): void => {
+  if (!wallpaperId) return;
+  sharedTrustConfirmInFlightCounts.set(wallpaperId, (sharedTrustConfirmInFlightCounts.get(wallpaperId) ?? 0) + 1);
+};
+const endTrustConfirmFlight = (wallpaperId: string): void => {
+  if (!wallpaperId) return;
+  const next = (sharedTrustConfirmInFlightCounts.get(wallpaperId) ?? 0) - 1;
+  if (next <= 0) sharedTrustConfirmInFlightCounts.delete(wallpaperId);
+  else sharedTrustConfirmInFlightCounts.set(wallpaperId, next);
+};
+const sharedTrustConfirmSlotClearIds = new Set<string>();
+const sharedTrustConfirmSlotClearTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const openSlotClearConfirmFlight = (wallpaperId: string): void => {
+  if (!wallpaperId) return;
+  sharedTrustConfirmSlotClearIds.add(wallpaperId);
+  try {
+    const prev = sharedTrustConfirmSlotClearTimers.get(wallpaperId);
+    if (prev) clearTimeout(prev);
+    const timer = setTimeout(() => {
+      sharedTrustConfirmSlotClearTimers.delete(wallpaperId);
+      sharedTrustConfirmSlotClearIds.delete(wallpaperId);
+    }, 30000);
+    sharedTrustConfirmSlotClearTimers.set(wallpaperId, timer);
+  } catch { /* the flag still stands; a later close/park/trust clears it */ }
+};
+const closeSlotClearConfirmFlight = (wallpaperId: string): void => {
+  if (!wallpaperId) return;
+  try {
+    const timer = sharedTrustConfirmSlotClearTimers.get(wallpaperId);
+    if (timer) clearTimeout(timer);
+  } catch { /* guarded */ }
+  sharedTrustConfirmSlotClearTimers.delete(wallpaperId);
+  sharedTrustConfirmSlotClearIds.delete(wallpaperId);
+};
+const isTrustConfirmInFlight = (wallpaperId: string): boolean =>
+  (sharedTrustConfirmInFlightCounts.get(wallpaperId) ?? 0) > 0 || sharedTrustConfirmSlotClearIds.has(wallpaperId);
 
 export const MonitorsView: React.FC = () => {
   const loaded = useAppStore((s) => s.loaded);
@@ -454,6 +503,8 @@ export const MonitorsView: React.FC = () => {
   // P1 armed no recheck for P2 and its label stuck after trust landed.
   const forgetUntrusted = (wallpaperId: string) => {
     sharedJustTrustedApps.add(wallpaperId);
+    // Proven trust ends any inferred slot-clear confirm flight for this id.
+    closeSlotClearConfirmFlight(wallpaperId);
     setUntrustedApps((set) => { const next = new Set(set); next.delete(wallpaperId); return next; });
   };
   useEffect(() => {
@@ -482,6 +533,10 @@ export const MonitorsView: React.FC = () => {
       : sharedPrevPending) ?? sharedObservedPending;
     const clearedPendingId = prevPending && pendingAtStart?.wallpaperId !== prevPending.wallpaperId
       ? prevPending.wallpaperId : null;
+    // A cleared park at confirm start: mark the inferred confirm flight
+    // (also opened by the slot subscription below for live mounts; this
+    // covers a clear observed across a remount).
+    if (clearedPendingId) openSlotClearConfirmFlight(clearedPendingId);
     if (pendingAtStart) { sharedObservedPending = pendingAtStart; sharedObservedPendingSeq = seq; }
     const apps = wallpapers.filter((w) => isApplicationWallpaperType(w.type));
     if (apps.length === 0) {
@@ -501,7 +556,9 @@ export const MonitorsView: React.FC = () => {
       sharedObservedPendingSeq = seq;
       const next = new Set(apps.filter((_, i) => {
         if (sharedJustTrustedApps.has(apps[i].wallpaperId)) return false;
-        const r = results[i]; return !r || r.status !== 'fulfilled' || r.value === false;
+        // Boolean-exact trust: only an explicit `true` verdict is trusted —
+        // a truthy non-boolean (1, "true", an object) reads untrusted.
+        const r = results[i]; return !r || r.status !== 'fulfilled' || r.value !== true;
       }).map((w) => w.wallpaperId));
       setUntrustedApps(next);
       // Re-derive the recheck watch set from CURRENT pending state, not
@@ -525,7 +582,7 @@ export const MonitorsView: React.FC = () => {
       // untrusted retires the landing watch for it (per id: other parks
       // still awaiting recheck keep their watches).
       for (const pendingId of [...sharedTrustRecheckIds]) {
-        if (!next.has(pendingId)) sharedTrustRecheckIds.delete(pendingId);
+        if (!next.has(pendingId)) { sharedTrustRecheckIds.delete(pendingId); closeSlotClearConfirmFlight(pendingId); }
       }
       // The slot cleared at confirm START, before trust was recorded, so
       // this pass may have read the pre-trust false for the cleared item.
@@ -555,7 +612,7 @@ export const MonitorsView: React.FC = () => {
               await new Promise((resolve) => { setTimeout(resolve, delay); });
               if (!alive || seq !== sharedTrustCheckSeq) return;
               try {
-                if (await isApplicationTrusted(watchId)) {
+                if ((await isApplicationTrusted(watchId)) === true) {
                   if (!alive || seq !== sharedTrustCheckSeq) return;
                   forgetUntrusted(watchId);
                   return;
@@ -565,15 +622,20 @@ export const MonitorsView: React.FC = () => {
             timedOut = true;
           } finally {
             if (alive && seq === sharedTrustCheckSeq) {
-              // Timeout deletion only when no park/prompt flight is pending
-              // for this id: while the shared trust park still exists for it,
-              // keep the landing watch — the monitors-landing effect below
-              // rechecks the park id regardless of this loop having ended.
+              // Timeout deletion only when no park AND no confirm flight is
+              // pending for this id: while the shared trust park still
+              // exists for it — or a confirm flight (this view's own trust
+              // prompt, or the global slot-clear confirm) is still running,
+              // its grant not yet recorded — keep the landing watch; the
+              // monitors-landing effect below rechecks regardless of this
+              // loop having ended, and clears the label when trust lands.
               let parkPending = false;
+              let confirmInFlight = false;
               if (timedOut) {
                 try { parkPending = useAppStore.getState().pendingUntrustedApplication?.wallpaperId === watchId; } catch { parkPending = false; }
+                try { confirmInFlight = isTrustConfirmInFlight(watchId); } catch { confirmInFlight = false; }
               }
-              if (!parkPending) sharedTrustRecheckIds.delete(watchId);
+              if (!parkPending && !confirmInFlight) sharedTrustRecheckIds.delete(watchId);
             }
           }
         })();
@@ -616,7 +678,7 @@ export const MonitorsView: React.FC = () => {
     let alive = true;
     for (const id of ids) {
       void isApplicationTrusted(id).then((ok) => {
-        if (!alive || !ok) return;
+        if (!alive || ok !== true) return;
         if (token !== sharedTrustRecheckSeq || mainSeq !== sharedTrustCheckSeq) return;
         if (!useAppStore.getState().wallpapers.some((w) => w.wallpaperId === id)) return;
         sharedTrustRecheckIds.delete(id);
@@ -625,6 +687,25 @@ export const MonitorsView: React.FC = () => {
     }
     return () => { alive = false; };
   }, [monitors]);
+  // Track global confirm flights inferred from park-slot transitions (see
+  // the shared flag above): a slot clearing for an id opens the flight, a
+  // park (re)appearing for an id closes it (parkPending covers that id at
+  // deletion time regardless). Proven trust closes it in forgetUntrusted.
+  useEffect(() => {
+    let prevId: string | null = null;
+    try { prevId = useAppStore.getState().pendingUntrustedApplication?.wallpaperId ?? null; } catch { prevId = null; }
+    let unsubscribe: (() => void) | null = null;
+    try {
+      unsubscribe = useAppStore.subscribe((state) => {
+        let nextId: string | null = null;
+        try { nextId = state.pendingUntrustedApplication?.wallpaperId ?? null; } catch { nextId = null; }
+        if (prevId && nextId !== prevId) openSlotClearConfirmFlight(prevId);
+        if (nextId && nextId !== prevId) closeSlotClearConfirmFlight(nextId);
+        prevId = nextId;
+      });
+    } catch { unsubscribe = null; }
+    return () => { try { unsubscribe?.(); } catch { /* guarded */ } };
+  }, []);
   const showsOptions = useMemo(() => [
     ['photo_api', 'Photos'] as const,
     ...wallpapers.filter((w) => canonicalMonitorWallpaperType(w.type) !== 'photo').map((w) =>
@@ -665,6 +746,7 @@ export const MonitorsView: React.FC = () => {
     if (source.kind === 'workshop') {
       const wallpaper = wallpapers.find((w) => w.wallpaperId === source.wallpaperId);
       if (wallpaper && isApplicationWallpaperType(wallpaper.type)) {
+        beginTrustConfirmFlight(wallpaper.wallpaperId);
         try {
           if (!await ensureApplicationTrusted(wallpaper)) {
             if (isCurrent()) toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`);
@@ -676,6 +758,8 @@ export const MonitorsView: React.FC = () => {
         } catch (err) {
           if (isCurrent()) toast.error(err, `Could not check trust for ${wallpaper.title}`);
           return;
+        } finally {
+          endTrustConfirmFlight(wallpaper.wallpaperId);
         }
       }
     }
@@ -757,8 +841,13 @@ export const MonitorsView: React.FC = () => {
       .find(({ item }) => !!item && isPinnedNativeWallpaperType(item.type))
     : undefined;
   const spanUnsupported = !!spanOffender;
-  const mac = /Mac/.test(navigator.platform);
-  const windows = /Win/.test(navigator.platform);
+  // Single platform read per render: two reads could disagree (a changing
+  // getter) and pose the display as both/neither platform in one render.
+  // Unguarded like before: a throwing platform getter still propagates to
+  // the per-view boundary (round-44 #96), it just reads only once now.
+  const platform = navigator.platform;
+  const mac = /Mac/.test(platform);
+  const windows = /Win/.test(platform);
   const lookup = {
     wallpaperTitle: (id: string) => wallpapers.find((w) => w.wallpaperId === id)?.title,
     playlistName: (id: string) => playlists.find((p) => p.playlistId === id)?.name,
@@ -832,12 +921,15 @@ export const MonitorsView: React.FC = () => {
           const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === sourceNow.wallpaperId);
           if (wallpaper && isApplicationWallpaperType(wallpaper.type)) {
             let trusted = false;
+            beginTrustConfirmFlight(wallpaper.wallpaperId);
             try { trusted = await ensureApplicationTrusted(wallpaper); }
             catch (err) {
               // Epoch-guard: a clone superseded while the trust check was in
               // flight (a newer clone, or a picker pick) must not toast.
               if (seq === sharedCloneEpoch) toast.error(err, `Could not check trust for ${wallpaper.title}`);
               return;
+            } finally {
+              endTrustConfirmFlight(wallpaper.wallpaperId);
             }
             if (!trusted) {
               if (seq === sharedCloneEpoch) toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`);

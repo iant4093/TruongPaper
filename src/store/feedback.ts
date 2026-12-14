@@ -1213,6 +1213,12 @@ export const useFeedback = create<FeedbackState>((set, get) => {
       }
       if (landedEntry && landedId !== null && (entryLanded(landedEntry) || seenToastEntries.has(landedEntry))) {
         committedToastId = landedId;
+        // Successful-publish mop-up: a reentrant `ask()` during the merge /
+        // notification may have registered a token whose entry this publish
+        // (or its notification cascade) dropped — settle it `false` from
+        // the CURRENT state instead of leaving its promise hanging. A
+        // token present in the then-current state is never settled here.
+        settleKnownConfirmTokensAbsentFromCurrentState();
         return landedId;
       }
     }
@@ -1307,9 +1313,17 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         if (!after) return;
         let toastsAfterAttempt: unknown;
         try { toastsAfterAttempt = after.toasts; } catch { toastsAfterAttempt = TOASTS_READ_FAILED; }
-        if (toastsAfterAttempt === keptIdsHolder.intendedToasts) return;
+        if (toastsAfterAttempt === keptIdsHolder.intendedToasts) {
+          // Successful-publish mop-up (see `push`): a reentrant `ask()`
+          // during the merge must not hang if its entry is absent now.
+          settleKnownConfirmTokensAbsentFromCurrentState();
+          return;
+        }
         if (after !== stateBeforeAttempt && toastsAfterAttempt !== toastsBeforeAttempt) {
-          if (!toastStillPresent(toastsAfterAttempt)) return;
+          if (!toastStillPresent(toastsAfterAttempt)) {
+            settleKnownConfirmTokensAbsentFromCurrentState();
+            return;
+          }
         }
         // Merge never applied (or the target was re-seeded): retry.
       } else {
@@ -1359,8 +1373,14 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         try { toastsAfterForce = afterForce.toasts; } catch { toastsAfterForce = TOASTS_READ_FAILED; }
         const forceApplied = toastsAfterForce === forceHolder.intendedToasts
           || (afterForce !== stateBeforeForce && toastsAfterForce !== toastsBeforeForce);
-        if (forceApplied && !toastStillPresent(toastsAfterForce)) return;
-        if (forceApplied && toastsAfterForce === forceHolder.intendedToasts) return;
+        if (forceApplied && !toastStillPresent(toastsAfterForce)) {
+          settleKnownConfirmTokensAbsentFromCurrentState();
+          return;
+        }
+        if (forceApplied && toastsAfterForce === forceHolder.intendedToasts) {
+          settleKnownConfirmTokensAbsentFromCurrentState();
+          return;
+        }
         // Capture the live token/resolver records BEFORE the replace
         // fallback below: when a `confirm`/`confirmQueue` getter throws,
         // the fallback's `field(...) ??` defaults install `null`/`[]` and
@@ -1504,6 +1524,13 @@ export const useFeedback = create<FeedbackState>((set, get) => {
             }
           }
         } catch { /* the promotion fallback is best-effort */ }
+        // Replace-promotion mop-up: the replace-mode install (and any
+        // promotion publish above) is a successful publish path — a
+        // reentrant `ask()` during those merges must not hang when its
+        // entry is absent from the then-current state. Tokens still
+        // present (e.g. the promoted head) are never settled here, and
+        // pinned in-flight publishes are skipped by the mop-up itself.
+        settleKnownConfirmTokensAbsentFromCurrentState();
       }
     } catch { /* a dismiss never throws to its caller */ }
   },

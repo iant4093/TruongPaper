@@ -3824,7 +3824,15 @@ describe('Workshop page', () => {
       // still-downloading entry would keep reporting progress on timers
       // into later tests. Wait for the terminal/absent state explicitly
       // instead of assuming the cancel landed it.
-      await vi.waitFor(() => expect(useAppStore.getState().downloadsById[RETRY_ID]?.state).not.toBe('downloading'));
+      // Round-46 #92: the settle-wait lives in its OWN try — a waitFor
+      // timeout here must not skip the delete + backend verify below
+      // (that would leak the retry download into later tests behind a
+      // finally failure). Capture the settle failure, always run the
+      // delete/verify, then re-surface it only if the verify passed.
+      let settleFailure: unknown;
+      try {
+        await vi.waitFor(() => expect(useAppStore.getState().downloadsById[RETRY_ID]?.state).not.toBe('downloading'));
+      } catch (err) { settleFailure = err; }
       // If it completed, remove the downloaded sample from the shared backend.
       // Find it in the BACKEND list first (the local store may lag the
       // completion landing or have been reset), falling back to the local
@@ -3848,6 +3856,9 @@ describe('Workshop page', () => {
         const listed = await invoke<Array<{ workshopId?: string }>>('library_list_wallpapers');
         expect(listed.some((w) => w.workshopId === RETRY_ID)).toBe(false);
       });
+      // Round-46 #92: re-surface the captured settle-wait failure only
+      // now that the delete + backend verify above have run.
+      if (settleFailure) throw settleFailure;
     }
     await act(async () => { useAppStore.setState({ downloadsById: { '78': { workshopId: '78', title: 'Broken Again', progressPercent: 10, state: 'error', error: 'Disk full' } } }); });
     const failed = (await screen.findByText('Broken Again')).closest('.download-card')! as HTMLElement;

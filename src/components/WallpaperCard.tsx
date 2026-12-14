@@ -12,9 +12,16 @@ import { useAppStore } from '../store/useAppStore';
  * instead of snapshotting a local set at mount and stranding its
  * "Retrying…" mark (or re-enabling its button) after the retry settles.
  */
+/** Per-subscriber guarded notify: one throwing listener (a hostile/
+ *  foreign subscriber) must not break the remaining subscribers or escape
+ *  into the registry write that triggered the notification. */
+const notifyListeners = (listeners: ReadonlySet<() => void>): void => {
+  listeners.forEach((listener) => { try { listener(); } catch { /* guarded */ } });
+};
+
 let retryingDownloadsSnapshot: ReadonlySet<string> = new Set();
 const retryingDownloadsListeners = new Set<() => void>();
-const notifyRetryingDownloads = () => { retryingDownloadsListeners.forEach((l) => l()); };
+const notifyRetryingDownloads = () => { notifyListeners(retryingDownloadsListeners); };
 export const subscribeRetryingDownloads = (listener: () => void): (() => void) => {
   retryingDownloadsListeners.add(listener);
   return () => { retryingDownloadsListeners.delete(listener); };
@@ -48,7 +55,7 @@ export const clearDownloadRetrying = (workshopId: string): void => {
  */
 let cancellingDownloadsSnapshot: ReadonlySet<string> = new Set();
 const cancellingDownloadsListeners = new Set<() => void>();
-const notifyCancellingDownloads = () => { cancellingDownloadsListeners.forEach((l) => l()); };
+const notifyCancellingDownloads = () => { notifyListeners(cancellingDownloadsListeners); };
 export const subscribeCancellingDownloads = (listener: () => void): (() => void) => {
   cancellingDownloadsListeners.add(listener);
   return () => { cancellingDownloadsListeners.delete(listener); };
@@ -102,7 +109,7 @@ try {
  */
 let favoritePendingSnapshot: ReadonlySet<string> = new Set();
 const favoritePendingListeners = new Set<() => void>();
-const notifyFavoritePending = () => { favoritePendingListeners.forEach((l) => l()); };
+const notifyFavoritePending = () => { notifyListeners(favoritePendingListeners); };
 const subscribeFavoritePending = (listener: () => void): (() => void) => {
   favoritePendingListeners.add(listener);
   return () => { favoritePendingListeners.delete(listener); };
@@ -137,7 +144,7 @@ export const endWallpaperFavorite = (wallpaperId: string): void => {
  */
 let wallpaperRemovingSnapshot: ReadonlySet<string> = new Set();
 const wallpaperRemovingListeners = new Set<() => void>();
-const notifyWallpaperRemoving = () => { wallpaperRemovingListeners.forEach((l) => l()); };
+const notifyWallpaperRemoving = () => { notifyListeners(wallpaperRemovingListeners); };
 const subscribeWallpaperRemoving = (listener: () => void): (() => void) => {
   wallpaperRemovingListeners.add(listener);
   return () => { wallpaperRemovingListeners.delete(listener); };
@@ -200,7 +207,14 @@ const anyModalOpenInDomCached = (): boolean => {
   if (anyModalOpenCache !== null) return anyModalOpenCache;
   anyModalOpenCache = anyModalOpenInDom();
   if (typeof requestAnimationFrame === 'function') {
-    requestAnimationFrame(() => { anyModalOpenCache = null; });
+    // Guarded rAF: a throwing requestAnimationFrame must not escape into
+    // the card event handler that probed the modal state — fall back to
+    // an uncached read instead of a stale/missing cache.
+    try {
+      requestAnimationFrame(() => { anyModalOpenCache = null; });
+    } catch {
+      anyModalOpenCache = null;
+    }
   } else {
     anyModalOpenCache = null;
   }
@@ -217,7 +231,7 @@ const subscribeAnyModalOpen = (listener: () => void): (() => void) => {
   const nextSnapshot = anyModalOpenInDom();
   if (nextSnapshot !== anyModalOpenSnapshot) {
     anyModalOpenSnapshot = nextSnapshot;
-    anyModalListeners.forEach((l) => l());
+    notifyListeners(anyModalListeners);
   }
   if (!anyModalObserver && typeof MutationObserver !== 'undefined' && document.body) {
     // Guarded construction/observation, latched only after success: a
@@ -230,7 +244,7 @@ const subscribeAnyModalOpen = (listener: () => void): (() => void) => {
         const next = anyModalOpenInDom();
         if (next !== anyModalOpenSnapshot) {
           anyModalOpenSnapshot = next;
-          anyModalListeners.forEach((l) => l());
+          notifyListeners(anyModalListeners);
         }
       });
       observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-modal', 'class'] });

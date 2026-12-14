@@ -843,8 +843,12 @@ const ConfirmDialog: React.FC = () => {
  *  on the successor prompt (the next queued park remounts at the same
  *  position) and would trust or dismiss it unseen — within the 600ms sliding
  *  window, ignore a second trust/dismiss carrying double-click
- *  evidence (detail >= 2 or same-task), module-wide. */
-const trustActionGuarded = makeDoubleClickGuard();
+ *  evidence (detail >= 2 or same-task), module-wide.
+ *  ONE shared module guard object serves both dialogs: a double-click
+ *  answered on a confirm must also block its second landing on a trust
+ *  successor (and vice versa) — separate instances let the landing
+ *  through on whichever dialog did not record the first click. */
+const trustActionGuarded = confirmAnswerGuarded;
 
 const trustIdentity = (p: PendingUntrustedApplication): string => {
   // Safe reads: a foreign slot entry (null source, throwing getters) must
@@ -1357,6 +1361,16 @@ export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({ floatingT
   );
 };
 
+/** Cross-mount double-click guard for StatusBanner Close/Undo (the
+ *  confirm/trust mirror, see makeDoubleClickGuard): a double-click's
+ *  second landing hits the SUCCESSOR banner's button at the same spot
+ *  and would dismiss/run it unseen — within the 600ms sliding window,
+ *  ignore a second Close/Undo carrying double-click evidence. Shared
+ *  by both buttons so a Close→Undo (or Undo→Close) landing is blocked
+ *  too; the successor-mount clause in the component covers a landing
+ *  whose first click never passed through this guard. */
+const statusBannerActionGuarded = makeDoubleClickGuard();
+
 /**
  * A quiet one-line status in the sidebar, above RAM and storage. Only the newest message
  * shows; it fades on its own (errors stay a little longer).
@@ -1656,6 +1670,28 @@ export const StatusBanner: React.FC = () => {
   }, [toasts, latest, shownId]);
   const shown = shownId !== null ? (toasts.find((t) => t.id === shownId) ?? null) : null;
   shownIdRef.current = shownId;
+  // Successor-mount stamp for the Close/Undo double-click guard below:
+  // when the shown banner REPLACES a previous one, a detail>=2 click
+  // landing within the guard window after that mount is the second
+  // landing of the physical double-click that dismissed/ran the
+  // predecessor, even if that first click never reached the guard
+  // (e.g. the predecessor left by timer). The initial mount is not a
+  // successor; a transient null (successor selection in flight) does
+  // not clear the last-present id, so the replacement still stamps.
+  const bannerPrevShownIdRef = useRef<number | null>(null);
+  const bannerSuccessorMountedAtRef = useRef(0);
+  useEffect(() => {
+    const curId = shown?.id ?? null;
+    if (curId === null) return;
+    if (bannerPrevShownIdRef.current !== null && bannerPrevShownIdRef.current !== curId) {
+      bannerSuccessorMountedAtRef.current = Date.now();
+    }
+    bannerPrevShownIdRef.current = curId;
+  }, [shown?.id]);
+  const bannerActionBlocked = (detail = 0): boolean => {
+    if (statusBannerActionGuarded(detail)) return true;
+    return detail >= 2 && Date.now() - bannerSuccessorMountedAtRef.current < 600;
+  };
   const undoing = shown !== null && undoingId === shown.id;
   // Expire the shared focus-held record when the slot is empty (no toasts
   // at all): the next toast is a fresh episode, not a supersession, and
@@ -1795,11 +1831,15 @@ export const StatusBanner: React.FC = () => {
           <span className="status-banner-text">{shown.message}</span>
           {shown.undo && (
             <button type="button" ref={bannerUndoRef} className="status-banner-undo" disabled={undoing} aria-busy={undoing}
-              onClick={async () => {
+              onClick={async (e) => {
                 // Await first; dismiss only on success so a failed undo stays retryable.
                 // Keyed by this toast's id: a stale catch (shown changed meanwhile)
                 // must not clear the new toast's undoing state.
                 if (typeof shown.undo !== 'function' || undoing) return;
+                // Successor double-click guard (see bannerActionBlocked):
+                // a detail>=2 second landing on this Undo within the
+                // window would run THIS banner's undo unseen.
+                if (bannerActionBlocked(e.detail)) return;
                 const myId = shown.id;
                 const hadFocus = document.activeElement === bannerUndoRef.current;
                 undoingIdRef.current = myId;
@@ -1839,7 +1879,7 @@ export const StatusBanner: React.FC = () => {
               {undoing ? 'Undoing…' : 'Undo'}
             </button>
           )}
-          <button type="button" className="status-banner-close" aria-label="Dismiss message" disabled={undoing} onClick={() => dismiss(shown.id)}><X size={12} /></button>
+          <button type="button" className="status-banner-close" aria-label="Dismiss message" disabled={undoing} onClick={(e) => { if (!bannerActionBlocked(e.detail)) dismiss(shown.id); }}><X size={12} /></button>
         </div>
       )}
     </div>

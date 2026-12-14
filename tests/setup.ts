@@ -120,7 +120,12 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
         : 0;
       return [...data.keys()][i] ?? null;
     },
-    get length() { return data.size; },
+    // Round-46 #98: the length getter is brand-checked exactly like
+    // the methods — invoked with any receiver other than the stub
+    // (e.g. the destructured prototype getter called with a foreign
+    // `this`) it throws the native Illegal-invocation TypeError
+    // instead of leaking the stub's item count.
+    get length() { brandCheck.call(this, 'length'); return data.size; },
   };
   Object.defineProperty(sessionStorageProto, 'constructor', {
     value: StorageStub, writable: true, configurable: true,

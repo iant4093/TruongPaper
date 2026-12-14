@@ -157,6 +157,7 @@ export function parseImportLink(raw: string): ImportTarget | null {
   // still resolves as an album via `parseAlbumSlug` below.
   const asciiLowerPath = pathOnly.replace(/[A-Z]/g, (c) => c.toLowerCase());
   const hasWorkshopPathMarker = asciiLowerPath.includes('/sharedfiles/')
+    || asciiLowerPath.includes('/workshop/filedetails')
     || pathSegments.slice(0, -1).some((seg) => rustTrim(seg).toLowerCase() === 'communityfilepage')
     || (asciiLowerPath.includes('steam:') && asciiLowerPath.includes('communityfilepage'))
     || (lastSeg === 'communityfilepage' && pathOnly.includes('/') && !asciiLowerPath.includes('/album/'));

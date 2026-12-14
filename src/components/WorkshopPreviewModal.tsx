@@ -4,7 +4,7 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { MonitorSmartphone, X } from 'lucide-react';
-import { errorMessage, isApplicationWallpaperType, isCancelMessage, useAppStore } from '../store/useAppStore';
+import { isApplicationWallpaperType, isCancelMessage, useAppStore } from '../store/useAppStore';
 import { formatBytes, workshopTypeFromTags } from '../lib/format';
 import { Badge, Thumb } from './ui';
 import { useModalFocus } from '../lib/useModalFocus';
@@ -24,6 +24,27 @@ const TRUSTED_PREVIEW_HOSTS = ['steamusercontent.com', 'steamstatic.com', 'akama
 const clampDownloadPercent = (value: unknown): number => {
   const n = Number(value);
   return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : 0;
+};
+
+/** Guarded error text: the store's errorMessage reads `.message` /
+ *  String(err) unguarded, so a hostile error value (throwing getter or
+ *  toString) must be contained here before it can escape a catch. */
+const safeErrorMessage = (err: unknown): string => {
+  try {
+    if (err instanceof Error) {
+      try {
+        const message: unknown = err.message;
+        if (typeof message === 'string' && message) return message;
+      } catch { /* fall through to String(err) */ }
+    }
+  } catch { return 'Unknown error'; }
+  try {
+    const text = String(err);
+    return text || 'Unknown error';
+  } catch { return 'Unknown error'; }
+};
+const safeIsCancelMessage = (err: unknown): boolean => {
+  try { return isCancelMessage(err); } catch { return false; }
 };
 
 /**
@@ -56,7 +77,9 @@ const stripBBCodeTags = (text: string): string => {
  * neutral placeholder instead.
  */
 export function safeWorkshopPreviewUrl(url: string | null | undefined): string | undefined {
-  if (!url) return undefined;
+  // Typeof-guarded before trim: a non-string runtime value (number/object
+  // from a foreign payload) has no `.trim` and must read as no preview.
+  if (typeof url !== 'string' || !url) return undefined;
   const trimmed = url.trim();
   try {
     const parsed = new URL(trimmed);
@@ -796,8 +819,8 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     modalOwnedStartId = startedFor;
     try { await download(preview.workshopId, source); succeeded = true; }
     catch (err) {
-      if (isCancelMessage(err)) return; // the user stopped it
-      const message = errorMessage(err);
+      if (safeIsCancelMessage(err)) return; // the user stopped it
+      const message = safeErrorMessage(err);
       // Write the module error BEFORE the preview-id check: a starter
       // settling while its preview is closed (or this instance is gone)
       // still records the error where a reopened preview derives it.
@@ -1007,9 +1030,20 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // BBCode-stripped description: a BBCode-only description strips to
   // empty — rendered focusable with an empty title it was a meaningless
   // tab stop, so the empty case renders neither tabIndex nor title.
-  const previewDescription = preview?.description;
-  const strippedDescription = useMemo(() => stripBBCodeTags(previewDescription ?? ''), [previewDescription]);
+  // Shape-guarded preview fields: a non-string description reads as empty
+  // (never into the BBCode stripper) and non-array/non-string tags read as
+  // [] (never into the type lookup) — each read once, safely.
+  const previewDescriptionValue: unknown = (() => { try { return preview?.description; } catch { return undefined; } })();
+  const previewDescription = typeof previewDescriptionValue === 'string' ? previewDescriptionValue : '';
+  const strippedDescription = useMemo(() => stripBBCodeTags(previewDescription), [previewDescription]);
   const descriptionEmpty = strippedDescription.trim() === '';
+  const previewTags: string[] = (() => {
+    try {
+      const raw: unknown = preview?.tags;
+      return Array.isArray(raw) ? raw.filter((t): t is string => typeof t === 'string') : [];
+    } catch { return []; }
+  })();
+  const previewType = workshopTypeFromTags(previewTags);
 
   return (
     <AnimatePresence onExitComplete={onExitComplete}>
@@ -1054,7 +1088,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
               <div style={{ display: 'flex', gap: 6 }}>
-                <Badge>{workshopTypeFromTags(preview.tags)}</Badge>
+                <Badge>{previewType}</Badge>
                 <Badge tone="muted">#{preview.workshopId}</Badge>
               </div>
               <button type="button" className="button" aria-label="Close preview" style={{ padding: '6px 10px' }} onClick={closeWorkshopPreview}>
@@ -1067,7 +1101,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
               {formatBytes(preview.fileSizeBytes)}
               {preview.timeUpdated ? ` • Updated ${new Date(preview.timeUpdated * 1000).toLocaleDateString()}` : ''}
             </div>
-            {preview.description && (
+            {previewDescription && (
               <p tabIndex={descriptionEmpty ? undefined : 0} title={descriptionEmpty ? undefined : strippedDescription}
                 style={{ fontSize: 12, color: 'var(--text-muted)', maxHeight: 64, overflowY: 'auto', overflowX: 'hidden', margin: '8px 0 0' }}>
                 {strippedDescription}
@@ -1077,7 +1111,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
             <div style={{ marginTop: 16 }}>
               {!installed && progress?.state !== 'downloading' && (
                 <div className="workshop-download-actions">
-                  {workshopTypeFromTags(preview.tags) !== 'Application' && (
+                  {previewType !== 'Application' && (
                     <button className="button button-primary" disabled={!!startingForPreview || guestUnavailable} onClick={(event) => void startDownload('ggnetwork', event.currentTarget)}>
                       {displayedGuestStatus === 'unavailable' ? 'Not on GGNetwork' : startingForPreview === 'ggnetwork' || guestRefreshing ? 'Checking GGNetwork…' : 'Download via GGNetwork'}
                     </button>
@@ -1095,7 +1129,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
                   )}
                 </div>
               )}
-              {!installed && progress?.state !== 'downloading' && workshopTypeFromTags(preview.tags) !== 'Application' && (
+              {!installed && progress?.state !== 'downloading' && previewType !== 'Application' && (
                 <p style={{ fontSize: 11, color: 'var(--text-muted)', margin: '10px 0 0' }}>
                   GGNetwork is a third-party mirror, not run by Steam or TruongPaper. Downloading with Steam needs your own Steam account.
                 </p>
@@ -1190,7 +1224,8 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
                             // disable dropped it to <body>. A successful apply
                             // closed the preview, so this is a no-op then.
                             if (isCurrentAttempt(applyingFor, 'apply', attempt)
-                              && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) refocusAfterModalSettle(hadFocus, undefined, applyBtnEl);
+                              && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) refocusAfterModalSettle(hadFocus, () => isCurrentAttempt(applyingFor, 'apply', attempt)
+                              && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor, applyBtnEl);
                           });
                       }}
                     >

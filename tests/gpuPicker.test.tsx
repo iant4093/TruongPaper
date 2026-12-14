@@ -2026,11 +2026,11 @@ describe('GpuPicker', () => {
     expect(options.join(' ')).not.toContain('undefined');
     // Hostile non-usable entries are absent entirely.
     expect(options.join(' ')).not.toContain('123');
-    // The throwing-kind entry: either skipped or labelled 'other' —
-    // never a crash and never '(undefined)'.
-    for (const label of options.filter((o) => o.includes('KindBoom'))) {
-      expect(label).toContain('(other)');
-    }
+    // The throwing-kind entry: PRESENT with an exact '(other)' label —
+    // never a crash, never '(undefined)', and never silently skipped
+    // (the previous filter-loop passed vacuously when the entry was
+    // absent entirely; the exact toContain pin fails on absence).
+    expect(options).toContain('KindBoom GPU (other)');
     // Picking the bogus-kind GPU emits its adapter key.
     await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Bogus Kind GPU (other)' })); });
     expect(onChange).toHaveBeenCalledWith('adapter:Bogus Kind GPU');

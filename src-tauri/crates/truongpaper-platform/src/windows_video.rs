@@ -353,17 +353,32 @@ fn copy_rows_opaque(
 // Decode thread
 // ---------------------------------------------------------------------------------------------
 
-/// `(event, param1, param2)` from `IMFMediaEngineNotify::EventNotify`.
-type EngineEvent = (u32, usize, u32);
+/// `(generation, event, param1, param2)` from
+/// `IMFMediaEngineNotify::EventNotify`. The generation tags every
+/// event with the engine incarnation that produced it (round-46):
+/// each recreation attempt takes a fresh sequence number, its notify
+/// callback stamps that number on every event, and the run loop
+/// discards events whose tag is not the active engine's — stale
+/// events queued by a dead engine during/after its `Shutdown` (or
+/// during the recreation attempt itself, before the fresh engine's
+/// `SetSource`) can no longer be misread as the fresh engine's.
+type EngineEvent = (u64, u32, usize, u32);
 
 #[windows_core::implement(IMFMediaEngineNotify)]
 struct EngineNotify {
     events: Mutex<Sender<EngineEvent>>,
+    /// Generation of the engine incarnation this callback belongs
+    /// to, captured at creation: events from a shut-down engine keep
+    /// its (superseded) generation even if they arrive late.
+    generation: u64,
 }
 
 impl IMFMediaEngineNotify_Impl for EngineNotify_Impl {
     fn EventNotify(&self, event: u32, param1: usize, param2: u32) -> windows::core::Result<()> {
-        let _ = self.events.lock().send((event, param1, param2));
+        let _ = self
+            .events
+            .lock()
+            .send((self.generation, event, param1, param2));
         Ok(())
     }
 }
@@ -460,6 +475,16 @@ struct Engine {
     /// a recreated engine's callback reports into the same channel the run
     /// loop is draining.
     events: Sender<EngineEvent>,
+    /// Generation of the currently active engine incarnation: events
+    /// tagged with any other generation are stale (from a shut-down
+    /// or failed-recreation engine) and discarded by the run loop.
+    generation: u64,
+    /// Sequence counter for recreation attempts (round-46): each
+    /// attempt takes the next value as its generation, whether it
+    /// succeeds or fails, so a failed attempt's late events can
+    /// never collide with a later attempt's generation. Only a
+    /// successful attempt's generation becomes `generation`.
+    next_generation: u64,
     targets: Option<RenderTargets>,
     /// A format-change (or frame tick) reported a video stream whose
     /// native size could not yet be read (zero/failed query). While set,
@@ -538,6 +563,7 @@ impl Engine {
 
         let notify: IMFMediaEngineNotify = EngineNotify {
             events: Mutex::new(events.clone()),
+            generation: 0,
         }
         .into();
         let mut attributes: Option<IMFAttributes> = None;
@@ -575,6 +601,8 @@ impl Engine {
             manager,
             reset_token,
             events,
+            generation: 0,
+            next_generation: 1,
             targets: None,
             video_size_pending: false,
         })
@@ -599,6 +627,15 @@ impl Engine {
         path: &Path,
         events: &Receiver<EngineEvent>,
     ) -> Result<()> {
+        // Generation-tagged recreation (round-46): this attempt takes
+        // the next sequence number as its generation up front, win or
+        // fail. The fresh engine's notify callback stamps its events
+        // with it, and only a successful attempt promotes it to the
+        // active `generation` the run loop accepts — so stale events
+        // from the dead (or a failed-attempt) engine are discarded by
+        // tag whenever they arrive, including after `SetSource`.
+        let attempt_generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1);
         // Release the dead engine (and its callback/device references)
         // before replacing the device it was bound to.
         let _ = self.engine.Shutdown();
@@ -633,6 +670,7 @@ impl Engine {
 
         let notify: IMFMediaEngineNotify = EngineNotify {
             events: Mutex::new(self.events.clone()),
+            generation: attempt_generation,
         }
         .into();
         let mut attributes: Option<IMFAttributes> = None;
@@ -656,12 +694,35 @@ impl Engine {
             engine.SetAutoPlay(false)?;
             engine.SetLoop(true)?;
             engine.SetMuted(true)?;
+            // Drain again right before `SetSource` (round-46): events
+            // queued since the post-shutdown drain — from the dead
+            // engine's worker threads racing through the device
+            // recreation above — are all pre-source and stale; no
+            // fresh-engine event can be lost here because the fresh
+            // source has not been set yet. Events arriving after this
+            // drain from the dead/failed engines carry a superseded
+            // generation tag and are discarded by the run loop.
+            let mut pre_source_events: usize = 0;
+            while events.try_recv().is_ok() {
+                pre_source_events += 1;
+            }
+            if pre_source_events > 0 {
+                tracing::debug!(
+                    "embedded video {} discarding {pre_source_events} \
+                     pre-source engine event(s) from before SetSource on \
+                     the recreated engine",
+                    path.display()
+                );
+            }
             engine.SetSource(&wide_path_bstr(path))
         };
         if let Err(err) = configure() {
             let _ = engine.Shutdown();
             return Err(anyhow!(err).context("configure recreated media engine"));
         }
+        // Only a successful recreation promotes this attempt's
+        // generation to the active one (see above).
+        self.generation = attempt_generation;
         self.engine = engine;
         self.device = device;
         self.context = context;
@@ -737,7 +798,22 @@ impl Engine {
                 next = commands.try_recv().ok();
             }
 
-            while let Ok((event, param1, param2)) = events.try_recv() {
+            while let Ok((generation, event, param1, param2)) = events.try_recv() {
+                // Generation filter (round-46): an event not tagged
+                // with the active engine's generation came from a
+                // shut-down or failed-recreation engine (queued
+                // during/after its shutdown, or during a recreation
+                // attempt) and must not be read as the fresh engine's
+                // — in particular a stale RESOURCELOST/ERROR must not
+                // retrigger recreation or fail the new engine. This
+                // also covers events the pre-recreation snapshot and
+                // the pre-`SetSource` drain cannot see because they
+                // were queued before those drains ran but delivered
+                // to the channel after them (tagged, so discarded
+                // whenever they surface).
+                if generation != self.generation {
+                    continue;
+                }
                 if event == MF_MEDIA_ENGINE_EVENT_RESOURCELOST.0 as u32 {
                     // The D3D11 device behind the engine is dead (GPU TDR):
                     // frame transfers would fail until the strike latch
@@ -835,16 +911,19 @@ impl Engine {
                 match unsafe { self.recreate_after_resource_lost(path, events) } {
                     Ok(()) => {
                         // Pre-recreation events were drained at the
-                        // snapshot above (round-37) and again inside
-                        // the recreation, post-`Shutdown` but before
-                        // the fresh engine existed (round-45): nothing
-                        // is drained here. Events queued by the fresh
+                        // snapshot above (round-37), again inside the
+                        // recreation post-`Shutdown` (round-45) and
+                        // right before `SetSource` (round-46), and
+                        // generation-tagged (round-46): nothing is
+                        // drained here. Events queued by the fresh
                         // engine between its `SetSource` (inside the
                         // recreation) and now stay queued and process
                         // normally next iteration — a fresh
                         // RESOURCELOST re-triggers recreation instead
                         // of being discarded as if it were stale, and a
-                        // fresh ERROR/Ready describes the new engine.
+                        // fresh ERROR/Ready describes the new engine,
+                        // while any stale-generation event queued in
+                        // the same window is filtered by tag above.
                         resource_lost_pending = false;
                         resource_lost_attempts = 0;
                         resource_lost_retry_at = None;

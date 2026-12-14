@@ -320,6 +320,84 @@ describe('store', () => {
     ]);
   });
 
+  it('round-46 #94: rollback re-read DIFFERENT value — update rejected, re-read holds a third value: publishes the RE-READ value and throws the ORIGINAL update error; the re-read becomes the confirmed rollback target', async () => {
+    useAppStore.setState({ settings: { fpsCap: 30 } as never });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') throw new Error('update refused46');
+      if (cmd === 'settings_get') return { fpsCap: 77, transitionType: 'crossfade' };
+      return null;
+    });
+    const write = useAppStore.getState().updateSettings({ fpsCap: 99 } as never);
+    await expect(write).rejects.toThrow('update refused46');
+    // Neither the pre-write confirmed (30) nor the optimistic (99): the
+    // rollback publishes the backend re-read value verbatim, and the
+    // thrown error is the ORIGINAL update error (a landed-write
+    // resolve here would be wrong — this update never landed).
+    expect(useAppStore.getState().settings).toEqual({ fpsCap: 77, transitionType: 'crossfade' });
+    expect(invokeMock.mock.calls).toEqual([
+      ['settings_update', { settings: { fpsCap: 99 } }],
+      ['settings_get', undefined],
+    ]);
+    // The re-read was NOTED confirmed: a follow-up write whose update AND
+    // re-read both fail now rolls back to 77 (not 30, not 99).
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') throw new Error('followup refused46');
+      if (cmd === 'settings_get') throw new Error('followup re-read down46');
+      return null;
+    });
+    await expect(useAppStore.getState().updateSettings({ fpsCap: 55 } as never)).rejects.toThrow('followup refused46');
+    expect(useAppStore.getState().settings).toEqual({ fpsCap: 77, transitionType: 'crossfade' });
+  });
+
+  it('round-46 #94: rollback re-read INTENDED value — update landed, first verify read fails, rollback re-read shows the intended value: write RESOLVES and publishes it', async () => {
+    useAppStore.setState({ settings: { fpsCap: 30 } as never });
+    let gets = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') return null;
+      if (cmd === 'settings_get') {
+        gets += 1;
+        if (gets === 1) throw new Error('verify read down46');
+        // fpsCap 60: 99 would canonicalize to 60 in the intended-check
+        // (fpsCap admits only display_native/30/60/120), so 60 is the
+        // value a landed patch of 60 re-reads as.
+        return { fpsCap: 60 };
+      }
+      return null;
+    });
+    // The rollback re-read proves the land: no throw, intended value published.
+    await expect(useAppStore.getState().updateSettings({ fpsCap: 60 } as never)).resolves.toBeUndefined();
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60 });
+    expect(invokeMock.mock.calls).toEqual([
+      ['settings_update', { settings: { fpsCap: 60 } }],
+      ['settings_get', undefined],
+      ['settings_get', undefined],
+    ]);
+  });
+
+  it('round-46 #94: rollback re-read DIFFERENT value on a LANDED write — update landed, verify fails, re-read holds another value: publishes the re-read and throws the VERIFY error', async () => {
+    useAppStore.setState({ settings: { fpsCap: 30 } as never });
+    let gets = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') return null;
+      if (cmd === 'settings_get') {
+        gets += 1;
+        if (gets === 1) throw new Error('verify read down46-C');
+        return { fpsCap: 66 };
+      }
+      return null;
+    });
+    // Landed but re-read ≠ intended (and no superseding write/landing):
+    // NOT the resolve path — the re-read value still publishes (it is
+    // the backend truth), and the FIRST verify error propagates.
+    await expect(useAppStore.getState().updateSettings({ fpsCap: 99 } as never)).rejects.toThrow('verify read down46-C');
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 66 });
+    expect(invokeMock.mock.calls).toEqual([
+      ['settings_update', { settings: { fpsCap: 99 } }],
+      ['settings_get', undefined],
+      ['settings_get', undefined],
+    ]);
+  });
+
   it('cancelWorkshopDownload reports whether a download was found', async () => {
     invokeMock.mockResolvedValueOnce(false);
     await expect(useAppStore.getState().cancelWorkshopDownload('2841928371')).resolves.toBe(false);

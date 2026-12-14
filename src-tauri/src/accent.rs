@@ -65,6 +65,14 @@ pub fn photo_accent(width: u32, height: u32, rgba: &[u8]) -> Option<[u8; 3]> {
     for y in (0..h).step_by(step_y) {
         for x in (0..w).step_by(step_x) {
             let i = (y * w + x) * 4;
+            // Mostly-transparent pixels carry no visible color (their
+            // RGB is padding/premultiply residue): skip them outright
+            // instead of letting a transparent region's stored RGB set
+            // (or skew) the accent. A fully transparent photo samples
+            // nothing and returns `None` below.
+            if rgba[i + 3] < 128 {
+                continue;
+            }
             let (r, g, b) = (rgba[i] as u64, rgba[i + 1] as u64, rgba[i + 2] as u64);
             let chroma = r.max(g).max(b) - r.min(g).min(b);
             let weight = 1 + chroma;
@@ -1027,5 +1035,16 @@ mod tests {
         assert!(rgb[0] > rgb[1]);
         assert_eq!(photo_accent(0, 0, &[]), None);
         assert_eq!(photo_accent(10, 10, &[0; 4]), None);
+        // Transparent pixels never contribute: a vivid-but-transparent
+        // photo is no accent at all, and transparent red over opaque
+        // grey still picks the grey.
+        let transparent_red: Vec<u8> = (0..100).flat_map(|_| [230u8, 20, 20, 0]).collect();
+        assert_eq!(photo_accent(10, 10, &transparent_red), None);
+        let mut mixed = solid([120, 120, 120], 10, 10);
+        for p in mixed.chunks_mut(4).take(50) {
+            p.copy_from_slice(&[230, 20, 20, 64]);
+        }
+        let rgb = photo_accent(10, 10, &mixed).unwrap();
+        assert!(rgb[0] == rgb[1] && rgb[1] == rgb[2], "grey wins: {rgb:?}");
     }
 }

@@ -370,7 +370,12 @@ describe('round-42 #98 browser-preview installer reset', () => {
       { label: 'noop runCallback', breakIt: (i) => { i.runCallback = () => undefined; } },
       { label: 'array callbacks registry', breakIt: (i) => { i.callbacks = []; } },
     ];
+    let legIndex = 0;
     for (const { label, breakIt } of inertBreakages) {
+      legIndex += 1;
+      // Indexed event name: the labels contain spaces, which the mock
+      // event plugin now rejects (plugin:event|listen validation).
+      const eventName = `round45-inert-${legIndex}`;
       installBrowserPreviewMocksIfNeeded();
       await invoke('settings_update', { settings: { fpsCap: 120 } });
       expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap, label).toBe(120);
@@ -381,9 +386,9 @@ describe('round-42 #98 browser-preview installer reset', () => {
       // Fresh singleton: marker gone, delivery through the new fields works.
       expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap, `${label}: fresh seed`).toBe(60);
       let delivered = 0;
-      const un = await listen(`round45-inert-${label}`, () => { delivered += 1; });
+      const un = await listen(eventName, () => { delivered += 1; });
       try {
-        await emit(`round45-inert-${label}`, {});
+        await emit(eventName, {});
         expect(delivered, label).toBe(1);
       } finally {
         un();
@@ -418,6 +423,279 @@ describe('round-42 #98 browser-preview installer reset', () => {
       expect(delivered).toBe(1);
     } finally {
       un();
+    }
+  });
+
+  it('round-46 #98: EVENT-internals throwing getter + frozen holder install legs — window getter-only holder and frozen holder both repair without throwing (marker survives, unlisten works)', async () => {
+    const eventHolderOf = () => (window as unknown as {
+      __TAURI_EVENT_PLUGIN_INTERNALS__: Record<string, unknown>;
+    }).__TAURI_EVENT_PLUGIN_INTERNALS__;
+    const exerciseUnlisten = async (label: string) => {
+      let delivered = 0;
+      const un = await listen(`round46-event-${label}`, () => { delivered += 1; });
+      try {
+        await emit(`round46-event-${label}`, {});
+        expect(delivered, label).toBe(1);
+        expect(() => un(), label).not.toThrow();
+        await emit(`round46-event-${label}`, {});
+        expect(delivered, label).toBe(1);
+      } finally {
+        try { un(); } catch { /* already unlistened */ }
+      }
+    };
+    // Leg A — window-level getter-only __TAURI_EVENT_PLUGIN_INTERNALS__
+    // (configurable accessor whose getter throws): the repair reads the
+    // holder under guard (undefined), then defineProperty-swaps the
+    // window field wholesale. Cheap repair class: marker survives.
+    {
+      installBrowserPreviewMocksIfNeeded();
+      await invoke('settings_update', { settings: { fpsCap: 120 } });
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+      Object.defineProperty(window, '__TAURI_EVENT_PLUGIN_INTERNALS__', {
+        configurable: true, enumerable: true,
+        get() { throw new Error('event internals window getter exploded46'); },
+      });
+      expect(() => installBrowserPreviewMocksIfNeeded()).not.toThrow();
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120); // marker survives: no reinstall
+      expect(typeof eventHolderOf().unregisterListener).toBe('function');
+      await exerciseUnlisten('getter');
+    }
+    // Leg B — FROZEN holder (unregisterListener deleted, then frozen):
+    // assignment and property redefinition on the holder both refuse;
+    // the repair wholesale-replaces the window holder instead. Marker
+    // still survives (no backend reinstall).
+    {
+      installBrowserPreviewMocksIfNeeded();
+      await invoke('settings_update', { settings: { fpsCap: 120 } });
+      const holder = eventHolderOf();
+      delete holder.unregisterListener;
+      Object.freeze(holder);
+      expect(typeof holder.unregisterListener).not.toBe('function');
+      expect(() => installBrowserPreviewMocksIfNeeded()).not.toThrow();
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+      expect(typeof eventHolderOf().unregisterListener).toBe('function');
+      expect(eventHolderOf()).not.toBe(holder); // wholesale-replaced holder
+      await exerciseUnlisten('frozen');
+    }
+    // Leg C — getter-only unregisterListener FIELD on a live holder
+    // (configurable accessor, throwing get): assignment refuses, the
+    // defineProperty fallback on the holder swaps the field. Marker
+    // survives.
+    {
+      installBrowserPreviewMocksIfNeeded();
+      await invoke('settings_update', { settings: { fpsCap: 120 } });
+      Object.defineProperty(eventHolderOf(), 'unregisterListener', {
+        configurable: true, enumerable: true,
+        get() { throw new Error('unregisterListener getter exploded46'); },
+      });
+      expect(() => installBrowserPreviewMocksIfNeeded()).not.toThrow();
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+      expect(typeof eventHolderOf().unregisterListener).toBe('function');
+      await exerciseUnlisten('getteronly');
+    }
+  });
+
+  it('round-46 #98: metadata/convert getter-only repair + ESCALATION legs — configurable getter-only fields repair cheaply (marker survives); non-configurable getter-only fields escalate to a fresh reinstall (seed restored)', async () => {
+    const internalsOf = () => (window as unknown as {
+      __TAURI_INTERNALS__: Record<string, unknown> & {
+        metadata?: { currentWindow?: { label?: unknown }; currentWebview?: { label?: unknown; windowLabel?: unknown } };
+      };
+    }).__TAURI_INTERNALS__;
+    // Leg A — metadata getter-only (CONFIGURABLE, returns mismatched
+    // labels): mockWindows' assignment cannot land, the defineProperty
+    // fallback on the live holder swaps complete metadata. Marker survives.
+    {
+      installBrowserPreviewMocksIfNeeded();
+      await invoke('settings_update', { settings: { fpsCap: 120 } });
+      Object.defineProperty(internalsOf(), 'metadata', {
+        configurable: true, enumerable: true,
+        get() { return { currentWindow: { label: 'main' }, currentWebview: { label: 'tray-popover', windowLabel: 'tray-popover' } }; },
+      });
+      expect(() => installBrowserPreviewMocksIfNeeded()).not.toThrow();
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+      expect(getCurrentWindow().label).toBe('main');
+      expect(getCurrentWebview().label).toBe('main');
+      expect(internalsOf().metadata?.currentWebview?.windowLabel).toBe('main');
+    }
+    // Leg B — metadata getter-only NON-configurable (mismatched labels):
+    // neither assignment nor redefinition can land → ESCALATE to the
+    // wholesale reinstall: fresh seed, usable metadata.
+    {
+      installBrowserPreviewMocksIfNeeded();
+      await invoke('settings_update', { settings: { fpsCap: 120 } });
+      Object.defineProperty(internalsOf(), 'metadata', {
+        configurable: false, enumerable: true,
+        get() { return { currentWindow: { label: 'main' }, currentWebview: { label: 'tray-popover', windowLabel: 'tray-popover' } }; },
+      });
+      expect(() => installBrowserPreviewMocksIfNeeded()).not.toThrow();
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(60); // fresh singleton: escalated
+      expect(getCurrentWindow().label).toBe('main');
+      expect(getCurrentWebview().label).toBe('main');
+    }
+    // Leg C — convertFileSrc getter-only CONFIGURABLE returning the
+    // inert identity: assignment in mockConvertFileSrc cannot land,
+    // the defineProperty fallback installs the macos conversion.
+    // Marker survives, conversion works.
+    {
+      installBrowserPreviewMocksIfNeeded();
+      await invoke('settings_update', { settings: { fpsCap: 120 } });
+      Object.defineProperty(internalsOf(), 'convertFileSrc', {
+        configurable: true, enumerable: true,
+        get() { return (p: string) => p; },
+      });
+      expect(() => installBrowserPreviewMocksIfNeeded()).not.toThrow();
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+      expect(toAssetUrl('/mock-probe.jpg')).toContain(encodeURIComponent('/mock-probe.jpg'));
+      expect(toAssetUrl('/mock-probe.jpg')).not.toBe('/mock-probe.jpg');
+    }
+    // Leg D — convertFileSrc getter-only NON-configurable (identity):
+    // behavioral verify still fails after both repair attempts →
+    // ESCALATE to reinstall (fresh seed, working conversion).
+    {
+      installBrowserPreviewMocksIfNeeded();
+      await invoke('settings_update', { settings: { fpsCap: 120 } });
+      Object.defineProperty(internalsOf(), 'convertFileSrc', {
+        configurable: false, enumerable: true,
+        get() { return (p: string) => p; },
+      });
+      expect(() => installBrowserPreviewMocksIfNeeded()).not.toThrow();
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(60);
+      expect(toAssetUrl('/mock-probe.jpg')).not.toBe('/mock-probe.jpg');
+      expect(toAssetUrl('/mock-probe.jpg')).toContain(encodeURIComponent('/mock-probe.jpg'));
+    }
+  });
+
+  it('round-46 #98: MISMATCHED label fields repair legs — all-present-but-disagreeing metadata labels (window vs webview vs windowLabel) repair to the current label with the marker surviving', async () => {
+    const metadataOf = () => (window as unknown as {
+      __TAURI_INTERNALS__: { metadata: Record<string, { label?: unknown; windowLabel?: unknown } | undefined> };
+    }).__TAURI_INTERNALS__.metadata as Record<string, { label?: unknown; windowLabel?: unknown } | undefined>;
+    const mismatches: Array<{ label: string; breakIt: (md: Record<string, { label?: unknown; windowLabel?: unknown } | undefined>) => void }> = [
+      { label: 'webview label disagrees', breakIt: (md) => { (md.currentWebview as { label: string }).label = 'tray-popover'; } },
+      { label: 'windowLabel disagrees', breakIt: (md) => { (md.currentWebview as { windowLabel: string }).windowLabel = 'tray-popover'; } },
+      { label: 'window label disagrees', breakIt: (md) => { (md.currentWindow as { label: string }).label = 'tray-popover'; } },
+    ];
+    for (const { label, breakIt } of mismatches) {
+      installBrowserPreviewMocksIfNeeded();
+      await invoke('settings_update', { settings: { fpsCap: 120 } });
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap, label).toBe(120);
+      breakIt(metadataOf());
+      expect(() => installBrowserPreviewMocksIfNeeded(), label).not.toThrow();
+      // Repair (mockWindows class), not reinstall: marker survives and
+      // ALL THREE label fields agree on the current label again.
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap, `${label}: marker survives`).toBe(120);
+      expect(getCurrentWindow().label, label).toBe('main');
+      expect(getCurrentWebview().label, label).toBe('main');
+      expect(metadataOf().currentWindow?.label, label).toBe('main');
+      expect(metadataOf().currentWebview?.label, label).toBe('main');
+      expect(metadataOf().currentWebview?.windowLabel, label).toBe('main');
+    }
+  });
+
+  it('round-46 #98: unregisterCallback ACTUAL-unregister probe leg — inert/throwing unregisterCallback reads as missing (fresh reinstall, seed restored, delivery works)', async () => {
+    const internalsOf = () => (window as unknown as {
+      __TAURI_INTERNALS__: Record<string, unknown>;
+    }).__TAURI_INTERNALS__;
+    const legs: Array<{ label: string; breakIt: (i: Record<string, unknown>) => void }> = [
+      // typeof 'function' passes, but the probe id is never removed:
+      // the behavioral probe (register → size+1 → unregister → size
+      // back) must read this as missing. A typeof-only probe would keep
+      // the dead registry live and leak every probe/listen id.
+      { label: 'inert unregisterCallback', breakIt: (i) => { i.unregisterCallback = () => undefined; } },
+      { label: 'throwing unregisterCallback', breakIt: (i) => { i.unregisterCallback = () => { throw new Error('unregisterCallback exploded46'); }; } },
+    ];
+    let legIndex = 0;
+    for (const { label, breakIt } of legs) {
+      legIndex += 1;
+      const eventName = `round46-unregisterCallback-${legIndex}`;
+      installBrowserPreviewMocksIfNeeded();
+      await invoke('settings_update', { settings: { fpsCap: 120 } });
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap, label).toBe(120);
+      breakIt(internalsOf());
+      expect(() => installBrowserPreviewMocksIfNeeded(), label).not.toThrow();
+      // Fresh reinstall: marker gone, registry usable, delivery works.
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap, `${label}: fresh seed`).toBe(60);
+      let delivered = 0;
+      const un = await listen(eventName, () => { delivered += 1; });
+      try {
+        await emit(eventName, {});
+        expect(delivered, label).toBe(1);
+        expect(() => un(), label).not.toThrow();
+      } finally {
+        try { un(); } catch { /* already unlistened */ }
+      }
+    }
+  });
+
+  it('round-46 #98: unregisterListener INERT repair leg — noop/throwing unregisterListener (typeof passes, behavior dead) is repaired WITHOUT a backend reset (marker survives, unlisten works)', async () => {
+    const eventHolderOf = () => (window as unknown as {
+      __TAURI_EVENT_PLUGIN_INTERNALS__: Record<string, unknown>;
+    }).__TAURI_EVENT_PLUGIN_INTERNALS__;
+    const legs: Array<{ label: string; breakIt: (h: Record<string, unknown>) => void }> = [
+      { label: 'noop unregisterListener', breakIt: (h) => { h.unregisterListener = () => undefined; } },
+      { label: 'throwing unregisterListener', breakIt: (h) => { h.unregisterListener = () => { throw new Error('unregisterListener exploded46'); }; } },
+    ];
+    let legIndex = 0;
+    for (const { label, breakIt } of legs) {
+      legIndex += 1;
+      const eventName = `round46-unregisterListener-${legIndex}`;
+      installBrowserPreviewMocksIfNeeded();
+      await invoke('settings_update', { settings: { fpsCap: 120 } });
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap, label).toBe(120);
+      breakIt(eventHolderOf());
+      expect(() => installBrowserPreviewMocksIfNeeded(), label).not.toThrow();
+      // Cheap repair class (like the deleted-field leg): marker
+      // survives, and unlisten actually unregisters again.
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap, `${label}: marker survives`).toBe(120);
+      let delivered = 0;
+      const un = await listen(eventName, () => { delivered += 1; });
+      try {
+        await emit(eventName, {});
+        expect(delivered, label).toBe(1);
+        expect(() => un(), label).not.toThrow();
+        await emit(eventName, {});
+        expect(delivered, label).toBe(1);
+      } finally {
+        try { un(); } catch { /* already unlistened */ }
+      }
+    }
+  });
+
+  it('round-46 #98: noop/throwing invoke + inert convertFileSrc probe legs — a sync-noop or sync-throwing invoke and an identity/throwing convertFileSrc are read as missing by the BEHAVIORAL probes (invoke forces fresh reinstall; convert repairs cheaply)', async () => {
+    const internalsOf = () => (window as unknown as {
+      __TAURI_INTERNALS__: Record<string, unknown>;
+    }).__TAURI_INTERNALS__;
+    // Invoke legs: the behavioral probe requires a THENABLE result.
+    const invokeBreakages: Array<{ label: string; breakIt: (i: Record<string, unknown>) => void }> = [
+      { label: 'sync noop invoke', breakIt: (i) => { i.invoke = () => undefined; } },
+      { label: 'sync throwing invoke', breakIt: (i) => { i.invoke = () => { throw new Error('invoke exploded46'); }; } },
+      { label: 'invoke returns non-thenable object', breakIt: (i) => { i.invoke = () => ({}); } },
+    ];
+    for (const { label, breakIt } of invokeBreakages) {
+      installBrowserPreviewMocksIfNeeded();
+      await invoke('settings_update', { settings: { fpsCap: 120 } });
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap, label).toBe(120);
+      breakIt(internalsOf());
+      expect(() => installBrowserPreviewMocksIfNeeded(), label).not.toThrow();
+      // Dead invoke = missing invoke: full reinstall, fresh seed.
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap, `${label}: fresh seed`).toBe(60);
+    }
+    // Convert legs: behavioral probe requires the encoded conversion.
+    const convertBreakages: Array<{ label: string; breakIt: (i: Record<string, unknown>) => void }> = [
+      { label: 'identity convertFileSrc', breakIt: (i) => { i.convertFileSrc = (p: string) => p; } },
+      { label: 'throwing convertFileSrc', breakIt: (i) => { i.convertFileSrc = () => { throw new Error('convert exploded46'); }; } },
+      { label: 'constant convertFileSrc', breakIt: (i) => { i.convertFileSrc = () => 'bogus'; } },
+    ];
+    for (const { label, breakIt } of convertBreakages) {
+      installBrowserPreviewMocksIfNeeded();
+      await invoke('settings_update', { settings: { fpsCap: 120 } });
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap, label).toBe(120);
+      breakIt(internalsOf());
+      expect(() => installBrowserPreviewMocksIfNeeded(), label).not.toThrow();
+      // Convert-only breakage with live invoke+callbacks: cheap repair,
+      // marker survives, conversion behavioral again.
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap, `${label}: marker survives`).toBe(120);
+      expect(toAssetUrl('/mock-probe.jpg'), label).not.toBe('/mock-probe.jpg');
+      expect(toAssetUrl('/mock-probe.jpg'), label).toContain(encodeURIComponent('/mock-probe.jpg'));
     }
   });
 });

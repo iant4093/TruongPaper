@@ -104,6 +104,16 @@ static IMPORTING_DIRS: std::sync::LazyLock<Mutex<HashMap<String, usize>>> =
 /// RAII registration in [`IMPORTING_DIRS`]; dropping unregisters.
 pub(crate) struct WallpaperImportGuard(String);
 
+impl WallpaperImportGuard {
+    /// Whether this guard's own registration covers `dir` (canonically):
+    /// lets a commit tell its *own* importing registration apart from a
+    /// foreign importer's when deciding whether an importing folder may
+    /// be synced (its own commit must not skip the folder it holds).
+    pub(crate) fn covers(&self, dir: &str) -> bool {
+        same_install_dir(&self.0, dir)
+    }
+}
+
 impl Drop for WallpaperImportGuard {
     fn drop(&mut self) {
         unregister_counted(&IMPORTING_DIRS, &self.0);
@@ -4417,6 +4427,125 @@ mod tests {
         // A folder that vanished meanwhile is success.
         let gone = |_: &Path| Err(std::io::Error::from(std::io::ErrorKind::NotFound));
         assert!(remove_dir_all_with_retry(Path::new("x"), &delays, gone).is_ok());
+    }
+
+    #[test]
+    fn guarded_delete_reruns_guard_per_attempt_and_honours_notfound() {
+        // The production guarded remover: the guard re-runs before
+        // *every* attempt (state can change during the retry sleeps).
+        let delays = [Duration::ZERO; 4];
+        let guard_calls = std::cell::Cell::new(0);
+        let remove_calls = std::cell::Cell::new(0);
+        let result = remove_dir_all_with_retry_guarded(
+            Path::new("x"),
+            &delays,
+            |_: &Path| {
+                remove_calls.set(remove_calls.get() + 1);
+                if remove_calls.get() < 3 {
+                    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                guard_calls.set(guard_calls.get() + 1);
+                Ok(())
+            },
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(remove_calls.get(), 3);
+        assert_eq!(
+            guard_calls.get(),
+            3,
+            "guard ran before the first attempt and every retry"
+        );
+
+        // A guard refusal on a retry aborts *before* that attempt's
+        // removal runs (the folder must not be deleted under changed
+        // ownership/live-row state).
+        let guard_calls = std::cell::Cell::new(0);
+        let remove_calls = std::cell::Cell::new(0);
+        let result = remove_dir_all_with_retry_guarded(
+            Path::new("x"),
+            &delays,
+            |_: &Path| {
+                remove_calls.set(remove_calls.get() + 1);
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            },
+            || {
+                guard_calls.set(guard_calls.get() + 1);
+                if guard_calls.get() == 1 {
+                    Ok(())
+                } else {
+                    Err("ownership changed".to_string())
+                }
+            },
+        );
+        assert_eq!(result, Err("ownership changed".to_string()));
+        assert_eq!(guard_calls.get(), 2);
+        assert_eq!(remove_calls.get(), 1, "no removal after the guard refused");
+
+        // Already gone (NotFound) is success, with the guard run once.
+        let guard_calls = std::cell::Cell::new(0);
+        let result = remove_dir_all_with_retry_guarded(
+            Path::new("x"),
+            &delays,
+            |_: &Path| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            || {
+                guard_calls.set(guard_calls.get() + 1);
+                Ok(())
+            },
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(guard_calls.get(), 1);
+    }
+
+    #[test]
+    fn guarded_delete_gives_up_after_last_delay_with_guard_per_attempt() {
+        let delays = [Duration::ZERO; 2];
+        let guard_calls = std::cell::Cell::new(0);
+        let remove_calls = std::cell::Cell::new(0);
+        let result = remove_dir_all_with_retry_guarded(
+            Path::new("x"),
+            &delays,
+            |_: &Path| {
+                remove_calls.set(remove_calls.get() + 1);
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            },
+            || {
+                guard_calls.set(guard_calls.get() + 1);
+                Ok(())
+            },
+        );
+        assert!(result.is_err(), "{result:?}");
+        // Two delays = three attempts, each preceded by the guard.
+        assert_eq!(remove_calls.get(), 3);
+        assert_eq!(guard_calls.get(), 3);
+    }
+
+    #[test]
+    fn with_io_retry_retries_until_success() {
+        // Direct test of the production retry helper (its delays are
+        // the real DELETE_RETRY_DELAYS: two failures sleep 100+250ms).
+        let calls = std::cell::Cell::new(0);
+        let result = with_io_retry(|| {
+            calls.set(calls.get() + 1);
+            if calls.get() < 3 {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(calls.get(), 3);
+        // Immediate success runs the op exactly once.
+        let calls = std::cell::Cell::new(0);
+        let result = with_io_retry(|| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls.get(), 1);
     }
 
     fn project_dir(tag: &str, body: &str) -> PathBuf {

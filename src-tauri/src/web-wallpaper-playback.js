@@ -229,7 +229,9 @@
         // element was `ended`, so at thaw it must seek to 0 and play
         // (restart) instead of being skipped as spent ended media.
         // Set only by that deferred-play recording; every other
-        // recording (host pause, reattach) and every clear resets it.
+        // recording (host pause) and every clear resets it. The one
+        // exception is a reattach recording (round-46), which
+        // preserves the parked flag instead of resetting it.
         endedDeferredRestart: false,
       };
       mediaIntentStates.set(element, state);
@@ -1231,6 +1233,15 @@
     const hadResume = hasDetachedResume(element);
     const hadPlaying = hasDetachedPlaying(element);
     if (!hadResume && !hadPlaying) return;
+    // Ended-deferred restart intent (round-46): captured after the
+    // async-reset flush above (a flush that legitimately clears this
+    // intent clears the flag with it). A deferred `play()` issued
+    // while ended recorded `endedDeferredRestart`; detaching parked
+    // the intent but must not lose the restart-on-thaw semantics —
+    // the recordings below reattach it, and the ended branch keeps
+    // it instead of clearing it as spent media.
+    let deferredEndedRestart = false;
+    try { deferredEndedRestart = !!mediaIntentStates.get(element)?.endedDeferredRestart; } catch {}
     unparkDetachedResume(element);
     unparkDetachedPlaying(element);
     noteMediaConnected(element);
@@ -1245,20 +1256,54 @@
     try { syncRate(element); } catch {}
     try {
       if (element.ended) {
-        // `trackMedia` above just rejoined the strong `activeMedia` set,
-        // but an ended element's intent is spent and no `ended` event
-        // will refire to drop it: without this it stays in `activeMedia`
-        // forever (every volume/rate sweep keeps reaching it).
-        activeMedia.delete(element);
-        clearDeferredPlay(element);
+        if (!deferredEndedRestart) {
+          // `trackMedia` above just rejoined the strong `activeMedia`
+          // set, but an ended element's intent is spent and no
+          // `ended` event will refire to drop it: without this it
+          // stays in `activeMedia` forever (every volume/rate sweep
+          // keeps reaching it).
+          activeMedia.delete(element);
+          clearDeferredPlay(element);
+          return;
+        }
+        // Deferred-ended element (round-46): the parked intent was a
+        // `play()` issued while ended, so it is NOT spent — clearing
+        // it here lost the restart (the thaw skipped ended media
+        // without the flag). Preserve it: while host-paused, rejoin
+        // the thaw replay with the flag kept; while unpaused, restart
+        // now with the thaw's seek-to-0-then-play and consume the
+        // flag there (a disconnected element re-parks instead, flag
+        // intact in the intent state for the next reattach).
+        if (paused) {
+          recordDeferredPlay(element, false, true);
+          return;
+        }
+        if (element.isConnected === false) {
+          activeMedia.delete(element);
+          if (hadResume) parkDetachedResume(element);
+          return;
+        }
+        try {
+          const state = mediaIntentStates.get(element);
+          if (state) state.endedDeferredRestart = false;
+        } catch {}
+        try { element.currentTime = 0; } catch {}
+        try {
+          element.play()?.catch(() => { if (element.paused) activeMedia.delete(element); });
+        } catch {
+          activeMedia.delete(element);
+        }
         return;
       }
       if (paused) {
         if (hadResume) {
-          recordDeferredPlay(element);
+          // Keep any ended-deferred restart flag (round-46): this
+          // recording is the detach park's rejoin, not a new intent
+          // superseding it.
+          recordDeferredPlay(element, false, deferredEndedRestart);
         } else if (hadPlaying) {
           if (element.paused === false) pauseMedia(element);
-          else recordDeferredPlay(element);
+          else recordDeferredPlay(element, false, deferredEndedRestart);
         }
       } else if (element.paused) {
         if (element.isConnected === false) {
@@ -2273,27 +2318,36 @@
           // carry the ordering for every batch it is handed.
           try { processSourceResetRecords(recordsToDrain, observerDetectionGens(recordsToDrain)); } catch {}
           for (const record of recordsToDrain) {
-            // A media element removed *itself* (or inside a removed
-            // subtree) leaves the resume sets here too, not only in the
-            // observer callback below.
-            try { dropRemovedMediaNodes(record.removedNodes); } catch {}
-            // A reinsertion drained here restores parked resume intent
-            // (after this record's removal/source handling, in order);
-            // a pending source-reset clear scheduled above flushes in
-            // the reattach before any play.
-            try { restoreDetachedMediaNodes(record.addedNodes); } catch {}
-            // Target scan too (see the observer callback): a declarative
-            // shadow root attaching to an already-scanned host queues no
-            // `addedNodes` under it, so a drain through `addedNodes` alone
-            // would lose it exactly like the callback used to.
-            try { scanForShadowRootsFn(record.target, drainQueued); } catch {}
-            try { syncInsertedSubframes(record.target, drainSeen); } catch {}
-            for (const node of record.addedNodes ?? []) {
-              scanForShadowRootsFn(node, drainQueued);
-              // Subframe insertion sync (after the scan wires any shadow
-              // roots in the subtree, so shadow-tree iframes are found).
-              try { syncInsertedSubframes(node, drainSeen); } catch {}
-            }
+            // Per-record guard (round-46): a throwing record (a
+            // hostile `addedNodes` getter, a scan that throws on one
+            // node) skips only THIS record instead of aborting the
+            // whole drain (and, via the caller's catch, the late
+            // batch and the drain baseline below).
+            try {
+              // A media element removed *itself* (or inside a removed
+              // subtree) leaves the resume sets here too, not only in
+              // the observer callback below.
+              try { dropRemovedMediaNodes(record.removedNodes); } catch {}
+              // A reinsertion drained here restores parked resume
+              // intent (after this record's removal/source handling,
+              // in order); a pending source-reset clear scheduled
+              // above flushes in the reattach before any play.
+              try { restoreDetachedMediaNodes(record.addedNodes); } catch {}
+              // Target scan too (see the observer callback): a
+              // declarative shadow root attaching to an already-scanned
+              // host queues no `addedNodes` under it, so a drain
+              // through `addedNodes` alone would lose it exactly like
+              // the callback used to.
+              try { scanForShadowRootsFn(record.target, drainQueued); } catch {}
+              try { syncInsertedSubframes(record.target, drainSeen); } catch {}
+              for (const node of record.addedNodes ?? []) {
+                try { scanForShadowRootsFn(node, drainQueued); } catch {}
+                // Subframe insertion sync (after the scan wires any
+                // shadow roots in the subtree, so shadow-tree iframes
+                // are found).
+                try { syncInsertedSubframes(node, drainSeen); } catch {}
+              }
+            } catch { continue; }
           }
           // Drain baseline for the pure-append stale budget (round-32,
           // item 2): generations as of this drain's end, for the

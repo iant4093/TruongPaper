@@ -7127,3 +7127,127 @@ describe('round-45 #91 store/mock legs', () => {
     delete responses.library_import_local;
   });
 });
+
+describe('round-46 #91 store/mock legs', () => {
+  it('catalog malformed-entry legs: [good,null] and numeric slug both reject + restore last success (never recorded)', async () => {
+    const good = [{ slug: 'good-46' }];
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_fetch_public_catalog') return good;
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().fetchPublicCatalog()).resolves.toEqual(good);
+    expect(useAppStore.getState().publicCatalog).toEqual(good);
+    // [good, null]: ANY malformed entry fails the whole payload (no
+    // sanitize-drop success), restores the last successful catalog.
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_fetch_public_catalog') return [{ slug: 'good-46' }, null];
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().fetchPublicCatalog()).rejects.toThrow(/malformed catalog/);
+    expect(useAppStore.getState().publicCatalog).toEqual(good);
+    // Numeric slug entry: same whole-payload failure + restore.
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_fetch_public_catalog') return [{ slug: 42 }];
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().fetchPublicCatalog()).rejects.toThrow(/malformed catalog/);
+    expect(useAppStore.getState().publicCatalog).toEqual(good);
+    // A later genuine failure restores the SAME good catalog — neither
+    // malformed payload was recorded as the last success.
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_fetch_public_catalog') throw new Error('catalog down 46');
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().fetchPublicCatalog()).rejects.toThrow('catalog down 46');
+    expect(useAppStore.getState().publicCatalog).toEqual(good);
+  });
+
+  it('albums malformed-entry legs: null / slug-less / numeric-slug entries shape-fail with savedAlbumsLoaded=false (distinct), prior survives, no migration', async () => {
+    const priorAlbums = [{ albumSlug: 'keep-album-46', displayName: 'Keep 46', albumUrl: '', isEnabled: true, addedAt: 46 } as never];
+    const legacyJson = JSON.stringify([{ albumSlug: 'legacy-46', displayName: 'Legacy 46', albumUrl: '', isEnabled: true, addedAt: 44 }]);
+    const malformedPayloads: unknown[] = [
+      [null],
+      [{ displayName: 'Slug-less 46', albumUrl: '', isEnabled: true, addedAt: 1 }],
+      [{ albumSlug: 42, displayName: 'Numeric 46', albumUrl: '', isEnabled: true, addedAt: 1 }],
+    ];
+    for (const payload of malformedPayloads) {
+      invokeMock.mockClear();
+      localStorage.clear();
+      localStorage.setItem('truongpaper.savedAlbums', legacyJson);
+      localStorage.removeItem('truongpaper.backendListsMigrated');
+      useAppStore.setState({ savedAlbums: priorAlbums, savedAlbumsLoaded: true, albumsLoadFailed: false });
+      responses.photo_list_albums = payload as never;
+      await expect(useAppStore.getState().refreshAll()).resolves.toBeUndefined();
+      const s = useAppStore.getState();
+      expect(s.loaded).toBe(true);
+      // Shape failure does NOT claim the slice loaded (distinct from the
+      // caught-reject leg where it settles true).
+      expect(s.savedAlbumsLoaded).toBe(false);
+      expect(s.albumsLoadFailed).toBe(true);
+      expect(s.savedAlbums).toEqual(priorAlbums);
+      expect(calls().some(([cmd]) => cmd === 'photo_add_album')).toBe(false);
+      expect(localStorage.getItem('truongpaper.backendListsMigrated')).toBeNull();
+      expect(localStorage.getItem('truongpaper.savedAlbums')).toBe(legacyJson);
+    }
+    delete responses.photo_list_albums;
+  });
+
+  it('photo-queue malformed payload legs: null/string/array neither land nor bump the landed seq (gated light load still lands its snapshot)', async () => {
+    await useAppStore.getState().initAppListeners();
+    const priorStatus = { ...status, cachedBytes: 11146 };
+    useAppStore.setState({ photoStatus: priorStatus });
+    const snapshotStatus = { ...status, cachedBytes: 77746 };
+    let releaseStatus!: (value: unknown) => void;
+    const statusGate = new Promise<unknown>((resolve) => { releaseStatus = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_get_status') return statusGate;
+      return responses[cmd] ?? null;
+    });
+    invokeMock.mockClear();
+    const loading = useAppStore.getState().refreshAll({ light: true });
+    await vi.waitFor(() => expect(calls().some(([cmd]) => cmd === 'photo_get_status')).toBe(true));
+    for (const garbage of [null, 'not-a-status', [{ cachedBytes: 1 }]] as never[]) {
+      listeners.get('photo-queue://updated')!({ payload: garbage });
+      // No land: the prior status stands byte-for-byte.
+      expect(useAppStore.getState().photoStatus).toEqual(priorStatus);
+    }
+    releaseStatus(snapshotStatus);
+    await loading;
+    // No seq bump: a bumped livePhotoLandedSeq would have made the gated
+    // light snapshot read stale and kept the prior status instead.
+    expect(useAppStore.getState().photoStatus).toEqual(snapshotStatus);
+  });
+
+  it('addAlbum wrong-typed sibling legs: displayName 42 / isEnabled "yes" / addedAt "x" repair from the fallback; array ack synthesizes clean', async () => {
+    const before = Date.now();
+    responses.photo_add_album = {
+      displayName: 42, isEnabled: 'yes', addedAt: 'x', albumUrl: 7, coverThumbnailUrl: 9, imageCount: 'many',
+    } as never;
+    const repaired = await useAppStore.getState().addAlbum('wrong-typed-46');
+    // Slug missing + every sibling wrong-typed: the synthesized fallback
+    // wins wholesale (request-derived name, enabled, fresh timestamp).
+    expect(repaired.albumSlug).toBe('wrong-typed-46');
+    expect(repaired.displayName).toBe('wrong typed 46');
+    expect(repaired.isEnabled).toBe(true);
+    expect(repaired.albumUrl).toBe('https://iantruongphotography.com/album/wrong-typed-46');
+    expect(repaired.coverThumbnailUrl).toBeNull();
+    expect(repaired.imageCount).toBeNull();
+    expect(typeof repaired.addedAt).toBe('number');
+    expect(repaired.addedAt).toBeGreaterThanOrEqual(before);
+    expect(useAppStore.getState().savedAlbums.some((a) => a.albumSlug === 'wrong-typed-46')).toBe(true);
+    const stored = useAppStore.getState().savedAlbums.find((a) => a.albumSlug === 'wrong-typed-46')!;
+    expect(stored.displayName).not.toBe(42 as never);
+    expect(stored.isEnabled).not.toBe('yes' as never);
+    expect(stored.addedAt).not.toBe('x' as never);
+    // Array ack: synthesized clean from the request, never the array.
+    responses.photo_add_album = ['not', 'an', 'album'] as never;
+    const fromArray = await useAppStore.getState().addAlbum('array-ack-46', 'Array Ack 46');
+    expect(Array.isArray(fromArray)).toBe(false);
+    expect(fromArray.albumSlug).toBe('array-ack-46');
+    expect(fromArray.displayName).toBe('Array Ack 46');
+    expect(fromArray.isEnabled).toBe(true);
+    expect(fromArray.albumUrl).toBe('https://iantruongphotography.com/album/array-ack-46');
+    expect(useAppStore.getState().savedAlbums.some((a) => a.albumSlug === 'array-ack-46')).toBe(true);
+    delete responses.photo_add_album;
+  });
+});

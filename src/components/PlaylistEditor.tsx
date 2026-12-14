@@ -286,11 +286,21 @@ export const PlaylistEditor: React.FC<{
     // instead of leaving the hole in the on-screen draft — for photos too
     // (the full effective list, not just the draft's on-screen draws), so
     // freed space admits past-cap photos when there is room for them.
+    // Mixed rebuild RETAINS the synthetic fallback draw while the
+    // stash holds no real photo pick and none was explicitly zeroed
+    // (switchMode parity): effectivePhotos is [] then (the fallback
+    // is never committed as a pick), and rebuilding from it alone
+    // silently dropped the on-screen draw on any workshop toggle.
+    const mixedViewPhotos: PlaylistItem[] = effectivePhotos.length > 0
+      ? effectivePhotos
+      : isMixedFallbackDraw
+        ? [{ kind: 'photo_api_draw' as const }]
+        : effectivePhotos;
     const viewItems: PlaylistItem[] = draft.mode === 'photos_only'
       ? draft.items
       : draft.mode === 'workshop_only'
         ? nextWorkshop
-        : [...effectivePhotos, ...nextWorkshop];
+        : [...mixedViewPhotos, ...nextWorkshop];
     const items = capItems(viewItems);
     noteInternalItems(items);
     onChange({ ...draft, items });
@@ -529,11 +539,20 @@ export const playlistIsValid = (p: Playlist) => {
     const items: unknown = p.items;
     if (!Array.isArray(items)) return false;
     const name = trimRustWs(p.name);
-    const modeOk = p.mode === 'photos_only'
+    // Mode enum + interval shape are part of validity (the backend
+    // rejects both): an unknown mode must not fall through to the
+    // mixed branch, and a fractional/negative/non-finite interval
+    // (a foreign-seeded draft) is unsavable even with items present.
+    const modeValid = p.mode === 'photos_only' || p.mode === 'workshop_only' || p.mode === 'mixed';
+    const intervalOk = typeof p.intervalSeconds === 'number'
+      && Number.isFinite(p.intervalSeconds)
+      && Number.isInteger(p.intervalSeconds)
+      && p.intervalSeconds >= 0;
+    const modeOk = modeValid && (p.mode === 'photos_only'
       ? items.some((i) => (i as PlaylistItem | null)?.kind === 'photo_api_draw')
       : p.mode === 'workshop_only'
         ? items.some((i) => (i as PlaylistItem | null)?.kind === 'workshop')
-        : items.length > 0;
+        : items.length > 0);
     const idsOk = [...trimRustWs(p.playlistId)].length <= 512
       && items.every((i) => {
         const item = i as PlaylistItem | null;
@@ -543,6 +562,6 @@ export const playlistIsValid = (p: Playlist) => {
         const wallpaperId = trimRustWs(item.wallpaperId);
         return wallpaperId !== '' && [...wallpaperId].length <= 512;
       });
-    return modeOk && idsOk && items.length <= MAX_PLAYLIST_ITEMS && name !== '' && [...name].length <= MAX_PLAYLIST_NAME_LENGTH;
+    return modeOk && intervalOk && idsOk && items.length <= MAX_PLAYLIST_ITEMS && name !== '' && [...name].length <= MAX_PLAYLIST_NAME_LENGTH;
   } catch { return false; }
 };

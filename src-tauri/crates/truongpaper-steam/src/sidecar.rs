@@ -409,6 +409,17 @@ fn download_failure_inner(output: &str, ignore_depot_info: bool) -> Option<&'sta
         || output.contains("access token was rejected")
         || output.contains("unable to login to steam3: expired")
         || output.contains("unable to login to steam3: invalidpassword")
+        // Terminal (non-retryable) Steam3 login results DepotDownloader
+        // prints as `Unable to login to Steam3: {EResult}`: an access
+        // denial, a bad/expired auth code, a mismatched 2FA code, or a
+        // denied logon all need a fresh sign-in, exactly like the
+        // expired/invalid-password spellings above. Transient results
+        // (service unavailable, try-again) deliberately do not map here.
+        || output.contains("unable to login to steam3: accessdenied")
+        || output.contains("unable to login to steam3: invalidloginauthcode")
+        || output.contains("unable to login to steam3: twofactorcodemismatch")
+        || output.contains("unable to login to steam3: accountlogondenied")
+        || output.contains("unable to get steam3 credentials.")
         || output.contains("failed to authenticate with steam")
     {
         Some("Sign in to Steam again. The saved Steam session is missing or expired.")
@@ -434,6 +445,18 @@ fn download_failure_inner(output: &str, ignore_depot_info: bool) -> Option<&'sta
         Some("Steam could not find downloadable files for this Workshop item.")
     } else if output.contains("could not connect to steam after") {
         Some("The downloader could not connect to Steam. Try again when Steam is reachable.")
+    } else if output.contains("unable to download manifest")
+        || output.contains("failed to find any server with chunk")
+        || output.contains("no manifest request code")
+        || output.contains("couldn't find any depots to download for app")
+        || output.contains("not listed for app")
+    {
+        // Terminal manifest/depot-selection failures the pinned
+        // DepotDownloader prints before aborting the download (no
+        // manifest for the depot, no content server holding a chunk,
+        // no usable depot for the app): without a mapping these runs
+        // fell through to no-failure and could report Completed.
+        Some("Steam did not provide the depot information needed for this download. Try again later or sign in again.")
     } else if output.contains("no valid depot key")
         || output.contains("missing public subsection or manifest section")
     {
@@ -548,9 +571,34 @@ fn partial_line_progress(bytes: &[u8]) -> PartialProgress {
     if lower.is_empty() || VERBS.iter().any(|v| v.starts_with(lower.as_str())) {
         return PartialProgress::Inconclusive;
     }
-    // A bare (optionally signed) number may yet gain its `%`.
-    let numeric = trimmed.strip_prefix('-').unwrap_or(trimmed);
-    if !numeric.is_empty() && numeric.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+    // A bare number prefix may yet gain its `%`: optional sign (a lone
+    // `+`/`-` included), digits/dots, an optional exponent (`e`/`E` with
+    // optional sign and digits), and trailing whitespace (the `%` lands
+    // after the token) are all still undecidable — buffer the partial
+    // instead of feeding its untrusted tail to the prompt scanner as a
+    // non-progress line.
+    let number = trimmed.trim_end();
+    let unsigned = number
+        .strip_prefix('-')
+        .or_else(|| number.strip_prefix('+'))
+        .unwrap_or(number);
+    let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
+        Some(idx) => (&unsigned[..idx], Some(&unsigned[idx + 1..])),
+        None => (unsigned, None),
+    };
+    let exponent_ok = match exponent {
+        None => true,
+        Some(exp) => {
+            let exp = exp
+                .strip_prefix('-')
+                .or_else(|| exp.strip_prefix('+'))
+                .unwrap_or(exp);
+            exp.bytes().all(|b| b.is_ascii_digit())
+        }
+    };
+    let mantissa_ok = mantissa.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    let sign_only = mantissa.is_empty() && exponent.is_none() && unsigned.len() < number.len();
+    if exponent_ok && mantissa_ok && (sign_only || !mantissa.is_empty() || exponent.is_some()) {
         return PartialProgress::Inconclusive;
     }
     // A bare non-finite token may yet gain its `%` too: a zero-total
@@ -795,22 +843,36 @@ where
                 password_sent = true;
                 pending.drain(..end);
             } else if password.is_none() {
-                if let Some(end) = find_password_prompt_end(&pending) {
-                    // No password configured but the child is prompting
-                    // for one on a LIVE stdin pipe: leaving it unanswered
-                    // would block the child on read forever (no more
-                    // stdout to drain, this loop waiting on stdout), so
-                    // shut stdin down (the child gets EOF and can exit,
-                    // like the no-code paths below) and latch the failure
-                    // the failure scan would report for this prompt.
-                    // Drain the prompt so it is not re-detected, and mark
-                    // it handled so the shutdown fires once.
-                    failure = failure.or(Some(
-                        "Sign in to Steam again. The saved Steam session is missing or expired.",
-                    ));
-                    pending.drain(..end);
-                    shutdown_stdin(stdin).await;
-                    password_sent = true;
+                // Progress exemption (same shapes `PromptScanFilter` and
+                // the failure scan exempt): a per-file progress tail
+                // whose untrusted path merely CONTAINS the prompt phrase
+                // must not fire the no-password shutdown/failure latch.
+                // An inconclusive partial (a progress shape cut
+                // mid-token) is left buffered for the next chunk to
+                // decide, never scanned as a prompt.
+                let tail_progress_exempt = {
+                    let tail = String::from_utf8_lossy(&pending);
+                    stdout_line_is_file_progress(&tail)
+                        || partial_line_progress(&pending) != PartialProgress::NotProgress
+                };
+                if !tail_progress_exempt {
+                    if let Some(end) = find_password_prompt_end(&pending) {
+                        // No password configured but the child is prompting
+                        // for one on a LIVE stdin pipe: leaving it unanswered
+                        // would block the child on read forever (no more
+                        // stdout to drain, this loop waiting on stdout), so
+                        // shut stdin down (the child gets EOF and can exit,
+                        // like the no-code paths below) and latch the failure
+                        // the failure scan would report for this prompt.
+                        // Drain the prompt so it is not re-detected, and mark
+                        // it handled so the shutdown fires once.
+                        failure = failure.or(Some(
+                            "Sign in to Steam again. The saved Steam session is missing or expired.",
+                        ));
+                        pending.drain(..end);
+                        shutdown_stdin(stdin).await;
+                        password_sent = true;
+                    }
                 }
             }
         }
@@ -4193,5 +4255,103 @@ mod tests {
         assert_eq!(v["data"][0][0], true);
         let v = serde_json::to_value(SidecarEvent::Completed).unwrap();
         assert_eq!(v["type"], "completed");
+    }
+
+    /// Drains the global pending-kills vec between legs of
+    /// [`pending_kills_drain_legs`] by releasing every gate this test
+    /// created is the caller's job; here we only assert emptiness once
+    /// the test's own drains have completed.
+    fn pending_kills_empty() -> bool {
+        PENDING_KILLS
+            .lock()
+            .map(|pending| pending.iter().all(|(_, h)| h.is_finished()) && pending.is_empty())
+            .unwrap_or(false)
+    }
+
+    #[tokio::test]
+    async fn pending_kills_drain_legs() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // A gated fake kill: registers like a tracked tree kill, but
+        // finishes only when its gate opens (and then flips `done`).
+        fn gated_kill() -> (
+            tokio::sync::oneshot::Sender<()>,
+            Arc<AtomicBool>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+            let done = Arc::new(AtomicBool::new(false));
+            let done2 = Arc::clone(&done);
+            let handle = tokio::spawn(async move {
+                let _ = gate_rx.await;
+                done2.store(true, Ordering::Relaxed);
+            });
+            (gate_tx, done, handle)
+        }
+
+        // Leg 1 — register a fake kill: the drain awaits it (does not
+        // return while it is still gated) and removes it once finished.
+        let (gate, done, handle) = gated_kill();
+        register_pending_kill(handle, Instant::now());
+        let drain = tokio::spawn(await_pending_kills());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!drain.is_finished(), "drain must wait for the gated kill");
+        assert!(!done.load(Ordering::Relaxed));
+        gate.send(()).expect("gate open");
+        drain.await.expect("drain joins");
+        assert!(done.load(Ordering::Relaxed), "fake kill ran to completion");
+        assert!(pending_kills_empty(), "drained kill leaves the vec empty");
+
+        // Leg 2 — drain preserves cancellation: aborting the drain
+        // future mid-await must not lose the registered handle; the
+        // next drain resumes polling the same kill to completion.
+        let (gate, done, handle) = gated_kill();
+        register_pending_kill(handle, Instant::now());
+        let drain = tokio::spawn(await_pending_kills());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drain.abort();
+        let _ = drain.await;
+        let still_registered = PENDING_KILLS
+            .lock()
+            .map(|pending| pending.iter().any(|(_, h)| !h.is_finished()))
+            .unwrap_or(false);
+        assert!(
+            still_registered,
+            "cancelled drain must preserve the pending kill handle"
+        );
+        assert!(
+            !done.load(Ordering::Relaxed),
+            "kill still gated after abort"
+        );
+        gate.send(()).expect("gate open");
+        await_pending_kills().await;
+        assert!(done.load(Ordering::Relaxed));
+        assert!(pending_kills_empty(), "second drain empties the vec");
+
+        // Leg 3 — late registration pickup: a kill registered WHILE a
+        // drain is running is picked up by that same drain (the drain
+        // must not return after the first kill finishes alone).
+        let (gate1, done1, handle1) = gated_kill();
+        register_pending_kill(handle1, Instant::now());
+        let drain = tokio::spawn(await_pending_kills());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let (gate2, done2, handle2) = gated_kill();
+        register_pending_kill(handle2, Instant::now());
+        gate1.send(()).expect("gate1 open");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(done1.load(Ordering::Relaxed), "first kill finished");
+        assert!(
+            !drain.is_finished(),
+            "drain must pick up the late-registered kill, not return early"
+        );
+        assert!(!done2.load(Ordering::Relaxed), "late kill still gated");
+        gate2.send(()).expect("gate2 open");
+        drain.await.expect("drain joins");
+        assert!(
+            done2.load(Ordering::Relaxed),
+            "late-registered kill completed"
+        );
+        assert!(pending_kills_empty(), "all kills drained");
     }
 }

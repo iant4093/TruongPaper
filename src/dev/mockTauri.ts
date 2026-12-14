@@ -4742,10 +4742,33 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
   let convertPresent = false;
   let callbacksPresent = false;
   let eventUnregisterPresent = false;
+  let eventUnregisterFn: unknown;
   try {
     const internals = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown; convertFileSrc?: unknown; metadata?: unknown } })
       .__TAURI_INTERNALS__;
-    invokePresent = !!internals && typeof internals.invoke === 'function';
+    // Behavioral invoke probe: a merely-callable `invoke` can still be
+    // inert (a sync noop returning `undefined`, or a throwing stub) —
+    // typeof alone would keep that dead singleton live. Probe with the
+    // read-only app-version command and require a THENABLE result (the
+    // real invoke and the mock IPC wrapper both return promises); a
+    // sync throw, a non-thenable return, or a throwing `.then` read all
+    // read as missing and force the fresh reinstall. The probe promise's
+    // rejection is swallowed (a settling probe must never surface as an
+    // unhandled rejection from the installer).
+    invokePresent = false;
+    try {
+      const invokeFn: unknown = internals?.invoke;
+      if (typeof invokeFn === 'function') {
+        const probeResult: unknown = (invokeFn as (cmd: string) => unknown)('plugin:app|version');
+        const isThenable = !!probeResult
+          && (typeof probeResult === 'object' || typeof probeResult === 'function')
+          && typeof (probeResult as { then?: unknown }).then === 'function';
+        if (isThenable) {
+          invokePresent = true;
+          try { void Promise.resolve(probeResult as PromiseLike<unknown>).catch(() => {}); } catch { /* normalization is best-effort */ }
+        }
+      }
+    } catch { invokePresent = false; }
     // Event-plugin internals (separate window field): `listen()`'s
     // unlisten path calls `__TAURI_EVENT_PLUGIN_INTERNALS__.unregisterListener`
     // directly, so a deleted/non-function field there is a partial install
@@ -4754,11 +4777,30 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
     try {
       const eventInternals: unknown = (window as unknown as { __TAURI_EVENT_PLUGIN_INTERNALS__?: { unregisterListener?: unknown } })
         .__TAURI_EVENT_PLUGIN_INTERNALS__;
-      eventUnregisterPresent = !!eventInternals
-        && typeof (eventInternals as { unregisterListener?: unknown }).unregisterListener === 'function';
-    } catch { eventUnregisterPresent = false; }
+      eventUnregisterFn = eventInternals
+        ? (eventInternals as { unregisterListener?: unknown }).unregisterListener
+        : undefined;
+      eventUnregisterPresent = typeof eventUnregisterFn === 'function';
+    } catch { eventUnregisterPresent = false; eventUnregisterFn = undefined; }
     if (internals && typeof internals === 'object') {
-      try { convertPresent = typeof internals.convertFileSrc === 'function'; } catch { convertPresent = false; }
+      // Behavioral convertFileSrc probe: a callable-but-inert field (sync
+      // noop, identity pass-through, throwing stub) still passes a typeof
+      // check while every asset URL stays broken. Require the converted
+      // form of a probe path: a string different from the input that
+      // contains the URI-encoded path (the real shell's asset protocol
+      // and this mock's `macos` form both satisfy this on every OS).
+      try {
+        const convertFn: unknown = internals.convertFileSrc;
+        if (typeof convertFn === 'function') {
+          const probePath = '/mock-probe.jpg';
+          const converted: unknown = (convertFn as (path: string) => unknown)(probePath);
+          convertPresent = typeof converted === 'string'
+            && converted !== probePath
+            && converted.includes(encodeURIComponent(probePath));
+        } else {
+          convertPresent = false;
+        }
+      } catch { convertPresent = false; }
       // Callback-field partial install: a live invoke whose
       // transformCallback/runCallback/callbacks/unregisterCallback field
       // was deleted (or replaced with a non-usable value) cannot deliver
@@ -4791,15 +4833,68 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
         if (callbacksPresent) {
           try {
             let probeRan = false;
+            const registry = callbacksField as Map<unknown, unknown>;
+            let sizeBefore = -1;
+            try { sizeBefore = registry.size; } catch { sizeBefore = -1; }
             const probeId: unknown = (transformField as (cb: () => void) => unknown)(() => { probeRan = true; });
             if (typeof probeId !== 'number') {
               callbacksPresent = false;
             } else {
+              // Registration must actually ADD the probe to the exposed
+              // registry (a transform/run pair backed by a private store
+              // would deliver yet leave the exposed registry dead).
+              let sizeAfterRegister = -1;
+              try { sizeAfterRegister = registry.size; } catch { sizeAfterRegister = -1; }
+              if (sizeBefore < 0 || sizeAfterRegister !== sizeBefore + 1) callbacksPresent = false;
               (runField as (id: number, data: unknown) => unknown)(probeId, {});
-              try { (unregisterField as (id: number) => unknown)(probeId); } catch { /* probe cleanup is best-effort */ }
+              try { (unregisterField as (id: number) => unknown)(probeId); } catch { callbacksPresent = false; }
+              // Unregistration must actually REMOVE the probe: registry
+              // back to its pre-probe size with the id gone. An inert
+              // `unregisterCallback` passes typeof yet leaks every id.
+              let sizeAfterUnregister = -1;
+              let stillRegistered = true;
+              try {
+                sizeAfterUnregister = registry.size;
+                stillRegistered = registry.has(probeId);
+              } catch { stillRegistered = true; }
+              if (stillRegistered || sizeAfterUnregister !== sizeBefore) callbacksPresent = false;
               if (!probeRan) callbacksPresent = false;
             }
           } catch { callbacksPresent = false; }
+        }
+        // Event-unregister probe (behavioral): a callable-but-inert (or
+        // throwing) `unregisterListener` passes typeof while `listen()`'s
+        // unlisten path silently keeps the callback registered. Register
+        // a probe callback through the live fields, run the event field
+        // against it, and require the registry to drop it. Only probed
+        // when the callback fields themselves are live (otherwise the
+        // reinstall below decides everything anyway); the probe callback
+        // is cleaned up best-effort either way.
+        if (callbacksPresent && eventUnregisterPresent && typeof eventUnregisterFn === 'function') {
+          try {
+            const registry = callbacksField as Map<unknown, unknown>;
+            let sizeBefore = -1;
+            try { sizeBefore = registry.size; } catch { sizeBefore = -1; }
+            const probeId: unknown = (transformField as (cb: () => void) => unknown)(() => {});
+            if (typeof probeId !== 'number') {
+              eventUnregisterPresent = false;
+            } else {
+              let threw = false;
+              try {
+                (eventUnregisterFn as (event: string, id: number) => unknown)('mock-probe', probeId);
+              } catch { threw = true; }
+              let stillRegistered = true;
+              let sizeAfter = -1;
+              try {
+                stillRegistered = registry.has(probeId);
+                sizeAfter = registry.size;
+              } catch { stillRegistered = true; }
+              if (threw || stillRegistered || sizeAfter !== sizeBefore) eventUnregisterPresent = false;
+              try {
+                if (registry.has(probeId)) (unregisterField as (id: number) => unknown)(probeId);
+              } catch { /* probe cleanup is best-effort */ }
+            }
+          } catch { eventUnregisterPresent = false; }
         }
       } catch { callbacksPresent = false; }
       try {
@@ -4818,10 +4913,18 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
         // `windowLabel` but no `label`) reads a label through one leg yet
         // leaves the other accessor broken (`getCurrentWebview()` throws)
         // — that is a partial install the repair path must restore via
-        // `mockWindows`, not a live windows install.
+        // `mockWindows`, not a live windows install. BOTH legs must also
+        // AGREE: `currentWindow.label`, `currentWebview.label`, and
+        // `currentWebview.windowLabel` all equal — a mismatch (window say
+        // `main`, webview say `tray-popover`) passes the per-field checks
+        // and the first-leg label read above, yet `getCurrentWebview()`
+        // would report the wrong window entirely. Mismatch reads as not
+        // present and forces the repair below.
         windowsPresent = typeof windowLabelField === 'string' && windowLabelField.length > 0
           && typeof webviewLabelField === 'string' && webviewLabelField.length > 0
-          && typeof webviewWindowLabelField === 'string' && webviewWindowLabelField.length > 0;
+          && typeof webviewWindowLabelField === 'string' && webviewWindowLabelField.length > 0
+          && windowLabelField === webviewLabelField
+          && webviewLabelField === webviewWindowLabelField;
       } catch { installedWindowLabel = null; windowsPresent = false; }
     }
   } catch { invokePresent = false; installedWindowLabel = null; windowsPresent = false; convertPresent = false; callbacksPresent = false; }
@@ -4836,24 +4939,93 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
     // shell present, both are already correct for this window's label,
     // so neither repair fires.
     const otherLabel = currentLabel === 'tray-popover' ? 'main' : 'tray-popover';
-    try {
-      if (!windowsPresent || (installedWindowLabel !== null && installedWindowLabel !== currentLabel)) {
-        mockWindows(currentLabel, otherLabel);
+    // A repair that cannot land even through its defineProperty fallback
+    // (getter-only/non-configurable field on a holder that also refuses
+    // redefinition) leaves the live install broken for that surface —
+    // escalate to the FULL reinstall below (which wholesale-replaces the
+    // window internals objects) instead of returning a knowingly broken
+    // live singleton. Successful cheap repairs still return here and the
+    // backend singleton (and its mutated state) survives.
+    let escalateToReinstall = false;
+    const readLiveInternals = (): Record<string, unknown> | null => {
+      try {
+        const live: unknown = (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+        return live && typeof live === 'object' ? live as Record<string, unknown> : null;
+      } catch { return null; }
+    };
+    const metadataLabelsOk = (): boolean => {
+      try {
+        const live = readLiveInternals();
+        const metadata = live?.metadata as { currentWindow?: { label?: unknown }; currentWebview?: { label?: unknown; windowLabel?: unknown } } | undefined;
+        return metadata?.currentWindow?.label === currentLabel
+          && metadata?.currentWebview?.label === currentLabel
+          && metadata?.currentWebview?.windowLabel === currentLabel;
+      } catch { return false; }
+    };
+    if (!windowsPresent || (installedWindowLabel !== null && installedWindowLabel !== currentLabel)) {
+      try { mockWindows(currentLabel, otherLabel); } catch { /* defineProperty fallback below */ }
+      if (!metadataLabelsOk()) {
+        // `mockWindows` assigns `metadata` onto the live internals holder:
+        // a getter-only field makes that assignment throw (or silently
+        // no-op), leaving the split/mismatched metadata in place. Swap
+        // the descriptor on the holder instead — never a reinstall yet.
+        try {
+          const live = readLiveInternals();
+          if (!live) throw new Error('live internals holder unavailable for metadata repair');
+          Object.defineProperty(live, 'metadata', {
+            value: {
+              currentWindow: { label: currentLabel },
+              currentWebview: { windowLabel: currentLabel, label: currentLabel },
+            },
+            writable: true, configurable: true, enumerable: true,
+          });
+        } catch { /* escalation decision below */ }
       }
-    } catch { /* repair is best-effort; the live IPC stays usable */ }
-    try {
-      if (!convertPresent) mockConvertFileSrc('macos');
-    } catch { /* repair is best-effort; the live IPC stays usable */ }
+      if (!metadataLabelsOk()) escalateToReinstall = true;
+    }
+    // Behavioral convert check, shared by the presence verdict and the
+    // post-repair verification (same probe path as detection).
+    const convertBehaviorOk = (): boolean => {
+      try {
+        const live = readLiveInternals();
+        const convertFn: unknown = live?.convertFileSrc;
+        if (typeof convertFn !== 'function') return false;
+        const probePath = '/mock-probe.jpg';
+        const converted: unknown = (convertFn as (path: string) => unknown)(probePath);
+        return typeof converted === 'string'
+          && converted !== probePath
+          && converted.includes(encodeURIComponent(probePath));
+      } catch { return false; }
+    };
+    if (!convertPresent) {
+      try { mockConvertFileSrc('macos'); } catch { /* defineProperty fallback below */ }
+      if (!convertBehaviorOk()) {
+        // Getter-only `convertFileSrc`: the assignment inside
+        // `mockConvertFileSrc` cannot land — redefine the field on the
+        // live holder with the same macos-form conversion the mock
+        // installs, then verify behaviorally before staying live.
+        try {
+          const live = readLiveInternals();
+          if (!live) throw new Error('live internals holder unavailable for convert repair');
+          Object.defineProperty(live, 'convertFileSrc', {
+            value: (filePath: string, protocol = 'asset') => `${protocol}://localhost/${encodeURIComponent(filePath)}`,
+            writable: true, configurable: true, enumerable: true,
+          });
+        } catch { /* escalation decision below */ }
+      }
+      if (!convertBehaviorOk()) escalateToReinstall = true;
+    }
     // Event-internals repair (same cheap-repair class): restore a deleted
     // `unregisterListener` on the EXISTING event-internals object (never
     // a reinstall — the backend singleton and its state survive). The
     // restored function unregisters by callback id through the live
     // internals, mirroring the api-mocks implementation. Assignment
-    // first; a getter-only field falls back to a wholesale defineProperty
-    // on that object, and a missing/throwing holder to a wholesale
-    // window-level defineProperty — none of these read a throwing getter
-    // into an escape.
-    if (!eventUnregisterPresent) {
+    // first, verified by read-back; a getter-only field falls back to a
+    // defineProperty on that object; a FROZEN holder (both assignment and
+    // holder-level redefinition refuse) or a missing/throwing holder
+    // escalates to a WHOLESALE window-level replace of the holder itself
+    // — none of these read a throwing getter into an escape.
+    if (!eventUnregisterPresent && !escalateToReinstall) {
       try {
         const unregisterListener = (_event: unknown, id: unknown): void => {
           try {
@@ -4863,6 +5035,13 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
             if (typeof unregisterCallback === 'function') (unregisterCallback as (cbId: unknown) => void)(id);
           } catch { /* already gone */ }
         };
+        const holderReadsBack = (holder: unknown): boolean => {
+          try {
+            return !!holder && typeof holder === 'object'
+              && (holder as { unregisterListener?: unknown }).unregisterListener === unregisterListener;
+          } catch { return false; }
+        };
+        let repaired = false;
         let holder: unknown;
         try {
           holder = (window as unknown as { __TAURI_EVENT_PLUGIN_INTERNALS__?: unknown }).__TAURI_EVENT_PLUGIN_INTERNALS__;
@@ -4871,18 +5050,33 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
           try {
             (holder as Record<string, unknown>).unregisterListener = unregisterListener;
           } catch {
-            Object.defineProperty(holder, 'unregisterListener', {
-              value: unregisterListener, writable: true, configurable: true, enumerable: true,
-            });
+            try {
+              Object.defineProperty(holder, 'unregisterListener', {
+                value: unregisterListener, writable: true, configurable: true, enumerable: true,
+              });
+            } catch { /* frozen holder: wholesale replace below */ }
           }
-        } else {
-          Object.defineProperty(window, '__TAURI_EVENT_PLUGIN_INTERNALS__', {
-            value: { unregisterListener }, writable: true, configurable: true, enumerable: true,
-          });
+          repaired = holderReadsBack(holder);
         }
+        if (!repaired) {
+          try {
+            Object.defineProperty(window, '__TAURI_EVENT_PLUGIN_INTERNALS__', {
+              value: { unregisterListener }, writable: true, configurable: true, enumerable: true,
+            });
+          } catch {
+            try {
+              (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener };
+            } catch { /* best effort: the live IPC stays usable */ }
+          }
+          try {
+            repaired = holderReadsBack((window as unknown as { __TAURI_EVENT_PLUGIN_INTERNALS__?: unknown }).__TAURI_EVENT_PLUGIN_INTERNALS__);
+          } catch { repaired = false; }
+        }
+        void repaired;
       } catch { /* repair is best-effort; the live IPC stays usable */ }
     }
-    return;
+    if (!escalateToReinstall) return;
+    // Escalated: fall through to the wholesale reinstall below.
   }
 
   const otherLabel = currentLabel === 'tray-popover' ? 'main' : 'tray-popover';
@@ -4907,6 +5101,22 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
       (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
     } catch { /* best effort: the assigns below may still work */ }
   }
+  // Same wholesale replace for the EVENT plugin internals: `mockWindows`/
+  // `mockIPC` READ `window.__TAURI_EVENT_PLUGIN_INTERNALS__` (and assign
+  // `unregisterListener` onto the holder) — a throwing window-level getter
+  // or a frozen holder would abort the reinstall exactly like the
+  // internals twin above. `defineProperty` swaps the descriptor without
+  // invoking any getter and drops any frozen holder for a fresh object,
+  // whose `unregisterListener` mockIPC then assigns normally.
+  try {
+    Object.defineProperty(window, '__TAURI_EVENT_PLUGIN_INTERNALS__', {
+      value: {}, writable: true, configurable: true, enumerable: true,
+    });
+  } catch {
+    try {
+      (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__ = {};
+    } catch { /* best effort: the assigns below may still work */ }
+  }
   mockWindows(currentLabel, otherLabel);
   mockConvertFileSrc('macos');
 
@@ -4918,12 +5128,18 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
   const safeConsoleError = (...args: unknown[]): void => {
     try { console.error(...args); } catch { /* logging never breaks dispatch */ }
   };
-  /** The label an event target names, in any spelling the JS API or a raw
-   *  invoke may use: a bare string, `{label}`, or `{windowLabel}`; null
-   *  when the target names no label (`{kind:'Any'}`, `{kind:'App'}`, …). */
+  /** The label an event target names, in any accepted spelling: the
+   *  tagged `{kind, label}` form (`label`, then `windowLabel` as a legacy
+   *  read fallback) or the seq form `["AnyLabel", "main"]` (second element
+   *  is the label); null when the target names no label (`{kind:'Any'}`,
+   *  `{kind:'App'}`, `["Any"]`, …). */
   const targetLabelOf = (target: unknown): string | null => {
     try {
       if (typeof target === 'string') return target;
+      if (Array.isArray(target)) {
+        const label: unknown = target[1];
+        return typeof label === 'string' ? label : null;
+      }
       if (target && typeof target === 'object') {
         const label: unknown = (target as { label?: unknown }).label;
         if (typeof label === 'string') return label;
@@ -4934,47 +5150,75 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
     return null;
   };
   /** An `Any` target (the JS API's default listener target, or no target
-   *  at all) matches every emit target. */
+   *  at all) matches every emit target. The seq spelling `["Any"]` counts
+   *  too. */
   const isAnyTarget = (target: unknown): boolean => {
     try {
       if (target === undefined || target === null) return true;
+      if (Array.isArray(target)) return target[0] === 'Any';
       if (typeof target === 'object') {
         return (target as { kind?: unknown }).kind === 'Any';
       }
     } catch { return false; }
     return false;
   };
-  /** Rust `EventTarget` shape validation for the raw plugin commands: the
-   *  real event plugin deserializes `target` as its `EventTarget` enum, so
-   *  a MISSING or null target (or any shape that enum cannot represent —
-   *  numbers, booleans, arrays, `{}`, an unknown `kind`, a labelled kind
-   *  without a string label) REJECTS instead of being silently treated as
-   *  `Any`. Accepted spellings mirror what the JS API and raw invokes may
-   *  send: a bare label string, `{kind:'Any'|'App'}`, a labelled kind
-   *  (`AnyLabel`/`Window`/`WebviewWindow` with a string `label`, `Webview`
-   *  with a string `id`/`label`), and the label-only `{label}` /
-   *  `{windowLabel}` forms `targetLabelOf` understands. Every read is
-   *  guarded: a throwing getter is simply an invalid target. */
+  /** Rust `EventTarget` serde parity for the raw plugin commands: the
+   *  real event plugin deserializes `target` as its `EventTarget` enum
+   *  (`#[serde(tag = "kind")]`), so ONLY the shapes that enum can
+   *  represent deserialize — everything else REJECTS instead of being
+   *  silently treated as `Any`:
+   *  - tagged unit variants `{kind:'Any'}` / `{kind:'App'}`;
+   *  - tagged labelled variants `{kind:'AnyLabel'|'Window'|'Webview'|
+   *    'WebviewWindow', label: <string>}` — the `label` field is
+   *    REQUIRED (a `Webview` spelled with `id` instead of `label` does
+   *    not deserialize);
+   *  - seq forms `["Any"]` / `["App"]` and `["AnyLabel"|"Window"|
+   *    "Webview"|"WebviewWindow", <string label>]`.
+   *  A bare label string, a label-only `{label}` / `{windowLabel}` object,
+   *  a missing/null/number/boolean target, `{}`, an unknown `kind`, or a
+   *  labelled kind without a string label all reject. (The JS API never
+   *  sends those spellings raw: it converts a string target to
+   *  `{kind:'AnyLabel', label}` itself.) Every read is guarded: a
+   *  throwing getter is simply an invalid target. */
   const isValidEventTarget = (target: unknown): boolean => {
     try {
-      if (typeof target === 'string') return true;
-      if (!target || typeof target !== 'object' || Array.isArray(target)) return false;
+      if (Array.isArray(target)) {
+        let seqKind: unknown;
+        let seqLabel: unknown;
+        try { seqKind = target[0]; } catch { return false; }
+        if (seqKind !== 'Any' && seqKind !== 'App'
+          && seqKind !== 'AnyLabel' && seqKind !== 'Window'
+          && seqKind !== 'Webview' && seqKind !== 'WebviewWindow') return false;
+        if (seqKind === 'Any' || seqKind === 'App') return target.length === 1;
+        if (target.length !== 2) return false;
+        try { seqLabel = target[1]; } catch { return false; }
+        return typeof seqLabel === 'string';
+      }
+      if (!target || typeof target !== 'object') return false;
       const record = target as Record<string, unknown>;
       let kind: unknown;
       try { kind = record.kind; } catch { return false; }
-      if (typeof kind === 'string') {
-        if (kind === 'Any' || kind === 'App') return true;
-        if (kind === 'AnyLabel' || kind === 'Window' || kind === 'WebviewWindow') {
-          try { return typeof record.label === 'string'; } catch { return false; }
-        }
-        if (kind === 'Webview') {
-          try { return typeof record.id === 'string' || typeof record.label === 'string'; } catch { return false; }
-        }
-        return false;
+      if (typeof kind !== 'string') return false;
+      if (kind === 'Any' || kind === 'App') return true;
+      if (kind === 'AnyLabel' || kind === 'Window' || kind === 'Webview' || kind === 'WebviewWindow') {
+        try { return typeof record.label === 'string'; } catch { return false; }
       }
-      if (kind !== undefined) return false;
-      try { return typeof record.label === 'string' || typeof record.windowLabel === 'string'; } catch { return false; }
+      return false;
     } catch { return false; }
+  };
+  /** Event-name validation for the raw plugin commands, mirroring the
+   *  Rust `EventName` deserializer exactly: every character must be
+   *  alphanumeric (Rust `char::is_alphanumeric`, approximated here with
+   *  the Unicode Alphabetic/Number categories) or one of `-`/`/`:`/`_`
+   *  (the empty name vacuously passes the Rust `all()` check). A
+   *  non-string name rejects as a type error; any other character
+   *  rejects with the Rust message instead of registering/emitting under
+   *  a name no real listener could use. */
+  const EVENT_NAME_PATTERN = /^[\p{Alphabetic}\p{N}\-/:_]*$/u;
+  const validateEventName = (commandLabel: string, event: unknown): string => {
+    if (typeof event !== 'string') throw new Error(`${commandLabel}: event name must be a string`);
+    if (!EVENT_NAME_PATTERN.test(event)) throw new Error(`${commandLabel}: Event name must include only alphanumeric characters, -, /, : and _.`);
+    return event;
   };
   /** Emit-target matching for `emit_to`: `Any` on either side matches;
    *  otherwise the named labels must be equal (kind spellings —
@@ -5023,9 +5267,11 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
     const args = (payload ?? {}) as Args;
     switch (cmd) {
       case 'plugin:event|listen': {
-        // The event name is a Rust String: a non-string name rejects instead
-        // of String()-coercing into a bogus subscription.
-        if (typeof args.event !== 'string') throw new Error('plugin:event|listen: event name must be a string');
+        // The event name is a Rust String with the JS API charset contract
+        // (alphanumeric + `-`/`/`:`/`_`): a non-string name rejects instead
+        // of String()-coercing into a bogus subscription, and any other
+        // character rejects instead of registering under an unusable name.
+        const eventName = validateEventName('plugin:event|listen', args.event);
         // The handler id is a Rust u32 callback id: strict integer
         // 0..2^32-1 with NO coercion (a numeric string/bool/null rejects).
         if (typeof args.handler !== 'number' || !Number.isInteger(args.handler)
@@ -5043,27 +5289,30 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
         let target: unknown;
         try { target = args.target; } catch { target = undefined; }
         if (!isValidEventTarget(target)) throw new Error('plugin:event|listen: target must be a valid EventTarget');
-        eventHandlers.set(args.event, [...(eventHandlers.get(args.event) ?? []), { id, target: safeClone(target) }]);
+        eventHandlers.set(eventName, [...(eventHandlers.get(eventName) ?? []), { id, target: safeClone(target) }]);
         return id;
       }
       case 'plugin:event|unlisten': {
-        if (typeof args.event !== 'string') throw new Error('plugin:event|unlisten: event name must be a string');
+        const event = validateEventName('plugin:event|unlisten', args.event);
         if (typeof args.eventId !== 'number' || !Number.isInteger(args.eventId)
           || args.eventId < 0 || args.eventId > 0xffff_ffff) {
           throw new Error('plugin:event|unlisten: eventId must be an unsigned 32-bit integer');
         }
-        const event = args.event;
         eventHandlers.set(event, (eventHandlers.get(event) ?? []).filter((listener) => listener.id !== args.eventId));
         return null;
       }
       case 'plugin:event|emit': {
-        if (typeof args.event !== 'string') throw new Error('plugin:event|emit: event name must be a string');
+        const emitEventName = validateEventName('plugin:event|emit', args.event);
+        // No-payload emit serializes to JSON `null` on the real wire: the
+        // delivered event payload is `null`, never `undefined`.
+        const rawEmitPayload: unknown = args.payload;
+        const emitPayload: unknown = rawEmitPayload === undefined ? null : rawEmitPayload;
         // Broadcast emit: every listener for the event receives it.
-        dispatch(args.event, args.payload);
+        dispatch(emitEventName, emitPayload);
         return null;
       }
       case 'plugin:event|emit_to': {
-        if (typeof args.event !== 'string') throw new Error('plugin:event|emit_to: event name must be a string');
+        const emitToEventName = validateEventName('plugin:event|emit_to', args.event);
         // Targeted emit: only listeners whose stored target matches
         // `args.target` receive it (see `targetsMatch`). The target is
         // REQUIRED and must be a valid EventTarget shape (see
@@ -5072,7 +5321,8 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
         let target: unknown;
         try { target = args.target; } catch { target = undefined; }
         if (!isValidEventTarget(target)) throw new Error('plugin:event|emit_to: target must be a valid EventTarget');
-        dispatch(args.event, args.payload, target);
+        const rawEmitToPayload: unknown = args.payload;
+        dispatch(emitToEventName, rawEmitToPayload === undefined ? null : rawEmitToPayload, target);
         return null;
       }
       default:

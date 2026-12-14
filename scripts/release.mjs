@@ -13,7 +13,7 @@
 // Every failure path exits nonzero: a failed release must never look successful.
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -93,7 +93,8 @@ function removeAllFlagOccurrences(flag) {
 const notes = peekValueFlag('--notes') ?? '';
 removeAllFlagOccurrences('--notes');
 
-// `--help`/`-h`/`--version` (before the `--` terminator, so a runner
+// `--help`/`-h`/`-V`/`--version` (including clustered shorts, before
+// the `--` terminator, so a runner
 // arg's help flag stays forwarded to Cargo) pass straight through to
 // the Tauri CLI and exit with its status — BEFORE any config/target
 // validation, the signing-key check, or the DepotDownloader bundle
@@ -103,9 +104,22 @@ removeAllFlagOccurrences('--notes');
 // `tauri build …args` shape the real build spawns at the bundle site.
 {
   const end = flagEndIndex();
-  const passthrough = args
-    .slice(0, end)
-    .some((a) => a === '--help' || a === '-h' || a === '--version');
+  // `-V` is the CLI's version short, and help/version may ride in a
+  // boolean-short cluster (`-vh`, `-dV`): scan each cluster past the
+  // known boolean shorts (`d`/`v`, mirroring `peekTargetFlag`) until
+  // `h`/`V` or a value-owning short (which stops the walk — `-th`
+  // means target `h`, not help).
+  /** @param {string} a @returns {boolean} */
+  const isHelpOrVersion = (a) => {
+    if (a === '--help' || a === '--version') return true;
+    if (!a.startsWith('-') || a.startsWith('--') || a.length === 1) return false;
+    for (const ch of a.slice(1)) {
+      if (ch === 'h' || ch === 'V') return true;
+      if (ch !== 'd' && ch !== 'v') return false;
+    }
+    return false;
+  };
+  const passthrough = args.slice(0, end).some((a) => isHelpOrVersion(a));
   if (passthrough) {
     const tauriCli = join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
     const helpBuild = spawnSync(process.execPath, [tauriCli, 'build', ...args], { cwd: root, stdio: 'inherit' });
@@ -1474,13 +1488,26 @@ const downloadBase = endpoint.includes('/releases/latest/download/')
 // the sidecar bundle and signed build.
 
 const archives = [];
+const preferredDirSuffix = isWindowsTarget ? 'nsis' : 'macos';
 for (const sub of ['macos', 'nsis', 'msi', 'appimage']) {
   const dir = join(bundleDir, sub);
   if (!existsSync(dir)) continue;
   for (const f of readdirSync(dir)) {
     if (f.endsWith('.sig')) {
       const sigPath = join(dir, f);
-      archives.push({ file: f.slice(0, -4), dir, sig: readFileSync(sigPath, 'utf8').trim(), sigMtime: statSync(sigPath).mtimeMs });
+      // A directory named `*.sig`, or an unreadable signature in a
+      // NON-preferred bundle dir, must not abort collection (and with
+      // it the release): skip it with a note. The preferred dir's
+      // signature is half the published artifact, so a failure there
+      // still surfaces instead of being silently skipped.
+      try {
+        const sigStat = statSync(sigPath);
+        if (!sigStat.isFile()) throw new Error(`not a regular file`);
+        archives.push({ file: f.slice(0, -4), dir, sig: readFileSync(sigPath, 'utf8').trim(), sigMtime: sigStat.mtimeMs });
+      } catch (/** @type {any} */ err) {
+        if (dir.endsWith(preferredDirSuffix)) throw err;
+        console.error(`[release] Skipping unreadable signature ${sigPath}: ${err?.message ?? String(err)}`);
+      }
     }
   }
 }
@@ -1497,7 +1524,6 @@ if (!archives.length) {
 // earlier build must be skipped in favour of the current one rather
 // than poisoning the pick (the freshness/version gates below then
 // re-verify the winner as a belt-and-braces check).
-const preferredDirSuffix = isWindowsTarget ? 'nsis' : 'macos';
 const archiveFileVersion = (/** @type {string} */ file) => basename(file).match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)/)?.[1];
 const pickCandidates = archives
   // An orphan .sig whose archive was deleted must not abort the release:
@@ -1575,10 +1601,18 @@ const manifest = {
   },
 };
 // Atomic manifest write: complete temp file in the same directory, then rename
-// over latest.json so a reader never sees a partial manifest.
+// over latest.json so a reader never sees a partial manifest. On any
+// failure the temp file is removed (best effort) and the error surfaces,
+// so a failed write never orphans `latest.json.tmp-<pid>` beside the
+// bundle.
 const out = join(bundleDir, 'latest.json');
 const tmpOut = `${out}.tmp-${process.pid}`;
-writeFileSync(tmpOut, JSON.stringify(manifest, null, 2) + '\n');
-renameSync(tmpOut, out);
+try {
+  writeFileSync(tmpOut, JSON.stringify(manifest, null, 2) + '\n');
+  renameSync(tmpOut, out);
+} catch (err) {
+  try { unlinkSync(tmpOut); } catch { /* best effort */ }
+  throw err;
+}
 console.log(`\n[release] ${uploadFile} and latest.json are in ${bundleDir} (signature is embedded in latest.json)`);
 console.log(`[release] Upload ${uploadFile} and latest.json to the GitHub release “v${version}”.`);

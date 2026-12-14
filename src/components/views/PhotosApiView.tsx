@@ -26,7 +26,7 @@ import { Badge, SectionTitle, SegmentedControl, Thumb, ToggleRow, ViewHeader, ca
 import { Dropdown } from '../Dropdown';
 import { ColorPicker, normalizeHex } from '../ColorPicker';
 import { isWindowsPlatform } from '../WindowControls';
-import { PhotoTransitionControls, albumsFeaturedOnlyAtSend, endPlaybackNext, isAlbumsFeaturedWritePending, persistedAlbumsFeaturedOnly, rememberAlbumsFeaturedOnly, storedAlbumsFeaturedOnly, tryBeginPlaybackNext, useAlbumsFeaturedWritePending, usePlaybackNextPending } from '../SourceDetails';
+import { PhotoTransitionControls, albumsFeaturedOnlyAtSend, capturedDrawnItemId, drawnRoutingSnapshotForMonitor, endPlaybackNext, isAlbumsFeaturedWritePending, persistedAlbumsFeaturedOnly, rememberAlbumsFeaturedOnly, storedAlbumsFeaturedOnly, tryBeginPlaybackNext, useAlbumsFeaturedWritePending, usePlaybackNextPending, type DrawnRoutingSnapshot } from '../SourceDetails';
 import { bumpSavingCount, isBackupImporting } from '../settingsBusy';
 import { canonicalMonitorWallpaperType, isSpanEligibleMonitor, spanSourceMonitor } from './MonitorsView';
 import { drawnPlaybackFor } from '../PlaybackBar';
@@ -401,8 +401,28 @@ export const PhotosApiView: React.FC = () => {
   // way pending-disabled ones do, so the settle watch and the away
   // listeners must treat a refill as pending too — otherwise a refill-only
   // disable strands focus on <body> and is never restored.
+  // Shared playback-Next claim, keyed by the DRAWN monitor (PlaybackBar
+  // parity via drawnPlaybackFor): a Next in flight from the bar/drawer/menu
+  // for the display this view actually draws disables Next/Show-next here,
+  // and this view's Next takes the same claim so no surface double-advances.
+  // Declared here (before the settle watch) so a shared-Next disable drops
+  // focus the same way a local pending disable does: settlePending below
+  // includes it, so the stranded focus is handed back when the shared claim
+  // releases (item landed / failsafe), not while the button stays disabled.
+  const drawnNextMonitorId = ((): string | null => {
+    let activeId: string | null = null;
+    try {
+      activeId = (Array.isArray(monitors)
+        ? monitors.find((monitor) => monitor.monitorId === selectedMonitorId) ?? monitors[0]
+        : undefined)?.monitorId ?? null;
+    } catch { activeId = null; }
+    if (!activeId) return null;
+    try { return drawnPlaybackFor(useAppStore.getState(), activeId).monitor?.monitorId ?? activeId; }
+    catch { return activeId; }
+  })();
+  const sharedNextPending = usePlaybackNextPending(drawnNextMonitorId);
   const isRefilling = !!photoStatus?.isRefilling;
-  const settlePending = photoActionPending || isRefilling;
+  const settlePending = photoActionPending || isRefilling || sharedNextPending;
   const settlePendingRef = useRef(settlePending);
   settlePendingRef.current = settlePending;
   // Clear the New-photos dropdown's settle key on a close/cancel that
@@ -708,16 +728,6 @@ export const PhotosApiView: React.FC = () => {
   const storageLoading = settings === null || photoStatus === null;
   const activeMonitor = monitors.find((monitor) => monitor.monitorId === selectedMonitorId) ?? monitors[0];
   const activeMonitorId = activeMonitor?.monitorId;
-  // Shared playback-Next claim, keyed by the DRAWN monitor (PlaybackBar
-  // parity via drawnPlaybackFor): a Next in flight from the bar/drawer/menu
-  // for the display this view actually draws disables Next/Show-next here,
-  // and this view's Next takes the same claim so no surface double-advances.
-  const drawnNextMonitorId = ((): string | null => {
-    if (!activeMonitorId) return null;
-    try { return drawnPlaybackFor(useAppStore.getState(), activeMonitorId).monitor?.monitorId ?? activeMonitorId; }
-    catch { return activeMonitorId; }
-  })();
-  const sharedNextPending = usePlaybackNextPending(drawnNextMonitorId);
   // Own-entry reads only: a monitor id like '__proto__'/'constructor'/
   // 'toString' must not resolve through Object.prototype to a non-photo
   // inherited member.
@@ -934,19 +944,70 @@ export const PhotosApiView: React.FC = () => {
   // tryBeginPlaybackNext), keyed by the DRAWN monitor at click time like
   // PlaybackBar: a claim already held for the drawn display refuses the
   // click instead of double-advancing with another surface's Next. The
-  // claim releases when the rotate action settles (runPhotoAction toasts
-  // failures), with an 8s failsafe so a hung rotate cannot wedge it.
+  // claim is HELD until the drawn item's identity actually changes (the
+  // store subscription below, PlaybackBar's snapshot clearance), NOT until
+  // the rotate invoke settles — a fast ack would re-enable Next before the
+  // next photo lands and invite a double-advance. An 8s failsafe releases
+  // it so a hung rotate (or a rotate that never changes the item) cannot
+  // wedge it for the session.
+  type SharedNextClaim = { monitorId: string; token: number; snap: DrawnRoutingSnapshot; timer: number | null };
+  const sharedNextClaimsRef = useRef(new Map<string, SharedNextClaim>());
+  const releaseSharedNextClaim = (claimMonitorId: string, token?: number) => {
+    const held = sharedNextClaimsRef.current.get(claimMonitorId);
+    if (!held) return;
+    if (token !== undefined && held.token !== token) return;
+    sharedNextClaimsRef.current.delete(claimMonitorId);
+    if (held.timer) window.clearTimeout(held.timer);
+    endPlaybackNext(claimMonitorId, held.token);
+  };
+  useEffect(() => useAppStore.subscribe((state) => {
+    for (const claim of [...sharedNextClaimsRef.current.values()]) {
+      try {
+        if (!Array.isArray(state.monitors)) continue;
+        const drawnId = claim.snap.drawnMonitorId;
+        if (drawnId) {
+          let drawnPresent = false;
+          try { drawnPresent = state.monitors.some((x) => { try { return !!x && x.monitorId === drawnId; } catch { return false; } }); }
+          catch { continue; }
+          // Conclusively gone = disconnected (PlaybackBar parity): release
+          // now instead of stranding the claim until the failsafe.
+          if (!drawnPresent) { releaseSharedNextClaim(claim.monitorId, claim.token); continue; }
+        }
+        // Captured-routing identity only: the drawn entry captured at click
+        // time, never recomputed routing — a flip cannot falsely clear.
+        if (capturedDrawnItemId(state, claim.snap) !== claim.snap.itemId) {
+          releaseSharedNextClaim(claim.monitorId, claim.token);
+        }
+      } catch { /* unreadable state: keep the claim held until a readable one / failsafe */ }
+    }
+  }), []);
+  useEffect(() => () => {
+    for (const claim of [...sharedNextClaimsRef.current.values()]) {
+      if (claim.timer) window.clearTimeout(claim.timer);
+      endPlaybackNext(claim.monitorId, claim.token);
+    }
+    sharedNextClaimsRef.current.clear();
+  }, []);
+  const clearSharedNextCallerSettleKey = () => {
+    if (settleFocusKeyRef.current === 'next-photo' || settleFocusKeyRef.current === 'show-next-photo') {
+      settleFocusKeyRef.current = null;
+    }
+  };
   const runSharedNextPhoto = (clickedMonitorId: string | undefined) => {
-    if (!clickedMonitorId) return;
-    let claimMonitorId = clickedMonitorId;
+    if (!clickedMonitorId) { clearSharedNextCallerSettleKey(); return; }
+    let routingSnap: DrawnRoutingSnapshot;
     try {
-      claimMonitorId = drawnPlaybackFor(useAppStore.getState(), clickedMonitorId).monitor?.monitorId ?? clickedMonitorId;
-    } catch { claimMonitorId = clickedMonitorId; }
+      routingSnap = drawnRoutingSnapshotForMonitor(useAppStore.getState(), clickedMonitorId);
+    } catch {
+      routingSnap = { drawnMonitorId: clickedMonitorId, drawsSpan: false, routingEpoch: `${clickedMonitorId}:?`, itemId: null };
+    }
+    const claimMonitorId = routingSnap.drawnMonitorId ?? clickedMonitorId;
     const claim = tryBeginPlaybackNext(claimMonitorId);
-    if (claim === null) return;
-    const failsafe = window.setTimeout(() => endPlaybackNext(claimMonitorId, claim), 8000);
-    void runPhotoAction(() => rotateNextPhoto(clickedMonitorId))
-      .finally(() => { window.clearTimeout(failsafe); endPlaybackNext(claimMonitorId, claim); });
+    if (claim === null) { clearSharedNextCallerSettleKey(); return; }
+    const held: SharedNextClaim = { monitorId: claimMonitorId, token: claim, snap: routingSnap, timer: null };
+    sharedNextClaimsRef.current.set(claimMonitorId, held);
+    held.timer = window.setTimeout(() => releaseSharedNextClaim(claimMonitorId, claim), 8000);
+    void runPhotoAction(() => rotateNextPhoto(clickedMonitorId));
   };
 
   // Settings writes go through the same backup-import gate as SettingsView:
@@ -1115,7 +1176,7 @@ export const PhotosApiView: React.FC = () => {
   };
 
   const useHere = () => {
-    if (!activeMonitorId) return;
+    if (!activeMonitorId) { clearSettleFocusKey('use-photos'); return; }
     const monitorId = activeMonitorId;
     const displayName = activeMonitor?.name ?? 'this display';
     void (async () => {
@@ -1462,13 +1523,25 @@ export const PhotosApiView: React.FC = () => {
                 void runPhotoAction(() => setPhotoFilter('albums', next))
                   .then((ok) => {
                     albumsFeaturedOnlyFlightRef.current = Math.max(0, albumsFeaturedOnlyFlightRef.current - 1);
-                    if (!ok) { setAlbumsFeaturedOnly(previous); return; }
                     const landedStatus = useAppStore.getState().photoStatus;
                     const landedValue = landedStatus && landedStatus !== statusAtSend
                       ? persistedAlbumsFeaturedOnly(landedStatus)
                         ?? (landedStatus.filterMode === 'albums' ? landedStatus.featuredOnly : null)
                         ?? storedAlbumsFeaturedOnly()
                       : null;
+                    if (!ok) {
+                      // Mirror the success path: a status that landed DURING
+                      // this flight with a differing preference wins over
+                      // both this send and the rollback — adopt the landed
+                      // value instead of snapping back to `previous` over it.
+                      if (landedValue !== null) {
+                        rememberAlbumsFeaturedOnly(landedValue);
+                        setAlbumsFeaturedOnly(landedValue);
+                      } else {
+                        setAlbumsFeaturedOnly(previous);
+                      }
+                      return;
+                    }
                     if (landedValue !== null && landedValue !== next) {
                       // Landed during flight with a different preference:
                       // adopt the landed value locally (and in the mirror)
@@ -1728,6 +1801,7 @@ export const PhotosApiView: React.FC = () => {
                   onClick={() => {
                     settleFocusKeyRef.current = `favorite-apply:${photo.id}`;
                     if (activeMonitorId) void runPhotoAction(() => applyFavoritePhoto(activeMonitorId, photo.id));
+                    else clearSettleFocusKey(`favorite-apply:${photo.id}`);
                   }}>
                   {currentPhoto?.id === photo.id ? 'Current' : 'Apply'}
                 </button>

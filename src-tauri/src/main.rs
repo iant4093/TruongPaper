@@ -56,6 +56,21 @@ fn split_directives(raw: &str) -> Vec<&str> {
             continue;
         }
         if escaped {
+            // Depth-zero `\,` is a directive separator, not escaped
+            // content: outside every bracket/fields frame the backslash
+            // has no structural meaning to escape (the caller splits on
+            // it like a bare comma), while inside a fields/class frame
+            // `\,` is regex content that must stay part of this
+            // directive. The backslash itself is dropped with the comma
+            // (the returned slices stay contiguous `&str`s).
+            if ch == ',' && stack.is_empty() {
+                let backslash_at = i.wrapping_sub(1);
+                parts.push(&raw[start..backslash_at]);
+                start = i + ch.len_utf8();
+                prev_significant = Some(',');
+                escaped = false;
+                continue;
+            }
             // Backslash-escaped char outside a quote (e.g. `\{`/`\}` in a
             // regex value): content, never structure. It must not update
             // `prev_significant` either: the escaped char is not the last
@@ -1414,24 +1429,148 @@ fn consume_escape_body(chars: &[char], i: &mut usize, out: &mut String) -> Optio
     Some(())
 }
 
+/// One repeat copy of `atom` with every named-group opening
+/// (`(?P<name>` / `(?<name>`) rewritten to a non-capturing `(?:`: a
+/// quantified named group (`(?P<x>a){3}`) expanded textually would
+/// otherwise redefine `x` on every copy after the first (which the
+/// regex crate rejects). The first copy keeps its name verbatim;
+/// repeats are match-identical without the capture. Character-class
+/// content and escaped chars are never treated as group openings.
+fn noncapturing_named_copy(atom: &str) -> String {
+    let mut out = String::with_capacity(atom.len());
+    let mut i = 0usize;
+    // Per-depth class stages (0 = just opened, 1 = after leading `^`,
+    // 2 = content), mirroring the directive scanners: `]` at stage < 2
+    // is literal, and a nested `[` pushes a fresh stage.
+    let mut class_stages: Vec<u8> = Vec::new();
+    while i < atom.len() {
+        let ch = atom[i..].chars().next().unwrap();
+        if ch == '\\' {
+            out.push(ch);
+            i += ch.len_utf8();
+            if i < atom.len() {
+                let escaped = atom[i..].chars().next().unwrap();
+                out.push(escaped);
+                i += escaped.len_utf8();
+            }
+            if let Some(stage) = class_stages.last_mut() {
+                *stage = 2;
+            }
+            continue;
+        }
+        if !class_stages.is_empty() {
+            // In a class: only stage bookkeeping, never a group opening.
+            let stage = *class_stages.last().unwrap();
+            match ch {
+                ']' if stage < 2 => *class_stages.last_mut().unwrap() = 2,
+                ']' => {
+                    class_stages.pop();
+                }
+                '^' if stage == 0 => *class_stages.last_mut().unwrap() = 1,
+                '[' => {
+                    *class_stages.last_mut().unwrap() = 2;
+                    class_stages.push(0);
+                }
+                _ => *class_stages.last_mut().unwrap() = 2,
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if ch == '[' {
+            class_stages.push(0);
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let named_open = if atom[i..].starts_with("(?P<") {
+            Some(i + 4)
+        } else if atom[i..].starts_with("(?<")
+            && !matches!(atom[i + 3..].chars().next(), Some('=') | Some('!'))
+        {
+            Some(i + 3)
+        } else {
+            None
+        };
+        if let Some(name_start) = named_open {
+            if let Some(end) = atom[name_start..].find('>') {
+                out.push_str("(?:");
+                i = name_start + end + 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// The verbose (`x`) state a group opened at `chars[paren_next..]`
+/// (just past its `(`) carries, plus whether it is a bare flag
+/// directive (`(?x)`) whose flags must propagate to the enclosing
+/// group on close. A scoped group's (`(?x:...)`) flags end at its
+/// close; a directive's apply to the rest of the enclosing group.
+/// Named groups and non-flag groups inherit the enclosing state.
+fn group_verbose_state(chars: &[char], paren_next: usize, enclosing: bool) -> (bool, bool) {
+    if chars.get(paren_next) != Some(&'?') {
+        return (enclosing, false);
+    }
+    let mut j = paren_next + 1;
+    // Named groups: `(?P<name>` / `(?<name>` carry no flags.
+    if chars.get(j) == Some(&'P') && chars.get(j + 1) == Some(&'<') {
+        return (enclosing, false);
+    }
+    if chars.get(j) == Some(&'<') {
+        return (enclosing, false);
+    }
+    let mut verbose = enclosing;
+    let mut negated = false;
+    let mut saw_flag = false;
+    while j < chars.len() {
+        match chars[j] {
+            '-' if !negated => {
+                negated = true;
+                saw_flag = true;
+            }
+            ':' => return (verbose, false),
+            ')' => return (verbose, saw_flag),
+            c if c.is_ascii_alphabetic() => {
+                if c == 'x' {
+                    verbose = !negated;
+                }
+                saw_flag = true;
+            }
+            _ => return (enclosing, false),
+        }
+        j += 1;
+    }
+    (enclosing, false)
+}
+
 /// Rewrites one field regex value into a form upstream's field tokenizer
 /// accepts without changing what it matches: `,`/`}`/`=` literals become
 /// hex escapes (`\x2c`/`\x7d`/`\x3d`, also inside character classes and
 /// quoted spans), a literal `{` likewise, and a quantifier `{n[,m]}`
 /// (whose closing brace / inner comma would end the field upstream) is
-/// expanded over its preceding atom (`a{2,3}` -> `aa(?:a(?:a)?)?`).
+/// expanded over its preceding atom (`a{2,3}` -> `(?:aa(?:a)?)`) wrapped
+/// in a non-capturing group so a stacked quantifier still applies to the
+/// whole expansion.
 /// Returns `None` when the value uses a form this rewrite cannot expand
 /// confidently — the caller then falls back to the upstream parse.
 fn rewrite_field_value(value: &str) -> Option<String> {
     struct Frame {
         atoms: Vec<usize>,
         group_start: usize,
+        verbose: bool,
+        flag_directive: bool,
     }
     let chars: Vec<char> = value.chars().collect();
     let mut out = String::with_capacity(value.len() + 16);
     let mut frames: Vec<Frame> = vec![Frame {
         atoms: Vec::new(),
         group_start: 0,
+        verbose: false,
+        flag_directive: false,
     }];
     let mut i = 0usize;
     while i < chars.len() {
@@ -1538,9 +1677,13 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                 let group_start = out.len();
                 out.push('(');
                 i += 1;
+                let enclosing_verbose = frames.last().map(|f| f.verbose).unwrap_or(false);
+                let (verbose, flag_directive) = group_verbose_state(&chars, i, enclosing_verbose);
                 frames.push(Frame {
                     atoms: Vec::new(),
                     group_start,
+                    verbose,
+                    flag_directive,
                 });
             }
             ')' => {
@@ -1550,6 +1693,13 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                 out.push(')');
                 i += 1;
                 let frame = frames.pop()?;
+                if frame.flag_directive {
+                    // A bare `(?x)`/`(?-x)` directive applies to the rest
+                    // of the enclosing group, not just its own frame.
+                    if let Some(parent) = frames.last_mut() {
+                        parent.verbose = frame.verbose;
+                    }
+                }
                 frames.last_mut()?.atoms.push(frame.group_start);
             }
             '|' => {
@@ -1558,6 +1708,42 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                 frames.last_mut()?.atoms.clear();
             }
             '{' => {
+                // `\b{start}` / `\b{end}` / `\b{start-half}` /
+                // `\b{end-half}` are the regex crate's Unicode word-
+                // boundary *assertion* syntax, not a literal `{`: the
+                // preceding atom is exactly the `\b` escape, so preserve
+                // the whole assertion verbatim (literalizing it to
+                // `\x7bstart\x7d` would match the literal text instead).
+                // The `\b` atom was already registered by the escape arm;
+                // the assertion extends that same atom.
+                let boundary_assertion = frames
+                    .last()
+                    .and_then(|f| f.atoms.last())
+                    .is_some_and(|start| out.get(*start..) == Some("\\b"))
+                    && {
+                        let mut j = i + 1;
+                        while j < chars.len() && chars[j] != '}' {
+                            j += 1;
+                        }
+                        j < chars.len()
+                            && matches!(
+                                chars[i + 1..j].iter().collect::<String>().as_str(),
+                                "start" | "end" | "start-half" | "end-half"
+                            )
+                    };
+                if boundary_assertion {
+                    let mut j = i + 1;
+                    while j < chars.len() && chars[j] != '}' {
+                        j += 1;
+                    }
+                    out.push('{');
+                    for ch in &chars[i + 1..j] {
+                        out.push(*ch);
+                    }
+                    out.push('}');
+                    i = j + 1;
+                    continue;
+                }
                 // Try a quantifier `{n}` / `{n,}` / `{n,m}` (+ lazy suffix),
                 // allowing padding spaces (`{2, 3}`, `{ 2 , 3 }`): the
                 // directive normalization preserves value-internal padding
@@ -1648,17 +1834,23 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                         let Some(expansion_len) = expansion_len else {
                             return None;
                         };
-                        // A bare digit atom expands to a bare digit run
-                        // (`1{3}` -> `111`): upstream would read that
-                        // pure-digit field value as a `u64` literal match
-                        // instead of the regex it is, so wrap the whole
-                        // expansion in a non-capturing group (`(?:111)`)
-                        // to keep it a regex. The wrapper's 5 bytes are
-                        // charged against the cap above.
-                        let wrap_digit_atom =
-                            atom.len() == 1 && atom.as_bytes()[0].is_ascii_digit();
-                        let expansion_len =
-                            expansion_len.checked_add(if wrap_digit_atom { 5 } else { 0 });
+                        // The whole expansion is wrapped in a
+                        // non-capturing group (`(?:...)`) and kept as the
+                        // frame's new atom. The wrapper does three jobs:
+                        // (1) a bare digit atom (`1{3}`) stays a regex
+                        // (`(?:111)`) instead of being re-read upstream as
+                        // a `u64` literal; (2) a bare bool/float-shaped
+                        // expansion (`true`/`false`/`inf`/`-inf`/`NaN`
+                        // from e.g. `(true){1}`) likewise stays a regex
+                        // instead of being reclassified as a bool/f64
+                        // literal field value; (3) a *stacked* quantifier
+                        // (`a{2}{3}`, `a{2}*`) applies to the whole
+                        // expansion as one atom instead of only its last
+                        // copy. The wrapper's 5 bytes are charged against
+                        // the cap above (named-group repeat copies below
+                        // only ever shrink the atom, so the estimate
+                        // stays an upper bound).
+                        let expansion_len = expansion_len.checked_add(5);
                         let Some(expansion_len) = expansion_len else {
                             return None;
                         };
@@ -1669,16 +1861,32 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                             return None;
                         }
                         out.truncate(atom_start);
+                        // Copy `index` (0-based) of the repeated atom: the
+                        // first copy verbatim, later copies with named
+                        // groups de-captured (see
+                        // `noncapturing_named_copy`).
+                        let repeat_copy = |index: usize| -> String {
+                            if index == 0 {
+                                atom.clone()
+                            } else {
+                                noncapturing_named_copy(&atom)
+                            }
+                        };
                         let mut expansion = String::new();
                         match max {
                             Some(m) => {
-                                for _ in 0..min {
-                                    expansion.push_str(&atom);
+                                for copy in 0..min {
+                                    expansion.push_str(&repeat_copy(copy as usize));
                                 }
                                 let extra = m - min;
                                 let mut tail = String::new();
-                                for _ in 0..extra {
-                                    tail = format!("(?:{}{})?", atom, tail);
+                                // Build inside-out so the textual copy
+                                // order (and thus which copy is first)
+                                // is preserved: the outermost wrap holds
+                                // the first tail copy.
+                                for idx in (0..extra).rev() {
+                                    let copy = repeat_copy((min + idx) as usize);
+                                    tail = format!("(?:{}{})?", copy, tail);
                                     if tail.len() > MAX_REWRITTEN_FIELD_BYTES {
                                         return None;
                                     }
@@ -1686,23 +1894,22 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                                 expansion.push_str(&tail);
                             }
                             None => {
-                                for _ in 0..min {
-                                    expansion.push_str(&atom);
+                                for copy in 0..min {
+                                    expansion.push_str(&repeat_copy(copy as usize));
                                 }
-                                expansion.push_str(&format!("(?:{})*", atom));
+                                expansion.push_str(&format!("(?:{})*", repeat_copy(min as usize)));
                             }
                         }
-                        if wrap_digit_atom {
-                            out.push_str("(?:");
-                            out.push_str(&expansion);
-                            out.push(')');
-                        } else {
-                            out.push_str(&expansion);
-                        }
+                        out.push_str("(?:");
+                        out.push_str(&expansion);
+                        out.push(')');
                         if out.len() > MAX_REWRITTEN_FIELD_BYTES {
                             return None;
                         }
-                        frames.last_mut()?.atoms.clear();
+                        // Keep the wrapped expansion as the current atom
+                        // (do not clear): a stacked quantifier expands
+                        // over the whole expansion next.
+                        frames.last_mut()?.atoms.push(atom_start);
                         i = k;
                     }
                     None => {
@@ -1732,6 +1939,20 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                 frames.last_mut()?.atoms.push(start);
             }
             _ => {
+                // Verbose (`(?x)`) whitespace is ignored by the regex
+                // engine: it is not an atom, so a following quantifier
+                // expands over the previous real atom (`a {2}` in x-mode
+                // is `aa`, not two spaces). The char stays in `out`
+                // (a newline there still terminates a `#` comment for
+                // the engine, and the engine ignores the whitespace
+                // wherever it lands inside a repeated atom copy) but
+                // registers no atom. Escaped whitespace and class
+                // whitespace never reach this arm.
+                if c.is_whitespace() && frames.last().is_some_and(|f| f.verbose) {
+                    out.push(c);
+                    i += 1;
+                    continue;
+                }
                 let start = out.len();
                 out.push(c);
                 i += 1;
@@ -2518,7 +2739,10 @@ mod tests {
         // directive still parses as ONE directive with its level intact.
         let filter = build_env_filter("t[{msg=a{2,3}}]=info, valid=debug", "dflt=info");
         let text = filter.to_string();
-        assert!(text.contains("t[{msg=aa"), "quantifier expanded: {text}");
+        assert!(
+            text.contains("t[{msg=(?:aa"),
+            "quantifier expanded (wrapped as one atom): {text}"
+        );
         assert!(text.contains("]=info"), "{text}");
         assert!(text.contains("valid=debug"), "sibling survives: {text}");
         assert!(!text.contains("dflt"), "not the fallback: {text}");
@@ -2623,9 +2847,9 @@ mod tests {
         assert_eq!(rw(r"\x41"), r"\x41");
         // A quantifier expands over the WHOLE escape atom, not its
         // last digit/hex letter.
-        assert_eq!(rw(r"\u0041{2}"), r"\u0041\u0041");
-        assert_eq!(rw(r"\x{41}{2}"), r"\u0041\u0041");
-        assert_eq!(rw(r"\U00000041{2}"), r"\U00000041\U00000041");
+        assert_eq!(rw(r"\u0041{2}"), r"(?:\u0041\u0041)");
+        assert_eq!(rw(r"\x{41}{2}"), r"(?:\u0041\u0041)");
+        assert_eq!(rw(r"\U00000041{2}"), r"(?:\U00000041\U00000041)");
         // Same inside character classes.
         assert_eq!(rw(r"[\x{41}]"), r"[\u0041]");
         assert_eq!(rw(r"[\u0041]"), r"[\u0041]");
@@ -2698,13 +2922,57 @@ mod tests {
         assert_eq!(rw("1{2,3}"), "(?:11(?:1)?)");
         assert_eq!(rw("1{2,}"), "(?:11(?:1)*)");
         assert_eq!(rw("12{2}"), "1(?:22)");
-        // Non-digit atoms expand unwrapped as before.
-        assert_eq!(rw("a{3}"), "aaa");
+        // Every expansion is one non-capturing atom (stacked-quantifier
+        // and bool/float-literal safety), digit or not.
+        assert_eq!(rw("a{3}"), "(?:aaa)");
+        assert_eq!(rw("(true){1}"), "(?:(true))");
         // A nested class whose first char is `]` keeps that `]` as
         // literal class content; the class still closes at the matching
         // outer `]`, and separators inside stay hex-escaped.
         assert_eq!(rw(r"[[],]]"), r"[[]\x2c]]");
         assert_eq!(rw(r"[^],]"), r"[^]\x2c]");
+    }
+
+    #[test]
+    fn depth_zero_escaped_comma_splits_and_boundary_assertions_survive() {
+        // `\,` at bracket depth zero separates directives (the escape
+        // is consumed with the comma); inside a fields frame it is
+        // regex content and the directive stays whole.
+        assert_eq!(
+            split_directives(r"a=debug\,b=info, c=warn"),
+            vec!["a=debug", "b=info", " c=warn"]
+        );
+        assert_eq!(
+            split_directives(r"t[{msg=a\,b}]=info, valid=debug"),
+            vec![r"t[{msg=a\,b}]=info", " valid=debug"]
+        );
+        // regex-crate `\b{start}`-family assertions are preserved
+        // verbatim, not literalized to `\x7bstart\x7d`.
+        let rw = |v: &str| rewrite_field_value(v).unwrap();
+        assert_eq!(rw(r"\b{start}a{2}"), r"\b{start}(?:aa)");
+        assert_eq!(rw(r"\b{end-half}x"), r"\b{end-half}x");
+        assert_eq!(rw(r"a\b{end}"), r"a\b{end}");
+    }
+
+    #[test]
+    fn quantified_named_groups_and_stacked_quantifiers_expand_safely() {
+        let rw = |v: &str| rewrite_field_value(v).unwrap();
+        // Repeats past the first de-capture the named group.
+        assert_eq!(rw(r"(?P<x>a){2}"), r"(?:(?P<x>a)(?:a))");
+        assert_eq!(rw(r"(?<x>a){2,3}"), r"(?:(?<x>a)(?:a)(?:(?:a))?)");
+        // A stacked quantifier expands over the whole previous
+        // expansion (kept as one wrapped atom).
+        assert_eq!(rw("a{2}{2}"), "(?:(?:aa)(?:aa))");
+        assert_eq!(rw("a{2}*"), "(?:aa)*");
+        // Verbose-mode whitespace is not an atom: the quantifier
+        // expands over `a` (the space stays in the output for the
+        // engine to ignore, trailing the repeated copies), scoped and
+        // directive forms alike.
+        assert_eq!(rw(r"(?x)a {2}"), r"(?x)(?:a a )");
+        assert_eq!(rw(r"(?x:a {2})"), r"(?x:(?:a a ))");
+        assert_eq!(rw(r"(?-x:(?x)a {2})"), r"(?-x:(?x)(?:a a ))");
+        // Outside x-mode a space IS the quantified atom.
+        assert_eq!(rw("a {2}"), "a(?:  )");
     }
 
     #[test]

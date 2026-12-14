@@ -2024,7 +2024,15 @@ impl WallpaperHost {
     }
 
     pub fn set_live_renderer_attached(&self, attached: bool) {
-        self.live_renderer.store(attached, Ordering::Release);
+        // Bump the epoch on an actual flip (not a redundant store of the
+        // same value, which the per-rebuild caller issues routinely): the
+        // webview bridge's stale-removal recheck keys on the epoch, so a
+        // detach landing between its snapshot and its `WINDOWS`-lock
+        // recheck must invalidate that decision, and its changed-gate must
+        // reopen to rejudge kept outgoing windows against the detach.
+        if self.live_renderer.swap(attached, Ordering::AcqRel) != attached {
+            self.bump();
+        }
     }
 
     /// Asks the render thread to rebuild on the adapter the GPU setting now picks.
@@ -3457,9 +3465,15 @@ impl WallpaperHost {
         // refresh there): their `written` is materialized onto the target (or
         // installed by the pending photo's landing) with no guard, so the
         // fit/transition globals must refresh there too, or the pending photo
-        // lands at the previous defaults. A superseded entry whose `written`
-        // no longer matches a live source entry is not treated as a pending
-        // photo here either (as above): the live entry's own fields stand.
+        // lands at the previous defaults. A still-pending entry whose
+        // `written` was superseded by a newer routed write (the live source
+        // now shows that write) refreshes here too: only this entry's own
+        // snapshot fit fields and paired uniforms move — the live source
+        // entry and the newer write's snapshot stay untouched, so nothing
+        // newer is clobbered — while its landing snapshot is materialized
+        // onto the target with no match guard when its own landing drains
+        // it. (The live-entry classification above keeps its match guard:
+        // a superseded photo must not reclassify the live scene entry.)
         // `previous` snapshots that are themselves photo snapshots by their
         // source fields (Photo API source or a playlist photo draw) carry the
         // same globals; a restore must not revert them.
@@ -3482,19 +3496,37 @@ impl WallpaperHost {
         // loop's guards see half-moved snapshots. Every link of a chain is
         // itself a refreshee above (its own `previous` is in the set), so
         // this one pass pairs the whole cascade transitively.
-        let paired_predecessor_written: std::collections::HashSet<(String, String)> = {
+        //
+        // Still-pending photo entries qualify here even when their
+        // `written` no longer matches the live source (superseded by a
+        // newer routed write): the loop below refreshes their
+        // `written`/`previous` regardless (their landing snapshot is
+        // materialized onto the target with no match guard), so the
+        // pairing sets must include them or their chain links strand at
+        // the old fit. The successor direction is collected too: a
+        // same-source entry whose `previous` matches a refreshed
+        // pending-photo `written` *before* the move is the newer routed
+        // write built on it — its `previous` must move with the `written`
+        // or the cascade guard misses when its restore exposes the
+        // pending photo. Only that entry's `previous` fit fields move;
+        // its own `written` (the newer write standing on the source) is
+        // untouched.
+        let (paired_predecessor_written, successor_previous): (
+            std::collections::HashSet<(String, String)>,
+            std::collections::HashSet<(String, String)>,
+        ) = {
             let mut refreshed_previous: Vec<((String, String), SpanSourceSnapshot)> = Vec::new();
+            let mut refreshed_written: Vec<((String, String), SpanSourceSnapshot)> = Vec::new();
             for (key, entry) in stash.iter() {
                 let written_is_pending_photo = entry.written.source == WallpaperSource::PhotoApi
                     || (matches!(entry.written.source, WallpaperSource::Playlist { .. })
                         && entry.written.wallpaper_id.is_none());
-                let pending_photo_entry = !entry.landed
-                    && written_is_pending_photo
-                    && !monitors
-                        .get(&key.0)
-                        .is_some_and(|rt| !entry.written.matches(rt));
+                let pending_photo_entry = !entry.landed && written_is_pending_photo;
                 if !pending_photo_entry && !skipped_live_photo_sources.contains(&key.0) {
                     continue;
+                }
+                if pending_photo_entry {
+                    refreshed_written.push((key.clone(), entry.written.clone()));
                 }
                 if let Some(previous) = &entry.previous {
                     if previous.is_photo_snapshot() {
@@ -3502,7 +3534,7 @@ impl WallpaperHost {
                     }
                 }
             }
-            stash
+            let predecessors = stash
                 .iter()
                 .filter(|(key, entry)| {
                     entry.written.is_photo_snapshot()
@@ -3511,7 +3543,20 @@ impl WallpaperHost {
                         })
                 })
                 .map(|(key, _)| key.clone())
-                .collect()
+                .collect();
+            let successors = stash
+                .iter()
+                .filter(|(key, entry)| {
+                    entry.previous.as_ref().is_some_and(|previous| {
+                        previous.is_photo_snapshot()
+                            && refreshed_written.iter().any(|(written_key, written)| {
+                                written_key.0 == key.0 && previous.matches_snapshot(written)
+                            })
+                    })
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            (predecessors, successors)
         };
         for (key, entry) in stash.iter_mut() {
             let written_is_pending_photo = entry.written.source == WallpaperSource::PhotoApi
@@ -3520,12 +3565,11 @@ impl WallpaperHost {
             if entry.landed || !written_is_pending_photo {
                 continue;
             }
-            if monitors
-                .get(&key.0)
-                .is_some_and(|rt| !entry.written.matches(rt))
-            {
-                continue;
-            }
+            // No live-match guard: a superseded still-pending entry's
+            // `written`/paired fields are exactly what its landing
+            // materializes (see the comment above), and moving only the
+            // fit/transition fields of this entry's own snapshot cannot
+            // clobber the newer routed write standing on the source.
             entry.written.uniforms.from_fit_mode = from_fit;
             entry.written.uniforms.to_fit_mode = to_fit;
             entry.written.uniforms.transition_mode = transition_mode;
@@ -3580,6 +3624,27 @@ impl WallpaperHost {
             entry.written.uniforms.transition_mode = transition_mode;
             entry.written.adjustments.fit_mode = fit;
             entry.set_paired_fit(from_fit, to_fit, transition_mode);
+        }
+        // Successor `previous` refresh (pairing collected above): a newer
+        // routed write built on a refreshed pending-photo `written` has
+        // that snapshot as its `previous`; moving it with the `written`
+        // keeps the cascade guard (`written.matches(restored previous)`)
+        // recognising the pending photo when the newer write restores.
+        // Only the `previous` fit fields move — the successor's own
+        // `written` (the newer write standing on the source) is untouched,
+        // so the newer write is not clobbered.
+        for (key, entry) in stash.iter_mut() {
+            if !successor_previous.contains(key) {
+                continue;
+            }
+            if let Some(previous) = &mut entry.previous {
+                if previous.is_photo_snapshot() {
+                    previous.uniforms.from_fit_mode = from_fit;
+                    previous.uniforms.to_fit_mode = to_fit;
+                    previous.uniforms.transition_mode = transition_mode;
+                    previous.adjustments.fit_mode = fit;
+                }
+            }
         }
         drop(monitors);
         drop(stash);

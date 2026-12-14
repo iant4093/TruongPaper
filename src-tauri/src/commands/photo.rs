@@ -2594,7 +2594,9 @@ fn pick_for_rotation(
 async fn refill_for_rotation(
     state: &PhotoServiceState,
     filter: &PhotoFilter,
-    max_cache_bytes: u64,
+    // Entry-time limit snapshot: only a pre-lock hint now — the refill
+    // itself re-reads filter/limits after the refill-mutex wait below.
+    _entry_max_cache_bytes: u64,
     displayed_ids: &[String],
     prefer_favorite: bool,
 ) {
@@ -2606,14 +2608,14 @@ async fn refill_for_rotation(
     if crate::commands::updater::ensure_not_updater_shutdown().is_err() {
         return;
     }
-    let fresh = |state: &PhotoServiceState| {
+    let fresh = |filter: &PhotoFilter, displayed: &[String]| {
         state
-            .fresh_rotation_candidate(filter, displayed_ids, prefer_favorite)
+            .fresh_rotation_candidate(filter, displayed, prefer_favorite)
             .ok()
             .flatten()
             .is_some()
     };
-    if fresh(state) {
+    if fresh(filter, displayed_ids) {
         return;
     }
     // Offline only blocks refills until the (escalating) backoff runs out: otherwise a first
@@ -2626,11 +2628,52 @@ async fn refill_for_rotation(
         if crate::commands::updater::ensure_not_updater_shutdown().is_err() {
             return;
         }
-        if fresh(state) {
+        // Reload filter/limits/displayed AFTER the mutex wait: the wait
+        // (and any refill ahead of us) can span a settings edit, and
+        // refilling with the entry-time snapshot would download for a
+        // filter the user just changed (budget/limit/displayed set
+        // included). The caller's per-display orientation/width carry
+        // over; displayed ids union with the caller's set.
+        let (effective_filter, effective_max_cache_bytes, effective_displayed) =
+            match state.load_active_filter(None) {
+                Ok((_, mut fresh_filter, fresh_max_cache_bytes, fresh_displayed)) => {
+                    fresh_filter.image_width = filter.image_width.clone();
+                    fresh_filter.required_orientation = filter.required_orientation.clone();
+                    let mut displayed = displayed_ids.to_vec();
+                    for id in fresh_displayed {
+                        if !displayed.contains(&id) {
+                            displayed.push(id);
+                        }
+                    }
+                    (fresh_filter, fresh_max_cache_bytes, displayed)
+                }
+                Err(err) => {
+                    tracing::warn!("photo refill failed to reload its filter: {err}");
+                    return;
+                }
+            };
+        if fresh(&effective_filter, &effective_displayed) {
+            return;
+        }
+        // Re-check the refill gate against the reloaded filter/limiter
+        // state: the pre-lock snapshot may have allowed a refill the
+        // current budget no longer does (or vice versa — the pre-lock
+        // gate already passed, so only the no-longer-allowed arm bites).
+        let network_ok_now =
+            !state.limiter.is_offline() || state.limiter.cooldown_remaining().is_none();
+        let can_refill_now = network_ok_now
+            && (state.download_budget(&effective_filter) > 0
+                || effective_filter.auto_reset_history_on_exhaustion);
+        if !can_refill_now {
             return;
         }
         if let Err(err) = state
-            .refill(filter, max_cache_bytes, displayed_ids, false)
+            .refill(
+                &effective_filter,
+                effective_max_cache_bytes,
+                &effective_displayed,
+                false,
+            )
             .await
         {
             tracing::warn!("photo refill failed: {err}");
@@ -3512,9 +3555,14 @@ pub async fn photo_remove_album(
         // twin listed first.
         let canonical = canonical_album_slug(&slug).ok();
         let was_enabled = list_saved_albums(&conn).map_err(e)?.iter().any(|row| {
+            // Canonical-guard both sides: an unparseable slug has no
+            // canonical form, and `None == None` against another
+            // unparseable row's parse would count an unrelated enabled
+            // twin as this album's. Require both parses `Some` and equal.
+            let row_canonical = parse_album_slug(&row.album_slug);
             row.is_enabled
                 && (row.album_slug == slug
-                    || canonical.as_deref() == parse_album_slug(&row.album_slug).as_deref())
+                    || matches!((&canonical, &row_canonical), (Some(left), Some(right)) if left == right))
         });
         remove_saved_album(&conn, &slug).map_err(e)?;
         was_enabled

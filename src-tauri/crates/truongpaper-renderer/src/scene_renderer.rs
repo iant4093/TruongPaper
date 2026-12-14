@@ -44,8 +44,9 @@ use wgpu::util::DeviceExt;
 
 use crate::diagnostics::DiagnosticsLog;
 use crate::effect_chain::{
-    short_name, BlendMode, BloomPassPlan, BloomPlan, BloomStage, EffectChainPlan, EffectStep,
-    RenderTargetId, TextureBinding, BLOOM_VERTEX_ENTRY_POINT, RT_FULL_FRAME_BUFFER, RT_SCENE,
+    shader_default_textures, short_name, BlendMode, BloomPassPlan, BloomPlan, BloomStage,
+    EffectChainPlan, EffectStep, RenderTargetId, TextureBinding, BLOOM_VERTEX_ENTRY_POINT,
+    RT_FULL_FRAME_BUFFER, RT_SCENE,
 };
 use crate::json::Value;
 use crate::model3d::{
@@ -1604,6 +1605,12 @@ struct GpuEffectLayer {
     /// The image base pass binds `_rt_FullFrameBuffer` (a texture_paths slot), which
     /// the plan's `uses_full_frame_buffer` (effect passes only) does not see.
     base_uses_full_frame: bool,
+    /// Shader-comment `default` textures for the base pass's EMPTY
+    /// slots (`(slot, raw default name)`, resolved at load from the
+    /// base material's shader like effect passes): retained so a live
+    /// rebind re-resolves the same defaults instead of reverting those
+    /// slots to white. Empty = no authored texture at that slot.
+    base_default_slots: Vec<(u32, String)>,
     fullscreen: bool,
     /// A plain image layer (no effect passes) drawn straight into the destination with this
     /// blend, instead of through FBO A and a composite pass. No FBO is allocated for it.
@@ -2160,9 +2167,24 @@ fn scene_texture_paths(vfs: &WeVirtualFileSystem, graph: &SceneGraph) -> Vec<Str
     };
     for layer in &graph.layers {
         match &layer.kind {
-            SceneLayerKind::Image { texture_paths, .. } => {
+            SceneLayerKind::Image {
+                texture_paths,
+                material,
+                ..
+            } => {
                 for p in texture_paths.iter().flatten() {
                     add(p);
+                }
+                // Base-pass shader-comment defaults for empty slots are
+                // sampled textures too: predecode/retain them with the
+                // authored slots.
+                for (_, name) in
+                    SceneRenderer::base_default_slots(vfs, texture_paths, material.as_ref())
+                {
+                    let raw = name.trim();
+                    if !raw.starts_with("_rt_") {
+                        add(&material_texture_path(raw));
+                    }
                 }
             }
             SceneLayerKind::Particle { spec, .. } => {
@@ -4727,6 +4749,73 @@ impl SceneRenderer {
         self.fbo_bytes_left = self.fbo_bytes_left.saturating_add(bytes).min(MAX_FBO_BYTES);
     }
 
+    /// Shader-comment `default` textures for the base pass's empty
+    /// slots, resolved like effect passes (`effect_chain`): the base
+    /// material's first-pass shader names a default per sampler slot,
+    /// and a slot with no authored texture samples it (combo-gated
+    /// defaults stay excluded inside `shader_default_textures`, so
+    /// their combo stays off). Empty = the slot index is past the
+    /// authored list or holds `None`.
+    fn base_default_slots(
+        vfs: &WeVirtualFileSystem,
+        texture_paths: &[Option<String>],
+        material: Option<&MaterialFile>,
+    ) -> Vec<(u32, String)> {
+        let Some(mpass) = material.and_then(|m| m.passes.first()) else {
+            return Vec::new();
+        };
+        shader_default_textures(vfs, &mpass.shader)
+            .into_iter()
+            .filter(|(slot, _)| {
+                texture_paths
+                    .get(*slot as usize)
+                    .is_none_or(|p| p.is_none())
+            })
+            .collect()
+    }
+
+    /// Inserts one base-pass default-texture binding for `slot` when
+    /// the slot is still empty, classified exactly like an authored
+    /// `texture_paths` slot (full-frame / other-layer composite /
+    /// own-composite white / other `_rt_` white / asset).
+    fn insert_base_default_binding<'a>(
+        &'a self,
+        bindings: &mut BTreeMap<u32, SlotBinding<'a>>,
+        layer: &SceneLayer,
+        targets: &'a HashMap<RenderTargetId, GpuTarget>,
+        plan: &'a EffectChainPlan,
+        slot: u32,
+        raw: &str,
+    ) {
+        let raw = raw.trim();
+        let b = if raw == RT_FULL_FRAME_BUFFER {
+            self.target_binding(
+                &RenderTargetId::FullFrame,
+                targets,
+                plan.all_fbos()
+                    .find(|f| f.id == RenderTargetId::FullFrame)
+                    .and_then(|f| f.uvs),
+            )
+        } else if let Some(id) = parse_layer_composite(raw) {
+            if Some(id) == layer.id {
+                self.white_binding()
+            } else {
+                self.target_binding(
+                    &RenderTargetId::LayerOutput(id),
+                    targets,
+                    plan.all_fbos()
+                        .find(|f| f.id == RenderTargetId::LayerOutput(id))
+                        .and_then(|f| f.uvs),
+                )
+            }
+        } else if raw.starts_with("_rt_") {
+            self.white_binding()
+        } else {
+            self.asset_binding(&material_texture_path(raw))
+        };
+        bindings.entry(slot).or_insert(b);
+    }
+
     /// Image-layer base-pass slot bindings against `targets` — the same
     /// classification `load_effect_layer` builds at load (full-frame /
     /// other-layer composite / own-white / asset), factored out so a
@@ -4736,6 +4825,7 @@ impl SceneRenderer {
         layer: &'a SceneLayer,
         targets: &'a HashMap<RenderTargetId, GpuTarget>,
         plan: &'a EffectChainPlan,
+        default_slots: &[(u32, String)],
     ) -> BTreeMap<u32, SlotBinding<'a>> {
         let mut bindings = BTreeMap::new();
         let SceneLayerKind::Image { texture_paths, .. } = &layer.kind else {
@@ -4770,6 +4860,11 @@ impl SceneRenderer {
                 };
                 bindings.insert(slot as u32, b);
             }
+        }
+        // Empty slots take the shader-comment defaults recorded at
+        // load, so a live rebind matches the load-time bindings.
+        for (slot, raw) in default_slots {
+            self.insert_base_default_binding(&mut bindings, layer, targets, plan, *slot, raw);
         }
         bindings
     }
@@ -4869,10 +4964,11 @@ impl SceneRenderer {
             targets,
             base,
             steps,
+            base_default_slots,
             ..
         } = fx;
         if let Some(pass) = base.as_mut() {
-            let bindings = self.base_slot_bindings(layer, targets, plan);
+            let bindings = self.base_slot_bindings(layer, targets, plan, base_default_slots);
             self.rebind_pass_texture_bind_group(device, pass, &bindings);
             if let (Some(d), Some(t)) = (
                 plan.all_fbos().find(|f| f.id == RenderTargetId::FboA),
@@ -5547,6 +5643,16 @@ impl SceneRenderer {
                 *b = true;
             }
         }
+        // Shader-comment defaults for empty slots (the effect-chain
+        // resolution): a defaulted slot counts as bound for the
+        // preprocess/cache-key scans below, and the bind-group build
+        // resolves it when the caller left the slot empty.
+        let shader_defaults: Vec<(u32, String)> = shader_default_textures(vfs, shader);
+        for (slot, _) in &shader_defaults {
+            if let Some(b) = bound.get_mut(*slot as usize) {
+                *b = true;
+            }
+        }
         let mut combo_pairs: Vec<(String, i32)> =
             combos.iter().map(|(k, v)| (k.clone(), *v)).collect();
         combo_pairs.sort();
@@ -5724,7 +5830,22 @@ impl SceneRenderer {
         let white = self.white_binding();
         let mut entries = Vec::with_capacity(slots.len() * 2);
         for &slot in &slots {
-            let b = bindings.get(&slot).unwrap_or(&white);
+            // Empty slot: the shader-comment default texture for this
+            // slot when the caller did not bind one (base-pass callers
+            // pre-bind defaults; effect passes carry them in the plan).
+            let mut default_binding = None;
+            let b = match bindings.get(&slot) {
+                Some(b) => b,
+                None => {
+                    if let Some((_, name)) = shader_defaults.iter().find(|(s, _)| *s == slot) {
+                        let raw = name.trim();
+                        if !raw.starts_with("_rt_") {
+                            default_binding = Some(self.asset_binding(&material_texture_path(raw)));
+                        }
+                    }
+                    default_binding.as_ref().unwrap_or(&white)
+                }
+            };
             // Extra (non-g_TextureN) sampler slots have no resolution-uniform slot.
             if let Some(r) = resolutions.get_mut(slot as usize) {
                 *r = b.resolution;
@@ -5944,11 +6065,26 @@ impl SceneRenderer {
         // back to white. A layer's own composite is its current source (the
         // effect resolver's rule), not a LayerOutput reference.
         for layer in &graph.layers {
-            if let SceneLayerKind::Image { texture_paths, .. } = &layer.kind {
+            if let SceneLayerKind::Image {
+                texture_paths,
+                material,
+                ..
+            } = &layer.kind
+            {
                 for id in texture_paths
                     .iter()
                     .flatten()
                     .filter_map(|p| parse_layer_composite(p))
+                {
+                    if Some(id) != layer.id {
+                        referenced.insert(id);
+                    }
+                }
+                // A base-pass default naming a composite allocates the
+                // referenced output too, like an authored slot.
+                for id in Self::base_default_slots(vfs, texture_paths, material.as_ref())
+                    .iter()
+                    .filter_map(|(_, name)| parse_layer_composite(name.trim()))
                 {
                     if Some(id) != layer.id {
                         referenced.insert(id);
@@ -6934,7 +7070,17 @@ impl SceneRenderer {
 
         // Phase 1 (mutable): textures and pipelines.
         let mut asset_paths: Vec<String> = Vec::new();
-        if let SceneLayerKind::Image { texture_paths, .. } = &layer.kind {
+        // Base-pass shader-comment defaults for empty slots, resolved
+        // once here: their assets join the ensure scan below, the
+        // bindings built later insert them, and the resolved list is
+        // retained on the layer for live rebinds.
+        let mut base_default_slots: Vec<(u32, String)> = Vec::new();
+        if let SceneLayerKind::Image {
+            texture_paths,
+            material,
+            ..
+        } = &layer.kind
+        {
             asset_paths.extend(
                 texture_paths
                     .iter()
@@ -6942,6 +7088,13 @@ impl SceneRenderer {
                     .filter(|p| !p.starts_with("_rt_"))
                     .cloned(),
             );
+            base_default_slots = Self::base_default_slots(vfs, texture_paths, material.as_ref());
+            for (_, name) in &base_default_slots {
+                let raw = name.trim();
+                if !raw.starts_with("_rt_") {
+                    asset_paths.push(material_texture_path(raw));
+                }
+            }
         }
         for pass in plan.passes() {
             for b in pass.textures.values() {
@@ -7029,6 +7182,11 @@ impl SceneRenderer {
                     };
                     bindings.insert(slot as u32, b);
                 }
+            }
+            // Empty slots take the base shader's comment defaults
+            // (resolved in Phase 1), like effect passes.
+            for (slot, raw) in &base_default_slots {
+                self.insert_base_default_binding(&mut bindings, layer, &targets, &plan, *slot, raw);
             }
             let tex0 = texture_paths
                 .first()
@@ -7306,8 +7464,23 @@ impl SceneRenderer {
                                 {
                                     t.clone()
                                 }
+                                // Non-ping-pong slot 0 (a bind overrode
+                                // it): a swapping pass drew into
+                                // `other(current)`, so the planner's
+                                // current before it is `other(target)`
+                                // — recoverable even when bare swaps
+                                // left the simulation stale.
+                                _ if p.swaps => match p.target {
+                                    RenderTargetId::FboA => RenderTargetId::FboB,
+                                    RenderTargetId::FboB => RenderTargetId::FboA,
+                                    _ => current_pp.clone(),
+                                },
                                 _ => current_pp.clone(),
                             };
+                            // Unconditional resync before recording (see
+                            // above): later steps' non-ping-pong
+                            // fallbacks read the resynced current.
+                            current_pp = planner_before.clone();
                             pre_effect
                                 .entry(p.effect_index)
                                 .or_insert_with(|| planner_before.clone());
@@ -7333,8 +7506,24 @@ impl SceneRenderer {
                             // stale buffer instead of its real input.
                             let planner_before = match source {
                                 RenderTargetId::FboA | RenderTargetId::FboB => source.clone(),
+                                // Non-ping-pong source: a swapping copy
+                                // wrote `other(current)`, so the
+                                // planner's current before it is
+                                // `other(target)` even when bare swaps
+                                // left the simulation stale.
+                                _ if *swap => match target {
+                                    RenderTargetId::FboA => RenderTargetId::FboB,
+                                    RenderTargetId::FboB => RenderTargetId::FboA,
+                                    _ => current_pp.clone(),
+                                },
                                 _ => current_pp.clone(),
                             };
+                            // Unconditional resync before recording,
+                            // mirroring the Pass arm: a later step whose
+                            // slot-0/source is non-ping-pong falls back
+                            // to this current, so it must already hold
+                            // the planner's buffer here.
+                            current_pp = planner_before.clone();
                             pre_effect
                                 .entry(*effect_index)
                                 .or_insert_with(|| planner_before.clone());
@@ -7465,6 +7654,7 @@ impl SceneRenderer {
             is_composition,
             samples_scene,
             base_uses_full_frame,
+            base_default_slots,
             fullscreen,
             direct,
             group: None,

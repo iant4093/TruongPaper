@@ -863,7 +863,11 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     if (h >= 0 && nextItems[h]?.disabled) setHighlight(-1);
     // liveNextPending is the subscription trigger (the registry snapshot
     // changed); canNextLive already folds in isPlaybackNextPending.
-  }, [liveMonitors, liveNextPending, menu?.instance, buildNextRun]);
+    // drawnNextMonitorId is a trigger too: a span-routing flip re-keys
+    // the drawn monitor (kind/pending read inside from live state)
+    // even when the monitors array and the pending boolean are
+    // unchanged, and without it the Next item keeps the stale ruling.
+  }, [liveMonitors, liveNextPending, drawnNextMonitorId, menu?.instance, buildNextRun]);
 
   // Held-key repeat swallower, armed when an Enter/Space press ACTIVATES a
   // menu item: that first press closes+unmounts the menu and restores

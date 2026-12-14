@@ -259,9 +259,21 @@ impl ChildGroup {
                         // survive (the live static/first follower sits
                         // at the front); dropped slots return via Drop.
                         let cap = (c.maxcount.max(1) as usize).min(MAX_GROUP_INSTANCES);
-                        if instances.len() > cap {
+                        let instances = if instances.len() > cap {
+                            // Prefer dropping orphans first: partition so
+                            // live followers keep ahead of orphans (both
+                            // partitions stay in spawn order), then trim
+                            // the tail — orphans drain anyway, and their
+                            // budget slots return immediately via Drop.
+                            let (live, orphans): (Vec<_>, Vec<_>) =
+                                instances.into_iter().partition(|ci| !ci.orphan);
+                            let mut instances: Vec<_> = live;
+                            instances.extend(orphans);
                             instances.truncate(cap);
-                        }
+                            instances
+                        } else {
+                            instances
+                        };
                         instances
                     }
                     _ => Vec::new(),
@@ -746,6 +758,19 @@ impl ParticleSystemInstance {
             if !p.alive {
                 continue;
             }
+            // Mirror `push_sprites`: externally pushed particles never
+            // went through the post-step finite filter — non-finite
+            // age/lifetime/velocity/rotation/color/alpha would poison
+            // the emitted vertex fields, so drop the rope point.
+            if !p.age.is_finite()
+                || !p.lifetime.is_finite()
+                || !p.velocity.is_finite()
+                || !p.rotation.is_finite()
+                || !p.color.is_finite()
+                || !p.alpha.is_finite()
+            {
+                continue;
+            }
             if geo.vertices.len() + 2 > u16::MAX as usize {
                 break;
             }
@@ -786,6 +811,9 @@ impl ParticleSystemInstance {
             }
             let v = i as f32 / (n - 1) as f32;
             let norm_age = ((p.age / p.lifetime.max(0.0001) as f64).clamp(0.0, 1.0)) as f32;
+            if !norm_age.is_finite() {
+                continue;
+            }
             for (corner, u) in [(corner_a, 0.0f32), (corner_b, 1.0)] {
                 geo.vertices.push(SpriteParticleVertex {
                     position: corner.to_array(),

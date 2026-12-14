@@ -5308,7 +5308,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     if foreign_stack.is_empty() && end_tag_at(i, b"<script") {
                         template_nested = "script".to_string();
                         template_script_escape = 0;
-                        i += 7;
+                        // Consume the whole start tag (quoted attributes
+                        // respected) before entering nested script data:
+                        // advancing only past the name left the attribute
+                        // area to the byte-wise fallthrough below, where a
+                        // `</script>`/`</template>` spelled inside a quoted
+                        // value leaked as markup.
+                        i = skip_tag_tail(i + 7);
                         continue;
                     }
                     // `<style>` is not a select-content token: while a
@@ -5321,13 +5327,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         .is_some();
                     if foreign_stack.is_empty() && !style_in_select && end_tag_at(i, b"<style") {
                         template_nested = "style".to_string();
-                        i += 6;
+                        i = skip_tag_tail(i + 6);
                         continue;
                     }
                     if foreign_stack.is_empty() && end_tag_at(i, b"<template") {
                         push_nested_template_marker!();
                         template_depth += 1;
-                        i += 9;
+                        i = skip_tag_tail(i + 9);
                         continue;
                     }
                     if foreign_stack.is_empty() && end_tag_at(i, &raw_end) && template_depth > 1 {
@@ -5387,6 +5393,32 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             .unwrap_or_else(|| foreign_html_stack.open.len());
                         foreign_html_stack.truncate(html_keep);
                     } else if !end_tag_at(i, &raw_end) || !foreign_stack.is_empty() {
+                        // Tokenise a following tag instead of byte-skipping
+                        // its interior with `i += 1`: a start/end tag that
+                        // reaches this fallthrough (the recognitions above
+                        // are gated on HTML content) would otherwise have
+                        // its attribute area scanned as template text, so a
+                        // `</template>`/`<script` spelled inside a quoted
+                        // attribute value leaked as markup. Consuming the
+                        // tag tail (quotes respected) keeps quoted text
+                        // data. Plain text bytes still advance one by one.
+                        if lower_bytes[i] == b'<' {
+                            let mut j = i + 1;
+                            if lower_bytes.get(j) == Some(&b'/') {
+                                j += 1;
+                            }
+                            if lower_bytes.get(j).is_some_and(|b| b.is_ascii_alphabetic()) {
+                                while j < limit
+                                    && !lower_bytes[j].is_ascii_whitespace()
+                                    && lower_bytes[j] != b'/'
+                                    && lower_bytes[j] != b'>'
+                                {
+                                    j += 1;
+                                }
+                                i = skip_tag_tail(j);
+                                continue;
+                            }
+                        }
                         i += 1;
                         continue;
                     }

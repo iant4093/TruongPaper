@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ContextMenu, contextMenuItems } from '../src/components/ContextMenu';
+import { endPlaybackNext, tryBeginPlaybackNext } from '../src/components/SourceDetails';
 import { popEscapeLayer, pushEscapeLayer } from '../src/lib/escapeStack';
 import { useAppStore } from '../src/store/useAppStore';
 import { useFeedback } from '../src/store/feedback';
@@ -1992,4 +1993,180 @@ describe('context menu', () => {
     expect(playbackNext).toHaveBeenCalledTimes(1);
     expect(playbackNext).toHaveBeenCalledWith('M1');
   });
+});
+
+describe('round-46 #95 ContextMenu Next claim + field flips', () => {
+  afterEach(() => {
+    cleanup();
+    useAppStore.setState(initialStoreState, true);
+  });
+
+  it('field flip rechecks: readOnly flip behind the menu blocks Cut at activation (Copy still allowed); disabled flip blocks every field command', async () => {
+    const exec = vi.fn(() => true);
+    render(<ContextMenu onOpenSettings={vi.fn()} />);
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: exec });
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => 'XYZ') } });
+    const makeField = () => {
+      const input = document.createElement('input');
+      input.value = 'hello';
+      document.body.appendChild(input);
+      return input;
+    };
+    try {
+      // Phase A — readOnly flip: Cut activation rechecks CURRENT state and
+      // aborts (no execCommand, menu stays open, Cut re-disabled); Copy
+      // from a readOnly field remains allowed.
+      {
+        const input = makeField();
+        try {
+          await act(async () => { input.focus(); input.setSelectionRange(1, 3); });
+          await act(async () => { fireEvent.contextMenu(input); });
+          expect((await screen.findByRole('menuitem', { name: 'Cut' })).className).not.toContain('is-disabled');
+          input.readOnly = true; // flip behind the open menu (no event)
+          await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Cut' })); });
+          expect(exec).not.toHaveBeenCalled();
+          expect(screen.getByRole('menu')).toBeTruthy(); // activation aborted, menu stays open
+          expect(screen.getByRole('menuitem', { name: 'Cut' }).className).toContain('is-disabled');
+          await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Copy' })); });
+          expect(exec.mock.calls).toEqual([['copy']]);
+        } finally { input.remove(); }
+      }
+      // Phase B — disabled flip: EVERY field command aborts at activation
+      // (Copy included) and all field items re-disable.
+      {
+        exec.mockClear();
+        const input = makeField();
+        try {
+          await act(async () => { input.focus(); input.setSelectionRange(1, 3); });
+          await act(async () => { fireEvent.contextMenu(input); });
+          expect((await screen.findByRole('menuitem', { name: 'Copy' })).className).not.toContain('is-disabled');
+          input.disabled = true; // flip behind the open menu
+          await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Copy' })); });
+          expect(exec).not.toHaveBeenCalled();
+          expect(screen.getByRole('menu')).toBeTruthy();
+          await act(async () => {});
+          for (const label of ['Cut', 'Copy', 'Paste', 'Select all']) {
+            expect(screen.getByRole('menuitem', { name: label }).className, label).toContain('is-disabled');
+          }
+          await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Cut' })); });
+          expect(exec).not.toHaveBeenCalled();
+        } finally { input.remove(); }
+      }
+    } finally {
+      delete (document as unknown as Record<string, unknown>).execCommand;
+    }
+  });
+
+  it('span-routed Next: the claim keys on the DRAWN span source (M1), not the selected carrier (M2) — a held M1 claim refuses the menu Next; releasing it lets the advance target the carrier', async () => {
+    const playbackNext = vi.fn(async () => {});
+    const setPlaybackPaused = vi.fn(async () => {});
+    render(<ContextMenu onOpenSettings={() => {}} />);
+    let token: number | null = null;
+    try {
+      await act(async () => {
+        useAppStore.setState({
+          settings: { multiMonitorMode: 'span' } as never,
+          monitors: [
+            { monitorId: 'M1', name: 'Span source', isPrimary: true, userPaused: false, activeSource: { kind: 'photo_api' }, activeWallpaperId: 'wp-span-source46' },
+            { monitorId: 'M2', name: 'Spanned', userPaused: false, activeSource: { kind: 'photo_api' }, activeWallpaperId: null, spanSourceId: 'M1' },
+          ] as never,
+          selectedMonitorId: 'M2',
+          playbackNext, setPlaybackPaused,
+        } as never);
+      });
+      // Another surface holds the shared claim for the DRAWN display (M1).
+      token = tryBeginPlaybackNext('M1');
+      expect(token).not.toBeNull();
+      await act(async () => { fireEvent.contextMenu(document.body); });
+      const nextItem = screen.getByRole('menuitem', { name: 'Next wallpaper' });
+      await act(async () => { fireEvent.click(nextItem); });
+      // Keyed on the carrier (M2) this would have advanced; keyed on the
+      // drawn span source (M1) it must refuse with the busy toast.
+      expect(playbackNext).not.toHaveBeenCalled();
+      expect(useFeedback.getState().toasts.some((t) => t.tone === 'error' && t.message.includes('already in progress'))).toBe(true);
+      // Release the drawn claim: the same menu Next now advances — still
+      // TARGETING the carrier M2 (only the claim keys on the drawn entry).
+      endPlaybackNext('M1', token);
+      token = null;
+      await act(async () => { fireEvent.contextMenu(document.body); });
+      await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Next wallpaper' })); });
+      expect(playbackNext).toHaveBeenCalledTimes(1);
+      expect(playbackNext).toHaveBeenCalledWith('M2');
+    } finally {
+      if (token !== null) endPlaybackNext('M1', token);
+    }
+  });
+
+  it('rejected-but-landed Next: item moved under the rejection → warn-only, no error toast; same item + landed → error toast; same item + never lands (3 attempts) → error toast', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const setPlaybackPaused = vi.fn(async () => {});
+    render(<ContextMenu onOpenSettings={() => {}} />);
+    const baseMonitor = { monitorId: 'M1', name: 'M1', userPaused: false, activeSource: { kind: 'photo_api' }, activeWallpaperId: 'wp-before46' };
+    const seed = async (playbackNext: ReturnType<typeof vi.fn>, refreshLive: ReturnType<typeof vi.fn>) => {
+      useFeedback.setState({ toasts: [], confirm: null, confirmQueue: [] });
+      await act(async () => {
+        useAppStore.setState({
+          monitors: [{ ...baseMonitor }] as never,
+          selectedMonitorId: 'M1',
+          playbackNext, setPlaybackPaused, refreshLive,
+        } as never);
+      });
+      await act(async () => { fireEvent.contextMenu(document.body); });
+      await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Next wallpaper' })); });
+    };
+    try {
+      // Phase A — rejected BUT LANDED (drawn item moved during the flight):
+      // warn-only; the error toast would false-error over a working advance.
+      {
+        const refreshLive = vi.fn(async () => {
+          await act(async () => {
+            useAppStore.setState((s) => ({
+              monitors: s.monitors.map((m) => (m.monitorId === 'M1' ? { ...m, name: 'M1 landed46' } : m)),
+            }));
+          });
+        });
+        const playbackNext = vi.fn(async () => {
+          await act(async () => {
+            useAppStore.setState((s) => ({
+              monitors: s.monitors.map((m) => (m.monitorId === 'M1' ? { ...m, activeWallpaperId: 'wp-after46' } : m)),
+            }));
+          });
+          throw new Error('advance report failed46-A');
+        });
+        await seed(playbackNext, refreshLive);
+        await waitFor(() => expect(warnSpy).toHaveBeenCalledWith('Advanced but the next-item report failed', expect.any(Error)));
+        await act(async () => {});
+        expect(refreshLive).toHaveBeenCalledTimes(1);
+        expect(useFeedback.getState().toasts.filter((t) => t.tone === 'error')).toEqual([]);
+      }
+      // Phase B — rejected, item UNCHANGED, but the refresh lands a fresh
+      // snapshot: break out of the loop and toast the original error.
+      {
+        const refreshLive = vi.fn(async () => {
+          await act(async () => {
+            useAppStore.setState((s) => ({
+              monitors: s.monitors.map((m) => (m.monitorId === 'M1' ? { ...m, name: 'M1 landed46-B' } : m)),
+            }));
+          });
+        });
+        const playbackNext = vi.fn(async () => { throw new Error('advance failed46-B'); });
+        await seed(playbackNext, refreshLive);
+        await waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'error' && t.message.includes('advance failed46-B'))).toBe(true));
+        expect(refreshLive).toHaveBeenCalledTimes(1);
+      }
+      // Phase C — rejected, item unchanged, refresh NEVER lands (tuple
+      // identical): exactly 3 verification attempts, then the error toast.
+      {
+        const refreshLive = vi.fn(async () => {});
+        const playbackNext = vi.fn(async () => { throw new Error('advance failed46-C'); });
+        await seed(playbackNext, refreshLive);
+        await waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'error' && t.message.includes('advance failed46-C'))).toBe(true));
+        expect(refreshLive).toHaveBeenCalledTimes(3);
+      }
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+
 });

@@ -433,11 +433,26 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
   // (null/primitives — `.recommended`/`.name` on null throws, `rustTrim`
   // on a non-string throws) and entries whose name is not a string are
   // skipped for every derivation below (recommended/offerable/in-use).
-  const isUsableAdapter = (a: unknown): a is GpuAdapterInfo => {
-    try { return !!a && typeof a === 'object' && typeof (a as { name?: unknown }).name === 'string'; }
-    catch { return false; }
-  };
-  const usableList = (Array.isArray(list) ? list : []).filter(isUsableAdapter);
+  // Snapshot each usable adapter ONCE (name/kind/recommended/inUse read a
+  // single time into plain fields): every derivation below (recommended,
+  // offerable, named/ofKind matching, in-use label) reads the snapshots, so
+  // a throwing/changing getter on the foreign entry can neither throw a
+  // later derivation nor make two derivations disagree about one adapter.
+  const usableList: GpuAdapterInfo[] = (Array.isArray(list) ? list : []).flatMap((a) => {
+    try {
+      if (!a || typeof a !== 'object') return [];
+      let name: unknown;
+      try { name = (a as { name?: unknown }).name; } catch { return []; }
+      if (typeof name !== 'string') return [];
+      let kind: unknown;
+      try { kind = (a as { kind?: unknown }).kind; } catch { kind = undefined; }
+      let recommended = false;
+      try { recommended = !!(a as { recommended?: unknown }).recommended; } catch { recommended = false; }
+      let inUse = false;
+      try { inUse = !!(a as { inUse?: unknown }).inUse; } catch { inUse = false; }
+      return [{ name, kind, recommended, inUse } as GpuAdapterInfo];
+    } catch { return []; }
+  });
   const findUsable = (pred: (a: GpuAdapterInfo) => boolean): GpuAdapterInfo | undefined => {
     try { return usableList.find((a) => { try { return pred(a); } catch { return false; } }); }
     catch { return undefined; }
@@ -478,8 +493,11 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
   // Mirror the backend's kind_order (gpu_select.rs): the other named kind
   // next, then 'other' — with only other-kind adapters the legacy value
   // lands on the FIRST other adapter, not on 'auto'/the recommended one.
+  const safeKindOf = (a: GpuAdapterInfo): unknown => {
+    try { return a.kind; } catch { return undefined; }
+  };
   const ofKind = value === 'integrated' || value === 'dedicated'
-    ? offerable.find((a) => a.kind === value) ?? offerable.find((a) => a.kind !== 'other') ?? offerable[0]
+    ? offerable.find((a) => safeKindOf(a) === value) ?? offerable.find((a) => safeKindOf(a) !== 'other') ?? offerable[0]
     : undefined;
   const landed = named ?? ofKind;
   const selected = landed ? keyOf(landed)
@@ -564,7 +582,27 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
   const playlistsBusyState = usePlaylistsBusy();
   const playlistsBusyAny = playlistsBusyState.savingDraft || playlistsBusyState.importingPlaylists || playlistsBusyState.deletingPlaylist;
   const summary = busyState.backupSummary;
-  const setSummary = (next: BackupImportSummary | null) => setSettingsBusy({ backupSummary: next });
+  // Validate before storing: a malformed import result (non-array
+  // missingWorkshopIds/refreshFailures, hostile entries/getters) must
+  // never enter the shared registry, where every later render would
+  // read it. Arrays are snapshotted to plain string lists; a non-object
+  // summary stores nothing.
+  const setSummary = (next: BackupImportSummary | null) => {
+    if (next === null) { setSettingsBusy({ backupSummary: null }); return; }
+    try {
+      if (!next || typeof next !== 'object') return;
+      const safeStringList = (value: unknown): string[] =>
+        Array.isArray(value)
+          ? value.flatMap((entry) => { try { return [typeof entry === 'string' ? entry : String(entry ?? '')]; } catch { return []; } })
+          : [];
+      const sanitized = {
+        ...next,
+        missingWorkshopIds: safeStringList((next as { missingWorkshopIds?: unknown }).missingWorkshopIds),
+        refreshFailures: safeStringList((next as { refreshFailures?: unknown }).refreshFailures),
+      } as BackupImportSummary;
+      setSettingsBusy({ backupSummary: sanitized });
+    } catch { /* malformed summary: store nothing for this restore */ }
+  };
   // Settle focus recovery for the backup buttons: starting an export/import
   // disables BOTH buttons for the whole operation, dropping focus to
   // <body>. Record which button held focus and hand it back on settle
@@ -644,13 +682,36 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
   // the library again even though its old completed download still sits in
   // downloadsById, and counting it would hide the Download-missing offer.
   const presentWorkshopIds = new Set<string>();
-  for (const w of wallpapers) {
-    if (w.workshopId) presentWorkshopIds.add(w.workshopId);
-    if (w.wallpaperId) presentWorkshopIds.add(w.wallpaperId);
+  // Guarded loop: a non-array list, null/foreign entries, or throwing
+  // getters degrade to "not present" per entry instead of throwing render.
+  for (const w of (Array.isArray(wallpapers) ? wallpapers : [])) {
+    try {
+      const workshopId: unknown = (w as { workshopId?: unknown } | null | undefined)?.workshopId;
+      if (typeof workshopId === 'string' && workshopId) presentWorkshopIds.add(workshopId);
+    } catch { /* skip this entry */ }
+    try {
+      const wallpaperId: unknown = (w as { wallpaperId?: unknown } | null | undefined)?.wallpaperId;
+      if (typeof wallpaperId === 'string' && wallpaperId) presentWorkshopIds.add(wallpaperId);
+    } catch { /* skip this entry */ }
   }
-  const missingWorkshopIds = summary
-    ? summary.missingWorkshopIds.filter((id) => !presentWorkshopIds.has(id) && !presentWorkshopIds.has(`workshop:${id}`))
-    : [];
+  const summaryMissingIds: unknown[] = (() => {
+    try { return Array.isArray(summary?.missingWorkshopIds) ? summary.missingWorkshopIds : []; }
+    catch { return []; }
+  })();
+  const missingWorkshopIds = summaryMissingIds.filter((id) => {
+    try { return !presentWorkshopIds.has(id as string) && !presentWorkshopIds.has(`workshop:${id as string}`); }
+    catch { return false; }
+  }) as string[];
+  // Refresh-failure names for the summary render below: array-guarded
+  // (a non-array shape reads as none) with per-entry safe stringification.
+  const summaryRefreshFailures: string[] = (() => {
+    try {
+      const raw: unknown = summary?.refreshFailures;
+      return Array.isArray(raw)
+        ? raw.flatMap((entry) => { try { return [typeof entry === 'string' ? entry : String(entry ?? '')]; } catch { return []; } })
+        : [];
+    } catch { return []; }
+  })();
 
   const doExport = async () => {
     // Synchronous re-entry recheck against the live registry (like
@@ -695,8 +756,16 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
       if (!restored.settings) skipped.push('settings were not restored');
       if ((restored as BackupImportSummary & { hotkeysSkipped?: boolean }).hotkeysSkipped) skipped.push('keyboard shortcuts were skipped');
       if ((restored as BackupImportSummary & { autostartSkipped?: boolean }).autostartSkipped) skipped.push('launch at login was skipped');
-      if (restored.refreshFailures?.length > 0) {
-        skipped.push(`${plural(restored.refreshFailures.length, 'display')} could not be refreshed (${restored.refreshFailures.join(', ')})`);
+      const restoredRefreshFailures: string[] = (() => {
+        try {
+          const raw: unknown = restored?.refreshFailures;
+          return Array.isArray(raw)
+            ? raw.flatMap((entry) => { try { return [typeof entry === 'string' ? entry : String(entry ?? '')]; } catch { return []; } })
+            : [];
+        } catch { return []; }
+      })();
+      if (restoredRefreshFailures.length > 0) {
+        skipped.push(`${plural(restoredRefreshFailures.length, 'display')} could not be refreshed (${restoredRefreshFailures.join(', ')})`);
       }
       if (skipped.length > 0) toast.error(new Error(`Backup restored, but ${skipped.join(' and ')}.`), 'Partial restore');
       else toast.success('Backup restored');
@@ -731,10 +800,15 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
         while (cursor < ids.length) {
           const id = ids[cursor];
           cursor += 1;
-          // Clear any stale Cancelling mark on download start (a cancel that
-          // settled while no Library/Workshop surface was mounted).
-          clearDownloadCancelling(id);
-          try { await downloadWorkshopItem(id); done += 1; downloaded.add(id); }
+          try {
+            // Clear any stale Cancelling mark on download start (a cancel
+            // that settled while no Library/Workshop surface was mounted).
+            // Inside the per-id try: a throwing clear (hostile registry
+            // listener) lands in the catch below as this id's failure and
+            // the batch continues, instead of escaping the worker.
+            clearDownloadCancelling(id);
+            await downloadWorkshopItem(id); done += 1; downloaded.add(id);
+          }
           catch (err) {
             // Guarded cancel check: isCancelMessage reads the error's
             // message/toString, which can throw on a hostile error value —
@@ -750,7 +824,13 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
     } finally {
       setDownloadingMissing(false);
       if (downloaded.size > 0) {
-        updateBackupSummary((prev) => (prev ? { ...prev, missingWorkshopIds: prev.missingWorkshopIds.filter((id) => !downloaded.has(id)) } : prev));
+        updateBackupSummary((prev) => {
+          if (!prev) return prev;
+          try {
+            const prevIds = Array.isArray(prev.missingWorkshopIds) ? prev.missingWorkshopIds : [];
+            return { ...prev, missingWorkshopIds: prevIds.filter((id) => !downloaded.has(id)) };
+          } catch { return prev; }
+        });
       }
     }
     if (done) toast.success(`Downloaded ${plural(done, 'wallpaper')}`);
@@ -778,7 +858,7 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
             {!summary.settings && <div>Settings were not restored from this backup.</div>}
             {(summary as BackupImportSummary & { hotkeysSkipped?: boolean }).hotkeysSkipped && <div>Keyboard shortcuts could not be registered and were skipped.</div>}
             {(summary as BackupImportSummary & { autostartSkipped?: boolean }).autostartSkipped && <div>Launch at login could not be registered and was skipped.</div>}
-            {summary.refreshFailures?.length > 0 && <div>{plural(summary.refreshFailures.length, 'display')} could not be refreshed ({summary.refreshFailures.join(', ')}) and {summary.refreshFailures.length === 1 ? 'keeps' : 'keep'} showing the previous wallpaper.</div>}
+            {summaryRefreshFailures.length > 0 && <div>{plural(summaryRefreshFailures.length, 'display')} could not be refreshed ({summaryRefreshFailures.join(', ')}) and {summaryRefreshFailures.length === 1 ? 'keeps' : 'keep'} showing the previous wallpaper.</div>}
             {missingWorkshopIds.length > 0 && (
               <div className="backup-missing">
                 <span>{plural(missingWorkshopIds.length, 'Workshop wallpaper')} {missingWorkshopIds.length === 1 ? 'is' : 'are'} not on this computer.</span>

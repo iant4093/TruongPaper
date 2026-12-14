@@ -713,6 +713,16 @@ function hasAuthorRuleForPropertyUncached(el: Element, property: string): boolea
               try {
                 const cssTextStr = typeof rec.cssText === 'string' ? rec.cssText : '';
                 const isSupports = rec.type === 12 || cssTextStr.startsWith('@supports');
+                // @container (type 17 / @container text / a bare
+                // conditionText with no media identity): NEVER treated
+                // as @media — a container query cannot be evaluated
+                // through matchMedia (its size context is the ancestor
+                // container, not the viewport), so the descent is
+                // refused (applies=false) rather than gated on the
+                // wrong condition.
+                const isContainer = rec.type === 17 || cssTextStr.startsWith('@container')
+                  || (!isSupports && rec.type !== 4 && !cssTextStr.startsWith('@media')
+                    && mediaTextOf(recObj) === null && conditionTextOf(recObj) !== null);
                 // @media ONLY for media conditions: a bare conditionText
                 // (the @container/@supports shape) is NOT a media query
                 // and must never be fed to the media evaluator — media
@@ -721,9 +731,10 @@ function hasAuthorRuleForPropertyUncached(el: Element, property: string): boolea
                 // does the media evaluator gate the descent. The
                 // conditionText fallback inside the media branch covers
                 // media-shaped fixtures that carry only that field.
-                const isMedia = rec.type === 4 || cssTextStr.startsWith('@media')
-                  || !isSupports && mediaTextOf(recObj) !== null;
+                const isMedia = !isContainer && (rec.type === 4 || cssTextStr.startsWith('@media')
+                  || !isSupports && mediaTextOf(recObj) !== null);
                 if (isSupports) applies = supportsMatches(recObj);
+                else if (isContainer) applies = false;
                 else if (isMedia) applies = mediaMatches(mediaTextOf(recObj) ?? conditionTextOf(recObj));
               } catch { applies = true; }
               if (applies && visitRules(cssRules, depth + 1)) return true;
@@ -930,12 +941,19 @@ function authorRuleSignature(el: Element): string {
         if (cond !== null) {
           const ruleCssText = typeof rec.cssText === 'string' ? rec.cssText : '';
           const isSupports = rec.type === 12 || ruleCssText.startsWith('@supports');
+          // @container (type 17 / @container text / bare conditionText
+          // with no media identity) mirrors the scan: never a media
+          // rule, so no media-match bit is folded for it.
+          const isContainer = rec.type === 17 || ruleCssText.startsWith('@container')
+            || (!isSupports && rec.type !== 4 && !ruleCssText.startsWith('@media')
+              && authorRuleMediaTextOf(rec as Record<string, unknown>) === null
+              && authorRuleConditionTextOf(rec as Record<string, unknown>) !== null);
           // Fold the CURRENT media-match bit ONLY for actual @media rules
           // (type 4 / @media text / a real media-condition field): a bare
           // conditionText (@container/@supports shape) is not a media
           // query and its text alone is hashed, mirroring the scan.
-          const isMedia = rec.type === 4 || ruleCssText.startsWith('@media')
-            || (!isSupports && authorRuleMediaTextOf(rec as Record<string, unknown>) !== null);
+          const isMedia = !isContainer && (rec.type === 4 || ruleCssText.startsWith('@media')
+            || (!isSupports && authorRuleMediaTextOf(rec as Record<string, unknown>) !== null));
           conditionPart = `@${hashSample(cond)}`;
           if (!isSupports && isMedia) conditionPart += `:${authorRuleMediaMatches(cond) ? 1 : 0}`;
         }
@@ -949,8 +967,25 @@ function authorRuleSignature(el: Element): string {
         try {
           const sheet: unknown = (rule as { styleSheet?: unknown }).styleSheet;
           if (sheet && typeof sheet === 'object') {
+            // Imported-sheet flag (top-level sheetFlag parity): a
+            // DISABLED imported sheet or one whose own media condition
+            // stops matching contributes no author rules, so toggling
+            // either must change the signature and invalidate the
+            // cached verdict even though its sampled rules are unchanged.
+            let importedFlag = '?';
+            try {
+              const sheetRec = sheet as Record<string, unknown>;
+              let disabledFlag = '-';
+              try { disabledFlag = sheetRec.disabled === true ? 'D' : '-'; } catch { disabledFlag = '?'; }
+              let mediaFlag = 'M-';
+              try {
+                const sheetMedia = authorRuleMediaTextOf(sheetRec);
+                mediaFlag = sheetMedia === null ? 'M-' : authorRuleMediaMatches(sheetMedia) ? 'M1' : 'M0';
+              } catch { mediaFlag = 'M?'; }
+              importedFlag = `${disabledFlag}${mediaFlag}:`;
+            } catch { importedFlag = '?:'; }
             const imported: unknown = (sheet as { cssRules?: unknown }).cssRules;
-            children += imported && typeof imported === 'object' ? `>${sampleRuleList(imported, depth + 1, budget)}` : '>?';
+            children += imported && typeof imported === 'object' ? `>${importedFlag}${sampleRuleList(imported, depth + 1, budget)}` : `>${importedFlag}?`;
           }
         } catch { children += '>?'; }
       }
@@ -1044,6 +1079,22 @@ function hasAuthorRuleForProperty(el: Element, property: string): boolean {
     const vh = typeof window !== 'undefined' ? window.innerHeight : undefined;
     signature += `|viewport:${vw}x${vh}`;
   } catch { signature += '|viewport:?'; }
+  // Element match-inputs fingerprint (bounded): the cached verdict is
+  // keyed by the ELEMENT OBJECT, but the same object can change the
+  // attributes rules match on between checks (React toggling a class
+  // or id) while every sheet stays identical — tag + id + class attr
+  // in the key forces a rescan on such a flip. Guarded per part: an
+  // unreadable part reads '?' instead of escaping the check.
+  const partOf = (read: () => unknown): string => {
+    try {
+      const value = read();
+      return typeof value === 'string' ? value : '';
+    } catch { return '?'; }
+  };
+  const elTag = partOf(() => (el as Element).tagName);
+  const elId = partOf(() => (typeof el.getAttribute === 'function' ? el.getAttribute('id') : null) ?? (el as HTMLElement).id);
+  const elClass = partOf(() => (typeof el.getAttribute === 'function' ? el.getAttribute('class') : null) ?? (el as HTMLElement).className);
+  signature += `|el:${elTag}#${elId}.${elClass}`;
   try {
     const hit = authorRulePropertyCache.get(el)?.get(property);
     if (hit && hit.signature === signature) return hit.value;
@@ -2278,18 +2329,37 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
   // be keyboard-focusable: the checked radio only when it is itself tabbable,
   // else the first tabbable member there — a checked-but-disabled/hidden
   // representative carries no stop.
+  // Guarded per-element radio reads: a throwing type/name/form/
+  // checked getter (foreign element/mock member) must degrade that
+  // member (unnamed / unchecked) instead of escaping tabbableIn and
+  // taking the whole tab order with it.
+  const radioNameOf = (el: HTMLElement): string | null => {
+    try {
+      if (!isInputElement(el) || el.type !== 'radio') return null;
+      const n: unknown = el.name;
+      return typeof n === 'string' && n ? n : null;
+    } catch { return null; }
+  };
+  const radioCheckedOf = (el: HTMLElement): boolean => {
+    try { return !!(el as HTMLInputElement).checked; } catch { return false; }
+  };
   const radioGroups = new Map<object, Map<HTMLFormElement | null, Map<string, HTMLElement[]>>>();
   for (const el of items) {
-    if (isInputElement(el) && el.type === 'radio' && el.name) {
+    const radioName = radioNameOf(el);
+    if (radioName) {
       let rootKey: object;
-      try { rootKey = el.getRootNode() ?? el.ownerDocument; } catch { rootKey = el.ownerDocument; }
-      const formKey = el.form;
+      try { rootKey = (el.getRootNode() ?? el.ownerDocument) as object; }
+      catch {
+        try { rootKey = el.ownerDocument as object; } catch { rootKey = el; }
+      }
+      let formKey: HTMLFormElement | null = null;
+      try { formKey = (el as HTMLInputElement).form ?? null; } catch { formKey = null; }
       if (!radioGroups.has(rootKey)) radioGroups.set(rootKey, new Map());
       const byForm = radioGroups.get(rootKey)!;
       if (!byForm.has(formKey)) byForm.set(formKey, new Map());
       const byName = byForm.get(formKey)!;
-      if (!byName.has(el.name)) byName.set(el.name, []);
-      byName.get(el.name)!.push(el);
+      if (!byName.has(radioName)) byName.set(radioName, []);
+      byName.get(radioName)!.push(el);
     }
   }
   const radioTabStops = new Set<HTMLElement>();
@@ -2298,18 +2368,30 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
     for (const [name, members] of byName) {
       let representative: HTMLElement | undefined;
       const rootNode = rootKey as { querySelectorAll?: Document['querySelectorAll'] };
-      const fullMembers = typeof rootNode.querySelectorAll === 'function'
-        ? [...rootNode.querySelectorAll<HTMLInputElement>('input[type="radio"]')]
-          .filter((candidate) => candidate.name === name && candidate.form === formKey)
-        : [];
+      // Guarded full-group scan: a throwing querySelectorAll read/call
+      // (foreign root node) or a throwing candidate name/form getter
+      // degrades to the in-root `members` fallback below instead of
+      // escaping — per-candidate guards keep the readable members.
+      let fullMembers: HTMLInputElement[] = [];
+      try {
+        const queryAll = rootNode.querySelectorAll;
+        if (typeof queryAll === 'function') {
+          fullMembers = [...queryAll.call(rootNode, 'input[type="radio"]') as Iterable<HTMLInputElement>]
+            .filter((candidate) => {
+              try { return candidate.name === name && candidate.form === formKey; } catch { return false; }
+            });
+        }
+      } catch { fullMembers = []; }
       if (fullMembers.length > 0) {
         // The representative must be keyboard-focusable: the checked radio only
         // when it is itself tabbable (not disabled/hidden/inert/tabindex=-1);
         // otherwise the first tabbable member carries the group's stop.
-        const focusableMembers = fullMembers.filter((m) => isTabbable(m));
-        representative = focusableMembers.find((m) => m.checked) ?? focusableMembers[0];
+        // isTabbable/checked are guarded per member (a throwing member
+        // reads as not-tabbable / not-checked, never an escape).
+        const focusableMembers = fullMembers.filter((m) => { try { return isTabbable(m); } catch { return false; } });
+        representative = focusableMembers.find((m) => radioCheckedOf(m)) ?? focusableMembers[0];
       } else {
-        representative = members.find((m) => (m as HTMLInputElement).checked) ?? members[0];
+        representative = members.find((m) => radioCheckedOf(m)) ?? members[0];
       }
       if (representative && members.includes(representative)) radioTabStops.add(representative);
     }
@@ -2319,7 +2401,7 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
   // representative lives OUTSIDE this root, no in-root radio is a stop — filtering
   // to none, not admitting every in-root member as its own stop.
   const groupFiltered = items.filter(
-    (el) => !(isInputElement(el) && el.type === 'radio' && el.name) || radioTabStops.has(el),
+    (el) => radioNameOf(el) === null || radioTabStops.has(el),
   );
   // Positive tabindex sorts WITHIN its scope owner only, and scope groups are
   // flattened RECURSIVELY at their owner position: a nested scope's items are
@@ -4331,6 +4413,17 @@ export function useModalFocus(
       const scopeAt = openModalScopes.indexOf(scopeRecord);
       if (scopeAt >= 0) openModalScopes.splice(scopeAt, 1);
       if (!newerOpen) {
+        // Guarded restore reads (snapshotted once for this block): a
+        // throwing isConnected getter, document.body/documentElement
+        // read, or activeElement read must degrade to "not usable /
+        // not landed" instead of escaping the cleanup mid-restore.
+        const safeIsConnected = (el: HTMLElement | null | undefined): el is HTMLElement => {
+          try { return !!el?.isConnected; } catch { return false; }
+        };
+        let cleanupBody: unknown;
+        let cleanupDocumentElement: unknown;
+        try { cleanupBody = document.body; } catch { cleanupBody = undefined; }
+        try { cleanupDocumentElement = document.documentElement; } catch { cleanupDocumentElement = undefined; }
         // Restore-target resolution: `previous` was captured at mount —
         // for a same-commit nested mount that predates the parent's own
         // initial focus, so it can point OUTSIDE a scope that is still
@@ -4358,7 +4451,7 @@ export function useModalFocus(
           if (!el) return false;
           try { return isProgrammaticallyFocusable(el); } catch { return false; }
         };
-        const prevUsable = !!prev?.isConnected && prev !== document.body && prev !== document.documentElement
+        const prevUsable = safeIsConnected(prev) && prev !== cleanupBody && prev !== cleanupDocumentElement
           && (!topRemaining || (!!topDialog && composedContains(topDialog, prev)))
           && (!topRemaining || focusableNow(prev));
         // prevUsable is trusted only with LANDED verification (like the
@@ -4398,7 +4491,14 @@ export function useModalFocus(
             if (!candidate || candidate === landed) continue;
             try { candidate.focus(); } catch { continue; }
             const activeNow = deepActiveElement(document);
-            if (activeNow === candidate || document.activeElement === candidate) { landed = candidate; break; }
+            // Guarded activeElement read: a throwing getter keeps the
+            // deep-active verdict already computed instead of
+            // escaping the candidate loop.
+            let activeIsCandidate = activeNow === candidate;
+            if (!activeIsCandidate) {
+              try { activeIsCandidate = document.activeElement === candidate; } catch { activeIsCandidate = false; }
+            }
+            if (activeIsCandidate) { landed = candidate; break; }
           }
           if (!landed) {
             // Last resort inside a still-open scope: focus prev ONLY if it
@@ -4409,7 +4509,7 @@ export function useModalFocus(
             // programmatically focusable, else its first -1 descendant —
             // each verified, so a no-op focus() falls through instead of
             // stranding focus on <body>.
-            const prevInTop = !!prev?.isConnected && prev !== document.body && prev !== document.documentElement
+            const prevInTop = safeIsConnected(prev) && prev !== cleanupBody && prev !== cleanupDocumentElement
               && composedContains(topDialog, prev);
             const lastResort: Array<HTMLElement | undefined> = [];
             if (prevInTop && prev) lastResort.push(prev);
@@ -4451,13 +4551,13 @@ export function useModalFocus(
               focusOutsideDialogFallback(closingDialog)?.focus();
             } catch { /* stranded: best-effort tracker */ }
           };
-          if (!prev || prev === document.body || prev === document.documentElement) {
+          if (!prev || prev === cleanupBody || prev === cleanupDocumentElement) {
             // Body capture must not shadow the tracker: the captured
             // previous is <body> (opener click landed on body / focus
             // dropped there before mount), so restoring to it strands
             // focus — prefer the tracker's last real opener instead.
             focusTrackerIfDialogGone();
-          } else if (prev.isConnected) {
+          } else if (safeIsConnected(prev)) {
             // Guarded + landed-verified like every candidate above, and
             // gated on prev still being outside the closing dialog and
             // programmatically focusable NOW; a prev that fails either

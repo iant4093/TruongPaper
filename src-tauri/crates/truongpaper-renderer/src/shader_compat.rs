@@ -582,10 +582,26 @@ fn join_wrapped_const_decls(body: &str) -> String {
     out_lines.join("\n")
 }
 
+/// Whether `tok` is a sampler-family declaration type token for the
+/// shadow scan (`sampler2D`, `isamplerCubeArray`, HLSL `Texture2D`, …):
+/// a macro-named sampler declarator (`uniform sampler2D k;`) shadows
+/// the macro exactly like a numeric declaration does.
+fn is_sampler_decl_type(tok: &str) -> bool {
+    (tok.starts_with("sampler") && tok.len() > "sampler".len())
+        || (tok.starts_with("isampler") && tok.len() > "isampler".len())
+        || (tok.starts_with("usampler") && tok.len() > "usampler".len())
+        || (tok.starts_with("Texture") && tok.len() > "Texture".len())
+        || (tok.starts_with("texture") && tok.len() > "texture".len())
+}
+
 /// Whether `tok` is a declaration type token for the shadow scan
 /// (scalar/vector/matrix spellings incl. the `*1` aliases and `*m*`
-/// matrix forms, plus `void` for function names).
-fn is_shadow_decl_type(tok: &str) -> bool {
+/// matrix forms, plus `void` for function names). Custom declarator
+/// types — struct names and typedef aliases collected from the
+/// struct/typedef tables (`known_types`), and sampler-family types —
+/// are declaration starters too: `S k;` / `myf k;` / `sampler2D k;`
+/// shadow an active macro `k` just like `float k;` does.
+fn is_shadow_decl_type(tok: &str, known_types: &HashSet<String>) -> bool {
     matches!(
         tok,
         "void"
@@ -625,6 +641,8 @@ fn is_shadow_decl_type(tok: &str) -> bool {
             | "mat3"
             | "mat4"
     ) || crate::shader_preprocessor::parse_matrix_dims(tok).is_some()
+        || is_sampler_decl_type(tok)
+        || known_types.contains(tok)
 }
 
 /// Text after any leading qualifiers and a balanced `layout(…)`
@@ -686,15 +704,30 @@ fn skip_shadow_quals(mut rest: &str) -> &str {
 /// `float k)` (a parameter tail) all yield their name; a call tail
 /// (`float(k)`, `k`) yields `None` because the type token is fused
 /// with its `(` or absent.
-fn shadow_head_name(text: &str) -> Option<String> {
+fn shadow_head_name(text: &str, known_types: &HashSet<String>) -> Option<String> {
     let rest = skip_shadow_quals(text);
     let mut toks = rest.split_whitespace();
     let ty = toks.next()?;
-    if !is_shadow_decl_type(ty) {
+    // `struct S <name>`: the declarator follows the known struct name.
+    if ty == "struct" {
+        let struct_name = toks.next()?;
+        if !known_types.contains(struct_name) {
+            return None;
+        }
+        let name_tok = toks.next()?;
+        let name: String = name_tok
+            .trim_start_matches('*')
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        return (!name.is_empty()).then_some(name);
+    }
+    if !is_shadow_decl_type(ty, known_types) {
         return None;
     }
     let name_tok = toks.next()?;
     let name: String = name_tok
+        .trim_start_matches('*')
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect();
@@ -705,21 +738,81 @@ fn shadow_head_name(text: &str) -> Option<String> {
 /// strings masked) that are in `active`: statement-head declarations
 /// (grouped declarators included), function parameters and
 /// for-init declarators (the declaration tails after each `(`).
-fn shadow_decl_names(masked: &str, active: &HashSet<String>) -> Vec<String> {
+fn shadow_decl_names(
+    masked: &str,
+    active: &HashSet<String>,
+    known_types: &HashSet<String>,
+) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     let mut note = |name: &str, found: &mut Vec<String>| {
         if active.contains(name) && !found.iter().any(|n| n == name) {
             found.push(name.to_string());
         }
     };
+    // Declarator name of a typeless continuator part (`b` in
+    // `float f(float a, b)`, `m = 1` in `for (float k = 0, m = 1; …)`):
+    // a bare declarator head only — a leading identifier whose next
+    // char is not `(` (a call), `.` (a member access) or an operator
+    // other than `=`/`[` (assignment/decl tails keep their name).
+    let bare_declarator_name = |part: &str| -> Option<String> {
+        let rest = skip_shadow_quals(strip_braceless_prefix(part.trim()));
+        let rest = rest.trim_start_matches('*').trim_start();
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if name.is_empty()
+            || matches!(
+                name.as_str(),
+                "return"
+                    | "if"
+                    | "else"
+                    | "while"
+                    | "for"
+                    | "do"
+                    | "switch"
+                    | "case"
+                    | "default"
+                    | "break"
+                    | "continue"
+                    | "true"
+                    | "false"
+            )
+        {
+            return None;
+        }
+        let after = rest[name.len()..].trim_start();
+        if after.starts_with('(') || after.starts_with('.') {
+            return None;
+        }
+        Some(name)
+    };
     for seg in masked.split([';', '{', '}']) {
         // Statement head: `<type> <declarators>` up to any `(` (a
         // function name) — grouped lists split per declarator.
-        let rest = skip_shadow_quals(seg);
+        // Brace-less prefixes (`else float k;`, `if (c) float k;`,
+        // `case 1: float k;`, `default: float k;`) are stripped
+        // first, or the header token reads as the statement's type.
+        let rest = skip_shadow_quals(strip_braceless_prefix(seg));
         let mut toks = rest.split_whitespace();
         if let Some(ty) = toks.next() {
-            if is_shadow_decl_type(ty) && rest.len() > ty.len() {
-                let decl_text = rest[ty.len()..].split('(').next().unwrap_or("");
+            // `struct S <declarators>` with a known struct name.
+            let decl_rest: Option<&str> = if ty == "struct" {
+                let after_ty = rest[ty.len()..].trim_start();
+                let sname_end = after_ty
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(after_ty.len());
+                let sname = &after_ty[..sname_end];
+                known_types
+                    .contains(sname)
+                    .then_some(after_ty[sname_end..].trim_start())
+            } else if is_shadow_decl_type(ty, known_types) && rest.len() > ty.len() {
+                Some(rest[ty.len()..].trim_start())
+            } else {
+                None
+            };
+            if let Some(decl_rest) = decl_rest {
+                let decl_text = decl_rest.split('(').next().unwrap_or("");
                 for part in split_top_level(decl_text) {
                     let part = part.trim().trim_start_matches('*').trim_start();
                     let name: String = part
@@ -732,15 +825,31 @@ fn shadow_decl_names(masked: &str, active: &HashSet<String>) -> Vec<String> {
                 }
             }
         }
-        // Declaration tails after each `(`: function parameters and
-        // for-init heads. A call argument never matches (no
-        // `<type> <name>` head after its `(`).
-        for tail in seg.split('(').skip(1) {
-            for part in split_top_level(tail) {
-                if let Some(name) = shadow_head_name(part) {
+        // Declaration tails inside each parenthesised group: function
+        // parameters and for-init heads. A call argument never matches
+        // (no `<type> <name>` head, and typeless continuators only
+        // inherit after a typed head in the SAME group). Groups are
+        // read to their matching `)` when present (a nested call in
+        // an initializer must not leak its arguments into the outer
+        // list); an unclosed group (a `for(…;…)` init segment cut at
+        // its `;`) reads to the segment end, as before.
+        let mut open_at = 0usize;
+        while let Some(rel) = seg[open_at..].find('(') {
+            let open = open_at + rel;
+            let inner_end = matching_close_paren(seg, open).unwrap_or(seg.len());
+            let inner = &seg[open + 1..inner_end.min(seg.len())];
+            let mut inherited_type = false;
+            for part in split_top_level(inner) {
+                if let Some(name) = shadow_head_name(part, known_types) {
+                    inherited_type = true;
                     note(&name, &mut found);
+                } else if inherited_type {
+                    if let Some(name) = bare_declarator_name(part) {
+                        note(&name, &mut found);
+                    }
                 }
             }
+            open_at = open + 1;
         }
     }
     found
@@ -751,24 +860,48 @@ fn shadow_decl_names(masked: &str, active: &HashSet<String>) -> Vec<String> {
 /// [`fixup_hlsl_source`]), tracking `#define`/`#undef` pieces in
 /// output order. Pieces are the finished line's `\n`-separated
 /// segments; the mask carries block-comment state across them.
-fn undef_shadowed_macros(text: &str, active: &mut HashSet<String>) -> String {
+fn undef_shadowed_macros(
+    text: &str,
+    active: &mut HashSet<String>,
+    known_types: &HashSet<String>,
+    in_block: &mut bool,
+) -> String {
     if active.is_empty() && !text.contains("#define") {
         // Still nothing to track: source `#define`s in this line are
-        // picked up below only when the text carries one.
-        let mut in_block = false;
+        // picked up below only when the text carries one. The probe
+        // runs on a clone of the carried block-comment state so an
+        // early return still advances the caller's state across this
+        // text (a multi-line `/* … */` must stay masked on the next
+        // line's shadow scan).
+        let start_in_block = *in_block;
+        let mut probe_in_block = start_in_block;
         let has_define = text.split('\n').any(|p| {
-            mask_comments_line_stateful(p, &mut in_block)
+            mask_comments_line_stateful(p, &mut probe_in_block)
                 .trim_start()
                 .starts_with('#')
         });
+        *in_block = probe_in_block;
         if !has_define {
             return text.to_string();
         }
+        // The probe consumed its clone; the main pass re-scans from
+        // the saved line-start state (the caller keeps the probe's
+        // end state, which the identical main scan reproduces).
+        let mut main_in_block = start_in_block;
+        return undef_shadowed_macros_from(text, active, known_types, &mut main_in_block);
     }
-    let mut in_block = false;
+    undef_shadowed_macros_from(text, active, known_types, in_block)
+}
+
+fn undef_shadowed_macros_from(
+    text: &str,
+    active: &mut HashSet<String>,
+    known_types: &HashSet<String>,
+    in_block: &mut bool,
+) -> String {
     let mut out: Vec<String> = Vec::new();
     for piece in text.split('\n') {
-        let masked = mask_comments_line_stateful(piece, &mut in_block);
+        let masked = mask_comments_line_stateful(piece, in_block);
         let trimmed = masked.trim_start();
         if let Some(directive) = trimmed.strip_prefix('#') {
             let directive = directive.trim_start();
@@ -794,7 +927,7 @@ fn undef_shadowed_macros(text: &str, active: &mut HashSet<String>) -> String {
             out.push(piece.to_string());
             continue;
         }
-        for name in shadow_decl_names(&masked, active) {
+        for name in shadow_decl_names(&masked, active, known_types) {
             if active.remove(&name) {
                 out.push(format!("#undef {name}"));
             }
@@ -2434,6 +2567,66 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         Vec::new()
     };
 
+    // Known custom declarator types for the shadow scan at the loop
+    // tail: struct names and struct-typed variables' types from the
+    // tables above, plus `typedef` aliases (`typedef float myf;`,
+    // `typedef struct S MyS;`, `typedef struct { … } Alias;`). Without
+    // them `S k;` / `myf k;` under `#define k …` never got its `#undef`.
+    let shadow_known_types: HashSet<String> = {
+        let mut known: HashSet<String> = struct_fields.keys().cloned().collect();
+        known.extend(struct_var_types.values().cloned());
+        let typedef_body = comment_stripped_body.as_str();
+        let tbodytes = typedef_body.as_bytes();
+        for m in re!(r"\btypedef\b").find_iter(typedef_body) {
+            let start = m.end();
+            let mut depth = 0i32;
+            let mut semi = typedef_body.len();
+            let mut i = start;
+            while i < tbodytes.len() {
+                match tbodytes[i] {
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    b';' if depth <= 0 => {
+                        semi = i;
+                        break;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let seg = &typedef_body[start..semi];
+            let (alias_text, has_brace) = match seg.rfind('}') {
+                Some(close) => (&seg[close + 1..], true),
+                None => (seg, false),
+            };
+            for (idx, part) in split_top_level(alias_text).into_iter().enumerate() {
+                let idents: Vec<&str> = part
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                let alias = if has_brace || idx > 0 {
+                    idents.first().copied()
+                } else {
+                    // `<base-type-words> <alias>`: the alias is the
+                    // last identifier before any `(` declarator tail.
+                    let head = part.split('(').next().unwrap_or(part);
+                    head.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .filter(|t| !t.is_empty())
+                        .last()
+                };
+                if let Some(alias) = alias {
+                    if !matches!(
+                        alias,
+                        "struct" | "typedef" | "const" | "static" | "unsigned" | "signed"
+                    ) {
+                        known.insert(alias.to_string());
+                    }
+                }
+            }
+        }
+        known
+    };
+
     let mut out_lines: Vec<String> = Vec::new();
     for name in PREAMBLE_NAMES {
         // Any function definition of a preamble macro name needs the
@@ -2807,18 +3000,24 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             // from earlier lines included), plus a masked scan of `l`
             // itself (covers a line the alias pass above re-joined with
             // newlines, whose columns no longer match the body offsets).
+            // Byte-preserving comment/string mask of `l` (offsets align
+            // with `l`): the signature scan below and every brace count
+            // in this block (struct-body spans, depth at a `main`, the
+            // field-depth entry) read the mask, so a `{`/`}` inside a
+            // comment or string on this line never moves a span/depth.
+            let masked_l = {
+                let mut in_block = false;
+                l.split('\n')
+                    .map(|piece| mask_comments_line_stateful(piece, &mut in_block))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
             let sig_ranges: Vec<std::ops::Range<usize>> = {
                 let mut ranges: Vec<std::ops::Range<usize>> = void_main_tokens
                     .iter()
                     .filter(|&&(li, _, _)| li == line_idx)
                     .map(|&(_, s, e)| s..e)
                     .collect();
-                let mut in_block = false;
-                let masked_l = l
-                    .split('\n')
-                    .map(|piece| mask_comments_line_stateful(piece, &mut in_block))
-                    .collect::<Vec<_>>()
-                    .join("\n");
                 for m in re!(r"\bvoid\s+main\b").find_iter(&masked_l) {
                     let off = m.as_str().rfind("main").unwrap_or(0);
                     let s = m.start() + off;
@@ -2843,9 +3042,11 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             // declared after the struct closed on the same line
             // (`struct S{float main;}; void main(){vec2 main=uv;}`).
             let struct_body_ranges: Vec<(usize, usize)> = {
-                let bytes = l.as_bytes();
+                // Masked twin: a `struct`/brace inside a comment or
+                // string never opens or closes a body span here.
+                let bytes = masked_l.as_bytes();
                 let mut ranges = Vec::new();
-                for sm in re!(r"\bstruct\b").find_iter(&l) {
+                for sm in re!(r"\bstruct\b").find_iter(&masked_l) {
                     let mut open = None;
                     for (off, &b) in bytes[sm.end()..].iter().enumerate() {
                         if b == b'{' {
@@ -2858,7 +3059,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                     }
                     let Some(open) = open else { continue };
                     let mut bd = 0i32;
-                    let mut close = l.len();
+                    let mut close = masked_l.len();
                     for (off, &b) in bytes[open..].iter().enumerate() {
                         match b {
                             b'{' => bd += 1,
@@ -2888,8 +3089,8 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 // exempt the declaration like the accesses — renaming
                 // only the declaration left `obj.main` dangling.
                 let after_main = l[m.end()..].trim_start();
-                let depth_at_main = depth + l[..m.start()].matches('{').count() as i32
-                    - l[..m.start()].matches('}').count() as i32;
+                let depth_at_main = depth + masked_l[..m.start()].matches('{').count() as i32
+                    - masked_l[..m.start()].matches('}').count() as i32;
                 let in_struct_body = struct_body_ranges
                     .iter()
                     .any(|&(a, b)| m.start() >= a && m.start() < b)
@@ -2908,8 +3109,8 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             // the depth its own `{` opens (nested openers stack).
             for &(body_start, _close) in &struct_body_ranges {
                 let open = body_start - 1;
-                let entry = depth + l[..open].matches('{').count() as i32
-                    - l[..open].matches('}').count() as i32
+                let entry = depth + masked_l[..open].matches('{').count() as i32
+                    - masked_l[..open].matches('}').count() as i32
                     + 1;
                 struct_field_depths.push(entry);
             }
@@ -3392,6 +3593,11 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             .collect::<Vec<_>>()
             .join("\n");
 
+        // Block-comment state at this line's start, for the shadow
+        // scan below: it must resume mid-comment exactly where the
+        // previous finished line left off (its own per-call state
+        // reset read commented declarations as live code).
+        let undef_start_in_block = depth_in_block_comment;
         let code = strip_comments_line_stateful(&l, &mut depth_in_block_comment);
         depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
         while fn_stack.last().is_some_and(|&(entry, _, _)| depth <= entry) {
@@ -3403,7 +3609,13 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         // `#define k (u_x)`). Runs on the finished line so same-line
         // conversions (define piece before a trailing shadow piece)
         // see the macro in output order.
-        l = undef_shadowed_macros(&l, &mut macro_defined_active);
+        let mut undef_in_block = undef_start_in_block;
+        l = undef_shadowed_macros(
+            &l,
+            &mut macro_defined_active,
+            &shadow_known_types,
+            &mut undef_in_block,
+        );
         out_lines.push(l);
     }
 
@@ -4776,6 +4988,17 @@ fn fix_mixed_ternary_for_bool_depth(
             format!("{} ? {} : {}", cond.trim(), a, b)
         }
         (BranchKind::Numeric(a), BranchKind::Bool(b)) => {
+            format!("{} ? {} : {}", cond.trim(), a, b)
+        }
+        (BranchKind::Bool(a), BranchKind::Bool(b)) => {
+            // Both branches bool: the outer ternary needs no conversion,
+            // but a nested mixed ternary inside a branch was already
+            // fixed by the recursive `class_of` above — returning None
+            // here discarded that inner fix. Emit the rebuilt ternary
+            // only when a branch actually changed.
+            if a.trim() == then_b.trim() && b.trim() == else_b.trim() {
+                return None;
+            }
             format!("{} ? {} : {}", cond.trim(), a, b)
         }
         _ => return None,

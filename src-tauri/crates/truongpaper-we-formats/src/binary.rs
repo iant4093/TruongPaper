@@ -2660,11 +2660,11 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
         if matches!(marker, 0xC0 | 0xC1 | 0xC2) {
             // Validate the recorded frame the way zune's frame-header
             // parse does (mirroring photo-api's prescan): precision 8,
-            // nonzero dims, 1 or 3-4 components (a 2-component frame —
-            // or >4 — is rejected by zune and must never reach its
-            // components[2] indexing), seg_len == 8 + 3*ncomp, sampling
-            // hs in {1,2,4}, vs in 1..=4, quant table < 4, and no second
-            // SOF. Any failure fails the bound closed at the cap.
+            // nonzero dims, 1..=4 components (photo-api's twin accepts
+            // 2-component frames too; >4 is rejected), seg_len == 8 +
+            // 3*ncomp, sampling hs in {1,2,4}, vs in 1..=4, quant table
+            // < 4, and no second SOF. Any failure fails the bound closed
+            // at the cap.
             if sof_marker.is_some() || payload_len < 6 {
                 return CAP;
             }
@@ -2678,7 +2678,7 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
             let header_valid = sof[0] == 8
                 && width > 0
                 && height > 0
-                && (num_components == 1 || (3..=4).contains(&num_components))
+                && (1..=4).contains(&num_components)
                 && seg_len == 8 + 3 * num_components as u64;
             if !header_valid {
                 return CAP;
@@ -2727,13 +2727,16 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
     if !finished {
         return CAP;
     }
-    // APP entry-Vec slot overhead at doubling capacity, per kind
-    // (ICCChunk 32 B, GainMapInfo 24 B, ExtendedXmpSegment 56 B + 32 B
-    // guid Vec): `png_capacity_bound(count) * slot`, mirroring
-    // photo-api's finalize charge for its entry Vecs.
+    // APP entry-Vec slot overhead, per kind (ICCChunk 32 B,
+    // GainMapInfo 24 B, ExtendedXmpSegment 56 B + 32 B guid Vec). The
+    // ICC/GainMap Vecs are push-grown: at the final doubling growth
+    // the old half-capacity buffer coexists with the new one, so they
+    // charge the Vec GROWTH PEAK in slots
+    // (`png_vec_growth_peak_elems(count) * slot` — effectively 48 B /
+    // 36 B per capacity slot) instead of capacity alone.
     header_metadata = header_metadata
-        .saturating_add(png_capacity_bound(icc_entries).saturating_mul(32))
-        .saturating_add(png_capacity_bound(gainmap_entries).saturating_mul(24))
+        .saturating_add(png_vec_growth_peak_elems(icc_entries).saturating_mul(32))
+        .saturating_add(png_vec_growth_peak_elems(gainmap_entries).saturating_mul(24))
         .saturating_add(png_capacity_bound(ext_xmp_entries).saturating_mul(56 + 32));
     let overwritten_total = exif_charge
         .charge()
@@ -3113,8 +3116,11 @@ fn embedded_png_keyword_growth(data: &[u8]) -> u64 {
 /// never read by a single-frame decode beyond peeking the first such
 /// chunk's header (the decoder stops there), so that first post-final
 /// chunk charges header-only (0) and the walk stops. `0` for other
-/// formats.
-fn embedded_retained_bound(raw: &[u8]) -> u64 {
+/// formats. Published for the renderer's container-image decode path,
+/// which pre-charges this bound before constructing its decoder (the
+/// in-crate container path in `decode_tex_mipmap_to_rgba8_with_dims`
+/// already charges it before `into_decoder`).
+pub fn embedded_retained_bound(raw: &[u8]) -> u64 {
     const CAP: u64 = 512 * 1024 * 1024;
     if raw.starts_with(b"\xFF\xD8") {
         return embedded_jpeg_retained_bound(raw);

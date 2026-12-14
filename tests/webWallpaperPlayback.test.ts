@@ -10410,3 +10410,272 @@ it('round-45 #93: nested callHostSuspend — token save/restore keeps the outer 
   expect((B as unknown as CtxInstance).resumeCalls).toBe(1);
   expect(A.resumeCalls).toBe(1);
 });
+
+it('round-46 #93: ended-deferred-restart POSITIVE — play() while ended records restart intent; thaw seeks 0 + plays (direct, detach/reattach while paused, and throwing-seek sub-leg)', async () => {
+  const p = page();
+  const { win, playing } = p;
+  const observer = p.mutationObservers[0];
+  const ct = (el: InstanceType<typeof p.Media>) => el as unknown as { currentTime: number };
+  // Phase A — direct positive: ended element, play() issued while host-paused.
+  {
+    const el = new p.Media();
+    el.tagName = 'VIDEO';
+    el.ended = true;
+    ct(el).currentTime = 99;
+    win.__truongpaper_set_paused(true);
+    await playing.play(); // control
+    await el.play(); // deferred restart intent (ended at play time)
+    expect(el.paused).toBe(true); // suppressed while paused, no seek yet
+    expect(ct(el).currentTime).toBe(99);
+    win.__truongpaper_set_paused(false);
+    // Thaw: seek-to-0 FIRST, then play — a plain play() at the end would
+    // stay spent/ended, and skipping ended media would lose the restart.
+    expect(ct(el).currentTime).toBe(0);
+    expect(el.paused).toBe(false);
+    expect(playing.paused).toBe(false); // control replayed
+  }
+  // Phase B — detach/reattach while paused must KEEP the restart flag:
+  // removal parks the intent, reinsertion while still paused rejoins the
+  // thaw replay with the flag intact (not cleared as spent ended media).
+  {
+    const el = new p.Media();
+    el.tagName = 'VIDEO';
+    el.ended = true;
+    ct(el).currentTime = 77;
+    win.__truongpaper_set_paused(true);
+    await playing.play();
+    await el.play(); // ended-deferred restart intent
+    el.isConnected = false;
+    observer.cb([{ target: p.root, addedNodes: [], removedNodes: [el] }] as never); // park detached-resume
+    el.isConnected = true;
+    observer.cb([{ target: p.root, addedNodes: [el], removedNodes: [] }] as never); // reattach, still paused
+    expect(el.paused).toBe(true); // reattach while paused does not restart yet
+    expect(ct(el).currentTime).toBe(77);
+    win.__truongpaper_set_paused(false);
+    expect(ct(el).currentTime).toBe(0); // restart survived the detach park
+    expect(el.paused).toBe(false);
+    expect(playing.paused).toBe(false);
+  }
+  // Phase C — negative control: deferred play recorded while NOT ended,
+  // element ends afterwards (no play-while-ended): the park alone must
+  // NOT manufacture restart intent — thaw skips it, no seek.
+  {
+    const el = new p.Media();
+    el.tagName = 'VIDEO';
+    el.ended = false;
+    ct(el).currentTime = 66;
+    win.__truongpaper_set_paused(true);
+    await playing.play();
+    await el.play(); // deferred intent WITHOUT the restart flag
+    el.ended = true; // ends while paused, no further play()
+    el.isConnected = false;
+    observer.cb([{ target: p.root, addedNodes: [], removedNodes: [el] }] as never);
+    el.isConnected = true;
+    observer.cb([{ target: p.root, addedNodes: [el], removedNodes: [] }] as never);
+    win.__truongpaper_set_paused(false);
+    expect(ct(el).currentTime).toBe(66); // no restart seek
+    expect(el.paused).toBe(true); // skipped as spent ended media
+    expect(playing.paused).toBe(false);
+  }
+  // Phase D — throwing-seek sub-leg: the thaw seek throws, but the play
+  // must still run (the seek is guarded separately; native play() on an
+  // ended element restarts in real engines).
+  {
+    const el = new p.Media();
+    el.tagName = 'VIDEO';
+    el.ended = true;
+    let seekAttempts = 0;
+    Object.defineProperty(el, 'currentTime', {
+      configurable: true,
+      enumerable: true,
+      get: () => 55,
+      set: () => { seekAttempts += 1; throw new Error('seek exploded46'); },
+    });
+    win.__truongpaper_set_paused(true);
+    await playing.play();
+    await el.play(); // ended-deferred restart intent
+    win.__truongpaper_set_paused(false);
+    expect(seekAttempts).toBe(1); // the throwing seek was attempted once
+    expect(el.paused).toBe(false); // …and the play still landed
+    expect(playing.paused).toBe(false);
+  }
+});
+
+it('round-46 #93: wrapped play() with a THROWING ended getter — no escape into the page, throw counts as not-ended (no restart flag)', async () => {
+  const p = page();
+  const { win, playing } = p;
+  const ct = (el: InstanceType<typeof p.Media>) => el as unknown as { currentTime: number };
+  const armThrowingEnded = (el: InstanceType<typeof p.Media>) => {
+    Object.defineProperty(el, 'ended', {
+      configurable: true,
+      enumerable: true,
+      get() { throw new Error('ended getter exploded46'); },
+    });
+  };
+  // Phase A — heal to ENDED before thaw: if the throwing read had been
+  // counted as ended-at-play, the restart flag would seek+play here;
+  // correctly it counts as not-ended, so ended media is skipped, no seek.
+  {
+    const el = new p.Media();
+    el.tagName = 'VIDEO';
+    ct(el).currentTime = 55;
+    armThrowingEnded(el);
+    expect(() => el.ended).toThrow(/ended getter exploded46/); // precondition: the getter really throws
+    win.__truongpaper_set_paused(true);
+    await playing.play();
+    await expect(el.play()).resolves.toBeUndefined(); // guarded read: play() does not throw into the page
+    expect(el.paused).toBe(true); // deferred intent recorded, suppressed while paused
+    delete (el as unknown as Record<string, unknown>).ended;
+    el.ended = true; // heal: now genuinely ended, but no restart intent was recorded
+    win.__truongpaper_set_paused(false);
+    expect(ct(el).currentTime).toBe(55); // no restart seek
+    expect(el.paused).toBe(true); // skipped as spent ended media
+    expect(playing.paused).toBe(false);
+  }
+  // Phase B — heal to NOT ended before thaw: the deferred intent recorded
+  // under the throwing getter still replays normally (no seek).
+  {
+    const el = new p.Media();
+    el.tagName = 'VIDEO';
+    ct(el).currentTime = 44;
+    armThrowingEnded(el);
+    win.__truongpaper_set_paused(true);
+    await playing.play();
+    await expect(el.play()).resolves.toBeUndefined();
+    delete (el as unknown as Record<string, unknown>).ended;
+    el.ended = false;
+    win.__truongpaper_set_paused(false);
+    expect(el.paused).toBe(false); // replayed at thaw
+    expect(ct(el).currentTime).toBe(44); // normal replay: no restart seek
+    expect(playing.paused).toBe(false);
+  }
+});
+
+it('round-46 #93: removal-fingerprint spare POSITIVE — post-removal play() with another source present survives the removal reset leg; contains/empty-snapshot controls discard', async () => {
+  const p = page();
+  const { win, playing } = p;
+  const observer = p.mutationObservers[0];
+  // Phase A — POSITIVE spare (mirrors the round-33 append leg): the
+  // removed source is gone from children BEFORE play() records intent,
+  // and another source remains (positive snapshot evidence), so the
+  // play-time snapshot {keep} proves a post-removal recording and the
+  // removal reset leg spares it.
+  {
+    const el = new p.Media();
+    el.tagName = 'VIDEO';
+    const keep = new p.FakeSourceElement();
+    keep.parentNode = el;
+    const gone = new p.FakeSourceElement();
+    gone.parentNode = el;
+    el.children.push(keep, gone);
+    win.__truongpaper_set_paused(true);
+    await playing.play(); // control
+    el.children.splice(el.children.indexOf(gone), 1); // removal lands before the play
+    await el.play(); // snapshot {keep}: size > 0, does not contain `gone`
+    expect(el.paused).toBe(true); // suppressed while paused
+    observer.cb([{ target: el, addedNodes: [], removedNodes: [gone] }] as never);
+    win.__truongpaper_set_paused(false);
+    expect(el.paused).toBe(false); // SPARED: post-removal intent replayed at thaw
+    expect(playing.paused).toBe(false);
+  }
+  // Phase B — CONTAINS control: play() recorded while `gone` was still
+  // in the snapshot, so the removal leg must DISCARD (no spare).
+  {
+    const el = new p.Media();
+    el.tagName = 'VIDEO';
+    const keep = new p.FakeSourceElement();
+    keep.parentNode = el;
+    const gone = new p.FakeSourceElement();
+    gone.parentNode = el;
+    el.children.push(keep, gone);
+    win.__truongpaper_set_paused(true);
+    await playing.play();
+    await el.play(); // snapshot {keep, gone} — contains the removed node
+    el.children.splice(el.children.indexOf(gone), 1);
+    observer.cb([{ target: el, addedNodes: [], removedNodes: [gone] }] as never);
+    win.__truongpaper_set_paused(false);
+    expect(el.paused).toBe(true); // NOT replayed: snapshot contains the removed source
+    expect(playing.paused).toBe(false);
+  }
+  // Phase C — EMPTY-snapshot control: no source in the snapshot at play
+  // proves nothing about the removed node (the play may precede the
+  // removal) — the spare requires positive evidence, so DISCARD.
+  {
+    const el = new p.Media();
+    el.tagName = 'VIDEO';
+    const gone = new p.FakeSourceElement();
+    gone.parentNode = el;
+    win.__truongpaper_set_paused(true);
+    await playing.play();
+    await el.play(); // snapshot {} — empty
+    observer.cb([{ target: el, addedNodes: [], removedNodes: [gone] }] as never);
+    win.__truongpaper_set_paused(false);
+    expect(el.paused).toBe(true); // NOT replayed: empty snapshot never spares
+    expect(playing.paused).toBe(false);
+  }
+  // Phase D — removal CONTAINS-control (subtree): the removed node is a
+  // container whose subtree contains the tracked media — the drop walk
+  // must find and park the descendant's deferred intent, so a
+  // reinsertion of the subtree while paused restores it for the thaw.
+  {
+    const inner = new p.Media();
+    inner.tagName = 'VIDEO';
+    win.__truongpaper_set_paused(true);
+    await playing.play();
+    await inner.play(); // deferred intent
+    const box = { children: [inner] };
+    inner.isConnected = false;
+    observer.cb([{ target: p.root, addedNodes: [], removedNodes: [box] }] as never); // subtree removal parks inner
+    inner.isConnected = true;
+    observer.cb([{ target: p.root, addedNodes: [box], removedNodes: [] }] as never); // subtree reinsertion, still paused
+    expect(inner.paused).toBe(true); // restored as deferred intent, not yet played
+    win.__truongpaper_set_paused(false);
+    expect(inner.paused).toBe(false); // replayed at thaw
+    expect(playing.paused).toBe(false);
+  }
+});
+
+it('round-46 #93: source-reset multi-record continuation — hostile removedNodes / target getters on the first record do not abort later records’ reset legs', async () => {
+  const p = page();
+  const { win, idle, playing } = p;
+  // Phase A — hostile removedNodes getter first, good REMOVAL record second.
+  {
+    win.__truongpaper_set_paused(true);
+    await idle.play();
+    await playing.play();
+    const source = new p.FakeSourceElement();
+    source.parentNode = idle;
+    const hostile: { target: typeof idle; addedNodes: unknown[] } = { target: idle, addedNodes: [] };
+    Object.defineProperty(hostile, 'removedNodes', {
+      configurable: true,
+      enumerable: true,
+      get() { throw new Error('removedNodes exploded46'); },
+    });
+    const good = { target: idle, addedNodes: [], removedNodes: [source] };
+    expect(() => p.mutationObservers[0].cb([hostile, good] as never)).not.toThrow();
+    win.__truongpaper_set_paused(false);
+    // The good record's removal reset leg ran despite the hostile first
+    // record: idle's deferred play was discarded; the control replays.
+    expect(idle.paused).toBe(true);
+    expect(playing.paused).toBe(false);
+  }
+  // Phase B — hostile target getter first, good APPEND record second.
+  {
+    win.__truongpaper_set_paused(true);
+    await idle.play();
+    await playing.play();
+    const source = new p.FakeSourceElement();
+    source.parentNode = idle;
+    const hostile: { addedNodes: unknown[]; removedNodes: unknown[] } = { addedNodes: [], removedNodes: [] };
+    Object.defineProperty(hostile, 'target', {
+      configurable: true,
+      enumerable: true,
+      get() { throw new Error('target exploded46'); },
+    });
+    const good = { target: idle, addedNodes: [source], removedNodes: [] };
+    expect(() => p.mutationObservers[0].cb([hostile, good] as never)).not.toThrow();
+    win.__truongpaper_set_paused(false);
+    expect(idle.paused).toBe(true); // append reset leg discarded, hostile target notwithstanding
+    expect(playing.paused).toBe(false);
+  }
+});

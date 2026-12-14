@@ -20,23 +20,30 @@ const safeErrorText = (error: unknown): string => {
   } catch { return 'Unknown error'; }
 };
 
+/** Largest renderable QR dimension (rows and columns alike). A real QR
+ *  tops out around version 40 (~177 modules, ~200 with quiet zone), so
+ *  512 leaves generous headroom while bounding the canvas allocation and
+ *  the draw loop against a corrupt/huge foreign matrix. */
+const MAX_QR_DIMENSION = 512;
+
 /** Whether a QR matrix is actually renderable: a non-empty list of array
  *  rows with at least one column and at least one dark (truthy) cell.
  *  An empty/all-light/corrupt matrix must show the retry (Show/New QR)
  *  state, not a blank canvas announced as "QR code ready". */
 const usableQrMatrix = (matrix: unknown): matrix is boolean[][] => {
   try {
-    if (!Array.isArray(matrix) || matrix.length === 0) return false;
+    if (!Array.isArray(matrix) || matrix.length === 0 || matrix.length > MAX_QR_DIMENSION) return false;
     let cols = 0;
     let hasDark = false;
     for (const row of matrix) {
-      if (!Array.isArray(row) || row.length === 0) return false;
+      if (!Array.isArray(row) || row.length === 0 || row.length > MAX_QR_DIMENSION) return false;
       cols = Math.max(cols, row.length);
+      if (cols > MAX_QR_DIMENSION) return false;
       for (const cell of row) {
         try { if (cell) hasDark = true; } catch { return false; }
       }
     }
-    return cols > 0 && hasDark;
+    return cols > 0 && cols <= MAX_QR_DIMENSION && hasDark;
   } catch { return false; }
 };
 
@@ -190,7 +197,9 @@ export const SteamAuthModal: React.FC = () => {
     headingLandedRef.current = false;
     setStartingAttempt(false);
     setVerifying(false);
-    closeSteamAuthModal();
+    // Guarded store close: a synchronous throw must not escape the click /
+    // backdrop / Escape path — the local close above already completed.
+    try { closeSteamAuthModal(); } catch { /* guarded: local close stands */ }
   };
 
   // Nothing starts on its own: the QR session begins when the user asks for it.
@@ -323,7 +332,9 @@ export const SteamAuthModal: React.FC = () => {
     // reads as a light cell instead of aborting the draw mid-QR).
     const rows = qrMatrix.length;
     const cols = qrMatrix.reduce((max, row) => (Array.isArray(row) ? Math.max(max, row.length) : max), 0);
-    if (cols <= 0) return;
+    // Draw bound (usableQrMatrix parity, rechecked here): an oversized
+    // matrix never resizes the canvas or enters the draw loop.
+    if (cols <= 0 || rows > MAX_QR_DIMENSION || cols > MAX_QR_DIMENSION) return;
     const quietZone = 4;
     const modulePx = 5;
     canvas.width = (cols + quietZone * 2) * modulePx;

@@ -239,6 +239,82 @@ describe('wallpaper load errors', () => {
     expect((screen.getByRole('button', { name: /^Try again:/ }) as HTMLButtonElement).disabled).toBe(false);
   });
 
+  it('round-46 #96: PlaybackBar hostile wallpaperErrors — a throwing entry getter degrades only that entry (the good display’s card still renders); foreign map shapes render no cards and never throw', async () => {
+    await act(async () => { render(<App />); });
+    await screen.findByRole('button', { name: 'Details for Neon Rain City' });
+    const hostileErrors: Record<string, unknown> = {
+      'DISPLAY-2': { wallpaperId: NEON, message: 'GPU lost hostile96' },
+    };
+    Object.defineProperty(hostileErrors, 'DISPLAY-1', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('wallpaperErrors entry getter exploded96'); },
+    });
+    await act(async () => { useAppStore.setState({ wallpaperErrors: hostileErrors as never }); });
+    await act(async () => {});
+    // The good entry still renders its card; the hostile entry degrades
+    // to dropped (no card, no throw through the render).
+    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
+    expect(screen.getByText('GPU lost hostile96')).toBeTruthy();
+    expect(screen.getAllByRole('button', { name: /^Try again:/ })).toHaveLength(1);
+    // Foreign map shapes: no cards, bar survives.
+    for (const foreign of ['not-a-map', ['array-entry'], null, 42] as never[]) {
+      await act(async () => { useAppStore.setState({ wallpaperErrors: foreign }); });
+      await act(async () => {});
+      expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull();
+      expect(screen.getByRole('button', { name: 'Details for Neon Rain City' })).toBeTruthy();
+    }
+    // Healthy map again: the card path still works after the hostile legs.
+    await act(async () => { await fail('GPU lost healed96'); });
+    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
+  });
+
+  it('round-46 #96: PlaybackBar hostile activeSource — a throwing/null activeSource on the selected monitor degrades to no-rotation info (bar renders, Next disabled, hint shows); healing restores rotation', async () => {
+    await act(async () => { render(<App />); });
+    await screen.findByRole('button', { name: 'Details for Neon Rain City' });
+    await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-1'); });
+    const originalMonitors = useAppStore.getState().monitors;
+    const nextBtn = () => document.querySelector('[data-playback-action="next"]') as HTMLButtonElement;
+    const nowPlayingTitle = () => document.querySelector('.now-playing-title')?.textContent;
+    // Phase A — throwing activeSource getter on the selected monitor.
+    {
+      const hostile = { ...originalMonitors[0] };
+      Object.defineProperty(hostile, 'activeSource', {
+        configurable: true, enumerable: true,
+        get() { throw new Error('activeSource getter exploded96'); },
+      });
+      await act(async () => {
+        useAppStore.setState({ monitors: [hostile, ...originalMonitors.slice(1)] as never });
+      });
+      await act(async () => {});
+      // Whole-selector guard: bar renders degraded — no rotation, the
+      // photos/playlists hint shows, title falls back, shell survives.
+      expect(nowPlayingTitle()).toBe('No wallpaper selected');
+      expect(nextBtn().disabled).toBe(true);
+      expect(screen.getByText('Next is for photos and playlists.')).toBeTruthy();
+      expect(document.querySelector('.playback-bar')).toBeTruthy();
+    }
+    // Phase B — null activeSource: same degradation, no throw.
+    {
+      const nulled = { ...originalMonitors[0], activeSource: null };
+      await act(async () => {
+        useAppStore.setState({ monitors: [nulled, ...originalMonitors.slice(1)] as never });
+      });
+      await act(async () => {});
+      // Null source: the whole-selector guard falls back, and the
+      // fallback still resolves the display's current PHOTO (title from
+      // the photo path) — but kind is undefined so rotation stays off.
+      expect(nowPlayingTitle()).toBe('Bald Mountain 11/1');
+      expect(nextBtn().disabled).toBe(true);
+      expect(screen.getByText('Next is for photos and playlists.')).toBeTruthy();
+    }
+    // Phase C — heal: original monitors restore rotation (DISPLAY-1 is
+    // photo_api seeded, so Next enables and the title returns).
+    await act(async () => { useAppStore.setState({ monitors: originalMonitors }); });
+    await act(async () => {});
+    await vi.waitFor(() => expect(nextBtn().disabled).toBe(false));
+    expect(nowPlayingTitle()).not.toBe('No wallpaper selected');
+  });
+
   it('shows the same line in the tray popover and its Try again retries the display source', async () => {
     await act(async () => { render(<TrayApp />); });
     await screen.findByRole('button', { name: 'Next photo' });

@@ -144,6 +144,50 @@ export const LocalImport: React.FC<{
   const safeHasClass = (el: unknown, className: string): boolean => {
     try { return el instanceof Element ? !!el.classList?.contains(className) : false; } catch { return false; }
   };
+  // Guarded event-field reads: a foreign/synthetic event whose
+  // property getters throw (target/relatedTarget/pointerId/type/
+  // button/clientX/clientY/key/repeat) must degrade to the fallback
+  // instead of escaping the handler that read it. The CALLS are
+  // guarded the same way (a throwing preventDefault/stop*).
+  const safeRead = <T,>(read: () => T, fallback: T): T => {
+    try { return read(); } catch { return fallback; }
+  };
+  const safeEventTarget = (event: Event): EventTarget | null => safeRead(() => event.target, null);
+  const safeRelatedTarget = (event: FocusEvent): EventTarget | null => safeRead(() => event.relatedTarget as EventTarget | null, null);
+  const safePointerId = (event: Event): number | null => safeRead(() => {
+    const value: unknown = (event as PointerEvent).pointerId;
+    return typeof value === 'number' ? value : null;
+  }, null);
+  const safePointerType = (event: Event): string | null => safeRead(() => {
+    const value: unknown = (event as PointerEvent).pointerType;
+    return typeof value === 'string' ? value : null;
+  }, null);
+  const safePointerButton = (event: Event): number | null => safeRead(() => {
+    const value: unknown = (event as PointerEvent).button;
+    return typeof value === 'number' ? value : null;
+  }, null);
+  const safeClientX = (event: Event): number | null => safeRead(() => {
+    const value: unknown = (event as PointerEvent).clientX;
+    return typeof value === 'number' ? value : null;
+  }, null);
+  const safeClientY = (event: Event): number | null => safeRead(() => {
+    const value: unknown = (event as PointerEvent).clientY;
+    return typeof value === 'number' ? value : null;
+  }, null);
+  // Structural (DOM Event or React synthetic event): the method
+  // READ itself may throw on a foreign event — both reads are guarded.
+  const safePreventDefault = (event: { preventDefault?: unknown }): void => {
+    try {
+      const fn = event.preventDefault;
+      if (typeof fn === 'function') fn.call(event);
+    } catch { /* preventDefault guarded */ }
+  };
+  const safeStopPropagation = (event: Event): void => {
+    try { event.stopPropagation(); } catch { /* stopPropagation guarded */ }
+  };
+  const safeStopImmediatePropagation = (event: Event): void => {
+    try { event.stopImmediatePropagation(); } catch { /* stopImmediatePropagation guarded */ }
+  };
   // Guarded visibility reads: a throwing `hidden`/`visibilityState`
   // getter reads as not-hidden instead of escaping the listener.
   const documentIsHidden = (): boolean => {
@@ -188,7 +232,7 @@ export const LocalImport: React.FC<{
     }
   };
   useEffect(() => {
-    const outside = (event: Event) => !safeContains(root.current, event.target);
+    const outside = (event: Event) => !safeContains(root.current, safeEventTarget(event));
     const onAway = (event: Event) => {
       if (importInFlightRef.current && outside(event)) importAwayRef.current = true;
     };
@@ -206,20 +250,23 @@ export const LocalImport: React.FC<{
       } catch { /* unreadable scroll-key read: not an away move */ }
     };
     const onEscapeDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || !suppressEscapeRepeatRef.current) return;
+      // Guarded key/repeat reads + guarded swallow calls: a throwing
+      // getter/method on a foreign event must not escape this listener.
+      const keyValue = safeRead(() => event.key, '');
+      if (keyValue !== 'Escape' || !suppressEscapeRepeatRef.current) return;
       // Keyed on repeat state, not the armed flag alone: a FRESH (non-repeat)
       // Escape after a missed keyup is a new press — disarm and let it pass
       // instead of dead-pressing it once. Only auto-repeats of the original
       // held press are swallowed, and each one refreshes the failsafe so a
       // still-held key stays suppressed well past the original 5s bound.
-      if (!event.repeat) { clearSuppressEscapeGuard(); return; }
-      event.preventDefault();
-      event.stopPropagation();
-      event.stopImmediatePropagation();
+      if (!safeRead(() => event.repeat, false)) { clearSuppressEscapeGuard(); return; }
+      safePreventDefault(event);
+      safeStopPropagation(event);
+      safeStopImmediatePropagation(event);
       armSuppressEscapeGuard();
     };
     const onEscapeUp = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') clearSuppressEscapeGuard();
+      if (safeRead(() => event.key, '') === 'Escape') clearSuppressEscapeGuard();
     };
     // A missed keyup (key released in another app, a native dialog or an
     // iframe swallowed it) must not leave the guard armed forever,
@@ -312,12 +359,13 @@ export const LocalImport: React.FC<{
 
   useEffect(() => {
     if (!choosing) return;
-    const away = (event: Event) => { if (!safeContains(root.current, event.target)) setChoosing(false); };
+    const away = (event: Event) => { if (!safeContains(root.current, safeEventTarget(event))) setChoosing(false); };
     const key = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        event.stopImmediatePropagation();
+      // Guarded key/repeat reads + swallow calls (see onEscapeDown).
+      if (safeRead(() => event.key, '') === 'Escape') {
+        safePreventDefault(event);
+        safeStopPropagation(event);
+        safeStopImmediatePropagation(event);
         // Arm the held guard BEFORE the repeat return: a repeat seen
         // first by THIS handler (the menu opened mid-hold, so the initial
         // press predates both handlers) must still arm the mount-level
@@ -328,7 +376,7 @@ export const LocalImport: React.FC<{
         // Auto-repeat of the held Escape that is closing this menu: swallow
         // it (and keep swallowing via the mount-level guard until keyup)
         // instead of letting repeats reach the drawer beneath.
-        if (event.repeat) return;
+        if (safeRead(() => event.repeat, false)) return;
         // (Guard armed above; its failsafe is refreshed by every repeat
         // the mount-level handler swallows, so a long hold stays
         // suppressed; a missed keyup still bounds it, and the next FRESH
@@ -338,13 +386,15 @@ export const LocalImport: React.FC<{
       }
     };
     const pointerDown = (event: Event) => {
-      const pe = event as PointerEvent;
-      const pid = typeof pe.pointerId === 'number' ? pe.pointerId : null;
+      const pid = safePointerId(event);
       // Ignore other pointers/buttons: a second finger (or a non-primary
-      // mouse button) must not hijack the tracked press.
+      // mouse button) must not hijack the tracked press. Guarded
+      // pointerId/type/button reads: a throwing getter reads as
+      // absent (null), never as a hijack/ignore verdict.
       if (pressedPointerIdRef.current !== null && pid !== null && pid !== pressedPointerIdRef.current) return;
-      if (pe.pointerType === 'mouse' && typeof pe.button === 'number' && pe.button !== 0) return;
-      const target = event.target;
+      const pointerButton = safePointerButton(event);
+      if (safePointerType(event) === 'mouse' && pointerButton !== null && pointerButton !== 0) return;
+      const target = safeEventTarget(event);
       // Internal includes the TRIGGER: with focus inside the menu, a trigger
       // press blurts the focused item to null before the click — treating it
       // as internal lets that click toggle the menu closed on the first try
@@ -375,7 +425,7 @@ export const LocalImport: React.FC<{
         // mousedown default on the non-focusable padding would otherwise
         // drop focus to <body> AFTER this capture-phase focus() (and the
         // clearItemPress() in this branch makes the pointerup restore unreachable).
-        pe.preventDefault?.();
+        safePreventDefault(event);
         clearItemPress();
         setChoosing(false);
         safeFocus(triggerRef.current);
@@ -403,12 +453,13 @@ export const LocalImport: React.FC<{
       } catch { /* contains guarded: focus restore is best-effort */ }
     };
     const pointerUp = (event: Event) => {
-      const pe = event as PointerEvent;
-      const pid = typeof pe.pointerId === 'number' ? pe.pointerId : null;
+      const pid = safePointerId(event);
       if (pressedPointerIdRef.current !== null && pid !== null && pid !== pressedPointerIdRef.current) return;
       // Ignore non-primary button releases (a right-button pointerup must
       // not hijack/close the tracked left-button press), like pointerdown.
-      if (pe.pointerType === 'mouse' && typeof pe.button === 'number' && pe.button !== 0) return;
+      // Guarded pointerId/type/button reads (pointerdown parity).
+      const pointerButton = safePointerButton(event);
+      if (safePointerType(event) === 'mouse' && pointerButton !== null && pointerButton !== 0) return;
       // Drag-off release: pressed on a menu item, released anywhere else
       // (another item, menu padding, outside the popover) — no click will
       // land on the pressed item, so close rather than leave a stale open
@@ -417,14 +468,18 @@ export const LocalImport: React.FC<{
       // rect (capture-phase listener, as registered below).
       const pressedItem = pressedItemRef.current;
       if (menuItemPressRef.current && pressedItem) {
-        const target = event.target;
+        const target = safeEventTarget(event);
         const releaseItem = safeClosest(target, '.menu-item');
-        // Guarded rect: a throwing getBoundingClientRect reads as
-        // outside (fail-safe close below, which clears the press state
-        // incl. menuPointerDownRef) instead of escaping pointerup.
+        // Guarded rect + coordinates: a throwing getBoundingClientRect
+        // reads as outside (fail-safe close below, which clears the
+        // press state incl. menuPointerDownRef); a throwing/absent
+        // clientX/Y falls back to the rect-only ruling — neither
+        // escapes pointerup.
         const rect = safeBoundingRect(pressedItem);
-        const withinRect = rect !== null && typeof pe.clientX === 'number' && typeof pe.clientY === 'number'
-          ? pe.clientX >= rect.left && pe.clientX <= rect.right && pe.clientY >= rect.top && pe.clientY <= rect.bottom
+        const clientX = safeClientX(event);
+        const clientY = safeClientY(event);
+        const withinRect = rect !== null && clientX !== null && clientY !== null
+          ? clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom
           : rect !== null;
         if (releaseItem !== pressedItem || !withinRect) {
           clearItemPress();
@@ -454,8 +509,10 @@ export const LocalImport: React.FC<{
         // so the close below clears the press state incl.
         // menuPointerDownRef instead of escaping pointerup.
         const rect = safeBoundingRect(pressedInside);
-        const withinRect = rect !== null && typeof pe.clientX === 'number' && typeof pe.clientY === 'number'
-          ? pe.clientX >= rect.left && pe.clientX <= rect.right && pe.clientY >= rect.top && pe.clientY <= rect.bottom
+        const clientX = safeClientX(event);
+        const clientY = safeClientY(event);
+        const withinRect = rect !== null && clientX !== null && clientY !== null
+          ? clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom
           : rect !== null;
         if (!withinRect) {
           clearItemPress();
@@ -480,7 +537,7 @@ export const LocalImport: React.FC<{
       try { window.setTimeout(clearPressState, 0); } catch { clearPressState(); }
     };
     const pointerCancel = (event: Event) => {
-      const pid = typeof (event as PointerEvent).pointerId === 'number' ? (event as PointerEvent).pointerId : null;
+      const pid = safePointerId(event);
       // Untracked cancel (no press recorded — e.g. the menu just opened by
       // keyboard and a stray/foreign pointercancel arrives): there is no
       // press to cancel, so it must not close the just-opened menu. A
@@ -504,10 +561,10 @@ export const LocalImport: React.FC<{
     // to <body> after the pointerdown restore (engines/tests that surface
     // mousedown separately from pointerdown).
     const paddingMouseDown = (event: Event) => {
-      const target = event.target;
+      const target = safeEventTarget(event);
       if (!safeContains(root.current, target)) return;
       if (!safeClosest(target, '.menu-popover') || safeClosest(target, '.menu-item')) return;
-      event.preventDefault();
+      safePreventDefault(event);
     };
     // Release outside the window may never reach the document: window
     // blur / page hide closes and clears the press state. Like Escape/
@@ -525,7 +582,10 @@ export const LocalImport: React.FC<{
       // A popover-PADDING press is outside-ish, though: it blurs the
       // focused item to <body> with no item click to follow, stranding
       // the open menu — close it and restore focus to the trigger.
-      if (!event.relatedTarget && menuPointerDownRef.current) {
+      // Guarded relatedTarget read: a throwing getter reads as null
+      // (the null-blur semantics below) instead of escaping focusout.
+      const relatedTarget = safeRelatedTarget(event);
+      if (!relatedTarget && menuPointerDownRef.current) {
         const pressedEl = pressedInsideRef.current;
         if (pressedEl && !menuItemPressRef.current && safeHasClass(pressedEl, 'menu-popover')) {
           clearItemPress();
@@ -534,7 +594,7 @@ export const LocalImport: React.FC<{
         }
         return;
       }
-      if (root.current && !safeContains(root.current, event.relatedTarget)) {
+      if (root.current && !safeContains(root.current, relatedTarget)) {
         clearItemPress();
         setChoosing(false);
       }
@@ -544,7 +604,7 @@ export const LocalImport: React.FC<{
     // a padding press dropped it to <body>), close instead of leaving a
     // stale menu that captures Escape later.
     const focusIn = (event: Event) => {
-      if (!safeContains(root.current, event.target)) {
+      if (!safeContains(root.current, safeEventTarget(event))) {
         clearItemPress();
         setChoosing(false);
       }
@@ -624,7 +684,18 @@ export const LocalImport: React.FC<{
         hadTriggerFocusAtStart = true;
         return;
       }
-      const path = Array.isArray(selected) ? selected[0] : selected;
+      // Guarded result extraction: a foreign dialog result whose
+      // array check/index read throws must surface through
+      // reportError (finally still clears busy + refocuses) instead
+      // of escaping pick() as an unhandled rejection.
+      let path: string | null;
+      try {
+        path = Array.isArray(selected) ? selected[0] : selected;
+      } catch (err) {
+        if (!isCancelled(err)) reportError(safeErrorText(err));
+        hadTriggerFocusAtStart = true;
+        return;
+      }
       if (!path) { hadTriggerFocusAtStart = true; return; }
       try { hadTriggerFocusAtStart = document.activeElement === triggerRef.current; } catch { /* keep the start capture */ }
       let importedItem: WallpaperItem | null = null;
@@ -659,33 +730,37 @@ export const LocalImport: React.FC<{
   return (
     <span className="local-import" ref={root}
       onKeyDown={(event) => {
+        // Guarded key/repeat reads + preventDefault calls: a throwing
+        // getter/method on a foreign event must not escape the handler.
+        const keyValue = safeRead(() => event.key, '');
+        const repeatValue = safeRead(() => event.repeat, false);
         // Enter/Space auto-repeat guard for ANY focused descendant (trigger
         // AND menuitems — the trigger's own guard below covers only itself):
         // a held key must not machine-gun picks or menu toggles.
-        if (event.repeat && (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar')) event.preventDefault();
+        if (repeatValue && (keyValue === 'Enter' || keyValue === ' ' || keyValue === 'Spacebar')) safePreventDefault(event);
         // Menu keyboard navigation (role=menu): ArrowDown on the closed
         // trigger opens the menu to the first item; while open, arrows move
         // (wrapping) between items and Home/End jump to the ends.
-        if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
+        if (keyValue === 'ArrowDown' || keyValue === 'ArrowUp' || keyValue === 'Home' || keyValue === 'End') {
           if (!choosing) {
-            if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-            event.preventDefault();
-            menuOpenFocusLastRef.current = event.key === 'ArrowUp';
+            if (keyValue !== 'ArrowDown' && keyValue !== 'ArrowUp') return;
+            safePreventDefault(event);
+            menuOpenFocusLastRef.current = keyValue === 'ArrowUp';
             setChoosing(true);
             return;
           }
           // preventDefault FIRST: the navigation keys must never scroll
           // the page, even when the item query below throws or comes
           // back empty.
-          event.preventDefault();
+          safePreventDefault(event);
           let items: HTMLElement[] = [];
           try { items = [...(root.current?.querySelectorAll<HTMLElement>('.menu-popover .menu-item:not(:disabled)') ?? [])]; } catch { items = []; }
           if (items.length === 0) return;
           let at = -1;
           try { at = items.indexOf(document.activeElement as HTMLElement); } catch { at = -1; }
-          const next = event.key === 'Home' ? 0
-            : event.key === 'End' ? items.length - 1
-              : event.key === 'ArrowDown' ? (at < 0 ? 0 : (at + 1) % items.length)
+          const next = keyValue === 'Home' ? 0
+            : keyValue === 'End' ? items.length - 1
+              : keyValue === 'ArrowDown' ? (at < 0 ? 0 : (at + 1) % items.length)
                 : (at < 0 ? items.length - 1 : (at - 1 + items.length) % items.length);
           safeFocus(items[next]);
         }
@@ -694,7 +769,9 @@ export const LocalImport: React.FC<{
         onKeyDown={(event) => {
           // Holding Enter/Space must not machine-gun the menu open/closed
           // on auto-repeat clicks: only the initial press activates.
-          if (event.repeat && (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar')) event.preventDefault();
+          // Guarded key/repeat reads + preventDefault call.
+          const keyValue = safeRead(() => event.key, '');
+          if (safeRead(() => event.repeat, false) && (keyValue === 'Enter' || keyValue === ' ' || keyValue === 'Spacebar')) safePreventDefault(event);
         }}
         onClick={() => {
           const next = !choosing;

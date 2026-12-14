@@ -435,6 +435,64 @@ describe('Library downloads', () => {
     expect(useFeedback.getState().toasts.some((t) => t.message.includes('not running yet'))).toBe(false);
   });
 
+  it('round-46 #96: SYNCHRONOUSLY throwing cancel double — the throw is promise-normalized (mark clears, error toasts, click does not escape)', async () => {
+    await openApp();
+    useAppStore.setState({
+      // NOT async: the throw escapes the call itself, not a rejection.
+      cancelWorkshopDownload: (() => { throw new Error('sync cancel boom46'); }) as never,
+      downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 5, state: 'downloading' } },
+    });
+    const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
+    const cancelBtn = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+    // The click itself must not throw out of the handler.
+    await act(async () => { fireEvent.click(cancelBtn); });
+    await vi.waitFor(() => {
+      const btn = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+      expect(btn.textContent).toBe('Cancel download');
+      expect(btn.disabled).toBe(false);
+    });
+    expect(useFeedback.getState().toasts.some((t) => t.tone === 'error' && t.message.includes('Could not cancel the download') && t.message.includes('sync cancel boom46'))).toBe(true);
+  });
+
+  it('round-46 #96: SYNCHRONOUSLY throwing retry double — Retrying mark clears, error toasts, failed card survives, click does not escape', async () => {
+    await openApp();
+    useAppStore.setState({
+      downloadWorkshopItem: (() => { throw new Error('sync retry boom46'); }) as never,
+      downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 5, state: 'error', error: 'Disk full' } },
+    });
+    const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
+    const retryBtn = within(card).getByRole('button', { name: 'Retry download: Aurora Peaks' }) as HTMLButtonElement;
+    await act(async () => { fireEvent.click(retryBtn); });
+    await vi.waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'error' && t.message.includes('sync retry boom46'))).toBe(true));
+    // Mark cleared (button re-enabled, back to 'Retry') and the failed
+    // card + its original error survive the sync-throw settle.
+    await vi.waitFor(() => {
+      const btn = within(card).getByRole('button', { name: 'Retry download: Aurora Peaks' }) as HTMLButtonElement;
+      expect(btn.textContent).toBe('Retry');
+      expect(btn.disabled).toBe(false);
+      expect(btn.getAttribute('aria-busy')).not.toBe('true');
+    });
+    expect(useAppStore.getState().downloadsById['123']).toMatchObject({ state: 'error', error: 'Disk full' });
+  });
+
+  it('round-46 #96: SYNCHRONOUSLY throwing dismiss double — the throw is swallowed by the host guard (click does not escape, card remains because the dismissal itself failed)', async () => {
+    await openApp();
+    const dismissStub = (() => { throw new Error('sync dismiss boom46'); }) as never;
+    useAppStore.setState({
+      dismissDownload: dismissStub,
+      downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 5, state: 'error', error: 'Disk full' } },
+    });
+    const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
+    const dismissBtn = within(card).getByRole('button', { name: 'Dismiss download: Aurora Peaks' }) as HTMLButtonElement;
+    await act(async () => { fireEvent.click(dismissBtn); });
+    await act(async () => {});
+    // No escape, and the entry honestly remains (the stub threw before
+    // dismissing anything): the card + Retry/Dismiss controls stay.
+    expect(screen.getByText('Aurora Peaks')).toBeTruthy();
+    expect(useAppStore.getState().downloadsById['123']).toMatchObject({ state: 'error', error: 'Disk full' });
+    expect(within(card).getByRole('button', { name: 'Retry download: Aurora Peaks' })).toBeTruthy();
+  });
+
   it('a REJECTED cancel settle does NOT steal focus when the user tabbed away mid-flight', async () => {
     await openApp();
     let rejectCancel!: (error: Error) => void;

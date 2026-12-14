@@ -17,7 +17,9 @@ const subscribePlaylistsBusy = (listener: () => void): (() => void) => {
 const getPlaylistsBusySnapshot = (): PlaylistsBusyState => playlistsBusyState;
 export const setPlaylistsBusy = (patch: Partial<PlaylistsBusyState>): void => {
   playlistsBusyState = { ...playlistsBusyState, ...patch };
-  playlistsBusyListeners.forEach((listener) => listener());
+  // Per-listener guard: one throwing subscriber must not break the others
+  // (or escape into the write that triggered the notification).
+  playlistsBusyListeners.forEach((listener) => { try { listener(); } catch { /* guarded */ } });
 };
 /** Synchronous snapshot for re-entry guards that must tell the individual
  *  flags apart (e.g. PresetBar's busy-by-others recheck, where its own claim

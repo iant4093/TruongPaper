@@ -343,6 +343,44 @@ describe('markdown plain-text + oversized-label bounds (round-23 #97)', () => {
     expect(resolveLocalizedText('<b>Rain</b>', sampleProject)).toBe('Rain');
   });
 
+  it('round-46 #95: surrogate-CUT leg — an astral character straddling the 4096 bound is dropped whole (never a lone high surrogate); a pair fully inside survives intact', () => {
+    const EMOJI = '\u{1F600}'; // 😀: 1 code point, 2 UTF-16 units (D83D DE00)
+    expect(EMOJI.length).toBe(2);
+    // Straddle: units 4095..4096 (0-based 4095 = high surrogate) — a
+    // naive slice(0, 4096) ends on the lone HIGH surrogate.
+    const straddled = resolveLocalizedText('a'.repeat(4095) + EMOJI + 'b'.repeat(100), sampleProject);
+    expect(straddled).toBe('a'.repeat(4095));
+    expect(straddled.length).toBe(4095);
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(straddled)).toBe(false);
+    expect(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(straddled)).toBe(false);
+    // Fully inside: both units fit within 4096 — the pair survives whole.
+    const inside = resolveLocalizedText('a'.repeat(4094) + EMOJI + 'b'.repeat(100), sampleProject);
+    expect(inside).toBe('a'.repeat(4094) + EMOJI);
+    expect(inside.length).toBe(4096);
+    expect(inside.endsWith(EMOJI)).toBe(true);
+  });
+
+  it('round-46 #95: localized-label CACHE-EVICTION leg — after >512 distinct labels the oldest entry is evicted and re-resolves correctly; a changed translation never serves the stale cached text', () => {
+    const bare = { title: 'Neon Rain', type: 'scene', file: 'scene.json', general: { localization: { 'en-us': {} } } } as unknown as ProjectJsonSchema;
+    // Fill past the 512-entry cap (oldest-first eviction).
+    for (let i = 0; i < 600; i += 1) {
+      expect(resolveLocalizedText(`cache-label-${i}`, bare)).toBe(`cache-label-${i}`);
+    }
+    // The first label was evicted long ago: it re-resolves fresh and
+    // still correctly (eviction must not corrupt or strand it).
+    expect(resolveLocalizedText('cache-label-0', bare)).toBe('cache-label-0');
+    expect(resolveLocalizedText('cache-label-599', bare)).toBe('cache-label-599');
+    // A translation CHANGE keys differently: the new text wins even
+    // though the bare label is cached under its own key.
+    const renamed = {
+      title: 'Neon Rain', type: 'scene', file: 'scene.json',
+      general: { localization: { 'en-us': { 'cache-label-0': 'Renamed Zero' } } },
+    } as unknown as ProjectJsonSchema;
+    expect(resolveLocalizedText('cache-label-0', renamed)).toBe('Renamed Zero');
+    // …and the bare project still resolves its own (uncached/stale-free) text.
+    expect(resolveLocalizedText('cache-label-0', bare)).toBe('cache-label-0');
+  });
+
   it('oversized "[" flood: markdownPlainText completes <1s; unmatched brackets stay literal', () => {
     // Rescanning to end-of-text per '[' is quadratic (measured ~10s
     // at 100k). The linear scan ends the link search at the first
@@ -465,6 +503,31 @@ describe('Import URL and slug parser', () => {
     for (const [input, slug] of albumPositives) {
       expect(parseImportLink(input), input).toEqual({ kind: 'photo_album', albumSlug: slug });
     }
+  });
+
+  it('round-46 #96: http(s) /workshop/filedetails legs — the /workshop/filedetails path prefix parses like /sharedfiles/filedetails; lookalike hosts and bad ids on that path stay rejected', () => {
+    // The alternate Steam path prefix (/workshop/filedetails), over
+    // BOTH schemes: http must parse exactly like https.
+    for (const scheme of ['http', 'https']) {
+      expect(
+        parseImportLink(`${scheme}://steamcommunity.com/workshop/filedetails/?id=2841928371`),
+        scheme,
+      ).toEqual({ kind: 'steam_workshop', workshopId: '2841928371' });
+    }
+    // Zero-padded id canonicalizes on this path too.
+    expect(parseImportLink('http://steamcommunity.com/workshop/filedetails/?id=0002841928371')).toEqual({
+      kind: 'steam_workshop', workshopId: '2841928371',
+    });
+    // Lookalike host on the /workshop/ path: rejected (exact-host rule).
+    expect(parseImportLink('http://steamcommunity.com.evil.example/workshop/filedetails/?id=2841928371')).toBeNull();
+    expect(parseImportLink('http://notsteamcommunity.com/workshop/filedetails/?id=2841928371')).toBeNull();
+    // Bad/short id on this path: no album-slug fallthrough either.
+    expect(parseImportLink('http://steamcommunity.com/workshop/filedetails/?id=12345')).toBeNull();
+    expect(parseImportLink('http://steamcommunity.com/workshop/filedetails/?id=abc')).toBeNull();
+    // Missing id entirely: the terminal filedetails segment must not
+    // fall through to the album parser as a bogus slug.
+    expect(parseImportLink('http://steamcommunity.com/workshop/filedetails/')).toBeNull();
+    expect(parseImportLink('http://steamcommunity.com/workshop/filedetails')).toBeNull();
   });
 
   it('accepts a valid steam://openurl wrapper around a Workshop link', () => {

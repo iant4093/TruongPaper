@@ -69,7 +69,9 @@ export const getSettingsBusyState = (): SettingsBusyState => settingsBusyState;
 export const isBackupImporting = (): boolean => settingsBusyState.backupAction === 'import';
 export const setSettingsBusy = (patch: Partial<SettingsBusyState>): void => {
   settingsBusyState = { ...settingsBusyState, ...patch };
-  settingsBusyListeners.forEach((listener) => listener());
+  // Per-listener guard: one throwing subscriber must not break the others
+  // (or escape into the write that triggered the notification).
+  settingsBusyListeners.forEach((listener) => { try { listener(); } catch { /* guarded */ } });
 };
 export const updateBackupSummary = (updater: (summary: BackupImportSummary | null) => BackupImportSummary | null): void =>
   setSettingsBusy({ backupSummary: updater(settingsBusyState.backupSummary) });

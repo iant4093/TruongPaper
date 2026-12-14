@@ -4616,6 +4616,11 @@ impl MonitorRenderer {
                 && installed_scene_is_stale(self.installed_scene_size, desired)
         });
         if self.generation == Some(generation) && !span_size_changed && !cap_changed {
+            // Keeping the synced content supersedes any deferred preview
+            // retry from an earlier pass: clear it here like the post-gate
+            // clear below does, or the idle term stays set and spins the
+            // loop retrying a preview this generation no longer needs.
+            self.preview_retry_pending = false;
             if !installed_scene_stale {
                 return;
             }
@@ -4661,6 +4666,10 @@ impl MonitorRenderer {
                 self.preview_retry_pending = preview_state.reveal_pending;
                 if self.preview_retry_pending {
                     self.preview_insert_wait_since = None;
+                    // Flag any in-flight scene load for the superseded
+                    // generation stale before deferring (the post-gate
+                    // `note_generation` below is unreachable on this return).
+                    scene_worker.note_generation(&self.monitor_id, generation);
                     return;
                 }
                 // No registered window carries the label at all (a registered
@@ -4693,6 +4702,7 @@ impl MonitorRenderer {
                     )
                 {
                     self.preview_retry_pending = true;
+                    scene_worker.note_generation(&self.monitor_id, generation);
                     return;
                 }
                 // Re-read before the vanished return: the build's insert may
@@ -4708,6 +4718,7 @@ impl MonitorRenderer {
                 if preview_now.registered && !preview_now.can_show {
                     self.preview_retry_pending = true;
                     self.preview_insert_wait_since = None;
+                    scene_worker.note_generation(&self.monitor_id, generation);
                     return;
                 }
                 if !preview_now.registered {
@@ -4721,6 +4732,14 @@ impl MonitorRenderer {
                     // another grace window — forever, one 20 s grace at a
                     // time.
                     self.generation = Some(generation);
+                    // Record the span/cap this generation synced against
+                    // too, like the post-gate assignment below: without
+                    // them the next pass reads a span/cap change against
+                    // this recorded generation and re-enters the preview
+                    // gate (re-arming the insert wait) instead of keeping
+                    // the vanished terminal state.
+                    self.synced_span_size = span_size;
+                    self.synced_photo_cap = Some(max_display);
                     self.preview_insert_wait_since = None;
                     self.preview_retry_pending = false;
                     {
@@ -4776,6 +4795,9 @@ impl MonitorRenderer {
                     if let Some(stale) = self.ready_scene.take() {
                         discard(stale);
                     }
+                    // Flag any in-flight scene load for the superseded
+                    // generation stale (see the deferral returns above).
+                    scene_worker.note_generation(&self.monitor_id, generation);
                     return;
                 }
                 // Registered and showable on the re-read: fall through to
@@ -4893,9 +4915,15 @@ impl MonitorRenderer {
                 });
             }
             ActiveRuntime::Scene(desc) => {
-                self.from = None;
-                self.to = None;
-                self.transition_started = None;
+                // Deliberately do NOT clear `from`/`to`/`transition_started`
+                // here: they hold the previous photo/preview frame (and any
+                // photo transition still running into it), which must keep
+                // repainting while this scene loads — the installed scene
+                // renders directly, so its transition starts at install in
+                // `finish_scene`, which clears the layers there instead.
+                // Clearing at submit dropped the previous texture, so a
+                // repaint-needed pass (resume/resize/uniforms change) in the
+                // load window had nothing to draw but a cleared surface.
                 // Re-applying / restoring the scene already on screen keeps it running; only
                 // changed user properties are pushed to it. A changed span size
                 // is not a keep, though: the running copy was laid out for the
@@ -5096,6 +5124,14 @@ impl MonitorRenderer {
                     }
                 }
                 self.content = Content::Scene(Box::new(state));
+                // The scene renders directly (no photo transition into it):
+                // drop the previous frame's layers and any transition into
+                // them now that the install supersedes them (kept through
+                // the load window for repaint, see the Scene arm in
+                // `sync_content`).
+                self.from = None;
+                self.to = None;
+                self.transition_started = None;
                 // Record the canvas this scene was laid out at: the keep
                 // decision in `sync_content` keys on it, separately from
                 // the submit-time synced span record.

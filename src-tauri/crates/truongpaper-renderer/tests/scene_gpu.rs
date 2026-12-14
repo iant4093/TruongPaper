@@ -305,10 +305,14 @@ fn color_blend_mode_linear_dodge_adds() {
             "color": "0.25 0 0", "colorBlendMode": 9,
             "effects": [ { "file": "effects/tint/effect.json", "passes": [
                 { "constantshadervalues": { "color": "0.25 0 0", "alpha": 0.0 } } ] } ] } ] }"#;
-    let Some((px, _, _)) = render_hdr_with(&t, scene, 64, true) else {
+    let Some((px, diag, warnings)) = render_hdr_with(&t, scene, 64, true) else {
         eprintln!("no GPU adapter; skipping");
         return;
     };
+    assert!(
+        diag.is_empty() && warnings.is_empty(),
+        "unexpected diagnostics/warnings: diag={diag:?} warnings={warnings:?}"
+    );
     let i = ((32 * 64 + 32) * 4) as usize;
     let c = &px[i..i + 3];
     assert!(

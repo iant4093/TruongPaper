@@ -366,6 +366,56 @@ fn scale_consistent_monitor_for_point<'a>(
     best.map(|(m, _, _)| m)
 }
 
+/// The tray icon display's scale, picked in CG space on macOS: for each
+/// candidate display, assume its scale is the tray rect's own scale, flip
+/// the icon center into CG (`main_height_points` at that scale) and keep
+/// the candidate whose logical CG rect contains the flipped center —
+/// scored like [`scale_consistent_monitor_for_point`] (normalized distance
+/// to the logical center, then smallest logical area). Picking with the
+/// unflipped top-left center instead compares a top-left Y against CG
+/// rects and can return a vertically neighbouring display's scale on a
+/// stacked mixed-scale setup, which then skews the flip height itself.
+/// `center_x_at`/`height_at` give the icon center X / height in physical
+/// units *at the candidate scale* (a logical tray size converts through
+/// it; a physical size is scale-independent). Pure; unit tested.
+#[allow(dead_code)] // exercised by tests; production calls it only on macOS
+fn flipped_cg_icon_scale(
+    monitors: &[PhysicalMonitor],
+    center_x_at: impl Fn(f64) -> f64,
+    icon_y: f64,
+    height_at: impl Fn(f64) -> f64,
+    main_height_points: f64,
+) -> Option<f64> {
+    let mut best: Option<(f64, f64, f64)> = None;
+    for m in monitors {
+        let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
+        let h = height_at(scale);
+        let (lx, ly) = (
+            center_x_at(scale) / scale,
+            (macos_flip_tray_y(icon_y, h, main_height_points * scale) + h / 2.0) / scale,
+        );
+        let (bx, by, bw, bh) = (m.x / scale, m.y / scale, m.w / scale, m.h / scale);
+        if !(lx >= bx && lx < bx + bw && ly >= by && ly < by + bh) {
+            continue;
+        }
+        let dx = (lx - (bx + bw / 2.0)) / (bw / 2.0).max(f64::MIN_POSITIVE);
+        let dy = (ly - (by + bh / 2.0)) / (bh / 2.0).max(f64::MIN_POSITIVE);
+        let center_distance = (dx * dx + dy * dy).sqrt();
+        let area = bw * bh;
+        let better = match best {
+            None => true,
+            Some((best_distance, best_area, _)) => {
+                center_distance < best_distance
+                    || (center_distance == best_distance && area < best_area)
+            }
+        };
+        if better {
+            best = Some((center_distance, area, scale));
+        }
+    }
+    best.map(|(_, _, scale)| scale)
+}
+
 /// Whether a focus loss right now should take the focus back instead of hiding the popover.
 fn reclaim_focus_after_show() -> bool {
     if !cfg!(windows) {
@@ -723,11 +773,34 @@ fn popover_placement(
         .flatten()
         .map(|m| m.scale_factor())
         .unwrap_or_else(|| popover.scale_factor().unwrap_or(1.0));
+    // Primary height in pre-scale units (0 = unknown), computed before the
+    // icon-scale picks below: on macOS the picks must flip the icon center
+    // into CG space first (tao's monitor rects are CGDisplayBounds), so
+    // the flip constant has to exist before the scale is selected — and it
+    // is reused by the CG -> top-left monitor/work conversion at the
+    // `place_popover` call below.
+    #[cfg(target_os = "macos")]
+    let main_height_points = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| {
+            let primary_scale = if m.scale_factor() > 0.0 {
+                m.scale_factor()
+            } else {
+                1.0
+            };
+            m.size().height as f64 / primary_scale
+        })
+        .unwrap_or(0.0);
     // Single scale-consistent pick for the whole rect conversion: the
     // origin, the size, the center lookup and the popover scale below all
     // use this one icon-display scale instead of re-picking per component
     // (the top-left pick, the center pick and the size pick could each land
-    // on a different display for an icon straddling a boundary).
+    // on a different display for an icon straddling a boundary). On macOS
+    // the pick matches the icon center in CG space (flipped), like the
+    // monitor lookups below, so a vertically stacked icon picks its own
+    // display's scale rather than the mirrored neighbour's.
     let logical_size = match tray_rect.size {
         tauri::Size::Logical(s) => (s.width, s.height),
         tauri::Size::Physical(_) => (0.0, 0.0),
@@ -761,31 +834,69 @@ fn popover_placement(
             // center pick's scale differs, recompute the center with it
             // and re-pick once, so the scale used is the CENTER's, not
             // the top-left provisional's.
-            let mut scale = physical_monitor_for_point(&monitors, cx, cy).map(|m| m.scale);
-            if matches!(tray_rect.size, tauri::Size::Logical(_)) {
-                if let Some(center_scale) = scale {
-                    let (cx2, cy2) = (
-                        p.x as f64 + logical_size.0 * center_scale / 2.0,
-                        p.y as f64 + logical_size.1 * center_scale / 2.0,
-                    );
-                    if (cx2 - cx).abs() > 0.5 || (cy2 - cy).abs() > 0.5 {
-                        scale = physical_monitor_for_point(&monitors, cx2, cy2)
-                            .map(|m| m.scale)
-                            .or(scale);
+            let unflipped_scale = |monitors: &[PhysicalMonitor]| -> Option<f64> {
+                let mut scale = physical_monitor_for_point(monitors, cx, cy).map(|m| m.scale);
+                if matches!(tray_rect.size, tauri::Size::Logical(_)) {
+                    if let Some(center_scale) = scale {
+                        let (cx2, cy2) = (
+                            p.x as f64 + logical_size.0 * center_scale / 2.0,
+                            p.y as f64 + logical_size.1 * center_scale / 2.0,
+                        );
+                        if (cx2 - cx).abs() > 0.5 || (cy2 - cy).abs() > 0.5 {
+                            scale = physical_monitor_for_point(monitors, cx2, cy2)
+                                .map(|m| m.scale)
+                                .or(scale);
+                        }
                     }
                 }
-            }
+                scale
+            };
+            // macOS: pick with the flipped CG center instead — the
+            // unflipped center above compares a top-left Y against CG
+            // monitor rects and can return the mirrored neighbour's
+            // scale on a vertically stacked setup, skewing the flip
+            // height (and every conversion through `icon_scale`) below.
+            // Each candidate flips at its own scale
+            // (`flipped_cg_icon_scale`); the unflipped pick remains the
+            // fallback when no main height (hence no flip) is known or
+            // no candidate contains the flipped center.
+            #[cfg(target_os = "macos")]
+            let scale = if main_height_points > 0.0 {
+                flipped_cg_icon_scale(
+                    &monitors,
+                    |s| match &tray_rect.size {
+                        tauri::Size::Physical(sz) => p.x as f64 + sz.width as f64 / 2.0,
+                        tauri::Size::Logical(_) => p.x as f64 + logical_size.0 * s / 2.0,
+                    },
+                    p.y as f64,
+                    |s| match &tray_rect.size {
+                        tauri::Size::Physical(sz) => sz.height as f64,
+                        tauri::Size::Logical(_) => logical_size.1 * s,
+                    },
+                    main_height_points,
+                )
+                .or_else(|| unflipped_scale(&monitors))
+            } else {
+                unflipped_scale(&monitors)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let scale = unflipped_scale(&monitors);
             (p.x as f64, p.y as f64, scale)
         }
         Position::Logical(l) => {
             // Pick by the logical *center* (the top-left can sit on a
             // neighbouring display or off every display), then convert the
-            // origin with that same pick's scale.
-            match logical_point_pick(
-                l.x + logical_size.0 / 2.0,
-                l.y + logical_size.1 / 2.0,
-                &monitors,
-            ) {
+            // origin with that same pick's scale. On macOS the collected
+            // rects are CG-space, so the pick center flips into CG first
+            // (the origin conversion below stays top-left, like `icon_y`).
+            let logical_center_y = l.y + logical_size.1 / 2.0;
+            #[cfg(target_os = "macos")]
+            let logical_center_y = if main_height_points > 0.0 {
+                macos_flip_tray_y(l.y, logical_size.1, main_height_points) + logical_size.1 / 2.0
+            } else {
+                logical_center_y
+            };
+            match logical_point_pick(l.x + logical_size.0 / 2.0, logical_center_y, &monitors) {
                 Some((_, scale)) => (l.x * scale, l.y * scale, Some(scale)),
                 None => (l.x * fallback_scale, l.y * fallback_scale, None),
             }
@@ -825,29 +936,14 @@ fn popover_placement(
     // `size()` there is the display's pixel height times its scale, so
     // dividing by the primary scale recovers the pixel height), scaled by
     // the tray rect's own scale (the icon-display pick above, primary as
-    // fallback). The provisional scale pick itself used the unflipped
-    // center; on a vertically stacked mixed-scale setup it can be the
-    // neighbouring display's scale, which only skews the flip height —
-    // `monitor_from_point` below still picks with the flipped center.
+    // fallback). That pick already matches the flipped CG center on
+    // macOS (see the Physical/Logical branches above), so the scale this
+    // flip uses is the CG-picked tray scale itself, not a neighbouring
+    // display's — the flipped center `monitor_from_point` and the
+    // collected-monitor fallback below divide by is that same scale.
     #[cfg(target_os = "macos")]
     #[allow(unused_mut)] // flipped below only when a main height is known
     let mut pick_y = icon_y;
-    // Primary height in pre-scale units, reused by the CG -> top-left
-    // monitor/work conversion at the `place_popover` call below (0 = unknown).
-    #[cfg(target_os = "macos")]
-    let main_height_points = app
-        .primary_monitor()
-        .ok()
-        .flatten()
-        .map(|m| {
-            let primary_scale = if m.scale_factor() > 0.0 {
-                m.scale_factor()
-            } else {
-                1.0
-            };
-            m.size().height as f64 / primary_scale
-        })
-        .unwrap_or(0.0);
     #[cfg(target_os = "macos")]
     if main_height_points > 0.0 {
         let tray_scale = icon_scale.unwrap_or(fallback_scale);
@@ -1341,6 +1437,50 @@ mod tests {
         // An icon below the main display's top-left origin (negative y in
         // global top-left space) flips above the main height in CG space.
         assert_eq!(macos_flip_tray_y(-50.0, 24.0, 900.0), 926.0);
+    }
+
+    #[test]
+    fn flipped_cg_icon_scale_picks_the_stacked_display_in_cg_space() {
+        // Primary 1000x800pt at 2x below, secondary 1000x800pt at 1x stacked
+        // above it in CG space (y up): collected rects are the per-monitor
+        // scaled physical CG rects tao reports.
+        let monitors = [
+            PhysicalMonitor {
+                x: 0.0,
+                y: 0.0,
+                w: 2000.0,
+                h: 1600.0,
+                scale: 2.0,
+            },
+            PhysicalMonitor {
+                x: 0.0,
+                y: 800.0,
+                w: 1000.0,
+                h: 800.0,
+                scale: 1.0,
+            },
+        ];
+        // Icon centered on the secondary (top-left center y = -400pt), a
+        // 20pt icon at 1x physical: the unflipped center sits on no rect,
+        // the flipped CG center sits on the secondary — scale 1, not the
+        // primary fallback's 2.
+        let scale = flipped_cg_icon_scale(&monitors, |_| 500.0, -410.0, |_| 20.0, 800.0);
+        assert_eq!(scale, Some(1.0));
+        // Icon centered on the primary (top-left center y = 400pt) at 2x
+        // physical flips onto the primary — scale 2.
+        let scale = flipped_cg_icon_scale(&monitors, |_| 1000.0, 780.0, |_| 40.0, 800.0);
+        assert_eq!(scale, Some(2.0));
+        // Logical icon size converts through each candidate's scale: the
+        // same secondary icon (origin at 1x physical x=490, y=-410) still
+        // picks the secondary.
+        let scale = flipped_cg_icon_scale(
+            &monitors,
+            |s| 490.0 + 20.0 * s / 2.0,
+            -410.0,
+            |s| 20.0 * s,
+            800.0,
+        );
+        assert_eq!(scale, Some(1.0));
     }
 
     #[test]

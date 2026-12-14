@@ -609,14 +609,24 @@ pub fn workshop_content_dir(library: &Path) -> PathBuf {
         .join(WALLPAPER_ENGINE_APP_ID.to_string())
 }
 
-/// `<library>/steamapps/common/wallpaper_engine/assets` if it holds a `shaders/` dir.
+/// `<library>/steamapps/common/wallpaper_engine/assets` when the
+/// installation is COMPLETE, judged by the same bootstrapped-
+/// completeness predicate as the local core-assets cache
+/// ([`crate::commands::core_assets_bootstrapped`], run on the
+/// `wallpaper_engine` dir that holds `assets/`): a bare `shaders/`
+/// directory alone is created before any files land (interrupted
+/// install), so directory existence must not count as a usable local
+/// Wallpaper Engine installation.
 pub fn we_core_assets_in_library(library: &Path) -> Option<PathBuf> {
     let candidate = library
         .join("steamapps")
         .join("common")
         .join("wallpaper_engine")
         .join("assets");
-    candidate.join("shaders").is_dir().then_some(candidate)
+    candidate
+        .parent()
+        .is_some_and(crate::commands::core_assets_bootstrapped)
+        .then_some(candidate)
 }
 
 /// Checks if a local Wallpaper Engine installation exists and returns its `<we_dir>/assets` path.
@@ -645,7 +655,10 @@ pub fn scan_workshop_directories(app_workshop_dir: &Path) -> Vec<DiscoveredWorks
     scan_workshop_roots(&roots)
 }
 
-/// Parses each `<root>/<id>/project.json`. Later roots override earlier ones for the same ID.
+/// Parses each `<root>/<id>/project.json`. The FIRST root wins for a
+/// given ID: callers pass the app workshop dir before the Steam
+/// library roots, so an app-managed copy is never shadowed by a stale
+/// Steam-library copy of the same item.
 pub fn scan_workshop_roots(roots: &[PathBuf]) -> Vec<DiscoveredWorkshopWallpaper> {
     let mut by_workshop_id: HashMap<String, DiscoveredWorkshopWallpaper> = HashMap::new();
     for root in roots {
@@ -667,9 +680,13 @@ pub fn scan_workshop_roots(roots: &[PathBuf]) -> Vec<DiscoveredWorkshopWallpaper
                 // Key by the canonical workshop id (leading zeros
                 // stripped by `read_item_dir`): the same item seen
                 // under zero-padded and canonical folder names in
-                // different roots dedupes to one entry (later roots
-                // still override earlier ones).
-                by_workshop_id.insert(found.workshop_id.clone(), found);
+                // different roots dedupes to one entry — the FIRST
+                // root wins (the app dir precedes the Steam roots in
+                // `scan_workshop_directories`), so a later root never
+                // overrides an earlier root's copy.
+                by_workshop_id
+                    .entry(found.workshop_id.clone())
+                    .or_insert(found);
             }
         }
     }
@@ -1083,6 +1100,15 @@ where
         let mut next_retry = Instant::now();
         loop {
             if stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            // Receiver-drop check at the loop top: once the consumer
+            // drops `changed_rx`, this thread must exit instead of
+            // waiting for the next debounced send to fail (which can be
+            // arbitrarily far away on an idle tree) or rescanning roots
+            // pointlessly. (`UnboundedSender::is_closed` reports the
+            // receiver count reaching zero without consuming a value.)
+            if changed_tx.is_closed() {
                 break;
             }
             // Watch any root that has appeared since the last attempt, re-scanning

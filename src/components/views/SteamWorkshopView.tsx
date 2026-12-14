@@ -766,6 +766,7 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     downloadDismissHandledGenRef.current.set(workshopId, handledGen);
     if (!sharedFlight) beginDownloadFlight(workshopId);
     try { dismissDownload(workshopId); }
+    catch { /* guarded: cleanup in finally must still run without the throw escaping */ }
     finally {
       recoverFocus(hadFocusAtInitiation, workshopId);
       if (!sharedFlight) endDownloadFlight(workshopId);
@@ -793,6 +794,12 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
                   // by beginning a fresh flight, and don't end the flight
                   // from this settle while the cancel is still pending.
                   const cancelFlightShared = downloadInFlightRef.current.has(d.workshopId) && isDownloadCancelling(d.workshopId);
+                  // Snapshot the cancelling mark at retry start: a cancel
+                  // begun DURING this retry (the card swaps to downloading
+                  // and its Cancel shows while the retry promise is still
+                  // pending) owns the mark/flight at settle — this settle
+                  // must not clear either (see the finally below).
+                  const cancellingAtRetryStart = isDownloadCancelling(d.workshopId);
                   if (!cancelFlightShared) beginDownloadFlight(d.workshopId);
                   markDownloadRetrying(d.workshopId);
                   // Same generation guard as cancel: a dismiss that handled
@@ -856,8 +863,9 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
                       // this settle ends the shared record itself; a
                       // superseded settle (ownsFlight false) leaves both the
                       // mark and the flight to the newer cancel, as before.
-                      if (ownsFlight) clearDownloadCancelling(d.workshopId);
-                      if (!isDownloadCancelling(d.workshopId) && ownsFlight) endDownloadFlight(d.workshopId);
+                      const cancelBegunDuringRetry = !cancellingAtRetryStart && isDownloadCancelling(d.workshopId);
+                      if (ownsFlight && !cancelBegunDuringRetry) clearDownloadCancelling(d.workshopId);
+                      if (!isDownloadCancelling(d.workshopId) && ownsFlight && !cancelBegunDuringRetry) endDownloadFlight(d.workshopId);
                     });
                 }}>{retrying.has(d.workshopId) ? 'Retrying…' : 'Retry'}</button>
                 <button type="button" className="button" disabled={retrying.has(d.workshopId)} aria-label={`Dismiss download: ${d.title}`} onClick={() => dismiss(d.workshopId)}>Dismiss</button>
@@ -1089,7 +1097,12 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
       }
     })();
   }, [activeMonitorId, applyMonitorSource]);
-  const details = useCallback((id: string) => { selectWallpaper(id); onOpenDetails(); }, [selectWallpaper, onOpenDetails]);
+  const details = useCallback((id: string) => {
+    // Guarded select: a synchronous throw from selectWallpaper must not
+    // strand the click without its drawer — the drawer still opens.
+    try { selectWallpaper(id); } catch { /* guarded: drawer still opens below */ }
+    onOpenDetails();
+  }, [selectWallpaper, onOpenDetails]);
   const favorite = useCallback((id: string, next: boolean) => {
     // Promise-normalize (synchronous call preserved): a synchronous throw
     // lands in the catch (toast) instead of escaping the card's caller.

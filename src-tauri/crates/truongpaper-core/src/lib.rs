@@ -841,10 +841,15 @@ const EXPECTED_TABLES: &[&str] = &[
     "playlist_positions",
 ];
 
-/// Whether every stamped-schema table exists in `conn` (a database
-/// stamped at [`SCHEMA_VERSION`] whose tables were dropped/corrupted is
-/// not the schema it claims to be).
-fn stamped_schema_tables_exist(conn: &Connection) -> rusqlite::Result<bool> {
+/// The stamped-schema tables missing from `conn` (lowercased names),
+/// for the full-scan check in [`stamped_schema_check`]: a missing table
+/// is healable, but sections belonging to it must be skipped rather
+/// than misread as identity defects (a missing table's missing PK
+/// column is healable, its existing-table counterpart is not).
+fn missing_stamped_tables(
+    conn: &Connection,
+) -> rusqlite::Result<std::collections::HashSet<String>> {
+    let mut missing = std::collections::HashSet::new();
     for table in EXPECTED_TABLES {
         // Case-insensitive: SQLite identifiers are case-insensitive, so
         // a table created/named `PHOTOS_CACHE` satisfies every query
@@ -855,10 +860,18 @@ fn stamped_schema_tables_exist(conn: &Connection) -> rusqlite::Result<bool> {
             |r| r.get(0),
         )?;
         if present == 0 {
-            return Ok(false);
+            missing.insert(table.to_ascii_lowercase());
         }
     }
-    Ok(true)
+    Ok(missing)
+}
+
+/// Whether every stamped-schema table exists in `conn` (a database
+/// stamped at [`SCHEMA_VERSION`] whose tables were dropped/corrupted is
+/// not the schema it claims to be).
+#[allow(dead_code)]
+fn stamped_schema_tables_exist(conn: &Connection) -> rusqlite::Result<bool> {
+    Ok(missing_stamped_tables(conn)?.is_empty())
 }
 
 /// Every index the stamped schema (version [`SCHEMA_VERSION`]) must contain,
@@ -1014,13 +1027,23 @@ fn index_columns(conn: &Connection, index: &str) -> rusqlite::Result<Vec<String>
 /// existing tables are [`SchemaIntact::IdentityDefect`] — the heal
 /// path cannot restore those in place, so `migrate` fails closed.
 fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
-    if !stamped_schema_tables_exist(conn)? {
-        return Ok(SchemaIntact::Healable);
-    }
+    // Full scan: healable findings (missing tables/columns/indexes) are
+    // *collected* in `healable` and scanning continues, so an identity
+    // defect hiding behind an earlier healable gap is still found —
+    // a defect wins over any healable present. (The old early returns
+    // on the first healable gap let e.g. a missing index mask a wrong
+    // index definition later in the list, and `migrate` then healed
+    // and re-stamped over the defect.) A defect may still return
+    // immediately once found: its verdict cannot change.
+    let missing_tables = missing_stamped_tables(conn)?;
+    let mut healable = !missing_tables.is_empty();
     // Primary keys + their unique autoindexes first: a defect here is
     // unhealable, and it outranks a merely-missing column (a missing
     // *PK* column is a defect, not an `ADD COLUMN` heal).
     for (table, pk_columns) in EXPECTED_PRIMARY_KEYS {
+        if missing_tables.contains(&table.to_ascii_lowercase()) {
+            continue;
+        }
         let columns = table_xinfo(conn, table)?;
         for (position, expected) in pk_columns.iter().enumerate() {
             let position = position as i64 + 1;
@@ -1101,7 +1124,9 @@ fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
             )
             .optional()?;
         match declared {
-            None => return Ok(SchemaIntact::Healable),
+            // Collect and keep scanning (see the full-scan note above):
+            // a later column/index defect still wins over this gap.
+            None => healable = true,
             Some(declared) if !type_affinity_matches(&declared, definition) => {
                 return Ok(SchemaIntact::IdentityDefect(format!(
                     "table {table} column {column} has type '{declared}', \
@@ -1119,7 +1144,7 @@ fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
             .into_iter()
             .find(|(name, _, _)| name.eq_ignore_ascii_case(index));
         match found {
-            None => return Ok(SchemaIntact::Healable),
+            None => healable = true,
             Some((actual_name, unique, origin)) => {
                 if unique != 0 || !origin.eq_ignore_ascii_case("c") {
                     return Ok(SchemaIntact::IdentityDefect(format!(
@@ -1143,7 +1168,11 @@ fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
             }
         }
     }
-    Ok(SchemaIntact::Intact)
+    Ok(if healable {
+        SchemaIntact::Healable
+    } else {
+        SchemaIntact::Intact
+    })
 }
 
 /// Whether a database stamped at [`SCHEMA_VERSION`] actually carries the
@@ -1221,6 +1250,31 @@ pub fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
         }
     }
     tx.execute_batch(INDEXES_SQL)?;
+    // Fail closed in this same session before stamping: re-run the full
+    // stamped-schema check inside the heal transaction. A defect the
+    // pre-heal scan could not see (an older-version database whose
+    // existing tables carry altered PK/type/index definitions the heal
+    // cannot repair in place) must abort here — dropping the
+    // transaction unstamped — instead of being stamped over as if the
+    // healed schema were the stamped one.
+    match stamped_schema_check(&tx)? {
+        SchemaIntact::Intact => {}
+        SchemaIntact::Healable => {
+            return Err(schema_version_error(format!(
+                "database schema heal did not restore the stamped \
+                 version {SCHEMA_VERSION} schema in this session; \
+                 refusing to stamp it — restore the database from a \
+                 backup or recreate it"
+            )));
+        }
+        SchemaIntact::IdentityDefect(defect) => {
+            return Err(schema_version_error(format!(
+                "database schema identity definitions are missing or \
+                 altered ({defect}); refusing to heal in place — \
+                 restore the database from a backup or recreate it"
+            )));
+        }
+    }
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()
 }

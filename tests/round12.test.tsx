@@ -404,6 +404,113 @@ describe('load', () => {
     expect(localStorage.getItem('truongpaper.savedAlbums')).toBe(legacyJson);
   });
 
+  it('round-46 #94 (round12): albums malformed-ENTRY legs — null / slug-less / numeric-slug entries shape-fail DISTINCTLY (savedAlbumsLoaded false), prior albums survive, no flag/legacy delete', async () => {
+    const priorAlbums = [{ albumSlug: 'keep-46', displayName: 'Keep 46', albumUrl: '', isEnabled: true, addedAt: 1 } as never];
+    const legacyJson = JSON.stringify([{ albumSlug: 'legacy-46', displayName: 'Legacy 46', albumUrl: '', isEnabled: true, addedAt: 1 }]);
+    const malformedPayloads: unknown[] = [
+      [null],
+      [{ displayName: 'Slug-less 46', albumUrl: '', isEnabled: true, addedAt: 1 }],
+      [{ albumSlug: 42, displayName: 'Numeric 46', albumUrl: '', isEnabled: true, addedAt: 1 }],
+      [{ albumSlug: 'good-46', displayName: 'Good 46', albumUrl: '', isEnabled: true, addedAt: 1 }, null],
+    ];
+    for (const payload of malformedPayloads) {
+      invokeMock.mockClear();
+      localStorage.clear();
+      localStorage.setItem('truongpaper.savedAlbums', legacyJson);
+      useAppStore.setState({ savedAlbums: priorAlbums, savedAlbumsLoaded: true, albumsLoadFailed: false });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'photo_list_albums') return payload;
+        return [];
+      });
+      await expect(useAppStore.getState().refreshAll()).resolves.toBeUndefined();
+      const s = useAppStore.getState();
+      expect(s.loaded).toBe(true);
+      // Whole-payload shape failure: the slice does NOT claim loaded
+      // (distinct from the caught-reject leg), prior albums survive.
+      expect(s.savedAlbumsLoaded).toBe(false);
+      expect(s.albumsLoadFailed).toBe(true);
+      expect(s.savedAlbums).toEqual(priorAlbums);
+      expect(invokeMock.mock.calls.some((c) => c[0] === 'photo_add_album')).toBe(false);
+      expect(localStorage.getItem('truongpaper.backendListsMigrated')).toBeNull();
+      expect(localStorage.getItem('truongpaper.savedAlbums')).toBe(legacyJson);
+    }
+  });
+
+  it('round-46 #94 (round12): light-load REJECTING invoke — a rejected light fetch flags loadFailed, lands NO slices (all-or-nothing), keeps prior state; the next light success clears it', async () => {
+    const priorMonitors = [{ monitorId: 'M-prior46', userPaused: false, name: 'Prior' } as never];
+    const priorWallpapers = [item('workshop:prior46')];
+    const priorSettings = { fpsCap: 30, marker: 'prior-settings46' } as never;
+    const priorPhotoStatus = { filterMode: 'all', cachedBytes: 4242, marker: 'prior-photo46' } as never;
+    useAppStore.setState({
+      loaded: false, loadFailed: false,
+      monitors: priorMonitors, wallpapers: priorWallpapers, settings: priorSettings, photoStatus: priorPhotoStatus,
+      selectedMonitorId: 'M-prior46',
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_get_status') throw new Error('light photo down46');
+      if (cmd === 'monitors_list') return [{ monitorId: 'M-new46', userPaused: false }];
+      if (cmd === 'library_list_wallpapers') return [item('workshop:new46')];
+      if (cmd === 'settings_get') return { fpsCap: 60 };
+      return null;
+    });
+    await expect(useAppStore.getState().refreshAll({ light: true })).rejects.toThrow('light photo down46');
+    const s = useAppStore.getState();
+    expect(s.loadFailed).toBe(true);
+    expect(s.loaded).toBe(false);
+    // All-or-nothing: the three RESOLVED light slices did not land either.
+    expect(s.monitors).toEqual(priorMonitors);
+    expect(s.wallpapers).toEqual(priorWallpapers);
+    expect(s.settings).toBe(priorSettings);
+    expect(s.photoStatus).toBe(priorPhotoStatus);
+    // Recovery: a healthy light load lands every slice and clears the flag.
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_get_status') return { filterMode: 'all', cachedBytes: 777, marker: 'light-recovered46' };
+      if (cmd === 'monitors_list') return [{ monitorId: 'M-new46', userPaused: false }];
+      if (cmd === 'library_list_wallpapers') return [item('workshop:new46')];
+      if (cmd === 'settings_get') return { fpsCap: 60 };
+      return null;
+    });
+    await useAppStore.getState().refreshAll({ light: true });
+    const recovered = useAppStore.getState();
+    expect(recovered.loadFailed).toBe(false);
+    expect(recovered.loaded).toBe(true);
+    expect(recovered.photoStatus).toMatchObject({ cachedBytes: 777 });
+    expect(recovered.monitors.map((m) => m.monitorId)).toContain('M-new46');
+    expect(recovered.wallpapers.map((w) => w.wallpaperId)).toContain('workshop:new46');
+    expect(recovered.settings).toMatchObject({ fpsCap: 60 });
+  });
+
+  it('round-46 #94 (round12): light seq DROP — a stale light snapshot cannot land over a newer light load (values stay the newer load’s)', async () => {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let photoCalls = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_get_status') {
+        photoCalls += 1;
+        if (photoCalls === 1) await firstGate;
+        return { filterMode: 'all', cachedBytes: photoCalls === 1 ? 11146 : 22246, marker: `photo-${photoCalls}` };
+      }
+      if (cmd === 'monitors_list') return [{ monitorId: photoCalls <= 1 ? 'M-stale46' : 'M-fresh46', userPaused: false }];
+      if (cmd === 'library_list_wallpapers') return [];
+      if (cmd === 'settings_get') return { fpsCap: photoCalls <= 1 ? 11 : 22 };
+      return null;
+    });
+    const first = useAppStore.getState().refreshAll({ light: true });
+    await vi.waitFor(() => expect(photoCalls).toBe(1));
+    // Newer light load lands completely while the first is gated.
+    await useAppStore.getState().refreshAll({ light: true });
+    expect(useAppStore.getState().photoStatus).toMatchObject({ cachedBytes: 22246 });
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 22 });
+    // The stale light snapshot resolves now — the light-path seq check
+    // must DROP it whole (no slice may regress to the stale values).
+    releaseFirst();
+    await first;
+    expect(useAppStore.getState().photoStatus).toMatchObject({ cachedBytes: 22246 });
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 22 });
+    expect(useAppStore.getState().monitors.map((m) => m.monitorId)).toEqual(['M-fresh46']);
+    expect(photoCalls).toBe(2);
+  });
+
   it('round-45 #94 (round12): truthy migration flag legs — stored 1 and "true" do NOT count as migrated; migration runs and writes boolean true', async () => {
     for (const flagValue of ['1', '"true"']) {
       invokeMock.mockClear();

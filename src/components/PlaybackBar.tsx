@@ -27,6 +27,13 @@ const safeRead = <T,>(read: () => T, fallback: T): T => {
   try { return read(); } catch { return fallback; }
 };
 
+/** `Array.isArray` that never throws: a revoked/hostile proxy list reads
+ *  as a non-array (callers degrade to an empty/inconclusive list) instead
+ *  of escaping the render/subscription that probed it. */
+const safeIsArray = (value: unknown): value is unknown[] => {
+  try { return Array.isArray(value); } catch { return false; }
+};
+
 /** A monitor entry's id, per-entry guarded: null/foreign entries and
  *  throwing `monitorId` getters read as undefined (a non-match), so one
  *  bad entry never aborts a find/some/filter over the rest of the list. */
@@ -401,10 +408,11 @@ const LoadErrors: React.FC<{
   // Shape guards: a foreign monitors list / wallpaperErrors map /
   // wallpapers list (or a null failure entry) must degrade to "no cards
   // for that slice", never throw the render.
-  const monitorList = Array.isArray(monitors) ? monitors : [];
-  const liveIds = new Set(monitorList.map((m) => monitorIdOf(m)).filter((id): id is string => typeof id === 'string'));
+  const monitorList = safeIsArray(monitors) ? (monitors as PlaybackState['monitors']) : [];
+  const liveIds = new Set(safeRead(() => monitorList.map((m) => monitorIdOf(m)), []).filter((id): id is string => typeof id === 'string'));
   const errorEntries = safeWallpaperErrorEntries(wallpaperErrors);
-  const wallpaperList = Array.isArray(wallpapers) ? wallpapers : [];
+  const wallpaperList = safeIsArray(wallpapers) ? (wallpapers as PlaybackState['wallpapers']) : [];
+  const monitorCount = safeRead(() => monitorList.length, 0);
   return <>
     {errorEntries
       .filter(([monitorId, failure]) => liveIds.has(monitorId) && !!failure && typeof failure === 'object')
@@ -414,7 +422,7 @@ const LoadErrors: React.FC<{
         return (
           <LoadErrorEntry key={monitorId} monitorId={monitorId} failure={failure}
             title={safeRead(() => matched?.title, undefined) ?? 'Wallpaper'}
-            monitorName={monitorList.length > 1 ? safeRead(() => findMonitorById(monitorList, monitorId)?.name, undefined) : undefined}
+            monitorName={monitorCount > 1 ? safeRead(() => findMonitorById(monitorList, monitorId)?.name, undefined) : undefined}
             retrying={retryingIds.has(monitorId)}
             actionsDisabled={actionsDisabled}
             onRetry={onRetry} />
@@ -595,7 +603,7 @@ export const PlaybackBar: React.FC = () => {
     // the pending Next for the item-change effect / failsafe), never a
     // conclusive disconnect clear.
     const monitorsNow = safeRead(() => state.monitors, undefined);
-    if (!Array.isArray(monitorsNow)) return;
+    if (!safeIsArray(monitorsNow)) return;
     const m = findMonitorById(monitorsNow, snap.monitorId);
     // Missing monitor in a landed subscription snapshot is CONCLUSIVE
     // (a disconnect — mirroring the catch path's landed+missing handling):

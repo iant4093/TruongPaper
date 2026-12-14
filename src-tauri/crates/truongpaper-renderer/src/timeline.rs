@@ -503,18 +503,23 @@ impl Timeline {
         // first playing sample after `play()` baselines at the set frame
         // instead of adding the delta since a pre-jump sample.
         s.last = f32::NAN;
-        let (frozen_secs, frozen_frame) =
+        let (frozen_secs, frozen_frame, offset64) =
             if self.fps.is_finite() && self.fps > 0.0 && frame.is_finite() {
                 // No one-year cap: frame/fps in f64, saturated to the f32 range.
                 // The exact integer index (when integral) is kept verbatim:
-                // the seconds roundtrip drifts off large frames.
+                // the seconds roundtrip drifts off large frames. The
+                // offset resumes from the f64 seconds directly, not the
+                // f32 `frozen` mirror cast back (its rounding drifted
+                // the frame a later playing sample showed).
                 let frame64 = (frame as f64).max(0.0);
+                let secs64 = (frame64 / self.fps as f64).clamp(0.0, f64::MAX);
                 (
-                    Some(((frame64 / self.fps as f64).clamp(0.0, f32::MAX as f64)) as f32),
+                    Some(secs64.clamp(0.0, f32::MAX as f64) as f32),
                     exact_frame_index(frame64, f64::INFINITY),
+                    secs64,
                 )
             } else if frame.is_finite() {
-                (Some(0.0), Some(0))
+                (Some(0.0), Some(0), 0.0)
             } else if s.frozen.is_some() {
                 // Non-finite frame: freeze at the currently shown/frozen frame
                 // (consistent with `pause()`'s fallback), not a reset to 0.
@@ -532,6 +537,10 @@ impl Timeline {
                     } else {
                         None
                     },
+                    // Keep the precise accumulated offset; rebuilding
+                    // it from the f32 `frozen` mirror discarded its
+                    // low bits on every non-finite set.
+                    s.offset,
                 )
             } else if self.mode == TimelineMode::TimeOfDay && self.fps.is_finite() && self.fps > 0.0
             {
@@ -542,12 +551,11 @@ impl Timeline {
                 let len64 = self.length.max(f32::EPSILON) as f64;
                 let secs = system_time_of_day_seconds() as f64;
                 let frame64 = (secs / 86_400.0 * len64).clamp(0.0, len64);
+                let secs64 = (frame64 / self.fps as f64).clamp(0.0, len64 / self.fps as f64);
                 (
-                    Some(
-                        ((frame64 / self.fps as f64).clamp(0.0, len64 / self.fps as f64))
-                            .clamp(0.0, f32::MAX as f64) as f32,
-                    ),
+                    Some(secs64.clamp(0.0, f32::MAX as f64) as f32),
                     exact_frame_index(frame64, len64),
+                    secs64,
                 )
             } else {
                 // Other modes freeze at the recorded offset like `pause()`
@@ -561,14 +569,18 @@ impl Timeline {
                 } else {
                     None
                 };
-                (Some(s.offset.clamp(0.0, f32::MAX as f64) as f32), exact)
+                (
+                    Some(s.offset.clamp(0.0, f32::MAX as f64) as f32),
+                    exact,
+                    s.offset,
+                )
             };
         s.frozen = frozen_secs;
         s.frozen_frame = frozen_frame;
         // This setter's exact frame stays authoritative until a
         // playing sample consumes it (see `pause`).
         s.frozen_frame_held_exact = frozen_frame.is_some();
-        s.offset = s.frozen.unwrap_or(0.0) as f64;
+        s.offset = offset64;
         // Invalidate any stale wall-clock frame from an earlier TimeOfDay
         // sample: a `pause()` after `set_frame` + `play()` with no sample in
         // between must freeze at the set frame, not jump back to the frame
@@ -591,7 +603,7 @@ impl Timeline {
     /// Before any play/pause/set_frame call this is the legacy stateless mapping
     /// (`seconds` itself, or 0 for a start-paused timeline) while still tracking
     /// the last-seen seconds so a later `play()` resumes smoothly.
-    fn effective_seconds(&self, seconds: f32) -> f32 {
+    fn effective_seconds(&self, seconds: f32) -> f64 {
         let mut s = self.play_state.get();
         if !s.stateful {
             if seconds.is_finite() {
@@ -603,17 +615,23 @@ impl Timeline {
             }
             // A non-finite sample holds the frozen frame (the last finite
             // sample's time, tracked in `frozen` above), never frame 0 via
-            // the non-finite mapping in `frame_at_wall`.
+            // the non-finite mapping in `frame_at_wall`. The returned
+            // seconds are the f64 `offset` (the playing branch's offset
+            // was just recorded from `seconds`; the held branches keep
+            // the offset `pause`/`set_frame` recorded), not the f32
+            // `frozen` mirror clamped from it — the mirror loses the
+            // offset's precision at large magnitudes and drifts the
+            // frame computed from it in `frame_at_wall`.
             let effective = if s.playing && seconds.is_finite() {
-                seconds
+                seconds as f64
             } else {
-                s.frozen.unwrap_or(0.0)
+                s.offset
             };
             self.play_state.set(s);
             return effective;
         }
         if !seconds.is_finite() {
-            return s.frozen.unwrap_or(0.0);
+            return s.offset;
         }
         if s.last.is_finite() {
             if s.playing {
@@ -639,7 +657,10 @@ impl Timeline {
         // scene-elapsed time on the first frame after `play()`).
         s.last = seconds;
         self.play_state.set(s);
-        s.frozen.unwrap_or(0.0)
+        // The accumulated f64 offset, not the f32 `frozen` mirror: at
+        // large offsets the mirror's rounding moved the frame computed
+        // in `frame_at_wall` off the exact accumulated position.
+        s.offset
     }
 
     /// Like [`Self::frame_at`], with an explicit wall-clock seconds-of-day for
@@ -731,7 +752,10 @@ impl Timeline {
                 if !effective.is_finite() {
                     // Hold the frozen frame rather than frame 0.
                     let frozen = self.play_state.get().frozen;
-                    effective = frozen.filter(|f| f.is_finite()).unwrap_or(0.0);
+                    effective = frozen
+                        .filter(|f| f.is_finite())
+                        .map(|f| f as f64)
+                        .unwrap_or(0.0);
                 }
                 // f64 frame math: `effective * fps` in f32 overflowed to
                 // infinity for huge (finite) elapsed times, and
@@ -747,8 +771,13 @@ impl Timeline {
                 // held index is exactly the frame being shown and the
                 // seconds roundtrip would drift off it.
                 let state = self.play_state.get();
+                // The f32 mirror of the f64 effective seconds, for the
+                // held-frame comparisons against the stored `frozen`
+                // mirror (the frame itself below is computed from the
+                // f64 effective seconds, not this mirror).
+                let effective_mirror = effective.clamp(0.0, f32::MAX as f64) as f32;
                 let frozen_exact = if !state.playing
-                    || (state.frozen_frame_held_exact && state.frozen == Some(effective))
+                    || (state.frozen_frame_held_exact && state.frozen == Some(effective_mirror))
                 {
                     state.frozen_frame
                 } else {
@@ -757,7 +786,7 @@ impl Timeline {
                 let f = if let Some(fi) = frozen_exact {
                     fi as f64
                 } else if self.fps.is_finite() && self.fps > 0.0 {
-                    effective.max(0.0) as f64 * self.fps as f64
+                    effective.max(0.0) * self.fps as f64
                 } else {
                     0.0
                 };
@@ -808,7 +837,7 @@ impl Timeline {
                     // frames.
                     let mut s = self.play_state.get();
                     if s.playing {
-                        let advanced = s.frozen.is_none_or(|fz| effective != fz);
+                        let advanced = s.frozen.is_none_or(|fz| effective_mirror != fz);
                         if advanced {
                             s.frozen_frame_held_exact = false;
                             if let Some(fi) = exact_frame_index(f, f64::INFINITY) {

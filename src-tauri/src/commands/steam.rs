@@ -673,6 +673,23 @@ impl SteamSession {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        // Registries are empty, but aborted sidecar tasks hand their
+        // process-tree kill to a detached tracker that outlives the
+        // task: drain those pending kills (bounded, like
+        // `abort_all_and_wait`) so no DepotDownloader child can still
+        // rewrite the account store after the caller's forget/verify.
+        if tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            truongpaper_steam::await_pending_kills_pub(),
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!(
+                "steam quiesce: pending sidecar kills did not drain within the bound; \
+                 proceeding with the registries empty"
+            );
+        }
         Ok(guard)
     }
 
@@ -773,6 +790,22 @@ impl SteamSession {
         }
         for handle in handles {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+        }
+        // Aborted login sidecars hand their tree-kill to a detached
+        // tracker (the task has finished already): drain pending kills
+        // (bounded) so an immediate retry/logout token wipe cannot
+        // overlap a still-exiting DepotDownloader writing the shared
+        // account store.
+        if tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            truongpaper_steam::await_pending_kills_pub(),
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!(
+                "steam login cancel: pending sidecar kills did not drain within the bound"
+            );
         }
         // Clear the 2FA channel only when its owner is one of this
         // drain's snapshot ids; a successor's channel stays live.
@@ -1366,7 +1399,55 @@ impl SteamSession {
         match name.map(str::trim).filter(|n| !n.is_empty()) {
             Some(name) => {
                 std::fs::create_dir_all(&self.working_dir).map_err(|e| e.to_string())?;
-                std::fs::write(&path, name).map_err(|e| e.to_string())
+                // Atomic write (temp + rename, like the migration
+                // marker): `fs::write` truncates in place, so a crash
+                // mid-write (or a reader racing the truncate) could
+                // observe a torn/empty account name and report
+                // signed-out. Writers are serialized by
+                // `account_write_lock`, so the temp name cannot collide
+                // across live writers; a stale regular leftover from a
+                // pid-reused crash is reclaimed once.
+                use std::io::Write as _;
+                let tmp = self
+                    .working_dir
+                    .join(format!("{ACCOUNT_FILE}.tmp-{}", std::process::id()));
+                let create_tmp = || {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&tmp)
+                };
+                let mut file = match create_tmp() {
+                    Ok(file) => file,
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let meta = std::fs::symlink_metadata(&tmp).map_err(|e| e.to_string())?;
+                        if !meta.file_type().is_file() {
+                            return Err(err.to_string());
+                        }
+                        std::fs::remove_file(&tmp).map_err(|e| e.to_string())?;
+                        create_tmp().map_err(|e| e.to_string())?
+                    }
+                    Err(err) => return Err(err.to_string()),
+                };
+                let written = file
+                    .write_all(name.as_bytes())
+                    .and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(err) = written {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err.to_string());
+                }
+                if let Err(err) = std::fs::rename(&tmp, &path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err.to_string());
+                }
+                #[cfg(unix)]
+                {
+                    if let Ok(dir) = std::fs::File::open(&self.working_dir) {
+                        let _ = dir.sync_all();
+                    }
+                }
+                Ok(())
             }
             None => match std::fs::remove_file(&path) {
                 Ok(()) => Ok(()),
@@ -2446,7 +2527,7 @@ async fn resync_restored_previous_copy(state: &AppState, target: &Path) {
         Ok((found, local)) => {
             state.library.invalidate_all();
             let conn = state.db.lock();
-            if let Err(err) = upsert_synced(&conn, &found, &local) {
+            if let Err(err) = upsert_synced(&conn, &found, &local, None) {
                 tracing::warn!(
                     "rolled-back download restored {} but re-upserting its row from the \
                      restored copy failed: {err}",
@@ -2498,7 +2579,18 @@ fn upsert_synced(
     conn: &rusqlite::Connection,
     found: &[truongpaper_steam::DiscoveredWorkshopWallpaper],
     local: &[truongpaper_steam::DiscoveredWorkshopWallpaper],
+    own_import: Option<&crate::commands::library::WallpaperImportGuard>,
 ) -> Result<(), String> {
+    // An importing folder is skipped only when the import guard is held
+    // by *another* task: when the caller itself is the importer (the
+    // download commit, holding its guard across this sync), skipping
+    // its own folder would leave the just-installed wallpaper without
+    // a row. `own_import` is that caller's guard; every other caller
+    // passes `None` and keeps the foreign-import skip.
+    let importing_skip = |dir: &str| {
+        crate::commands::library::wallpaper_importing_contains(dir)
+            && !own_import.is_some_and(|guard| guard.covers(dir))
+    };
     // Respect pending-delete tombstones: a folder the user deleted (incl. a
     // Steam-managed one whose files remain for Steam) must not be resurrected by
     // re-upserting its row here. Legit recreates clear their tombstone explicitly
@@ -2515,7 +2607,7 @@ fn upsert_synced(
         // sync from overwriting/refreshing that row first).
         if !crate::commands::library::tombstone_covers(&pending, &w.install_dir)
             && !crate::commands::library::wallpaper_deleting_contains(&w.install_dir)
-            && !crate::commands::library::wallpaper_importing_contains(&w.install_dir)
+            && !importing_skip(&w.install_dir)
         {
             db::upsert_discovered(conn, w)?;
             upserted.push((w.wallpaper_id.clone(), w.install_dir.clone()));
@@ -2524,7 +2616,7 @@ fn upsert_synced(
     for w in local {
         if !crate::commands::library::tombstone_covers(&pending, &w.install_dir)
             && !crate::commands::library::wallpaper_deleting_contains(&w.install_dir)
-            && !crate::commands::library::wallpaper_importing_contains(&w.install_dir)
+            && !importing_skip(&w.install_dir)
         {
             crate::commands::library::upsert_local(conn, w)?;
             upserted.push((w.wallpaper_id.clone(), w.install_dir.clone()));
@@ -2596,7 +2688,7 @@ pub async fn sync_library(app: &AppHandle, state: &AppState) -> Result<Vec<Wallp
     state.library.invalidate_all();
     {
         let conn = state.db.lock();
-        upsert_synced(&conn, &found, &local)?;
+        upsert_synced(&conn, &found, &local, None)?;
     }
     let items = list_items(Some(app), state).await?;
     // Newly discovered wallpapers are returned to the UI by this sync, so
@@ -3080,7 +3172,10 @@ pub async fn steam_download_workshop_item(
                             );
                         }
                     }
-                    upsert_synced(&conn, found, local)
+                    // This caller IS the importer for its download folder
+                    // (its guard is held across the commit): its own
+                    // folder must not be skipped as "mid-import".
+                    upsert_synced(&conn, found, local, _import_guard.as_ref())
                 }
             }
             Err(err) => Err(err.clone()),
@@ -3666,18 +3761,28 @@ async fn save_signed_in_account(
             // like the logout path's vault discovery. A vault read
             // error discovers nothing here (the final vault clear
             // below still runs and logs its own failure).
-            let discovered_previous =
-                state
-                    .steam
-                    .account()
-                    .or_else(|| match VAULT.get(SECRET_STEAM_USERNAME) {
-                        Ok(Some(raw_name)) => {
-                            let name = raw_name.trim().to_string();
-                            (!name.is_empty()).then_some(name)
-                        }
-                        _ => None,
-                    });
-            let Some(previous) = discovered_previous.filter(|previous| {
+            // Collect BOTH names (account file first, then the vault),
+            // like `steam_logout`: the two can disagree after a switch
+            // that landed only in the file, and the old
+            // `account().or_else(vault)` chain discovered only one —
+            // after forgetting the file name, the re-read kept
+            // returning that same (already-forgotten) file name, so
+            // the vault name's token was never forgotten at all.
+            let mut candidates: Vec<String> = Vec::new();
+            if let Some(name) = state.steam.account() {
+                candidates.push(name);
+            }
+            if let Ok(Some(raw_name)) = VAULT.get(SECRET_STEAM_USERNAME) {
+                let name = raw_name.trim().to_string();
+                if !name.is_empty()
+                    && !candidates
+                        .iter()
+                        .any(|seen| seen.eq_ignore_ascii_case(&name))
+                {
+                    candidates.push(name);
+                }
+            }
+            let Some(previous) = candidates.into_iter().find(|previous| {
                 !previous.eq_ignore_ascii_case(account)
                     && !forgotten_previous
                         .iter()

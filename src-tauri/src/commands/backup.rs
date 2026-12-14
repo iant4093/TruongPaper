@@ -144,7 +144,11 @@ fn expected_current_matches(
             Some(source) => Some(source),
         }
     }
-    unassigned(expected) == unassigned(current)
+    match (unassigned(expected), unassigned(current)) {
+        (None, None) => true,
+        (Some(left), Some(right)) => monitor_sources_canonically_equal(left, right),
+        _ => false,
+    }
 }
 
 /// The `expected_current` to record for a deferred source whose
@@ -483,6 +487,33 @@ fn existing_wallpaper_spellings(conn: &Connection) -> Result<BTreeMap<String, St
         .collect())
 }
 
+/// Whether two monitor sources name the same assignment canonically:
+/// Workshop sources compare by canonical wallpaper-id key (trimmed,
+/// numeric workshop ids zero-stripped), playlist sources by trimmed
+/// playlist id, and the row-less kinds exactly. The pending-retry
+/// idempotence check compares the *persisted resolved* source (stored
+/// spelling) against the pending entry's source (import spelling) —
+/// exact equality misses a retry that already persisted the resolved
+/// spelling, and would drop it as superseded instead of materializing
+/// it for live-apply.
+fn monitor_sources_canonically_equal(a: &WallpaperSource, b: &WallpaperSource) -> bool {
+    match (a, b) {
+        (
+            WallpaperSource::Workshop { wallpaper_id: left },
+            WallpaperSource::Workshop {
+                wallpaper_id: right,
+            },
+        ) => db::wallpaper_id_canonical_key(left) == db::wallpaper_id_canonical_key(right),
+        (
+            WallpaperSource::Playlist { playlist_id: left },
+            WallpaperSource::Playlist { playlist_id: right },
+        ) => left.trim() == right.trim(),
+        (WallpaperSource::PhotoApi, WallpaperSource::PhotoApi)
+        | (WallpaperSource::None, WallpaperSource::None) => true,
+        _ => false,
+    }
+}
+
 /// Reapplies backup customizations deferred by an earlier import for
 /// wallpapers that were not yet in the destination, now that they exist
 /// (the download-missing completion path: the Workshop download commit
@@ -533,9 +564,17 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
     // config id for each not-yet-present pending id. Writes below use
     // that resolved stored spelling.
     let mut ready_wallpapers: Vec<(String, String)> = Vec::new();
+    // Dedupe by canonical key: two pending keys spelling one wallpaper
+    // (a zero-padded twin beside the canonical key) resolve to the same
+    // stored row — applying both would double-count and let the second
+    // overwrite the first's fields. First key (map order) wins.
+    let mut ready_canonical_keys: BTreeSet<String> = BTreeSet::new();
     for id in pending.wallpapers.keys() {
-        if let Some(stored_id) = existing.get(&db::wallpaper_id_canonical_key(id)) {
-            ready_wallpapers.push((id.clone(), stored_id.clone()));
+        let canonical_key = db::wallpaper_id_canonical_key(id);
+        if let Some(stored_id) = existing.get(&canonical_key) {
+            if ready_canonical_keys.insert(canonical_key) {
+                ready_wallpapers.push((id.clone(), stored_id.clone()));
+            }
         }
     }
     // Drop tallies for the cleaning/caps below, mirroring the direct
@@ -767,8 +806,19 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
         // materialized, not superseded: report it for live-apply
         // instead of dropping it against the import-time snapshot,
         // which the persisted source no longer matches.
-        if sources_before.get(&monitor_id) == Some(&entry.source) {
-            materialized_sources.push((monitor_id.clone(), entry.source.clone()));
+        if sources_before
+            .get(&monitor_id)
+            .is_some_and(|persisted| monitor_sources_canonically_equal(persisted, &entry.source))
+        {
+            // Report the persisted (resolved) spelling, not the pending
+            // entry's: live-apply rechecks the persisted source against
+            // the materialized one, and a canonical-twin spelling would
+            // fail that exact recheck.
+            let persisted_source = sources_before
+                .get(&monitor_id)
+                .cloned()
+                .unwrap_or_else(|| entry.source.clone());
+            materialized_sources.push((monitor_id.clone(), persisted_source));
             applied += 1;
             applied_sources_total += 1;
             continue;
@@ -1228,16 +1278,35 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
             .iter()
             .map(|entry| entry.wallpaper_id.clone())
             .collect();
+        // Union by resolved spelling: a pending id that is a canonical
+        // twin (zero-padded numeric workshop id) of a live/exported row
+        // must land on that row's exported spelling — keying the union
+        // by the raw pending id exported the same wallpaper twice
+        // (duplicate index entry, split property/preset maps).
+        let mut resolved_by_canonical: BTreeMap<String, String> = backup
+            .library_index
+            .iter()
+            .map(|entry| {
+                (
+                    db::wallpaper_id_canonical_key(&entry.wallpaper_id),
+                    entry.wallpaper_id.clone(),
+                )
+            })
+            .collect();
         let mut favorite_ids: BTreeSet<String> = backup.favorites.iter().cloned().collect();
         for (id, entry) in &pending_customizations.wallpapers {
-            if entry.favorite && favorite_ids.insert(id.clone()) {
-                backup.favorites.push(id.clone());
+            let resolved_id = resolved_by_canonical
+                .get(&db::wallpaper_id_canonical_key(id))
+                .cloned()
+                .unwrap_or_else(|| id.clone());
+            if entry.favorite && favorite_ids.insert(resolved_id.clone()) {
+                backup.favorites.push(resolved_id.clone());
             }
             if let Some(props) = &entry.properties {
                 if !props.is_empty() {
                     backup
                         .wallpaper_properties
-                        .entry(id.clone())
+                        .entry(resolved_id.clone())
                         .or_insert_with(|| props.clone());
                 }
             }
@@ -1250,7 +1319,7 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
                 // entry instead of restoring it with defaults.
                 backup
                     .wallpaper_adjustments
-                    .entry(id.clone())
+                    .entry(resolved_id.clone())
                     .or_insert_with(|| adj.clone().sanitized());
             }
             if !entry.presets.is_empty() {
@@ -1258,7 +1327,10 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
                 // (union, live wins on a duplicate id): `or_insert` used
                 // to drop EVERY pending preset whenever the wallpaper
                 // had any live preset, losing not-yet-applied presets.
-                let live_presets = backup.wallpaper_presets.entry(id.clone()).or_default();
+                let live_presets = backup
+                    .wallpaper_presets
+                    .entry(resolved_id.clone())
+                    .or_default();
                 for mut preset in entry.presets.iter().cloned() {
                     preset.adjustments = preset.adjustments.sanitized();
                     if !live_presets
@@ -1269,16 +1341,20 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
                     }
                 }
             }
-            if !known_ids.contains(id) {
+            if !known_ids.contains(&resolved_id) {
                 // No live row (title unknown — the index entry's title is
                 // not read on import; the workshop id is recovered from the
                 // deterministic `workshop:<id>` key) so a later import can
                 // still offer the missing download.
-                known_ids.insert(id.clone());
+                known_ids.insert(resolved_id.clone());
+                resolved_by_canonical.insert(
+                    db::wallpaper_id_canonical_key(&resolved_id),
+                    resolved_id.clone(),
+                );
                 backup.library_index.push(LibraryIndexEntry {
-                    wallpaper_id: id.clone(),
+                    wallpaper_id: resolved_id.clone(),
                     title: String::new(),
-                    workshop_id: id
+                    workshop_id: resolved_id
                         .strip_prefix("workshop:")
                         .filter(|s| !s.is_empty())
                         .map(str::to_string),
@@ -1322,11 +1398,22 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
                 live.as_ref()
             };
             if let Some(WallpaperSource::Workshop { wallpaper_id }) = effective_source {
-                if known_ids.insert(wallpaper_id.clone()) {
+                // Resolved spelling for the known-check (see the pending
+                // wallpapers union above): a canonical twin of a live row
+                // must not synthesize a duplicate index entry.
+                let resolved_id = resolved_by_canonical
+                    .get(&db::wallpaper_id_canonical_key(wallpaper_id))
+                    .cloned()
+                    .unwrap_or_else(|| wallpaper_id.clone());
+                if known_ids.insert(resolved_id.clone()) {
+                    resolved_by_canonical.insert(
+                        db::wallpaper_id_canonical_key(&resolved_id),
+                        resolved_id.clone(),
+                    );
                     backup.library_index.push(LibraryIndexEntry {
-                        wallpaper_id: wallpaper_id.clone(),
+                        wallpaper_id: resolved_id.clone(),
                         title: String::new(),
-                        workshop_id: wallpaper_id
+                        workshop_id: resolved_id
                             .strip_prefix("workshop:")
                             .filter(|s| !s.is_empty())
                             .map(str::to_string),
@@ -2000,7 +2087,10 @@ pub fn apply_backup(
         for raw_id in &backup.favorites {
             // Trim at lookup: an untrimmed id would never match a library row.
             let id = raw_id.trim();
-            if id.is_empty() || !seen.insert(id.to_string()) {
+            // Dedupe by canonical key: a zero-padded twin of an id
+            // already seen is the same favorite (one apply, one count,
+            // one deferral) — not a second distinct favorite.
+            if id.is_empty() || !seen.insert(db::wallpaper_id_canonical_key(id)) {
                 continue;
             }
             let Some(stored_id) = existing.get(&db::wallpaper_id_canonical_key(id)) else {
@@ -2065,16 +2155,21 @@ pub fn apply_backup(
     // are distinct map entries but one wallpaper — the first wins, and the
     // storage cap counts distinct trimmed ids, never raw entries.
     let mut seen_property_ids: BTreeSet<String> = BTreeSet::new();
+    // Canonical keys already deferred above: a zero-padded twin of a
+    // deferred id is the same pending wallpaper (first entry wins),
+    // exactly like the direct path's canonical seen-set below.
+    let mut deferred_property_keys: BTreeSet<String> = BTreeSet::new();
     for (raw_id, props) in &backup.wallpaper_properties {
         // Trimmed at lookup/storage: an untrimmed map key would never match a library row.
         let id = raw_id.trim();
-        let Some(stored_id) = existing.get(&db::wallpaper_id_canonical_key(id)) else {
+        let canonical_key = db::wallpaper_id_canonical_key(id);
+        let Some(stored_id) = existing.get(&canonical_key) else {
             // Defer raw (cleaning/caps re-run at reapply time); first
             // trimmed entry wins, like the direct path's stored rule.
             if id.is_empty() {
                 continue;
             }
-            if !deferred_properties.contains_key(id) {
+            if !deferred_property_keys.contains(&canonical_key) {
                 if id.chars().count() > MAX_DEFERRED_ID_CHARS {
                     deferred_truncated = true;
                 } else if deferred_properties.len() >= MAX_PENDING_WALLPAPER_CUSTOMIZATIONS {
@@ -2096,6 +2191,7 @@ pub fn apply_backup(
                         |entry| entry.properties = Some(props.clone()),
                     ) {
                         deferred_properties.insert(id.to_string(), props.clone());
+                        deferred_property_keys.insert(canonical_key.clone());
                     } else {
                         deferred_truncated = true;
                     }
@@ -2107,7 +2203,7 @@ pub fn apply_backup(
         // entry whose cleaned properties come out empty, or whose blob is
         // oversized, must not mark the id seen — a later whitespace-colliding
         // entry for the same wallpaper may still carry valid properties.
-        if seen_property_ids.contains(id) {
+        if seen_property_ids.contains(&canonical_key) {
             continue;
         }
         if stored_property_wallpapers >= MAX_IMPORT_WALLPAPER_PROPERTIES {
@@ -2147,8 +2243,8 @@ pub fn apply_backup(
             params![blob, now_ms(), stored_id],
         )
         .map_err(s)?;
-        touched.insert(id.to_string());
-        seen_property_ids.insert(id.to_string());
+        touched.insert(canonical_key.clone());
+        seen_property_ids.insert(canonical_key);
         stored_property_wallpapers += 1;
     }
     if dropped_invalid_properties > 0 {
@@ -2179,14 +2275,16 @@ pub fn apply_backup(
         // whitespace-colliding keys dedupe to the first entry, and at most
         // MAX_IMPORT_WALLPAPER_PROPERTIES distinct wallpapers are written.
         let mut seen_adjustment_ids: BTreeSet<String> = BTreeSet::new();
+        let mut deferred_adjustment_keys: BTreeSet<String> = BTreeSet::new();
         let mut stored_adjustments = 0usize;
         let mut adjustments_truncated = false;
         for (raw_id, adj) in &backup.wallpaper_adjustments {
             let id = raw_id.trim();
-            let Some(stored_id) = existing.get(&db::wallpaper_id_canonical_key(id)) else {
+            let canonical_key = db::wallpaper_id_canonical_key(id);
+            let Some(stored_id) = existing.get(&canonical_key) else {
                 if !id.is_empty()
                     && id.chars().count() <= MAX_DEFERRED_ID_CHARS
-                    && !deferred_adjustments.contains_key(id)
+                    && !deferred_adjustment_keys.contains(&canonical_key)
                     && deferred_adjustments.len() < MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
                 {
                     // Sanitize before deferring (like the direct path's
@@ -2205,15 +2303,16 @@ pub fn apply_backup(
                         |entry| entry.adjustments = Some(sanitized.clone()),
                     ) {
                         deferred_adjustments.insert(id.to_string(), sanitized);
+                        deferred_adjustment_keys.insert(canonical_key.clone());
                     } else {
                         deferred_truncated = true;
                     }
-                } else if !id.is_empty() && !deferred_adjustments.contains_key(id) {
+                } else if !id.is_empty() && !deferred_adjustment_keys.contains(&canonical_key) {
                     deferred_truncated = true;
                 }
                 continue;
             };
-            if !seen_adjustment_ids.insert(id.to_string()) {
+            if !seen_adjustment_ids.insert(canonical_key.clone()) {
                 continue;
             }
             if stored_adjustments >= MAX_IMPORT_WALLPAPER_PROPERTIES {
@@ -2224,7 +2323,7 @@ pub fn apply_backup(
                 continue;
             }
             db::set_adjustments(conn, stored_id, &adj.sanitized())?;
-            touched.insert(id.to_string());
+            touched.insert(canonical_key);
             stored_adjustments += 1;
         }
         if adjustments_truncated {
@@ -2248,20 +2347,23 @@ pub fn apply_backup(
     let mut dropped_invalid_preset_properties = 0usize;
     let mut dropped_excess_preset_properties = 0usize;
     let mut oversized_preset_blobs = 0usize;
-    // Per-wallpaper preset counts keyed by *trimmed* id, persisted across map
-    // entries: whitespace-colliding keys for one wallpaper share one counter,
-    // so the per-wallpaper cap cannot be reset by re-spelling the key.
+    // Per-wallpaper preset counts keyed by *canonical* id, persisted across
+    // map entries: whitespace/zero-pad-colliding keys for one wallpaper
+    // share one counter, so the per-wallpaper cap cannot be reset by
+    // re-spelling the key.
     let mut preset_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut deferred_preset_keys: BTreeSet<String> = BTreeSet::new();
     // Preset ids already stored (trimmed): duplicates are skipped before
     // the property cleaning/serialization below. Ids dropped by the caps or
     // by the blob check are not marked seen (see at the insert point).
     let mut seen_preset_ids: BTreeSet<String> = BTreeSet::new();
     for (raw_id, presets) in &backup.wallpaper_presets {
         let id = raw_id.trim();
-        let Some(stored_id) = existing.get(&db::wallpaper_id_canonical_key(id)) else {
+        let canonical_key = db::wallpaper_id_canonical_key(id);
+        let Some(stored_id) = existing.get(&canonical_key) else {
             // Defer raw (validation/caps re-run at reapply time); first
             // trimmed entry wins, total deferred presets capped.
-            if !id.is_empty() && !deferred_presets.contains_key(id) {
+            if !id.is_empty() && !deferred_preset_keys.contains(&canonical_key) {
                 // Cap distinct pending *wallpapers*, not just preset count.
                 // Each new distinct entry counts 1 toward
                 // MAX_PENDING_WALLPAPER_CUSTOMIZATIONS (like the other
@@ -2301,6 +2403,7 @@ pub fn apply_backup(
                     ) {
                         deferred_presets_total += presets.len();
                         deferred_presets.insert(id.to_string(), sanitized_presets);
+                        deferred_preset_keys.insert(canonical_key.clone());
                     } else {
                         deferred_truncated = true;
                     }
@@ -2332,7 +2435,7 @@ pub fn apply_backup(
                 preset_total_cap_reached = true;
                 break;
             }
-            let inserted_for_wallpaper = preset_counts.get(id).copied().unwrap_or(0);
+            let inserted_for_wallpaper = preset_counts.get(&canonical_key).copied().unwrap_or(0);
             if inserted_for_wallpaper >= MAX_IMPORT_PRESETS_PER_WALLPAPER {
                 preset_per_wallpaper_dropped += 1;
                 continue;
@@ -2390,8 +2493,8 @@ pub fn apply_backup(
             // `INSERT OR IGNORE` over an existing preset_id changes nothing.
             if inserted > 0 {
                 presets_total += 1;
-                *preset_counts.entry(id.to_string()).or_insert(0) += 1;
-                touched.insert(id.to_string());
+                *preset_counts.entry(canonical_key.clone()).or_insert(0) += 1;
+                touched.insert(canonical_key.clone());
             }
         }
     }

@@ -1150,10 +1150,26 @@ fn home_after_finished_failure(window: &tauri::WebviewWindow, home_url: &tauri::
         // grace anchor at the last real navigation — `mark_not_loaded`
         // would clear the marker and let the bridge restart the load on
         // its very next pass, bypassing the pacing entirely.
-        if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
-            w.awaiting_home = true;
-            w.home_queued_generation = Some(w.load_generation);
-            w.home_queued_at = last_at;
+        //
+        // Currency recheck under the same lock as the writes (mirroring
+        // the post-navigation recheck below): a load starting/finishing
+        // (or a replacement) since the entry snapshot above must not be
+        // marked home-awaiting for this failure — its own handlers own
+        // its state from here.
+        {
+            let mut windows = WINDOWS.lock();
+            let currency_now = windows
+                .values()
+                .find(|w| w.label == label)
+                .map(|w| (w.host_token.clone(), w.load_generation));
+            if currency_before.is_some() && currency_now != currency_before {
+                return;
+            }
+            if let Some(w) = windows.values_mut().find(|w| w.label == label) {
+                w.awaiting_home = true;
+                w.home_queued_generation = Some(w.load_generation);
+                w.home_queued_at = last_at;
+            }
         }
         wake_bridge();
         return;
@@ -1921,8 +1937,12 @@ pub async fn show(
             // non-macOS gate in `show` (and anything reading this flag) treat the
             // page as loaded. Setting it at load-finish, before the token/scripts
             // below, passed that gate for a page that then failed both.
-            page_loaded.store(true, Ordering::Release);
+            // Record the finish before `loaded`: a stable-triple reader that
+            // observes `loaded=true` (Release/Acquire pair) then also
+            // observes the finished counter that precedes it in program
+            // order, never a loaded-but-unfinished torn triple.
             page_finished.store(page_started.load(Ordering::Acquire), Ordering::Release);
+            page_loaded.store(true, Ordering::Release);
             // Any successful finish clears the pacing streak, even a
             // pre-insert first load whose handler found no `WINDOWS`
             // entry yet (the streak lives outside it): tying the clear
@@ -3137,6 +3157,11 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
     let mut display_check_at: Option<Instant> = None;
     let mut last_epoch = u64::MAX;
     let mut last_suspended = false;
+    // Last sampled attach state: a detach must reopen the changed-gate
+    // below even if its epoch bump raced this pass's sample (the flip
+    // landing between the epoch sample and the `last_epoch` store would
+    // otherwise be consumed as seen without a rejudge against it).
+    let mut last_attached: Option<bool> = None;
     let mut reassert_at = Instant::now();
     // A pause/audio dispatch that failed (off-origin, eval error) left `paused_sent` /
     // `audio_sent` unset, but with no host change the gated block below would not run
@@ -3172,14 +3197,21 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                 w.eval_failures,
             )
         });
+        // Attach/detach rejudge: `keep_outgoing_window` keys on the live
+        // renderer, so a detach strands a kept outgoing window unless the
+        // gated stale-removal block re-runs against the detached state.
+        let attached_now = host.live_renderer_attached();
+        let attach_changed = last_attached.is_some_and(|prev| prev != attached_now);
         let changed = epoch != last_epoch
             || suspended != last_suspended
+            || attach_changed
             || dispatch_dirty
             || home_due
             || crash_due;
         dispatch_dirty = false;
         last_epoch = epoch;
         last_suspended = suspended;
+        last_attached = Some(attached_now);
         let mut has_windows = !WINDOWS.lock().is_empty();
         if changed {
             // 0. Retry forwarded scripts whose live eval failed last pass

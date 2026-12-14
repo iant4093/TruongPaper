@@ -340,6 +340,27 @@ pub async fn guest_availability(ids: &[String]) -> Result<HashMap<String, GuestA
     Ok(out)
 }
 
+/// Redacts the opaque download key from CDN error text before it reaches
+/// logs or the user-facing `last_error`: reqwest's error rendering embeds
+/// the full request URL (`https://cdn.ggntw.com/<key>`), and the key is a
+/// credential-equivalent token for this download. Replaces the full URL,
+/// its query string, and the bare key path segment wherever they appear.
+fn redact_cdn_error(text: &str, url: &Url) -> String {
+    let mut out = text.to_string();
+    out = out.replace(url.as_str(), "<redacted>");
+    if let Some(query) = url.query() {
+        if !query.is_empty() {
+            out = out.replace(query, "<redacted>");
+        }
+    }
+    if let Some(key) = url.path().strip_prefix('/') {
+        if !key.is_empty() {
+            out = out.replace(key, "<redacted>");
+        }
+    }
+    out
+}
+
 /// One full CDN attempt: headers within [`CDN_ANSWER_TIMEOUT`], then the body streamed to
 /// `archive_path` (truncated first) with idle timeout and cancellation checks.
 async fn download_from_cdn<F: Fn(f32) + Sync>(
@@ -354,7 +375,10 @@ async fn download_from_cdn<F: Fn(f32) + Sync>(
     let mut response = match tokio::time::timeout(CDN_ANSWER_TIMEOUT, request).await {
         Ok(Ok(resp)) if resp.status().is_success() => resp,
         Ok(Ok(resp)) => bail!("GGNetwork server {host} answered {}", resp.status()),
-        Ok(Err(err)) => bail!("GGNetwork server {host}: {err}"),
+        Ok(Err(err)) => bail!(
+            "GGNetwork server {host}: {}",
+            redact_cdn_error(&err.to_string(), url)
+        ),
         Err(_) => bail!("GGNetwork server {host} did not answer in time"),
     };
     let expected = response.content_length();
@@ -538,7 +562,11 @@ pub async fn download_guest_workshop(
                 }
             }
             Err(err) => {
-                last_error = err.to_string();
+                // Strip the download key from the surfaced error too
+                // (the `download_from_cdn` bail already redacts its
+                // reqwest error; this covers any other error shape and
+                // keeps `last_error` key-free in every case).
+                last_error = redact_cdn_error(&err.to_string(), url);
                 // Typed size-cap failure: mirror-local oversize is NOT fatal here —
                 // another mirror may serve a smaller payload. (It only surfaces as
                 // the final error when every mirror was oversize.)
@@ -550,8 +578,9 @@ pub async fn download_guest_workshop(
                     continue;
                 }
                 tracing::warn!(
-                    "GGNetwork server {}: {err}; trying the next server",
-                    url.host_str().unwrap_or_default()
+                    "GGNetwork server {}: {}; trying the next server",
+                    url.host_str().unwrap_or_default(),
+                    redact_cdn_error(&err.to_string(), url)
                 );
             }
         }
@@ -2577,6 +2606,20 @@ mod tests {
             "123456789"
         )
         .is_err());
+    }
+
+    #[test]
+    fn cdn_error_text_redacts_the_download_key() {
+        let url = Url::parse("https://cdn.ggntw.com/exampleKey1234567").unwrap();
+        // reqwest-style rendering embeds the full URL (key included):
+        // neither the full URL nor the bare key may survive redaction.
+        let err = "error sending request for url (https://cdn.ggntw.com/exampleKey1234567)";
+        let redacted = redact_cdn_error(err, &url);
+        assert!(!redacted.contains("exampleKey1234567"), "{redacted}");
+        assert!(redacted.starts_with("error sending request"), "{redacted}");
+        // A bare key mention outside a URL is redacted too.
+        let bare = redact_cdn_error("key exampleKey1234567 rejected", &url);
+        assert!(!bare.contains("exampleKey1234567"), "{bare}");
     }
 
     #[test]

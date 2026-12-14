@@ -89,6 +89,37 @@ describe('App window-variant routing (per-platform module constants)', () => {
     expect(sidebarTitlebar.querySelectorAll('button')).toHaveLength(3);
   });
 
+  it('round-46 #96: per-read-VARYING platform getter — App decides BOTH variants from its SINGLE module-eval read (read #1 = Win32 → windows-caption only, never paired with a later Mac read)', async () => {
+    // Read accounting at import: App statically imports only the
+    // Library view (Settings/Monitors/etc. are lazy), so App's own
+    // moduleEvalPlatform() is the FIRST platform read of the import.
+    // The getter returns Win32 ONLY on read #1 (App's single read) and
+    // MacIntel on every later read. A re-reading App (separate reads for
+    // the Mac verdict and the Windows verdict) would pair read #1's Win
+    // with read #2's Mac → windowsCaption = !mac(false) && /Win/(Mac)
+    // = false → NEITHER variant; the single-read prod decides both
+    // from Win32 → windows-caption shell with caption buttons.
+    let reads = 0;
+    Object.defineProperty(navigator, 'platform', {
+      configurable: true,
+      get() { reads += 1; return reads === 1 ? 'Win32' : 'MacIntel'; },
+    });
+    vi.resetModules();
+    const { App } = await import('../src/App');
+    let view: ReturnType<typeof render>;
+    await act(async () => { view = render(<App />); });
+    expect(await screen.findByRole('combobox', { name: 'Active display' })).toBeTruthy();
+    const shell = view!.container.querySelector('.studio-shell')!;
+    expect(shell.classList.contains('windows-caption')).toBe(true);
+    expect(shell.classList.contains('native-titlebar')).toBe(false);
+    expect(view!.container.querySelector('.workspace-titlebar .caption-buttons')).toBeTruthy();
+    expect(view!.container.querySelector('.sidebar-titlebar')).toBeNull();
+    // Exactly ONE platform read happened in total (App's single
+    // module-eval read): a second App read hidden behind a render-time
+    // call site would show up here too.
+    expect(reads).toBe(1);
+  });
+
   it('Linux: no shell variant classes, traffic lights in the sidebar titlebar', async () => {
     const view = await renderAppForPlatform('Linux x86_64');
     const shell = view.container.querySelector('.studio-shell')!;

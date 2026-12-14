@@ -530,7 +530,10 @@ mod tests {
         // Both the forward OS login-item write and its rollback restore
         // must be skipped while the updater install window is open (the
         // persisted setting reconciles at the next launch's startup sync).
-        // Exact-line pins, like the caption pin above.
+        // Exact-line pins, like the caption pin above — strengthened to
+        // *containment* (ordering inside the gate blocks, not mere
+        // presence in a forward window) and to the rollback call itself
+        // (the old pin never asserted the rollback write exists).
         let src = include_str!("settings.rs");
         let prod = src.split("#[cfg(test)]").next().unwrap();
         let lines: Vec<&str> = prod.lines().collect();
@@ -541,17 +544,54 @@ mod tests {
                     == "if launch_changed && !crate::commands::updater::updater_shutdown_requested() {"
             })
             .expect("forward launch-at-login write gated on the updater latch");
-        let window = &lines[gate..(gate + 40).min(lines.len())];
-        assert!(
-            window.iter().any(|l| l.trim()
-                == "if let Err(err) = apply_launch_at_login(&app, after.launch_at_login) {"),
-            "the gated line guards the forward apply_launch_at_login call"
+        let forward = lines[gate..]
+            .iter()
+            .position(|l| {
+                l.trim() == "if let Err(err) = apply_launch_at_login(&app, after.launch_at_login) {"
+            })
+            .expect("the gated line guards the forward apply_launch_at_login call")
+            + gate;
+        // Containment: the forward write is the gate block's first
+        // statement (immediately after the gate line, before any close).
+        assert_eq!(
+            forward,
+            gate + 1,
+            "forward apply is contained as the gated block's first statement"
         );
-        assert!(
-            window.iter().any(|l| {
+        // The rollback gate and the rollback *call* both sit inside the
+        // forward error block, in that order, before the gate block's
+        // own close (the 8-space `}` ending the `if launch_changed`).
+        let rollback_gate = lines[forward..]
+            .iter()
+            .position(|l| {
                 l.trim() == "if !crate::commands::updater::updater_shutdown_requested() {"
-            }),
-            "the rollback OS restore is likewise gated on the updater latch"
+            })
+            .expect("the rollback OS restore is likewise gated on the updater latch")
+            + forward;
+        let rollback_call = lines[rollback_gate..]
+            .iter()
+            .position(|l| {
+                l.trim()
+                    == "if let Err(rollback_err) = apply_launch_at_login(&app, before.launch_at_login) {"
+            })
+            .expect("the gated rollback actually calls apply_launch_at_login with the old value")
+            + rollback_gate;
+        let gate_close = lines[gate..]
+            .iter()
+            .position(|l| l.trim() == "}" && l.len() - l.trim_start().len() == 8)
+            .expect("the launch_changed gate block closes")
+            + gate;
+        assert!(
+            forward < rollback_gate && rollback_gate < rollback_call && rollback_call < gate_close,
+            "rollback gate+call contained in the gated block \
+             (forward={forward}, rollback_gate={rollback_gate}, \
+             rollback_call={rollback_call}, gate_close={gate_close})"
+        );
+        // Contained directly under the rollback gate (its first statement).
+        assert_eq!(
+            rollback_call,
+            rollback_gate + 1,
+            "rollback apply is the rollback gate's first statement"
         );
     }
 

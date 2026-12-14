@@ -9,6 +9,11 @@ const defaultDialogOpen = async (_opts: unknown): Promise<string | null> => '/Us
 const dialogOpenMock = vi.fn(defaultDialogOpen);
 vi.mock('@tauri-apps/api/core', () => ({ invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args) }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: (opts: unknown) => dialogOpenMock(opts) }));
+// Round-46 #95: shell-opener spy for markdown-link click routing (the
+// real plugin would IPC through the mocked core invoke; spying the
+// module pins the routing decision itself).
+const shellOpenMock = vi.fn(async (_href: string): Promise<void> => undefined);
+vi.mock('@tauri-apps/plugin-shell', () => ({ open: (href: string) => shellOpenMock(href) }));
 
 import {
   PropertyInspector,
@@ -55,6 +60,8 @@ beforeEach(() => {
   // of the logo path. Reset + re-install the default before each test.
   dialogOpenMock.mockReset();
   dialogOpenMock.mockImplementation(defaultDialogOpen);
+  shellOpenMock.mockClear();
+  shellOpenMock.mockResolvedValue(undefined);
 });
 afterEach(cleanup);
 
@@ -1987,5 +1994,90 @@ describe('round-42 #95 digit-led $/Unicode property names', () => {
     // Mixed expression: both digit-led names in one condition.
     expect(evaluatePropertyCondition('3$mode.value == 2 && 3éx.value.length == 4', vals)).toBe(true);
     expect(evaluatePropertyCondition('3$mode.value == 2 && 3éx.value.length == 9', vals)).toBe(false);
+  });
+});
+
+describe('round-46 #95 markdown-link shell-opener routing', () => {
+  const linkProject = {
+    title: 'Neon Rain',
+    type: 'scene',
+    file: 'scene.json',
+    general: {
+      properties: {
+        desc: { type: 'text', text: 'See [Example](https://example.com/page) now', order: 0 },
+      },
+    },
+  } as unknown as ProjectJsonSchema;
+
+  it('click legs: plain + modified primary clicks route through the shell opener (preventDefault, no window.open); non-primary click buttons pass through', async () => {
+    const windowOpenSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+    renderInspector({}, linkProject);
+    const link = screen.getByRole('link', { name: 'Example' }) as HTMLAnchorElement;
+    expect(link.href).toBe('https://example.com/page');
+    const dispatch = (type: 'click' | 'auxclick', button: number, mods: MouseEventInit = {}) => {
+      const ev = new MouseEvent(type, { bubbles: true, cancelable: true, button, ...mods });
+      act(() => { link.dispatchEvent(ev); });
+      return ev;
+    };
+    try {
+      // Plain primary click: routed to the shell, default prevented.
+      const plain = dispatch('click', 0);
+      expect(plain.defaultPrevented).toBe(true);
+      await act(async () => {});
+      expect(shellOpenMock.mock.calls).toEqual([['https://example.com/page']]);
+      expect(windowOpenSpy).not.toHaveBeenCalled();
+      // Modified primary clicks (Ctrl/Cmd/Shift) route through the shell
+      // TOO (their native new-tab meaning is dead in the webview).
+      for (const mods of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }]) {
+        shellOpenMock.mockClear();
+        const ev = dispatch('click', 0, mods);
+        expect(ev.defaultPrevented).toBe(true);
+        await act(async () => {});
+        expect(shellOpenMock.mock.calls, JSON.stringify(mods)).toEqual([['https://example.com/page']]);
+      }
+      // A click event with a non-primary button passes through untouched.
+      shellOpenMock.mockClear();
+      const middleClick = dispatch('click', 1);
+      expect(middleClick.defaultPrevented).toBe(false);
+      await act(async () => {});
+      expect(shellOpenMock).not.toHaveBeenCalled();
+    } finally {
+      windowOpenSpy.mockRestore();
+    }
+  });
+
+  it('auxclick legs: middle-click (button 1) routes through the shell opener; right-click (button 2) passes through; shell rejection falls back to window.open', async () => {
+    const windowOpenSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+    renderInspector({}, linkProject);
+    const link = screen.getByRole('link', { name: 'Example' }) as HTMLAnchorElement;
+    const dispatch = (type: 'click' | 'auxclick', button: number) => {
+      const ev = new MouseEvent(type, { bubbles: true, cancelable: true, button });
+      act(() => { link.dispatchEvent(ev); });
+      return ev;
+    };
+    try {
+      // Middle-click arrives as auxclick (no click event): routed.
+      const middle = dispatch('auxclick', 1);
+      expect(middle.defaultPrevented).toBe(true);
+      await act(async () => {});
+      expect(shellOpenMock.mock.calls).toEqual([['https://example.com/page']]);
+      // Right-click auxclick: the native context menu path passes through.
+      shellOpenMock.mockClear();
+      const right = dispatch('auxclick', 2);
+      expect(right.defaultPrevented).toBe(false);
+      await act(async () => {});
+      expect(shellOpenMock).not.toHaveBeenCalled();
+      expect(windowOpenSpy).not.toHaveBeenCalled();
+      // Shell opener REJECTS (plain-browser dev): window.open fallback
+      // with the noopener/noreferrer features.
+      shellOpenMock.mockRejectedValueOnce(new Error('shell unavailable46'));
+      const fallbackClick = dispatch('click', 0);
+      expect(fallbackClick.defaultPrevented).toBe(true);
+      await act(async () => {});
+      await act(async () => {});
+      expect(windowOpenSpy).toHaveBeenCalledWith('https://example.com/page', '_blank', 'noopener,noreferrer');
+    } finally {
+      windowOpenSpy.mockRestore();
+    }
   });
 });

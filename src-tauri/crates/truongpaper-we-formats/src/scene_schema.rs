@@ -1696,11 +1696,12 @@ macro_rules! string_default_field {
         where
             D: Deserializer<'de>,
         {
-            let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
-            Ok(match v {
-                serde_json::Value::String(s) => s,
-                _ => $def.to_string(),
-            })
+            // `authored_convertible` (not just `unwrap_authored_value`):
+            // a multi-key binding/wrapper carrying a `value` member
+            // alongside other keys contributes that member instead of
+            // collapsing the field to its default.
+            let v = serde_json::Value::deserialize(deserializer)?;
+            Ok(authored_convertible::<String>(&v, 0).unwrap_or_else(|| $def.to_string()))
         }
     };
 }
@@ -1720,13 +1721,13 @@ macro_rules! f32_default_field {
         where
             D: Deserializer<'de>,
         {
-            let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
-            Ok(match serde_json::from_value::<f32>(v.clone()) {
-                Ok(x) if !is_nonfinite_poison(&x, &v) => x,
-                // Numeric strings (`"2560"` ortho width/height) convert
-                // through the authored string coercion.
-                _ => string_scalar_fallback::<f32>(&v).unwrap_or($def),
-            })
+            // `authored_convertible`: direct conversion (with the
+            // non-finite poison guard), numeric strings (`"2560"` ortho
+            // width/height) through the authored string coercion, and
+            // multi-key binding/wrapper `value` members — instead of
+            // only the single-key/binding-shaped unwrap.
+            let v = serde_json::Value::deserialize(deserializer)?;
+            Ok(authored_convertible::<f32>(&v, 0).unwrap_or($def))
         }
     };
 }
@@ -1737,11 +1738,11 @@ fn de_ortho_auto<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
-    // Shared bool coercion: `1`/`"true"`/`"1.0"` count as true, exactly
-    // like the bound bool paths (plain `from_value::<bool>` took only
-    // JSON booleans).
-    Ok(coerce_bool(&v).unwrap_or(false))
+    // `authored_convertible` (via its string-scalar fallback): `1`,
+    // `"true"`, and `"1.0"` count as true, exactly like the bound bool
+    // paths; multi-key binding/wrapper `value` members contribute too.
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(authored_convertible::<bool>(&v, 0).unwrap_or(false))
 }
 
 /// Object `effects`: null/wrong-typed → empty; malformed entries become a
@@ -2023,11 +2024,11 @@ fn de_bool_false<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
-    // Shared bool coercion: `1`/`"true"`/`"1.0"` count as true, exactly
-    // like the bound bool paths (plain `from_value::<bool>` took only
-    // JSON booleans).
-    Ok(coerce_bool(&v).unwrap_or(false))
+    // `authored_convertible` (via its string-scalar fallback): `1`,
+    // `"true"`, and `"1.0"` count as true, exactly like the bound bool
+    // paths; multi-key binding/wrapper `value` members contribute too.
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(authored_convertible::<bool>(&v, 0).unwrap_or(false))
 }
 
 /// Texture slots (`Vec<Option<String>>`): per-entry placeholder `None` keeps
@@ -2039,10 +2040,41 @@ where
 {
     let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
     Ok(match v {
-        serde_json::Value::Array(arr) => arr
-            .iter()
-            .map(|e| unwrap_authored_value(e.clone()).as_str().map(String::from))
-            .collect(),
+        serde_json::Value::Array(arr) => {
+            // Field-level sole nested array flatten (`[[…]]` → inner
+            // list, repeatedly, like `tolerant_list`): without it the
+            // inner array became one `None` slot and every real texture
+            // was lost.
+            let mut arr = arr;
+            loop {
+                if arr.len() == 1 {
+                    let inner = unwrap_authored_value(arr[0].clone());
+                    if let serde_json::Value::Array(inner_arr) = inner {
+                        arr = inner_arr;
+                        continue;
+                    }
+                }
+                break;
+            }
+            arr.iter()
+                .map(|e| {
+                    // Entry unwrap: sole-`value` layers and sole-element
+                    // arrays repeatedly (like `tolerant_list` entries),
+                    // so a wrapped slot's string is judged on the real
+                    // entry value.
+                    let mut e = unwrap_authored_value(e.clone());
+                    loop {
+                        match &e {
+                            serde_json::Value::Array(inner) if inner.len() == 1 => {
+                                e = unwrap_authored_value(inner[0].clone());
+                            }
+                            _ => break,
+                        }
+                    }
+                    e.as_str().map(String::from)
+                })
+                .collect()
+        }
         _ => Vec::new(),
     })
 }
@@ -2101,11 +2133,43 @@ where
 {
     let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
     Ok(match v {
-        serde_json::Value::Array(arr) => Some(
-            arr.iter()
-                .filter_map(|e| unwrap_authored_value(e.clone()).as_str().map(String::from))
-                .collect(),
-        ),
+        serde_json::Value::Array(arr) => {
+            // Field-level sole nested array flatten (`[[…]]` → inner
+            // list, repeatedly, like `tolerant_list`): without it the
+            // inner array became one dropped entry and every real
+            // sound was lost.
+            let mut arr = arr;
+            loop {
+                if arr.len() == 1 {
+                    let inner = unwrap_authored_value(arr[0].clone());
+                    if let serde_json::Value::Array(inner_arr) = inner {
+                        arr = inner_arr;
+                        continue;
+                    }
+                }
+                break;
+            }
+            Some(
+                arr.iter()
+                    .filter_map(|e| {
+                        // Entry unwrap: sole-`value` layers and
+                        // sole-element arrays repeatedly (like
+                        // `tolerant_list` entries), so a wrapped entry's
+                        // string is judged on the real entry value.
+                        let mut e = unwrap_authored_value(e.clone());
+                        loop {
+                            match &e {
+                                serde_json::Value::Array(inner) if inner.len() == 1 => {
+                                    e = unwrap_authored_value(inner[0].clone());
+                                }
+                                _ => break,
+                            }
+                        }
+                        e.as_str().map(String::from)
+                    })
+                    .collect(),
+            )
+        }
         _ => None,
     })
 }
@@ -2127,15 +2191,16 @@ where
 /// by `de_playbackmode_raw`: exactly `unbound`'s resolution for a
 /// `String` target (binding/wrapper layers unwrap to the authored
 /// default string; null and non-strings become `None`).
+/// `authored_convertible` (rather than `unwrap_authored_value` plus
+/// the scalar fallbacks) also unwraps a MULTI-key binding/wrapper's
+/// `value` member on conversion failure, so such a raw form resolves
+/// to its authored default instead of `None`.
 fn playbackmode_typed_from_raw(raw: &Option<serde_json::Value>) -> Option<String> {
-    let v = unwrap_authored_value(raw.clone()?);
+    let v = raw.as_ref()?;
     if v.is_null() {
         return None;
     }
-    serde_json::from_value::<String>(v.clone())
-        .ok()
-        .or_else(|| int_float_fallback::<String>(&v))
-        .or_else(|| string_scalar_fallback::<String>(&v))
+    authored_convertible::<String>(v, 0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

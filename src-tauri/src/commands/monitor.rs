@@ -2181,6 +2181,28 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".rs")
         || lower.ends_with(".swift")
         || lower.ends_with(".cg")
+        // Interpreter script sources a host runs by path: Dart (`.dart`),
+        // Elixir scripts (`.exs`), CoffeeScript (`.coffee`), Haskell
+        // (`.hs`), Nim (`.nim`), Zig (`.zig`) and Crystal (`.cr`) —
+        // text, so magic probing cannot see them, like `.py` above.
+        || lower.ends_with(".dart")
+        || lower.ends_with(".exs")
+        || lower.ends_with(".coffee")
+        || lower.ends_with(".hs")
+        || lower.ends_with(".nim")
+        || lower.ends_with(".zig")
+        || lower.ends_with(".cr")
+        // Server-page templates a web host executes by path: EJS
+        // (`.ejs`), ERB (`.erb`) and Twig (`.twig`) pages.
+        || lower.ends_with(".ejs")
+        || lower.ends_with(".erb")
+        || lower.ends_with(".twig")
+        // Erlang BEAM bytecode (`.beam`, `FOR1..BEAM` magic also probed
+        // in `bytes_have_loadable_magic`) and Android DEX bytecode
+        // (`.dex`, `dex\n` magic likewise): loadable by path under any
+        // name, bound by extension as well as magic.
+        || lower.ends_with(".beam")
+        || lower.ends_with(".dex")
 }
 
 /// The file name a symlink at `path` resolves to (its canonical target's
@@ -2233,6 +2255,16 @@ fn bytes_have_loadable_magic(bytes: &[u8]) -> bool {
     if bytes.starts_with(&[0x00, b'a', b's', b'm'])
         || bytes.starts_with(&[0x1b, b'L', b'u', b'a'])
         || bytes.starts_with(&[0x1b, b'L', b'J'])
+    {
+        return true;
+    }
+    // Erlang BEAM bytecode (`.beam`): an IFF-style container whose
+    // header is `FOR1` + a 4-byte length + the `BEAM` form type at
+    // offset 8 — loadable by the Erlang VM under any name. Android DEX
+    // bytecode (`.dex`): the `dex\n` magic plus a 3-digit version and
+    // a NUL — executable by ART under any name.
+    if (bytes.starts_with(b"FOR1") && bytes.get(8..12).is_some_and(|magic| magic == b"BEAM"))
+        || bytes.starts_with(b"dex\n")
     {
         return true;
     }
@@ -5078,8 +5110,23 @@ pub(crate) async fn show_photo(
                     // below instead of returning Ok over a blank display.
                     let undecodable =
                         !on_screen && decoded.is_none() && state.host.live_renderer_attached();
+                    // Snapshot the routed host entry (source, wallpaper,
+                    // uniforms, transition) and this photo's prior caption
+                    // *before* `set_photo_host_source`/`set_host_caption`
+                    // clobber them: on the undecodable path below nothing
+                    // is drawn, so the previous runtime's fields must be
+                    // restored (the DB rollback further down re-persists
+                    // that previous source — the host entry has to match
+                    // it again, not keep the failed photo's fields).
+                    let host_entry_before = state
+                        .host
+                        .monitor(&state.host.route_apply(monitor_id, true));
+                    let caption_before = state.host.photo_caption(&path);
                     let (source, transition) = set_photo_host_source(state, monitor_id)?;
                     crate::commands::photo::set_host_caption(app, state, &item);
+                    let host_entry_installed = state
+                        .host
+                        .monitor(&state.host.route_apply(monitor_id, true));
                     let routed_now = state.host.route_apply(monitor_id, true);
                     let on_screen_now = state.host.monitor(&routed_now).is_some_and(|rt| {
                         rt.active
@@ -5105,6 +5152,45 @@ pub(crate) async fn show_photo(
                             "current photo for {monitor_id} cannot be decoded; \
                              not restoring it as a fallback"
                         );
+                        // Restore the pre-clobber host entry (see the
+                        // snapshot above): source/wallpaper/uniforms/
+                        // transition back to the previous runtime, and
+                        // this photo's prior caption if it had one. The
+                        // guard re-reads the routed entry and only
+                        // restores while it still holds exactly the
+                        // fields the failed install wrote — a concurrent
+                        // apply that landed meanwhile keeps its fields.
+                        // (No entry before the clobber = no previous
+                        // runtime fields to restore.)
+                        if let Some(before) = &host_entry_before {
+                            let still_installed = state
+                                .host
+                                .monitor(&state.host.route_apply(monitor_id, true))
+                                .is_some_and(|rt| {
+                                    host_entry_installed.as_ref().is_some_and(|installed| {
+                                        rt.source == installed.source
+                                            && rt.wallpaper_id == installed.wallpaper_id
+                                            && rt.transition_secs == installed.transition_secs
+                                    })
+                                });
+                            if still_installed {
+                                state.host.set_source(
+                                    monitor_id,
+                                    before.source.clone(),
+                                    before.wallpaper_id.clone(),
+                                    before.uniforms,
+                                );
+                                state
+                                    .host
+                                    .set_transition_secs(monitor_id, before.transition_secs);
+                                if let Some(caption) = &caption_before {
+                                    state.host.set_photo_caption(
+                                        PathBuf::from(&item.file_path),
+                                        caption.clone(),
+                                    );
+                                }
+                            }
+                        }
                     } else {
                         // Like every other apply path: tell listeners what is on screen now.
                         let _ = app.emit(

@@ -1233,6 +1233,30 @@ mod tests {
             prod.contains("api.prevent_exit()"),
             "a pending startup failure prevents the exit (no `0` masking)"
         );
+        // Adjacency pin (exact lines, like the settings.rs pins): the
+        // `prevent_exit` call must sit inside the
+        // `should_prevent_exit_for_startup_failure` guard block, a few
+        // lines after the `if` — a substring presence check alone would
+        // still pass if the call were moved outside (or above) the guard
+        // and prevented every exit unconditionally.
+        let lines: Vec<&str> = prod.lines().collect();
+        let gate = lines
+            .iter()
+            .position(|l| l.trim() == "if should_prevent_exit_for_startup_failure(")
+            .expect("the run handler gates on the startup-failure latch");
+        let prevent = lines[gate..]
+            .iter()
+            .position(|l| l.trim() == "api.prevent_exit();")
+            .expect("the guarded block prevents the exit");
+        assert!(
+            prevent <= 4,
+            "prevent_exit sits immediately inside the guard block (found {prevent} lines after it)"
+        );
+        let gated_block = &lines[gate..gate + prevent];
+        assert!(
+            !gated_block.iter().any(|l| l.trim() == "}"),
+            "no block close between the guard and prevent_exit: the call is inside the guard"
+        );
     }
 
     #[test]

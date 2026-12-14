@@ -191,10 +191,15 @@ fn get_number(v: &Value, key: &str) -> Option<f64> {
     }
 }
 
-fn get_array<'a>(v: &'a Value, key: &str) -> &'a [Value] {
-    get_unwrapped(v, key)
-        .and_then(Value::as_array)
-        .unwrap_or(&[])
+fn get_array<'a>(v: &'a Value, key: &str) -> Vec<&'a Value> {
+    match get_unwrapped(v, key) {
+        Some(Value::Array(items)) => items.iter().collect(),
+        // Sole-element form: a single spec object where the list belongs
+        // (`"passes": {…}` / `"fbos": {…}` / `"bind": {…}` instead of a
+        // one-element array) reads as that one element, not as empty.
+        Some(obj @ Value::Object(entries)) if !entries.is_empty() => vec![obj],
+        _ => Vec::new(),
+    }
 }
 
 fn expect_object(v: &Value, what: &'static str) -> Result<(), SceneAssetError> {
@@ -816,8 +821,22 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
                     c.name == "value"
                         && matches!(c.op.as_str(), "ge" | "gt" | "le" | "lt" | "ne" | "in")
                 });
+                // Binding-key demotion, generalised from the sole-`value`
+                // case: when every raw key is a binding key
+                // (`value`/`user`/`script`/`scriptproperties`) and the
+                // raw parse yields ONLY conditions named by those keys
+                // (the spurious `user` numeric from
+                // `{"user": 1, "value": {…}}`, a `script` entry, …), the
+                // raw candidate is the wrapper, not the conditions —
+                // hold it as fallback and try the unwrapped form. A
+                // legit `value` combo carrying an explicit op keeps the
+                // raw win (above); with no usable unwrapped form the
+                // fallback is returned unchanged below.
+                let is_binding_key_name =
+                    |n: &str| matches!(n.trim(), "value" | "user" | "script" | "scriptproperties");
                 let only_value = sole_value_wrapper
-                    && tmp.iter().all(|c| c.name == "value")
+                    && !tmp.is_empty()
+                    && tmp.iter().all(|c| is_binding_key_name(&c.name))
                     && !legit_value_with_op;
                 // The unwrapped candidate's `value`-named condition is
                 // LEGITIMATE (an entry literally named `value` in the
@@ -1049,9 +1068,18 @@ impl MaterialFile {
 
     pub fn from_json(v: &Value) -> Result<Self, SceneAssetError> {
         expect_object(v, "material")?;
-        let pass_values = get_unwrapped(v, "passes")
-            .and_then(Value::as_array)
+        // Sole-element form (`"passes": {…}` — one pass object instead
+        // of a one-element array) reads as that single pass, like the
+        // `get_array` lists; a missing/scalar `passes` still errors.
+        let pass_source = get_unwrapped(v, "passes")
             .ok_or(SceneAssetError::MissingField("material", "passes"))?;
+        let pass_values: Vec<&Value> = match pass_source {
+            Value::Array(items) => items.iter().collect(),
+            Value::Object(entries) if !entries.is_empty() => vec![pass_source],
+            _ => {
+                return Err(SceneAssetError::MissingField("material", "passes"));
+            }
+        };
         check_len("material passes", pass_values.len(), MAX_MATERIAL_PASSES)?;
         let passes = pass_values
             .iter()

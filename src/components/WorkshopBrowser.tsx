@@ -33,6 +33,28 @@ const escapeCssAttributeValue = (value: string): string => {
 };
 const count = (value: number) => new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 }).format(value);
 
+/** Guarded error text: a throwing `message` getter or `toString` on the
+ *  caught value must never escape a catch into the caller. */
+const safeErrorText = (error: unknown): string => {
+  try {
+    if (error instanceof Error) {
+      try {
+        const message: unknown = error.message;
+        if (typeof message === 'string' && message) return message;
+      } catch { /* fall through to String(error) */ }
+    }
+  } catch { return 'Unknown error'; }
+  try {
+    const text = String(error);
+    return text || 'Unknown error';
+  } catch { return 'Unknown error'; }
+};
+
+/** Guarded field read: a throwing getter yields the fallback. */
+const safeReadValue = <T,>(read: () => T, fallback: T): T => {
+  try { return read(); } catch { return fallback; }
+};
+
 export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true }) => {
   const [query, setQuery] = useState(DEFAULT_QUERY);
   const [input, setInput] = useState('');
@@ -171,14 +193,20 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
         // Shape guard: a null page or non-array items is a failed browse,
         // not an empty result — surface the error+Retry path (and clear
         // any previous page) instead of storing a page the render map
-        // would throw on.
-        let pageItems: unknown;
-        try { pageItems = page?.items; } catch { pageItems = undefined; }
-        if (!page || !Array.isArray(pageItems)) {
+        // would throw on. The totals/page/tagGroups are guarded the same
+        // way (each read once, safely): a malformed totalItems/page
+        // (non-finite) or a non-array tagGroups is a failed browse, never
+        // a page the results line (:444) or the tag filters (:308) throw on.
+        const pageItems: unknown = safeReadValue(() => page?.items, undefined);
+        const pageTotalItems: unknown = safeReadValue(() => page?.totalItems, undefined);
+        const pageNumber: unknown = safeReadValue(() => page?.page, undefined);
+        const pageTagGroups: unknown = safeReadValue(() => page?.tagGroups, undefined);
+        const isFiniteNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+        if (!page || !Array.isArray(pageItems) || !isFiniteNumber(pageTotalItems) || !isFiniteNumber(pageNumber) || !Array.isArray(pageTagGroups)) {
           setData(null); setError('Unexpected response from Steam Workshop.'); setLoading(false); return;
         }
         setData(page); setLoading(false);
-        setLastGoodTagGroups(page.tagGroups ?? []);
+        setLastGoodTagGroups(pageTagGroups);
         // Remember the last good pagination (retained across a later
         // error, and across a beyond-last success that reports no pages:
         // stepping back from there needs a total to render against).
@@ -197,7 +225,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
       // Empty-string errors must not store verbatim: '' is falsy, so the
       // error banner never rendered (and the failure looked like empty
       // results). Fall back like the other error paths.
-      if (!cancelled) { setData(null); setError(String(err) || 'Unknown error'); setLoading(false); }
+      if (!cancelled) { setData(null); setError(safeErrorText(err)); setLoading(false); }
     });
     return () => { cancelled = true; };
   }, [query, retry]);
@@ -270,8 +298,20 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     // new token so the pending search is rescheduled, not discarded. If
     // this preview opens a modal, the timer defers until the modal closes.
     if (pendingSearchRef.current !== null) armDebounce();
-    try { await inspect(id); }
-    catch (err) { if (request === previewRequest.current) setPreviewError((err instanceof Error ? err.message : String(err)) || 'Unknown error'); }
+    try {
+      const inspected: unknown = await inspect(id);
+      // Null-resolve: an inspect that resolves without a preview (nullish
+      // result, or the store never published one) opened no modal — surface
+      // that as a preview error instead of silently re-enabling the tile.
+      if (request === previewRequest.current) {
+        let published = false;
+        try { published = !!useAppStore.getState().inspectedWorkshop; } catch { published = false; }
+        if (inspected === null || inspected === undefined || !published) {
+          setPreviewError('Could not load that Workshop item. Try again.');
+        }
+      }
+    }
+    catch (err) { if (request === previewRequest.current) setPreviewError(safeErrorText(err)); }
     finally {
       if (request === previewRequest.current) {
         previewingRef.current = null;
@@ -305,7 +345,33 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     }
     setQuery(next);
   };
-  const effectiveTagGroups = data?.tagGroups ?? lastGoodTagGroups;
+  // Tag-group derivations guarded: a non-array groups shape (or a group
+  // with non-array tags / null entries) degrades to no groups/tags for
+  // that slice instead of throwing the filters render.
+  const sanitizedTagGroups = (groups: unknown): WorkshopBrowsePage['tagGroups'] =>
+    Array.isArray(groups)
+      ? groups.flatMap((g) => {
+          try {
+            if (!g || typeof g !== 'object' || typeof (g as { name?: unknown }).name !== 'string') return [];
+            const rawTags: unknown = (g as { tags?: unknown }).tags;
+            const tags = Array.isArray(rawTags)
+              ? rawTags.flatMap((t) => {
+                  try {
+                    if (!t || typeof t !== 'object') return [];
+                    const tag: unknown = (t as { tag?: unknown }).tag;
+                    const label: unknown = (t as { label?: unknown }).label;
+                    return typeof tag === 'string' ? [{ tag, label: typeof label === 'string' ? label : tag }] : [];
+                  } catch { return []; }
+                })
+              : [];
+            return [{ name: (g as { name: string }).name, tags }];
+          } catch { return []; }
+        })
+      : [];
+  const rawEffectiveTagGroups: unknown = safeReadValue(() => data?.tagGroups, undefined);
+  const effectiveTagGroups = Array.isArray(rawEffectiveTagGroups)
+    ? sanitizedTagGroups(rawEffectiveTagGroups)
+    : sanitizedTagGroups(lastGoodTagGroups);
   const chooseTag = (name: string, value: string) => {
     const group = effectiveTagGroups.find((g) => g.name === name);
     update({ tags: [...query.tags.filter((tag) => !group?.tags.some((t) => t.tag === tag)), ...(value ? [value] : [])] });
@@ -400,6 +466,13 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     if (flushedJumpPage !== displayedPage) changePage(flushedJumpPage);
   };
 
+  const safeTotalItems = safeReadValue(() => data?.totalItems, undefined);
+  const safeDataPage = safeReadValue(() => data?.page, undefined);
+  const resultsInfoText = loading ? 'Loading Steam Workshop…'
+    : !error && data
+      ? `${typeof safeTotalItems === 'number' && Number.isFinite(safeTotalItems) ? (safeTotalItems === 1 ? plural(1, 'wallpaper') : `${safeTotalItems.toLocaleString()} wallpapers`) : ''} · Page ${typeof safeDataPage === 'number' && Number.isFinite(safeDataPage) ? safeDataPage.toLocaleString() : ''}`
+      : '';
+
   return <div ref={top} className="workshop-discover"
     onFocusCapture={(event) => {
       if ((event.target as HTMLElement).closest?.('.workshop-browse-grid, .workshop-pagination')) hadGridFocusRef.current = true;
@@ -441,25 +514,46 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
       </label>)}</div>
     </div>}
     <div className="workshop-results-info" role="status">
-      {loading ? 'Loading Steam Workshop…' : !error && data ? `${data.totalItems === 1 ? plural(1, 'wallpaper') : `${data.totalItems.toLocaleString()} wallpapers`} · Page ${data.page.toLocaleString()}` : ''}
+      {resultsInfoText}
     </div>
     {error && <div className="workshop-error" role="alert"><span>{error}</span><button className="button" onClick={() => { setRetry((n) => n + 1); searchInputRef.current?.focus(); }}>Retry</button></div>}
     {previewError && <div className="workshop-error" role="alert"><span>{previewError}</span>
       {/^(sign in to steam|steam login required)/i.test(previewError) && <button className="button" onClick={openAuth}>Sign in</button>}</div>}
     <div ref={gridRef} className="wallpaper-grid workshop-browse-grid" aria-busy={loading}
       style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
-      {!loading && !error && Array.isArray(data?.items) && data.items.map((item) => <button key={item.workshopId} type="button" className="workshop-result card" data-workshop-tile={item.workshopId} aria-label={`Preview ${item.title}`} aria-describedby={`workshop-tile-desc-${item.workshopId}`} onClick={() => void preview(item.workshopId)} disabled={!!previewing}>
-        <Thumb src={safeWorkshopPreviewUrl(item.previewUrl)} alt={item.title} height={150} lazy />
+      {!loading && !error && Array.isArray(data?.items) && data.items.map((item) => {
+        // Tile shape guards: a null/foreign item is skipped (never a
+        // throwing tile), a non-array tags reads as [] (the type falls
+        // back to "Wallpaper"), and the other shown fields read once,
+        // safely, into plain values.
+        if (!item || typeof item !== 'object') return null;
+        const tileId: unknown = safeReadValue(() => item.workshopId, undefined);
+        if (typeof tileId !== 'string' || !tileId) return null;
+        const rawTags: unknown = safeReadValue(() => item.tags, undefined);
+        const tileTags: string[] = Array.isArray(rawTags) ? rawTags.filter((t): t is string => typeof t === 'string') : [];
+        const tileTitleValue: unknown = safeReadValue(() => item.title, undefined);
+        const tileTitle = typeof tileTitleValue === 'string' ? tileTitleValue : '';
+        const tileAuthorValue: unknown = safeReadValue(() => item.author, undefined);
+        const tileAuthor = typeof tileAuthorValue === 'string' && tileAuthorValue ? tileAuthorValue : 'Workshop creator';
+        const tileSubscribersValue: unknown = safeReadValue(() => item.subscribers, undefined);
+        const tileSubscribers = typeof tileSubscribersValue === 'number' && Number.isFinite(tileSubscribersValue) ? tileSubscribersValue : 0;
+        const tileRatingValue: unknown = safeReadValue(() => item.rating, undefined);
+        const tileRating = typeof tileRatingValue === 'number' && Number.isFinite(tileRatingValue) ? tileRatingValue : 0;
+        const tilePreviewUrl: unknown = safeReadValue(() => item.previewUrl, undefined);
+        const tileType = workshopTypeFromTags(tileTags);
+        return <button key={tileId} type="button" className="workshop-result card" data-workshop-tile={tileId} aria-label={`Preview ${tileTitle}`} aria-describedby={`workshop-tile-desc-${tileId}`} onClick={() => void preview(tileId)} disabled={!!previewing}>
+        <Thumb src={safeWorkshopPreviewUrl(tilePreviewUrl as string | null | undefined)} alt={tileTitle} height={150} lazy />
         {/* The aria-label above would otherwise suppress this metadata for
             assistive tech (a button's name replaces its contents): the
             body is the tile's accessible DESCRIPTION, carrying type,
             author, subscribers/rating and the badges. */}
-        <div className="workshop-result-body" id={`workshop-tile-desc-${item.workshopId}`}><div className="workshop-result-type"><span>{workshopTypeFromTags(item.tags)}</span><span>{guest[item.workshopId] === 'available' && workshopTypeFromTags(item.tags) !== 'Application' && <span className="workshop-mirror-badge" title="Available on GGNetwork, a third-party mirror">GGNetwork</span>}{installedIds.has(item.workshopId) ? 'Installed' : previewing === item.workshopId ? 'Opening…' : ''}</span></div>
-          <div className="workshop-result-title" title={item.title}>{item.title}</div>
-          <div className="workshop-result-author">{item.author || 'Workshop creator'}</div>
-          <div className="workshop-result-stats"><span>{item.subscribers === 1 ? plural(1, 'subscriber') : `${count(item.subscribers)} subscribers`}</span>{item.rating > 0 ? <span aria-label={`${item.rating} out of 5 stars`}><Star size={11} fill="currentColor" />{item.rating}/5</span> : <span className="workshop-result-unrated">Not rated</span>}</div>
+        <div className="workshop-result-body" id={`workshop-tile-desc-${tileId}`}><div className="workshop-result-type"><span>{tileType}</span><span>{guest[tileId] === 'available' && tileType !== 'Application' && <span className="workshop-mirror-badge" title="Available on GGNetwork, a third-party mirror">GGNetwork</span>}{installedIds.has(tileId) ? 'Installed' : previewing === tileId ? 'Opening…' : ''}</span></div>
+          <div className="workshop-result-title" title={tileTitle}>{tileTitle}</div>
+          <div className="workshop-result-author">{tileAuthor}</div>
+          <div className="workshop-result-stats"><span>{tileSubscribers === 1 ? plural(1, 'subscriber') : `${count(tileSubscribers)} subscribers`}</span>{tileRating > 0 ? <span aria-label={`${tileRating} out of 5 stars`}><Star size={11} fill="currentColor" />{tileRating}/5</span> : <span className="workshop-result-unrated">Not rated</span>}</div>
         </div>
-      </button>)}
+      </button>;
+      })}
       {loading && Array.from({ length: cols * 2 }, (_, i) => <div className="workshop-skeleton card" key={i}><div /><span /></div>)}
     </div>
     {!loading && !error && Array.isArray(data?.items) && data.items.length === 0 && <div className="workshop-empty">No wallpapers match these filters. Try a different search or clear the filters.</div>}

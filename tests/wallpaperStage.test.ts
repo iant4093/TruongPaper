@@ -1536,3 +1536,81 @@ it('round-45 #93: null-root observer append-throw ORDERING — a throwing concea
   expect(p.observers[0].disconnect).toHaveBeenCalledTimes(1);
 });
 
+it('round-46 #93: reduced-motion × dispatch-throw CROSS — no fade ran, removal landed, catch re-appends + restores priors, retry dispatches exactly once', () => {
+  // Cross of the reduced-motion branch (fade skipped entirely: no
+  // neutralization writes, no animate) with the dispatch-throw leg
+  // (round-34/40, exercised only on the fade path before): the removal
+  // still lands before the throwing dispatch, so the catch must
+  // re-append the cover and restore priors for the host retry.
+  const p = page({ reducedMotion: true });
+  p.cover.style.display = 'block'; // non-default prior display (restore pin)
+  expect(p.root.append).toHaveBeenCalledTimes(1); // conceal only
+  armDispatchThrowOnce(p);
+  expect(() => p.reveal()).toThrow(/dispatch exploded \(round-42\)/);
+  expect(p.matchMedia).toHaveBeenCalledWith('(prefers-reduced-motion: reduce)');
+  expect(p.root.animate).not.toHaveBeenCalled(); // reduced-motion: fade skipped on the throwing attempt too
+  expect(p.cover.remove).toHaveBeenCalledTimes(1); // removal landed before the dispatch leg threw
+  expect(p.dispatched).toEqual([]);
+  // Catch-path restore on the reduced branch: prior display reproduced,
+  // disabled written back to its prior (false) exactly once by the catch
+  // (no neutralization [true] write ever ran on this branch).
+  expect(p.cover.style.display).toBe('block');
+  expect(p.disabledSets).toEqual([false]);
+  expect(p.cover.disabled).toBe(false);
+  // Catch re-append (no captured parent on this fake → root.append
+  // fallback): concealment restored for the retry.
+  expect(p.root.append).toHaveBeenCalledTimes(2);
+  expect(p.root.append).toHaveBeenLastCalledWith(p.cover);
+  expect(p.getComputedStyle(p.root)).toEqual({ opacity: '0' });
+  // Host retry: reduced reveal re-runs (still no fade), removes again,
+  // and dispatches exactly once; then it is latched.
+  p.reveal();
+  expect(p.root.animate).not.toHaveBeenCalled();
+  expect(p.cover.remove).toHaveBeenCalledTimes(2);
+  expect(p.root.append).toHaveBeenCalledTimes(2); // success path appends nothing
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  p.reveal();
+  expect(p.cover.remove).toHaveBeenCalledTimes(2);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-46 #93: cover.remove RE-ENTRANCY — a synchronous reveal from inside cover.remove() gets the in-progress guard (single fade/remove/dispatch), on both motion paths', () => {
+  // Leg A — normal (fade) path: re-entry during cover.remove(), the
+  // last fallible leg before dispatch (round-36 #26 pinned the
+  // matchMedia/getComputedStyle/animate legs; remove was missing).
+  {
+    const p = page();
+    let reentered = false;
+    p.cover.remove.mockImplementationOnce(() => {
+      reentered = true;
+      p.reveal(); // synchronous re-entrant call from inside remove()
+    });
+    p.reveal();
+    expect(reentered).toBe(true); // the re-entry really happened
+    expect(p.root.animate).toHaveBeenCalledTimes(1); // inner call started no second fade
+    expect(p.cover.remove).toHaveBeenCalledTimes(1); // inner call did not remove again
+    expect(p.dispatched).toEqual(['truongpaper:revealed']); // exactly one dispatch (the outer call's)
+    p.reveal(); // latched by the outer call
+    expect(p.root.animate).toHaveBeenCalledTimes(1);
+    expect(p.cover.remove).toHaveBeenCalledTimes(1);
+    expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  }
+  // Leg B — reduced-motion path: same re-entry point, fade skipped.
+  {
+    const p = page({ reducedMotion: true });
+    let reentered = false;
+    p.cover.remove.mockImplementationOnce(() => {
+      reentered = true;
+      p.reveal();
+    });
+    p.reveal();
+    expect(reentered).toBe(true);
+    expect(p.root.animate).not.toHaveBeenCalled();
+    expect(p.cover.remove).toHaveBeenCalledTimes(1);
+    expect(p.dispatched).toEqual(['truongpaper:revealed']);
+    p.reveal(); // latched
+    expect(p.cover.remove).toHaveBeenCalledTimes(1);
+    expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  }
+});
+

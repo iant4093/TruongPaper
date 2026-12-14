@@ -275,13 +275,19 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
       // the CURRENT live list at success — a wholesale replacement during
       // the flight (backup restore deleting it) must not leave a dead id
       // as the rollback target every later failure rolls back to.
+      // The same live-list ruling gates the SELECTION below: selecting
+      // a preset a wholesale replacement already deleted would leave a
+      // phantom Dropdown value (the reconcile effect only runs on list
+      // changes, so it would not clear a selection set after it ran).
+      let savedPresetStillLive = false;
       try {
         const livePresets: unknown = useAppStore.getState().presetsByWallpaper?.[wallpaperId];
         if (Array.isArray(livePresets) && livePresets.some((p) => { try { return !!p && typeof p === 'object' && (p as { presetId?: unknown }).presetId === preset.presetId; } catch { return false; } })) {
           appliedIdRef.current = preset.presetId;
+          savedPresetStillLive = true;
         }
       } catch { /* unreadable list: leave the applied target unchanged */ }
-      if (selectedRef.current === selectedAtStart) setSelected(preset.presetId);
+      if (savedPresetStillLive && selectedRef.current === selectedAtStart) setSelected(preset.presetId);
       setMsg(`Saved "${preset.name}"`);
       setMsgError(false);
     } catch (err) {

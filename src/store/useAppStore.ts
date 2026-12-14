@@ -1248,6 +1248,50 @@ export const useAppStore = create<AppState>((set, get) => {
   const isValidAlbumList = (value: unknown): value is SavedAlbum[] => {
     try { return Array.isArray(value) && value.every((entry) => isValidAlbumEntry(entry)); } catch { return false; }
   };
+  /** Validated monitor ids read ONCE per entry, in entry order; `null` when
+   *  the value is not an array or ANY entry is malformed (whole-payload
+   *  fail, like the catalog/album lists — a malformed snapshot must never
+   *  bump landed seqs or publish a partial merge). An entry is a plain
+   *  object keyed by a non-empty string `monitorId` (the identity every
+   *  landed-seq bump and merge keys on); sparse rows are accepted (other
+   *  fields are read defensively by the merge/seed helpers). Landing sites
+   *  reuse these captured ids instead of re-reading `monitorId` getters. */
+  const validMonitorIdsOf = (value: unknown): string[] | null => {
+    try {
+      if (!Array.isArray(value)) return null;
+      const ids: string[] = [];
+      for (const entry of value) {
+        if (!isPlainObjectValue(entry)) return null;
+        // Single read: the captured id is the one the landing bumps/keys on.
+        const monitorId: unknown = entry.monitorId;
+        if (typeof monitorId !== 'string' || monitorId.length === 0) return null;
+        ids.push(monitorId);
+      }
+      return ids;
+    } catch { return null; }
+  };
+  /** One listed-wallpaper entry: a plain object keyed by a non-empty string
+   *  `wallpaperId`; a PRESENT `title` must be a string (the sorted upsert
+   *  compares titles with string operations — a non-string title would
+   *  throw inside the compare). An absent title stays valid (sparse rows). */
+  const isValidWallpaperEntry = (entry: unknown): entry is WallpaperItem => {
+    try {
+      if (!isPlainObjectValue(entry)) return false;
+      const wallpaperId: unknown = entry.wallpaperId;
+      if (typeof wallpaperId !== 'string' || wallpaperId.length === 0) return false;
+      const title: unknown = entry.title;
+      return title === undefined || typeof title === 'string';
+    } catch { return false; }
+  };
+  const isValidWallpaperList = (value: unknown): value is WallpaperItem[] => {
+    try {
+      if (!Array.isArray(value)) return false;
+      for (const entry of value) {
+        if (!isValidWallpaperEntry(entry)) return false;
+      }
+      return true;
+    } catch { return false; }
+  };
   const noteConfirmedSettings = (seq: number, settings: AppSettings): void => {
     // Shape guard FIRST (before ANY mutation): a null/array/string (or
     // getter-throwing) payload must not partially mutate — no confirmed
@@ -2908,6 +2952,13 @@ export const useAppStore = create<AppState>((set, get) => {
       const favoriteSettledSeqAtRecoveryStart = new Map(favoriteSettledSeqByWallpaper);
       try {
         const listed = await invoke<WallpaperItem[]>('library_list_wallpapers');
+        // Validate the re-list BEFORE any landed-seq bump or merge: a
+        // malformed payload (non-array, null/primitive entry, missing/
+        // non-string id, non-string present title, throwing getter) is a
+        // failed recovery read — the catch below keeps the optimistic
+        // values, and neither the landed epoch nor the presets epoch may
+        // claim a landing that never happened.
+        if (!isValidWallpaperList(listed)) throw new Error('library_list_wallpapers returned a malformed wallpaper list');
         // Landed during this fetch (a favorite mark, a delete scrub, a load): that
         // data is fresher than this snapshot, so skip the wholesale merge and only
         // upsert-check the failed item (or add missing items), like the download
@@ -3281,34 +3332,47 @@ export const useAppStore = create<AppState>((set, get) => {
         ]);
         // A newer refresh, a full load, or a live event superseded this snapshot meanwhile.
         if (seq !== refreshLiveSeq) return;
-        landedRefreshLiveSeq = Math.max(landedRefreshLiveSeq, seq);
+        // Validate the monitors snapshot BEFORE any seq bump or publish:
+        // a non-array resolution or ANY malformed entry (null/primitive/
+        // array entry, missing/non-string `monitorId`, throwing getter)
+        // is a NO-OP monitors landing — no landed-refresh bump, no
+        // monitors landed-epoch bump, no per-monitor bumps, no monitors/
+        // policy/selection publish. The photo slice below still lands on
+        // its own validity rule, exactly like a malformed photo slice
+        // soft-fails while the monitors slice lands.
+        const snapshotMonitorIdsList = validMonitorIdsOf(monitors);
+        const monitorsValid = snapshotMonitorIdsList !== null;
         const photoLandedDuringFlight = livePhotoLandedSeq !== startLivePhotoLandedSeq;
         // Shape guard: a malformed photo slice is a NO-OP landing — the
         // live status stands and NEITHER photo seq bumps for it (the
         // monitors slice still lands normally below).
         const photoStatusValid = isValidPhotoStatusValue(photoStatus);
+        if (monitorsValid) landedRefreshLiveSeq = Math.max(landedRefreshLiveSeq, seq);
         // Invalidate only photo fetches that started *before* this refresh:
         // a fetch that started during the flight is fresher than this
         // snapshot and may still land after it (`loadAll`'s rule) — bumping
         // unconditionally would drop the only copy of its data.
         if (photoStatusValid && photoStatusSeq === startPhotoStatusSeq) photoStatusSeq += 1;
-        liveMonitorsLandedSeq += 1;
-        // Displays this snapshot REMOVED count as landed too: bumping their
-        // per-monitor seq makes an in-flight `applyMonitorSource` list fetch
-        // for one fail its staleness check instead of re-inserting it.
-        const snapshotMonitorIds = new Set(monitors.map((m) => m.monitorId));
-        bumpMonitorsLanded([
-          ...monitors.map((m) => m.monitorId),
-          ...get().monitors.map((m) => m.monitorId).filter((id) => !snapshotMonitorIds.has(id)),
-        ]);
+        if (snapshotMonitorIdsList !== null) {
+          liveMonitorsLandedSeq += 1;
+          // Displays this snapshot REMOVED count as landed too: bumping their
+          // per-monitor seq makes an in-flight `applyMonitorSource` list fetch
+          // for one fail its staleness check instead of re-inserting it. The
+          // snapshot ids are the VALIDATED single reads captured above.
+          const snapshotMonitorIds = new Set(snapshotMonitorIdsList);
+          bumpMonitorsLanded([
+            ...snapshotMonitorIdsList,
+            ...get().monitors.map((m) => m.monitorId).filter((id) => !snapshotMonitorIds.has(id)),
+          ]);
+        }
         // This landing owns the photo slice only when no fresher photo
         // landing happened during the flight; otherwise the live value
         // stands (and already bumped the landed epoch itself).
         if (photoStatusValid && !photoLandedDuringFlight) livePhotoLandedSeq += 1;
-        const selectedBeforeLanding = get().selectedMonitorId;
-        const selectedWasKnownBeforeLanding = selectedBeforeLanding !== null
+        const selectedBeforeLanding = monitorsValid ? get().selectedMonitorId : null;
+        const selectedWasKnownBeforeLanding = monitorsValid && selectedBeforeLanding !== null
           && get().monitors.some((m) => m.monitorId === selectedBeforeLanding);
-        set((state) => ({
+        set((state) => (monitorsValid ? ({
           photoStatus: photoLandedDuringFlight && state.photoStatus ? state.photoStatus : (photoStatusValid ? photoStatus : state.photoStatus),
           // A volume change still waiting to be sent wins over the value read just before it.
           monitors: mergeLiveMonitors(state.monitors, monitors, false, pendingVolumes, pendingVolumeSeq),
@@ -3318,13 +3382,19 @@ export const useAppStore = create<AppState>((set, get) => {
           selectedMonitorId: monitors.some((m) => m.monitorId === state.selectedMonitorId)
             ? state.selectedMonitorId
             : monitors[0]?.monitorId ?? null,
-        }));
-        emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
-        // Monitor-removal / supersede landing: this snapshot may have removed
-        // the monitor a trust prompt is parked for (or a newer apply may have
-        // superseded it during the flight) — evict the dead occupant and
-        // promote the queue now that the landed list is in state.
-        promoteQueuedUntrustedApplication();
+        }) : ({
+          // Malformed monitors snapshot: the photo slice still lands; the
+          // monitors/policy/selection slices keep their live values.
+          photoStatus: photoLandedDuringFlight && state.photoStatus ? state.photoStatus : (photoStatusValid ? photoStatus : state.photoStatus),
+        })));
+        if (monitorsValid) {
+          emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
+          // Monitor-removal / supersede landing: this snapshot may have removed
+          // the monitor a trust prompt is parked for (or a newer apply may have
+          // superseded it during the flight) — evict the dead occupant and
+          // promote the queue now that the landed list is in state.
+          promoteQueuedUntrustedApplication();
+        }
       } finally {
         // Record an invalidated settle independently of the in-flight slot: a load
         // still in flight must relaunch this refresh after it lands even though the
@@ -3390,7 +3460,19 @@ export const useAppStore = create<AppState>((set, get) => {
           try {
             if (isPlainObjectValue(currentItem)) {
               const wid: unknown = currentItem.wallpaperId;
-              if (typeof wid === 'string' && wid) wallpaper = currentItem as unknown as WallpaperItem;
+              // Validate `title` is a string BEFORE the item can land or be
+              // compared in the sorted upsert (the compare runs string
+              // operations on the title): a missing/non-string/throwing
+              // title degrades the wallpaper half to "no item" (its own
+              // guarded read, so the photo half below still lands) while
+              // the monitor/source half still applies. A per-read-varying
+              // title getter is decided by this single read.
+              let titleIsString = false;
+              try {
+                const title: unknown = currentItem.title;
+                titleIsString = typeof title === 'string';
+              } catch { titleIsString = false; }
+              if (typeof wid === 'string' && wid && titleIsString) wallpaper = currentItem as unknown as WallpaperItem;
               const slug: unknown = currentItem.albumSlug;
               if (typeof slug === 'string' && slug) photo = currentItem as unknown as PhotoItem;
             }
@@ -3741,6 +3823,13 @@ export const useAppStore = create<AppState>((set, get) => {
               const deleteGenerationsAtCapture = deleteGenerationsAtStart();
               const deleteInFlightAtStart = deleteInFlightIdsAtStart();
               const listed = await invoke<WallpaperItem[]>('library_list_wallpapers');
+              // Validate BEFORE the landed-epoch bump: a malformed re-list
+              // (non-array, null/primitive entry, missing/non-string id,
+              // non-string present title, throwing getter) is a failed
+              // landing read — it bumps nothing and publishes nothing, and
+              // the caller's retry/toast failure path handles it (the
+              // download DID complete, so the failure must not be silent).
+              if (!isValidWallpaperList(listed)) throw new Error('library_list_wallpapers returned a malformed wallpaper list');
               // Landed-epoch guard like the other landings: wallpaper data that landed
               // during this fetch (a favorite mark, a delete scrub, a changed event)
               // is fresher than this snapshot, so the wholesale merge must not land.
@@ -4242,6 +4331,12 @@ export const useAppStore = create<AppState>((set, get) => {
       // started during the flight, exactly like every other list landing.
       const pendingWrites = capturePendingWrites(get().wallpapers);
       const listed = await invoke<WallpaperItem[]>('steam_sync_local_folders');
+      // Validate BEFORE the landed-epoch bump (same rule as the download
+      // landing): a malformed scan (non-array, null/primitive entry,
+      // missing/non-string id, non-string present title, throwing getter)
+      // bumps nothing and publishes nothing; the throw surfaces through
+      // the caller's error toast instead of a false "refreshed" success.
+      if (!isValidWallpaperList(listed)) throw new Error('steam_sync_local_folders returned a malformed wallpaper list');
       // Wallpaper data that landed during the scan (a delete scrub, a favorite
       // mark, a load) is fresher than this scan's snapshot: skip resurrections
       // of items deleted during the flight (tombstone / present-at-start-gone),
@@ -4469,6 +4564,7 @@ export const useAppStore = create<AppState>((set, get) => {
         // snapshot read before the recovery decision.
         let recoveryRowGone = false;
         let recoveryProvedRowIntact = false;
+        let recoveryFlushDeferredReAdd = false;
         try {
         // The library entry can be gone even when its files could not be deleted (locked on
         // Windows), and the backend has already scrubbed playlists/monitors by then —
@@ -4488,7 +4584,23 @@ export const useAppStore = create<AppState>((set, get) => {
         // below — the original delete error and its scrub logic survive
         // instead of a `.some` TypeError escaping the recovery.
         let listed: WallpaperItem[] | null = null;
-        try { listed = Array.isArray(listedResolved) ? listedResolved : null; } catch { listed = null; }
+        // Entry validation: a re-list ARRAY carrying malformed entries
+        // (null/primitive/array entries, a missing/non-string id, a
+        // throwing getter) proves NOTHING about the target row — the
+        // target could be the unreadable entry. Treat it as an unknown
+        // re-list result (exactly like a failed re-list below): the row
+        // is neither confirmed gone (no spurious scrub — only the
+        // post-row error wording can confirm that) nor confirmed intact,
+        // the ORIGINAL delete error is preserved (no `.some` TypeError
+        // over a null entry may replace it), and a deferred
+        // `wallpaper://changed` re-add flushes in the finally below.
+        let recoveryListedMalformed = false;
+        try {
+          if (Array.isArray(listedResolved)) {
+            if (isValidWallpaperList(listedResolved)) listed = listedResolved;
+            else recoveryListedMalformed = true;
+          }
+        } catch { listed = null; }
         // Backend `library_delete_wallpaper` ordering: pre-row aborts (row not in
         // the library, tombstone/owner-token writes, the row delete itself failing
         // with tombstone rollback) leave EVERYTHING intact — no playlist/monitor
@@ -4514,6 +4626,12 @@ export const useAppStore = create<AppState>((set, get) => {
           // proves neither: keep the tombstone.
           const provesPreRow = errorMessage(error).startsWith('Could not record the pending deletion');
           recoveryProvedRowIntact = listed !== null || provesPreRow;
+          // Malformed-entries re-list (unknown row presence): flush a
+          // deferred changed re-add in the finally (the backend showed
+          // the item during the flight; the flush spends the tombstone
+          // for that id itself). Without a deferral this changes nothing
+          // — the tombstone/intactness proof above stays unchanged.
+          recoveryFlushDeferredReAdd = recoveryListedMalformed;
           // Drop the tombstone only when no OTHER delete invoke for this id
           // is still in flight (this attempt is still counted until the
           // finally below settles it): a concurrent re-delete's tombstone
@@ -4578,13 +4696,16 @@ export const useAppStore = create<AppState>((set, get) => {
           // flush it (spend + upsert) now that the marker no longer blocks.
           markDeleteInvokeSettled();
           if (recoveryRowGone) pendingWallpaperChangedReAdds.delete(wallpaperId);
-          // Flush ONLY on proven row intactness: with an uncertain outcome
-          // (re-list failed, generic error wording) the row may already be
-          // gone backend-side, and flushing the deferred re-add would
-          // resurrect it. The deferral stays recorded; a fresh post-delete
-          // list that legitimately carries the row re-adds it (and spends
-          // the deferral) instead.
-          else if (recoveryProvedRowIntact) flushPendingWallpaperChangedReAdd(wallpaperId);
+          // Flush on proven row intactness — or on the malformed-entries
+          // unknown outcome above (the re-list carried entries nothing
+          // could be read from; the deferral is the backend's own
+          // during-flight evidence for this id): with any OTHER uncertain
+          // outcome (re-list failed, generic error wording) the row may
+          // already be gone backend-side, and flushing the deferred
+          // re-add would resurrect it. The deferral stays recorded; a
+          // fresh post-delete list that legitimately carries the row
+          // re-adds it (and spends the deferral) instead.
+          else if (recoveryProvedRowIntact || recoveryFlushDeferredReAdd) flushPendingWallpaperChangedReAdd(wallpaperId);
         }
       }
       // The backend scrubs the wallpaper out of every playlist (deleting playlists it
@@ -5416,6 +5537,40 @@ export const useAppStore = create<AppState>((set, get) => {
       // when the mirror landed before the read was issued), so the read
       // guards below merge the latest confirmed limit whenever this moved.
       const cacheLandedAtWriteStart = settingsCacheLandedSeq;
+      // Reserve this write's slot on the global invoke chain SYNCHRONOUSLY
+      // at entry — BEFORE the `before` settings read, the patch snapshot,
+      // and the optimistic set below, any of which can reenter
+      // `updateSettings` (a throwing/per-read-varying getter on the
+      // caller's patch or on state, a subscriber answering the optimistic
+      // set). Registering only after those reads would let the reentrant
+      // write take the earlier chain slot and reach the backend FIRST,
+      // inverting call order. The chained callback reads
+      // `partialSnapshot` at execution time (microtasks cannot run until
+      // this synchronous entry section yields at the `await` below, by
+      // which point the snapshot has landed); a snapshot/optimistic-set
+      // throw flags `invokeAborted` so the reserved slot resolves without
+      // ever invoking — exactly like the pre-reservation code, where the
+      // throw happened before registration.
+      let partialSnapshot: Partial<AppSettings> = {};
+      let invokeAborted = false;
+      const chainedUpdate = settingsUpdateChain.then(() => {
+        if (invokeAborted) return undefined;
+        // Record backend entry for THIS write seq (see
+        // `settingsInvokeEnteredSeq`): `settings://changed` arrivals
+        // capture it to tell a write that had already reached the
+        // backend at payload generation from a chain-delayed write
+        // whose commit lands after it.
+        settingsInvokeEnteredSeq = Math.max(settingsInvokeEnteredSeq, seq);
+        settingsInvokeInFlightSeq = seq;
+        return invoke('settings_update', { settings: partialSnapshot });
+      });
+      // Clear the in-flight marker when THIS invoke settles (a newer
+      // write's entry overwrites it by then and must stand).
+      const clearSettingsInvokeInFlight = (): void => {
+        if (settingsInvokeInFlightSeq === seq) settingsInvokeInFlightSeq = 0;
+      };
+      void chainedUpdate.then(clearSettingsInvokeInFlight, clearSettingsInvokeInFlight);
+      settingsUpdateChain = chainedUpdate.then(() => undefined, () => undefined);
       const before = get().settings;
       // Seed the last-confirmed value only when nothing is in flight (then the local
       // value IS confirmed): a write starting behind another write's optimistic
@@ -5434,7 +5589,7 @@ export const useAppStore = create<AppState>((set, get) => {
       // of re-reading the caller's object five times. Stays `{}` when the
       // snapshot read itself threw, which is exactly the vacuous patch the
       // rollback path then reasons about before rethrowing that error.
-      let partialSnapshot: Partial<AppSettings> = {};
+      // (Declared at entry above, with the chain reservation.)
       try {
         // Counters increment INSIDE the try (with the optimistic spread/set):
         // a throw there (a throwing getter on `partial`/`before`, a throwing
@@ -5444,30 +5599,22 @@ export const useAppStore = create<AppState>((set, get) => {
         // wedges every later write gate and cache converge).
         settingsInFlight++;
         settingsWriteRuns++;
-        partialSnapshot = snapshotSettingsPatch(partial);
-        // Show the change at once; the backend value replaces it when the write returns.
-        if (before) set({ settings: { ...before, ...partialSnapshot } });
+        try {
+          partialSnapshot = snapshotSettingsPatch(partial);
+          // Show the change at once; the backend value replaces it when the write returns.
+          if (before) set({ settings: { ...before, ...partialSnapshot } });
+        } catch (snapshotError) {
+          // The reserved chain slot must not invoke with a patch this
+          // write never snapshotted/applied (see the entry reservation):
+          // flag the abort before the outer catch's awaits can let the
+          // chained callback run, then let the rollback path proceed.
+          invokeAborted = true;
+          throw snapshotError;
+        }
         // Serialized globally: this invoke waits for the previous write's
         // `settings_update` invoke to settle (the optimistic value above is
         // already shown). The chain tail never rejects, so a failed predecessor
         // does not block this write.
-        const chainedUpdate = settingsUpdateChain.then(() => {
-          // Record backend entry for THIS write seq (see
-          // `settingsInvokeEnteredSeq`): `settings://changed` arrivals
-          // capture it to tell a write that had already reached the
-          // backend at payload generation from a chain-delayed write
-          // whose commit lands after it.
-          settingsInvokeEnteredSeq = Math.max(settingsInvokeEnteredSeq, seq);
-          settingsInvokeInFlightSeq = seq;
-          return invoke('settings_update', { settings: partialSnapshot });
-        });
-        // Clear the in-flight marker when THIS invoke settles (a newer
-        // write's entry overwrites it by then and must stand).
-        const clearSettingsInvokeInFlight = (): void => {
-          if (settingsInvokeInFlightSeq === seq) settingsInvokeInFlightSeq = 0;
-        };
-        void chainedUpdate.then(clearSettingsInvokeInFlight, clearSettingsInvokeInFlight);
-        settingsUpdateChain = chainedUpdate.then(() => undefined, () => undefined);
         await chainedUpdate;
         updateLanded = true;
         // Track the landed-but-unverified patch: if both verification

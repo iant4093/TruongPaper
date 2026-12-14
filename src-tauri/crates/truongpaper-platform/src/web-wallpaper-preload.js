@@ -293,8 +293,16 @@
         let length;
         try { length = value.length; } catch (err) { return value; }
         for (let i = 0; i < length; i++) {
+          // Node budget counts every index slot (round-46): a hole
+          // previously cost nothing, so a huge sparse array walked
+          // its full length (and cloned elements past it) without
+          // ever reaching the cap. Counting the slot first means
+          // budget-exhausted slots share their element as-is
+          // (mirroring the depth/budget subtree rule) instead of
+          // being cloned — for holes that is a no-op assignment skip.
+          const overBudget = ++nodes > PAYLOAD_COPY_MAX_NODES;
           try {
-            if (i in value) copy[i] = cloneValue(value[i], depth + 1);
+            if (i in value) copy[i] = overBudget ? value[i] : cloneValue(value[i], depth + 1);
           } catch (err) { continue; }
         }
         // Restore the captured length (round-45): trailing holes (or
@@ -997,7 +1005,20 @@
           // Recorded with the exact payload passed, like the per-fn record.
           recordWatcherReplay(listener, name, invocationPayload, false);
           deliveryCopy = copyPayloadForDelivery(invocationPayload);
-          if (payloadGeneration(name) === generationAtRecord) break;
+          if (payloadGeneration(name) === generationAtRecord) {
+            // Flip the in-flight attempt to called (round-45) and
+            // recheck the generation AFTER marking (round-46):
+            // marking reads the fallback-wrapper identity, which can
+            // run a page getter that dispatches a newer generation.
+            // On a move the fn was not yet invoked, so reset
+            // `deliveryCalled` and fall through to the recapture
+            // below instead of calling with the stale copy.
+            deliveryCalled = true;
+            markDeliveryCalled(listener, name, effectiveFn, invocationPayload);
+            markWatcherReplayCalled(listener, name, invocationPayload);
+            if (payloadGeneration(name) === generationAtRecord) break;
+            deliveryCalled = false;
+          }
           const freshPayload =
             name === 'applyUserProperties' ? cachedProps : cachedGeneral;
           if (!freshPayload
@@ -1011,12 +1032,10 @@
           if (attempt === 7) skipDelivery = true;
         }
         if (skipDelivery) continue;
-        // Actual call (round-45): flip the in-flight attempt to
-        // called immediately before invoking, so reentrant replay
-        // during the callback still dedupes against it.
-        deliveryCalled = true;
-        markDeliveryCalled(listener, name, effectiveFn, invocationPayload);
-        markWatcherReplayCalled(listener, name, invocationPayload);
+        // Actual call: the in-flight attempt was already flipped to
+        // called inside the loop above, after the last generation
+        // recheck (round-46), so reentrant replay during the callback
+        // still dedupes against it.
         fn.call(listener, deliveryCopy);
       } catch (err) {
         // Mark the attempt per-fn (like accessor replay) as well as
@@ -1381,6 +1400,19 @@
       }
       try { recordDelivery(listener, 'setPaused', effectiveFn, value); } catch (err) { /* best-effort */ }
       try { recordWatcherReplay(listener, 'setPaused', value); } catch (err) { /* best-effort */ }
+      // Recheck after recording (round-46): the records above can run
+      // page getters (fallback-wrapper identity reads, exotic
+      // listener/fn traps) that dispatch a newer pause generation —
+      // the nested transition already delivered that fresh state, so
+      // invoking with the now-stale `value` would resurrect the old
+      // state. Recapture and retry in the bounded loop (its dedupe
+      // suppresses when the fresh state already reached this fn).
+      if (payloadGeneration('setPaused') !== generationAtResolve) {
+        value = hostPaused;
+        if (!value && !force) return false;
+        if (attempt === 7) return false;
+        continue;
+      }
       try {
         fn.call(listener, value);
       } catch (err) {
@@ -1720,6 +1752,13 @@
       for (let i = 0; i < files.length; i++) {
         if (!(i in files)) continue;
         const file = files[i];
+        // Skip null/undefined elements (round-46): an explicit
+        // null/undefined entry is not a file (a hole is skipped
+        // above; an explicit undefined/null reads back the same as
+        // a pick miss in the random-file path) — delivering it as an
+        // Added "file" (and tracking it in the delivered set) would
+        // send a bogus removal for it later.
+        if (file === null || file === undefined) continue;
         if (!set.has(file) && !seenLocal.has(file)) {
           seenLocal.add(file);
           added.push(file);
@@ -2115,7 +2154,19 @@
               recordDelivery(listener, name, current, payload, false);
               recordWatcherReplay(listener, name, payload, false);
               deliveryCopy = copyPayloadForDelivery(payload);
-              if (payloadGeneration(name) === generationAtRecord) break;
+              if (payloadGeneration(name) === generationAtRecord) {
+                // Flip the in-flight attempt to called (round-45) and
+                // recheck AFTER marking (round-46, as in
+                // `deliverProperties`): marking can run a page getter
+                // that dispatches a newer generation. On a move the
+                // fn was not yet invoked, so reset `deliveryCalled`
+                // and fall through to recapture below.
+                deliveryCalled = true;
+                markDeliveryCalled(listener, name, current, payload);
+                markWatcherReplayCalled(listener, name, payload);
+                if (payloadGeneration(name) === generationAtRecord) break;
+                deliveryCalled = false;
+              }
               const freshPayload = name === 'applyUserProperties' ? cachedProps
                 : name === 'setPaused' ? (hostPaused ? true : null)
                 : cachedGeneral;
@@ -2125,14 +2176,22 @@
                 break;
               }
               payload = freshPayload;
-              lastSeenGeneration = payloadGeneration(name);
-              payloadGenerationAtCapture = lastSeenGeneration;
+              // Do NOT advance `lastSeenGeneration` here (round-46):
+              // this attempt has not been delivered yet, and advancing
+              // it meant a later skip (bounded-loop exhaustion, or a
+              // further move whose fresh payload this fn missed)
+              // recorded the fresh generation as seen — the next tick
+              // then saw neither a generation change nor an identity
+              // change and never retried the undelivered payload.
+              // Leaving it behind keeps the next tick dirty so the
+              // payload is retried (the delivered records above then
+              // suppress it if a nested dispatch did deliver it).
+              payloadGenerationAtCapture = payloadGeneration(name);
               if (attempt === 7) skipDelivery = true;
             }
             if (skipDelivery) return;
-            deliveryCalled = true;
-            markDeliveryCalled(listener, name, current, payload);
-            markWatcherReplayCalled(listener, name, payload);
+            // The attempt was already flipped to called inside the
+            // loop, after the last generation recheck (round-46).
             current.call(listener, deliveryCopy);
           } catch (err) {
             // Mark the attempt per-fn (like accessor replay) as well as
@@ -2480,7 +2539,19 @@
             recordDelivery(listener, name, effectiveFn, payload, false);
             recordWatcherReplay(listener, name, payload, false);
             deliveryCopy = copyPayloadForDelivery(payload);
-            if (payloadGeneration(name) === generationAtRecord) break;
+            if (payloadGeneration(name) === generationAtRecord) {
+              // Flip the in-flight attempt to called (round-45) and
+              // recheck AFTER marking (round-46, as in
+              // `deliverProperties`): marking can run a page getter
+              // that dispatches a newer generation. On a move the fn
+              // was not yet invoked, so reset `deliveryCalled` and
+              // fall through to recapture below.
+              deliveryCalled = true;
+              markDeliveryCalled(listener, name, effectiveFn, payload);
+              markWatcherReplayCalled(listener, name, payload);
+              if (payloadGeneration(name) === generationAtRecord) break;
+              deliveryCalled = false;
+            }
             const freshPayload = name === 'setPaused'
               ? (hostPaused ? true : null)
               : name === 'applyUserProperties' ? cachedProps : cachedGeneral;
@@ -2494,9 +2565,8 @@
             if (attempt === 7) skipDelivery = true;
           }
           if (skipDelivery) return;
-          deliveryCalled = true;
-          markDeliveryCalled(listener, name, effectiveFn, payload);
-          markWatcherReplayCalled(listener, name, payload);
+          // The attempt was already flipped to called inside the
+          // loop, after the last generation recheck (round-46).
           targetFn.call(listener, deliveryCopy);
         } catch (err) {
           // Record the attempt per-fn as well as fn-agnostically: a stable
@@ -2709,7 +2779,17 @@
               // `copyPayloadForDelivery`) so the record identity-matches
               // the cached/delta payload the other paths recorded,
               // instead of consuming a second dedupe slot per delivery.
+              // Generation recheck after recording (round-46): the
+              // record (fallback-wrapper identity reads) can run a
+              // page getter that dispatches a newer generation — the
+              // nested dispatch already delivered that fresh payload
+              // (to this target, or to its replacement), so applying
+              // with the now-stale `args` would resurrect the old
+              // payload after the fresh one. Suppress this call; the
+              // `finally` below still restores the dispatch state.
+              const generationAtRecord = payloadGeneration(name);
               if (args.length) recordDelivery(listener, name, target, canonicalDeliveredPayload(args[0]));
+              if (args.length && payloadGeneration(name) !== generationAtRecord) return undefined;
               const result = target.apply(this, args);
               return result;
             } catch (err) {
@@ -2893,7 +2973,15 @@
     return pick;
   };
   const deliverRandomFile = (propertyName, callback, value) => {
+    // Once-guard (round-46): the scheduling legs below can both run
+    // `invoke` for one request — a scheduling function that invokes
+    // its callback and then throws (caught → direct invoke), or a
+    // promise leg that fires synchronously then throws — which would
+    // answer the requester twice. The first invocation wins.
+    let invoked = false;
     const invoke = () => {
+      if (invoked) return;
+      invoked = true;
       try {
         callback(propertyName, value);
       } catch (err) {

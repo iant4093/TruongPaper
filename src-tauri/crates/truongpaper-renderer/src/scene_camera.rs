@@ -920,6 +920,12 @@ fn active_camera_inner(
                     .unwrap_or(0);
                 let mut sum = 0.0f64;
                 for i in 0..3 {
+                    // Skip zero entries: a zero factor times a huge
+                    // `div_pow2_exp` shift can overflow to infinity
+                    // (`0 * inf` = NaN) and poison the whole row.
+                    if v[i] == 0.0 || a_scaled[i][row] == 0.0 {
+                        continue;
+                    }
                     sum += a_scaled[i][row]
                         * div_pow2_exp(v[i], emax - v_exp[i].saturating_add(a_exp[i]));
                 }

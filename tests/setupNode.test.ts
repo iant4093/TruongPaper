@@ -412,4 +412,28 @@ describe('node-env storage globals (no jsdom window)', () => {
     expect(s.length).toBe(1);
     s.clear();
   });
+
+  it('round-46 #98: destructured length GETTER throws Illegal invocation (brand check) on BOTH providers', () => {
+    // The length accessor is brand-checked like the methods on the
+    // native Storage: invoking the prototype getter with a foreign
+    // receiver (the destructured-getter shape) throws TypeError
+    // instead of leaking the item count. The stub's plain
+    // `get length() { return data.size }` leaked it through any
+    // receiver — pin the throw on both providers.
+    const s = nodeGlobal.sessionStorage as StorageLike;
+    s.clear();
+    s.setItem('length-brand-probe', 'v');
+    const proto = Object.getPrototypeOf(s) as object;
+    const desc = Object.getOwnPropertyDescriptor(proto, 'length');
+    expect(typeof desc?.get, 'length getter exists on the prototype').toBe('function');
+    const getter = desc!.get!;
+    expect(() => getter.call({})).toThrow(TypeError);
+    expect(() => getter.call(undefined)).toThrow(TypeError);
+    expect(() => Reflect.get(proto, 'length', {})).toThrow(TypeError);
+    // The throwing reads changed nothing; the normal form works.
+    expect(s.length).toBe(1);
+    expect(getter.call(s)).toBe(1);
+    s.clear();
+    expect(s.length).toBe(0);
+  });
 });

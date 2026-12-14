@@ -1775,3 +1775,64 @@ describe('round-42 #95 shared cancelling registry', () => {
     await act(async () => { releaseCancel(true); });
   });
 });
+
+it('round-46 #95: malformed browse PAGE legs — null page / non-array items / NaN totalItems / non-array tagGroups each surface "Unexpected response"+Retry (no tiles, loading released); healed Retry browses', async () => {
+  let payload: unknown = null;
+  invokeMock.mockImplementation(async (cmd: string) => (cmd === 'steam_browse_workshop' ? payload : { residentBytes: 32 * 1024 * 1024 }));
+  render(<WorkshopBrowser />);
+  const browses = () => invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop').length;
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toContain('Unexpected response from Steam Workshop.');
+  expect(screen.queryByRole('button', { name: 'Preview Test mountain' })).toBeNull();
+  expect(document.querySelector('.workshop-browse-grid')?.getAttribute('aria-busy')).toBe('false');
+  const malformedPayloads: unknown[] = [
+    { ...page, items: 'not-an-array' },
+    { ...page, totalItems: Number.NaN },
+    { ...page, tagGroups: null },
+    { ...page, page: 'one' },
+    'a-string-page',
+  ];
+  for (const bad of malformedPayloads) {
+    payload = bad;
+    const before = browses();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })); });
+    await waitFor(() => expect(browses()).toBe(before + 1));
+    expect(screen.getByRole('alert').textContent).toContain('Unexpected response from Steam Workshop.');
+    expect(screen.queryByRole('button', { name: 'Preview Test mountain' })).toBeNull();
+    expect(document.querySelector('.workshop-browse-grid')?.getAttribute('aria-busy')).toBe('false');
+  }
+  // Heal: the same Retry now lands the good page and clears the banner.
+  payload = page;
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })); });
+  expect(await screen.findByRole('button', { name: 'Preview Test mountain' })).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('round-46 #95: unchanged-search FAILED resubmit leg — resubmitting the same search while the page is in error RETRIES the fetch; once healthy the same resubmit is a no-op', async () => {
+  let down = true;
+  invokeMock.mockImplementation(async (cmd: string, args?: { query?: { page: number } }) => {
+    if (cmd === 'steam_browse_workshop') {
+      if (down) throw new Error('browse down46');
+      return { ...page, page: args?.query?.page ?? 1 };
+    }
+    return { residentBytes: 32 * 1024 * 1024 };
+  });
+  render(<WorkshopBrowser />);
+  const browses = () => invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop').length;
+  expect(await screen.findByRole('alert')).toBeTruthy();
+  expect(screen.getByRole('alert').textContent).toContain('browse down46');
+  await waitFor(() => expect(browses()).toBe(1));
+  const searchInput = screen.getByLabelText('Search Steam Workshop');
+  // FAILED page + UNCHANGED search resubmit: update() sees no query
+  // change but an error is showing, so it retries instead of no-oping.
+  down = false;
+  await act(async () => { fireEvent.submit(searchInput.closest('form')!); });
+  expect(await screen.findByRole('button', { name: 'Preview Test mountain' })).toBeTruthy();
+  expect(browses()).toBe(2);
+  expect(screen.queryByRole('alert')).toBeNull();
+  // Healthy now: the identical resubmit is a true no-op (no refetch).
+  await act(async () => { fireEvent.submit(searchInput.closest('form')!); });
+  await act(async () => {});
+  expect(browses()).toBe(2);
+  expect(screen.getByRole('button', { name: 'Preview Test mountain' })).toBeTruthy();
+});

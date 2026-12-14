@@ -120,6 +120,32 @@ describe('App window-variant routing (per-platform module constants)', () => {
     expect(reads).toBe(1);
   });
 
+  it('round-47 #96: NON-STRING platform reads (42 / null / undefined / Win32-toString object / [Win32]) — typeof guard degrades to "" (neither variant, traffic lights); a String()-coercing mutant would wrongly route windows-caption', async () => {
+    const hostileValues: unknown[] = [
+      42,
+      null,
+      undefined,
+      { toString: () => 'Win32' },
+      ['Win32'],
+      { platform: 'Win32' },
+    ];
+    for (const hostile of hostileValues) {
+      Object.defineProperty(navigator, 'platform', { value: hostile, configurable: true });
+      vi.resetModules();
+      const { App } = await import('../src/App');
+      let view: ReturnType<typeof render>;
+      await act(async () => { view = render(<App />); });
+      expect(await screen.findByRole('combobox', { name: 'Active display' }), String(hostile)).toBeTruthy();
+      const shell = view!.container.querySelector('.studio-shell')!;
+      expect(shell.classList.contains('windows-caption'), String(hostile)).toBe(false);
+      expect(shell.classList.contains('native-titlebar'), String(hostile)).toBe(false);
+      expect(view!.container.querySelector('.caption-buttons'), String(hostile)).toBeNull();
+      const sidebarTitlebar = view!.container.querySelector('.sidebar-titlebar')!;
+      expect(sidebarTitlebar.querySelectorAll('button')).toHaveLength(3);
+      cleanup();
+    }
+  });
+
   it('Linux: no shell variant classes, traffic lights in the sidebar titlebar', async () => {
     const view = await renderAppForPlatform('Linux x86_64');
     const shell = view.container.querySelector('.studio-shell')!;

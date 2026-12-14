@@ -4535,6 +4535,14 @@ impl SceneGraph {
         let perspective = self.camera.projection.is_perspective();
         self.resolve_general(perspective);
         self.recompute_world();
+        // Re-sample keyframe animations at the last stepped scene time
+        // AFTER the resolve above: relative-timeline bases and
+        // user-bound keyframe values read the just-updated properties
+        // (`animation_base` resolves against `user_props`), so without
+        // this the freshly resolved transforms kept the pre-change
+        // animation sample until the host's next `step_animations`.
+        let last_seconds = self.last_animation_seconds;
+        self.step_animations(last_seconds);
         Ok(())
     }
 

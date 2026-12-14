@@ -4417,9 +4417,8 @@ fn innermost_call_total_args(src: &str, at: usize) -> Option<usize> {
 fn texcoord_ctor_width(word: &str) -> Option<usize> {
     match word {
         "texture" | "texture2D" | "textureProj" | "textureLod" | "textureProjLod"
-        | "textureGrad" | "textureProjGrad" | "tex2D" | "tex2DLod" | "tex2DProj" | "tex2DGrad" => {
-            Some(4)
-        }
+        | "textureGrad" | "textureProjGrad" | "tex2D" | "tex2DLod" | "tex2DProj" | "tex2DGrad"
+        | "texSample2D" | "texSample2DLod" => Some(4),
         "float1" | "int1" | "uint1" | "bool1" => Some(1),
         "vec2" | "float2" | "int2" | "uint2" | "bool2" | "ivec2" | "uvec2" | "bvec2" | "CAST2" => {
             Some(2)
@@ -14208,6 +14207,22 @@ mod compat_tests {
         assert!(out.contains("(v_TexCoord.xy * 2.0 - 1.0)"), "{out}");
         assert!(out.contains("texSample2D(t, v_TexCoord.xy)"), "{out}");
         assert!(out.contains("v_TexCoord.z * 2.0"), "{out}");
+    }
+
+    #[test]
+    fn texcoord_beside_texsample_call_keeps_vec4() {
+        // `texSample2D`/`texSample2DLod` return vec4 like the other
+        // sampling builtins: a texcoord multiplied by one must not
+        // truncate to `.xy` (vec4 * vec2 is invalid).
+        let out = apply_fragment_texcoord_compatibility(
+            "varying vec4 v_TexCoord;\nvec4 c = v_TexCoord * texSample2D(t, uv);\nvec4 d = texSample2DLod(t, uv, 0.0) * v_TexCoord;\n",
+        );
+        assert!(out.contains("v_TexCoord * texSample2D(t, uv)"), "{out}");
+        assert!(
+            out.contains("texSample2DLod(t, uv, 0.0) * v_TexCoord"),
+            "{out}"
+        );
+        assert!(!out.contains("v_TexCoord.xy"), "{out}");
     }
 
     #[test]

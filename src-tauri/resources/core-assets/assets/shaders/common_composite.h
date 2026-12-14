@@ -41,9 +41,13 @@ vec4 ApplyComposite(vec4 base, vec4 layer) {
     vec3 rgb = (base.rgb * base.a + layer.rgb * layer.a * (1.0 - base.a)) / max(a, 0.0001);
     result = vec4(rgb, a);
 #elif COMPOSITE == 3
-    // Effect only: the processed layer replaces the base outright (the
-    // base contributes nothing, not even its colour).
+    // Cutout (WE blur docs): only the part of the layer OUTSIDE the
+    // base's coverage shows — the base coverage is removed from the
+    // layer alpha (clamped at zero), so the interior of the base stays
+    // untouched and only the outline the effect grew beyond it is
+    // drawn, in the layer's colour.
     result = layer;
+    result.a = max(layer.a - base.a, 0.0);
 #else
     result = layer;
 #endif

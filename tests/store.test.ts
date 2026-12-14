@@ -7251,3 +7251,514 @@ describe('round-46 #91 store/mock legs', () => {
     delete responses.photo_add_album;
   });
 });
+
+describe('round-47 #91 store/mock legs (final variants)', () => {
+  it('catalog malformed-entry NEW shapes: string entry / array entry / throwing slug getter reject + restore last success; empty-string slug is ACCEPTED (sparse-row rule) and recorded', async () => {
+    const good = [{ slug: 'good-47' }];
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_fetch_public_catalog') return good;
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().fetchPublicCatalog()).resolves.toEqual(good);
+    const throwingSlug: Record<string, unknown> = {};
+    Object.defineProperty(throwingSlug, 'slug', { configurable: true, enumerable: true, get() { throw new Error('slug getter exploded47'); } });
+    const payloads: unknown[] = [
+      ['cape-horn-47'],
+      [[]],
+      [throwingSlug],
+    ];
+    for (const payload of payloads) {
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'photo_fetch_public_catalog') return payload;
+        return responses[cmd] ?? null;
+      });
+      await expect(useAppStore.getState().fetchPublicCatalog()).rejects.toThrow(/malformed catalog/);
+      expect(useAppStore.getState().publicCatalog).toEqual(good);
+    }
+    // Sparse-row rule (isValidCatalogEntry): a PRESENT slug must be a
+    // string, but '' is a string — accepted and recorded as the last
+    // success (distinct from the non-empty rule albums/monitors use).
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_fetch_public_catalog') return [{ slug: '' }];
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().fetchPublicCatalog()).resolves.toEqual([{ slug: '' }]);
+    expect(useAppStore.getState().publicCatalog).toEqual([{ slug: '' }]);
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_fetch_public_catalog') throw new Error('catalog down47');
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().fetchPublicCatalog()).rejects.toThrow('catalog down47');
+    expect(useAppStore.getState().publicCatalog).toEqual([{ slug: '' }]);
+  });
+
+  it('albums malformed-entry NEW shapes: empty slug / string entry / array entry / [good, empty-slug] shape-fail with savedAlbumsLoaded=false, prior survives, no migration', async () => {
+    const priorAlbums = [{ albumSlug: 'keep-album-47', displayName: 'Keep 47', albumUrl: '', isEnabled: true, addedAt: 47 } as never];
+    const legacyJson = JSON.stringify([{ albumSlug: 'legacy-47', displayName: 'Legacy 47', albumUrl: '', isEnabled: true, addedAt: 44 }]);
+    const goodEntry = { albumSlug: 'good-47', displayName: 'Good 47', albumUrl: '', isEnabled: true, addedAt: 1 };
+    const malformedPayloads: unknown[] = [
+      [{ albumSlug: '', displayName: 'Empty 47', albumUrl: '', isEnabled: true, addedAt: 1 }],
+      ['not-an-album-47'],
+      [[]],
+      [goodEntry, { albumSlug: '', displayName: 'Empty Tail 47', albumUrl: '', isEnabled: true, addedAt: 1 }],
+    ];
+    for (const payload of malformedPayloads) {
+      invokeMock.mockClear();
+      localStorage.clear();
+      localStorage.setItem('truongpaper.savedAlbums', legacyJson);
+      localStorage.removeItem('truongpaper.backendListsMigrated');
+      useAppStore.setState({ savedAlbums: priorAlbums, savedAlbumsLoaded: true, albumsLoadFailed: false });
+      responses.photo_list_albums = payload as never;
+      await expect(useAppStore.getState().refreshAll()).resolves.toBeUndefined();
+      const s = useAppStore.getState();
+      expect(s.loaded).toBe(true);
+      expect(s.savedAlbumsLoaded).toBe(false);
+      expect(s.albumsLoadFailed).toBe(true);
+      expect(s.savedAlbums).toEqual(priorAlbums);
+      expect(calls().some(([cmd]) => cmd === 'photo_add_album')).toBe(false);
+      expect(localStorage.getItem('truongpaper.backendListsMigrated')).toBeNull();
+      expect(localStorage.getItem('truongpaper.savedAlbums')).toBe(legacyJson);
+    }
+    delete responses.photo_list_albums;
+  });
+
+  it('photo-queue malformed payload NEW shapes: 42 / true / undefined neither land nor bump the landed seq (gated light load still lands its snapshot)', async () => {
+    await useAppStore.getState().initAppListeners();
+    const priorStatus = { ...status, cachedBytes: 11147 };
+    useAppStore.setState({ photoStatus: priorStatus });
+    const snapshotStatus = { ...status, cachedBytes: 77747 };
+    let releaseStatus!: (value: unknown) => void;
+    const statusGate = new Promise<unknown>((resolve) => { releaseStatus = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_get_status') return statusGate;
+      return responses[cmd] ?? null;
+    });
+    invokeMock.mockClear();
+    const loading = useAppStore.getState().refreshAll({ light: true });
+    await vi.waitFor(() => expect(calls().some(([cmd]) => cmd === 'photo_get_status')).toBe(true));
+    for (const garbage of [42, true, undefined] as never[]) {
+      listeners.get('photo-queue://updated')!({ payload: garbage });
+      expect(useAppStore.getState().photoStatus).toEqual(priorStatus);
+    }
+    releaseStatus(snapshotStatus);
+    await loading;
+    expect(useAppStore.getState().photoStatus).toEqual(snapshotStatus);
+  });
+
+  it('addAlbum VALID-slug wrong-typed siblings: per-field repair (fallback for wrong-typed, verbatim keep for correctly-typed incl. isEnabled=false)', async () => {
+    const before = Date.now();
+    // All siblings wrong-typed, slug valid: slug kept, every sibling falls
+    // back per-field (given displayName wins for the name fallback).
+    responses.photo_add_album = {
+      albumSlug: 'sibling-47', displayName: 42, isEnabled: 'yes', addedAt: 'x', albumUrl: 7, coverThumbnailUrl: 9, imageCount: 'many',
+    } as never;
+    const repaired = await useAppStore.getState().addAlbum('sibling-47', 'Given Name47');
+    expect(repaired.albumSlug).toBe('sibling-47');
+    expect(repaired.displayName).toBe('Given Name47');
+    expect(repaired.isEnabled).toBe(true);
+    expect(repaired.albumUrl).toBe('https://iantruongphotography.com/album/sibling-47');
+    expect(repaired.coverThumbnailUrl).toBeNull();
+    expect(repaired.imageCount).toBeNull();
+    expect(typeof repaired.addedAt).toBe('number');
+    expect(repaired.addedAt).toBeGreaterThanOrEqual(before);
+    // Mixed: correctly-typed siblings KEPT verbatim (isEnabled false must
+    // NOT be repaired to true; finite addedAt/imageCount 0 kept), only the
+    // wrong-typed ones fall back.
+    responses.photo_add_album = {
+      albumSlug: 'mixed-47', displayName: 'Kept Name47', isEnabled: false, addedAt: 12345, albumUrl: 7, coverThumbnailUrl: 9, imageCount: Number.NaN,
+    } as never;
+    const mixed = await useAppStore.getState().addAlbum('mixed-47', 'Given Mixed47');
+    expect(mixed.albumSlug).toBe('mixed-47');
+    expect(mixed.displayName).toBe('Kept Name47');
+    expect(mixed.isEnabled).toBe(false);
+    expect(mixed.addedAt).toBe(12345);
+    expect(mixed.albumUrl).toBe('https://iantruongphotography.com/album/mixed-47');
+    expect(mixed.coverThumbnailUrl).toBeNull();
+    expect(mixed.imageCount).toBeNull();
+    const stored = useAppStore.getState().savedAlbums.find((a) => a.albumSlug === 'mixed-47')!;
+    expect(stored).toMatchObject({ displayName: 'Kept Name47', isEnabled: false, addedAt: 12345 });
+    delete responses.photo_add_album;
+  });
+
+  it('refreshLive malformed-monitors leg: validMonitorIdsOf no-op (monitors/policy/selection identity preserved, NO landed bump) while the photo slice lands', async () => {
+    const priorMonitors = [{ monitorId: 'M1-47', userPaused: false, name: 'Prior47' } as never];
+    const priorPolicy = { 'M1-47': { paused: false } } as never;
+    useAppStore.setState({
+      monitors: priorMonitors, policyStateByMonitor: priorPolicy, selectedMonitorId: 'M1-47',
+      photoStatus: { ...status, cachedBytes: 10047 },
+    });
+    const livePhoto = { ...status, cachedBytes: 20047 };
+    let releaseLightPhoto!: (value: unknown) => void;
+    const lightPhotoGate = new Promise<unknown>((resolve) => { releaseLightPhoto = resolve; });
+    let photoCalls = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_get_status') {
+        photoCalls += 1;
+        if (photoCalls === 1) return lightPhotoGate; // the gated light load below
+        return livePhoto;
+      }
+      if (cmd === 'monitors_list') {
+        // Call 1 = gated light load snapshot; call 2 = the malformed refresh.
+        return photoCalls <= 1
+          ? [{ monitorId: 'M-snap47', userPaused: false }]
+          : [{ monitorId: 'M2-47', userPaused: false }, null];
+      }
+      return responses[cmd] ?? null;
+    });
+    invokeMock.mockClear();
+    photoCalls = 0;
+    const loading = useAppStore.getState().refreshAll({ light: true });
+    await vi.waitFor(() => expect(photoCalls).toBe(1));
+    await useAppStore.getState().refreshLive();
+    const mid = useAppStore.getState();
+    // Malformed monitors: NO-OP landing — slice identities stand.
+    expect(mid.monitors).toBe(priorMonitors);
+    expect(mid.policyStateByMonitor).toBe(priorPolicy);
+    expect(mid.selectedMonitorId).toBe('M1-47');
+    // ...while the valid photo slice lands its distinct snapshot.
+    expect(mid.photoStatus).toEqual(livePhoto);
+    // NO-BUMP witness: the gated light snapshot (fetched BEFORE the
+    // malformed refresh) still lands its monitors slice. Had the
+    // malformed refresh bumped the monitors landed epoch, the light
+    // load would read its snapshot stale and keep the prior monitors.
+    releaseLightPhoto({ ...status, cachedBytes: 30047 });
+    await loading;
+    expect(useAppStore.getState().monitors.map((m) => m.monitorId)).toEqual(['M-snap47']);
+    expect(useAppStore.getState().selectedMonitorId).toBe('M-snap47');
+  });
+
+  it('loadAll malformed monitors_list entries: per-slice soft land (prior monitors/policy/selection survive, every other slice lands, NO whole-load reject)', async () => {
+    const priorMonitors = [{ monitorId: 'M1-47b', userPaused: false, name: 'Prior47b' } as never];
+    const priorPolicy = { 'M1-47b': { paused: true } } as never;
+    const landedPhoto = { ...status, cachedBytes: 51547 };
+    const malformedPayloads: unknown[] = [
+      [{ monitorId: 'M-good47', userPaused: false }, null],
+      [{ monitorId: 42, userPaused: false }],
+      [{ userPaused: false }],
+    ];
+    for (const payload of malformedPayloads) {
+      useAppStore.setState({
+        monitors: priorMonitors, policyStateByMonitor: priorPolicy, selectedMonitorId: 'M1-47b',
+        loaded: false, loadFailed: false,
+      });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'monitors_list') return payload;
+        if (cmd === 'photo_get_status') return landedPhoto;
+        if (cmd === 'settings_get') return { transitionType: 'crossfade', fpsCap: 47 };
+        return responses[cmd] ?? null;
+      });
+      await expect(useAppStore.getState().refreshAll()).resolves.toBeUndefined();
+      const s = useAppStore.getState();
+      expect(s.loaded).toBe(true);
+      expect(s.loadFailed).toBe(false);
+      // Monitors slice soft-failed in place: prior list/policy/selection stand.
+      expect(s.monitors).toEqual(priorMonitors);
+      expect(s.policyStateByMonitor).toEqual(priorPolicy);
+      expect(s.selectedMonitorId).toBe('M1-47b');
+      // Every other slice still lands its distinct backend value.
+      expect(s.photoStatus).toEqual(landedPhoto);
+      expect(s.settings).toMatchObject({ fpsCap: 47 });
+    }
+  });
+
+  it('loadAll malformed library_list entries: per-slice soft land (prior wallpapers survive, selected repaired against the PRIOR list, other slices land)', async () => {
+    const priorWallpapers = [
+      { wallpaperId: 'workshop:keep47', title: 'Keep47', userProperties: {}, adjustments: {} } as never,
+    ];
+    const landedPhoto = { ...status, cachedBytes: 61647 };
+    const malformedPayloads: unknown[] = [
+      [{ wallpaperId: 'workshop:numtitle47', title: 42 }],
+      [{ wallpaperId: 42, title: 'Numeric Id47' }],
+      [{ wallpaperId: 'workshop:good47', title: 'Good47' }, null],
+    ];
+    for (const payload of malformedPayloads) {
+      useAppStore.setState({
+        wallpapers: priorWallpapers, selectedWallpaperId: 'workshop:keep47',
+        loaded: false, loadFailed: false, photoStatus: null, settings: null,
+      });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'library_list_wallpapers') return payload;
+        if (cmd === 'photo_get_status') return landedPhoto;
+        if (cmd === 'settings_get') return { transitionType: 'crossfade', fpsCap: 61 };
+        return responses[cmd] ?? null;
+      });
+      await expect(useAppStore.getState().refreshAll()).resolves.toBeUndefined();
+      const s = useAppStore.getState();
+      expect(s.loaded).toBe(true);
+      expect(s.loadFailed).toBe(false);
+      expect(s.wallpapers).toEqual(priorWallpapers);
+      expect(s.selectedWallpaperId).toBe('workshop:keep47');
+      expect(s.photoStatus).toEqual(landedPhoto);
+      expect(s.settings).toMatchObject({ fpsCap: 61 });
+    }
+  });
+
+  it('isValidWallpaperList throw site — syncLocalSteamFolders: numeric title / numeric id entries throw the sync-specific error, prior library untouched', async () => {
+    const prior = [{ wallpaperId: 'workshop:keep47s', title: 'Keep47s', userProperties: {}, adjustments: {} } as never];
+    useAppStore.setState({ wallpapers: prior });
+    for (const payload of [
+      [{ wallpaperId: 'workshop:new47s', title: 42 }],
+      [{ wallpaperId: 42, title: 'Numeric47s' }],
+    ]) {
+      responses.steam_sync_local_folders = payload as never;
+      await expect(useAppStore.getState().syncLocalSteamFolders()).rejects.toThrow('steam_sync_local_folders returned a malformed wallpaper list');
+      expect(useAppStore.getState().wallpapers).toEqual(prior);
+    }
+    delete responses.steam_sync_local_folders;
+  });
+
+  it('isValidWallpaperList throw site — download completion: malformed re-list retries once, toasts the refresh failure, prior library untouched', async () => {
+    await useAppStore.getState().initAppListeners();
+    const prior = [{ wallpaperId: 'workshop:1', workshopId: '1', isFavorite: false, userProperties: {}, adjustments: {} } as never];
+    useAppStore.setState({ wallpapers: prior });
+    useFeedback.setState({ toasts: [] });
+    let listCalls = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_list_wallpapers') {
+        listCalls += 1;
+        return [{ wallpaperId: 'workshop:dl47', title: 42 }];
+      }
+      return responses[cmd] ?? null;
+    });
+    listeners.get('steam-download://progress')!({ payload: { workshopId: 'dl47', title: 'DL47', progressPercent: 100, state: 'completed' } });
+    await vi.waitFor(() => expect(useFeedback.getState().toasts.at(-1)).toMatchObject({
+      tone: 'error',
+      message: expect.stringContaining('Download finished but the library could not be refreshed'),
+    }));
+    const toast = useFeedback.getState().toasts.at(-1)!;
+    expect(toast.message).toContain('library_list_wallpapers returned a malformed wallpaper list');
+    expect(listCalls).toBe(2); // one retry, no loop
+    expect(useAppStore.getState().wallpapers).toEqual(prior);
+    expect(useAppStore.getState().downloadsById['dl47'].state).toBe('completed');
+  });
+
+  it('isValidWallpaperList throw site — write-error recovery: malformed re-list keeps the optimistic values and the ORIGINAL write error text', async () => {
+    const optimistic = [
+      { wallpaperId: 'workshop:1', title: 'Optimistic47', userProperties: { rain: 9 }, adjustments: {} } as never,
+    ];
+    useAppStore.setState({ wallpapers: optimistic, writeError: null });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_list_wallpapers') return [{ wallpaperId: 'workshop:1', title: 42 }];
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().recoverFromWriteError(new Error('write refused47'), 'workshop:1')).resolves.toBeUndefined();
+    // Recovery read failed validation: optimistic values stand (no merge
+    // of the malformed row), and the surfaced write error is the ORIGINAL
+    // write failure, not the malformed-list error.
+    expect(useAppStore.getState().wallpapers).toEqual(optimistic);
+    expect(useAppStore.getState().writeError).toContain('write refused47');
+    expect(useAppStore.getState().writeError).not.toContain('malformed');
+  });
+
+  it('delete-recovery resolved-malformed re-list: null entry preserves the ORIGINAL delete error, NO scrub (monitor/playlist intact), deferred changed re-add flushes', async () => {
+    await useAppStore.getState().initAppListeners();
+    const target = 'workshop:del47';
+    useAppStore.setState({
+      wallpapers: [
+        { wallpaperId: target, title: 'Original47', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: 'workshop:other47', title: 'Other47', userProperties: {}, adjustments: {} } as never,
+      ],
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'workshop', wallpaperId: target }, activeWallpaperId: target } as never],
+      playlists: [{ playlistId: 'pl-del47', name: 'Del47', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'workshop', wallpaperId: target }] } as never],
+    });
+    let rejectDelete!: (error: Error) => void;
+    const deleteGate = new Promise<never>((_resolve, reject) => { rejectDelete = reject; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_delete_wallpaper') return deleteGate;
+      if (cmd === 'library_list_wallpapers') {
+        return [{ wallpaperId: 'workshop:other47', title: 'Other47' }, null];
+      }
+      return responses[cmd] ?? null;
+    });
+    invokeMock.mockClear();
+    const deleting = useAppStore.getState().deleteWallpaper(target);
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_delete_wallpaper')).toBe(true));
+    // A changed event for the target DURING the delete flight defers its
+    // re-add (tombstone + still in flight) instead of upserting now.
+    listeners.get('wallpaper://changed')!({
+      payload: {
+        monitorId: 'M1',
+        source: { kind: 'workshop', wallpaperId: target },
+        currentItem: { wallpaperId: target, title: 'Deferred47', type: 'video' },
+        transitionUsed: 'crossfade',
+      } as never,
+    });
+    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === target)?.title).toBe('Original47');
+    rejectDelete(new Error('delete exploded47'));
+    // The ORIGINAL delete error survives — no TypeError from the null
+    // re-list entry may replace it.
+    await expect(deleting).rejects.toThrow('delete exploded47');
+    const s = useAppStore.getState();
+    // NO scrub: the row was never proven gone (malformed re-list proves
+    // nothing), so monitor source + playlist membership stand...
+    expect(s.monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: target });
+    expect(s.playlists[0].items).toEqual([{ kind: 'workshop', wallpaperId: target }]);
+    // ...and the deferred re-add FLUSHED in the finally: the deferred
+    // item (title Deferred47) replaced the original row.
+    expect(s.wallpapers.find((w) => w.wallpaperId === target)?.title).toBe('Deferred47');
+    expect(s.wallpapers.map((w) => w.wallpaperId)).toContain('workshop:other47');
+  });
+
+  it('delete-recovery control: REJECTED re-list (generic delete error) does NOT flush the deferred re-add (row may be gone; original title stands)', async () => {
+    await useAppStore.getState().initAppListeners();
+    const target = 'workshop:del47b';
+    useAppStore.setState({
+      wallpapers: [
+        { wallpaperId: target, title: 'Original47b', userProperties: {}, adjustments: {} } as never,
+      ],
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'workshop', wallpaperId: target }, activeWallpaperId: target } as never],
+      playlists: [],
+    });
+    let rejectDelete!: (error: Error) => void;
+    const deleteGate = new Promise<never>((_resolve, reject) => { rejectDelete = reject; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_delete_wallpaper') return deleteGate;
+      if (cmd === 'library_list_wallpapers') throw new Error('re-list down47b');
+      return responses[cmd] ?? null;
+    });
+    invokeMock.mockClear();
+    const deleting = useAppStore.getState().deleteWallpaper(target);
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_delete_wallpaper')).toBe(true));
+    listeners.get('wallpaper://changed')!({
+      payload: {
+        monitorId: 'M1',
+        source: { kind: 'workshop', wallpaperId: target },
+        currentItem: { wallpaperId: target, title: 'Deferred47b', type: 'video' },
+        transitionUsed: 'crossfade',
+      } as never,
+    });
+    rejectDelete(new Error('delete exploded47b'));
+    await expect(deleting).rejects.toThrow('delete exploded47b');
+    // Uncertain outcome (failed re-list, generic wording): no scrub AND
+    // no flush — the original row stands byte-for-byte.
+    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === target)?.title).toBe('Original47b');
+    expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: target });
+  });
+
+  it('wallpaper://changed non-string title degradation: monitor/source half lands, wallpaper half is "no item" (no upsert); throwing title getter same; string title control upserts', async () => {
+    await useAppStore.getState().initAppListeners();
+    useAppStore.setState({
+      wallpapers: [{ wallpaperId: 'workshop:keep47c', title: 'Keep47c', userProperties: {}, adjustments: {} } as never],
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' }, activeWallpaperId: null } as never],
+      photoStatus: { ...status },
+    });
+    const changed = listeners.get('wallpaper://changed')!;
+    // Numeric title: degraded — source lands, no wallpaper upsert.
+    changed({
+      payload: {
+        monitorId: 'M1',
+        source: { kind: 'workshop', wallpaperId: 'workshop:numtitle47c' },
+        currentItem: { wallpaperId: 'workshop:numtitle47c', title: 42, type: 'video' },
+        transitionUsed: 'crossfade',
+      } as never,
+    });
+    expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: 'workshop:numtitle47c' });
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:keep47c']);
+    // Throwing title getter: same degradation, no escape from the listener.
+    const throwingTitle: Record<string, unknown> = { wallpaperId: 'workshop:throwtitle47c', type: 'video' };
+    Object.defineProperty(throwingTitle, 'title', { configurable: true, enumerable: true, get() { throw new Error('title getter exploded47c'); } });
+    expect(() => changed({
+      payload: {
+        monitorId: 'M1',
+        source: { kind: 'workshop', wallpaperId: 'workshop:throwtitle47c' },
+        currentItem: throwingTitle,
+        transitionUsed: 'crossfade',
+      } as never,
+    })).not.toThrow();
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:keep47c']);
+    // Control: a string title upserts normally.
+    changed({
+      payload: {
+        monitorId: 'M1',
+        source: { kind: 'workshop', wallpaperId: 'workshop:good47c' },
+        currentItem: { wallpaperId: 'workshop:good47c', title: 'Good47c', type: 'video' },
+        transitionUsed: 'crossfade',
+      } as never,
+    });
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toContain('workshop:good47c');
+  });
+
+  it('reentrant updateSettings chain reservation: a subscriber reentering during the outer optimistic set invokes SECOND (outer slot was reserved at entry)', async () => {
+    useAppStore.setState({ settings: { fpsCap: 30 } as never });
+    let backendFps: unknown = 30;
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'settings_update') {
+        backendFps = (args as { settings: { fpsCap: unknown } }).settings.fpsCap;
+        return null;
+      }
+      if (cmd === 'settings_get') return { fpsCap: backendFps };
+      return responses[cmd] ?? null;
+    });
+    invokeMock.mockClear();
+    let reentered = false;
+    let innerWrite: Promise<void> | null = null;
+    const unsubscribe = useAppStore.subscribe((state) => {
+      if (!reentered && (state.settings as { fpsCap?: unknown } | null)?.fpsCap === 60) {
+        reentered = true;
+        innerWrite = useAppStore.getState().updateSettings({ fpsCap: 120 } as never);
+      }
+    });
+    try {
+      const outerWrite = useAppStore.getState().updateSettings({ fpsCap: 60 } as never);
+      await outerWrite;
+      expect(reentered).toBe(true);
+      expect(innerWrite).not.toBeNull();
+      await innerWrite!;
+    } finally {
+      unsubscribe();
+    }
+    // Outer reserved its chain slot BEFORE the optimistic set, so the
+    // reentrant inner write (started from the set's notification) queued
+    // behind it: backend invoke order is 60 then 120, never inverted.
+    const updates = invokeMock.mock.calls
+      .filter(([cmd]) => cmd === 'settings_update')
+      .map(([, args]) => (args as { settings: { fpsCap: unknown } }).settings.fpsCap);
+    expect(updates).toEqual([60, 120]);
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 120 });
+  });
+
+  it('reentrant ask() during feedback push/dismiss publish: asked-then-dropped entry settles FALSE (never hangs)', async () => {
+    // Phase A — during a toast PUSH publish.
+    {
+      let asked: Promise<boolean> | null = null;
+      let fired = false;
+      const unsubscribe = useFeedback.subscribe(() => {
+        if (fired) return;
+        fired = true;
+        asked = useFeedback.getState().ask({ title: 'Reentrant push47?', confirmLabel: 'Yes47' });
+        // Drop the just-published entry while its publish is on the stack
+        // (simulates a reset racing the publish): the ask must settle
+        // false via the absent-token mop-up, not hang forever.
+        useFeedback.setState({ confirm: null, confirmQueue: [] });
+      });
+      try {
+        useFeedback.getState().push({ tone: 'success', message: 'push47 trigger' });
+        expect(fired).toBe(true);
+        expect(asked).not.toBeNull();
+        await expect(asked!).resolves.toBe(false);
+      } finally {
+        unsubscribe();
+      }
+    }
+    // Phase B — during a DISMISS publish.
+    {
+      const toastId = useFeedback.getState().push({ tone: 'success', message: 'dismiss47 trigger' });
+      let asked: Promise<boolean> | null = null;
+      let fired = false;
+      const unsubscribe = useFeedback.subscribe(() => {
+        if (fired) return;
+        fired = true;
+        asked = useFeedback.getState().ask({ title: 'Reentrant dismiss47?', confirmLabel: 'Yes47' });
+        useFeedback.setState({ confirm: null, confirmQueue: [] });
+      });
+      try {
+        useFeedback.getState().dismiss(toastId);
+        expect(fired).toBe(true);
+        expect(asked).not.toBeNull();
+        await expect(asked!).resolves.toBe(false);
+      } finally {
+        unsubscribe();
+      }
+    }
+  });
+});

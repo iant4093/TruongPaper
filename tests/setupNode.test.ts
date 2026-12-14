@@ -436,4 +436,87 @@ describe('node-env storage globals (no jsdom window)', () => {
     s.clear();
     expect(s.length).toBe(0);
   });
+
+  it('round-47 #98: symbol-named writes read back RAW on BOTH providers (side-map parity — has/descriptor see it; length/keys/getItem never do)', () => {
+    // Native Storage keeps symbol props as ordinary raw backings (an
+    // uncoerced 456 round-trips as a NUMBER, and the prop is invisible to
+    // the string-item views). The setup.ts stub previously dropped
+    // symbol writes entirely (`return true` without storing), so readback
+    // was undefined on Node 22 — the side map fixes that.
+    const s = nodeGlobal.sessionStorage as StorageLike & Record<string | symbol, unknown>;
+    s.clear();
+    const sym = Symbol('round47');
+    s[sym] = 'sym-value';
+    expect(s[sym]).toBe('sym-value');
+    expect(sym in s).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(s, sym)).toMatchObject({ value: 'sym-value', writable: true, enumerable: true, configurable: true });
+    // Raw (uncoerced) storage: a numeric symbol value stays numeric.
+    const symNum = Symbol('round47-num');
+    s[symNum] = 456;
+    expect(s[symNum]).toBe(456);
+    // String-item views never see symbol props on either provider.
+    expect(s.length).toBe(0);
+    expect(Object.keys(s)).toEqual([]);
+    expect(s.getItem('Symbol(round47)')).toBeNull();
+    expect(Object.getOwnPropertySymbols(s)).not.toContain(sym);
+    // defineProperty with a symbol value descriptor stores raw too.
+    const symDef = Symbol('round47-def');
+    Object.defineProperty(s, symDef, { value: 'def-value', configurable: true, writable: true, enumerable: true });
+    expect(s[symDef]).toBe('def-value');
+    expect(symDef in s).toBe(true);
+    // Delete drops the readback on both providers (post-delete has/
+    // descriptor quirks differ natively and are deliberately unpinned).
+    expect(delete s[sym]).toBe(true);
+    expect(s[sym]).toBeUndefined();
+    s.clear();
+    expect(s.length).toBe(0);
+  });
+
+  it('round-47 #98: length accessor descriptor on the prototype is configurable:false (native parity on BOTH providers)', () => {
+    // The stub's object-literal getter reported configurable: true; the
+    // native Storage.prototype length accessor is non-configurable.
+    const s = nodeGlobal.sessionStorage as StorageLike;
+    const proto = Object.getPrototypeOf(s) as object;
+    const desc = Object.getOwnPropertyDescriptor(proto, 'length');
+    expect(typeof desc?.get).toBe('function');
+    expect(desc?.set).toBeUndefined();
+    expect(desc?.enumerable).toBe(true);
+    expect(desc?.configurable).toBe(false);
+  });
+
+  // Round-47 #98 LAST LEG (file-local ordering is load-bearing): the
+  // nc-define leg below leaves a non-configurable shadow backing on the
+  // stub's proxy target (Node 22); no later leg in this file may run
+  // Object.keys/descriptor views that would observe it after removal.
+  it('round-47 #98: defineProperty with explicit configurable:false + writable value SUCCEEDS as an item write on BOTH providers (define/redefine/readback)', () => {
+    // Native Storage routes the define to item creation (succeeds,
+    // stores, and a writable re-define updates). The stub's proxy trap
+    // previously threw the Proxy invariant TypeError after returning
+    // true; the shadow backing fixes define/redefine. The descriptor
+    // `configurable` flag itself is NOT pinned (native true, stub
+    // necessarily false — see tests/setup.ts), and post-removal
+    // has/keys views are not pinned for the same proxy reason.
+    const s = nodeGlobal.sessionStorage as StorageLike & Record<string, unknown>;
+    s.clear();
+    expect(s.length).toBe(0);
+    expect(() => {
+      Object.defineProperty(s, 'nc-round47', { value: 'v1', configurable: false, writable: true, enumerable: true });
+    }).not.toThrow();
+    expect(s.getItem('nc-round47')).toBe('v1');
+    expect(s['nc-round47']).toBe('v1');
+    expect(s.length).toBe(1);
+    expect(Object.keys(s)).toContain('nc-round47');
+    expect(Object.getOwnPropertyDescriptor(s, 'nc-round47')).toMatchObject({ value: 'v1', writable: true, enumerable: true });
+    // Writable re-define with the same nc shape updates the item.
+    expect(() => {
+      Object.defineProperty(s, 'nc-round47', { value: 'v2', configurable: false, writable: true, enumerable: true });
+    }).not.toThrow();
+    expect(s.getItem('nc-round47')).toBe('v2');
+    expect(s['nc-round47']).toBe('v2');
+    expect(Object.getOwnPropertyDescriptor(s, 'nc-round47')).toMatchObject({ value: 'v2', writable: true, enumerable: true });
+    // Cleanup via removeItem (the storage-native removal); no keys/has
+    // assertions after this point (documented stub divergence above).
+    s.removeItem('nc-round47');
+    expect(s.getItem('nc-round47')).toBeNull();
+  });
 });

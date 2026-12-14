@@ -37,6 +37,35 @@ export const monitorLabel = (m: MonitorInfo) => m.name?.trim() || m.monitorId ||
 export const refreshRateLabel = (m: MonitorInfo) =>
   m.isPrimary && Number.isFinite(m.refreshRateHz) && m.refreshRateHz > 0 ? `${Math.round(m.refreshRateHz)} Hz` : null;
 
+/** Guarded active-source snapshot for a monitor entry: reads `activeSource`
+ *  and its `kind` (plus the workshop/playlist identity) ONCE, whole-body
+ *  guarded. A null/foreign monitor, a non-object/array source, a
+ *  non-string kind, or a missing/non-string identity reads as no usable
+ *  source (`null` snapshot / `null` key) instead of throwing through
+ *  `sourceKey` or grouping unrelated malformed displays under a bogus
+ *  `p:undefined` key. Unknown kinds keep their kind but get no key, so
+ *  they can never form a routed group. */
+const guardedActiveSource = (m: unknown): { kind: string; key: string | null } | null => {
+  try {
+    if (!m || typeof m !== 'object') return null;
+    const source: unknown = (m as { activeSource?: unknown }).activeSource;
+    if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
+    const kind: unknown = (source as { kind?: unknown }).kind;
+    if (typeof kind !== 'string' || !kind) return null;
+    if (kind === 'photo_api' || kind === 'none') return { kind, key: kind };
+    if (kind === 'workshop') {
+      const id: unknown = (source as { wallpaperId?: unknown }).wallpaperId;
+      return { kind, key: typeof id === 'string' && id ? `w:${id}` : null };
+    }
+    if (kind === 'playlist') {
+      const id: unknown = (source as { playlistId?: unknown }).playlistId;
+      return { kind, key: typeof id === 'string' && id ? `p:${id}` : null };
+    }
+    return { kind, key: null };
+  } catch { return null; }
+};
+const guardedSourceKeyOf = (m: unknown): string | null => guardedActiveSource(m)?.key ?? null;
+
 export function describeSource(
   source: WallpaperSource,
   lookup: { wallpaperTitle: (id: string) => string | undefined; playlistName: (id: string) => string | undefined }
@@ -72,8 +101,12 @@ export function routedSpanPhoto(
   wallpapers: WallpaperItem[],
   photoStatus: PhotoStatus | null,
 ): PhotoItem | null {
-  if (!source || (source.activeSource.kind !== 'playlist' && source.activeSource.kind !== 'photo_api')) return null;
-  const candidates = monitors.filter((m) => m.monitorId !== source.monitorId);
+  const sourceInfo = source ? guardedActiveSource(source) : null;
+  if (!source || !sourceInfo || (sourceInfo.kind !== 'playlist' && sourceInfo.kind !== 'photo_api') || !sourceInfo.key) return null;
+  const sourceMonitorId = (() => { try { return source.monitorId; } catch { return undefined; } })();
+  const candidates = (Array.isArray(monitors) ? monitors : []).filter((m) => {
+    try { return !!m && typeof m === 'object' && (m as MonitorInfo).monitorId !== sourceMonitorId; } catch { return false; }
+  });
   // hasOwn-guarded own entry: a monitor id colliding with an
   // Object.prototype member must not resolve to an inherited photo.
   const ownPhotoFor = (m: MonitorInfo): PhotoItem | null => {
@@ -95,7 +128,7 @@ export function routedSpanPhoto(
   // recently shown entry (greatest lastShownAt; on a tie the later
   // candidate in the list), not the first exact candidate — an earlier
   // secondary's entry is the stale leftover of a superseded routed apply.
-  const exacts = candidates.filter((m) => sourceKey(m.activeSource) === sourceKey(source.activeSource));
+  const exacts = candidates.filter((m) => guardedSourceKeyOf(m) === sourceInfo.key);
   const latestPhoto = (photos: Array<PhotoItem | null>): PhotoItem | null => {
     let best: PhotoItem | null = null;
     let bestTime = -Infinity;
@@ -125,7 +158,7 @@ export function isSpanEligibleMonitor(
   photoStatus: PhotoStatus | null,
 ): boolean {
   if (!source) return false;
-  if (source.activeSource.kind === 'photo_api') return true;
+  if (source.activeSource?.kind === 'photo_api') return true;
   const { wallpaper: item, photo: itemPhoto } = currentWallpaperForMonitor(source, wallpapers, photoStatus);
   if (item) return canonicalMonitorWallpaperType(item.type) === 'scene' || canonicalMonitorWallpaperType(item.type) === 'photo';
   if (itemPhoto) return true;
@@ -210,28 +243,39 @@ export function spanSourceMonitor(
   photoStatus?: PhotoStatus | null,
   spanMode?: boolean,
 ): MonitorInfo | null {
-  if (monitors.length === 0) return null;
+  if (!Array.isArray(monitors) || monitors.length === 0) return null;
+  // Entry guard: null/foreign rows are dropped up front so no evidence
+  // path below (backend stamp, geometry, primary, grouping) dereferences
+  // them.
+  const list = monitors.filter((m) => !!m && typeof m === 'object' && !Array.isArray(m));
+  if (list.length === 0) return null;
   // Backend evidence first: monitors_list stamps the routed span source id
   // on every spanned display while spanning.
-  const backendSpanId = monitors.find((m) => m.spanSourceId)?.spanSourceId;
+  const backendSpanId = list.find((m) => { try { return !!m.spanSourceId; } catch { return false; } })?.spanSourceId;
   if (backendSpanId) {
-    const byId = monitors.find((m) => m.monitorId === backendSpanId);
+    const byId = list.find((m) => { try { return m.monitorId === backendSpanId; } catch { return false; } });
     if (byId) return byId;
   }
-  const geometryOrigin = geometryOriginMonitor(monitors);
+  const geometryOrigin = geometryOriginMonitor(list);
   if (geometryOrigin) return geometryOrigin;
-  const primary = monitors.find((m) => m.isPrimary);
+  const primary = list.find((m) => { try { return !!m.isPrimary; } catch { return false; } });
   const bySource = new Map<string, MonitorInfo[]>();
-  for (const m of monitors) {
+  // One guarded snapshot per monitor, shared by the grouping loop and the
+  // candidate filter below: a malformed `activeSource` (missing source,
+  // non-string kind, workshop/playlist identity missing) never reaches
+  // `sourceKey` and never groups (see guardedActiveSource).
+  const sourceKeyByMonitor = new Map<MonitorInfo, string>();
+  for (const m of list) {
+    const info = guardedActiveSource(m);
     // Default/empty sources are ubiquitous: identical independent
     // photo_api (or none) displays are indistinguishable from a spanned
     // group, so they can never be routed evidence.
-    if (m.activeSource.kind === 'none') continue;
-    if (m.activeSource.kind === 'photo_api' && !spanMode) continue;
-    const key = sourceKey(m.activeSource);
-    const group = bySource.get(key);
+    if (!info || info.kind === 'none' || !info.key) continue;
+    if (info.kind === 'photo_api' && !spanMode) continue;
+    sourceKeyByMonitor.set(m, info.key);
+    const group = bySource.get(info.key);
     if (group) group.push(m);
-    else bySource.set(key, [m]);
+    else bySource.set(info.key, [m]);
   }
   // The ≥2 group threshold counts ONLY non-pinned eligible members: a
   // pinned member (video/web/application canonical type) draws its own
@@ -246,10 +290,11 @@ export function spanSourceMonitor(
     if (item && isPinnedNativeWallpaperType(item.type)) return false;
     return isSpanEligibleMonitor(m, monitors, wallpapers, photoStatus ?? null);
   };
-  const candidates = monitors.filter((m) => {
-    if (m.activeSource.kind === 'none') return false;
-    if (m.activeSource.kind === 'photo_api' && !spanMode) return false;
-    const group = bySource.get(sourceKey(m.activeSource));
+  const candidates = list.filter((m) => {
+    const key = sourceKeyByMonitor.get(m);
+    if (!key) return false;
+    if (key === 'photo_api' && !spanMode) return false;
+    const group = bySource.get(key);
     if (!group || group.filter(countsTowardGroupThreshold).length < 2) return false;
     if (wallpapers) {
       const item = currentWallpaperForMonitor(m, wallpapers, photoStatus ?? null).wallpaper;
@@ -422,6 +467,12 @@ const endTrustConfirmFlight = (wallpaperId: string): void => {
   const next = (sharedTrustConfirmInFlightCounts.get(wallpaperId) ?? 0) - 1;
   if (next <= 0) sharedTrustConfirmInFlightCounts.delete(wallpaperId);
   else sharedTrustConfirmInFlightCounts.set(wallpaperId, next);
+  // The last counted flight for this id just ended: if it ended untrusted
+  // (a grant clears the label via forgetUntrusted, and the watch with it
+  // on the next authoritative commit), retire the landing watch now
+  // instead of leaving it to recheck on every later landing. No-op while
+  // another flight or a park remains (the helper rechecks both).
+  if (next <= 0) retireTrustRecheckIfFlightEnded(wallpaperId);
 };
 const sharedTrustConfirmSlotClearIds = new Set<string>();
 const sharedTrustConfirmSlotClearTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -434,6 +485,10 @@ const openSlotClearConfirmFlight = (wallpaperId: string): void => {
     const timer = setTimeout(() => {
       sharedTrustConfirmSlotClearTimers.delete(wallpaperId);
       sharedTrustConfirmSlotClearIds.delete(wallpaperId);
+      // The inferred flight's failsafe just ended: retire the recheck
+      // watch with it (unless a counted flight or a park remains), or it
+      // would recheck on every later landing forever after a dismiss.
+      retireTrustRecheckIfFlightEnded(wallpaperId);
     }, 30000);
     sharedTrustConfirmSlotClearTimers.set(wallpaperId, timer);
   } catch { /* the flag still stands; a later close/park/trust clears it */ }
@@ -449,6 +504,27 @@ const closeSlotClearConfirmFlight = (wallpaperId: string): void => {
 };
 const isTrustConfirmInFlight = (wallpaperId: string): boolean =>
   (sharedTrustConfirmInFlightCounts.get(wallpaperId) ?? 0) > 0 || sharedTrustConfirmSlotClearIds.has(wallpaperId);
+/** Whether the trust park still sits in the slot for this id (guarded). */
+function isTrustParkPendingFor(wallpaperId: string): boolean {
+  try { return useAppStore.getState().pendingUntrustedApplication?.wallpaperId === wallpaperId; } catch { return false; }
+}
+/** Retire a recheck watch id once its confirm flight has ENDED untrusted:
+ *  no counted flight and no slot-clear inferred flight remain, and no park
+ *  is pending for the id. Called when a flight ends (counted-flight settle,
+ *  slot-clear timer expiry) and on a monitors landing that still reads
+ *  untrusted — without it the watch (armed for the grant landing) rechecks
+ *  on every later landing forever after a dismiss. While any flight or
+ *  park remains the watch stands, so a grant landing still clears the
+ *  stale label. Function declaration (hoisted): the counted-flight end
+ *  above calls it without a forward-reference hazard. */
+function retireTrustRecheckIfFlightEnded(wallpaperId: string): void {
+  try {
+    if (!wallpaperId) return;
+    if (isTrustConfirmInFlight(wallpaperId)) return;
+    if (isTrustParkPendingFor(wallpaperId)) return;
+    sharedTrustRecheckIds.delete(wallpaperId);
+  } catch { /* guarded */ }
+}
 
 export const MonitorsView: React.FC = () => {
   const loaded = useAppStore((s) => s.loaded);
@@ -629,13 +705,16 @@ export const MonitorsView: React.FC = () => {
               // its grant not yet recorded — keep the landing watch; the
               // monitors-landing effect below rechecks regardless of this
               // loop having ended, and clears the label when trust lands.
-              let parkPending = false;
-              let confirmInFlight = false;
               if (timedOut) {
-                try { parkPending = useAppStore.getState().pendingUntrustedApplication?.wallpaperId === watchId; } catch { parkPending = false; }
-                try { confirmInFlight = isTrustConfirmInFlight(watchId); } catch { confirmInFlight = false; }
+                // Retire only once the flight has actually ended (no park,
+                // no confirm flight — counted or slot-clear inferred): a
+                // slot-clear failsafe still standing keeps the watch for
+                // its grant landing, and that timer/landing retires it if
+                // the flight ends untrusted instead.
+                retireTrustRecheckIfFlightEnded(watchId);
+              } else {
+                sharedTrustRecheckIds.delete(watchId);
               }
-              if (!parkPending && !confirmInFlight) sharedTrustRecheckIds.delete(watchId);
             }
           }
         })();
@@ -678,11 +757,20 @@ export const MonitorsView: React.FC = () => {
     let alive = true;
     for (const id of ids) {
       void isApplicationTrusted(id).then((ok) => {
-        if (!alive || ok !== true) return;
+        if (!alive) return;
         if (token !== sharedTrustRecheckSeq || mainSeq !== sharedTrustCheckSeq) return;
         if (!useAppStore.getState().wallpapers.some((w) => w.wallpaperId === id)) return;
-        sharedTrustRecheckIds.delete(id);
-        forgetUntrusted(id);
+        if (ok === true) {
+          sharedTrustRecheckIds.delete(id);
+          forgetUntrusted(id);
+          return;
+        }
+        // Still untrusted at this landing: retire the watch once the
+        // confirm flight has ended (dismissed/declined, or the slot-clear
+        // failsafe expired) instead of rechecking on every later landing
+        // forever. While a flight or park remains, the watch stands for
+        // the grant landing that clears the label.
+        retireTrustRecheckIfFlightEnded(id);
       }).catch(() => { /* keep watching until a landing reads trusted */ });
     }
     return () => { alive = false; };
@@ -854,11 +942,19 @@ export const MonitorsView: React.FC = () => {
   };
 
   // Scale every display by its logical (DPI-independent) size so the diagram is proportional.
-  const logical = (m: MonitorInfo) => ({
-    w: m.width / (m.scaleFactor || 1),
-    h: m.height / (m.scaleFactor || 1),
-  });
-  const maxLogicalH = Math.max(1, ...monitors.map((m) => logical(m).h));
+  // Finite-dims guard: a non-finite/non-positive width or height (or a
+  // non-finite scale factor) reads as a 0 logical size instead of poisoning
+  // the diagram scale with NaN — and the max below skips non-finite heights
+  // outright, so one corrupt display cannot collapse every other display.
+  const logical = (m: MonitorInfo) => {
+    const scaleFactor = typeof m?.scaleFactor === 'number' && Number.isFinite(m.scaleFactor) && m.scaleFactor > 0 ? m.scaleFactor : 1;
+    const rawW = typeof m?.width === 'number' && Number.isFinite(m.width) && m.width > 0 ? m.width : 0;
+    const rawH = typeof m?.height === 'number' && Number.isFinite(m.height) && m.height > 0 ? m.height : 0;
+    const w = rawW / scaleFactor;
+    const h = rawH / scaleFactor;
+    return { w: Number.isFinite(w) ? w : 0, h: Number.isFinite(h) ? h : 0 };
+  };
+  const maxLogicalH = Math.max(1, ...monitors.map((m) => logical(m).h).filter((h) => Number.isFinite(h)));
 
   const [cloning, setCloning] = useState(false);
   const cloneToAll = async () => {
@@ -1527,7 +1623,7 @@ export const MonitorsView: React.FC = () => {
                     <span><Badge tone="warn">Untrusted application</Badge></span>
                   )}
                 </div>
-                <Dropdown label={`Shows on ${monitorLabel(m)}`} className="shows-picker" value={sourceKey(m.activeSource)}
+                <Dropdown label={`Shows on ${monitorLabel(m)}`} className="shows-picker" value={guardedSourceKeyOf(m) ?? ''}
                   options={showsOptions} placeholder="Choose what to show" disabled={cloning} onChange={(key) => void setShows(m, key)} />
               </div>
               );

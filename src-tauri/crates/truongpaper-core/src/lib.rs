@@ -519,20 +519,81 @@ fn backup_is_valid(path: &Path, expected_old_version: i64) -> bool {
 /// call, so any other pid's temp is an orphan by construction (the app is
 /// single-instance, and a racing publisher that loses its temp fails its
 /// backup and retries on the next open). Best-effort: failures are ignored.
+/// Best-effort permission repair over a planted tree so a removal can
+/// proceed: a directory planted read-only (`r-x`/`r--`) wedges
+/// `remove_dir_all` (its entries cannot be unlinked without write
+/// permission on every directory in the path), and on Windows a
+/// read-only file cannot be deleted either. Unix repairs modes to
+/// owner-writable (`0700` dirs / `0600` files); other platforms clear
+/// the read-only attribute. Symlinks are never followed (the link
+/// itself needs no permission repair to unlink). Every failure is
+/// ignored — this only ever enables the removal retry that follows.
+fn repair_permissions_best_effort(path: &Path) {
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(entry) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&entry) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = if meta.is_dir() { 0o700 } else { 0o600 };
+            let _ = std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(mode));
+        }
+        #[cfg(not(unix))]
+        {
+            if meta.permissions().readonly() {
+                let mut permissions = meta.permissions();
+                permissions.set_readonly(false);
+                let _ = std::fs::set_permissions(&entry, permissions);
+            }
+        }
+        if meta.is_dir() {
+            if let Ok(read_dir) = std::fs::read_dir(&entry) {
+                for child in read_dir.flatten() {
+                    stack.push(child.path());
+                }
+            }
+        }
+    }
+}
+
+/// Removes `path` (file, symlink, or directory tree), healing planted
+/// permissions and retrying once when the first removal fails (see
+/// [`repair_permissions_best_effort`]): a non-removable directory
+/// planted at a backup/temp name must not wedge every later startup.
+fn remove_path_healing(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    let remove = || {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        }
+    };
+    match remove() {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            repair_permissions_best_effort(path);
+            match remove() {
+                Ok(()) => Ok(()),
+                Err(_) => Err(err),
+            }
+        }
+    }
+}
+
 /// Removes one stale backup-temp path, healing a DIRECTORY planted at
 /// the temp name (`remove_file` on a directory always fails, wedging
 /// every later startup at the copy): real directories are removed
-/// recursively; anything else (symlinks included — never followed,
-/// removed as the link itself) goes through `remove_file`.
+/// recursively (with permission repair when planted non-removable);
+/// anything else (symlinks included — never followed, removed as the
+/// link itself) goes through `remove_file`.
 fn remove_stale_backup_temp(path: &Path) {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return;
-    };
-    if meta.is_dir() && !meta.file_type().is_symlink() {
-        let _ = std::fs::remove_dir_all(path);
-    } else {
-        let _ = std::fs::remove_file(path);
-    }
+    let _ = remove_path_healing(path);
 }
 
 fn sweep_stale_backup_temps(db_path: &Path) {
@@ -792,31 +853,64 @@ fn backup_before_migration(
     }
     // Replacing an invalid pre-existing backup: remove it first (a rename
     // onto an existing destination is not portable to Windows). A failure
-    // here must not be ignored: a directory (or other unremovable entry) at
-    // the backup path would make every later launch fail at the rename
-    // instead of healing. Directories are removed recursively so the
-    // publication can proceed; any other removal failure propagates.
-    if let Ok(meta) = std::fs::symlink_metadata(&backup) {
-        let removed = if meta.is_dir() {
-            std::fs::remove_dir_all(&backup)
-        } else {
-            std::fs::remove_file(&backup)
-        };
-        if let Err(err) = removed {
+    // here must not simply propagate: a directory (or other unremovable,
+    // e.g. permission-planted, entry) at the backup path would make every
+    // later launch fail at the rename instead of healing. Removal goes
+    // through the permission-healing retry (`remove_path_healing`); if
+    // the planted entry STILL cannot be removed, fall back to an
+    // alternate backup filename suffix (`.alt1`, `.alt2`, …) and publish
+    // there — an existing valid snapshot at an alternate name is kept as
+    // the oldest backup instead of being overwritten — so the migration
+    // itself is never wedged by the planted path. Only when every
+    // alternate is also unremovable does the error propagate.
+    let mut publish_target = backup.clone();
+    if std::fs::symlink_metadata(&backup).is_ok() {
+        if let Err(err) = remove_path_healing(&backup) {
             tracing::warn!(
-                "could not remove invalid existing database backup {}: {err}",
+                "could not remove invalid existing database backup {} ({err}); \
+                 publishing the migration backup under an alternate name instead",
                 backup.display()
             );
-            let _ = std::fs::remove_file(&tmp);
-            return Err(sqlite_io_error(err));
+            let mut alternate: Option<std::path::PathBuf> = None;
+            for suffix in 1..=8u32 {
+                let mut candidate_name = backup.file_name().unwrap_or_default().to_os_string();
+                candidate_name.push(format!(".alt{suffix}"));
+                let candidate = db_path.with_file_name(candidate_name);
+                match std::fs::symlink_metadata(&candidate) {
+                    Err(_) => {
+                        alternate = Some(candidate);
+                        break;
+                    }
+                    Ok(_) if backup_is_valid(&candidate, old_version) => {
+                        // A valid snapshot already published under this
+                        // alternate name: keep it (oldest wins, exactly
+                        // like the primary-name fast path above).
+                        let _ = std::fs::remove_file(&tmp);
+                        return Ok(());
+                    }
+                    Ok(_) => {
+                        if remove_path_healing(&candidate).is_ok() {
+                            alternate = Some(candidate);
+                            break;
+                        }
+                    }
+                }
+            }
+            match alternate {
+                Some(candidate) => publish_target = candidate,
+                None => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(sqlite_io_error(err));
+                }
+            }
         }
     }
-    if let Err(err) = std::fs::rename(&tmp, &backup) {
+    if let Err(err) = std::fs::rename(&tmp, &publish_target) {
         tracing::warn!("could not publish database backup before migration: {err}");
         let _ = std::fs::remove_file(&tmp);
         return Err(sqlite_io_error(err));
     }
-    sync_parent_dir(&backup);
+    sync_parent_dir(&publish_target);
     Ok(())
 }
 

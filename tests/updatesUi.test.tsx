@@ -465,4 +465,62 @@ describe('SettingsView updates (round-37 #14)', () => {
     expect(() => (captured as unknown as (u: unknown) => void)(FAKE_UPDATE)).not.toThrow();
     expect(screen.queryByRole('button', { name: /Install 9\.9\.9/ })).toBeNull();
   });
+
+  it('round-47 #96: AWAY-MID-INSTALL settle — navigating away (unmount) during install: the settle still clears the shared busy registry (resolve AND reject phases), and a remount shows clean enabled controls with the settled message', async () => {
+    availableMock.mockReturnValue(FAKE_UPDATE);
+    const installBtn = () => screen.getByRole('button', { name: /Install 9\.9\.9/ }) as HTMLButtonElement;
+    // Phase A — RESOLVE while away.
+    {
+      let releaseInstall!: () => void;
+      const installGate = new Promise<void>((resolve) => { releaseInstall = resolve; });
+      installMock.mockImplementation((async (onProgress: (d: number, t: number | null) => void) => {
+        onProgress(40, 100);
+        await installGate;
+      }) as never);
+      await renderSettings();
+      await act(async () => { fireEvent.click(installBtn()); });
+      expect(installMock).toHaveBeenCalledTimes(1);
+      expect(getSettingsBusyState().installing).toBe(true);
+      expect(getSettingsBusyState().progress).toEqual({ downloaded: 40, total: 100 });
+      expect(statusText()).toBe('Downloading update…');
+      // Navigate away mid-install: the view unmounts, the install flight
+      // (module-level service) keeps running against the shared registry.
+      cleanup();
+      expect(screen.queryByRole('button', { name: /Install 9\.9\.9/ })).toBeNull();
+      await act(async () => { releaseInstall(); });
+      await vi.waitFor(() => expect(getSettingsBusyState().installing).toBe(false));
+      expect(getSettingsBusyState().progress).toBeNull();
+      expect(getSettingsBusyState().checking).toBe(false);
+      // Remount: clean controls — Install enabled (no stale progress/
+      // installing gate stranding the button disabled).
+      await renderSettings();
+      expect(installBtn().disabled).toBe(false);
+      expect((checkBtn() as HTMLButtonElement).disabled).toBe(false);
+      cleanup();
+    }
+    // Phase B — REJECT while away: the error message lands in the shared
+    // registry and is what the remounted view shows; busy flags clear.
+    {
+      let rejectInstall!: (error: Error) => void;
+      const installGate = new Promise<void>((_resolve, reject) => { rejectInstall = reject; });
+      installMock.mockImplementation((async (onProgress: (d: number, t: number | null) => void) => {
+        onProgress(10, 100);
+        await installGate;
+      }) as never);
+      const callsBefore = installMock.mock.calls.length;
+      await renderSettings();
+      await act(async () => { fireEvent.click(installBtn()); });
+      expect(installMock).toHaveBeenCalledTimes(callsBefore + 1);
+      expect(getSettingsBusyState().installing).toBe(true);
+      cleanup(); // away mid-install again
+      await act(async () => { rejectInstall(new Error('install exploded47')); });
+      await vi.waitFor(() => expect(getSettingsBusyState().installing).toBe(false));
+      expect(getSettingsBusyState().progress).toBeNull();
+      expect(getSettingsBusyState().updateMsg).toContain('install exploded47');
+      await renderSettings();
+      expect(statusText()).toContain('install exploded47');
+      expect(installBtn().disabled).toBe(false);
+      expect((checkBtn() as HTMLButtonElement).disabled).toBe(false);
+    }
+  });
 });

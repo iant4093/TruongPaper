@@ -935,3 +935,94 @@ describe('round-46 #95 PhotosApiView Next claim + null status', () => {
     expect((byLabel.get('All public photos') as HTMLButtonElement).disabled).toBe(false);
   });
 });
+
+describe('round-47 #95 real-host reset focus + cache-limit eviction gating', () => {
+  const photoBefore = {
+    id: 'photo-before47', albumSlug: 'bald-mountain-11-1', albumUrl: '',
+    filePath: '/tmp/before47.jpg', width: 6000, height: 4000, bytes: 100,
+    featured: false, isFavorite: false, downloadedAt: 0, lastShownAt: null,
+  };
+  const seedStatus47 = (extra: Record<string, unknown> = {}) => ({
+    filterMode: 'all', featuredOnly: false, unusedQueue: [], favoritePhotos: [],
+    currentPhotoByMonitor: { A: { ...photoBefore } },
+    cachedBytes: 100, maxCacheBytes: 500 * 1024 * 1024, historyCount: 0, blacklistCount: 0, isRefilling: false,
+    rateLimitRemaining: 100, offline: false, showingCachedOnly: false,
+    ...extra,
+  }) as never;
+  const seedHost47 = (seedExtra: Record<string, unknown> = {}) => {
+    const seed = settings(seedExtra as never);
+    backendSettings = structuredClone(seed) as unknown as Record<string, unknown>;
+    useAppStore.setState({
+      settings: structuredClone(seed),
+      monitors: two,
+      selectedMonitorId: 'A',
+      photoStatus: seedStatus47(),
+      savedAlbums: [],
+    });
+    useFeedback.setState({ toasts: [], confirm: null, confirmQueue: [] });
+  };
+
+  it('real-host reset focus leg: through PhotosApiView, activating "Use All displays setting" lands the reset (store+backend) and focus settles on a live control — never stranded on <body>, never on the unmounted button', async () => {
+    seedHost47({ photoCaptionByMonitor: { B: { time: false, album: true, exif: false } } });
+    invokeMock.mockClear();
+    render(<PhotosApiView />);
+    // Scope to Right (B, which owns the override).
+    await act(async () => { fireEvent.click(screen.getByRole('combobox', { name: 'Caption display' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Right' })); });
+    const resetBtn = screen.getByRole('button', { name: 'Use All displays setting' });
+    await act(async () => { resetBtn.focus(); });
+    expect(document.activeElement).toBe(resetBtn); // precondition: button held focus
+    await act(async () => { fireEvent.click(resetBtn); });
+    // Landed through the REAL host save path: override cleared store-side…
+    await waitFor(() => expect(useAppStore.getState().settings!.photoCaptionByMonitor).toEqual({}));
+    await waitFor(async () => {
+      const saved = (await invokeMock('settings_get')) as { photoCaptionByMonitor?: unknown };
+      expect(saved.photoCaptionByMonitor).toEqual({});
+    });
+    expect(screen.queryByRole('button', { name: 'Use All displays setting' })).toBeNull(); // unmounted
+    // Focus settles on the host view HEADING (the host settle machinery
+    // rescues to h2[tabindex=-1] when the recorded element unmounted) —
+    // never stranded on <body>, never on the unmounted button.
+    await waitFor(() => expect(document.activeElement).not.toBe(document.body));
+    expect(document.activeElement).not.toBe(resetBtn);
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Ian Truong Photography' }));
+  });
+
+  it('cache-limit eviction-write gating leg: a gated setCacheLimit holds the shared pending counter (slider + Next disabled, second drag refused); release lands once and re-enables', async () => {
+    const MB = 1024 * 1024;
+    seedHost47({ maxPhotoCacheBytes: 500 * MB });
+    const realSetCacheLimit = useAppStore.getState().setCacheLimit;
+    const calls: number[] = [];
+    let releaseWrite!: () => void;
+    const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
+    const gatedSetCacheLimit = vi.fn(async (value: number) => { calls.push(value); await writeGate; });
+    useAppStore.setState({ setCacheLimit: gatedSetCacheLimit as never });
+    try {
+      render(<PhotosApiView />);
+      const slider = () => screen.getByRole('slider', { name: 'Storage limit' }) as HTMLInputElement;
+      const nextBtn = () => screen.getByRole('button', { name: 'Next photo' }) as HTMLButtonElement;
+      await waitFor(() => expect(slider().disabled).toBe(false));
+      await act(async () => { fireEvent.change(slider(), { target: { value: String(600 * MB) } }); });
+      // Debounce (400ms) elapses → the eviction write starts and PENDS.
+      await vi.waitFor(() => expect(calls).toEqual([600 * MB]), { timeout: 3000 });
+      await act(async () => {});
+      // Shared pending counter held by the cache write (same counter as
+      // every photo action): slider + Next both disabled mid-write.
+      expect(slider().disabled).toBe(true);
+      expect(nextBtn().disabled).toBe(true);
+      // A second drag during the write is refused by the handler guard —
+      // no second concurrent (uncounted) write starts.
+      await act(async () => { fireEvent.change(slider(), { target: { value: String(700 * MB) } }); });
+      await act(async () => {});
+      expect(calls).toEqual([600 * MB]);
+      // Release: the write lands once, draft clears, controls re-enable.
+      await act(async () => { releaseWrite(); });
+      await vi.waitFor(() => expect(slider().disabled).toBe(false));
+      expect(nextBtn().disabled).toBe(false);
+      expect(calls).toEqual([600 * MB]);
+    } finally {
+      await act(async () => { releaseWrite(); });
+      await act(async () => { useAppStore.setState({ setCacheLimit: realSetCacheLimit }); });
+    }
+  });
+});

@@ -1177,6 +1177,156 @@ describe('context menu', () => {
     }
   });
 
+  it('round-47 #95: paste VALUE/SELECTION mutated during readText — intent recheck aborts (no insert, no toast incl. late reject); unmutated control lands', async () => {
+    const byLabel = (items: ReturnType<typeof contextMenuItems>, label: string) => items.find((i) => i.label === label)!;
+    const restoreClipboard = () => {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => '') } });
+    };
+    const exec = vi.fn(() => true);
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: exec });
+    const makeField = () => {
+      const field = document.createElement('input');
+      field.value = 'hello';
+      document.body.appendChild(field);
+      field.focus();
+      field.setSelectionRange(1, 3);
+      return field;
+    };
+    try {
+      // (a) VALUE mutated during readText (resolves): paste aborts — the
+      // mutated value stands verbatim, insertText never runs, no toast.
+      {
+        useFeedback.setState({ toasts: [] });
+        exec.mockClear();
+        let releaseRead!: (text: string) => void;
+        const gate = new Promise<string>((resolve) => { releaseRead = resolve; });
+        const read = vi.fn(() => gate);
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: read } });
+        const field = makeField();
+        try {
+          const run = byLabel(contextMenuItems(field, actions()), 'Paste').run();
+          await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+          field.value = 'mutated47'; // user (or another script) edits mid-read
+          releaseRead('XYZ');
+          await run;
+          expect(field.value).toBe('mutated47');
+          expect(exec).not.toHaveBeenCalledWith('insertText', false, 'XYZ');
+          expect(useFeedback.getState().toasts).toEqual([]);
+        } finally { field.remove(); }
+      }
+      // (b) SELECTION mutated during readText (value untouched): abort —
+      // pasting would replace the NEW selection, not the snapshotted one.
+      {
+        useFeedback.setState({ toasts: [] });
+        exec.mockClear();
+        let releaseRead!: (text: string) => void;
+        const gate = new Promise<string>((resolve) => { releaseRead = resolve; });
+        const read = vi.fn(() => gate);
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: read } });
+        const field = makeField();
+        try {
+          const run = byLabel(contextMenuItems(field, actions()), 'Paste').run();
+          await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+          field.setSelectionRange(0, 2); // selection moved mid-read
+          releaseRead('XYZ');
+          await run;
+          expect(field.value).toBe('hello');
+          expect(exec).not.toHaveBeenCalledWith('insertText', false, 'XYZ');
+          expect(useFeedback.getState().toasts).toEqual([]);
+        } finally { field.remove(); }
+      }
+      // (c) VALUE mutated during readText + REJECTS: intent lost in the
+      // catch too — a late rejection must not toast over the new value.
+      {
+        useFeedback.setState({ toasts: [] });
+        let rejectRead!: (err: Error) => void;
+        const gate = new Promise<string>((_resolve, reject) => { rejectRead = reject; });
+        const read = vi.fn(() => gate);
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: read } });
+        const field = makeField();
+        try {
+          const run = byLabel(contextMenuItems(field, actions()), 'Paste').run();
+          await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+          field.value = 'mutated47c';
+          rejectRead(new Error('clipboard denied47'));
+          await run;
+          expect(field.value).toBe('mutated47c');
+          expect(useFeedback.getState().toasts).toEqual([]);
+        } finally { field.remove(); }
+      }
+      // (d) CONTROL: unmutated paste lands (throwing exec → setRangeText
+      // fallback inserts at the untouched selection).
+      {
+        useFeedback.setState({ toasts: [] });
+        const throwingExec = vi.fn(() => { throw new Error('execCommand exploded47'); });
+        Object.defineProperty(document, 'execCommand', { configurable: true, value: throwingExec });
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => 'XYZ') } });
+        const field = makeField();
+        try {
+          await byLabel(contextMenuItems(field, actions()), 'Paste').run();
+          expect(throwingExec).toHaveBeenCalledWith('insertText', false, 'XYZ');
+          expect(field.value).toBe('hXYZlo');
+          expect(useFeedback.getState().toasts).toEqual([]);
+        } finally {
+          field.remove();
+          Object.defineProperty(document, 'execCommand', { configurable: true, value: exec });
+        }
+      }
+    } finally {
+      delete (document as unknown as Record<string, unknown>).execCommand;
+      restoreClipboard();
+      useFeedback.setState({ toasts: [] });
+    }
+  });
+
+  it('round-47 #95: paste SURROGATE-CUT leg — maxLength truncation landing mid-pair drops the high surrogate whole (never inserts a lone half)', async () => {
+    const byLabel = (items: ReturnType<typeof contextMenuItems>, label: string) => items.find((i) => i.label === label)!;
+    const restoreClipboard = () => {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => '') } });
+    };
+    const throwingExec = vi.fn(() => { throw new Error('execCommand exploded47s'); });
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: throwingExec });
+    try {
+      // maxLength 2 (UTF-16 units): clipboard 'a😀b' = 'a' + surrogate
+      // pair (2 units) + 'b'. The cut at 2 units lands BETWEEN the pair —
+      // the high half must drop whole, inserting only 'a' (a lone-half
+      // insert would poison the value with an unpaired surrogate).
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => 'a\u{1F600}b') } });
+      const field = document.createElement('input');
+      field.value = '';
+      field.maxLength = 2;
+      document.body.appendChild(field);
+      try {
+        useFeedback.setState({ toasts: [] });
+        field.focus();
+        field.setSelectionRange(0, 0);
+        await byLabel(contextMenuItems(field, actions()), 'Paste').run();
+        expect(throwingExec).toHaveBeenCalledWith('insertText', false, 'a');
+        expect(field.value).toBe('a');
+        expect(field.value.length).toBe(1);
+        expect(useFeedback.getState().toasts).toEqual([]);
+      } finally { field.remove(); }
+      // Twin: cap 3 admits the whole pair ('a' + 😀 = 3 units) — the pair
+      // lands intact, proving the cut drops only a SPLIT pair.
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => 'a\u{1F600}b') } });
+      const field2 = document.createElement('input');
+      field2.value = '';
+      field2.maxLength = 3;
+      document.body.appendChild(field2);
+      try {
+        field2.focus();
+        field2.setSelectionRange(0, 0);
+        await byLabel(contextMenuItems(field2, actions()), 'Paste').run();
+        expect(field2.value).toBe('a\u{1F600}');
+        expect(field2.value.length).toBe(3);
+      } finally { field2.remove(); }
+    } finally {
+      delete (document as unknown as Record<string, unknown>).execCommand;
+      restoreClipboard();
+      useFeedback.setState({ toasts: [] });
+    }
+  });
+
   it('Cut/Copy RECHECKS intent after writeText: detached/focus-moved legs never delete, yank, or toast (incl. late reject)', async () => {
     // Twins of the Paste recheck leg above for the writeText path
     // (runFieldCommand): execCommand reports false, so Cut/Copy fall to

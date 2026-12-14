@@ -899,8 +899,18 @@ fn is_jpeg(bytes: &[u8]) -> bool {
     // SOS Td/Ta selector check below.
     let mut dht_dc_defined = [false; 4];
     let mut dht_ac_defined = [false; 4];
+    // Quantization tables actually defined by a DQT segment (by table
+    // id 0..=3), for the SOS-gate check against the SOF's per-component
+    // quant ids below. The check sits at SOS, not at SOF: encoders may
+    // emit DQT after SOF (the `image` crate does), and a quant table
+    // only has to be defined before the scan that uses it — a frame
+    // naming a quant table no DQT ever defined is not decodable
+    // (mirrors the DHT selector gate).
+    let mut dqt_defined = [false; 4];
     // SOF component ids/count, for the SOS component-relation checks.
     let mut sof_components: Vec<u8> = Vec::new();
+    // SOF per-component quantization table ids, checked at the SOS gate.
+    let mut sof_quant_ids: Vec<u8> = Vec::new();
     while pos + 1 < bytes.len() {
         if bytes[pos] != 0xFF {
             return false;
@@ -937,6 +947,17 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                 // must both tables our encoder emits before the scan
                 // (DQT + DHT).
                 if !saw_sof || !saw_dqt || !saw_dht || at + 1 >= bytes.len() {
+                    return false;
+                }
+                // Every SOF component's quantization table must have
+                // been defined by a DQT segment before this scan (the
+                // check lives here, not at SOF, because encoders may
+                // emit DQT after SOF — definedness by scan time is
+                // what decodability needs).
+                if sof_quant_ids
+                    .iter()
+                    .any(|&quant| !dqt_defined[quant as usize])
+                {
                     return false;
                 }
                 let len = u16::from_be_bytes([bytes[at], bytes[at + 1]]) as usize;
@@ -1035,6 +1056,7 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                         if off + 1 + values > end {
                             return false;
                         }
+                        dqt_defined[tq as usize] = true;
                         off += 1 + values;
                         tables += 1;
                     }
@@ -1059,7 +1081,11 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                         }
                         let symbols: usize =
                             bytes[off + 1..off + 17].iter().map(|&c| c as usize).sum();
-                        if symbols == 0 || off + 17 + symbols > end {
+                        // A Huffman table defines at most 256 symbols
+                        // (one per byte value): a count sum above that
+                        // is not a table any encoder wrote, however
+                        // well the segment bounds fit it.
+                        if symbols == 0 || symbols > 256 || off + 17 + symbols > end {
                             return false;
                         }
                         if class == 0 {
@@ -1116,8 +1142,11 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                     // Per-component specs must be in valid ranges:
                     // distinct ids, sampling factors H/V each 1..=4
                     // with their sum of products within the JPEG
-                    // limit of 10, and a quantization table id 0..=3.
+                    // limit of 10, and a quantization table id 0..=3
+                    // (definedness vs DQT is checked at the SOS gate:
+                    // DQT may legitimately follow SOF).
                     let mut ids: Vec<u8> = Vec::with_capacity(components);
+                    let mut quant_ids: Vec<u8> = Vec::with_capacity(components);
                     let mut sampling_sum = 0usize;
                     for i in 0..components {
                         let base = at + 8 + 3 * i;
@@ -1134,11 +1163,13 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                         if quant > 3 {
                             return false;
                         }
+                        quant_ids.push(quant);
                     }
                     if sampling_sum > 10 {
                         return false;
                     }
                     sof_components = ids;
+                    sof_quant_ids = quant_ids;
                     saw_sof = true;
                 }
                 pos = at + len;
@@ -1159,7 +1190,14 @@ fn plan_evictions(
     let mut candidates: Vec<&(PathBuf, u64, SystemTime)> =
         entries.iter().filter(|(p, _, _)| p != keep).collect();
     candidates.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
-    let mut total: u64 = entries.iter().map(|(_, size, _)| size).sum();
+    // Saturating: entry sizes come from filesystem metadata, and a
+    // plain `sum()` overflowed (panic in debug, wrap in release) on
+    // planted near-`u64::MAX` sizes — a wrapped total reads as
+    // under-budget and evicts nothing.
+    let mut total: u64 = entries
+        .iter()
+        .map(|(_, size, _)| *size)
+        .fold(0u64, u64::saturating_add);
     let mut count = entries.len();
     let mut evict = Vec::new();
     for (path, size, _) in candidates {

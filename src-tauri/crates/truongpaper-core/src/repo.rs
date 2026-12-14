@@ -875,9 +875,22 @@ fn pending_favorites_salvaged(conn: &Connection) -> CoreResult<(Vec<String>, boo
     })
 }
 
+/// The canonical spelling of an album slug for STORAGE writes
+/// (`parse_album_slug`: URL/case/padding-normalized), or the verbatim
+/// slug when it does not parse (legacy rows, the empty slug of a
+/// non-album photo) — storage must converge on the canonical form so
+/// exact-match album filters and deck/cache joins stop splitting one
+/// album across spellings (`" Album-X "` / URL spellings / upper case
+/// all store as `album-x`).
+fn canonical_album_slug_for_storage(album_slug: &str) -> String {
+    parse_album_slug(album_slug).unwrap_or_else(|| album_slug.to_string())
+}
+
 /// Inserts a freshly downloaded photo into the unused queue (`last_shown_at = NULL`) and
 /// refreshes all metadata when the id already exists.
 pub fn upsert_cached_photo(conn: &Connection, photo: &NewCachedPhoto) -> CoreResult<()> {
+    // Store the canonical album slug (see `canonical_album_slug_for_storage`).
+    let album_slug = canonical_album_slug_for_storage(&photo.album_slug);
     // One transaction for the row upsert plus the pending-favorite consume below: separate
     // autocommits could lose the favorite if the second write failed after the first landed.
     let tx = conn.unchecked_transaction()?;
@@ -903,7 +916,7 @@ pub fn upsert_cached_photo(conn: &Connection, photo: &NewCachedPhoto) -> CoreRes
         params![
             photo.id,
             photo.rel_path,
-            photo.album_slug,
+            album_slug,
             photo.album_url,
             i32::from(photo.featured),
             i32::from(photo.fallback_used),
@@ -1339,6 +1352,10 @@ pub fn refresh_cached_photo_metadata(
     album_url: &str,
     featured: bool,
 ) -> CoreResult<()> {
+    // Canonicalize at the write (see `canonical_album_slug_for_storage`):
+    // a refresh carrying a URL/upper-case/padded spelling must not
+    // re-split the cached row's album from its canonical form.
+    let album_slug = canonical_album_slug_for_storage(album_slug);
     conn.execute(
         "UPDATE photos_cache SET album_slug = ?1, album_url = ?2, featured = ?3 WHERE id = ?4",
         params![album_slug, album_url, i32::from(featured), photo_id],
@@ -1536,6 +1553,10 @@ fn sync_photo_deck_inner(
     }
 
     for entry in &unique {
+        // Canonical album slug for both writes below (deck row and the
+        // cached-row refresh): an API spelling variant must not split
+        // the deck entry from the cached row's album.
+        let album_slug = canonical_album_slug_for_storage(&entry.album_slug);
         let (width, height) = cached_dims
             .get(&entry.id)
             .map(|&(w, h)| (Some(w), Some(h)))
@@ -1559,7 +1580,7 @@ fn sync_photo_deck_inner(
             params![
                 filter_key,
                 entry.id,
-                entry.album_slug,
+                album_slug,
                 entry.album_url,
                 entry.image_url,
                 width,
@@ -1595,7 +1616,7 @@ fn sync_photo_deck_inner(
             params![
                 sort_order,
                 i32::from(entry.featured),
-                entry.album_slug,
+                album_slug,
                 entry.album_url,
                 orientation,
                 entry.id,

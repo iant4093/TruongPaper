@@ -207,7 +207,36 @@ const NOOP_ACTION = (): void => {};
  *  is individually guarded (a throwing proxy/`Array.isArray` reads as
  *  missing and the scan continues). */
 const firstValidMonitorEntry = (list: readonly unknown[]): unknown => {
-  for (const entry of list) {
+  // Manual next() loop: `for...of` steps the iterator BETWEEN entries,
+  // outside any per-entry guard, so a hostile Symbol.iterator whose step
+  // throws (or whose step/entry getters throw per-read) would escape the
+  // selector into render. Every step is guarded here: a throwing next()
+  // degrades to "no valid entry" instead of aborting the scan caller, and
+  // a throwing step/entry read skips to the next step. The iterator
+  // function and next function are each captured ONCE (single reads), and
+  // the scan is bounded so a never-ending hostile iterator cannot hang.
+  let iteratorFn: unknown;
+  try { iteratorFn = (list as Iterable<unknown>)[Symbol.iterator]; } catch { return undefined; }
+  if (typeof iteratorFn !== 'function') return undefined;
+  let iterator: unknown;
+  try {
+    iterator = (iteratorFn as (this: unknown) => Iterator<unknown>).call(list);
+  } catch { return undefined; }
+  if (!iterator || (typeof iterator !== 'object' && typeof iterator !== 'function')) return undefined;
+  const iteratorObject = iterator as Iterator<unknown>;
+  let nextFn: unknown;
+  try { nextFn = iteratorObject.next; } catch { return undefined; }
+  if (typeof nextFn !== 'function') return undefined;
+  const nextTyped = nextFn as (this: Iterator<unknown>) => IteratorResult<unknown, unknown>;
+  for (let stepCount = 0; stepCount < 10_000; stepCount += 1) {
+    let step: IteratorResult<unknown, unknown>;
+    try { step = nextTyped.call(iteratorObject); } catch { return undefined; }
+    if (!step || (typeof step !== 'object' && typeof step !== 'function')) return undefined;
+    let done: unknown;
+    try { done = step.done; } catch { continue; }
+    if (done) return undefined;
+    let entry: unknown;
+    try { entry = step.value; } catch { continue; }
     try {
       if (entry && typeof entry === 'object' && !Array.isArray(entry)) return entry;
     } catch { /* hostile entry: keep scanning for the first valid one */ }
@@ -224,7 +253,7 @@ const firstValidMonitorEntry = (list: readonly unknown[]): unknown => {
  * disappears, the shell and the current view/draft keep working.
  */
 export class ShellFeedbackErrorBoundary extends React.Component<
-  { children: React.ReactNode; resetKey?: unknown; toasts?: unknown },
+  { children: React.ReactNode; resetKey?: unknown; toasts?: unknown; confirm?: unknown; confirmQueue?: unknown; trust?: unknown },
   { hasError: boolean }
 > {
   state: { hasError: boolean } = { hasError: false };
@@ -258,6 +287,14 @@ export class ShellFeedbackErrorBoundary extends React.Component<
   private lastCatchConfirm: unknown = undefined;
   private lastCatchConfirmQueue: unknown = undefined;
   private lastCatchTrust: unknown = undefined;
+  // Catch-time PROP identities for the confirm/trust slots (the App passes
+  // its guarded confirm/queue/trust selectors as props): the prop reset
+  // path compares against these as well as the store record, so a later
+  // slot change resets even if the store subscription path is unavailable
+  // or suppressed. An absent prop (`undefined`) is never a signal.
+  private lastCatchConfirmProp: unknown = undefined;
+  private lastCatchConfirmQueueProp: unknown = undefined;
+  private lastCatchTrustProp: unknown = undefined;
   private hasCatchRecord = false;
 
   private clearCatchRecord(): void {
@@ -269,6 +306,9 @@ export class ShellFeedbackErrorBoundary extends React.Component<
     this.lastCatchConfirm = undefined;
     this.lastCatchConfirmQueue = undefined;
     this.lastCatchTrust = undefined;
+    this.lastCatchConfirmProp = undefined;
+    this.lastCatchConfirmQueueProp = undefined;
+    this.lastCatchTrustProp = undefined;
   }
 
   /** Guarded single-field store read for the catch record / subscriptions:
@@ -285,6 +325,9 @@ export class ShellFeedbackErrorBoundary extends React.Component<
     this.lastCatchConfirm = this.readStoreField(() => useFeedback.getState()?.confirm);
     this.lastCatchConfirmQueue = this.readStoreField(() => useFeedback.getState()?.confirmQueue);
     this.lastCatchTrust = this.readStoreField(() => useAppStore.getState()?.pendingUntrustedApplication);
+    try { this.lastCatchConfirmProp = this.props.confirm; } catch { this.lastCatchConfirmProp = undefined; }
+    try { this.lastCatchConfirmQueueProp = this.props.confirmQueue; } catch { this.lastCatchConfirmQueueProp = undefined; }
+    try { this.lastCatchTrustProp = this.props.trust; } catch { this.lastCatchTrustProp = undefined; }
     this.hasCatchRecord = true;
     safeConsoleError('A TruongPaper feedback surface failed', error);
   }
@@ -304,9 +347,30 @@ export class ShellFeedbackErrorBoundary extends React.Component<
     if (!this.hasCatchRecord) return;
     let currentResetKey: unknown;
     let currentToasts: unknown;
+    let currentConfirm: unknown;
+    let currentConfirmQueue: unknown;
+    let currentTrust: unknown;
     try { currentResetKey = this.props.resetKey; } catch { currentResetKey = undefined; }
     try { currentToasts = this.props.toasts; } catch { currentToasts = undefined; }
-    if (currentResetKey !== this.lastCatchResetKey || currentToasts !== this.lastCatchToasts) {
+    try { currentConfirm = this.props.confirm; } catch { currentConfirm = undefined; }
+    try { currentConfirmQueue = this.props.confirmQueue; } catch { currentConfirmQueue = undefined; }
+    try { currentTrust = this.props.trust; } catch { currentTrust = undefined; }
+    // Confirm/trust PROP signals (FeedbackHost renders both slots): a
+    // post-catch change to either slot differs from BOTH the catch-time
+    // store identity and the catch-time prop identity. An absent prop
+    // (`undefined`) is never a signal — usages that pass no confirm/trust
+    // props keep relying on the subscription reset alone.
+    const confirmPropFresh = currentConfirm !== undefined
+      && currentConfirm !== this.lastCatchConfirm
+      && currentConfirm !== this.lastCatchConfirmProp;
+    const confirmQueuePropFresh = currentConfirmQueue !== undefined
+      && currentConfirmQueue !== this.lastCatchConfirmQueue
+      && currentConfirmQueue !== this.lastCatchConfirmQueueProp;
+    const trustPropFresh = currentTrust !== undefined
+      && currentTrust !== this.lastCatchTrust
+      && currentTrust !== this.lastCatchTrustProp;
+    if (currentResetKey !== this.lastCatchResetKey || currentToasts !== this.lastCatchToasts
+      || confirmPropFresh || confirmQueuePropFresh || trustPropFresh) {
       // Guarded setState, and the record is cleared ONLY after it succeeds:
       // a throwing setState must neither escape componentDidUpdate nor
       // consume the record (a later signal must still be able to retry
@@ -442,7 +506,12 @@ function useEverTrue(flag: boolean) {
 }
 
 export const App: React.FC = () => {
-  const initAppListeners = useAppStore((s) => s.initAppListeners);
+  const initAppListeners = useAppStore((s) => {
+    try {
+      const value: unknown = s.initAppListeners;
+      return typeof value === 'function' ? value as typeof s.initAppListeners : NOOP_ACTION as typeof s.initAppListeners;
+    } catch { return NOOP_ACTION as typeof s.initAppListeners; }
+  });
   // While Studio sits hidden in the menu bar, drop the open view (and its decoded images)
   // after a short delay. The web view then gives that memory back; reopening rebuilds it.
   const pageVisible = usePageVisible();
@@ -456,6 +525,29 @@ export const App: React.FC = () => {
       const value: unknown = s.toasts;
       return Array.isArray(value) ? value : EMPTY_FEEDBACK_TOASTS;
     } catch { return EMPTY_FEEDBACK_TOASTS; }
+  });
+  // Confirm/trust slot identities for the FeedbackHost boundary's reset:
+  // guarded single reads (a throwing getter degrades to the stable
+  // null/empty sentinels, never a fresh identity per render), so a genuine
+  // slot change after a catch is a prop reset signal even if the
+  // boundary's store subscription is unavailable.
+  const feedbackConfirm = useFeedback((s) => {
+    try {
+      const value: unknown = s.confirm;
+      return value ?? null;
+    } catch { return null; }
+  });
+  const feedbackConfirmQueue = useFeedback((s) => {
+    try {
+      const value: unknown = s.confirmQueue;
+      return Array.isArray(value) ? value : EMPTY_FEEDBACK_TOASTS;
+    } catch { return EMPTY_FEEDBACK_TOASTS; }
+  });
+  const feedbackTrust = useAppStore((s) => {
+    try {
+      const value: unknown = s.pendingUntrustedApplication;
+      return value ?? null;
+    } catch { return null; }
   });
   // Epoch seeded from the CURRENT visibility: mounting already-visible
   // must not mint a spurious "show" on the first effect pass (that post-
@@ -482,7 +574,12 @@ export const App: React.FC = () => {
     };
   }, []);
   const [dormant, setDormant] = useState(false);
-  const refreshLive = useAppStore((s) => s.refreshLive);
+  const refreshLive = useAppStore((s) => {
+    try {
+      const value: unknown = s.refreshLive;
+      return typeof value === 'function' ? value as typeof s.refreshLive : NOOP_ACTION as typeof s.refreshLive;
+    } catch { return NOOP_ACTION as typeof s.refreshLive; }
+  });
   // Displays can change while Studio sits hidden: reload them when it is shown or focused.
   useEffect(() => {
     if (!pageVisible) return;
@@ -886,10 +983,22 @@ export const App: React.FC = () => {
       let kind: unknown;
       try { kind = (source as { kind?: unknown }).kind; } catch { return false; }
       if (kind === 'playlist') {
-        try { return s.selectedPlaylistId === (source as { playlistId?: unknown }).playlistId; } catch { return false; }
+        // Non-string id guards: a missing/foreign source id (or a foreign
+        // non-string selection) must never read as "current" by matching
+        // undefined/null/number against itself — only a non-empty string
+        // id captured once and equal to the captured selection counts.
+        try {
+          const sourceId: unknown = (source as { playlistId?: unknown }).playlistId;
+          const selectedId: unknown = s.selectedPlaylistId;
+          return typeof sourceId === 'string' && sourceId.length > 0 && selectedId === sourceId;
+        } catch { return false; }
       }
       if (kind === 'workshop') {
-        try { return s.selectedWallpaperId === (source as { wallpaperId?: unknown }).wallpaperId; } catch { return false; }
+        try {
+          const sourceId: unknown = (source as { wallpaperId?: unknown }).wallpaperId;
+          const selectedId: unknown = s.selectedWallpaperId;
+          return typeof sourceId === 'string' && sourceId.length > 0 && selectedId === sourceId;
+        } catch { return false; }
       }
       // 'none' shows the system wallpaper: neither the photo source nor any selection is current.
       if (kind === 'photo_api') {
@@ -1038,7 +1147,18 @@ export const App: React.FC = () => {
   // broken, whose boundary fallback keeps the Reload affordance on screen.
   const reportedModalErrorsRef = useRef<ReadonlySet<string>>(new Set());
   const clearModalErrorEpisode = useCallback((kind: 'steam' | 'preview') => {
-    reportedModalErrorsRef.current = new Set([...reportedModalErrorsRef.current].filter((k) => !k.startsWith(`${kind}:`)));
+    // Guarded ref: a throwing ref read, a non-iterable/foreign current set,
+    // a hostile iterator step, or a non-string entry must degrade to a
+    // fresh empty episode set instead of escaping the success callback.
+    try {
+      const current: unknown = reportedModalErrorsRef.current;
+      const kept = [...(current as Iterable<unknown>)].filter(
+        (k): k is string => typeof k === 'string' && !k.startsWith(`${kind}:`),
+      );
+      reportedModalErrorsRef.current = new Set(kept);
+    } catch {
+      try { reportedModalErrorsRef.current = new Set(); } catch { /* ref write guarded */ }
+    }
   }, []);
   const clearSteamModalErrorEpisode = useCallback(() => clearModalErrorEpisode('steam'), [clearModalErrorEpisode]);
   const clearPreviewModalErrorEpisode = useCallback(() => clearModalErrorEpisode('preview'), [clearModalErrorEpisode]);
@@ -1119,15 +1239,27 @@ export const App: React.FC = () => {
       } else if (kind === 'workshop') {
         capturedWallpaperId = source.wallpaperId;
         const wallpapers: unknown = s.wallpapers;
-        inspectable = (Array.isArray(wallpapers) ? wallpapers : []).some((w) => {
-          try { return w?.wallpaperId === capturedWallpaperId; } catch { return false; }
-        });
+        // String-id guard: a non-string/empty captured id is never
+        // inspectable, even if a foreign entry carries that same
+        // non-string id — the drawer must not latch open (below) for an
+        // id the guarded select could never select.
+        inspectable = typeof capturedWallpaperId === 'string' && capturedWallpaperId.length > 0
+          && (Array.isArray(wallpapers) ? wallpapers : []).some((w) => {
+            try {
+              const entryId: unknown = w?.wallpaperId;
+              return typeof entryId === 'string' && entryId === capturedWallpaperId;
+            } catch { return false; }
+          });
       } else if (kind === 'playlist') {
         capturedPlaylistId = source.playlistId;
         const playlists: unknown = s.playlists;
-        inspectable = (Array.isArray(playlists) ? playlists : []).some((p) => {
-          try { return p?.playlistId === capturedPlaylistId; } catch { return false; }
-        });
+        inspectable = typeof capturedPlaylistId === 'string' && capturedPlaylistId.length > 0
+          && (Array.isArray(playlists) ? playlists : []).some((p) => {
+            try {
+              const entryId: unknown = p?.playlistId;
+              return typeof entryId === 'string' && entryId === capturedPlaylistId;
+            } catch { return false; }
+          });
       }
     } catch { inspectable = false; }
     if (!inspectable) { setDetailsOpen(false); return; }
@@ -1483,7 +1615,8 @@ export const App: React.FC = () => {
           {previewOpen && <><WorkshopPreviewModal onExitComplete={handlePreviewExitComplete} /><ModalLoadSuccess onSuccess={clearPreviewModalErrorEpisode} /></>}
         </Suspense>
       </ModalErrorBoundary>
-      <ShellFeedbackErrorBoundary resetKey={feedbackShowEpoch} toasts={feedbackToasts}>
+      <ShellFeedbackErrorBoundary resetKey={feedbackShowEpoch} toasts={feedbackToasts}
+        confirm={feedbackConfirm} confirmQueue={feedbackConfirmQueue} trust={feedbackTrust}>
         <FeedbackHost floatingToasts={false} />
       </ShellFeedbackErrorBoundary>
       <ContextMenu onOpenSettings={openSettings} />

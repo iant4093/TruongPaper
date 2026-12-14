@@ -582,6 +582,12 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
   const playlistsBusyState = usePlaylistsBusy();
   const playlistsBusyAny = playlistsBusyState.savingDraft || playlistsBusyState.importingPlaylists || playlistsBusyState.deletingPlaylist;
   const summary = busyState.backupSummary;
+  // Count fields render through `plural()`, which stringifies its number
+  // verbatim: a non-finite/non-number count (NaN/Infinity/string/object
+  // from a malformed import result, or a registry entry seeded directly)
+  // must read as 0, never "NaN playlists" (or a throwing toString).
+  const safeSummaryCount = (value: unknown): number =>
+    typeof value === 'number' && Number.isFinite(value) ? value : 0;
   // Validate before storing: a malformed import result (non-array
   // missingWorkshopIds/refreshFailures, hostile entries/getters) must
   // never enter the shared registry, where every later render would
@@ -597,6 +603,11 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
           : [];
       const sanitized = {
         ...next,
+        // Count fields validated finite: a malformed count must never
+        // enter the shared registry (every later render pluralizes it).
+        playlists: safeSummaryCount((next as { playlists?: unknown }).playlists),
+        favorites: safeSummaryCount((next as { favorites?: unknown }).favorites),
+        wallpapers: safeSummaryCount((next as { wallpapers?: unknown }).wallpapers),
         missingWorkshopIds: safeStringList((next as { missingWorkshopIds?: unknown }).missingWorkshopIds),
         refreshFailures: safeStringList((next as { refreshFailures?: unknown }).refreshFailures),
       } as BackupImportSummary;
@@ -712,6 +723,27 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
         : [];
     } catch { return []; }
   })();
+
+  // Download-missing button unmount successor: the button unmounts when
+  // the missing list empties EXTERNALLY too (a wallpaper downloaded or
+  // restored by another surface becomes present, so the derived list hits
+  // 0 with no `downloadingMissing` batch ever running) — the settle effect
+  // for OUR batch above never fires on that path, and a focused button's
+  // unmount would strand focus on <body>. When the list transitions
+  // non-empty -> empty while the 'missing' focus record stands, hand
+  // focus to the settings heading successor (the batch settle above may
+  // consume the same record first when both land together; it runs
+  // first by declaration order).
+  const prevMissingCountRef = useRef(missingWorkshopIds.length);
+  useEffect(() => {
+    const prevCount = prevMissingCountRef.current;
+    prevMissingCountRef.current = missingWorkshopIds.length;
+    if (prevCount === 0 || missingWorkshopIds.length > 0) return;
+    if (backupFocusKindRef.current !== 'missing') return;
+    backupFocusKindRef.current = null;
+    if (document.activeElement !== document.body) return;
+    focusSettingsHeading();
+  }, [missingWorkshopIds.length]);
 
   const doExport = async () => {
     // Synchronous re-entry recheck against the live registry (like
@@ -854,7 +886,7 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
         </div>
         {summary && (
           <div className="backup-summary" role="status">
-            <div>Restored {summary.settings ? 'settings, ' : ''}{plural(summary.playlists, 'playlist')}, {plural(summary.favorites, 'favorite')} and {plural(summary.wallpapers, 'wallpaper')}.</div>
+            <div>Restored {summary.settings ? 'settings, ' : ''}{plural(safeSummaryCount(summary.playlists), 'playlist')}, {plural(safeSummaryCount(summary.favorites), 'favorite')} and {plural(safeSummaryCount(summary.wallpapers), 'wallpaper')}.</div>
             {!summary.settings && <div>Settings were not restored from this backup.</div>}
             {(summary as BackupImportSummary & { hotkeysSkipped?: boolean }).hotkeysSkipped && <div>Keyboard shortcuts could not be registered and were skipped.</div>}
             {(summary as BackupImportSummary & { autostartSkipped?: boolean }).autostartSkipped && <div>Launch at login could not be registered and was skipped.</div>}
@@ -913,7 +945,15 @@ export const SettingsView: React.FC = () => {
       return Promise.resolve();
     }
     bumpSavingCount(1);
-    return store(partial)
+    // Promise-normalize the store call (synchronous call preserved): a
+    // synchronous throw (a throwing/missing store action) must land in
+    // the error toast below with the saving count decremented in the
+    // finally — otherwise it escapes the click AFTER the bump, stranding
+    // savingCount > 0 and every settings control disabled forever.
+    let savePromise: Promise<void>;
+    try { savePromise = Promise.resolve(store(partial)); }
+    catch (err) { savePromise = Promise.reject(err); }
+    return savePromise
       .then(() => toast.success('Saved'), (err) => toast.error(err, 'Could not save'))
       .finally(() => bumpSavingCount(-1));
   };

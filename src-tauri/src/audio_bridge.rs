@@ -239,8 +239,15 @@ fn set_demand_gated(demand: Option<f32>, expected_seq: Option<u64>) {
                     let demand = *DEMAND.lock();
                     if demand.seq == seq && demand.wanted {
                         bridge.gain.store(gain, Ordering::Relaxed);
-                        bridge.all_paused.store(false, Ordering::Relaxed);
-                        bridge._worker.resume();
+                        // Wake the worker only on an actual
+                        // pause->live transition: `resume()` unparks
+                        // the analyzer thread, and the fast path runs
+                        // on every demand claim — unparking an already
+                        // live worker is a spurious wakeup per claim.
+                        let was_paused = bridge.all_paused.swap(false, Ordering::Relaxed);
+                        if was_paused {
+                            bridge._worker.resume();
+                        }
                     }
                 })
             };
@@ -260,8 +267,11 @@ fn set_demand_gated(demand: Option<f32>, expected_seq: Option<u64>) {
                         let demand = *DEMAND.lock();
                         if demand.wanted {
                             adopted = true;
-                            winner.all_paused.store(false, Ordering::Relaxed);
-                            winner._worker.resume();
+                            // Resume only on a pause->live transition
+                            // (see the fast path above).
+                            if winner.all_paused.swap(false, Ordering::Relaxed) {
+                                winner._worker.resume();
+                            }
                             // Newest claim only: a superseded adoption must not clobber the
                             // gain the newest claim applied (or will apply at publish).
                             if demand.seq == seq {
@@ -297,8 +307,11 @@ fn set_demand_gated(demand: Option<f32>, expected_seq: Option<u64>) {
                     Some(bridge)
                 } else if let Some(winner) = current.as_ref() {
                     if demand.wanted {
-                        winner.all_paused.store(false, Ordering::Relaxed);
-                        winner._worker.resume();
+                        // Resume only on a pause->live transition
+                        // (see the fast path above).
+                        if winner.all_paused.swap(false, Ordering::Relaxed) {
+                            winner._worker.resume();
+                        }
                         // Only the newest claim stores its gain (see the fast path).
                         if demand.seq == seq {
                             winner.gain.store(gain, Ordering::Relaxed);

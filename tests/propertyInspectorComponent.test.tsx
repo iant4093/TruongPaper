@@ -24,6 +24,7 @@ import {
 } from '../src/components/PropertyInspector';
 import { DetailsDrawer } from '../src/components/DetailsDrawer';
 import { useAppStore } from '../src/store/useAppStore';
+import { useFeedback } from '../src/store/feedback';
 import type { ProjectJsonSchema, UniversalAdjustments } from '../src/types/ipc';
 
 const adjustments: UniversalAdjustments = {
@@ -65,7 +66,7 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-function renderInspector(values: Record<string, string | number | boolean>, usedProject: ProjectJsonSchema = project, installDir?: string, active = true, onWriteError?: (error: unknown) => void) {
+function renderInspector(values: Record<string, string | number | boolean>, usedProject: ProjectJsonSchema = project, installDir?: string, active = true, onWriteError?: (error: unknown) => void, onDialogError?: (error: unknown) => void) {
   const onPropertyChange = vi.fn();
   const onAdjustmentChange = vi.fn();
   const element = (activeProp: boolean) => (
@@ -78,6 +79,7 @@ function renderInspector(values: Record<string, string | number | boolean>, used
       onPropertyChange={onPropertyChange}
       onAdjustmentChange={onAdjustmentChange}
       onWriteError={onWriteError}
+      onDialogError={onDialogError}
       active={activeProp}
     />
   );
@@ -2078,6 +2080,119 @@ describe('round-46 #95 markdown-link shell-opener routing', () => {
       expect(windowOpenSpy).toHaveBeenCalledWith('https://example.com/page', '_blank', 'noopener,noreferrer');
     } finally {
       windowOpenSpy.mockRestore();
+    }
+  });
+});
+
+describe('round-47 #95 PropertyInspector file-picker dialog routing (cancel/array/non-string/reject)', () => {
+  const chooseLogo = async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Choose file for Logo' }));
+    await act(async () => {});
+    await act(async () => {});
+  };
+  const propertyWrites = () => invokeMock.mock.calls.filter(([cmd]) => cmd === 'monitor_update_property');
+
+  it('CANCEL (open resolves null): no change, no write, no dialog/write error callbacks, no toast', async () => {
+    dialogOpenMock.mockResolvedValue(null as never);
+    const onWriteError = vi.fn();
+    const onDialogError = vi.fn();
+    useFeedback.setState({ toasts: [] });
+    const { onPropertyChange, unmount } = renderInspector({}, project, undefined, true, onWriteError, onDialogError);
+    try {
+      await chooseLogo();
+      expect(dialogOpenMock).toHaveBeenCalledTimes(1);
+      expect(onPropertyChange).not.toHaveBeenCalled();
+      expect(propertyWrites()).toEqual([]);
+      expect(onWriteError).not.toHaveBeenCalled();
+      expect(onDialogError).not.toHaveBeenCalled();
+      expect(useFeedback.getState().toasts).toEqual([]);
+    } finally { unmount(); }
+  });
+
+  it('ARRAY result (hostile multiple:true-shaped return): ignored entirely — no change/write/error/toast (only a bare string lands)', async () => {
+    dialogOpenMock.mockResolvedValue(['/Users/ian/Pictures/logo.png'] as never);
+    const onWriteError = vi.fn();
+    const onDialogError = vi.fn();
+    useFeedback.setState({ toasts: [] });
+    const { onPropertyChange, unmount } = renderInspector({}, project, undefined, true, onWriteError, onDialogError);
+    try {
+      await chooseLogo();
+      expect(onPropertyChange).not.toHaveBeenCalled();
+      expect(propertyWrites()).toEqual([]);
+      expect(onWriteError).not.toHaveBeenCalled();
+      expect(onDialogError).not.toHaveBeenCalled();
+      expect(useFeedback.getState().toasts).toEqual([]);
+    } finally { unmount(); }
+  });
+
+  it('NON-STRING result (42): ignored entirely — no change/write/error/toast', async () => {
+    dialogOpenMock.mockResolvedValue(42 as never);
+    const onWriteError = vi.fn();
+    const onDialogError = vi.fn();
+    useFeedback.setState({ toasts: [] });
+    const { onPropertyChange, unmount } = renderInspector({}, project, undefined, true, onWriteError, onDialogError);
+    try {
+      await chooseLogo();
+      expect(onPropertyChange).not.toHaveBeenCalled();
+      expect(propertyWrites()).toEqual([]);
+      expect(onWriteError).not.toHaveBeenCalled();
+      expect(onDialogError).not.toHaveBeenCalled();
+      expect(useFeedback.getState().toasts).toEqual([]);
+    } finally { unmount(); }
+  });
+
+  it('REJECT routing: open rejects → onDialogError callback (NOT onWriteError, no toast, no recovery write); without a callback → "Could not open file picker" toast; sync-throw routes the same', async () => {
+    const pickerError = new Error('picker exploded47');
+    // With callback: dialog channel only.
+    {
+      dialogOpenMock.mockRejectedValueOnce(pickerError);
+      const onWriteError = vi.fn();
+      const onDialogError = vi.fn();
+      useFeedback.setState({ toasts: [] });
+      const { onPropertyChange, unmount } = renderInspector({}, project, undefined, true, onWriteError, onDialogError);
+      try {
+        await chooseLogo();
+        expect(onDialogError).toHaveBeenCalledWith(pickerError);
+        expect(onWriteError).not.toHaveBeenCalled();
+        expect(onPropertyChange).not.toHaveBeenCalled();
+        expect(propertyWrites()).toEqual([]);
+        expect(useFeedback.getState().toasts).toEqual([]); // callback present: no toast
+      } finally { unmount(); }
+    }
+    // Without callback: toast on the dialog channel, still never onWriteError.
+    {
+      dialogOpenMock.mockRejectedValueOnce(pickerError);
+      const onWriteError = vi.fn();
+      useFeedback.setState({ toasts: [] });
+      const { onPropertyChange, unmount } = renderInspector({}, project, undefined, true, onWriteError);
+      try {
+        await chooseLogo();
+        await vi.waitFor(() => expect(useFeedback.getState().toasts).toEqual(
+          expect.arrayContaining([expect.objectContaining({ tone: 'error' })]),
+        ));
+        const toast = useFeedback.getState().toasts.at(-1)!;
+        expect(toast.message).toContain('Could not open file picker');
+        expect(toast.message).toContain('picker exploded47');
+        expect(onWriteError).not.toHaveBeenCalled();
+        expect(onPropertyChange).not.toHaveBeenCalled();
+        expect(propertyWrites()).toEqual([]);
+      } finally { unmount(); }
+    }
+    // Sync-throwing open(): same dialog-channel routing.
+    {
+      dialogOpenMock.mockImplementationOnce(() => { throw pickerError; });
+      const onWriteError = vi.fn();
+      const onDialogError = vi.fn();
+      useFeedback.setState({ toasts: [] });
+      const { onPropertyChange, unmount } = renderInspector({}, project, undefined, true, onWriteError, onDialogError);
+      try {
+        await chooseLogo();
+        expect(onDialogError).toHaveBeenCalledWith(pickerError);
+        expect(onWriteError).not.toHaveBeenCalled();
+        expect(onPropertyChange).not.toHaveBeenCalled();
+        expect(propertyWrites()).toEqual([]);
+        expect(useFeedback.getState().toasts).toEqual([]);
+      } finally { unmount(); }
     }
   });
 });

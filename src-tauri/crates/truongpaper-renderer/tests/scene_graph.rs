@@ -1056,6 +1056,41 @@ fn relative_animation_offsets_the_bound_base_value() {
 }
 
 #[test]
+fn apply_user_properties_resamples_animations_at_last_seconds() {
+    let t = TempDir::new("sg-anim-resample");
+    write_image_assets(&t);
+    let mut g = load(
+        &t,
+        r#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } }, "objects": [
+            { "name": "Mover", "image": "models/img.json",
+              "origin": { "value": "0 0 0", "animation": {
+                "c0": [ { "frame": 0, "value": 0 }, { "frame": 10, "value": 100 } ],
+                "c1": [ { "frame": 0, "value": 50 }, { "frame": 10, "value": 50 } ],
+                "options": { "fps": 10, "length": 10, "mode": "loop" } } } }
+        ] }"#,
+        None,
+    );
+    let li = g.find_layer("Mover").unwrap();
+    g.step_animations(0.5);
+    let o = g.layers[li].transform.origin;
+    assert!(
+        (o.x - 50.0).abs() < 1e-3 && (o.y - 50.0).abs() < 1e-3,
+        "{o:?}"
+    );
+    // Applying user properties re-resolves the authored origin
+    // (0,0), overwriting the animation sample; the re-sample at the
+    // last stepped time (0.5s) must restore the animated pose
+    // immediately, with no further `step_animations` call.
+    g.apply_user_properties(r#"{ "anything": 1 }"#)
+        .expect("props apply");
+    let o = g.layers[li].transform.origin;
+    assert!(
+        (o.x - 50.0).abs() < 1e-3 && (o.y - 50.0).abs() < 1e-3,
+        "origin {o:?} after props"
+    );
+}
+
+#[test]
 fn downstream_cycle_roots_only_the_entry_member() {
     // Child -> DownA <-> DownB: the walk from Child enters the cycle at
     // DownA. Only DownA is rooted; DownB keeps DownA as its parent and

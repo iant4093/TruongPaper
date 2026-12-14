@@ -5655,10 +5655,19 @@ mod tests {
     fn live_renderer_flag_round_trips() {
         let host = WallpaperHost::new();
         assert!(!host.live_renderer_attached());
+        // An actual flip bumps the epoch (the webview bridge's stale
+        // removal keys on it); a redundant store of the same value —
+        // issued routinely by the per-rebuild caller — must not.
+        let before = host.epoch();
         host.set_live_renderer_attached(true);
         assert!(host.live_renderer_attached());
+        assert!(host.epoch() > before, "attach flip bumps the epoch");
+        let attached_epoch = host.epoch();
+        host.set_live_renderer_attached(true);
+        assert_eq!(host.epoch(), attached_epoch, "redundant store is no flip");
         host.set_live_renderer_attached(false);
         assert!(!host.live_renderer_attached());
+        assert!(host.epoch() > attached_epoch, "detach flip bumps the epoch");
     }
 
     #[test]

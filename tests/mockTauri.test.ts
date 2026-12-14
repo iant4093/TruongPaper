@@ -4943,3 +4943,235 @@ describe('round-45 #91 padded NEL-resolve / FEFF-no-resolve — findWallpaper ca
     expect(backend.handle('monitors_list')).toEqual(before);
   });
 });
+
+describe('round-47 #91 changed-emit clone — fallback/empty/forced-next/delete sites + fresh-draw sites', () => {
+  const changedPayloads = (events: Array<[string, unknown]>) =>
+    events.filter(([e]) => e === 'wallpaper://changed').map(([, p]) => p as {
+      monitorId: string; source: Record<string, unknown>;
+      currentItem: (Record<string, unknown>) | null;
+    });
+  const statusOf = (backend: ReturnType<typeof createMockBackend>) =>
+    backend.handle('photo_get_status') as {
+      currentPhotoByMonitor: Record<string, Record<string, unknown> | null>;
+      favoritePhotos: Array<Record<string, unknown>>;
+      unusedQueue: Array<Record<string, unknown>>;
+    };
+  const currentOf = (backend: ReturnType<typeof createMockBackend>, monitorId = 'DISPLAY-1') =>
+    statusOf(backend).currentPhotoByMonitor[monitorId];
+  // No-drawable recipe (R46 blacklist leg): albums filter with no enabled
+  // album + no favorites — refill/rotate cannot draw any photo.
+  const makeNoDrawable = (backend: ReturnType<typeof createMockBackend>) => {
+    for (const album of backend.handle('photo_list_albums') as Array<{ albumSlug: string; isEnabled: boolean }>) {
+      if (album.isEnabled) backend.handle('photo_toggle_album', { albumSlug: album.albumSlug, enabled: false });
+    }
+    for (const fav of [...statusOf(backend).favoritePhotos]) {
+      backend.handle('photo_set_favorite', { photoId: fav.id as string, favorite: false });
+    }
+    backend.handle('photo_set_filter', { mode: 'albums', featuredOnly: false });
+  };
+  // Rotate DISPLAY-1 until its current photo is PORTRAIT (mismatched with
+  // the landscape display under the default skipMismatchedOrientation):
+  // skipping must be OFF for a portrait to draw at all, then restored ON
+  // so the mismatch is live for the fallback under test.
+  const rotateToPortrait = (backend: ReturnType<typeof createMockBackend>): { id: string; width: number; height: number } => {
+    backend.handle('settings_update', { settings: { skipMismatchedOrientation: false } });
+    try {
+      for (let i = 0; i < 12; i += 1) {
+        const cur = currentOf(backend) as { id: string; width: number; height: number } | null;
+        if (cur && cur.height > cur.width) return cur;
+        backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' });
+      }
+      throw new Error('no portrait drawn within 12 rotations');
+    } finally {
+      backend.handle('settings_update', { settings: { skipMismatchedOrientation: true } });
+    }
+  };
+  const assertCloneIsolated = (
+    backend: ReturnType<typeof createMockBackend>,
+    payload: ReturnType<typeof changedPayloads>[number],
+    extraSnapshots: Array<() => unknown> = [],
+  ) => {
+    const statusSnapshot = structuredClone(statusOf(backend));
+    const monSnapshot = structuredClone(backend.handle('monitors_list'));
+    const extraBefore = extraSnapshots.map((fn) => structuredClone(fn()));
+    if (payload.currentItem) {
+      payload.currentItem.id = 'MUTATED-47-ID';
+      payload.currentItem.albumSlug = 'mutated-album-47';
+      payload.currentItem.filePath = '/mutated/path47.jpg';
+    }
+    payload.source.kind = 'MUTATED-KIND47';
+    expect(statusOf(backend)).toEqual(statusSnapshot);
+    expect(backend.handle('monitors_list')).toEqual(monSnapshot);
+    extraSnapshots.forEach((fn, i) => expect(fn()).toEqual(extraBefore[i]));
+  };
+
+  it('rotate fresh-draw emit (1672): mutating the drawn payload poisons neither status nor monitors', () => {
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+    const beforeId = currentOf(backend)!.id;
+    const before = events.length;
+    backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' });
+    const payload = changedPayloads(events.slice(before)).at(-1)!;
+    expect(payload.currentItem?.id).not.toBe(beforeId); // fresh draw, not reuse
+    expect(payload.currentItem?.id).toBe(currentOf(backend)!.id);
+    const drawnId = currentOf(backend)!.id;
+    assertCloneIsolated(backend, payload);
+    expect(currentOf(backend)!.id).toBe(drawnId);
+    expect(drawnId).not.toBe('MUTATED-47-ID');
+  });
+
+  it('playlist-photo ADVANCE fresh draw (rotate via showPlaylistItem): mutating payload poisons neither status nor the stored playlist', () => {
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+    backend.handle('playlist_save', {
+      playlist: { playlistId: 'chg47-photo-pl', name: 'Chg47 Photo', mode: 'photos_only', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }, { kind: 'photo_api_draw' }] },
+    });
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'playlist', playlistId: 'chg47-photo-pl' } });
+    const appliedId = currentOf(backend)!.id;
+    const before = events.length;
+    backend.handle('playback_next', { monitorId: 'DISPLAY-1' }); // advance: fresh draw
+    const payload = changedPayloads(events.slice(before)).at(-1)!;
+    expect(payload.source).toEqual({ kind: 'playlist', playlistId: 'chg47-photo-pl' });
+    expect(payload.currentItem?.id).not.toBe(appliedId);
+    expect(payload.currentItem?.id).toBe(currentOf(backend)!.id);
+    assertCloneIsolated(backend, payload, [() => backend.handle('playlist_list')]);
+  });
+
+  it('blacklist drawable-replacement emit (rotate in blacklist_and_skip): mutating payload does not resurrect/mutate the replacement in status', () => {
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+    const onScreenId = currentOf(backend)!.id as string;
+    const before = events.length;
+    backend.handle('photo_blacklist_and_skip', { photoId: onScreenId });
+    const payload = changedPayloads(events.slice(before)).at(-1)!;
+    expect(payload.currentItem).not.toBeNull();
+    expect(payload.currentItem!.id).not.toBe(onScreenId); // a replacement was drawn
+    expect(payload.currentItem!.id).toBe(currentOf(backend)!.id);
+    assertCloneIsolated(backend, payload);
+  });
+
+  it('drawPhotoForMonitor FALLBACK emit (playlist re-apply, mismatched current + no drawable): mutating payload poisons neither status, monitors, nor playlist', () => {
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+    const portrait = rotateToPortrait(backend);
+    backend.handle('playlist_save', {
+      playlist: { playlistId: 'chg47-fb-pl', name: 'Chg47 Fallback', mode: 'photos_only', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] },
+    });
+    makeNoDrawable(backend);
+    const before = events.length;
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'playlist', playlistId: 'chg47-fb-pl' } });
+    const payload = changedPayloads(events.slice(before)).at(-1)!;
+    expect(payload).toBeTruthy();
+    // Fallback re-shows the mismatched current photo (any orientation).
+    expect(payload.currentItem?.id).toBe(portrait.id);
+    expect(payload.source).toEqual({ kind: 'playlist', playlistId: 'chg47-fb-pl' });
+    assertCloneIsolated(backend, payload, [() => backend.handle('playlist_list')]);
+  });
+
+  it('drawPhotoForMonitor EMPTY emit (playlist re-apply, no current + no drawable): null-current payload source mutation poisons neither monitors nor playlist', () => {
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+    backend.handle('playlist_save', {
+      playlist: { playlistId: 'chg47-empty-pl', name: 'Chg47 Empty', mode: 'photos_only', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] },
+    });
+    // Clear DISPLAY-1's current photo (none apply), then make drawing impossible.
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'none' } });
+    expect(currentOf(backend)).toBeNull();
+    makeNoDrawable(backend);
+    const before = events.length;
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'playlist', playlistId: 'chg47-empty-pl' } });
+    const payload = changedPayloads(events.slice(before)).at(-1)!;
+    expect(payload).toBeTruthy();
+    expect(payload.currentItem).toBeNull(); // empty Photo{None} change
+    expect(payload.source).toEqual({ kind: 'playlist', playlistId: 'chg47-empty-pl' });
+    assertCloneIsolated(backend, payload, [() => backend.handle('playlist_list')]);
+  });
+
+  it('photo_api FALLBACK emit (apply, mismatched current + no drawable): mutating payload poisons neither status nor monitors', () => {
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+    const portrait = rotateToPortrait(backend);
+    makeNoDrawable(backend);
+    const before = events.length;
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'photo_api' } });
+    const payload = changedPayloads(events.slice(before)).at(-1)!;
+    expect(payload).toBeTruthy();
+    expect(payload.currentItem?.id).toBe(portrait.id); // current_any fallback re-show
+    expect(payload.source).toEqual({ kind: 'photo_api' });
+    assertCloneIsolated(backend, payload);
+  });
+
+  it('photo_api EMPTY emit (apply, no current + no drawable + no previous runtime): null-current payload source mutation poisons neither monitors nor status', () => {
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'none' } });
+    expect(currentOf(backend)).toBeNull();
+    makeNoDrawable(backend);
+    const before = events.length;
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'photo_api' } });
+    const payload = changedPayloads(events.slice(before)).at(-1)!;
+    expect(payload).toBeTruthy();
+    expect(payload.currentItem).toBeNull();
+    expect(payload.source).toEqual({ kind: 'photo_api' });
+    assertCloneIsolated(backend, payload);
+  });
+
+  it('playlist FORCED-NEXT fallback emit (advance draw fails, previous photo stands): mutating payload poisons neither status, monitors, nor playlist', () => {
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+    backend.handle('playlist_save', {
+      playlist: { playlistId: 'chg47-next-pl', name: 'Chg47 Next', mode: 'photos_only', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }, { kind: 'photo_api_draw' }] },
+    });
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'playlist', playlistId: 'chg47-next-pl' } });
+    const shownId = currentOf(backend)!.id as string;
+    makeNoDrawable(backend);
+    const before = events.length;
+    // Forced Next never throws: the advance's draw fails silently and the
+    // fallback emits the previous photo.
+    expect(() => backend.handle('playback_next', { monitorId: 'DISPLAY-1' })).not.toThrow();
+    const payload = changedPayloads(events.slice(before)).at(-1)!;
+    expect(payload).toBeTruthy();
+    expect(payload.currentItem?.id).toBe(shownId);
+    expect(payload.source).toEqual({ kind: 'playlist', playlistId: 'chg47-next-pl' });
+    assertCloneIsolated(backend, payload, [() => backend.handle('playlist_list')]);
+  });
+
+  it('playlist_delete fallback emit (delete refresh draw fails over mismatched current): mutating payload poisons neither status nor monitors (playlist gone)', () => {
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+    backend.handle('playlist_save', {
+      playlist: { playlistId: 'chg47-del-pl', name: 'Chg47 Delete', mode: 'photos_only', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] },
+    });
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'playlist', playlistId: 'chg47-del-pl' } });
+    const portrait = rotateToPortrait(backend); // mismatched current under the playlist source
+    makeNoDrawable(backend);
+    const before = events.length;
+    backend.handle('playlist_delete', { playlistId: 'chg47-del-pl' });
+    const payload = changedPayloads(events.slice(before)).at(-1)!;
+    expect(payload).toBeTruthy();
+    expect(payload.currentItem?.id).toBe(portrait.id);
+    expect(payload.source).toEqual({ kind: 'photo_api' }); // delete refresh falls back to Photos
+    expect((backend.handle('playlist_list') as Array<{ playlistId: string }>).some((p) => p.playlistId === 'chg47-del-pl')).toBe(false);
+    assertCloneIsolated(backend, payload);
+  });
+
+  it('steam_sync_local_folders + tray_is_reopenable return pins (post-mutation): sync equals the mutated library clone; tray is strict true', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const imported = backend.handle('library_import_local', { path: '/Users/me/Videos/sync47.mp4' }) as unknown as Record<string, unknown> | null;
+    const synced = backend.handle('steam_sync_local_folders') as Array<Record<string, unknown>>;
+    const listed = backend.handle('library_list_wallpapers') as Array<Record<string, unknown>>;
+    expect(synced).toEqual(listed);
+    expect(synced.length).toBe(listed.length);
+    if (imported && typeof imported.wallpaperId === 'string') {
+      expect(synced.some((w) => w.wallpaperId === imported.wallpaperId)).toBe(true);
+    }
+    const snapshot = structuredClone(listed);
+    (synced[0] as { title?: unknown }).title = 'MUTATED-SYNC47-TITLE';
+    expect(backend.handle('library_list_wallpapers')).toEqual(snapshot);
+    expect(backend.handle('steam_sync_local_folders')).toEqual(snapshot);
+    // Strict boolean identity survives unrelated backend mutations.
+    backend.handle('playlist_delete', { playlistId: 'demo-playlist-1' });
+    expect(backend.handle('tray_is_reopenable')).toBe(true);
+    expect(backend.handle('tray_is_reopenable', {})).toBe(true);
+  });
+});

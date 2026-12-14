@@ -1859,11 +1859,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         let mut in_comment = false;
         let mut in_bogus_comment = false;
         // DOCTYPE declarations are not bogus comments to the first `>`:
-        // quoted identifiers (single or double quotes) may contain `>`
-        // as data. While in a doctype, track the open quote (if any) so
-        // a `>` inside a quoted identifier does not end the declaration
-        // early (which would expose a spelled-out script tag inside the
-        // identifier as real markup).
+        // a PUBLIC/SYSTEM keyword is matched first, and only then do
+        // quotes open quoted identifiers. Inside such an identifier a
+        // `>` is NOT data: the WHATWG public/system identifier states
+        // abruptly emit the DOCTYPE token at `>` (abrupt-doctype-*
+        // -public/system-identifier errors), so the declaration ends
+        // there and following markup is tokenised normally. (The
+        // earlier "quoted `>` is data" reading let a quote opened in
+        // an identifier span — and swallow — a real following tag.)
         let mut bogus_is_doctype = false;
         // A `<?…` construct ends at the first `>` like every other bogus
         // comment: the bogus-comment state ends there, and the processing-
@@ -1983,11 +1986,20 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // keyword has been seen (an invalid character sequence after the
         // name goes bogus, where the next `>` ends it). Only once the
         // keyword has been seen do quotes open quoted identifiers
-        // (phase 3/4) whose `>` is data until the matching quote.
-        // Returns true when `b` closes the declaration (`>` outside a
-        // quoted identifier).
+        // (phase 3/4) — and in those identifier states a `>` abruptly
+        // emits the DOCTYPE (WHATWG abrupt-doctype-public/system-
+        // identifier), so it closes the declaration exactly like a
+        // `>` outside quotes; only the matching quote (or EOF) closes
+        // an identifier whose text contains no `>`.
+        // Returns true when `b` closes the declaration (`>`, inside or
+        // outside a quoted identifier).
         fn doctype_scan_byte(phase: &mut u8, quote: &mut Option<u8>, b: u8) -> bool {
             if let Some(q) = *quote {
+                if b == b'>' {
+                    // Abrupt emit from the quoted identifier state.
+                    *quote = None;
+                    return true;
+                }
                 if b == q {
                     *quote = None;
                     // Identifier closed: a PUBLIC identifier is followed
@@ -3905,11 +3917,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             }
             if in_bogus_comment {
                 // Bogus comment (`<!…`, `<?…`, HTML-namespace `<![CDATA[`):
-                // consumed up to and including the first `>` — except in
-                // a DOCTYPE declaration, where quoted identifiers are
-                // consumed first and a `>` inside quotes is data. A `<?…`
-                // construct ends at that first `>` as well (bogus-comment
-                // and PI data states alike), never only at `?>`.
+                // consumed up to and including the first `>` — in a
+                // DOCTYPE declaration the PUBLIC/SYSTEM keyword and a
+                // quoted identifier are consumed first, but a `>` inside
+                // the quotes abruptly emits the DOCTYPE there too
+                // (see `doctype_scan_byte`). A `<?…` construct ends at
+                // that first `>` as well (bogus-comment and PI data
+                // states alike), never only at `?>`.
                 let b = lower_bytes[i];
                 if bogus_is_doctype {
                     if doctype_scan_byte(&mut bogus_doctype_phase, &mut bogus_doctype_quote, b) {
@@ -5339,7 +5353,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     if foreign_stack.is_empty() && end_tag_at(i, &raw_end) && template_depth > 1 {
                         template_depth -= 1;
                         pop_nested_template_marker!();
-                        i += raw_end.len();
+                        // Consume the end tag's tail (quoted attributes
+                        // respected): advancing only past the name left
+                        // the tail to the byte-wise recognitions above,
+                        // where a `</template>` spelled inside a quoted
+                        // value decremented the depth a second time.
+                        i = skip_tag_tail(i + raw_end.len());
                         continue;
                     }
                     if end_tag_at(i, &raw_end) && template_depth == 1 {
@@ -5443,7 +5462,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     if raw_tag == "template" && template_depth > 1 {
                         template_depth -= 1;
                         pop_nested_template_marker!();
-                        i += raw_end.len();
+                        // Same tail consumption as the template-contents
+                        // recognition above: a quoted `</template>` in
+                        // this end tag's attributes is text, not a
+                        // second nested close.
+                        i = skip_tag_tail(i + raw_end.len());
                         continue;
                     }
                     // Real end tag: switch to parsing it as a (closing) tag.
@@ -5498,7 +5521,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 } else if raw_tag == "template" && end_tag_at(i, b"<template") {
                     push_nested_template_marker!();
                     template_depth += 1;
-                    i += 9;
+                    // Consume the whole start tag (quoted attributes
+                    // respected), mirroring the template-contents
+                    // `<template>` recognition at the fallthrough above:
+                    // advancing only past the name left the attribute
+                    // area to the byte-wise loop below, where a
+                    // `</template>`/`<script` spelled inside a quoted
+                    // value leaked as markup.
+                    i = skip_tag_tail(i + 9);
                     continue;
                 }
                 i += 1;
@@ -7414,6 +7444,43 @@ mod tests {
     }
 
     #[test]
+    fn doctype_quoted_gt_abruptly_emits_and_real_marker_after_counts() {
+        // Round-47 slice-80: in the WHATWG public/system identifier
+        // states a `>` abruptly emits the DOCTYPE — it does not stay
+        // quoted data. A quote opened in the identifier therefore
+        // cannot span (and swallow) a following real marker tag:
+        // after the quoted `>` the doctype has ended, a decoy marker
+        // in a comment there stays inert, and the real marker after
+        // the comment is accepted. (With `>` as quoted data the
+        // single-quoted decoy (and the real tag's double quotes)
+        // never closed the identifier before the real tag's own
+        // `>`, so the real marker was swallowed as doctype text.)
+        let real = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
+        ]));
+        for doctype in [
+            "<!doctype html PUBLIC \"a><!-- <script id='valve-ssr-data'>{}</script> -->",
+            "<!doctype html SYSTEM \"a><!-- <script id='valve-ssr-data'>{}</script> -->",
+            "<!doctype html SYSTEM 'a><!-- <script id=\"valve-ssr-data\">{}</script> -->",
+        ] {
+            let page = parse_browse_page(&format!("{doctype}{real}")).unwrap_or_else(|e| {
+                panic!("quoted-> doctype {doctype:?} swallowed real marker: {e}")
+            });
+            assert_eq!(page.items.len(), 1, "doctype: {doctype}");
+            assert_eq!(page.items[0].preview.title, "Ocean");
+        }
+        // Template twin (shared doctype_scan_byte): the template's
+        // doctype ends at the quoted `>`, so its `</template>` still
+        // closes the template and the real marker after it counts.
+        // (As quoted data, the template quote spanned both the close
+        // tag and the real marker's tag.)
+        let templated = format!("<template><!doctype html PUBLIC \"a>junk</template>{real}");
+        let page = parse_browse_page(&templated)
+            .unwrap_or_else(|e| panic!("template quoted-> doctype swallowed real marker: {e}"));
+        assert_eq!(page.items[0].preview.title, "Ocean");
+    }
+
+    #[test]
     fn mid_document_feff_clears_frameset_ok_but_nul_does_not() {
         // Only a LEADING BOM is skipped by the decoder (stripped up
         // front): a mid-document U+FEFF (literal bytes or a character
@@ -7647,6 +7714,15 @@ mod tests {
             // A `</template>` inside a quoted attribute of a nested tag does
             // not close the template; the script inside stays inert.
             "<template><div title=\"</template>\"><script id=\"valve-ssr-data\">{}</script></div></template>",
+            // Same for a nested `<template>` START tag's quoted attribute
+            // (the fallthrough recognition consuming the whole tag tail):
+            // the quoted close must not close the outer template, so the
+            // script after the real nested close stays inert.
+            "<template><template title=\"</template>\"></template><script id=\"valve-ssr-data\">{}</script></template>",
+            // And for a nested `</template>` END tag's quoted attribute
+            // (tail consumed past the name only at depth > 1): the quoted
+            // second close must not decrement the depth again.
+            "<template><template></template title=\"</template>\"><script id=\"valve-ssr-data\">{}</script></template>",
             // Nested `<template/>`: the solidus is ignored, so the inner
             // template still needs its own `</template>` — the single close
             // here only closes the inner one and the marker stays inert.

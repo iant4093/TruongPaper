@@ -3830,6 +3830,16 @@ fn webp_retained_extra(bytes: &[u8], w: u32, h: u32) -> u64 {
 /// Decodes a container image with size limits, so a tiny file cannot expand into gigabytes.
 fn decode_container_image(bytes: &[u8]) -> Result<image::RgbaImage, String> {
     use image::ImageDecoder as _;
+    // Pre-charge the embedded retained-input bound BEFORE constructing
+    // the decoder: `into_decoder()` itself copies the JPEG input and
+    // inflates PNG profiles, so a raw-length post-hoc charge arrives
+    // too late (the we-formats decode path pre-charges the same bound).
+    let retained_bound = truongpaper_we_formats::binary::embedded_retained_bound(bytes);
+    if retained_bound >= MAX_IMAGE_ALLOC {
+        return Err(format!(
+            "container image retained-input bound {retained_bound} exceeds the {MAX_IMAGE_ALLOC}-byte cap"
+        ));
+    }
     let make_reader = || {
         let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
             .with_guessed_format()
@@ -3867,15 +3877,7 @@ fn decode_container_image(bytes: &[u8]) -> Result<image::RgbaImage, String> {
     // input size for those signatures here too. Other signatures
     // (BMP/WebP/TGA streams) retain no input copy — WebP's retained
     // buffers are charged separately below.
-    let embedded_charge = if bytes.starts_with(b"\xFF\xD8")
-        || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || bytes.starts_with(b"GIF87a")
-        || bytes.starts_with(b"GIF89a")
-    {
-        (bytes.len() as u64).min(MAX_IMAGE_ALLOC)
-    } else {
-        0
-    };
+    let embedded_charge = retained_bound.min(MAX_IMAGE_ALLOC);
     let peak_bytes = (if decoder.color_type() == image::ColorType::Rgba8 {
         rgba_bytes
     } else {
@@ -7469,11 +7471,15 @@ impl SceneRenderer {
                                 // `other(current)`, so the planner's
                                 // current before it is `other(target)`
                                 // — recoverable even when bare swaps
-                                // left the simulation stale.
+                                // left the simulation stale. The other()
+                                // recovery is unconditional for a
+                                // swapping step (the planner's
+                                // `other_ping_pong`: FboA -> FboB, every
+                                // other target -> FboA), never a stale
+                                // simulated-current fallback.
                                 _ if p.swaps => match p.target {
                                     RenderTargetId::FboA => RenderTargetId::FboB,
-                                    RenderTargetId::FboB => RenderTargetId::FboA,
-                                    _ => current_pp.clone(),
+                                    _ => RenderTargetId::FboA,
                                 },
                                 _ => current_pp.clone(),
                             };
@@ -7510,11 +7516,15 @@ impl SceneRenderer {
                                 // wrote `other(current)`, so the
                                 // planner's current before it is
                                 // `other(target)` even when bare swaps
-                                // left the simulation stale.
+                                // left the simulation stale. The other()
+                                // recovery is unconditional for a
+                                // swapping step (the planner's
+                                // `other_ping_pong`: FboA -> FboB, every
+                                // other target -> FboA), never a stale
+                                // simulated-current fallback.
                                 _ if *swap => match target {
                                     RenderTargetId::FboA => RenderTargetId::FboB,
-                                    RenderTargetId::FboB => RenderTargetId::FboA,
-                                    _ => current_pp.clone(),
+                                    _ => RenderTargetId::FboA,
                                 },
                                 _ => current_pp.clone(),
                             };

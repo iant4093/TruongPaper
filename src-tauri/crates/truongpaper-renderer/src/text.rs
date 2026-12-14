@@ -4342,7 +4342,8 @@ fn cff_exec_call(exec: &mut CffExec, is_local: bool, depth: u8, st: &mut CffExec
 /// Executes one Type2 charstring against the shared state (see
 /// [`CffExecState`]), recursing into local/global subroutines and
 /// seac base/accent glyphs exactly as the parser interpreter does,
-/// counting expanded operators/visits against the caps.
+/// counting expanded operators AND number operands/visits against
+/// the caps (the work estimators charge `ops` in both counts).
 fn cff_exec_charstring(exec: &mut CffExec, cs: &[u8], depth: u8, st: &mut CffExecState) {
     macro_rules! count_op {
         () => {{
@@ -4362,6 +4363,15 @@ fn cff_exec_charstring(exec: &mut CffExec, cs: &[u8], depth: u8, st: &mut CffExe
         if b == 28 || b >= 32 {
             match cff_number(cs, &mut i) {
                 Some(v) => {
+                    // Charge number operands exactly like operators:
+                    // the parser decodes (and pushes) every one on
+                    // every subroutine visit, so an expansion made of
+                    // number-heavy subroutines (up to the 48/513-entry
+                    // stack per visit) otherwise paid almost nothing
+                    // against the ops cap and the estimators' work
+                    // (`ops * 4 + …` in both the CFF1 and CFF2 charge
+                    // computations) while `outline()` executed it all.
+                    count_op!();
                     if st.stack.len() >= exec.max_stack {
                         st.failed = true;
                         return;

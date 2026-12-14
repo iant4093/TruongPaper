@@ -2,7 +2,7 @@ import { Dropdown } from './Dropdown';
 // src/components/PresetBar.tsx
 // "[Choose a preset v]" selector above the Live Inspector, backed by
 // `wallpaper_save_preset` / `wallpaper_apply_preset`.
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Save } from 'lucide-react';
 import { errorMessage, useAppStore } from '../store/useAppStore';
 import { CancelledError, toast } from '../store/feedback';
@@ -17,6 +17,10 @@ import { getPlaylistsBusyState, isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylis
  *  INSTANCE claims under a unique mount token: "busy by others" checks THIS
  *  token (a second bar's own claim must disable this bar, not pose as its
  *  own claim), so own-claim checks are per-token, never a shared counter. */
+/** Stable empty-list fallback for the presets selector: a fresh []
+ *  per snapshot would defeat useSyncExternalStore's cache and loop. */
+const EMPTY_PRESET_LIST: never[] = [];
+
 let presetBusyClaimSeq = 0;
 const presetBusyClaimsByToken = new Map<string, number>();
 const presetBusyClaimCount = (): number => {
@@ -49,7 +53,16 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
     const state = getPlaylistsBusyState();
     return state.importingPlaylists || state.deletingPlaylist;
   };
-  const presets = useAppStore((s) => s.presetsByWallpaper[wallpaperId]) ?? [];
+  // Guarded selector: a null/non-object/throwing presetsByWallpaper (or
+  // a non-array entry) degrades to [] instead of throwing out of render.
+  const presets = useAppStore((s) => {
+    try {
+      const map: unknown = s.presetsByWallpaper;
+      if (!map || typeof map !== 'object') return EMPTY_PRESET_LIST;
+      const list: unknown = (map as Record<string, unknown>)[wallpaperId];
+      return Array.isArray(list) ? list : EMPTY_PRESET_LIST;
+    } catch { return EMPTY_PRESET_LIST; }
+  });
   const savePreset = useAppStore((s) => s.savePreset);
   const applyPreset = useAppStore((s) => s.applyPreset);
   const [name, setNameState] = useState('');
@@ -133,12 +146,26 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
   // back to the same dead id.
   const prevPresetIdsRef = useRef<string | null>(null);
   useEffect(() => {
-    const sig = presets.map((p) => p.presetId).join('\u0000');
+    // Guarded reconcile: a non-array list or a malformed entry (null,
+    // non-string/throwing presetId) is skipped instead of throwing
+    // out of the effect — only string ids can match the selection.
+    const ids: string[] = [];
+    try {
+      if (Array.isArray(presets)) {
+        for (const p of presets) {
+          try {
+            const pid: unknown = (p as { presetId?: unknown } | null)?.presetId;
+            if (typeof pid === 'string') ids.push(pid);
+          } catch { /* skip the malformed entry */ }
+        }
+      }
+    } catch { /* unreadable list: ids stay empty */ }
+    const sig = ids.join('\u0000');
     if (prevPresetIdsRef.current === sig) return;
     prevPresetIdsRef.current = sig;
-    const ids = new Set(presets.map((p) => p.presetId));
-    if (selectedRef.current && !ids.has(selectedRef.current)) setSelected('');
-    if (appliedIdRef.current && !ids.has(appliedIdRef.current)) appliedIdRef.current = '';
+    const idSet = new Set(ids);
+    if (selectedRef.current && !idSet.has(selectedRef.current)) setSelected('');
+    if (appliedIdRef.current && !idSet.has(appliedIdRef.current)) appliedIdRef.current = '';
   }, [presets]);
   // Applies are serialized through this chain (see onApply below).
   const applyChainRef = useRef<Promise<unknown>>(Promise.resolve());
@@ -374,6 +401,28 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
     applyChainRef.current = task;
   };
 
+  // Guarded dropdown options: entries with a non-string/empty presetId
+  // or a non-string name (null entries, throwing getters, foreign
+  // seeded rows) are skipped instead of throwing at render or posing
+  // as unselectable options with a bogus value.
+  const presetOptions: Array<readonly [string, string]> = useMemo(() => {
+    const options: Array<readonly [string, string]> = [['', 'Choose a preset']];
+    try {
+      if (Array.isArray(presets)) {
+        for (const preset of presets) {
+          try {
+            const pid: unknown = (preset as { presetId?: unknown } | null)?.presetId;
+            const pname: unknown = (preset as { name?: unknown } | null)?.name;
+            if (typeof pid === 'string' && pid !== '' && typeof pname === 'string') {
+              options.push([pid, `Preset: ${pname}`] as const);
+            }
+          } catch { /* skip the malformed entry */ }
+        }
+      }
+    } catch { /* unreadable list: placeholder option only */ }
+    return options;
+  }, [presets]);
+
   return (
     <div className="preset-bar" ref={barRef}>
       <div ref={presetWrapRef}
@@ -392,7 +441,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
           }
         }}>
         <Dropdown key={dropdownNonce} label="Preset" value={selected} disabled={saving || sharedBusy}
-          options={[['', 'Choose a preset'], ...presets.map((preset) => [preset.presetId, `Preset: ${preset.name}`] as const)]}
+          options={presetOptions}
           onChange={onApply}
         />
       </div>

@@ -422,7 +422,9 @@ fn euid_passwd_entry() -> Option<(u32, String, PathBuf)> {
 /// 4. Otherwise the conventional dirs-equivalent path — `/Users/<USER>` on
 ///    macOS, `/home/<USER>` on Linux — but only when `$USER` is a plain
 ///    single path component and that directory actually exists.
-fn home_dir_candidates() -> Vec<PathBuf> {
+/// `pub(crate)`: `local_sync::find_default_steam_roots` shares this
+/// resolution (round-47 slice-85) instead of re-deriving `$HOME`.
+pub(crate) fn home_dir_candidates() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     let mut home_env_absolute = false;
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {

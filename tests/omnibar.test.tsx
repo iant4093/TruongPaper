@@ -115,6 +115,43 @@ describe('parseImportLink classification', () => {
     expect(parseImportLink('https://iantruongphotography.com/ALBUM/Cape-Horn-11-7'))
       .toEqual({ kind: 'photo_album', albumSlug: 'cape-horn-11-7' });
   });
+
+  it('round-47 #96: slug CHARSET boundaries — ſ (U+017F) and ı (U+0131) REJECT (Unicode folds would accept them as s/i), Kelvin K (U+212A) FOLDS to k and accepts, underscore/dot reject', () => {
+    // ſ: a case-insensitive [a-z] regex (or full case-fold) maps ſ→s and
+    // would ACCEPT — the backend ASCII check rejects it after
+    // toLowerCase leaves it non-ASCII. Bare and URL forms both reject.
+    expect(parseImportLink('\u017Flam-47')).toBeNull();
+    expect(parseImportLink('https://iantruongphotography.com/album/\u017Flam-47')).toBeNull();
+    // ı (dotless i): Unicode uppercase/fold would make it 'i' — reject.
+    expect(parseImportLink('\u0131slak-47')).toBeNull();
+    expect(parseImportLink('https://iantruongphotography.com/album/\u0131slak-47')).toBeNull();
+    // Kelvin sign U+212A lowercases to ASCII 'k' in BOTH JS and Rust
+    // Unicode lowercase — accepted as the folded slug (pinned literal).
+    expect(parseImportLink('\u212Aelvin-47')).toEqual({ kind: 'photo_album', albumSlug: 'kelvin-47' });
+    expect(parseImportLink('https://iantruongphotography.com/album/\u212Aelvin-47'))
+      .toEqual({ kind: 'photo_album', albumSlug: 'kelvin-47' });
+    // Underscore and dot are outside [a-z0-9-] — reject (bare + URL).
+    expect(parseImportLink('under_score-47')).toBeNull();
+    expect(parseImportLink('dot.slug-47')).toBeNull();
+    expect(parseImportLink('https://iantruongphotography.com/album/under_score-47')).toBeNull();
+    expect(parseImportLink('https://iantruongphotography.com/album/dot.slug-47')).toBeNull();
+  });
+
+  it('round-47 #96: http(s) /workshop/filedetails links — valid id resolves steam_workshop (hosted + scheme-less); failed/missing id returns null, NEVER a bogus "filedetails" album slug', () => {
+    const id = '2841928371';
+    expect(parseImportLink(`https://steamcommunity.com/workshop/filedetails/?id=${id}`))
+      .toEqual({ kind: 'steam_workshop', workshopId: id });
+    expect(parseImportLink(`http://www.steamcommunity.com/workshop/filedetails/?id=${id}`))
+      .toEqual({ kind: 'steam_workshop', workshopId: id });
+    expect(parseImportLink(`steamcommunity.com/workshop/filedetails/?id=${id}`))
+      .toEqual({ kind: 'steam_workshop', workshopId: id });
+    // Failed id: the terminal-segment guard must null the WHOLE link —
+    // falling through to the album parser would mint slug 'filedetails'.
+    expect(parseImportLink('https://steamcommunity.com/workshop/filedetails/?id=abc')).toBeNull();
+    expect(parseImportLink('https://steamcommunity.com/workshop/filedetails/?id=123')).toBeNull();
+    expect(parseImportLink('https://steamcommunity.com/workshop/filedetails/')).toBeNull();
+    expect(parseImportLink('https://steamcommunity.com/workshop/filedetails')).toBeNull();
+  });
 });
 
 /** A realistic DataTransfer shape, as a browser delivers one: getData

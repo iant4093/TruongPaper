@@ -1632,6 +1632,193 @@ describe('PresetBar', () => {
       });
     }
   });
+
+  it('round-47 #94: settle-away TAB legs — Tab-OUT (key + focusin to an outside element) cancels the reclaim via the focusin path; Tab keydown from INSIDE a non-tabbable bar element does not (reclaim survives)', async () => {
+    useAppStore.setState({
+      presetsByWallpaper: { 'workshop:1': [
+        { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} } as never,
+      ] },
+    });
+    invokeMock.mockImplementation(async () => null);
+    render(<PresetBar wallpaperId="workshop:1" />);
+    // An outside focusable element for the Tab-out leg.
+    const outsideBtn = document.createElement('button');
+    outsideBtn.type = 'button';
+    outsideBtn.textContent = 'outside47';
+    document.body.appendChild(outsideBtn);
+    const nameInput = () => screen.getByLabelText('Preset name') as HTMLInputElement;
+    const bar = () => document.querySelector('.preset-bar')!;
+    const strandFocusToBodyInsideBar = () => {
+      const temp = document.createElement('button');
+      temp.type = 'button';
+      temp.textContent = 'tmp47';
+      bar().appendChild(temp);
+      temp.focus();
+      temp.blur();
+      temp.remove();
+    };
+    const runCycle = async (label: string, fire: () => void, shouldReclaim: boolean) => {
+      await act(async () => { nameInput().focus(); });
+      expect(document.activeElement, label).toBe(nameInput());
+      await act(async () => { setPlaylistsBusy({ savingDraft: true }); });
+      expect(nameInput().disabled, label).toBe(true);
+      await act(async () => { fire(); });
+      strandFocusToBodyInsideBar();
+      expect(document.activeElement, label).toBe(document.body);
+      await act(async () => { setPlaylistsBusy({ savingDraft: false }); });
+      await act(async () => {});
+      if (shouldReclaim) {
+        await waitFor(() => expect(document.activeElement).toBe(nameInput()), undefined);
+        expect(document.activeElement, `${label}: reclaimed`).toBe(nameInput());
+      } else {
+        expect(document.activeElement, `${label}: no reclaim`).toBe(document.body);
+        expect(document.activeElement, `${label}: not name`).not.toBe(nameInput());
+      }
+    };
+    try {
+      // Tab OUT: the keydown itself is NOT in the away-key list — the
+      // cancel comes from the focusin it causes to the OUTSIDE element
+      // (onFocusIn clears the wanted control). Both halves simulated,
+      // exactly as a real Tab traversal delivers them.
+      await runCycle('tab-out', () => {
+        fireEvent.keyDown(outsideBtn, { key: 'Tab' });
+        fireEvent.focusIn(outsideBtn);
+      }, false);
+      // Tab keydown from INSIDE the bar on a NON-TABBABLE element (the
+      // bar div itself): no away-key match (inside), no outside focusin
+      // — the reclaim must survive. (A focusin-inside would also not
+      // cancel; the non-tabbable target pins that the keydown target's
+      // containment, not its tabbability, decides.)
+      await runCycle('tab-inside-nontab', () => {
+        fireEvent.keyDown(bar(), { key: 'Tab' });
+      }, true);
+      // Negative twin: a bare outside Tab KEYDOWN with no focusin does
+      // NOT cancel (Tab is not an away key) — pinning the exact split.
+      await runCycle('tab-out-keyonly', () => {
+        fireEvent.keyDown(outsideBtn, { key: 'Tab' });
+      }, true);
+    } finally {
+      outsideBtn.remove();
+      await act(async () => { setPlaylistsBusy({ savingDraft: false, importingPlaylists: false, deletingPlaylist: false }); });
+    }
+  });
+
+  it('round-47 #94: PresetBar selectedRef-vs-seq TWIN — wholesale list replacement deletes the selected preset mid-flight WITHOUT a seq bump; the late failure stays silent (selectedRef guard, not seq) over the reconciled clear', async () => {
+    useAppStore.setState({
+      presetsByWallpaper: { 'workshop:1': [
+        { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} } as never,
+        { presetId: 'p2', wallpaperId: 'workshop:1', name: 'Day', properties: {}, adjustments: {} } as never,
+      ] },
+    });
+    const appliedIds: string[] = [];
+    let releaseDay!: () => void;
+    let dayGate: Promise<void> | null = null;
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'wallpaper_apply_preset') {
+        const presetId = (args as { presetId: string }).presetId;
+        appliedIds.push(presetId);
+        if (presetId === 'p2' && dayGate) await dayGate;
+        if (presetId === 'p2') throw new Error('day gone twin47');
+      }
+      return null;
+    });
+    render(<PresetBar wallpaperId="workshop:1" />);
+    const combo = () => screen.getByRole('combobox', { name: 'Preset' });
+    const choose = async (name: RegExp) => {
+      fireEvent.click(combo());
+      await act(async () => { fireEvent.click(await screen.findByRole('option', { name })); });
+    };
+    const settleIdle = async () => {
+      await vi.waitFor(() => expect(getPlaylistsBusyState().savingDraft).toBe(false));
+      await act(async () => {});
+    };
+    // Night applies cleanly: p1 is the rollback target.
+    await choose(/Night/);
+    await waitFor(() => expect(combo().textContent).toContain('Preset: Night'));
+    expect(appliedIds).toEqual(['p1']);
+    // Day gated in flight; NO explicit clear pick (seq NOT bumped) —
+    // instead the preset LIST is wholesale-replaced without p2, so the
+    // reconcile effect clears selectedRef to '' mid-flight.
+    dayGate = new Promise<void>((resolve) => { releaseDay = resolve; });
+    await choose(/Day/);
+    await waitFor(() => expect(appliedIds).toEqual(['p1', 'p2']));
+    await act(async () => {
+      useAppStore.setState({
+        presetsByWallpaper: { 'workshop:1': [
+          { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} } as never,
+        ] },
+      });
+    });
+    await waitFor(() => expect(combo().textContent).toContain('Choose a preset'));
+    releaseDay();
+    dayGate = null;
+    await settleIdle();
+    // The apply seq never moved (no clear pick) — silence comes ONLY
+    // from the catch's selectedRef guard ('' !== 'p2'): no error toast,
+    // NO rollback over the reconciled clear (selection stays
+    // placeholder, never restored to Night). A mutant dropping the
+    // selectedRef check would toast + roll back to p1 here.
+    expect(useFeedback.getState().toasts.filter((t) => t.tone === 'error')).toEqual([]);
+    expect(combo().textContent).toContain('Choose a preset');
+    expect(appliedIds).toEqual(['p1', 'p2']);
+    // Control: with p2 restored to the list and selection intact, the
+    // SAME failure toasts and rolls back to Night (p1) — the twin's
+    // silence above was the guard, not a swallowed failure path.
+    await act(async () => {
+      useAppStore.setState({
+        presetsByWallpaper: { 'workshop:1': [
+          { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} } as never,
+          { presetId: 'p2', wallpaperId: 'workshop:1', name: 'Day', properties: {}, adjustments: {} } as never,
+        ] },
+      });
+    });
+    await choose(/Day/);
+    await waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'error')).toBe(true));
+    await waitFor(() => expect(combo().textContent).toContain('Preset: Night'));
+    expect(appliedIds).toEqual(['p1', 'p2', 'p2']);
+  });
+
+  it('round-47 #94: CLEAR-WHILE-GATED-SUCCESS variant — clear during a gated apply that then SUCCEEDS: selection stays cleared (success never re-selects), no toast', async () => {
+    useAppStore.setState({
+      presetsByWallpaper: { 'workshop:1': [
+        { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} } as never,
+        { presetId: 'p2', wallpaperId: 'workshop:1', name: 'Day', properties: {}, adjustments: {} } as never,
+      ] },
+    });
+    const appliedIds: string[] = [];
+    let releaseDay!: () => void;
+    let dayGate: Promise<void> | null = null;
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'wallpaper_apply_preset') {
+        const presetId = (args as { presetId: string }).presetId;
+        appliedIds.push(presetId);
+        if (presetId === 'p2' && dayGate) await dayGate;
+      }
+      return null;
+    });
+    render(<PresetBar wallpaperId="workshop:1" />);
+    const combo = () => screen.getByRole('combobox', { name: 'Preset' });
+    const choose = async (name: RegExp) => {
+      fireEvent.click(combo());
+      await act(async () => { fireEvent.click(await screen.findByRole('option', { name })); });
+    };
+    await choose(/Night/);
+    await waitFor(() => expect(combo().textContent).toContain('Preset: Night'));
+    dayGate = new Promise<void>((resolve) => { releaseDay = resolve; });
+    await choose(/Day/);
+    await waitFor(() => expect(appliedIds).toEqual(['p1', 'p2']));
+    await choose(/Choose a preset/);
+    await waitFor(() => expect(combo().textContent).toContain('Choose a preset'));
+    await act(async () => { releaseDay(); });
+    dayGate = null;
+    await vi.waitFor(() => expect(getPlaylistsBusyState().savingDraft).toBe(false));
+    await act(async () => {});
+    // Gated success landed backend-side, but the clear (seq bump) owns
+    // the selection: placeholder stands, no toast either way.
+    expect(useFeedback.getState().toasts.filter((t) => t.tone === 'error')).toEqual([]);
+    expect(combo().textContent).toContain('Choose a preset');
+    expect(appliedIds).toEqual(['p1', 'p2']);
+  });
 });
 
 describe('Playlist export', () => {
@@ -1683,6 +1870,87 @@ describe('Playlist export', () => {
     await waitFor(() => expect(useFeedback.getState().toasts).toEqual(
       expect.arrayContaining([expect.objectContaining({ tone: 'success', message: 'Playlists saved to a file' })]),
     ));
+  });
+
+  it('round-47 #94: export preset UNION isolating legs — field-only match exports, key-only match exports, same object dedupes, non-array list preserved as one entry (valid exports; invalid matching refuses naming it)', async () => {
+    const withRef = {
+      ...playlist,
+      items: [{ kind: 'workshop', wallpaperId: 'workshop:1' }],
+    };
+    const runExport = async () => {
+      invokeMock.mockClear();
+      saveMock.mockClear();
+      render(<PlaylistsView />);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
+      cleanup();
+    };
+    const exportedPresetsOf = () => {
+      const call = invokeMock.mock.calls.find(([cmd]) => cmd === 'playlist_export');
+      if (!call) return null;
+      return JSON.parse((call[1] as { contents: string }).contents).presets;
+    };
+    const baseState = (presetsByWallpaper: Record<string, unknown>) => ({
+      playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true,
+      playlists: [withRef as never],
+      presetsByWallpaper,
+      savedAlbums: [
+        { albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: '', isEnabled: true, addedAt: 0 } as never,
+      ],
+    } as never);
+    // Leg 1 — FIELD-ONLY match: filed under an UNREFERENCED map key, but
+    // the preset's own wallpaperId field references workshop:1. A
+    // key-only matcher drops it; the union exports it.
+    {
+      const fieldOnly = { presetId: 'field-only47', wallpaperId: 'workshop:1', name: 'FieldOnly47', properties: {}, adjustments: {} };
+      useAppStore.setState(baseState({ 'workshop:unreferenced47': [fieldOnly as never] }));
+      await runExport();
+      expect(exportedPresetsOf()).toEqual([fieldOnly]);
+    }
+    // Leg 2 — KEY-ONLY match: filed under the REFERENCED key, but its
+    // field names a DIFFERENT (unreferenced) wallpaper. A field-only
+    // matcher drops it; the union exports it.
+    {
+      const keyOnly = { presetId: 'key-only47', wallpaperId: 'workshop:2', name: 'KeyOnly47', properties: {}, adjustments: {} };
+      useAppStore.setState(baseState({ 'workshop:1': [keyOnly as never] }));
+      await runExport();
+      expect(exportedPresetsOf()).toEqual([keyOnly]);
+    }
+    // Leg 3 — DEDUPE: the SAME preset object reachable under two
+    // matching keys (key match under workshop:1, field match under an
+    // unreferenced key) exports ONCE.
+    {
+      const shared = { presetId: 'shared47', wallpaperId: 'workshop:1', name: 'Shared47', properties: {}, adjustments: {} };
+      useAppStore.setState(baseState({ 'workshop:1': [shared as never], 'workshop:other47': [shared as never] }));
+      await runExport();
+      expect(exportedPresetsOf()).toEqual([shared]);
+    }
+    // Leg 4 — NON-ARRAY list, valid preset: a single preset object (not
+    // wrapped in an array) under an unreferenced key, field-matching —
+    // preserved as one entry and exported (not silently dropped).
+    {
+      const bare = { presetId: 'bare47', wallpaperId: 'workshop:1', name: 'Bare47', properties: { rain: 1 }, adjustments: {} };
+      useAppStore.setState(baseState({ 'workshop:unreferenced47': bare as never }));
+      await runExport();
+      expect(exportedPresetsOf()).toEqual([bare]);
+    }
+    // Leg 5 — NON-ARRAY list, INVALID matching preset (no presetId):
+    // preserved as one entry so validity REFUSES naming it, instead of
+    // silently dropping the corrupt row behind a success toast.
+    {
+      const invalidBare = { wallpaperId: 'workshop:1', name: 'InvalidBare47', properties: {}, adjustments: {} };
+      useAppStore.setState(baseState({ 'workshop:unreferenced47': invalidBare as never }));
+      invokeMock.mockClear();
+      saveMock.mockClear();
+      useFeedback.setState({ toasts: [] });
+      render(<PlaylistsView />);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'error')).toBe(true));
+      const messages = useFeedback.getState().toasts.filter((t) => t.tone === 'error').map((t) => t.message);
+      expect(messages.some((m) => m.includes('InvalidBare47'))).toBe(true);
+      expect(saveMock).not.toHaveBeenCalled();
+      expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'playlist_export')).toBe(false);
+      cleanup();
+    }
   });
 
   it('round-38 slice94 #4a: export REFUSES a non-canonical album slug (typeof string is not enough) — no dialog, no backend write, named error toast', async () => {

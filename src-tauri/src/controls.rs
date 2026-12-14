@@ -1234,6 +1234,15 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
                     match manager.register(orphan.shortcut) {
                         Ok(()) => already_registered.push(orphan.shortcut),
                         Err(err) => {
+                            // Leaked-entry cleanup, like the commit loop's
+                            // register-error arm: the media-key path can
+                            // insert the shortcut into the plugin's media
+                            // set before its event tap fails, leaving an
+                            // entry behind that fails every retry as
+                            // already-registered. Unregistering removes
+                            // it; the orphan stays tracked not-registered,
+                            // so the next retry registers it fresh.
+                            let _ = manager.unregister(orphan.shortcut);
                             tracing::warn!(
                                 "could not re-register orphaned hotkey {:?} ({err}); it stays tracked for the next swap",
                                 orphan.shortcut
@@ -1284,6 +1293,13 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
             let mut failed_restores: Vec<Shortcut> = Vec::new();
             for s in released {
                 if let Err(err) = manager.register(s) {
+                    // Leaked-entry cleanup, like the commit loop: a
+                    // register that half-landed (media set inserted,
+                    // event tap failed) would otherwise fail every
+                    // future retry as already-registered. This shortcut
+                    // is tracked not-registered below, so unregistering
+                    // the leak here is consistent with that state.
+                    let _ = manager.unregister(s);
                     tracing::warn!(
                         "could not restore hotkey {s:?} after an aborted swap ({err}); it is no longer registered"
                     );
@@ -1483,6 +1499,14 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
                             let _ = e;
                         }
                         Err(e) => {
+                            // Leaked-entry cleanup, like the commit loop:
+                            // a half-landed register (media set inserted,
+                            // event tap failed) must not fail every future
+                            // retry as already-registered. (The
+                            // still-registered arm above deliberately does
+                            // not unregister: that shortcut *is* the
+                            // restored previous hotkey.)
+                            let _ = manager.unregister(s);
                             // Not re-registered and (below) not tracked as active:
                             // track it as a not-registered orphan so the next swap
                             // re-registers it when wanted, instead of losing it.

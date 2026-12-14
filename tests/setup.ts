@@ -130,6 +130,12 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
   Object.defineProperty(sessionStorageProto, 'constructor', {
     value: StorageStub, writable: true, configurable: true,
   });
+  // Round-47 #98: the length ACCESSOR on the native Storage prototype is
+  // non-configurable (`{get, set: undefined, enumerable: true,
+  // configurable: false}` on both Node-native and jsdom Storage) — an
+  // object-literal getter would report configurable: true. Redefining the
+  // flag here (same getter/enumerable) matches the native descriptor.
+  Object.defineProperty(sessionStorageProto, 'length', { configurable: false });
   StorageStub.prototype = sessionStorageProto;
   const sessionStorageTarget: object = Object.create(sessionStorageProto);
   // Round-44 #98: reserved-name parity — interface members WIN over
@@ -146,6 +152,25 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
     'length', 'getItem', 'setItem', 'removeItem', 'clear', 'key',
     ...Object.getOwnPropertyNames(Object.prototype),
   ]);
+  // Round-47 #98: symbol-named props live on a SIDE MAP, like the native
+  // Storage's ordinary symbol backings: `s[sym] = v` reads back raw
+  // (uncoerced — a number/object value round-trips as itself, NOT
+  // String()-coerced like string items), `sym in s` and its descriptor
+  // report it, yet it counts in neither `length` nor the string own-key
+  // views, and `clear()` does not drop it. The string-item Map must never
+  // see a symbol key (String(symbol) would invent a 'Symbol(…)' item).
+  const symbolData = new Map<symbol, unknown>();
+  // Round-47 #98: non-configurable string defines need a SHADOW backing
+  // property on the proxy target (Proxy defineProperty invariant: a trap
+  // returning true for an explicit `configurable: false` descriptor whose
+  // property is absent/configurable on the target throws TypeError, while
+  // the native Storage define succeeds as a plain item write). The shadow
+  // (always writable/enumerable, configurable: false) satisfies the
+  // invariant; its descriptor therefore reports configurable: false for
+  // nc-defined items where the native reports true — an unavoidable proxy
+  // divergence, pinned as-is by the round-47 leg (which asserts define/
+  // redefine/readback, never the configurable flag or post-removal views).
+  const shadowProps = new Map<string, string>();
   const sessionStorageStub: object = new Proxy(sessionStorageTarget, {
     // Round-45 #98: preventExtensions/seal/freeze parity — the native
     // Storage (and jsdom's) refuses: Object.preventExtensions (and seal/
@@ -156,10 +181,21 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       throw new TypeError('Cannot prevent extensions');
     },
     get(target, prop, receiver) {
+      if (typeof prop === 'symbol' && symbolData.has(prop)) return symbolData.get(prop);
+      // nc-shadow backing values are suppressed once the item itself is
+      // gone (removeItem/clear): the stale target value must not resurface
+      // as a named read after the item left the Map.
+      if (typeof prop === 'string' && shadowProps.has(prop) && !data.has(prop)) return undefined;
       if (typeof prop === 'string' && !RESERVED_NAMES.has(prop) && data.has(prop)) return data.get(prop);
       return Reflect.get(target, prop, receiver);
     },
     has(target, prop) {
+      if (typeof prop === 'symbol' && symbolData.has(prop)) return true;
+      // nc-shadow props exist non-configurably on the target: the has
+      // invariant forbids reporting them absent while the shadow stands
+      // (only observable after the item was removed — see the round-47
+      // leg's documented divergence).
+      if (typeof prop === 'string' && shadowProps.has(prop)) return true;
       if (typeof prop === 'string' && !RESERVED_NAMES.has(prop) && data.has(prop)) return true;
       return Reflect.has(target, prop);
     },
@@ -171,10 +207,24 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
         data.set(prop, toDomString(value));
         return true;
       }
-      // Symbol-named writes are silently ignored natively (no item).
+      // Round-47 #98: symbol-named writes store the RAW value on the side
+      // map (native ordinary-backing parity): readback/has/descriptor see
+      // it, string-item views (length/keys/getItem) never do.
+      symbolData.set(prop, value);
       return true;
     },
     deleteProperty(target, prop) {
+      if (typeof prop === 'symbol' && symbolData.has(prop)) {
+        symbolData.delete(prop);
+        return true;
+      }
+      if (typeof prop === 'string' && shadowProps.has(prop)) {
+        // The item leaves the Map, but the non-configurable shadow on the
+        // target cannot be deleted through the proxy (invariant) — report
+        // failure honestly instead of throwing the proxy invariant.
+        data.delete(prop);
+        return false;
+      }
       if (typeof prop === 'string' && data.has(prop)) {
         data.delete(prop);
         return true;
@@ -189,19 +239,52 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       // string names (value descriptors store the String()-coerced
       // value under that name — reserved names included, where the
       // item then stays Map-only). Accessor/empty descriptors create
-      // no item (Node-native behavior); symbol names are ignored.
-      if (typeof prop !== 'string') return true;
+      // no item (Node-native behavior). Symbol value descriptors store
+      // the raw value on the side map (round-47 #98, set-trap parity).
+      if (typeof prop === 'symbol') {
+        if (descriptor && 'value' in descriptor) symbolData.set(prop, descriptor.value);
+        return true;
+      }
       if (!descriptor || !('value' in descriptor)) return true;
-      data.set(prop, toDomString(descriptor.value));
+      const coerced = toDomString(descriptor.value);
+      data.set(prop, coerced);
+      // Round-47 #98: an EXPLICIT configurable:false descriptor needs the
+      // shadow backing on the target or the Proxy invariant throws after
+      // this trap returns true (the native define succeeds as an item
+      // write). Implicit (omitted-configurable) descriptors pass the
+      // invariant without a shadow and stay Map-only as before.
+      if (descriptor.configurable === false) {
+        try {
+          if (shadowProps.has(prop)) {
+            Reflect.defineProperty(_target, prop, { value: coerced });
+          } else {
+            Object.defineProperty(_target, prop, { value: coerced, writable: true, enumerable: true, configurable: false });
+          }
+          shadowProps.set(prop, coerced);
+        } catch { /* shadow best-effort: the item itself is already stored */ }
+      }
       return true;
     },
     ownKeys() {
       // Native Storage own keys are exactly the NON-reserved item keys
       // (methods and `length` live on the prototype/interface, and a
       // reserved-named item is not an own named property either).
-      return [...data.keys()].filter((k) => !RESERVED_NAMES.has(k));
+      // nc-shadow keys are always included (the ownKeys invariant requires
+      // every non-configurable target key in the result).
+      const keys = [...data.keys()].filter((k) => !RESERVED_NAMES.has(k));
+      for (const k of shadowProps.keys()) if (!keys.includes(k)) keys.push(k);
+      return keys;
     },
     getOwnPropertyDescriptor(target, prop) {
+      if (typeof prop === 'symbol' && symbolData.has(prop)) {
+        return { value: symbolData.get(prop), writable: true, enumerable: true, configurable: true };
+      }
+      // nc-shadow descriptors report the target-consistent
+      // configurable:false (the invariant forbids reporting configurable
+      // for a non-configurable target property) — see shadowProps above.
+      if (typeof prop === 'string' && shadowProps.has(prop)) {
+        return { value: data.get(prop) ?? shadowProps.get(prop), writable: true, enumerable: true, configurable: false };
+      }
       if (typeof prop === 'string' && RESERVED_NAMES.has(prop)) return undefined;
       if (typeof prop === 'string' && data.has(prop)) {
         return { value: data.get(prop), writable: true, enumerable: true, configurable: true };

@@ -1811,6 +1811,10 @@ fn is_executable_companion_name(name: &str) -> bool {
         // the sibling index by path and it names/loads the theme's
         // component files, so its text is fingerprint-bound.
         || lower.ends_with(".theme")
+        // Freedesktop desktop-entry files (`.desktop`): a desktop host
+        // launches the `Exec=` command one names by path, so its text
+        // is fingerprint-bound like the `.theme` index above.
+        || lower.ends_with(".desktop")
         // Windows shell/launch artefacts a sibling process can hand to
         // the shell by path: shortcuts (`.lnk`), URL files (`.url`),
         // registry scripts (`.reg`), installer/setup descriptions
@@ -1878,6 +1882,18 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".pyw")
         || lower.ends_with(".tcl")
         || lower.ends_with(".lua")
+        // Scheme-family scripts (`.scm`/`.ss`/`.rkt` — Scheme/Racket
+        // interpreters load these by path), Emacs Lisp (`.el`, loaded
+        // by an Emacs host), OCaml/Standard ML sources (`.ml`/`.sml`,
+        // compiled/loaded by path) and sed scripts (`.sed`, executed
+        // by path) — text, so magic probing cannot see them.
+        || lower.ends_with(".scm")
+        || lower.ends_with(".ss")
+        || lower.ends_with(".rkt")
+        || lower.ends_with(".el")
+        || lower.ends_with(".ml")
+        || lower.ends_with(".sml")
+        || lower.ends_with(".sed")
         // Luau scripts (`.luau`, the Roblox Lua dialect a Luau host
         // loads by path, alongside plain `.lua` above).
         || lower.ends_with(".luau")
@@ -1994,6 +2010,27 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".a")
         || lower.ends_with(".deb")
         || lower.ends_with(".lib")
+        // RPM packages (`.rpm`, `ED AB EE DB` magic also probed in
+        // `bytes_have_loadable_magic`) and macOS installer packages
+        // (`.pkg`, `xar!` magic likewise): a package host installs
+        // these by path.
+        || lower.ends_with(".rpm")
+        || lower.ends_with(".pkg")
+        // C-family sources and object files a toolchain compiles/loads
+        // by path: C/C++ (`.c`/`.cc`/`.cpp`/`.cxx`), headers
+        // (`.h`/`.hpp`, pulled in by a sibling translation unit),
+        // Objective-C/C++ (`.m`/`.mm`) and relocatable objects
+        // (`.obj`) — text/relocatable, so magic probing cannot
+        // reliably see the sources.
+        || lower.ends_with(".c")
+        || lower.ends_with(".cc")
+        || lower.ends_with(".cpp")
+        || lower.ends_with(".cxx")
+        || lower.ends_with(".h")
+        || lower.ends_with(".hpp")
+        || lower.ends_with(".m")
+        || lower.ends_with(".mm")
+        || lower.ends_with(".obj")
         // Other archive containers a host/tool can extract and load code
         // from by path (their magics are probed in
         // `bytes_have_loadable_magic`; `.tgz` is also subsumed by `.gz`
@@ -2203,6 +2240,17 @@ fn is_executable_companion_name(name: &str) -> bool {
         // name, bound by extension as well as magic.
         || lower.ends_with(".beam")
         || lower.ends_with(".dex")
+        // Android optimized/verified DEX files (`.odex`, `dey\n`
+        // magic, and `.vdex`, `vdex` magic — both also probed in
+        // `bytes_have_loadable_magic`): loadable by ART by path.
+        || lower.ends_with(".odex")
+        || lower.ends_with(".vdex")
+        // Elixir/Erlang sources a VM host loads by path: Elixir
+        // (`.ex`, beside `.exs` above), Erlang (`.erl`) and Erlang
+        // escripts (`.es`) — text, so magic probing cannot see them.
+        || lower.ends_with(".ex")
+        || lower.ends_with(".erl")
+        || lower.ends_with(".es")
 }
 
 /// The file name a symlink at `path` resolves to (its canonical target's
@@ -2266,6 +2314,18 @@ fn bytes_have_loadable_magic(bytes: &[u8]) -> bool {
     if (bytes.starts_with(b"FOR1") && bytes.get(8..12).is_some_and(|magic| magic == b"BEAM"))
         || bytes.starts_with(b"dex\n")
     {
+        return true;
+    }
+    // Android optimized DEX (`.odex`, `dey\n` magic) and VDEX files
+    // (`.vdex`, `vdex` magic): loadable by ART under any name, like
+    // the `.dex` above.
+    if bytes.starts_with(b"dey\n") || bytes.starts_with(b"vdex") {
+        return true;
+    }
+    // RPM packages (`ED AB EE DB` lead magic) and XAR-wrapped macOS
+    // installer packages (`.pkg`, `xar!` magic): installable by a
+    // package host under any name.
+    if bytes.starts_with(&[0xED, 0xAB, 0xEE, 0xDB]) || bytes.starts_with(b"xar!") {
         return true;
     }
     // ZIP archives (`PK\x03\x04` local-file header, `PK\x05\x06` empty
@@ -5127,6 +5187,11 @@ pub(crate) async fn show_photo(
                     let host_entry_installed = state
                         .host
                         .monitor(&state.host.route_apply(monitor_id, true));
+                    // The caption the failed install wrote (if any),
+                    // for the still-ours check on the rollback below.
+                    // Keyed by the item's path, not `path` (moved into
+                    // `set_photo` on the non-undecodable branch below).
+                    let caption_installed = state.host.photo_caption(Path::new(&item.file_path));
                     let routed_now = state.host.route_apply(monitor_id, true);
                     let on_screen_now = state.host.monitor(&routed_now).is_some_and(|rt| {
                         rt.active
@@ -5155,25 +5220,32 @@ pub(crate) async fn show_photo(
                         // Restore the pre-clobber host entry (see the
                         // snapshot above): source/wallpaper/uniforms/
                         // transition back to the previous runtime, and
-                        // this photo's prior caption if it had one. The
-                        // guard re-reads the routed entry and only
-                        // restores while it still holds exactly the
-                        // fields the failed install wrote — a concurrent
-                        // apply that landed meanwhile keeps its fields.
-                        // (No entry before the clobber = no previous
-                        // runtime fields to restore.)
-                        if let Some(before) = &host_entry_before {
-                            let still_installed = state
-                                .host
-                                .monitor(&state.host.route_apply(monitor_id, true))
-                                .is_some_and(|rt| {
-                                    host_entry_installed.as_ref().is_some_and(|installed| {
-                                        rt.source == installed.source
-                                            && rt.wallpaper_id == installed.wallpaper_id
-                                            && rt.transition_secs == installed.transition_secs
-                                    })
-                                });
-                            if still_installed {
+                        // this photo's prior caption. The guard re-reads
+                        // the routed entry and only restores while it
+                        // still holds exactly the fields the failed
+                        // install wrote — a concurrent apply that landed
+                        // meanwhile keeps its fields. (No entry before
+                        // the clobber = no previous runtime fields to
+                        // restore; the caption restore below is guarded
+                        // independently.)
+                        let still_installed = state
+                            .host
+                            .monitor(&state.host.route_apply(monitor_id, true))
+                            .is_some_and(|rt| {
+                                host_entry_installed.as_ref().is_some_and(|installed| {
+                                    rt.source == installed.source
+                                        && rt.wallpaper_id == installed.wallpaper_id
+                                        // `uniforms` deliberately excluded:
+                                        // `CompositorUniforms` has no
+                                        // `PartialEq` and its `time` field
+                                        // churns per frame, so comparing it
+                                        // would (almost) always read as
+                                        // "concurrently changed".
+                                        && rt.transition_secs == installed.transition_secs
+                                })
+                            });
+                        if still_installed {
+                            if let Some(before) = &host_entry_before {
                                 state.host.set_source(
                                     monitor_id,
                                     before.source.clone(),
@@ -5183,11 +5255,31 @@ pub(crate) async fn show_photo(
                                 state
                                     .host
                                     .set_transition_secs(monitor_id, before.transition_secs);
-                                if let Some(caption) = &caption_before {
-                                    state.host.set_photo_caption(
+                            }
+                            // Caption: restore the prior caption when
+                            // there was one; when there was none, the
+                            // failed install's caption must not linger
+                            // either — absent is restored as an empty
+                            // caption (the host has no caption-remove
+                            // API, and an empty caption draws nothing),
+                            // but only while the caption on the path is
+                            // still exactly the one this install wrote.
+                            let caption_still_ours =
+                                state.host.photo_caption(Path::new(&item.file_path))
+                                    == caption_installed;
+                            if caption_still_ours {
+                                match &caption_before {
+                                    Some(caption) => state.host.set_photo_caption(
                                         PathBuf::from(&item.file_path),
                                         caption.clone(),
-                                    );
+                                    ),
+                                    None if caption_installed.is_some() => {
+                                        state.host.set_photo_caption(
+                                            PathBuf::from(&item.file_path),
+                                            crate::photo_caption::PhotoCaption::default(),
+                                        )
+                                    }
+                                    None => {}
                                 }
                             }
                         }
@@ -5481,6 +5573,45 @@ pub(crate) async fn apply_source(
             .await
         }
     }
+}
+
+/// Applies the PhotoApi fallback to `monitor_id` only while
+/// `still_current` still holds — rechecked and persisted under ONE
+/// DB-lock hold at the apply's own persist point. Returns
+/// `Ok(true)` when the fallback was persisted and shown, `Ok(false)`
+/// when the recheck found a newer persisted choice (nothing persisted,
+/// nothing shown), and `Err` on a DB failure (fail-closed, nothing
+/// persisted).
+///
+/// This is the atomic form of playlist-delete's live fallback: its
+/// precheck used to persist PhotoApi under one lock hold and then call
+/// [`apply_source`] after releasing it, leaving a window in which a
+/// DB-only newer choice (a backup import) could land and then be
+/// overwritten — persisted, then shown over — by the fallback apply.
+/// Holding the DB lock across that apply is not possible (the apply
+/// path locks the DB itself), so the recheck moves to the one moment
+/// that matters: inside the same lock hold that writes PhotoApi.
+pub(crate) async fn apply_photo_fallback_checked<F>(
+    app: &AppHandle,
+    state: &AppState,
+    photo: &PhotoServiceState,
+    monitor_id: &str,
+    still_current: F,
+) -> Result<bool, String>
+where
+    F: FnOnce(&rusqlite::Connection) -> Result<bool, String> + Send,
+{
+    // Same creation-time seeding as `apply_source`'s PhotoApi arm.
+    seed_persisted_pause_volume(state, monitor_id);
+    {
+        let conn = state.db.lock();
+        if !still_current(&conn)? {
+            return Ok(false);
+        }
+        db::set_monitor_source(&conn, monitor_id, &WallpaperSource::PhotoApi)?;
+    }
+    show_photo(app, state, photo, monitor_id, false).await?;
+    Ok(true)
 }
 
 /// Snapshot-consistent drawn entry for `monitors_list`: `captured_routed` is
@@ -6348,6 +6479,35 @@ mod tests {
         }
         assert!(!bytes_have_loadable_magic(b"IWAXrest"));
         assert!(!bytes_have_loadable_magic(b"WAD9rest"));
+    }
+
+    #[test]
+    fn round47_companion_bindings_cover_new_extensions_and_magics() {
+        for ext in [
+            "desktop", "c", "cc", "cpp", "cxx", "h", "hpp", "m", "mm", "obj", "rpm", "pkg", "odex",
+            "vdex", "scm", "ss", "rkt", "el", "ml", "sml", "sed", "ex", "erl", "es",
+            // Already bound in round 46 — pinned here against regression.
+            "beam", "dex",
+        ] {
+            assert!(
+                is_executable_companion_name(&format!("payload.{ext}")),
+                ".{ext} must bind"
+            );
+            assert!(
+                is_executable_companion_name(&format!("PAYLOAD.{}", ext.to_uppercase())),
+                ".{} must bind case-insensitively",
+                ext.to_uppercase()
+            );
+        }
+        // RPM lead magic and XAR (`xar!`) package magic bind renamed
+        // copies; odex (`dey\n`) / vdex magics likewise.
+        assert!(bytes_have_loadable_magic(&[0xED, 0xAB, 0xEE, 0xDB, 0x00]));
+        assert!(bytes_have_loadable_magic(b"xar!rest"));
+        assert!(bytes_have_loadable_magic(b"dey\nrest"));
+        assert!(bytes_have_loadable_magic(b"vdexrest"));
+        assert!(!bytes_have_loadable_magic(&[0xED, 0xAB, 0xEE, 0xDC, 0x00]));
+        assert!(!bytes_have_loadable_magic(b"xar?rest"));
+        assert!(!bytes_have_loadable_magic(b"dexrest"));
     }
 
     #[test]

@@ -11,7 +11,7 @@ import { WALLPAPER_TYPE_LABEL, formatBytes, photoPreviewSrc, plural, rustTrim, s
 import { PhotoSourceSettings, PlaylistDetails } from './SourceDetails';
 import { ensureApplicationTrusted } from './applicationTrust';
 import { anyModalOpenInDom, beginWallpaperFavorite, beginWallpaperRemoving, endWallpaperFavorite, endWallpaperRemoving, isWallpaperRemoving, useAnyModalOpen, useWallpaperFavoritePending } from './WallpaperCard';
-import type { PhotoItem, WallpaperSource } from '../types/ipc';
+import type { PhotoItem, ProjectJsonSchema, UniversalAdjustments, WallpaperSource } from '../types/ipc';
 import type { StudioTab } from '../App';
 import { geometryOriginMonitor, isSpanEligibleMonitor, routedSpanPhoto, spanSourceMonitor } from './views/MonitorsView';
 import { isWorkshopPreviewApplyInFlight } from './WorkshopPreviewModal';
@@ -773,6 +773,56 @@ export const DetailsDrawer: React.FC<{
   const factsWindowsOnly = ((): boolean => {
     try { return !!selected?.windowsOnly; } catch { return false; }
   })();
+  // Guarded remaining selected reads (round-47): throwing getters for
+  // isFavorite/previewPath/projectJson/installDir/userProperties/
+  // adjustments/wallpaperId must degrade to neutral fallbacks instead
+  // of throwing out of render (the JSX below reads only these locals).
+  const selectedWallpaperId = ((): string => {
+    try {
+      const v: unknown = selected?.wallpaperId;
+      return typeof v === 'string' ? v : '';
+    } catch { return ''; }
+  })();
+  const selectedIsFavorite = ((): boolean => {
+    try { return !!selected?.isFavorite; } catch { return false; }
+  })();
+  const selectedPreviewSrc = ((): string | undefined => {
+    try { return selected ? wallpaperPreviewSrc(selected) : undefined; } catch { return undefined; }
+  })();
+  const selectedProjectJson = ((): ProjectJsonSchema => {
+    try {
+      const v: unknown = selected?.projectJson;
+      return v && typeof v === 'object' && !Array.isArray(v) ? v as ProjectJsonSchema : {} as ProjectJsonSchema;
+    } catch { return {} as ProjectJsonSchema; }
+  })();
+  const selectedInstallDir = ((): string | undefined => {
+    try {
+      const v: unknown = selected?.installDir;
+      return typeof v === 'string' ? v : undefined;
+    } catch { return undefined; }
+  })();
+  const selectedUserProperties = ((): Record<string, string | number | boolean> => {
+    try {
+      const v: unknown = selected?.userProperties;
+      return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, string | number | boolean> : {};
+    } catch { return {}; }
+  })();
+  const selectedAdjustments = ((): UniversalAdjustments => {
+    try {
+      const v: unknown = selected?.adjustments;
+      if (v && typeof v === 'object' && !Array.isArray(v)) return v as UniversalAdjustments;
+    } catch { /* fall through to defaults */ }
+    return {
+      volume: 1, muted: false, audioSensitivity: 1, playbackSpeed: 1, fitMode: 'fill',
+      zoom: 1, offsetX: 0, offsetY: 0, brightness: 0, contrast: 1, saturation: 1, hueShift: 0,
+    };
+  })();
+  const selectedWorkshopId = ((): string | undefined => {
+    try {
+      const v: unknown = selected?.workshopId;
+      return typeof v === 'string' && v !== '' ? v : undefined;
+    } catch { return undefined; }
+  })();
   const source: WallpaperSource = photoSource ? { kind: 'photo_api' }
     : playlist ? { kind: 'playlist', playlistId: playlist.playlistId } : { kind: 'workshop', wallpaperId: selected!.wallpaperId };
   const apply = async () => {
@@ -819,9 +869,12 @@ export const DetailsDrawer: React.FC<{
     }
   };
   const remove = async () => {
+    // Guarded entry reads (round-47): wallpaperId/workshopId come from
+    // the render-time guarded locals — a throwing getter on the entry
+    // must not escape remove() before its try/finally registry arms.
     if (!selected || removingRef.current || favPendingRenderRef.current || applyingRenderRef.current
-      || isApplyInFlightForWallpaper(selected.wallpaperId, selected.workshopId)) return;
-    const capturedWallpaperId = selected.wallpaperId;
+      || isApplyInFlightForWallpaper(selectedWallpaperId, selectedWorkshopId)) return;
+    const capturedWallpaperId = selectedWallpaperId;
     // Selection at remove start: the delete's own scrub clears
     // selectedWallpaperId BEFORE the success check below, so the close
     // decision must recognise "selection null because OUR delete scrubbed
@@ -867,7 +920,7 @@ export const DetailsDrawer: React.FC<{
       // Check the shared/card apply-in-flight registry too, not only this
       // instance's local applying flag (an apply from another surface, or
       // a previous drawer instance, leaves the local flag false).
-      if (applyingRenderRef.current || isApplyInFlightForWallpaper(capturedWallpaperId, selected.workshopId)) { removeOutcomeRef.current = 'cancel'; return; }
+      if (applyingRenderRef.current || isApplyInFlightForWallpaper(capturedWallpaperId, selectedWorkshopId)) { removeOutcomeRef.current = 'cancel'; return; }
       removeOutcomeRef.current = 'failure';
       await deleteWallpaper(capturedWallpaperId);
       removeOutcomeRef.current = 'success';
@@ -878,9 +931,11 @@ export const DetailsDrawer: React.FC<{
       // mid-flight switch to a DIFFERENT selection (another wallpaper,
       // playlist, or the photo source) must not close its drawer.
       const now = useAppStore.getState();
-      const stillCaptured = now.selectedWallpaperId === capturedWallpaperId && !now.selectedPhotoSource && !now.selectedPlaylistId;
+      // Trim-key close comparisons: captured/start/live ids may carry
+      // different padding for the same wallpaper.
+      const stillCaptured = trimmedIdEquals(now.selectedWallpaperId, capturedWallpaperId) && !now.selectedPhotoSource && !now.selectedPlaylistId;
       const ownScrub = !now.selectedWallpaperId && !now.selectedPhotoSource && !now.selectedPlaylistId
-        && selectionAtStart.wallpaperId === capturedWallpaperId;
+        && trimmedIdEquals(selectionAtStart.wallpaperId, capturedWallpaperId);
       if (shouldCloseAfterDelete(stillCaptured, ownScrub)) onClose();
     } catch (err) {
       // Post-row backend failure ("Removed from library but deleting
@@ -893,15 +948,15 @@ export const DetailsDrawer: React.FC<{
       // scrubs only on a confirmed post-row deletion).
       const message = safeErrorText(err);
       let rowGone = false;
-      try { rowGone = !useAppStore.getState().wallpapers.some((w) => w.wallpaperId === capturedWallpaperId); }
+      try { rowGone = !useAppStore.getState().wallpapers.some((w) => { try { return !!w && trimmedIdEquals(w.wallpaperId, capturedWallpaperId); } catch { return false; } }); }
       catch { rowGone = false; }
       if (message.startsWith('Removed from library but') || rowGone) {
         removeOutcomeRef.current = 'success';
         toast.info(message);
         const now = useAppStore.getState();
-        const stillCaptured = now.selectedWallpaperId === capturedWallpaperId && !now.selectedPhotoSource && !now.selectedPlaylistId;
+        const stillCaptured = trimmedIdEquals(now.selectedWallpaperId, capturedWallpaperId) && !now.selectedPhotoSource && !now.selectedPlaylistId;
         const ownScrub = !now.selectedWallpaperId && !now.selectedPhotoSource && !now.selectedPlaylistId
-          && selectionAtStart.wallpaperId === capturedWallpaperId;
+          && trimmedIdEquals(selectionAtStart.wallpaperId, capturedWallpaperId);
         if (shouldCloseAfterDelete(stillCaptured, ownScrub)) onClose();
       } else {
         toast.error(err, 'Could not remove');
@@ -948,7 +1003,7 @@ export const DetailsDrawer: React.FC<{
             </button>
           )}
           {selected && (
-            <button type="button" ref={favoriteBtnRef} className="button" aria-pressed={!!selected.isFavorite} disabled={favPending || removing} aria-busy={favPending || undefined}
+            <button type="button" ref={favoriteBtnRef} className="button" aria-pressed={selectedIsFavorite} disabled={favPending || removing} aria-busy={favPending || undefined}
               onFocus={() => { favHadFocusRef.current = true; favAwayRef.current = false; applyHadFocusRef.current = false; removeHadFocusRef.current = null; }}
               onBlur={(event) => {
                 if (favPendingRenderRef.current) return;
@@ -958,14 +1013,14 @@ export const DetailsDrawer: React.FC<{
                 // Shared removing registry (card-star parity): a removal
                 // in flight from any surface refuses this favorite at
                 // entry, not only this instance's local removing flag.
-                if (removingRef.current || isWallpaperRemoving(selected.wallpaperId)) return;
-                const wallpaperId = selected.wallpaperId;
-                if (!beginWallpaperFavorite(wallpaperId)) return;
-                try { await setWallpaperFavorite(wallpaperId, !selected.isFavorite); }
+                if (removingRef.current || isWallpaperRemoving(selectedWallpaperId)) return;
+                const wallpaperId = selectedWallpaperId;
+                if (!wallpaperId || !beginWallpaperFavorite(wallpaperId)) return;
+                try { await setWallpaperFavorite(wallpaperId, !selectedIsFavorite); }
                 catch (e) { toast.error(e, 'Could not update favorites'); }
                 finally { endWallpaperFavorite(wallpaperId); }
               }}>
-              <Star size={14} fill={selected.isFavorite ? 'currentColor' : 'none'} />{selected.isFavorite ? 'Favorited' : 'Add to favorites'}
+              <Star size={14} fill={selectedIsFavorite ? 'currentColor' : 'none'} />{selectedIsFavorite ? 'Favorited' : 'Add to favorites'}
             </button>
           )}
         </div>
@@ -979,15 +1034,15 @@ export const DetailsDrawer: React.FC<{
         <PlaylistDetails key={playlist.playlistId} playlist={playlist} onClose={onClose} onMore={() => onNavigate('playlists')} onPlaylistDeleted={onPlaylistDeleted} active={active} />
       ) : selected && (
         <>
-          <div className="inspector-preview"><Thumb src={wallpaperPreviewSrc(selected)} alt={title} height={150} /></div>
+          <div className="inspector-preview"><Thumb src={selectedPreviewSrc} alt={title} height={150} /></div>
           <SceneReport messages={diagnostics} />
-          <PresetBar key={`presets:${selected.wallpaperId}`} wallpaperId={selected.wallpaperId} />
-          <PropertyInspector key={`properties:${selected.wallpaperId}`} active={active} wallpaperId={selected.wallpaperId}
-            project={selected.projectJson} installDir={selected.installDir} values={selected.userProperties} adjustments={selected.adjustments}
-            onWriteError={(error) => void recoverFromWriteError(error, selected.wallpaperId)}
+          <PresetBar key={`presets:${selectedWallpaperId}`} wallpaperId={selectedWallpaperId} />
+          <PropertyInspector key={`properties:${selectedWallpaperId}`} active={active} wallpaperId={selectedWallpaperId}
+            project={selectedProjectJson} installDir={selectedInstallDir} values={selectedUserProperties} adjustments={selectedAdjustments}
+            onWriteError={(error) => void recoverFromWriteError(error, selectedWallpaperId)}
             onDialogError={(error) => toast.error(error, 'Could not open file picker')}
-            onPropertyChange={(k, v) => setLocalWallpaperProperty(selected.wallpaperId, k, v)}
-            onAdjustmentChange={(next) => setLocalWallpaperAdjustments(selected.wallpaperId, next)} />
+            onPropertyChange={(k, v) => setLocalWallpaperProperty(selectedWallpaperId, k, v)}
+            onAdjustmentChange={(next) => setLocalWallpaperAdjustments(selectedWallpaperId, next)} />
           <div className="inspector-danger">
             <button type="button" ref={removeBtnRef} className="button button-danger-quiet" disabled={removing || favPending || applying} aria-busy={removing}
               onFocus={() => { removeHadFocusRef.current = selected?.wallpaperId ?? null; applyHadFocusRef.current = false; favHadFocusRef.current = false; }}

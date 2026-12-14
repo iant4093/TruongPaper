@@ -209,7 +209,13 @@ pub fn is_reserved_video_host_path(request_path: &str) -> bool {
         // and trailing whitespace before one must not change the verdict —
         // only the whole-string edges were trimmed before.
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && *s != ".")
+        // Drop empty and dot-only segments like the VFS sanitizer — and
+        // folded comma-only segments (`，` U+FF0C folds to `,`): a
+        // length-1 comma is stripped to empty by DOS trailing-comma
+        // normalization at open time, so it drops rather than counting
+        // as a second segment here (mirrors the VFS `seg_folded == ","`
+        // drop in `sanitize_virtual_path`).
+        .filter(|s| !s.is_empty() && *s != "." && *s != ",")
         // Strip an NTFS alternate-data-stream suffix (`name.html:$DATA`,
         // `name.html:stream` — the colon may itself be a folded fullwidth
         // or small-form colon): the base file is what would be served.
@@ -780,6 +786,12 @@ mod tests {
         // Fold-first segment filtering: a segment that only folds to `.`
         // (ideographic full stop) is dropped before counting segments.
         assert!(is_reserved_video_host_path("\u{3002}/__video_host__.html"));
+        // Folded comma-only segments drop like the dot segment above
+        // (ASCII `,` and fullwidth `，` U+FF0C alike), mirroring the
+        // VFS sanitizer's comma-segment drop.
+        assert!(is_reserved_video_host_path(",/__video_host__.html"));
+        assert!(is_reserved_video_host_path("\u{FF0C}/__video_host__.html"));
+        assert!(is_reserved_video_host_path(" ,/__video_host__.html"));
         // Leading folded backslash (small-form) trims like a slash.
         assert!(is_reserved_video_host_path("\u{FE68}__video_host__.html"));
         // The shared fold_case gained math/squared folds in the crates

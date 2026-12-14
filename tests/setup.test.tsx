@@ -660,6 +660,48 @@ describe('round-42 #98 browser-preview installer reset', () => {
     }
   });
 
+  it('round-47 #98: EVENT holder PER-READ-FRESH getter — repair must re-read the WINDOW holder (identity stable + unregisterListener present on EVERY read), marker survives, unlisten works', async () => {
+    const eventHolderOf = () => (window as unknown as {
+      __TAURI_EVENT_PLUGIN_INTERNALS__: Record<string, unknown>;
+    }).__TAURI_EVENT_PLUGIN_INTERNALS__;
+    installBrowserPreviewMocksIfNeeded();
+    await invoke('settings_update', { settings: { fpsCap: 120 } });
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+    // Hostile window accessor returning a FRESH {} per read: assigning
+    // unregisterListener onto ONE captured fresh holder "repairs" that
+    // throwaway object — the next read is a new object without the field.
+    // Correct repair verifies by RE-READING the window holder and falls
+    // back to the wholesale defineProperty swap, so every later read
+    // returns the SAME repaired holder.
+    Object.defineProperty(window, '__TAURI_EVENT_PLUGIN_INTERNALS__', {
+      configurable: true, enumerable: true,
+      get() { return {}; },
+    });
+    const freshA = eventHolderOf();
+    const freshB = eventHolderOf();
+    expect(freshA).not.toBe(freshB); // precondition: per-read-fresh really holds
+    expect(typeof freshA.unregisterListener).not.toBe('function');
+    expect(() => installBrowserPreviewMocksIfNeeded()).not.toThrow();
+    // Cheap repair class (no backend reset): the seeded marker survives.
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+    const repairedA = eventHolderOf();
+    const repairedB = eventHolderOf();
+    expect(repairedA).toBe(repairedB); // identity stable across reads
+    expect(typeof repairedA.unregisterListener).toBe('function');
+    expect(typeof repairedB.unregisterListener).toBe('function');
+    let delivered = 0;
+    const un = await listen('round47-event-fresh', () => { delivered += 1; });
+    try {
+      await emit('round47-event-fresh', {});
+      expect(delivered).toBe(1);
+      expect(() => un()).not.toThrow();
+      await emit('round47-event-fresh', {});
+      expect(delivered).toBe(1);
+    } finally {
+      try { un(); } catch { /* already unlistened */ }
+    }
+  });
+
   it('round-46 #98: noop/throwing invoke + inert convertFileSrc probe legs — a sync-noop or sync-throwing invoke and an identity/throwing convertFileSrc are read as missing by the BEHAVIORAL probes (invoke forces fresh reinstall; convert repairs cheaply)', async () => {
     const internalsOf = () => (window as unknown as {
       __TAURI_INTERNALS__: Record<string, unknown>;

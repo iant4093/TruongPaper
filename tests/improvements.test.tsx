@@ -315,6 +315,33 @@ describe('wallpaper load errors', () => {
     expect(nowPlayingTitle()).not.toBe('No wallpaper selected');
   });
 
+  it('round-47 #96: App surviving-entry THROWING MESSAGE — an entry whose message getter throws renders its card with the fallback text while the good entry’s card renders verbatim (2 cards, no throw)', async () => {
+    await act(async () => { render(<App />); });
+    await screen.findByRole('button', { name: 'Details for Neon Rain City' });
+    const throwingMessage: Record<string, unknown> = { wallpaperId: NEON };
+    Object.defineProperty(throwingMessage, 'message', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('message getter exploded96'); },
+    });
+    await act(async () => {
+      useAppStore.setState({
+        wallpaperErrors: {
+          'DISPLAY-1': throwingMessage,
+          'DISPLAY-2': { wallpaperId: NEON, message: 'GPU lost app47' },
+        } as never,
+      });
+    });
+    await act(async () => {});
+    // Both cards render: the throwing-message entry degrades to the
+    // fallback sentence (never a render throw over the whole bar), the
+    // surviving good entry shows its verbatim backend message.
+    expect(screen.getAllByText(/Neon Rain City couldn.t be set as wallpaper/)).toHaveLength(2);
+    expect(screen.getByText('Wallpaper failed to load')).toBeTruthy();
+    expect(screen.getByText('GPU lost app47')).toBeTruthy();
+    expect(screen.getAllByRole('button', { name: /^Try again:/ })).toHaveLength(2);
+    expect(screen.getByRole('button', { name: 'Details for Neon Rain City' })).toBeTruthy();
+  });
+
   it('shows the same line in the tray popover and its Try again retries the display source', async () => {
     await act(async () => { render(<TrayApp />); });
     await screen.findByRole('button', { name: 'Next photo' });

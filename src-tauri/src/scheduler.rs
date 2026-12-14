@@ -4063,7 +4063,6 @@ async fn run_tick(
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-    let settings_interval = state.settings.lock().rotation_interval_seconds;
     let snapshot = {
         let conn = state.db.lock();
         crate::db::monitor_sources(&conn).and_then(|assigned| {
@@ -4099,6 +4098,12 @@ async fn run_tick(
     // planning for a monitor that is now suspended (`execute_plan`
     // rechecks again at execution time for suspends landing later still).
     let suspended = crate::power::rendering_suspended();
+    // The rotation interval likewise: sampled here, not at tick entry, so
+    // an interval change landing during the hashing await plans this tick
+    // at the new interval instead of the pre-await one (the outer loop's
+    // change gate would only replan on the *next* tick, after this tick's
+    // plans already executed at the stale interval).
+    let settings_interval = state.settings.lock().rotation_interval_seconds;
     scheduler.set_playable_workshop_ids(playable);
     let monitors = build_monitor_ticks(live, &assigned, &playlists, settings_interval, |id| {
         !suspended && state.host.monitor_should_render(id)
@@ -4794,7 +4799,11 @@ async fn execute(
                 // lock, and report superseded rather than a success the
                 // caller would record — the brief stale show itself cannot
                 // be unwound from here (see `execute_plan`).
-                match rotate_photo_for_locked_monitor(&app2, &photo, &monitor_id, false).await {
+                // `mix_favorites = true`, like the non-clone NextPhoto path
+                // (`show_photo(..., true)` in `execute_plan`, which this
+                // cloned branch replaces): a cloned draw must mix
+                // favorites at the same rate, not draw favorites-free.
+                match rotate_photo_for_locked_monitor(&app2, &photo, &monitor_id, true).await {
                     Ok(_item) => {
                         let Some(manual_current) = app2
                             .try_state::<AppState>()

@@ -1110,4 +1110,103 @@ describe('services/updates', () => {
     progressCb!({ event: 'Progress', data: { chunkLength: 25 } });
     expect(onProgress).toHaveBeenCalledTimes(settledCalls);
   });
+
+  it('round-47 #95: HOSTILE progress events — non-objects/no-data/throwing getters skip without escaping; NaN/negative/string chunks count 0 (callback still fires unchanged); negative/garbage totals read null; accumulation saturates at MAX_SAFE_INTEGER; a throwing onProgress never aborts the install', async () => {
+    const m = await freshModule();
+    const throwingEvent: Record<string, unknown> = {};
+    Object.defineProperty(throwingEvent, 'event', { configurable: true, enumerable: true, get() { throw new Error('event getter exploded47'); } });
+    const throwingChunk: Record<string, unknown> = { event: 'Progress', data: {} };
+    Object.defineProperty(throwingChunk.data as Record<string, unknown>, 'chunkLength', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('chunkLength getter exploded47'); },
+    });
+    const hostileEvents: unknown[] = [
+      null,
+      undefined,
+      'a-string-event',
+      42,
+      { event: 'Started', data: { contentLength: 100 } }, // → (0, 100)
+      { event: 'Progress', data: { chunkLength: 40 } }, // → (40, 100)
+      { event: 'Progress', data: { chunkLength: Number.NaN } }, // chunk 0 → (40, 100)
+      { event: 'Progress', data: { chunkLength: -5 } }, // chunk 0 → (40, 100)
+      { event: 'Progress', data: { chunkLength: '10' } }, // chunk 0 → (40, 100)
+      { event: 'Progress' }, // no data → skipped, NO callback
+      { event: 'Mystery', data: { chunkLength: 999 } }, // unknown kind → callback fires unchanged (40, 100)
+      throwingEvent, // catch → skipped, NO callback
+      throwingChunk, // catch → skipped, NO callback
+      { event: 'Started', data: { contentLength: -1 } }, // garbage total → (40, null)
+      { event: 'Started', data: { contentLength: '50' } }, // garbage total → (40, null)
+      { event: 'Progress', data: { chunkLength: 20 } }, // → (60, null)
+      { event: 'Progress', data: { chunkLength: Number.MAX_SAFE_INTEGER } }, // saturate → (MAX_SAFE, null)
+      { event: 'Progress', data: { chunkLength: Number.MAX_SAFE_INTEGER } }, // stays saturated
+    ];
+    const update = fakeUpdate();
+    update.download = vi.fn(async (cb: (e: unknown) => void) => {
+      for (const e of hostileEvents) cb(e);
+    }) as never;
+    checkMock.mockResolvedValue(update);
+    await m.checkForUpdate();
+    const onProgress = vi.fn();
+    await expect(m.installUpdate(onProgress)).resolves.toBeUndefined();
+    expect(update.install).toHaveBeenCalledTimes(1);
+    expect(invokeMock.mock.calls).toContainEqual(['restart_app_after_update']);
+    expect(onProgress.mock.calls).toEqual([
+      [0, 100],
+      [40, 100],
+      [40, 100],
+      [40, 100],
+      [40, 100],
+      [40, 100],
+      [40, null],
+      [40, null],
+      [60, null],
+      [Number.MAX_SAFE_INTEGER, null],
+      [Number.MAX_SAFE_INTEGER, null],
+    ]);
+    // Phase B — a THROWING onProgress callback: isolated per call, the
+    // download/install/restart sequence still completes.
+    const m2 = await freshModule();
+    const update2 = fakeUpdate([{ event: 'Started', data: { contentLength: 10 } }, { event: 'Progress', data: { chunkLength: 5 } }]);
+    checkMock.mockResolvedValue(update2);
+    await m2.checkForUpdate();
+    const throwingProgress = vi.fn(() => { throw new Error('progress callback exploded47'); });
+    await expect(m2.installUpdate(throwingProgress as never)).resolves.toBeUndefined();
+    expect(throwingProgress).toHaveBeenCalledTimes(2);
+    expect(update2.install).toHaveBeenCalledTimes(1);
+  });
+
+  it('round-47 #95: SYNCHRONOUS-REENTRANT check() — re-entering checkForUpdate from inside the plugin check call and from a notify listener joins the single flight (one plugin check, both callers resolve own clones)', async () => {
+    const m = await freshModule();
+    const update = fakeUpdate();
+    const innerPromises: Array<Promise<unknown>> = [];
+    // Phase A — the plugin double synchronously re-enters checkForUpdate
+    // DURING the first check() invocation (before any await settles):
+    // the slot was reserved synchronously at entry, so the reentrant
+    // call joins the same flight instead of racing a second check.
+    checkMock.mockImplementation(async () => {
+      innerPromises.push(m.checkForUpdate());
+      return update;
+    });
+    const outer = await m.checkForUpdate();
+    expect(outer).toMatchObject({ version: '1.1.0' });
+    expect(checkMock).toHaveBeenCalledTimes(1);
+    expect(innerPromises).toHaveLength(1);
+    const inner = (await innerPromises[0]) as { version: string } | null;
+    expect(inner).toMatchObject({ version: '1.1.0' });
+    expect(inner).not.toBe(outer); // own clone per caller
+    // Phase B — a notify listener synchronously re-enters during the
+    // publish: still the same flight (the slot clears only after the
+    // run settles), exactly one plugin check for the fresh module.
+    const m2 = await freshModule();
+    checkMock.mockReset();
+    checkMock.mockResolvedValue(fakeUpdate());
+    const listenerInner: Array<Promise<unknown>> = [];
+    m2.onUpdateChange(() => { listenerInner.push(m2.checkForUpdate()); });
+    const outer2 = await m2.checkForUpdate();
+    expect(outer2).toMatchObject({ version: '1.1.0' });
+    expect(checkMock).toHaveBeenCalledTimes(1);
+    expect(listenerInner).toHaveLength(1);
+    await expect(listenerInner[0]).resolves.toMatchObject({ version: '1.1.0' });
+    expect(checkMock).toHaveBeenCalledTimes(1);
+  });
 });

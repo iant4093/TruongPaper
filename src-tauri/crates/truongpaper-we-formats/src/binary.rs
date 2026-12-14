@@ -3391,6 +3391,83 @@ pub fn embedded_retained_bound(raw: &[u8]) -> u64 {
     bound.min(CAP)
 }
 
+/// Decodes a guessed-format container image (`PNG`/`JPEG`/`GIF`/`WebP`/…)
+/// to RGBA8 under an explicit retained-peak budget `cap`, for callers
+/// (the renderer's container-image route) that own their size limits:
+/// the [`embedded_retained_bound`] charge is computed from the raw
+/// bytes and rejected against `cap` BEFORE any decoder is constructed
+/// (decoder construction itself allocates the retained buffers the
+/// bound charges — a JPEG input copy, a PNG iCCP inflate), then the
+/// combined native + RGBA + WebP-retained + embedded peak must also
+/// fit `cap` before the decode runs. `cap == 0` rejects outright.
+/// Mirrors the container branch of
+/// [`decode_tex_mipmap_to_rgba8_with_dims`] (including its 16_384px
+/// side cap) with `cap` in place of the fixed 512 MiB ceiling.
+pub fn decode_container_image_bounded(bytes: &[u8], cap: u64) -> IoResult<image::RgbaImage> {
+    use image::ImageDecoder as _;
+    if cap == 0 {
+        return Err(invalid("Container image decode cap is zero"));
+    }
+    // Retained-input charge BEFORE `into_decoder`: construction alone
+    // allocates charged buffers, so a bound that busts the budget
+    // rejects here, before that allocation.
+    let embedded_extra = embedded_retained_bound(bytes);
+    if embedded_extra >= cap {
+        return Err(invalid(
+            "Decoded image too large to convert to RGBA8 within the size cap",
+        ));
+    }
+    let make_reader = || {
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| invalid(format!("Container image decode failed: {e}")))?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(16_384);
+        limits.max_image_height = Some(16_384);
+        limits.max_alloc = Some(cap);
+        reader.limits(limits);
+        Ok::<_, Error>(reader)
+    };
+    let probe = make_reader()?;
+    let decoder = probe
+        .into_decoder()
+        .map_err(|e| invalid(format!("Container image decode failed: {e}")))?;
+    let (w, h) = decoder.dimensions();
+    let native_bpp = (decoder.color_type().bytes_per_pixel() as u64).max(1);
+    let px = u64::from(w).saturating_mul(u64::from(h));
+    let rgba_bytes = px.saturating_mul(4);
+    let mut peak_bytes = if decoder.color_type() == image::ColorType::Rgba8 {
+        rgba_bytes
+    } else {
+        px.saturating_mul(native_bpp).saturating_add(rgba_bytes)
+    };
+    let retained_extra = webp_retained_peak(bytes, w, h)
+        .ok_or_else(|| invalid("WebP VP8L meta-Huffman group count exceeds the limit"))?;
+    peak_bytes = peak_bytes
+        .saturating_add(retained_extra)
+        .saturating_add(embedded_extra);
+    if peak_bytes > cap {
+        return Err(invalid(
+            "Decoded image too large to convert to RGBA8 within the size cap",
+        ));
+    }
+    let img = make_reader()?
+        .decode()
+        .map_err(|e| invalid(format!("Container image decode failed: {e}")))?;
+    let decoded_rgba = u64::from(img.width())
+        .checked_mul(u64::from(img.height()))
+        .and_then(|pixels| pixels.checked_mul(4));
+    if !decoded_rgba.is_some_and(|b| b <= cap) {
+        return Err(invalid(
+            "Decoded image too large to convert to RGBA8 within the size cap",
+        ));
+    }
+    Ok(match img {
+        image::DynamicImage::ImageRgba8(buf) => buf,
+        other => other.to_rgba8(),
+    })
+}
+
 /// Backwards-compatible wrapper over
 /// [`decode_tex_mipmap_to_rgba8_with_dims`]: drops the decoded
 /// dimensions. For an embedded container those may differ from
@@ -4626,6 +4703,27 @@ mod tests {
             .unwrap();
         let out = decode_tex_mipmap_to_rgba8(TexFormat::RGBA8888, 13, &mip(2, 1, png)).unwrap();
         assert_eq!(out, vec![1, 2, 3, 255, 1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn decode_container_image_bounded_charges_before_decoder() {
+        let mut png = Vec::new();
+        let img = image::RgbaImage::from_pixel(2, 1, image::Rgba([1, 2, 3, 255]));
+        img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        // Generous cap: decodes exactly like the in-crate container path.
+        let out = decode_container_image_bounded(&png, 512 * 1024 * 1024).unwrap();
+        assert_eq!(out.into_raw(), vec![1, 2, 3, 255, 1, 2, 3, 255]);
+        // A cap below the 8-byte RGBA peak rejects (any retained charge
+        // only raises the peak).
+        assert!(decode_container_image_bounded(&png, 4).is_err());
+        // Zero cap rejects outright.
+        assert!(decode_container_image_bounded(&png, 0).is_err());
+        // A malformed JPEG scan fails the retained bound closed at its
+        // 512 MiB cap, so even a mid-size budget rejects BEFORE the
+        // decoder is constructed.
+        let junk_jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        assert!(decode_container_image_bounded(&junk_jpeg, 1024 * 1024).is_err());
     }
 
     #[test]

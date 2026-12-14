@@ -378,6 +378,9 @@ const snapshotPlaylistRow = (entry: unknown): Playlist | null => {
     try {
       if (Array.isArray(rawItems)) {
         for (const item of rawItems) {
+          // Backend item cap: stop collecting past the limit (the row
+          // truncates there too) instead of building an unbounded list.
+          if (items.length >= MAX_PLAYLIST_ITEMS) break;
           try {
             if (!item || typeof item !== 'object') continue;
             const it = item as { kind?: unknown; wallpaperId?: unknown };
@@ -399,18 +402,41 @@ const snapshotPlaylistRow = (entry: unknown): Playlist | null => {
       const rawTransition = rec.transition;
       if (rawTransition && typeof rawTransition === 'object' && !Array.isArray(rawTransition)) {
         const tr = rawTransition as { type?: unknown; durationSeconds?: unknown };
-        if ((tr.type === 'crossfade' || tr.type === 'blur_dissolve' || tr.type === 'liquid_glass')
+        // Backend sanitize parity: legacy transition spellings
+        // canonicalize (smooth_crossfade -> crossfade,
+        // liquid_glass_morph -> liquid_glass, unknown -> liquid_glass)
+        // instead of dropping the transition outright.
+        if (typeof tr.type === 'string'
           && typeof tr.durationSeconds === 'number' && Number.isFinite(tr.durationSeconds)) {
-          transition = { type: tr.type, durationSeconds: tr.durationSeconds };
+          transition = { type: canonicalTransitionType(tr.type), durationSeconds: tr.durationSeconds };
         }
       }
     } catch { transition = undefined; }
+    // Backend read-sanitize parity (`playlist_from_row`): name is
+    // Rust-trimmed and capped at 128 chars with an "Untitled" fallback
+    // for a blank/non-string stored name; the interval must be an
+    // integer >= 0 (u64 range) or it reads as 0; items are capped at
+    // the backend limit; and a mode none of the surviving items is
+    // allowed in falls back to mixed (only when items are non-empty).
+    let safeName = 'Untitled';
+    try {
+      if (typeof name === 'string') {
+        const trimmedName = rustTrim(name);
+        if (trimmedName !== '') safeName = [...trimmedName].slice(0, MAX_NAME_CHARS).join('');
+      }
+    } catch { safeName = 'Untitled'; }
+    const safeItems = items.length > MAX_PLAYLIST_ITEMS ? items.slice(0, MAX_PLAYLIST_ITEMS) : items;
+    const safeMode: Playlist['mode'] = mode === 'photos_only' || mode === 'workshop_only' || mode === 'mixed' ? mode : 'mixed';
+    const effectiveMode: Playlist['mode'] = safeItems.length > 0
+      && !safeItems.some((i) => safeMode === 'mixed' ? true : safeMode === 'photos_only' ? i.kind === 'photo_api_draw' : i.kind === 'workshop')
+      ? 'mixed'
+      : safeMode;
     return {
       playlistId: rustTrim(rawId),
-      name: typeof name === 'string' && name !== '' ? name : 'Playlist',
-      mode: mode === 'photos_only' || mode === 'workshop_only' ? mode : 'mixed',
-      intervalSeconds: typeof intervalSeconds === 'number' && Number.isFinite(intervalSeconds) ? intervalSeconds : 0,
-      items,
+      name: safeName,
+      mode: effectiveMode,
+      intervalSeconds: isValidIntervalSeconds(intervalSeconds) ? intervalSeconds as number : 0,
+      items: safeItems,
       ...(transition ? { transition } : {}),
     };
   } catch { return null; }
@@ -1034,7 +1060,10 @@ export const PlaylistsView: React.FC<{
     // Guarded live reads: a throwing/null getState() fails CLOSED
     // (abort) instead of throwing out of the click handler.
     let editGateOk = false;
-    try { editGateOk = !!playlistsLoaded && !loadFailed && !!useAppStore.getState().playlistsLoaded && !useAppStore.getState().loadFailed; } catch { editGateOk = false; }
+    try {
+      const live = useAppStore.getState() as unknown as { playlistsLoaded?: unknown; loadFailed?: unknown } | null;
+      editGateOk = !!playlistsLoaded && !loadFailed && !!live?.playlistsLoaded && !live?.loadFailed;
+    } catch { editGateOk = false; }
     if (!editGateOk) return;
     if (draftDirty && !(await confirmDiscardDraft())) return;
     if (!playlistsLoadGateOk()) return;
@@ -1161,7 +1190,10 @@ export const PlaylistsView: React.FC<{
     // Guarded live reads: a throwing/null getState() fails CLOSED
     // (abort) instead of throwing out of the click handler.
     let deleteGateOk = false;
-    try { deleteGateOk = !!playlistsLoaded && !loadFailed && !!useAppStore.getState().playlistsLoaded && !useAppStore.getState().loadFailed; } catch { deleteGateOk = false; }
+    try {
+      const live = useAppStore.getState() as unknown as { playlistsLoaded?: unknown; loadFailed?: unknown } | null;
+      deleteGateOk = !!playlistsLoaded && !loadFailed && !!live?.playlistsLoaded && !live?.loadFailed;
+    } catch { deleteGateOk = false; }
     if (!deleteGateOk) return;
     const draftAtDelete = livePlaylistsDraftRef.current;
     const users = usedBy(p.playlistId);
@@ -1937,7 +1969,12 @@ export const PlaylistsView: React.FC<{
             }
           }
         } else {
-          effectiveMissing = [...writtenImportedKeys].filter((key) => !Object.hasOwn(rollbackProps, key)).length;
+          // No fresh wallpaper to re-read: a key with a captured
+          // during-restore edit (seeded into effectiveRollback above)
+          // is restored by the rollback writes, so it must NOT count
+          // as missing — only written keys with no rollback target
+          // AND no preserved edit remain live as imported values.
+          effectiveMissing = [...writtenImportedKeys].filter((key) => !Object.hasOwn(effectiveRollback, key)).length;
         }
         rollbackMissingKeys = effectiveMissing;
         // Adjustments roll back PER KEY (not whole-object): a key edited
@@ -1999,6 +2036,10 @@ export const PlaylistsView: React.FC<{
             let target = effectiveRollback[propKey];
             let keyFailed = false;
             let quiescent = false;
+            // Whether this key currently counts in rollbackMissingKeys
+            // as "imported value remains live" (revert adopted below
+            // with no prior/default target); kept in sync per attempt.
+            let revertMissingCounted = false;
             for (let attempt = 0; attempt < 25 && !quiescent; attempt += 1) {
               try { await wallpaperWrites.drain(`prop:${preset.wallpaperId}:`); }
               catch (err) { noteError(err); keyFailed = true; }
@@ -2010,6 +2051,25 @@ export const PlaylistsView: React.FC<{
                   && (typeof freshValue === 'string' || typeof freshValue === 'number' || typeof freshValue === 'boolean')
                   && !sameValue(freshValue, importedProps[propKey]) && !sameValue(freshValue, rollbackProps[propKey])) {
                   target = freshValue as string | number | boolean;
+                  if (revertMissingCounted) { revertMissingCounted = false; rollbackMissingKeys = Math.max(0, rollbackMissingKeys - 1); }
+                } else if (freshValue !== undefined
+                  && (sameValue(freshValue, importedProps[propKey]) || sameValue(freshValue, rollbackProps[propKey]))) {
+                  // Revert adoption: the user undid their during-restore
+                  // edit (fresh now equals the imported or prior value)
+                  // — adopt that fresh value and clear the seeded
+                  // capture instead of resurrecting the undone edit as
+                  // the rollback target for this key.
+                  delete preservedPropEdits[propKey];
+                  if (Object.hasOwn(rollbackProps, propKey)) {
+                    target = rollbackProps[propKey];
+                    if (revertMissingCounted) { revertMissingCounted = false; rollbackMissingKeys = Math.max(0, rollbackMissingKeys - 1); }
+                  } else {
+                    // No prior/default to restore: the imported value
+                    // stays live (counted missing below), so write it
+                    // back explicitly rather than the seeded edit.
+                    target = importedProps[propKey];
+                    if (!revertMissingCounted) { revertMissingCounted = true; rollbackMissingKeys += 1; }
+                  }
                 }
               }
               const generationBeforeInvoke = wallpaperWrites.scheduleGeneration();
@@ -2047,7 +2107,11 @@ export const PlaylistsView: React.FC<{
           for (let pass = 0; pass < 100 && !adjustmentsQuiescent; pass += 1) {
             try { await wallpaperWrites.drain(adjustmentWriteKey(preset.wallpaperId)); } catch { /* best effort: the re-read below still sees local state */ }
             const generationBeforeInvoke = wallpaperWrites.scheduleGeneration();
-            await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: fresh ? mergeAdjustments(readFreshAdjustments()) : snapshotAdjustments });
+            // Always the merge (never the bare snapshot): when no fresh
+            // adjustments can be read, mergeAdjustments(undefined) still
+            // applies the captured during-restore adjustment edits over
+            // the snapshot instead of silently dropping them.
+            await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: mergeAdjustments(readFreshAdjustments()) });
             const scheduledDuringInvoke = wallpaperWrites.keysScheduledSince(adjustmentWriteKey(preset.wallpaperId), generationBeforeInvoke).length > 0
               || wallpaperWrites.hasPending(adjustmentWriteKey(preset.wallpaperId));
             if (!scheduledDuringInvoke) adjustmentsQuiescent = true;

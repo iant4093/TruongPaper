@@ -2139,6 +2139,63 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           delete out[prop.key];
         }
       }
+      // Invalid stored/definition sanitation (round-47): a PRESENT but
+      // malformed value (foreign seeded state) that the branch above
+      // kept verbatim must judge the value its control DISPLAYS —
+      // slider: a non-numeric value displays the definition clamped
+      // into [min, max] (or min when the definition is non-numeric
+      // too); bool: a non-boolean value displays propertyBoolValue's
+      // parse (WE spellings count, junk reads unchecked/false);
+      // color: an invalid value displays the white picker fallback
+      // ('1 1 1'). Applies equally to a substituted definition default.
+      let finalHas = false;
+      let finalVal: unknown;
+      try {
+        finalHas = Object.hasOwn(out, prop.key);
+        finalVal = finalHas ? out[prop.key] : undefined;
+      } catch { finalHas = false; finalVal = undefined; }
+      if (finalHas && (prop.type === 'slider' || prop.type === 'bool' || prop.type === 'color')) {
+        let sanitized: string | number | boolean | undefined;
+        let hasSanitized = false;
+        if (prop.type === 'slider') {
+          let invalidSlider = false;
+          try { invalidSlider = !Number.isFinite(Number(finalVal)); } catch { invalidSlider = true; }
+          if (invalidSlider) {
+            const minNum = Number(prop.min);
+            const min = Number.isFinite(minNum) ? minNum : 0;
+            const maxNum = Number(prop.max);
+            const max = Math.max(min, Number.isFinite(maxNum) ? maxNum : 100);
+            let defNum = NaN;
+            try { defNum = Number(prop.value); } catch { defNum = NaN; }
+            const fallbackNum = Number.isFinite(defNum) ? defNum : min;
+            sanitized = Math.min(max, Math.max(min, fallbackNum));
+            hasSanitized = true;
+          }
+        } else if (prop.type === 'bool') {
+          if (typeof finalVal !== 'boolean') {
+            sanitized = propertyBoolValue(finalVal as string | number | boolean | undefined);
+            hasSanitized = true;
+          }
+        } else {
+          const isValidColor = (v: unknown): boolean => {
+            if (typeof v !== 'string') return false;
+            const t = v.trim();
+            if (t === '') return false;
+            if (t.startsWith('#')) return normalizeHex(t) !== null;
+            const parts = t.split(/[\s,]+/).filter(Boolean).map(Number);
+            return parts.length >= 3 && parts.every((n) => Number.isFinite(n));
+          };
+          if (!isValidColor(finalVal)) {
+            sanitized = '1 1 1';
+            hasSanitized = true;
+          }
+        }
+        if (hasSanitized) {
+          Object.defineProperty(out, prop.key, {
+            value: sanitized, enumerable: true, configurable: true, writable: true,
+          });
+        }
+      }
     }
     return out;
   }, [sortedProperties, values]);

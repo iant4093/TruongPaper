@@ -400,11 +400,18 @@ const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void; stack
       <span className="toast-text">{snap.message}</span>
       {snap.undo && (
         <button type="button" ref={undoRef} className="button toast-undo" disabled={undoing} aria-busy={undoing}
-          onClick={async () => {
+          onClick={async (event) => {
             // Await the undo before dismissing: on failure keep the toast (and say so)
             // instead of silently losing both the action and the chance to retry.
             const undoFn = snap.undo;
-            if (typeof undoFn !== 'function' || undoing) return;
+            // Synchronous ref check (not the `undoing` state closure): a
+            // rapid second click lands before the disable re-render, when
+            // the state still reads false but undoingRef is already true.
+            // The shared cross-mount double-click guard (see
+            // toastActionGuarded below) then stops the second landing of
+            // a physical double-click on a SUCCESSOR toast's Undo.
+            if (typeof undoFn !== 'function' || undoing || undoingRef.current) return;
+            if (toastActionGuarded(event.detail)) return;
             const hadFocus = document.activeElement === undoRef.current;
             undoAwayRef.current = false;
             undoingRef.current = true;
@@ -433,7 +440,15 @@ const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void; stack
           {undoing ? 'Undoing…' : 'Undo'}
         </button>
       )}
-      <button type="button" className="icon-button toast-close" aria-label="Dismiss message" disabled={undoing} onClick={() => dismissSelf()}><X size={14} /></button>
+      <button type="button" className="icon-button toast-close" aria-label="Dismiss message" disabled={undoing} onClick={(event) => {
+        // Shared with Undo (toastActionGuarded): a double-click's second
+        // landing must not dismiss the successor toast promoted into
+        // this slot, and the synchronous undoingRef check covers the
+        // pre-disable-render window (disabled={undoing} lags it).
+        if (undoingRef.current) return;
+        if (toastActionGuarded(event.detail)) return;
+        dismissSelf();
+      }}><X size={14} /></button>
     </div>
   );
 };
@@ -540,6 +555,13 @@ const makeDoubleClickGuard = () => {
   };
 };
 const confirmAnswerGuarded = makeDoubleClickGuard();
+/** Shared ToastItem Undo/Close guard: one instance for BOTH buttons (and
+ *  every toast), so a double-click on Undo-or-Close whose second landing
+ *  hits the successor toast promoted into the same slot — on either
+ *  button — is blocked, while a deliberate retry/click after any
+ *  await/task boundary (detail < 2) always lands. The auto-dismiss
+ *  timer deliberately bypasses it (it is not a click). */
+const toastActionGuarded = makeDoubleClickGuard();
 
 const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }) => {
   // Seeded-store guard: read `answer` fresh through guarded getState() (never

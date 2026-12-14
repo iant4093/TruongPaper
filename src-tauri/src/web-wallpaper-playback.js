@@ -1242,6 +1242,17 @@
     // it instead of clearing it as spent media.
     let deferredEndedRestart = false;
     try { deferredEndedRestart = !!mediaIntentStates.get(element)?.endedDeferredRestart; } catch {}
+    // Ended/paused captured safely BEFORE unparking (round-47): the
+    // branches below key off both, and a throwing getter there (after
+    // the parks were already consumed and the element re-tracked)
+    // lost the parked intent entirely — unparked, never re-recorded,
+    // never played. An unreadable read here returns with both parks
+    // intact, so a later reinsertion/prune sweep retries the reattach
+    // instead of the intent vanishing.
+    let capturedEnded;
+    let capturedPaused;
+    try { capturedEnded = element.ended; } catch { return; }
+    try { capturedPaused = element.paused; } catch { return; }
     unparkDetachedResume(element);
     unparkDetachedPlaying(element);
     noteMediaConnected(element);
@@ -1255,7 +1266,7 @@
     // rate does not disturb any remaining intent.)
     try { syncRate(element); } catch {}
     try {
-      if (element.ended) {
+      if (capturedEnded) {
         if (!deferredEndedRestart) {
           // `trackMedia` above just rejoined the strong `activeMedia`
           // set, but an ended element's intent is spent and no
@@ -1289,7 +1300,7 @@
         } catch {}
         try { element.currentTime = 0; } catch {}
         try {
-          element.play()?.catch(() => { if (element.paused) activeMedia.delete(element); });
+          element.play()?.catch(() => { try { if (element.paused) activeMedia.delete(element); } catch {} });
         } catch {
           activeMedia.delete(element);
         }
@@ -1302,22 +1313,39 @@
           // superseding it.
           recordDeferredPlay(element, false, deferredEndedRestart);
         } else if (hadPlaying) {
-          if (element.paused === false) pauseMedia(element);
+          if (capturedPaused === false) pauseMedia(element);
           else recordDeferredPlay(element, false, deferredEndedRestart);
         }
-      } else if (element.paused) {
+      } else if (capturedPaused) {
         if (element.isConnected === false) {
           activeMedia.delete(element);
           if (hadResume) parkDetachedResume(element);
           return;
         }
+        // Consume a parked ended-restart flag (round-47): this
+        // element is not ended, so the deferred restart-on-thaw seek
+        // is spent by this plain replay play() — leaving the flag set
+        // would let a later thaw seek-to-0 a resource that was never
+        // ended-deferred (mirrors the ended branch's consumption).
         try {
-          element.play()?.catch(() => { if (element.paused) activeMedia.delete(element); });
+          const state = mediaIntentStates.get(element);
+          if (state) state.endedDeferredRestart = false;
+        } catch {}
+        try {
+          element.play()?.catch(() => { try { if (element.paused) activeMedia.delete(element); } catch {} });
         } catch {
           activeMedia.delete(element);
         }
       }
-    } catch {}
+    } catch {
+      // Re-park on throw (round-47): anything below the pre-unpark
+      // capture that still throws (a hostile `isConnected` read, a
+      // recording leg) must not lose the parked intent the unparks
+      // above already consumed — restore whichever parks this call
+      // entered with, so the next sweep retries the reattach.
+      if (hadResume) { try { parkDetachedResume(element); } catch {} }
+      if (hadPlaying) { try { parkDetachedPlaying(element); } catch {} }
+    }
   }
   // Reinsertion records: walk each added subtree for parked media.
   function restoreDetachedMediaNodes(nodes) {
@@ -1701,7 +1729,14 @@
       // like the Animation post-start leg: a throwing `paused`/`ended`
       // read must not escape into the page's `play()` call.
       try {
-        if (!this.paused && !this.ended) pauseMedia(this);
+        // Guarded ended read, unknown = not-ended (round-47, mirroring
+        // the restart read below and the thaw): a throwing `ended`
+        // getter must not skip the already-playing pause — the whole
+        // condition previously threw into this catch with the sounding
+        // element left running through the host pause.
+        let endedNow = false;
+        try { endedNow = !!this.ended; } catch {}
+        if (!this.paused && !endedNow) pauseMedia(this);
       } catch {}
       // Ended-deferred restart (round-45): a `play()` issued while
       // the element has ended is explicit restart intent — record
@@ -2195,7 +2230,13 @@
     // ensures the maps even when no intent is recorded this time.
     wrapAttrMap(element);
     wrapChildSourceAttrMaps(element);
-    if (element.paused || element.ended) return;
+    if (element.paused) return;
+    // Guarded ended read, unknown = not-ended (round-47): a throwing
+    // `ended` getter previously escaped `pauseMedia` here (the wrapped
+    // `play()` leg's already-playing pause, and every sweep caller,
+    // lost the pause) instead of recording intent and pausing a
+    // known-unpaused element.
+    try { if (element.ended) return; } catch {}
     // Intent recorded here (possibly via the sweep's document query,
     // for an element `trackMedia` never saw): its resets — `emptied`
     // included — must be able to withdraw this intent.
@@ -3993,10 +4034,20 @@
           const state = mediaIntentStates.get(element);
           const restartEnded = !!state?.endedDeferredRestart;
           if (state) state.endedDeferredRestart = false;
-          if (restartEnded && element.ended) {
+          // Ended read guarded, unknown = not-ended (round-47): a
+          // throwing `ended` getter previously fell into the outer
+          // catch, which cleared the deferred intent — after the
+          // restart flag above was already consumed — losing the
+          // replay entirely. Unknown reads as not-ended, so the
+          // element still replays (native `play()` on an actually-ended
+          // element restarts in real engines; the seek above is only
+          // the belt-and-braces for a *known* ended read).
+          let ended = false;
+          try { ended = element.ended; } catch { ended = false; }
+          if (restartEnded && ended) {
             try { element.currentTime = 0; } catch {}
             element.play()?.catch(() => {});
-          } else if (!element.ended) {
+          } else if (!ended) {
             element.play()?.catch(() => {});
           }
         } catch {

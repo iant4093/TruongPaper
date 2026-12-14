@@ -635,12 +635,17 @@ impl Timeline {
         }
         if s.last.is_finite() {
             if s.playing {
-                let delta = (seconds - s.last).max(0.0);
+                // Delta in f64 from the f64-widened operands: the f32
+                // subtraction overflowed to infinity for a
+                // `-f32::MAX -> +f32::MAX` jump, poisoning the f64
+                // offset to its clamp bound instead of the true
+                // (finite, f64-representable) delta.
+                let delta = (seconds as f64 - s.last as f64).max(0.0);
                 // Accumulate in f64 (the field's native precision):
                 // a huge `seconds` delta saturates at the f64 bound
                 // via the clamp instead of overflowing to infinity;
                 // the f32 `frozen` mirror clamps to the f32 range.
-                s.offset = (s.offset + delta as f64).clamp(0.0, f64::MAX);
+                s.offset = (s.offset + delta).clamp(0.0, f64::MAX);
                 s.frozen = Some(s.offset.clamp(0.0, f32::MAX as f64) as f32);
                 // Playback advanced past the held frame: it is stale. A
                 // zero-delta sample consumed nothing, so the held-exact
@@ -1422,5 +1427,24 @@ mod tests {
         big.play();
         big.pause();
         assert_eq!(big.frame_at(0.0), 16_777_216.0);
+    }
+
+    #[test]
+    fn round47_effective_seconds_delta_in_f64_no_f32_overflow() {
+        // A `-f32::MAX -> +f32::MAX` jump: the f32 delta overflowed to
+        // infinity and poisoned the f64 offset to `f64::MAX`; the f64
+        // delta is the true finite span.
+        let t = tl(ZOOM);
+        t.play();
+        let mut s = t.play_state.get();
+        s.stateful = true;
+        s.playing = true;
+        s.last = -f32::MAX;
+        s.offset = 0.0;
+        s.frozen = None;
+        t.play_state.set(s);
+        let effective = t.effective_seconds(f32::MAX);
+        assert_eq!(effective, 2.0 * f32::MAX as f64);
+        assert!(effective.is_finite() && effective < f64::MAX);
     }
 }

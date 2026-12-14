@@ -196,12 +196,22 @@ vec3 BlendLinearBurn(vec3 b, float l) { return BlendLinearBurn(b, vec3(l)); }
 vec4 BlendLinearBurn(vec4 b, float l) { return BlendLinearBurn(b, vec4(l)); }
 #define BlendOpacity(base, blend, F, opacity) mix(base, F(base, blend), opacity)
 vec3 ApplyBlending(int mode, vec3 base, vec3 layer, float amount) {
+    // Modes 5/10 are Darker/Lighter Color (WE imageblending enum): the
+    // whole colour with the lesser/greater total luminance wins,
+    // returned unmixed (the amount is ignored, exactly like the enum
+    // modes in WE — not a per-channel min/max mixed toward the base).
+    if (mode == 5) return TpBlendLum(base) <= TpBlendLum(layer) ? base : layer;
+    if (mode == 10) return TpBlendLum(base) >= TpBlendLum(layer) ? base : layer;
     vec3 result = layer;
-    if (mode == 1 || mode == 5) result = min(base, layer);
+    if (mode == 1) result = min(base, layer);
     else if (mode == 2) result = base * layer;
-    else if (mode == 3) result = mix(1.0 - min(vec3(1.0), (1.0 - clamp(base, vec3(0.0), vec3(1.0))) / max(layer, vec3(1e-4))), layer, step(layer, vec3(0.0)));
+    // Mode 3 is BlendColorBurn per component, guard included: the
+    // scalar returns `l` itself for `l <= 0` and otherwise divides by
+    // the EXACT `l` (a `max(l, 1e-4)` denominator changed the result
+    // for every `0 < l < 1e-4` with `base` near 1).
+    else if (mode == 3) result = BlendColorBurn(base, layer);
     else if (mode == 4) result = max(base + layer - 1.0, vec3(0.0));
-    else if (mode == 6 || mode == 10) result = max(base, layer);
+    else if (mode == 6) result = max(base, layer);
     else if (mode == 7) result = base + layer - base * layer;
     else if (mode == 8) result = mix(min(vec3(1.0), base / max(1.0 - layer, vec3(1e-4))), layer, step(vec3(1.0), layer));
     else if (mode == 9) result = min(base + layer, vec3(1.0));

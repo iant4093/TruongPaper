@@ -123,6 +123,12 @@ export const LocalImport: React.FC<{
   // until the Escape keyUP, swallowing repeats at capture phase meanwhile.
   const suppressEscapeRepeatRef = useRef(false);
   const suppressEscapeTimerRef = useRef<number | null>(null);
+  // Escape-guard TIMER GENERATION: a clearTimeout that THROWS on
+  // re-arm leaves the PRIOR timer live; its callback must not disarm
+  // the NEW guard it knows nothing about. Every arm/clear bumps the
+  // generation and each timer callback only clears while its captured
+  // generation is still current — a stale prior timer fires as a no-op.
+  const suppressEscapeTimerGenRef = useRef(0);
   // Guarded focus for trigger/item sites: a throwing focus() (foreign
   // element/mock) must never escape the handler that called it.
   const safeFocus = (el: HTMLElement | null | undefined) => {
@@ -198,6 +204,10 @@ export const LocalImport: React.FC<{
     return hidden || visibilityHidden;
   };
   const clearSuppressEscapeGuard = () => {
+    // Invalidate any live timer callback FIRST: even if the
+    // clearTimeout below throws, no pending callback can later act
+    // on a guard armed after this clear.
+    suppressEscapeTimerGenRef.current += 1;
     suppressEscapeRepeatRef.current = false;
     if (suppressEscapeTimerRef.current !== null) {
       const timer = suppressEscapeTimerRef.current;
@@ -218,15 +228,25 @@ export const LocalImport: React.FC<{
     // (a fresh Escape then passes normally instead of being swallowed
     // forever by a timer-less latch).
     try {
+      // Bump the generation BEFORE clearing the prior timer: if that
+      // clear throws, the prior timer stays live but its callback sees
+      // a stale generation and no-ops instead of killing this new guard.
+      const gen = ++suppressEscapeTimerGenRef.current;
       if (suppressEscapeTimerRef.current !== null) {
         const previous = suppressEscapeTimerRef.current;
         suppressEscapeTimerRef.current = null;
-        try { window.clearTimeout(previous); } catch { /* clear guarded */ }
+        try { window.clearTimeout(previous); } catch { /* clear guarded: generation check covers the survivor */ }
       }
-      const timer = window.setTimeout(clearSuppressEscapeGuard, 5000);
+      const timer = window.setTimeout(() => {
+        if (suppressEscapeTimerGenRef.current === gen) clearSuppressEscapeGuard();
+      }, 5000);
       suppressEscapeTimerRef.current = timer;
       suppressEscapeRepeatRef.current = true;
     } catch {
+      // Disarm the new guard too (and invalidate any survivor timer):
+      // never leave the guard armed with no live failsafe — and never
+      // let a prior timer's callback clear a LATER guard either.
+      suppressEscapeTimerGenRef.current += 1;
       suppressEscapeTimerRef.current = null;
       suppressEscapeRepeatRef.current = false;
     }

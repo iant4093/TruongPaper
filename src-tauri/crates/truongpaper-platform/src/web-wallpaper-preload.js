@@ -235,9 +235,11 @@
   // `payload.x.value = ...`, the shape of every user-property entry) cannot
   // corrupt the buffered `cachedProps`/`cachedGeneral` objects later replays
   // are built from, whose nested `{value}` wrappers the merge shares with
-  // the dispatched delta. Bounded (depth/node budget; subtrees past the
-  // budget are shared as-is) and cycle-safe (one clone per source object,
-  // so cycles and shared references stay consistent within a delivery).
+  // the dispatched delta. Bounded (depth/node budget counting every
+  // visited value, key and slot, walks breaking over budget; subtrees
+  // past the budget are shared as-is) and cycle-safe (one clone per
+  // source object, so cycles and shared references stay consistent
+  // within a delivery).
   // Only plain data is cloned (arrays, plain objects — including ones
   // carrying a recovered literal `__proto__`, which arrive with a data
   // object as their prototype); class instances and other builtins pass by
@@ -264,9 +266,19 @@
     const seen = new Map();
     let nodes = 0;
     const cloneValue = (value, depth) => {
+      // Node budget counts every visited value (round-47), primitives
+      // included: a flat object/array of primitives previously cost one
+      // node for the container and nothing per entry, so a huge
+      // primitive-valued payload walked (and defined) every key/slot
+      // without ever reaching the cap. Seen hits (cycles/shared refs)
+      // are free — that subtree was already counted once — and the
+      // per-key/per-slot loop counts below bound holes and entries
+      // whose reads must stop at the cap. Over-budget values share
+      // as-is (the existing subtree rule for primitives is a no-op).
+      if (value && typeof value === 'object' && seen.has(value)) return seen.get(value);
+      if (++nodes > PAYLOAD_COPY_MAX_NODES) return value;
       if (!value || typeof value !== 'object') return value;
-      if (seen.has(value)) return seen.get(value);
-      if (depth > PAYLOAD_COPY_MAX_DEPTH || ++nodes > PAYLOAD_COPY_MAX_NODES) return value;
+      if (depth > PAYLOAD_COPY_MAX_DEPTH) return value;
       try {
         // Tag-based (not `instanceof`) so cross-realm Dates/RegExps clone too.
         const tag = Object.prototype.toString.call(value);
@@ -291,18 +303,24 @@
         // length read is captured first; an unreadable length falls
         // back to sharing the original array rather than throwing.
         let length;
-        try { length = value.length; } catch (err) { return value; }
+        // Length-throw fallback (round-47): unregister the just-created
+        // copy before returning the original — `seen` was already set
+        // above, so a later shared/cyclic reference to this array would
+        // otherwise resolve to the empty copy instead of the original
+        // this fallback returns now.
+        try { length = value.length; } catch (err) { seen.delete(value); return value; }
         for (let i = 0; i < length; i++) {
-          // Node budget counts every index slot (round-46): a hole
-          // previously cost nothing, so a huge sparse array walked
-          // its full length (and cloned elements past it) without
-          // ever reaching the cap. Counting the slot first means
-          // budget-exhausted slots share their element as-is
-          // (mirroring the depth/budget subtree rule) instead of
-          // being cloned — for holes that is a no-op assignment skip.
-          const overBudget = ++nodes > PAYLOAD_COPY_MAX_NODES;
+          // Node budget counts every index slot (round-46) and breaks
+          // over budget (round-47): a hole previously cost nothing, so
+          // a huge sparse array walked its full length (and cloned
+          // elements past it) without ever reaching the cap. Counting
+          // the slot first (before any element read) and breaking means
+          // the walk stops at the cap — the length restore below still
+          // gives the copy the captured length, with the remaining
+          // slots as holes.
+          if (++nodes > PAYLOAD_COPY_MAX_NODES) break;
           try {
-            if (i in value) copy[i] = overBudget ? value[i] : cloneValue(value[i], depth + 1);
+            if (i in value) copy[i] = cloneValue(value[i], depth + 1);
           } catch (err) { continue; }
         }
         // Restore the captured length (round-45): trailing holes (or
@@ -335,6 +353,12 @@
         return copy;
       }
       for (const key of ownKeys) {
+        // Node budget counts every key (round-47) and breaks over
+        // budget: counted before the key's value is read, so a huge
+        // flat object's accessor reads also stop at the cap instead
+        // of walking every key. Remaining keys are absent from the
+        // copy (the budget-exhausted subtree rule, at key granularity).
+        if (++nodes > PAYLOAD_COPY_MAX_NODES) break;
         try {
           const nested = payloadOwnValue(value, key);
           Object.defineProperty(copy, key, {
@@ -1434,7 +1458,7 @@
   // same value are deduped by the per-generation record inside
   // `deliverSetPausedValue`.
   const handleHostPausedTransition = (next) => {
-    const value = !!next;
+    let value = !!next;
     if (value !== hostPaused) {
       hostPaused = value;
       hostPausedGeneration += 1;
@@ -1444,6 +1468,16 @@
     if (switched) {
       try { deliverProperties(cachedProps, cachedGeneral, true); } catch (err) { /* best-effort */ }
     }
+    // Recapture after sync/replay (round-47): those steps run page
+    // getters/callbacks that can dispatch a newer pause transition
+    // (bumping `hostPausedGeneration` and delivering the fresh state
+    // reentrantly). Delivering the entry-captured `value` then would
+    // resurrect the old state under the new generation (the dedupe in
+    // `deliverSetPausedValue` compares against the fresh recorded
+    // value, so the stale one is not suppressed). The fresh
+    // `hostPaused` is suppressed by that dedupe when the nested
+    // transition already delivered it.
+    value = hostPaused;
     const listener = propertyListener;
     if (!listener) return;
     try { deliverSetPausedValue(listener, value, true); } catch (err) { /* guarded inside; belt-and-braces */ }
@@ -1714,8 +1748,21 @@
           return typeof currentFn === 'function' ? null : false;
         }
       }
+      // Reconcile-staleness recheck after the handler re-read
+      // (round-47): that re-read's getter can switch the listener or
+      // assign a newer snapshot (whose own reconcile already delivered
+      // the current diff) before returning — the handler identity
+      // checks above still pass, but invoking now would deliver this
+      // stale snapshot's diff to the superseded pass. Checked after
+      // the `files.slice()` copy too, so the recheck is the last step
+      // before invocation. Undo the pre-invoke record and return
+      // `null` (unknown/abort): the caller aborts this reconcile and
+      // the next pass re-derives the diff against the undo-restored
+      // delivered set.
+      const fileCopy = files.slice();
+      if (reconciliationStale()) { undoRecord(); return null; }
       try {
-        fn.call(listener, propertyName, files.slice());
+        fn.call(listener, propertyName, fileCopy);
       } catch (err) {
         safeConsoleError('[TruongPaper WebBridge] ' + name + ' error:', err);
       }
@@ -2164,6 +2211,19 @@
                 deliveryCalled = true;
                 markDeliveryCalled(listener, name, current, payload);
                 markWatcherReplayCalled(listener, name, payload);
+                // Listener-identity recheck after marking (round-47):
+                // marking can run a page getter that reassigns the
+                // current listener (its setter replay already delivered
+                // to the new listener) without bumping this payload's
+                // generation — the generation recheck alone would pass
+                // and invoke the superseded listener's fn. Skip this
+                // tick instead (fn not yet invoked, like a generation
+                // move).
+                if (propertyListener !== listener) {
+                  deliveryCalled = false;
+                  skipDelivery = true;
+                  break;
+                }
                 if (payloadGeneration(name) === generationAtRecord) break;
                 deliveryCalled = false;
               }
@@ -2190,6 +2250,11 @@
               if (attempt === 7) skipDelivery = true;
             }
             if (skipDelivery) return;
+            // Listener-identity recheck after the mark loop (round-47,
+            // belt-and-braces with the in-loop check above): marking
+            // was the last page-code-running step, and anything it
+            // switched away from `listener` must not be invoked now.
+            if (propertyListener !== listener) return;
             // The attempt was already flipped to called inside the
             // loop, after the last generation recheck (round-46).
             current.call(listener, deliveryCopy);
@@ -2549,6 +2614,17 @@
               deliveryCalled = true;
               markDeliveryCalled(listener, name, effectiveFn, payload);
               markWatcherReplayCalled(listener, name, payload);
+              // Listener-identity recheck after marking (round-47, as
+              // in the watcher loop): marking can run a page getter
+              // that reassigns the current listener without bumping
+              // this payload's generation — skip this replay instead
+              // of invoking the superseded listener's fn (the new
+              // listener's setter replay already delivered).
+              if (propertyListener !== listener) {
+                deliveryCalled = false;
+                skipDelivery = true;
+                break;
+              }
               if (payloadGeneration(name) === generationAtRecord) break;
               deliveryCalled = false;
             }
@@ -2565,6 +2641,9 @@
             if (attempt === 7) skipDelivery = true;
           }
           if (skipDelivery) return;
+          // Listener-identity recheck after the mark loop (round-47,
+          // belt-and-braces with the in-loop check above).
+          if (propertyListener !== listener) return;
           // The attempt was already flipped to called inside the
           // loop, after the last generation recheck (round-46).
           targetFn.call(listener, deliveryCopy);
@@ -2716,6 +2795,15 @@
         let wrapperDispatchDepth = 0;
         let activeWrapperTarget;
         const wrapper = function (...args) {
+          // Generation captured at ENTRY (round-47), before any
+          // resolve/unwrap/record below can run a page getter: those
+          // steps can dispatch a newer generation (delivering the
+          // fresh payload reentrantly), and a capture taken only after
+          // the resolve (the previous round-46 placement) compared
+          // against the already-moved generation and passed the stale
+          // `args` through. Both branches recheck against this entry
+          // capture after resolving and again after recording.
+          const generationAtEntry = payloadGeneration(name);
           if (wrapperDispatchDepth > 0) {
             // Re-entered while this wrapper is already dispatching: this
             // call arrived through a copy of the wrapper (or a recursive
@@ -2742,6 +2830,13 @@
             wrapperDispatchDepth += 1;
             try {
               if (args.length) recordDelivery(listener, name, target, canonicalDeliveredPayload(args[0]));
+              // Generation recheck after recording (round-47, as in
+              // the outer branch): the unwrap/record above can run a
+              // page getter dispatching a newer generation whose fresh
+              // payload already reached the target — suppress this
+              // stale reentrant call instead of resurrecting the old
+              // args after it. The `finally` still restores state.
+              if (args.length && payloadGeneration(name) !== generationAtEntry) return undefined;
               const result = target.apply(this, args);
               return result;
             } catch (err) {
@@ -2761,6 +2856,12 @@
               ? current
               : previous;
           if (typeof target === 'function') {
+            // Generation recheck after resolving (round-47): the
+            // resolve/unwrap above can run a page getter dispatching a
+            // newer generation — already delivered reentrantly to this
+            // target or its replacement — so suppress this stale call
+            // before recording anything under the new generation.
+            if (args.length && payloadGeneration(name) !== generationAtEntry) return undefined;
             // Record under the resolved (unwrapped) target actually called,
             // not under this wrapper: dispatch/setter replays that resolve
             // to `target` must recognise a payload already delivered
@@ -2787,9 +2888,12 @@
               // with the now-stale `args` would resurrect the old
               // payload after the fresh one. Suppress this call; the
               // `finally` below still restores the dispatch state.
-              const generationAtRecord = payloadGeneration(name);
+              // Compared against the ENTRY capture (round-47), not a
+              // post-resolve capture: the resolve above has its own
+              // recheck, and the record here is the last page-code step
+              // before the call.
               if (args.length) recordDelivery(listener, name, target, canonicalDeliveredPayload(args[0]));
-              if (args.length && payloadGeneration(name) !== generationAtRecord) return undefined;
+              if (args.length && payloadGeneration(name) !== generationAtEntry) return undefined;
               const result = target.apply(this, args);
               return result;
             } catch (err) {

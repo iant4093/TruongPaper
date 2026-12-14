@@ -1675,3 +1675,92 @@ describe('Tray popover', () => {
 // the browser-preview mocks installed, the runner surfaces a
 // module-evaluation throw as an unhandled error that no catch can
 // intercept — verified empirically in scratch files).
+
+describe('round-47 #96 TrayApp hostile wallpaperErrors / activeSource', () => {
+  const NEON_TRAY = 'workshop:2841928371';
+
+  it('hostile errors: throwing entry getter degrades only that display (good display’s card renders on switch); foreign maps render no card and never throw; throwing-MESSAGE entry renders the fallback card', async () => {
+    const tray = await act(async () => render(<TrayApp />));
+    const trayUi = within(tray.container);
+    await trayUi.findByRole('button', { name: 'Next photo' });
+    // Phase A — throwing entry getter for the SELECTED display + a good
+    // entry for the other display.
+    const hostileErrors: Record<string, unknown> = {
+      'DISPLAY-2': { wallpaperId: NEON_TRAY, message: 'GPU lost tray47' },
+    };
+    Object.defineProperty(hostileErrors, 'DISPLAY-1', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('tray errors entry getter exploded47'); },
+    });
+    await act(async () => { useAppStore.setState({ wallpaperErrors: hostileErrors as never }); });
+    await act(async () => {});
+    // No throw through the render; the tray controls survive and the
+    // hostile display degrades to NO failure card.
+    expect(trayUi.getByRole('button', { name: 'Next photo' })).toBeTruthy();
+    expect(tray.container.querySelector('.tray-load-error')).toBeNull();
+    // Switch to the good display: its card renders verbatim.
+    await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-2'); });
+    await act(async () => {});
+    expect(await trayUi.findByText(/couldn.t be set as wallpaper/)).toBeTruthy();
+    expect(trayUi.getByText('GPU lost tray47')).toBeTruthy();
+    // Phase B — foreign map shapes: no card, tray survives.
+    for (const foreign of [null, 'not-a-map', 42] as never[]) {
+      await act(async () => { useAppStore.setState({ wallpaperErrors: foreign }); });
+      await act(async () => {});
+      expect(tray.container.querySelector('.tray-load-error')).toBeNull();
+      expect(trayUi.getByRole('button', { name: /Next|Use photos/ })).toBeTruthy();
+    }
+    // Phase C — entry with a THROWING message getter (valid wallpaperId):
+    // the card renders with the fallback message (PlaybackBar parity),
+    // never a render throw over the whole tray.
+    const throwingMessage: Record<string, unknown> = { wallpaperId: NEON_TRAY };
+    Object.defineProperty(throwingMessage, 'message', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('tray message getter exploded47'); },
+    });
+    await act(async () => { useAppStore.setState({ wallpaperErrors: { 'DISPLAY-2': throwingMessage } as never }); });
+    await act(async () => {});
+    expect(trayUi.getByText(/couldn.t be set as wallpaper/)).toBeTruthy();
+    expect(trayUi.getByText('Wallpaper failed to load')).toBeTruthy();
+    expect(trayUi.getByRole('button', { name: /Next|Use photos/ })).toBeTruthy();
+    // Heal: a healthy map again renders its verbatim card.
+    await act(async () => {
+      useAppStore.setState({ wallpaperErrors: { 'DISPLAY-2': { wallpaperId: NEON_TRAY, message: 'GPU healed tray47' } } as never });
+    });
+    await act(async () => {});
+    expect(trayUi.getByText('GPU healed tray47')).toBeTruthy();
+  });
+
+  it('hostile activeSource on the selected monitor: throwing getter / null degrade to no-rotation (Use photos, no Next) without throwing; healing restores Next photo', async () => {
+    const tray = await act(async () => render(<TrayApp />));
+    const trayUi = within(tray.container);
+    await trayUi.findByRole('button', { name: 'Next photo' });
+    const originalMonitors = useAppStore.getState().monitors;
+    const selectedId = useAppStore.getState().selectedMonitorId ?? originalMonitors[0].monitorId;
+    // Phase A — throwing activeSource getter.
+    {
+      const hostile = originalMonitors.map((m) => ({ ...m }));
+      const target = hostile.find((m) => m.monitorId === selectedId)!;
+      Object.defineProperty(target, 'activeSource', {
+        configurable: true, enumerable: true,
+        get() { throw new Error('tray activeSource getter exploded47'); },
+      });
+      await act(async () => { useAppStore.setState({ monitors: hostile as never }); });
+      await act(async () => {});
+      expect(trayUi.queryByRole('button', { name: 'Next photo' })).toBeNull();
+      expect(trayUi.getByRole('button', { name: 'Use photos' })).toBeTruthy();
+    }
+    // Phase B — null activeSource: same degradation.
+    {
+      const nulled = originalMonitors.map((m) => (m.monitorId === selectedId ? { ...m, activeSource: null } : { ...m }));
+      await act(async () => { useAppStore.setState({ monitors: nulled as never }); });
+      await act(async () => {});
+      expect(trayUi.queryByRole('button', { name: 'Next photo' })).toBeNull();
+      expect(trayUi.getByRole('button', { name: 'Use photos' })).toBeTruthy();
+    }
+    // Heal: rotation returns.
+    await act(async () => { useAppStore.setState({ monitors: originalMonitors }); });
+    await act(async () => {});
+    expect(await trayUi.findByRole('button', { name: 'Next photo' })).toBeTruthy();
+  });
+});

@@ -83,7 +83,22 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   const openAuth = useAppStore((s) => s.openSteamAuthModal);
   const wallpapers = useAppStore((s) => s.wallpapers);
   const guest = useAppStore((s) => s.guestAvailability);
-  const installedIds = useMemo(() => new Set(wallpapers.map((w) => w.workshopId)), [wallpapers]);
+  // Shape-guarded: a non-array wallpapers list, null/foreign entries, or a
+  // non-string workshopId degrade to "not installed" per entry instead of
+  // throwing the tile render.
+  const installedIds = useMemo(() => {
+    try {
+      if (!Array.isArray(wallpapers)) return new Set<string>();
+      const ids = new Set<string>();
+      for (const w of wallpapers) {
+        try {
+          const workshopId: unknown = (w as { workshopId?: unknown } | null)?.workshopId;
+          if (typeof workshopId === 'string' && workshopId) ids.add(workshopId);
+        } catch { /* skip this entry */ }
+      }
+      return ids;
+    } catch { return new Set<string>(); }
+  }, [wallpapers]);
   const loadGuestAvailability = useAppStore((s) => s.loadGuestAvailability);
   const previewRequest = useRef(0);
   const top = useRef<HTMLDivElement>(null);
@@ -200,20 +215,29 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
         const pageItems: unknown = safeReadValue(() => page?.items, undefined);
         const pageTotalItems: unknown = safeReadValue(() => page?.totalItems, undefined);
         const pageNumber: unknown = safeReadValue(() => page?.page, undefined);
+        const pageTotalPages: unknown = safeReadValue(() => page?.totalPages, undefined);
         const pageTagGroups: unknown = safeReadValue(() => page?.tagGroups, undefined);
         const isFiniteNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
-        if (!page || !Array.isArray(pageItems) || !isFiniteNumber(pageTotalItems) || !isFiniteNumber(pageNumber) || !Array.isArray(pageTagGroups)) {
+        // totalPages shape guard: a finite INTEGER >= 0 (0 only for an
+        // empty result set). It is deliberately NOT required to be
+        // >= page: a beyond-last success legitimately reports
+        // totalPages < page (see the retained-pager handling below).
+        const isValidTotalPages = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
+        if (!page || !Array.isArray(pageItems) || !isFiniteNumber(pageTotalItems) || !isFiniteNumber(pageNumber) || !isValidTotalPages(pageTotalPages) || !Array.isArray(pageTagGroups)) {
           setData(null); setError('Unexpected response from Steam Workshop.'); setLoading(false); return;
         }
-        setData(page); setLoading(false);
+        // Store the validated SNAPSHOT fields, not the raw page object:
+        // every later read (pager math, results line) then sees the exact
+        // values that passed the guard, never a second getter read.
+        setData({ ...page, items: pageItems, totalItems: pageTotalItems, page: pageNumber, totalPages: pageTotalPages, tagGroups: pageTagGroups }); setLoading(false);
         setLastGoodTagGroups(pageTagGroups);
         // Remember the last good pagination (retained across a later
         // error, and across a beyond-last success that reports no pages:
         // stepping back from there needs a total to render against).
-        setLastGoodPager((prev) => (page.totalPages > 1
-          ? { page: page.page, totalPages: page.totalPages, signature }
-          : page.page > 1 && page.items.length === 0 && prev && prev.totalPages > 1 && prev.signature === signature ? prev
-            : { page: page.page, totalPages: page.totalPages, signature }));
+        setLastGoodPager((prev) => (pageTotalPages > 1
+          ? { page: pageNumber, totalPages: pageTotalPages, signature }
+          : pageNumber > 1 && pageItems.length === 0 && prev && prev.totalPages > 1 && prev.signature === signature ? prev
+            : { page: pageNumber, totalPages: pageTotalPages, signature }));
       }
     }, (err) => {
       // Clear the previous successful page on error: keeping it made the
@@ -231,7 +255,21 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   }, [query, retry]);
 
   useEffect(() => {
-    if (Array.isArray(data?.items) && data.items.length) void loadGuestAvailability(data.items.map((item) => item.workshopId));
+    // Items guarded: a null/foreign entry or a non-string workshopId never
+    // reaches the loader (it keys availability by workshop id) — only
+    // usable string ids are probed, each read once safely.
+    try {
+      const items: unknown = safeReadValue(() => data?.items, undefined);
+      if (!Array.isArray(items) || items.length === 0) return;
+      const ids = items.flatMap((item) => {
+        try {
+          if (!item || typeof item !== 'object') return [];
+          const workshopId: unknown = (item as { workshopId?: unknown }).workshopId;
+          return typeof workshopId === 'string' && workshopId ? [workshopId] : [];
+        } catch { return []; }
+      });
+      if (ids.length > 0) void loadGuestAvailability(ids);
+    } catch { /* guarded: a failed probe trigger leaves tiles unbadged */ }
   }, [data, loadGuestAvailability]);
 
   // Loading unmounts the result tiles and disables pagination: focus held
@@ -547,7 +585,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
             assistive tech (a button's name replaces its contents): the
             body is the tile's accessible DESCRIPTION, carrying type,
             author, subscribers/rating and the badges. */}
-        <div className="workshop-result-body" id={`workshop-tile-desc-${tileId}`}><div className="workshop-result-type"><span>{tileType}</span><span>{guest[tileId] === 'available' && tileType !== 'Application' && <span className="workshop-mirror-badge" title="Available on GGNetwork, a third-party mirror">GGNetwork</span>}{installedIds.has(tileId) ? 'Installed' : previewing === tileId ? 'Opening…' : ''}</span></div>
+        <div className="workshop-result-body" id={`workshop-tile-desc-${tileId}`}><div className="workshop-result-type"><span>{tileType}</span><span>{safeReadValue(() => (guest && typeof guest === 'object' ? (guest as Record<string, unknown>)[tileId] : undefined), undefined) === 'available' && tileType !== 'Application' && <span className="workshop-mirror-badge" title="Available on GGNetwork, a third-party mirror">GGNetwork</span>}{installedIds.has(tileId) ? 'Installed' : previewing === tileId ? 'Opening…' : ''}</span></div>
           <div className="workshop-result-title" title={tileTitle}>{tileTitle}</div>
           <div className="workshop-result-author">{tileAuthor}</div>
           <div className="workshop-result-stats"><span>{tileSubscribers === 1 ? plural(1, 'subscriber') : `${count(tileSubscribers)} subscribers`}</span>{tileRating > 0 ? <span aria-label={`${tileRating} out of 5 stars`}><Star size={11} fill="currentColor" />{tileRating}/5</span> : <span className="workshop-result-unrated">Not rated</span>}</div>

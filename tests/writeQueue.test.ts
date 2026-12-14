@@ -374,6 +374,42 @@ describe('round-44 #96 WriteQueue sibling-prefix boundary + key constructors', (
     expect(q.firstFailureSince('prop:', 0)).toBeUndefined();
     expect(q.failureGeneration()).toBe(1);
   });
+
+  it('round-47 #96: firstFailureSince STRICT boundary — since == failure.seq EXCLUDES that failure (seq > sinceSeq, never >=); since = seq-1 includes it as the first', async () => {
+    const q = new WriteQueue(60_000);
+    const boomA = new Error('failure A47');
+    const boomB = new Error('failure B47');
+    let rejectA!: (e: unknown) => void;
+    let rejectB!: (e: unknown) => void;
+    const gateA = new Promise<never>((_resolve, reject) => { rejectA = reject; });
+    const gateB = new Promise<never>((_resolve, reject) => { rejectB = reject; });
+    const doneA = q.schedule('prop:w:a47', vi.fn(() => gateA));
+    const outcomeA = doneA.then(() => 'resolved', (e: unknown) => e);
+    const doneB = q.schedule('prop:w:b47', vi.fn(() => gateB));
+    const outcomeB = doneB.then(() => 'resolved', (e: unknown) => e);
+    q.flush('prop:');
+    await actTick(); // A running (FIFO), B queued
+    rejectA(boomA);
+    await expect(outcomeA).resolves.toBe(boomA); // failure seq 1
+    await actTick(); // B now running
+    rejectB(boomB);
+    await expect(outcomeB).resolves.toBe(boomB); // failure seq 2
+    expect(q.failureGeneration()).toBe(2);
+    const first = q.firstFailureSince('prop:', 0);
+    expect(first?.error).toBe(boomA);
+    expect(first?.seq).toBe(1);
+    // since == 1 (A's failure seq): A is EXCLUDED (strict >), B is first.
+    // A >= mutant returns A's failure here.
+    const afterFirst = q.firstFailureSince('prop:', 1);
+    expect(afterFirst?.error).toBe(boomB);
+    expect(afterFirst?.seq).toBe(2);
+    // since == 2 (B's failure seq): both excluded.
+    expect(q.firstFailureSince('prop:', 2)).toBeUndefined();
+    // Prefix scoping still applies at the boundary.
+    expect(q.firstFailureSince('adj:', 0)).toBeUndefined();
+    expect(q.firstFailureSince('prop:w:a47', 0)?.error).toBe(boomA);
+    expect(q.firstFailureSince('prop:w:a47', 1)).toBeUndefined();
+  });
 });
 
 // Flush pending microtasks without advancing any timer.

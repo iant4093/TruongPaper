@@ -1,5 +1,5 @@
 // src/components/SteamAuthModal.tsx
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useAppStore } from '../store/useAppStore';
 import { useModalFocus } from '../lib/useModalFocus';
 
@@ -47,6 +47,31 @@ const usableQrMatrix = (matrix: unknown): matrix is boolean[][] => {
   } catch { return false; }
 };
 
+/** Single-snapshot copy of a QR matrix: every row and cell is read ONCE
+ *  (whole-body guarded — any throwing read, non-array row, or oversized
+ *  dimension yields null) into plain booleans. The render decision and
+ *  the canvas draw both consume this ONE snapshot, so a matrix whose
+ *  getters change or throw between reads can neither crash the draw nor
+ *  draw a different matrix than the one that was judged usable. */
+const snapshotQrMatrix = (matrix: unknown): boolean[][] | null => {
+  try {
+    if (!Array.isArray(matrix)) return null;
+    const rowCount = matrix.length;
+    if (rowCount === 0 || rowCount > MAX_QR_DIMENSION) return null;
+    const out: boolean[][] = [];
+    for (let r = 0; r < rowCount; r += 1) {
+      const row: unknown = matrix[r];
+      if (!Array.isArray(row)) return null;
+      const colCount = row.length;
+      if (colCount === 0 || colCount > MAX_QR_DIMENSION) return null;
+      const outRow: boolean[] = [];
+      for (let c = 0; c < colCount; c += 1) outRow.push(!!row[c]);
+      out.push(outRow);
+    }
+    return out;
+  } catch { return null; }
+};
+
 export const SteamAuthModal: React.FC = () => {
   const authModalOpen = useAppStore((s) => s.authModalOpen);
   const qrMatrix = useAppStore((s) => s.qrMatrix);
@@ -59,6 +84,16 @@ export const SteamAuthModal: React.FC = () => {
   const submitSteam2FaCode = useAppStore((s) => s.submitSteam2FaCode);
 
   const [tab, setTab] = useState<'qr' | 'password'>('qr');
+  // Error-tab scoping: the store error is global with no origin tag, so a
+  // failure that lands AFTER a tab switch (or a switch whose clear did not
+  // take) must not show on the wrong tab. Stamp the error with the tab it
+  // was first seen on AND the sign-in attempt token that produced it
+  // (bumped by every runSignInAttempt / 2FA submit below): string identity
+  // alone cannot tell a NEW attempt on the other tab failing with the SAME
+  // message from the stale error it follows — the attempt token can, so a
+  // same-string failure from a newer attempt re-stamps to its own tab.
+  const seenErrorRef = useRef<{ error: string; tab: 'qr' | 'password'; attempt: number } | null>(null);
+  const authAttemptRef = useRef(0);
   // Tab switch clears the shared auth error: `steamAuthError` carries no
   // origin, so a password failure left visible on the QR tab (or a QR
   // failure on the password tab) misattributes the failure. Switching
@@ -68,16 +103,15 @@ export const SteamAuthModal: React.FC = () => {
     // active tab must not clear (this tab's own) error.
     if (next === tab) return;
     setTab(next);
+    // Drop the stamp with the switch: even if the store clear below does
+    // not take, the next error sighting stamps fresh on the new tab.
+    seenErrorRef.current = null;
     try { useAppStore.setState({ steamAuthError: null }); } catch { /* guarded */ }
   };
-  // Error-tab scoping: the store error is global with no origin tag, so a
-  // failure that lands AFTER a tab switch (or a switch whose clear did not
-  // take) must not show on the wrong tab. Remember the error string + the
-  // tab it was first seen on; only render it while that tab is active.
-  const seenErrorRef = useRef<{ error: string; tab: 'qr' | 'password' } | null>(null);
   if (steamAuthError) {
-    if (!seenErrorRef.current || seenErrorRef.current.error !== steamAuthError) {
-      seenErrorRef.current = { error: steamAuthError, tab };
+    const seen = seenErrorRef.current;
+    if (!seen || seen.error !== steamAuthError || seen.attempt !== authAttemptRef.current) {
+      seenErrorRef.current = { error: steamAuthError, tab, attempt: authAttemptRef.current };
     }
   } else {
     seenErrorRef.current = null;
@@ -111,6 +145,9 @@ export const SteamAuthModal: React.FC = () => {
   const startAttemptRef = useRef(0);
   const runSignInAttempt = (start: () => Promise<void>, focusTarget?: () => HTMLElement | null) => {
     const attempt = ++startAttemptRef.current;
+    // Stamp token for the error-tab scoping above: this attempt's failure
+    // (even a same-string one) belongs to the tab it started on.
+    authAttemptRef.current += 1;
     setStartingAttempt(true);
     // Normalize a synchronous throw from start() into a rejected promise
     // so it still reaches the finally below (clearing startingAttempt)
@@ -315,52 +352,55 @@ export const SteamAuthModal: React.FC = () => {
     if (prevTab === tab || !authModalOpen) return;
     if (document.activeElement !== document.body) return;
     const target = tab === 'qr'
-      ? qrButtonRef.current
+      ? (twoFaInputRef.current ?? qrButtonRef.current)
       : dialogRef.current?.querySelector<HTMLElement>('input:not(:disabled)');
     const el = target && !(target as HTMLInputElement).disabled ? target : titleRef.current;
     el?.focus();
   }, [tab, authModalOpen]);
 
+  // ONE snapshot per matrix identity, shared by the render decision below
+  // and the canvas draw: usable is rechecked ON the snapshot, and the draw
+  // reads only snapshot booleans — the live matrix (rows/cells/getters) is
+  // never re-read after this memo.
+  const qrSnapshot = useMemo(() => snapshotQrMatrix(qrMatrix), [qrMatrix]);
   useEffect(() => {
-    const canvas = qrCanvasRef.current;
-    if (!canvas || !usableQrMatrix(qrMatrix)) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    // Whole-body guarded: any throw from the canvas/2d context aborts the
+    // draw instead of escaping the effect mid-QR.
+    try {
+      const canvas = qrCanvasRef.current;
+      if (!canvas || !qrSnapshot || !usableQrMatrix(qrSnapshot)) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
 
-    // Safe reads: rows are array-guarded (a corrupt row is skipped, never
-    // indexed blindly) and each cell read is guarded (a throwing getter
-    // reads as a light cell instead of aborting the draw mid-QR).
-    const rows = qrMatrix.length;
-    const cols = qrMatrix.reduce((max, row) => (Array.isArray(row) ? Math.max(max, row.length) : max), 0);
-    // Draw bound (usableQrMatrix parity, rechecked here): an oversized
-    // matrix never resizes the canvas or enters the draw loop.
-    if (cols <= 0 || rows > MAX_QR_DIMENSION || cols > MAX_QR_DIMENSION) return;
-    const quietZone = 4;
-    const modulePx = 5;
-    canvas.width = (cols + quietZone * 2) * modulePx;
-    canvas.height = (rows + quietZone * 2) * modulePx;
+      const rows = qrSnapshot.length;
+      const cols = qrSnapshot.reduce((max, row) => Math.max(max, row.length), 0);
+      // Draw bound (usableQrMatrix parity, rechecked on the snapshot): an
+      // oversized matrix never resizes the canvas or enters the draw loop.
+      if (cols <= 0 || rows > MAX_QR_DIMENSION || cols > MAX_QR_DIMENSION) return;
+      const quietZone = 4;
+      const modulePx = 5;
+      canvas.width = (cols + quietZone * 2) * modulePx;
+      canvas.height = (rows + quietZone * 2) * modulePx;
 
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-    ctx.fillStyle = '#090b12';
-    for (let r = 0; r < rows; r++) {
-      const row: unknown = qrMatrix[r];
-      if (!Array.isArray(row)) continue;
-      for (let c = 0; c < cols; c++) {
-        let cell: unknown;
-        try { cell = row[c]; } catch { cell = undefined; }
-        if (cell) {
-          ctx.fillRect(
-            (c + quietZone) * modulePx,
-            (r + quietZone) * modulePx,
-            modulePx,
-            modulePx
-          );
+      ctx.fillStyle = '#090b12';
+      for (let r = 0; r < rows; r++) {
+        const row = qrSnapshot[r];
+        for (let c = 0; c < cols; c++) {
+          if (row[c]) {
+            ctx.fillRect(
+              (c + quietZone) * modulePx,
+              (r + quietZone) * modulePx,
+              modulePx,
+              modulePx
+            );
+          }
         }
       }
-    }
-  }, [qrMatrix, tab, authModalOpen]);
+    } catch { /* guarded whole-body: a failed draw leaves the retry state */ }
+  }, [qrSnapshot, tab, authModalOpen]);
 
   if (!authModalOpen) return null;
 
@@ -406,12 +446,16 @@ export const SteamAuthModal: React.FC = () => {
           </div>
         )}
 
-        {tab === 'qr' ? (
+        {/* A 2FA prompt landing during a QR attempt renders HERE too: the
+            code form is the else-branch below whenever `need2Fa` stands,
+            regardless of tab, so the prompt-arrival focus effect always
+            has a mounted input to land on. */}
+        {tab === 'qr' && !need2Fa ? (
           <div style={{ textAlign: 'center' }}>
             <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 14 }}>
               Sign in with the Steam mobile app. Steam remembers you on this computer, so you only need to sign in once.
             </p>
-            {usableQrMatrix(qrMatrix) ? (
+            {qrSnapshot && usableQrMatrix(qrSnapshot) ? (
               <>
                 <div role="status" aria-live="polite" style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)', clipPath: 'inset(50%)', whiteSpace: 'nowrap' }}>
                   QR code ready
@@ -498,13 +542,17 @@ export const SteamAuthModal: React.FC = () => {
                 onFocusCapture={() => { twoFaHadFocusRef.current = true; }}
                 onBlurCapture={(e) => {
                   const next = e.relatedTarget as Node | null;
-                  if (!(next instanceof Node && e.currentTarget.contains(next))) twoFaHadFocusRef.current = false;
+                  // Keep the record when focus strands on <body>/nowhere: the
+                  // ack effect needs it to re-park the heading when the 2FA
+                  // form unmounts. Only a landing on another element clears it.
+                  if (next instanceof Node && next !== document.body && !(e.currentTarget.contains(next))) twoFaHadFocusRef.current = false;
                 }}
                 onSubmit={(e) => {
                   e.preventDefault();
                   try { useAppStore.setState({ steamAuthError: null }); } catch { /* guarded */ }
                   if (verifying) return;
                   const attempt = ++twoFaAttemptRef.current;
+                  authAttemptRef.current += 1;
                   setVerifying(true);
                   void Promise.resolve().then(() => submitSteam2FaCode(twoFaCode))
                     // Publish a sync-throw/rejection the store action did

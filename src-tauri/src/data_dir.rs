@@ -219,21 +219,34 @@ fn remove_file_surface(path: &Path) -> std::io::Result<()> {
 /// migration complete must not do so while the marker remains — the
 /// next launch retries the move/rewrite from the retained marker.
 fn clear_marker(new_dir: &Path) -> std::io::Result<()> {
+    // Order matters: the manifest is only deleted once the marker
+    // deletion has SUCCEEDED. Deleting the manifest first (or doing
+    // both unconditionally, as before) destroyed the pre-move link
+    // snapshot while the marker still stood — the next launch retries
+    // the migration from a snapshot that no longer exists.
     let marker_result = remove_file_surface(&marker_path(new_dir));
+    if let Err(err) = &marker_result {
+        tracing::error!(
+            "could not clear the app data migration marker in {} ({err}); \
+             the marker and the link manifest remain so the migration is \
+             retried on the next launch",
+            new_dir.display()
+        );
+        return marker_result;
+    }
     // The persisted pre-move link snapshot (see
     // `persist_premove_link_manifest`) is only needed while the migration
     // is pending; clear it with the marker so a later, unrelated move
     // never inherits a stale snapshot from a completed one.
     let manifest_result = remove_file_surface(&new_dir.join(LINK_RELS_MANIFEST));
-    let result = marker_result.and(manifest_result);
-    if let Err(err) = &result {
+    if let Err(err) = &manifest_result {
         tracing::error!(
-            "could not clear the app data migration marker in {} ({err}); \
-             the marker remains so the migration is retried on the next launch",
+            "cleared the app data migration marker in {} but could not \
+             remove the link manifest ({err}); the manifest remains",
             new_dir.display()
         );
     }
-    result
+    manifest_result
 }
 
 /// Folds one char for case-insensitive comparison the way Unicode case folding
@@ -2540,9 +2553,12 @@ fn make_relative_path(from_dir: &Path, to: &Path) -> Option<PathBuf> {
 ///   target (relative, or absolute when no relative spelling crosses,
 ///   e.g. different drives);
 /// - canonical-inside via an external symlink re-entering the old
-///   root (lexically outside, physically in): the verbatim text would
-///   re-enter the *old* root from the new location, so the canonical
-///   target is mapped into its new-root counterpart first.
+///   root (lexically outside, physically in), or via an intermediate
+///   lexical escape above the root and a by-name re-entry (both final
+///   resolutions inside, but the path left the root in between — see
+///   `escaped_intermediately`): the verbatim text would re-enter the
+///   *old* root (or its old basename) from the new location, so the
+///   canonical target is mapped into its new-root counterpart first.
 fn relative_escaping_link_target(
     old_link_dir: &Path,
     new_link_dir: &Path,
@@ -2570,12 +2586,55 @@ fn relative_escaping_link_target(
     let root_lexical = lexical_normalize_path(old_root);
     let lexical_inside =
         resolved_lexical == root_lexical || resolved_lexical.starts_with(&root_lexical);
+    // Intermediate escape: walk the target's components over the link
+    // dir's lexical stack tracking depth below the old root. A target
+    // that climbs *above* the root at any point and then re-enters by
+    // name (`../../<old-root-name>/sub/file`) ends lexically inside,
+    // but keeping its text verbatim from the new location re-enters
+    // through the *old* folder name under the new parent — wrong (or
+    // nonexistent) unless the new root happens to share that basename.
+    // Such a re-enter must be rewritten like the canonical re-enter
+    // below, even though both final resolutions are inside.
+    let escaped_intermediately = {
+        use std::path::Component;
+        let root_components: Vec<std::ffi::OsString> = root_lexical
+            .components()
+            .map(|c| c.as_os_str().to_os_string())
+            .collect();
+        let under_root = |stack: &[std::ffi::OsString]| {
+            stack.len() >= root_components.len()
+                && stack[..root_components.len()] == root_components[..]
+        };
+        let mut stack: Vec<std::ffi::OsString> = lexical_normalize_path(old_link_dir)
+            .components()
+            .map(|c| c.as_os_str().to_os_string())
+            .collect();
+        let mut escaped = !under_root(&stack);
+        for component in target.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    stack.pop();
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    stack.push(component.as_os_str().to_os_string());
+                }
+                Component::Normal(part) => stack.push(part.to_os_string()),
+            }
+            if !under_root(&stack) {
+                escaped = true;
+            }
+        }
+        escaped
+    };
     let new_dir = canonical_or_lexical_path(new_link_dir);
-    if canonical_inside && lexical_inside {
+    if canonical_inside && lexical_inside && !escaped_intermediately {
         return None;
     }
     if canonical_inside {
-        // Re-enter via an external symlink: map the canonical target
+        // Re-enter via an external symlink, or an intermediate lexical
+        // escape above the root followed by a by-name re-entry (see
+        // `escaped_intermediately` above): map the canonical target
         // into its new-root counterpart, then relativize from the new
         // link directory.
         let suffix = resolved_canonical
@@ -3250,9 +3309,15 @@ pub fn rewrite_moved_paths(
         |r| r.get(0),
     )?;
     if has_settings_table {
+        // Non-TEXT rows (a blob/integer planted in `value_json`) are
+        // skipped, not errors: decoding one as `String` aborted the
+        // whole rewrite transaction over a row no path rewrite could
+        // ever apply to. `typeof` filters in SQL (never a CAST, which
+        // would fabricate a path out of arbitrary bytes).
         let raw: Option<String> = tx
             .query_row(
-                "SELECT value_json FROM settings WHERE key = 'pending_wallpaper_deletes'",
+                "SELECT value_json FROM settings WHERE key = 'pending_wallpaper_deletes' \
+                 AND typeof(value_json) = 'text'",
                 [],
                 |r| r.get(0),
             )
@@ -3297,12 +3362,22 @@ pub fn rewrite_moved_paths(
             // embedded dir instead of being missed (and then misread as
             // generation 0 / a missing marker under the new root).
             let keys: Vec<(String, String)> = {
-                let mut stmt = tx.prepare("SELECT key, value_json FROM settings")?;
+                // Non-TEXT key/value rows are skipped (in SQL via
+                // `typeof`, and per-row below): one blob/integer row
+                // previously aborted the entire rewrite with a decode
+                // error, stranding every TEXT row behind it.
+                let mut stmt = tx.prepare(
+                    "SELECT key, value_json FROM settings \
+                     WHERE typeof(key) = 'text' AND typeof(value_json) = 'text'",
+                )?;
                 let mapped =
                     stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
                 let mut rows = Vec::new();
                 for row in mapped {
-                    let row = row?;
+                    let row = match row {
+                        Ok(row) => row,
+                        Err(_) => continue,
+                    };
                     if marker_key_suffix(&row.0, marker).is_some() {
                         rows.push(row);
                     }
@@ -3561,8 +3636,16 @@ pub fn rewrite_moved_paths(
     )?;
     if has_wallpaper_table {
         let rows: Vec<(i64, Option<String>, Option<String>)> = {
-            let mut stmt =
-                tx.prepare("SELECT rowid, install_dir, preview_path FROM wallpaper_configs")?;
+            // Non-TEXT `install_dir`/`preview_path` values (blob/int/
+            // real) are skipped (`typeof` in SQL; NULLs stay decodable
+            // as `None`): decoding one as `String` previously aborted
+            // the whole rewrite transaction over a row no prefix
+            // rewrite could ever apply to.
+            let mut stmt = tx.prepare(
+                "SELECT rowid, install_dir, preview_path FROM wallpaper_configs \
+                 WHERE (install_dir IS NULL OR typeof(install_dir) = 'text') \
+                   AND (preview_path IS NULL OR typeof(preview_path) = 'text')",
+            )?;
             let mapped = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -3572,7 +3655,10 @@ pub fn rewrite_moved_paths(
             })?;
             let mut rows = Vec::new();
             for row in mapped {
-                rows.push(row?);
+                match row {
+                    Ok(row) => rows.push(row),
+                    Err(_) => continue,
+                }
             }
             rows
         };
@@ -3622,7 +3708,14 @@ pub fn rewrite_moved_paths(
     // the marker instead of being invisible to both).
     let mut remaining = 0usize;
     if has_wallpaper_table {
-        let mut stmt = conn.prepare("SELECT install_dir, preview_path FROM wallpaper_configs")?;
+        // Same non-TEXT skip as the rewrite scan above: a row the
+        // rewrite skipped must not abort the coverage check (and
+        // strand the marker forever) either.
+        let mut stmt = conn.prepare(
+            "SELECT install_dir, preview_path FROM wallpaper_configs \
+             WHERE (install_dir IS NULL OR typeof(install_dir) = 'text') \
+               AND (preview_path IS NULL OR typeof(preview_path) = 'text')",
+        )?;
         let mapped = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, Option<String>>(0)?,
@@ -3630,7 +3723,10 @@ pub fn rewrite_moved_paths(
             ))
         })?;
         for row in mapped {
-            let (install_dir, preview_path) = row?;
+            let (install_dir, preview_path) = match row {
+                Ok(row) => row,
+                Err(_) => continue,
+            };
             for value in [install_dir, preview_path].into_iter().flatten() {
                 if rewrite_dir_prefix_expanded(&value, &old_variants, &new, &link_rels) != value {
                     remaining += 1;
@@ -3641,7 +3737,8 @@ pub fn rewrite_moved_paths(
     if has_settings_table {
         if let Some(raw) = conn
             .query_row(
-                "SELECT value_json FROM settings WHERE key = 'pending_wallpaper_deletes'",
+                "SELECT value_json FROM settings WHERE key = 'pending_wallpaper_deletes' \
+                 AND typeof(value_json) = 'text'",
                 [],
                 |r| r.get::<_, Option<String>>(0),
             )
@@ -3672,10 +3769,13 @@ pub fn rewrite_moved_paths(
             "completed_delete_gen",
             "completed_delete_seen",
         ] {
-            let mut stmt = conn.prepare("SELECT key FROM settings")?;
+            let mut stmt = conn.prepare("SELECT key FROM settings WHERE typeof(key) = 'text'")?;
             let mapped = stmt.query_map([], |r| r.get::<_, String>(0))?;
             for row in mapped {
-                let key = row?;
+                let key = match row {
+                    Ok(key) => key,
+                    Err(_) => continue,
+                };
                 if let Some((_, suffix)) = marker_key_suffix(&key, marker) {
                     if marker_suffix_after_rewrite(
                         suffix,

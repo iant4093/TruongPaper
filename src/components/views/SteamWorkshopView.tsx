@@ -731,7 +731,20 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     catch (err) { cancelPromise = Promise.reject(err); }
     void cancelPromise
       .then((found) => {
-        if (found) { endFlightUnlessRetrying(); return; }
+        if (found) {
+          // A cancel begun DURING a retry shared that retry's flight
+          // (retryFlightShared), so this settle defers the flight-end to
+          // the retry below. It must clear the cancelling mark ITSELF
+          // (generation-guarded like the legs below: a dismiss that
+          // handled this settle owns any newer mark): leaving the mark
+          // for the downloadsById effect lets the retry settle read
+          // cancelBegunDuringRetry and defer BACK to this already-settled
+          // cancel, stranding the shared flight (and the mark) forever
+          // when no downloads change follows. An ordinary (non-retry)
+          // cancel keeps the mark until the cancelled progress lands.
+          if (retryFlightShared && !dismissHandledThisSettle()) clear();
+          endFlightUnlessRetrying(); return;
+        }
         // Generation guard BEFORE clear(): a late first-cancel settling after
         // a newer flight marked cancelling again must not remove that new
         // mark (which would re-enable Cancel for a duplicate cancel).
@@ -961,6 +974,40 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   // focus on <body>. Genuine away moves (pointer/wheel/touch/scroll/keyboard
   // scroll) still clear the snapshot in the tracker; focusin does not.
   const loadRetryInitiationHadFocusRef = useRef(false);
+  // Load-retry flight ownership: the Retry buttons stay disabled while a
+  // refreshAll flight is running (a second click must not fire a concurrent
+  // duplicate refresh or overwrite the initiation snapshot), and a flight's
+  // reject may clear the initiation refs ONLY if it still owns them — a
+  // late reject from a superseded flight must not erase a newer flight's
+  // snapshot (which its settle recovery reads).
+  const [loadRetrying, setLoadRetrying] = useState(false);
+  const loadRetrySeqRef = useRef(0);
+  const loadRetryInFlightRef = useRef(false);
+  const onLoadRetry = (event: React.MouseEvent<HTMLButtonElement>) => {
+    // Synchronous in-flight ref (not only the rendered disabled flag): a
+    // second activation in the same tick, before the disabled render
+    // lands, must not fire a concurrent duplicate either.
+    if (loadRetrying || loadRetryInFlightRef.current) return;
+    loadRetryInFlightRef.current = true;
+    const flight = ++loadRetrySeqRef.current;
+    const hadFocusAtInitiation = document.activeElement === event.currentTarget || loadRetryHadFocusRef.current;
+    loadRetryHadFocusRef.current = hadFocusAtInitiation;
+    loadRetryInitiationHadFocusRef.current = hadFocusAtInitiation;
+    setLoadRetrying(true);
+    let refreshPromise: Promise<void>;
+    try { refreshPromise = Promise.resolve(refreshAll()); } catch (err) { refreshPromise = Promise.reject(err); }
+    void refreshPromise
+      .catch(() => {
+        if (loadRetrySeqRef.current !== flight) return;
+        loadRetryHadFocusRef.current = false;
+        loadRetryInitiationHadFocusRef.current = false;
+      })
+      .finally(() => {
+        if (loadRetrySeqRef.current !== flight) return;
+        loadRetryInFlightRef.current = false;
+        setLoadRetrying(false);
+      });
+  };
   // Away tracking for the load-retry / refresh recoveries below (mirroring
   // AllWallpapersView): a pointer/wheel/focus/keyboard-scroll move outside
   // the owning control during the flight (or before a background settle)
@@ -1039,8 +1086,12 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   }, []);
   const runSync = async () => {
     // A sync already running (started from a previous mount of this view)
-    // owns the scan: never fire a concurrent duplicate.
-    if (sharedSyncing) return;
+    // owns the scan: never fire a concurrent duplicate. The early return
+    // must still CONSUME the pointer-minted had-focus record: a press that
+    // lands here never starts a sync in this instance, so leaving the mint
+    // standing lets a LATER sync (keyboard-initiated, no press) falsely
+    // claim it and reclaim focus on settle.
+    if (sharedSyncing) { syncPointerHadFocusRef.current = false; return; }
     // Had-focus at initiation: only a refresh started from its own focused
     // button may reclaim focus on settle (the disable drops it to <body>).
     // A WKWebView mouse Refresh never focuses the button, so the
@@ -1210,7 +1261,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
       {loadFailed && workshopCount > 0 && (
         <div role="alert" className="offline-notice" style={{ marginBottom: 12 }} data-focus-block="load-retry" onFocusCapture={() => { loadRetryHadFocusRef.current = true; }}>
           <span>Could not refresh your installed wallpapers — showing the last loaded list.</span>
-          <button type="button" className="button" onPointerDown={() => { loadRetryHadFocusRef.current = true; }} onClick={(event) => { const hadFocusAtInitiation = document.activeElement === event.currentTarget || loadRetryHadFocusRef.current; loadRetryHadFocusRef.current = hadFocusAtInitiation; loadRetryInitiationHadFocusRef.current = hadFocusAtInitiation; let refreshPromise: Promise<void>; try { refreshPromise = Promise.resolve(refreshAll()); } catch (err) { refreshPromise = Promise.reject(err); } void refreshPromise.catch(() => { loadRetryHadFocusRef.current = false; loadRetryInitiationHadFocusRef.current = false; }); }}>Retry</button>
+          <button type="button" className="button" disabled={loadRetrying} aria-busy={loadRetrying} onPointerDown={() => { loadRetryHadFocusRef.current = true; }} onClick={onLoadRetry}>Retry</button>
         </div>
       )}
       <VirtualGrid items={items} getKey={(w) => w.wallpaperId} label="Installed Workshop wallpapers"
@@ -1239,7 +1290,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
             <button type="button" className="button button-primary" onClick={onBrowse}>Browse Discover</button>
             {/* Single Retry: with a stale list the banner above already carries
                 it, so the empty state only retries when there is no banner. */}
-            {loadFailed && workshopCount === 0 && <button type="button" className="button" onPointerDown={() => { loadRetryHadFocusRef.current = true; }} onClick={(event) => { const hadFocusAtInitiation = document.activeElement === event.currentTarget || loadRetryHadFocusRef.current; loadRetryHadFocusRef.current = hadFocusAtInitiation; loadRetryInitiationHadFocusRef.current = hadFocusAtInitiation; let refreshPromise: Promise<void>; try { refreshPromise = Promise.resolve(refreshAll()); } catch (err) { refreshPromise = Promise.reject(err); } void refreshPromise.catch(() => { loadRetryHadFocusRef.current = false; loadRetryInitiationHadFocusRef.current = false; }); }}>Retry</button>}
+            {loadFailed && workshopCount === 0 && <button type="button" className="button" disabled={loadRetrying} aria-busy={loadRetrying} onPointerDown={() => { loadRetryHadFocusRef.current = true; }} onClick={onLoadRetry}>Retry</button>}
           </div>
         </div>
       )}

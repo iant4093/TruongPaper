@@ -257,14 +257,27 @@ export const PlaylistEditor: React.FC<{
     return capped ? items.slice(0, MAX_PLAYLIST_ITEMS) : items;
   };
   const toggle = (wallpaperId: string) => {
+    // WKWebView button clicks do not blur the photos-per-round input
+    // first, so a held uncommitted count must blur-commit HERE, before
+    // any capture below — otherwise the toggle rebuilds the stash/view
+    // from the stale pre-edit photo count and the typed count is lost.
+    // A successful commit lands the new picks in stashRef synchronously
+    // (commitStash), so capture from that fresh stash when it fired.
+    const photosCommitted = commitPhotosDraft();
+    const captureStash = photosCommitted && stashRef.current && stashRef.current.playlistId === draft.playlistId
+      ? stashRef.current
+      : stash;
     const draftWorkshop = draft.items.filter((i) => i.kind === 'workshop');
     const draftPhotos = draft.items.filter((i) => i.kind === 'photo_api_draw');
-    const fullWorkshop = fullList(draftWorkshop, stash.workshop);
+    const fullWorkshop = fullList(draftWorkshop, captureStash.workshop);
     // A synthetic fallback draw on screen (mixed fallback / photos_only
     // forced draw, see isHintSyntheticDraw) is NOT a pick: capture the
     // stash's real (empty) photos instead of committing the fallback as
-    // an explicit pick.
-    const effectivePhotos = isHintSyntheticDraw ? stash.photos : draftPhotos.length > 0 ? fullList(draftPhotos, stash.photos) : stash.photos;
+    // an explicit pick. A just-committed held count supersedes both:
+    // its picks (even an explicit 0) are the effective photos.
+    const effectivePhotos = photosCommitted
+      ? captureStash.photos
+      : isHintSyntheticDraw ? stash.photos : draftPhotos.length > 0 ? fullList(draftPhotos, stash.photos) : stash.photos;
     // Toggle-on guard considers the FULL stash lists (not the capped view):
     // the view can sit under the cap while the full lists are already at it
     // (past-cap items the view would admit on the next rebuild), and adding
@@ -279,7 +292,7 @@ export const PlaylistEditor: React.FC<{
     commitStash(
       nextWorkshop,
       effectivePhotos,
-      effectivePhotos.length > 0 || stash.photosExplicit === true,
+      effectivePhotos.length > 0 || captureStash.photosExplicit === true,
     );
     // Rebuild the VIEW from the full lists (capped): freeing a slot by
     // toggling off re-admits the next past-cap stash item dynamically
@@ -293,7 +306,7 @@ export const PlaylistEditor: React.FC<{
     // silently dropped the on-screen draw on any workshop toggle.
     const mixedViewPhotos: PlaylistItem[] = effectivePhotos.length > 0
       ? effectivePhotos
-      : isMixedFallbackDraw
+      : !photosCommitted && isMixedFallbackDraw
         ? [{ kind: 'photo_api_draw' as const }]
         : effectivePhotos;
     const viewItems: PlaylistItem[] = draft.mode === 'photos_only'
@@ -306,24 +319,35 @@ export const PlaylistEditor: React.FC<{
     onChange({ ...draft, items });
   };
   const switchMode = (mode: Playlist['mode']) => {
+    // Blur-commit a held photos-per-round count BEFORE capturing the
+    // stash below (WKWebView segment clicks do not blur the input
+    // first): the typed count must land in the stash this switch
+    // captures, not be discarded by the mode-change text reset. A
+    // successful commit updates stashRef synchronously, so capture
+    // from that fresh stash when it fired.
+    const photosCommitted = commitPhotosDraft();
     if (mode === draft.mode) return;
+    const captureStash = photosCommitted && stashRef.current && stashRef.current.playlistId === draft.playlistId
+      ? stashRef.current
+      : stash;
     const currentWorkshop = draft.items.filter((i) => i.kind === 'workshop');
     // A synthetic draw is not a real pick (see isSyntheticForcedDraw /
     // isMixedFallbackDraw above): the photos_only forced draw AND the
     // mixed-mode fallback draw. On the way out neither becomes an
     // explicit stash pick — the stash's photos/explicit flag stay
     // authoritative instead (an explicit zero survives, a fallback never
-    // poses as a pick).
-    const leavingSyntheticDraw = isHintSyntheticDraw;
+    // poses as a pick). A just-committed held count supersedes this:
+    // its picks (even an explicit 0) are real picks now.
+    const leavingSyntheticDraw = !photosCommitted && isHintSyntheticDraw;
     const currentPhotos = leavingSyntheticDraw
       ? []
       : draft.items.filter((i) => i.kind === 'photo_api_draw');
-    const workshop = fullList(currentWorkshop, stash.workshop);
-    const photos = fullList(currentPhotos, stash.photos);
+    const workshop = fullList(currentWorkshop, captureStash.workshop);
+    const photos = photosCommitted ? captureStash.photos : fullList(currentPhotos, captureStash.photos);
     // An explicit stash (incl. an explicit 0 photos-per-round) wins over the
     // "insert one draw" fallback in mixed mode; photos_only still needs a draw
     // to be a valid non-empty playlist.
-    const photosExplicit = currentPhotos.length > 0 || stash.photosExplicit === true;
+    const photosExplicit = photosCommitted || currentPhotos.length > 0 || captureStash.photosExplicit === true;
     commitStash(workshop, photos, photosExplicit);
     const items: PlaylistItem[] = mode === 'photos_only'
       ? (photos.length > 0 ? photos : [{ kind: 'photo_api_draw' }])
@@ -386,6 +410,15 @@ export const PlaylistEditor: React.FC<{
     onChange({ ...draft, items });
     return true;
   };
+
+  /** Blur-commit a held photos-per-round text, if any (switchMode/toggle
+   *  call this first — WKWebView button clicks never blur the input).
+   *  Returns true only when a valid count actually committed; an
+   *  invalid/empty intermediate discards the held text (blur-row
+   *  parity) and reports false so callers capture the prior stash. */
+  const commitPhotosDraft = (): boolean => (
+    photoDrawsText !== null ? commitPhotosPerRound(photoDrawsText, false) : false
+  );
 
   // Legacy transition spellings the draft may still carry
   // (smooth_crossfade / liquid_glass_morph): include the draft's own
@@ -557,11 +590,32 @@ export const playlistIsValid = (p: Playlist) => {
       && items.every((i) => {
         const item = i as PlaylistItem | null;
         if (!item || typeof item !== 'object') return false;
-        if (item.kind !== 'workshop') return true;
+        // Only the two backend item kinds are savable: a photo draw, or
+        // a workshop pick with a usable id. Any other kind (bogus,
+        // missing, non-string) is invalid even in mixed mode — the
+        // backend deserialize would reject the whole playlist.
+        if (item.kind === 'photo_api_draw') return true;
+        if (item.kind !== 'workshop') return false;
         if (typeof item.wallpaperId !== 'string') return false;
         const wallpaperId = trimRustWs(item.wallpaperId);
         return wallpaperId !== '' && [...wallpaperId].length <= 512;
       });
-    return modeOk && intervalOk && idsOk && items.length <= MAX_PLAYLIST_ITEMS && name !== '' && [...name].length <= MAX_PLAYLIST_NAME_LENGTH;
+    // Transition shape (backend save parity): when present it must be
+    // an object with a known type (legacy spellings included) and a
+    // finite numeric duration — a string/array/null-ish transition or
+    // a non-numeric duration is unsavable, not silently dropped here.
+    let transitionOk = true;
+    const rawTransition: unknown = p.transition;
+    if (rawTransition !== undefined && rawTransition !== null) {
+      if (!rawTransition || typeof rawTransition !== 'object' || Array.isArray(rawTransition)) {
+        transitionOk = false;
+      } else {
+        const tr = rawTransition as { type?: unknown; durationSeconds?: unknown };
+        const typeOk = tr.type === 'crossfade' || tr.type === 'smooth_crossfade'
+          || tr.type === 'blur_dissolve' || tr.type === 'liquid_glass' || tr.type === 'liquid_glass_morph';
+        transitionOk = typeOk && typeof tr.durationSeconds === 'number' && Number.isFinite(tr.durationSeconds);
+      }
+    }
+    return modeOk && intervalOk && idsOk && transitionOk && items.length <= MAX_PLAYLIST_ITEMS && name !== '' && [...name].length <= MAX_PLAYLIST_NAME_LENGTH;
   } catch { return false; }
 };

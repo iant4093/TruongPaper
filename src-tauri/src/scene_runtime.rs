@@ -1853,9 +1853,10 @@ impl SceneRuntime {
     /// drop time, so membership is the enabled test. The engine's
     /// collect/sync follow the same convention (enabled prefix owner
     /// first, else identity owner; disabled owners skipped), so a
-    /// layer with no enabled owner has no script-side state to land:
-    /// pushes to it are accepted-and-synced host-side instead of failing
-    /// read-back forever (see `push_layers`).
+    /// layer with no enabled owner has no script-side owner state —
+    /// but the engine's ownerless sync still lands its fields on the
+    /// layer object, so `push_layers` verifies it by read-back like
+    /// any owned layer before marking it synced.
     fn layer_has_enabled_owner(&mut self, name: &str) -> bool {
         self.refresh_slot_candidates();
         self.registered_slots
@@ -1956,17 +1957,19 @@ impl SceneRuntime {
         // Failed layers stay dirty and are retried next push (and surfaced
         // as an error) instead of being silently marked written.
         //
-        // Read-back strikes once per phase, per layer, enabled-owner
-        // layers only: a whole-set `layer_states()` read re-strikes inside
-        // the engine even when this read-back already struck its trap
+        // Read-back strikes once per phase, per layer: a whole-set
+        // `layer_states()` read re-strikes inside the engine even when
+        // this read-back already struck its trap
         // (`exchange_struck_seq` set by the trapping read below, in this
-        // phase's sequence), and an ownerless layer's trap would be attributed by
-        // the engine to its pinned last-running slot — striking an
-        // innocent script for a layer nobody owns. Per-layer reads for
-        // enabled owners attribute the trap correctly; the first trapping
-        // read marks the exchange struck and stops the read-back, and
-        // ownerless layers are accepted as synced without any read (the
-        // no-enabled-owner branch below).
+        // phase's sequence). Per-layer reads attribute a trap to the
+        // layer's explicit owner inside the engine — and an ownerless
+        // layer's read is UNATTRIBUTED there (no slot is made current,
+        // so its trap strikes nobody, never the last-running slot) —
+        // so ownerless layers are read back and verified exactly like
+        // owned ones before any synced mark: the engine's ownerless
+        // sync does land its fields on the layer object, and accepting
+        // the host state as synced without checking let a rejected
+        // (frozen) ownerless `setField` pass silently as landed.
         let mut readback_struck = self.exchange_struck_seq == self.exchange_seq;
         // Read-back landed a different state than synced (the sync's
         // per-layer `setField` was rejected — frozen/non-writable field):
@@ -1975,17 +1978,18 @@ impl SceneRuntime {
         // Read-back itself trapped (or was short-circuited by an earlier
         // trap in this phase): the read-path strike below handles these.
         let mut trapped: Vec<String> = Vec::new();
+        // Layers with no enabled owner at read-back time: verified by
+        // the same per-layer read (above), and a mismatch stays failed
+        // below instead of being accepted as synced by the
+        // owner-disabled drain path (that path is for owners the
+        // re-strikes themselves drained, not for layers that never had
+        // an enabled owner).
+        let mut ownerless_at_readback: HashSet<String> = HashSet::new();
         for s in &changed {
             if !self.layer_has_enabled_owner(&s.name) {
-                // No enabled owner: the engine's collect/sync skip disabled
-                // owners (and ownerless layers have no script state), so
-                // this layer can never land script-side — failing it would
-                // retry (and error) on every push forever. Accept the
-                // graph state as synced instead: the layer is dirty no
-                // longer, and if the owner is re-enabled later its writes
-                // pull fresh.
-                self.record_synced(s);
-            } else if readback_struck {
+                ownerless_at_readback.insert(s.name.clone());
+            }
+            if readback_struck {
                 // This exchange already struck its trap: no re-read (a
                 // second engine strike for the same trap would halve the
                 // frames-to-disable). The layer stays dirty and surfaces
@@ -2120,8 +2124,7 @@ impl SceneRuntime {
             }
             self.drop_disabled_slots(DisableContext::LayerExchange);
             // Layers whose owner the strikes drained (a self-frozen layer's
-            // owner *is* the wedger) are accepted as synced, exactly like
-            // the no-enabled-owner branch above. So are layers whose wedger
+            // owner *is* the wedger) are accepted as synced. So are layers whose wedger
             // the strikes drained while the victim's own owner stayed
             // enabled: the victim's `setField` failure is attributed to a
             // non-owner slot disabled by this layer's own re-strike syncs
@@ -2138,7 +2141,12 @@ impl SceneRuntime {
                     name,
                     owner_slots.get(name).map(|s| s.as_str()),
                 );
-                if owner_enabled && !wedger_disabled && !self.wedged_layers.contains(name) {
+                // An ownerless-at-readback mismatch stays failed: it was
+                // verified by read-back and did not land, and no owner
+                // drain explains it (see `ownerless_at_readback`).
+                if ownerless_at_readback.contains(name)
+                    || (owner_enabled && !wedger_disabled && !self.wedged_layers.contains(name))
+                {
                     still_failed.push(name.clone());
                 } else if let Some(s) = changed.iter().find(|s| &s.name == name) {
                     if owner_enabled && wedger_disabled && !self.wedged_layers.contains(name) {
@@ -2303,6 +2311,10 @@ impl SceneRuntime {
     /// without this the slot re-apply would overwrite the pulled write with the stale value.
     fn apply_pulled(&mut self, layers: Vec<LayerState>) -> usize {
         let mut applied = 0;
+        // A `set_slot_typed` failure below can disable the bound slot
+        // engine-side (its handler struck to threshold); the drain at
+        // the end of this fn records that disable host-side.
+        let mut slot_sync_failed = false;
         self.reapply_all |= !layers.is_empty();
         for s in layers {
             if self.synced.get(&s.name) == Some(&s) {
@@ -2389,10 +2401,23 @@ impl SceneRuntime {
                     // `slot_values` alone leaves the script reading its stale bound
                     // value on the next frame.
                     if let Err(err) = set_slot_typed(&self.engine, &slot_key, prop, &value) {
+                        slot_sync_failed = true;
                         tracing::warn!("scene {}: {slot_key}: {err}", self.graph.scene_path);
                     }
                 }
             }
+        }
+        if slot_sync_failed {
+            // Drain engine disables from the failed typed syncs NOW,
+            // post-apply, in the LayerExchange context: the slot that
+            // trapped was struck inside the engine and may be disabled
+            // there, and without this drain the host keeps it
+            // registered (and stamps a later Frame-context drain with
+            // the wrong reason, losing its timer-active record).
+            // `drop_disabled_slots` records timer-active + failed
+            // slots for the LayerExchange context and unregisters the
+            // slot host-side to match.
+            self.drop_disabled_slots(DisableContext::LayerExchange);
         }
         applied
     }

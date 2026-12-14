@@ -4456,7 +4456,11 @@ export function createMockBackend(
       // error and never a stale bare-boolean trust.
       const wallpaper = resolveWallpaperByTrimmedId(rawId);
       if (!wallpaper || wallpaper.type !== 'application') return false;
-      return isApplicationTrustedNow(wallpaper);
+      // Backend parity: the trust lookup keys on the VERBATIM caller
+      // spelling (`application_trust_key(&wallpaper_id)`), not the
+      // trim-resolved canonical row id — a padded read misses a trust
+      // recorded under the canonical spelling and vice versa.
+      return trustedApplications.get(rawId) === fullMockFingerprint(wallpaper);
     },
     application_fingerprint: (args) => {
       if (typeof args.wallpaperId !== 'string') throw new Error('Invalid wallpaper id');
@@ -4498,9 +4502,11 @@ export function createMockBackend(
       if (expected !== fullForm) {
         throw new Error('The Application executable changed since it was reviewed; refusing to trust it');
       }
-      // Store under the resolved stored id, so a padded set-trusted reads
-      // back trusted under the canonical spelling (and vice versa).
-      trustedApplications.set(wallpaper.wallpaperId, fullForm);
+      // Store under the VERBATIM caller spelling (`rawId`, exactly as
+      // passed), mirroring the backend's `application_trust_key` — NOT
+      // the resolved canonical row id: a padded set-trusted reads back
+      // trusted only under that same padded spelling.
+      trustedApplications.set(rawId, fullForm);
       return null;
     },
   };
@@ -4680,9 +4686,38 @@ export function createMockBackend(
         return 'TruongPaper';
       case 'plugin:updater|check':
         return null; // No update available in browser preview
-      case 'plugin:shell|open':
-        if (typeof window !== 'undefined' && typeof args.path === 'string') window.open(args.path, '_blank', 'noopener');
+      case 'plugin:shell|open': {
+        // Serde parity for the plugin command: `path: String` is required
+        // (no coercion), the optional `with` program deserializes through
+        // the plugin's fixed program list (unknown names reject), and the
+        // path must match the shell-open scope regex configured in
+        // tauri.conf.json `plugins.shell.open` (mirrored verbatim here —
+        // the conf file is read-only reference, not imported).
+        const shellPath: unknown = args.path;
+        if (typeof shellPath !== 'string') throw new Error('plugin:shell|open: path must be a string');
+        let withProgram: unknown;
+        try {
+          withProgram = args.with !== undefined ? args.with : (args as { openWith?: unknown }).openWith;
+        } catch { throw new Error('plugin:shell|open: path must be a string'); }
+        if (withProgram !== undefined && withProgram !== null) {
+          if (typeof withProgram !== 'string') {
+            throw new Error(`unknown program (${typeof withProgram})`);
+          }
+          const knownPrograms = new Set([
+            'open', 'start', 'xdg-open', 'gio', 'gnome-open', 'kde-open', 'wslview',
+            'firefox', 'chrome', 'google chrome', 'chromium', 'safari',
+          ]);
+          if (!knownPrograms.has(withProgram.toLowerCase())) {
+            throw new Error(`unknown program ${withProgram}`);
+          }
+        }
+        const shellOpenScope = /^(?:[Hh][Tt][Tt][Pp][Ss]?:\/\/[^\s]+|[Ww][Ww][Ww]\.[^\s]+|[Mm][Aa][Ii][Ll][Tt][Oo]:[^@\s,;?%\/\\#]+@[^@\s,;?%\/\\#]+|[Ss][Tt][Ee][Aa][Mm]:\/\/[Uu][Rr][Ll]\/[Cc][Oo][Mm][Mm][Uu][Nn][Ii][Tt][Yy][Ff][Ii][Ll][Ee][Pp][Aa][Gg][Ee]\/[0-9]+)$/;
+        if (!shellOpenScope.test(shellPath)) {
+          throw new Error(`Scoped command argument at position 0 was found, but failed regex validation ${shellOpenScope.source}`);
+        }
+        if (typeof window !== 'undefined') window.open(shellPath, '_blank', 'noopener');
         return null;
+      }
       case 'plugin:dialog|open':
       case 'plugin:dialog|save': {
         // Only the backup dialogs return a path in the preview; imports and the rest cancel.
@@ -5057,6 +5092,13 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
             } catch { /* frozen holder: wholesale replace below */ }
           }
           repaired = holderReadsBack(holder);
+        }
+        if (repaired) {
+          try {
+            const reread: unknown = (window as unknown as { __TAURI_EVENT_PLUGIN_INTERNALS__?: unknown })
+              .__TAURI_EVENT_PLUGIN_INTERNALS__;
+            repaired = reread === holder && holderReadsBack(reread);
+          } catch { repaired = false; }
         }
         if (!repaired) {
           try {

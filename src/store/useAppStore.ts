@@ -65,14 +65,23 @@ export function currentWallpaperForMonitor(
   wallpapers: WallpaperItem[],
   photoStatus: PhotoStatus | null,
 ) {
-  const wallpaper = monitor?.activeWallpaperId
-    ? wallpapers.find((item) => item.wallpaperId === monitor.activeWallpaperId)
-    : undefined;
-  const photo = monitor && !monitor.activeWallpaperId && monitor.activeSource?.kind !== 'workshop'
-    && monitor.activeSource?.kind !== 'none'
-    ? photoStatus?.currentPhotoByMonitor?.[monitor.monitorId]
-    : undefined;
-  return { wallpaper, photo };
+  try {
+    const wallpaper = monitor?.activeWallpaperId
+      ? wallpapers.find((item) => { try { return item.wallpaperId === monitor.activeWallpaperId; } catch { return false; } })
+      : undefined;
+    let sourceKind: unknown;
+    let sourceReadOk = true;
+    try { sourceKind = monitor?.activeSource?.kind; } catch { sourceReadOk = false; sourceKind = undefined; }
+    const byMonitor: unknown = ((): unknown => { try { return photoStatus?.currentPhotoByMonitor; } catch { return undefined; } })();
+    const photo = monitor && sourceReadOk && !monitor.activeWallpaperId && sourceKind !== 'workshop' && sourceKind !== 'none'
+      && byMonitor && typeof byMonitor === 'object'
+      && Object.hasOwn(byMonitor, monitor.monitorId)
+      ? (byMonitor as Record<string, PhotoStatus['currentPhotoByMonitor'][string]>)[monitor.monitorId]
+      : undefined;
+    return { wallpaper, photo };
+  } catch {
+    return { wallpaper: undefined, photo: undefined };
+  }
 }
 
 export interface LoadOptions { light?: boolean }
@@ -1292,6 +1301,34 @@ export const useAppStore = create<AppState>((set, get) => {
       return true;
     } catch { return false; }
   };
+  const isValidPlaylistList = (value: unknown): value is Playlist[] => {
+    try {
+      if (!Array.isArray(value)) return false;
+      for (const entry of value) {
+        if (!isPlainObjectValue(entry)) return false;
+        const playlistId: unknown = entry.playlistId;
+        if (typeof playlistId !== 'string' || playlistId.length === 0) return false;
+      }
+      return true;
+    } catch { return false; }
+  };
+  // `wallpaper_list_presets` returns the GROUPED map
+  // (`Record<wallpaperId, WallpaperPreset[]>`): every value must be an
+  // array of plain-object entries with a non-empty string presetId.
+  const isValidPresetList = (value: unknown): boolean => {
+    try {
+      if (!isPlainObjectValue(value)) return false;
+      for (const group of Object.values(value)) {
+        if (!Array.isArray(group)) return false;
+        for (const entry of group) {
+          if (!isPlainObjectValue(entry)) return false;
+          const presetId: unknown = entry.presetId;
+          if (typeof presetId !== 'string' || presetId.length === 0) return false;
+        }
+      }
+      return true;
+    } catch { return false; }
+  };
   const noteConfirmedSettings = (seq: number, settings: AppSettings): void => {
     // Shape guard FIRST (before ANY mutation): a null/array/string (or
     // getter-throwing) payload must not partially mutate — no confirmed
@@ -1390,18 +1427,37 @@ export const useAppStore = create<AppState>((set, get) => {
   const landPhotoCacheLimitMirror = (maxBytes: number): void => {
     const clamped = canonicalizeSettingsPatchValue('maxPhotoCacheBytes', maxBytes);
     if (typeof clamped !== 'number' || !Number.isFinite(clamped)) return;
+    // Validate the settings SNAPSHOTS and prepare both spreads BEFORE any
+    // bump or patch: a throwing settings read/spread (or a truthy
+    // non-settings value: array/string) must abort the mirror entirely —
+    // no landed-seq bump, no confirmed patch, no publish — instead of
+    // claiming a landing that never happened over a Franken-spread.
+    let nextConfirmedSettings: AppSettings | null = null;
+    let nextCurrentSettings: AppSettings | null = null;
+    try {
+      const currentSnapshot: unknown = get().settings;
+      if (currentSnapshot) {
+        if (!isValidSettingsValue(currentSnapshot)) return;
+        nextCurrentSettings = { ...currentSnapshot, maxPhotoCacheBytes: clamped };
+      }
+      if (confirmedSettings) {
+        if (!isValidSettingsValue(confirmedSettings)) return;
+        if (cacheMirrorSeq + 1 >= confirmedCacheMirrorSeq) {
+          nextConfirmedSettings = { ...confirmedSettings, maxPhotoCacheBytes: clamped };
+        }
+      }
+    } catch { return; }
     cacheMirrorSeq += 1;
     const mirrorSeq = cacheMirrorSeq;
     settingsCacheLandedSeq += 1;
     settingsLandedSeq += 1;
     latestConfirmedCacheLimitBytes = clamped;
-    if (confirmedSettings && mirrorSeq >= confirmedCacheMirrorSeq) {
+    if (nextConfirmedSettings) {
       confirmedCacheMirrorSeq = mirrorSeq;
-      confirmedSettings = { ...confirmedSettings, maxPhotoCacheBytes: clamped };
+      confirmedSettings = nextConfirmedSettings;
     }
-    const currentSettings = get().settings;
-    if (currentSettings) {
-      set({ settings: { ...currentSettings, maxPhotoCacheBytes: clamped } });
+    if (nextCurrentSettings) {
+      set({ settings: nextCurrentSettings });
     }
   };
   /** Retry a deferred cache-limit converge once every settings write has fully
@@ -2621,12 +2677,22 @@ export const useAppStore = create<AppState>((set, get) => {
         // whole load at the confirmed-settings note.
         const photoStatusValid = isValidPhotoStatusValue(photoStatus);
         const settingsValid = isValidSettingsValue(settings);
+        // Wallpaper-list guard (same rule): a malformed
+        // `library_list_wallpapers` resolution (non-array, null/primitive
+        // entry, missing/non-string id, non-string present title,
+        // throwing getter/iterator) soft-fails ONLY the wallpaper slice —
+        // prior list kept in the publish below, no landed-seq bump, and
+        // no delete-tombstone spend for ids this snapshot never validly
+        // carried.
+        const wallpapersValid = isValidWallpaperList(wallpapers);
         // Displays this snapshot removes (captured pre-landing): their per-monitor
         // landed seqs bump with the landing too, so an in-flight per-display list
         // fetch for one cannot re-insert it (same rule as `refreshLive`).
-        const snapshotMonitorIds = new Set(monitors.map((m) => m.monitorId));
-        const removedMonitorIds = monitorsStale
-          ? []
+        const validSnapshotMonitorIds = validMonitorIdsOf(monitors);
+const monitorsValid = validSnapshotMonitorIds !== null;
+const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : []);
+        const removedMonitorIds = monitorsStale || !monitorsValid
+        ? []
           : get().monitors.map((m) => m.monitorId).filter((id) => !snapshotMonitorIds.has(id));
         const selectedBeforeLanding = get().selectedMonitorId;
         const selectedWasKnownBeforeLanding = selectedBeforeLanding !== null
@@ -2635,8 +2701,8 @@ export const useAppStore = create<AppState>((set, get) => {
           // Landed-empty is landed: a slice whose landed seq moved during the
           // flight keeps its (possibly empty) live value — array emptiness is
           // not a never-landed signal (the seq only moves on an actual landing).
-          const keepLiveMonitors = monitorsStale;
-          const effectiveWallpapers = wallpapersStale ? state.wallpapers : mergeListedWallpapers(state.wallpapers, wallpapers, pendingWrites);
+          const keepLiveMonitors = monitorsStale || !monitorsValid;
+          const effectiveWallpapers = wallpapersStale || !wallpapersValid ? state.wallpapers : mergeListedWallpapers(state.wallpapers, wallpapers, pendingWrites);
           return {
             loaded: true,
             photoStatus: photoStale && state.photoStatus ? state.photoStatus : (photoStatusValid ? photoStatus : state.photoStatus),
@@ -2671,8 +2737,9 @@ export const useAppStore = create<AppState>((set, get) => {
         // consumption `stillCurrent` guard reads it) alongside confirming.
         if (!settingsStale && settingsValid) { settingsLandedSeq += 1; noteConfirmedSettings(startSettingsSeq, settings); }
         // This authoritative snapshot actually landed for wallpapers: ids it carries
-        // spend any earlier delete tombstone (a discarded/stale snapshot spends none).
-        if (!wallpapersStale) spendDeletedWallpaperTombstones(wallpapers.map((w) => w.wallpaperId), deleteInFlightAtLoadStart);
+        // spend any earlier delete tombstone (a discarded/stale snapshot spends none,
+        // and neither does a malformed wallpaper list).
+        if (!wallpapersStale && wallpapersValid) spendDeletedWallpaperTombstones(wallpapers.map((w) => w.wallpaperId), deleteInFlightAtLoadStart);
         emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
         // Monitor-removal / supersede landing: evict a trust occupant whose
         // monitor this landing removed (or whose apply a newer one superseded
@@ -2684,8 +2751,8 @@ export const useAppStore = create<AppState>((set, get) => {
         // Per-monitor: only the displays this snapshot actually landed (not the
         // ones kept live) count as landed for in-flight per-display fetches.
         liveMonitorsLandedSeq += 1;
-        if (!monitorsStale) bumpMonitorsLanded([...monitors.map((m) => m.monitorId), ...removedMonitorIds]);
-        liveWallpapersLandedSeq += 1;
+        if (!monitorsStale && monitorsValid) bumpMonitorsLanded([...validSnapshotMonitorIds, ...removedMonitorIds]);
+        if (wallpapersValid) liveWallpapersLandedSeq += 1;
         // Invalidate only live fetches that started *before* this load: a refresh
         // that started during the flight is fresher than this snapshot and may land
         // after it, so bumping unconditionally would drop the only copy of its data.
@@ -2740,12 +2807,19 @@ export const useAppStore = create<AppState>((set, get) => {
       // soft-fail in place — prior value kept, no seq bump, no note.
       const photoStatusValid = isValidPhotoStatusValue(photoStatus);
       const settingsValid = isValidSettingsValue(settings);
+      // Wallpaper-list guard (same rule as the light path): a malformed
+      // `library_list_wallpapers` resolution soft-fails ONLY the wallpaper
+      // slice — prior list kept in the publish below, no landed-seq bump,
+      // and no delete-tombstone spend for ids it never validly carried.
+      const wallpapersValid = isValidWallpaperList(wallpapers);
       // Displays this snapshot removes (captured pre-landing): bumped with the
       // landing below so an in-flight per-display fetch cannot re-insert them
       // (same rule as the light path / `refreshLive`).
-      const snapshotMonitorIds = new Set(monitors.map((m) => m.monitorId));
-      const removedMonitorIds = monitorsStale
-        ? []
+      const validSnapshotMonitorIds = validMonitorIdsOf(monitors);
+const monitorsValid = validSnapshotMonitorIds !== null;
+const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : []);
+      const removedMonitorIds = monitorsStale || !monitorsValid
+      ? []
         : get().monitors.map((m) => m.monitorId).filter((id) => !snapshotMonitorIds.has(id));
       const selectedBeforeLanding = get().selectedMonitorId;
       const selectedWasKnownBeforeLanding = selectedBeforeLanding !== null
@@ -2753,15 +2827,17 @@ export const useAppStore = create<AppState>((set, get) => {
       set((state) => {
         // Landed-empty is landed (see the light path): the landed seq moving
         // during the flight means a live landing owns the slice, empty or not.
-        const keepLiveMonitors = monitorsStale;
-        const effectiveWallpapers = wallpapersStale
+        const keepLiveMonitors = monitorsStale || !monitorsValid;
+        const effectiveWallpapers = wallpapersStale || !wallpapersValid
           ? state.wallpapers
           : mergeListedWallpapers(state.wallpapers, wallpapers, pendingWrites);
-        const effectivePlaylists = playlistsStale ? state.playlists : (playlists ?? state.playlists);
+        const playlistsValid = playlists !== null && isValidPlaylistList(playlists);
+        const presetsValid = presets !== null && isValidPresetList(presets);
+        const effectivePlaylists = playlistsStale || !playlistsValid ? state.playlists : playlists;
         // Prune presets to the effective wallpaper set either way: snapshot presets
         // for wallpapers this landing drops are orphans, and a stale-presets landing
         // keeps the live map only for ids the effective list still contains.
-        const presetSource = presetsStale ? state.presetsByWallpaper : (presets ? presetsFrom(presets) : state.presetsByWallpaper);
+        const presetSource = presetsStale || !presetsValid ? state.presetsByWallpaper : presetsFrom(presets);
         const effectiveWallpaperIds = new Set(effectiveWallpapers.map((w) => w.wallpaperId));
         const effectivePresets = Object.fromEntries(
           Object.entries(presetSource ?? {}).filter(([id]) => effectiveWallpaperIds.has(id)),
@@ -2780,8 +2856,8 @@ export const useAppStore = create<AppState>((set, get) => {
           // the prior flags, like `playlistsLoaded` below.
           savedAlbumsLoaded: albumsStale ? state.savedAlbumsLoaded : !albumsShapeFailed,
           albumsLoadFailed: albumsStale ? state.albumsLoadFailed : albumsShapeFailed || savedAlbums === null,
-          presetsLoaded: presetsStale ? state.presetsLoaded : true,
-          presetsLoadFailed: presetsStale ? state.presetsLoadFailed : presets === null,
+          presetsLoaded: presetsStale ? state.presetsLoaded : (presetsValid || presets === null),
+          presetsLoadFailed: presetsStale ? state.presetsLoadFailed : !presetsValid,
           presetsByWallpaper: effectivePresets,
           // Epoch-guarded like settings: a login/logout landing during the flight owns
           // the account value; this snapshot's read predates it.
@@ -2812,8 +2888,8 @@ export const useAppStore = create<AppState>((set, get) => {
           // failure) AND its snapshot was adopted. When a fresher playlists
           // landing during the flight discards the snapshot, keep the prior
           // value instead of claiming this (discarded) load succeeded.
-          playlistsLoaded: playlistsStale ? state.playlistsLoaded : playlists !== null,
-          selectedPlaylistId: effectivePlaylists.some((p) => p.playlistId === state.selectedPlaylistId)
+          playlistsLoaded: playlistsStale ? state.playlistsLoaded : playlistsValid,
+          selectedPlaylistId: effectivePlaylists.some((p) => { try { return !!p && typeof p === 'object' && (p as { playlistId?: unknown }).playlistId === state.selectedPlaylistId; } catch { return false; } })
             ? state.selectedPlaylistId
             : null,
         };
@@ -2828,8 +2904,8 @@ export const useAppStore = create<AppState>((set, get) => {
       // Per-monitor: only the displays this snapshot actually landed (not the
       // ones kept live) count as landed for in-flight per-display fetches.
       liveMonitorsLandedSeq += 1;
-      if (!monitorsStale) bumpMonitorsLanded([...monitors.map((m) => m.monitorId), ...removedMonitorIds]);
-      liveWallpapersLandedSeq += 1;
+      if (!monitorsStale && monitorsValid) bumpMonitorsLanded([...validSnapshotMonitorIds, ...removedMonitorIds]);
+      if (wallpapersValid) liveWallpapersLandedSeq += 1;
       // This snapshot supersedes live fetches that started before it; one that
       // started during the flight may still land after (and fresher).
       if (photoStatusValid && photoStatusSeq === startPhotoSeq) photoStatusSeq += 1;
@@ -2838,7 +2914,7 @@ export const useAppStore = create<AppState>((set, get) => {
       // Landed epoch, like the light path: bump so a consumption re-read
       // started before this publish cannot overwrite it after the fact.
       if (!settingsStale && settingsValid) { settingsLandedSeq += 1; noteConfirmedSettings(startSettingsSeq, settings); }
-      if (!wallpapersStale) spendDeletedWallpaperTombstones(wallpapers.map((w) => w.wallpaperId), deleteInFlightAtLoadStart);
+      if (!wallpapersStale && wallpapersValid) spendDeletedWallpaperTombstones(wallpapers.map((w) => w.wallpaperId), deleteInFlightAtLoadStart);
       emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
       // Monitor-removal / supersede landing (same rule as the light path):
       // evict a trust occupant this landing orphaned and promote the queue.
@@ -3457,26 +3533,44 @@ export const useAppStore = create<AppState>((set, get) => {
           const changedSeq = ++wallpaperEventSeq;
           let wallpaper: WallpaperItem | null = null;
           let photo: PhotoItem | null = null;
-          try {
-            if (isPlainObjectValue(currentItem)) {
-              const wid: unknown = currentItem.wallpaperId;
-              // Validate `title` is a string BEFORE the item can land or be
-              // compared in the sorted upsert (the compare runs string
-              // operations on the title): a missing/non-string/throwing
-              // title degrades the wallpaper half to "no item" (its own
-              // guarded read, so the photo half below still lands) while
-              // the monitor/source half still applies. A per-read-varying
-              // title getter is decided by this single read.
-              let titleIsString = false;
+          // Per-half INDEPENDENT guards: the wallpaperId/title reads live in
+          // their own try, SEPARATE from the albumSlug read try below, so a
+          // throwing albumSlug getter cannot null a valid wallpaper half
+          // (and a throwing wallpaperId getter cannot null the photo half).
+          // The validated wid is captured ONCE into `capturedWallpaperId`
+          // and reused for every later tombstone/upsert/monitor read — the
+          // deferred flush never re-reads `wallpaper.wallpaperId` (a
+          // per-read-varying/throwing getter at flush time must not pair
+          // one read's id with another read's verdict).
+          let capturedWallpaperId: string | null = null;
+          if (isPlainObjectValue(currentItem)) {
+            let wid: unknown;
+            let widReadOk = true;
+            try { wid = currentItem.wallpaperId; } catch { widReadOk = false; }
+            // Validate `title` is a string BEFORE the item can land or be
+            // compared in the sorted upsert (the compare runs string
+            // operations on the title): a missing/non-string/throwing
+            // title degrades the wallpaper half to "no item" (its own
+            // guarded read, so the photo half below still lands) while
+            // the monitor/source half still applies. A per-read-varying
+            // title getter is decided by this single read.
+            let titleIsString = false;
+            if (widReadOk) {
               try {
                 const title: unknown = currentItem.title;
                 titleIsString = typeof title === 'string';
               } catch { titleIsString = false; }
-              if (typeof wid === 'string' && wid && titleIsString) wallpaper = currentItem as unknown as WallpaperItem;
+            }
+            if (widReadOk && typeof wid === 'string' && wid && titleIsString) {
+              wallpaper = currentItem as unknown as WallpaperItem;
+              capturedWallpaperId = wid;
+            }
+            try {
               const slug: unknown = currentItem.albumSlug;
               if (typeof slug === 'string' && slug) photo = currentItem as unknown as PhotoItem;
-            }
-          } catch { wallpaper = null; photo = null; }
+            } catch { photo = null; }
+          }
+          const eventWallpaperId: string | null = capturedWallpaperId;
           // Photo landed-epoch at ARRIVAL: a photo landing fresher than
           // this event during a deferred flush owns the photo slice (see
           // the flush gate below).
@@ -3486,8 +3580,8 @@ export const useAppStore = create<AppState>((set, get) => {
           // initial load (`updateDisplay` queue), and a favorite that
           // lands/settles after this arrival but before the deferred flush
           // is fresher than the payload's possibly-stale `isFavorite`.
-          const favoriteEpochAtArrival: FavoriteEpochSnapshot = wallpaper
-            ? favoriteEpochsFor(wallpaper.wallpaperId)
+          const favoriteEpochAtArrival: FavoriteEpochSnapshot = wallpaper && eventWallpaperId
+            ? favoriteEpochsFor(eventWallpaperId)
             : { seq: 0, settled: 0 };
           updateDisplay(() => {
             // Photo landed-epoch gate: a photo landing that arrived after
@@ -3512,24 +3606,24 @@ export const useAppStore = create<AppState>((set, get) => {
             // still IN FLIGHT → defer both: record the pending re-add, spent
             // only when the delete settles (flushed on failure-with-row-intact,
             // discarded on success — see `deleteWallpaper`).
-            const wallpaperTombstoned = wallpaper ? deletedWallpaperTombstones.has(wallpaper.wallpaperId) : false;
-            const wallpaperDeleteInFlight = wallpaper
-              ? (wallpaperDeleteInvokeInFlight.get(wallpaper.wallpaperId) ?? 0) > 0 : false;
+            const wallpaperTombstoned = wallpaper && eventWallpaperId ? deletedWallpaperTombstones.has(eventWallpaperId) : false;
+            const wallpaperDeleteInFlight = wallpaper && eventWallpaperId
+              ? (wallpaperDeleteInvokeInFlight.get(eventWallpaperId) ?? 0) > 0 : false;
             const wallpaperBlocked = wallpaperTombstoned && !wallpaperDeleteInFlight;
             const wallpaperDeferred = wallpaperTombstoned && wallpaperDeleteInFlight;
-            if (wallpaper && wallpaperDeferred) {
-              pendingWallpaperChangedReAdds.set(wallpaper.wallpaperId, {
+            if (wallpaper && wallpaperDeferred && eventWallpaperId) {
+              pendingWallpaperChangedReAdds.set(eventWallpaperId, {
                 item: wallpaper,
                 favoriteEpochAtCapture: favoriteEpochAtArrival,
               });
             }
-            if (wallpaper && !wallpaperBlocked && !wallpaperDeferred && !(get().wallpapers.some((w) => w.wallpaperId === wallpaper.wallpaperId) && hasPendingWrites(wallpaper.wallpaperId))) {
+            if (wallpaper && eventWallpaperId && !wallpaperBlocked && !wallpaperDeferred && !(get().wallpapers.some((w) => w.wallpaperId === eventWallpaperId) && hasPendingWrites(eventWallpaperId))) {
               liveWallpapersLandedSeq += 1;
               // A `wallpaper://changed` event naming this wallpaper is an
               // authoritative re-add (the backend is showing it): spend its
               // delete tombstone so later stale snapshots do not treat the
               // re-added id as deleted.
-              spendDeletedWallpaperTombstones([wallpaper.wallpaperId]);
+              spendDeletedWallpaperTombstones([eventWallpaperId]);
             }
             set((state) => ({
               // An error newer than this (queued) change survives the flush.
@@ -3544,7 +3638,7 @@ export const useAppStore = create<AppState>((set, get) => {
               // stale event carries the pre-delete source/item.
               monitors: wallpaperBlocked ? state.monitors : state.monitors.map((m) =>
                 m.monitorId === monitorId
-                  ? { ...m, activeSource: source, activeWallpaperId: wallpaper?.wallpaperId ?? null }
+                  ? { ...m, activeSource: source, activeWallpaperId: eventWallpaperId }
                   : m
               ),
               // Insert in backend (title) order; an item with pending edits keeps its local value.
@@ -3552,11 +3646,11 @@ export const useAppStore = create<AppState>((set, get) => {
               // A favorite that landed/settled after this payload arrived (but
               // before a deferred flush landed it) keeps its local value over
               // the payload's stale `isFavorite`.
-              wallpapers: wallpaper && !wallpaperBlocked && !wallpaperDeferred
-                ? (state.wallpapers.some((w) => w.wallpaperId === wallpaper.wallpaperId) && hasPendingWrites(wallpaper.wallpaperId)
+              wallpapers: wallpaper && eventWallpaperId && !wallpaperBlocked && !wallpaperDeferred
+                ? (state.wallpapers.some((w) => w.wallpaperId === eventWallpaperId) && hasPendingWrites(eventWallpaperId)
                     ? state.wallpapers
                     : upsertWallpaper(state.wallpapers, preserveLocalFavoriteIfChangedSince(
-                        state.wallpapers.find((w) => w.wallpaperId === wallpaper.wallpaperId),
+                        state.wallpapers.find((w) => w.wallpaperId === eventWallpaperId),
                         wallpaper,
                         favoriteEpochAtArrival,
                       )))
@@ -3597,13 +3691,30 @@ export const useAppStore = create<AppState>((set, get) => {
           toast.info("This wallpaper type can't span displays, so it stays on one display.");
         }),
         // Every load reports its own list, so it replaces the previous one (an empty list clears it).
-        listen<WallpaperDiagnosticsPayload>('wallpaper://diagnostics', ({ payload }) => {
-          if (!payload.wallpaperId) return;
-          const wallpaperId = payload.wallpaperId;
+        listen<WallpaperDiagnosticsPayload>('wallpaper://diagnostics', (event) => {
+          // Payload guards: a null/non-object payload, a missing/non-string
+          // wallpaperId, or a non-array `messages` drops the event BEFORE
+          // any arrival-seq bump — the old destructuring threw on a null
+          // event/payload and on a missing messages list, escaping the
+          // listener. The messages list is copied once into a plain array
+          // (a hostile iterable/array getter throws here, dropping the
+          // event, never publishing a half-read list).
+          let wallpaperId: string;
+          let messages: string[];
+          try {
+            const payload: unknown = (event as { payload?: unknown } | null | undefined)?.payload;
+            if (!isPlainObjectValue(payload)) return;
+            const wid: unknown = payload.wallpaperId;
+            if (typeof wid !== 'string' || !wid) return;
+            const rawMessages: unknown = payload.messages;
+            if (!Array.isArray(rawMessages)) return;
+            messages = [...rawMessages] as string[];
+            wallpaperId = wid;
+          } catch { return; }
           diagnosticsArrivalSeqById.set(wallpaperId, ++diagnosticsArrivalSeq);
           set((state) => {
             const { [wallpaperId]: _old, ...rest } = state.diagnosticsByWallpaper;
-            return { diagnosticsByWallpaper: payload.messages.length > 0 ? { ...rest, [wallpaperId]: payload.messages } : rest };
+            return { diagnosticsByWallpaper: messages.length > 0 ? { ...rest, [wallpaperId]: messages } : rest };
           });
         }),
         // Another window changed the display; apply it without re-emitting (no echo loop).
@@ -4043,7 +4154,54 @@ export const useAppStore = create<AppState>((set, get) => {
           if (typeof slugValue === 'string' && slugValue) resolvedSlug = slugValue;
         }
       } catch { resolvedSlug = null; }
-      const usableAlbum: SavedAlbum = resolvedSlug !== null ? album : (() => {
+      const usableAlbum: SavedAlbum = resolvedSlug !== null ? (() => {
+        // Valid-slug ack snapshot-NORMALIZE (plain copy, guarded fields):
+        // never store/return the backend object verbatim — its getters
+        // could throw on a later read, or carry wrong-typed/non-finite
+        // sibling fields (addedAt NaN/Infinity, isEnabled "yes", ...).
+        // One spread reads each getter once into a plain base; every
+        // field is then re-emitted only when correctly typed (addedAt
+        // and imageCount additionally finite), else the request-derived
+        // fallback for the resolved slug wins. A throwing spread
+        // degrades to that plain fallback.
+        const canonical = parseCanonicalAlbumSlug(resolvedSlug);
+        const fallback: SavedAlbum = {
+          albumSlug: resolvedSlug,
+          displayName: displayName || (canonical ? canonical.replace(/-/g, ' ') : resolvedSlug),
+          albumUrl: `https://iantruongphotography.com/album/${canonical ?? resolvedSlug}`,
+          isEnabled: true,
+          coverThumbnailUrl: null,
+          imageCount: null,
+          addedAt: Date.now(),
+        };
+        try {
+          const base = { ...(album as unknown as Record<string, unknown>) };
+          // Plain copy first (correctly-typed sparse rows stay byte-equal:
+          // an `albumUrl: ''` string is kept, absent OPTIONAL fields
+          // (cover/imageCount) stay absent), then each required field is
+          // guarded: wrong-typed/absent displayName/isEnabled/albumUrl
+          // repair from the fallback, and addedAt is kept only when a
+          // finite number (NaN/Infinity/wrong-typed/absent → fresh
+          // timestamp). Present-but-wrong-typed optional fields repair
+          // to null; extras ride the plain copy untouched.
+          const normalized: Record<string, unknown> = { ...base, albumSlug: resolvedSlug };
+          normalized.displayName = typeof base.displayName === 'string' && base.displayName
+            ? base.displayName : fallback.displayName;
+          normalized.albumUrl = typeof base.albumUrl === 'string' ? base.albumUrl : fallback.albumUrl;
+          normalized.isEnabled = typeof base.isEnabled === 'boolean' ? base.isEnabled : true;
+          if ('coverThumbnailUrl' in base) {
+            normalized.coverThumbnailUrl = typeof base.coverThumbnailUrl === 'string' || base.coverThumbnailUrl === null
+              ? base.coverThumbnailUrl : null;
+          }
+          if ('imageCount' in base) {
+            normalized.imageCount = (typeof base.imageCount === 'number' && Number.isFinite(base.imageCount)) || base.imageCount === null
+              ? base.imageCount : null;
+          }
+          normalized.addedAt = typeof base.addedAt === 'number' && Number.isFinite(base.addedAt)
+            ? base.addedAt : Date.now();
+          return normalized as unknown as SavedAlbum;
+        } catch { return fallback; }
+      })() : (() => {
         const canonical = parseCanonicalAlbumSlug(urlOrSlug);
         const fallback: SavedAlbum = {
           albumSlug: urlOrSlug,
@@ -4064,9 +4222,9 @@ export const useAppStore = create<AppState>((set, get) => {
             ...(typeof base.isEnabled === 'boolean' ? { isEnabled: base.isEnabled } : {}),
             ...(typeof base.coverThumbnailUrl === 'string' || base.coverThumbnailUrl === null
               ? { coverThumbnailUrl: base.coverThumbnailUrl as string | null } : {}),
-            ...(typeof base.imageCount === 'number' || base.imageCount === null
+            ...((typeof base.imageCount === 'number' && Number.isFinite(base.imageCount)) || base.imageCount === null
               ? { imageCount: base.imageCount as number | null } : {}),
-            ...(typeof base.addedAt === 'number' ? { addedAt: base.addedAt } : {}),
+            ...(typeof base.addedAt === 'number' && Number.isFinite(base.addedAt) ? { addedAt: base.addedAt } : {}),
           };
         } catch { return fallback; }
       })();
@@ -5027,45 +5185,77 @@ export const useAppStore = create<AppState>((set, get) => {
           const deleteInFlightAtStart = deleteInFlightIdsAtStart();
           try {
             const listed = await invoke<WallpaperItem[]>('library_list_wallpapers');
-            const fetched = Array.isArray(listed)
-              ? listed.find((w) => w.wallpaperId === source.wallpaperId)
-              : undefined;
-            if (fetched) {
-              wallpaper = fetched;
-              // Tombstone discipline with the at-fetch-start capture: a tombstone
-              // that existed BEFORE this fetch means the fetched row is a legit
-              // re-add — spend the tombstone and upsert. A tombstone added DURING
-              // the fetch (a delete landed while the list was in flight) wins:
-              // skip the upsert entirely.
-              const tombstonedDuringFetch = wasDeletedDuringFlight(
-                fetched.wallpaperId, deleteGenerationsAtCapture, deleteInFlightAtStart,
-              );
-              if (!tombstonedDuringFetch) {
-                // Spend is a no-op when no tombstone is present, and its
-                // in-flight guards refuse to spend for a delete still (or
-                // formerly, at capture) in flight — safe to call plainly.
-                spendDeletedWallpaperTombstones([fetched.wallpaperId], deleteInFlightAtStart);
-                // Landed-seq discipline: data that landed during the fetch is
-                // fresher than this snapshot. Only upsert when the id is still
-                // ABSENT locally; when it landed during the flight, skip the
-                // fetched fields instead of overwriting the fresher local ones.
-                const landedDuringFetch = liveWallpapersLandedSeq !== startWallpapersLandedSeq;
-                const presentNow = get().wallpapers.some((w) => w.wallpaperId === fetched.wallpaperId);
-                const skipFetchedFields = landedDuringFetch && presentNow;
-                if (!skipFetchedFields) {
-                  // A landed upsert: bump the landed epoch (like every other landing)
-                  // so an in-flight loadAll snapshot predating it reads as stale.
-                  liveWallpapersLandedSeq += 1;
-                }
-                // Pending-aware merge (not a wholesale replace): a debounced edit
-                // that arrived locally for this id during the fetch keeps its value.
-                set((state) => {
-                  if (skipFetchedFields && state.wallpapers.some((w) => w.wallpaperId === fetched.wallpaperId)) {
-                    return state;
+            // Validate the fetched LIST before any find/bump/spend: a
+            // malformed list (non-array, null/primitive entry,
+            // missing/non-string id, non-string present title, throwing
+            // getter/iterator) is a FAILED fetch exactly like a rejected
+            // invoke — no target is taken from it, nothing bumps or
+            // spends, and the probe branch below decides (see
+            // `libraryFetchFailed`).
+            if (!isValidWallpaperList(listed)) {
+              libraryFetchFailed = true;
+            } else {
+              const targetId: unknown = source.wallpaperId;
+              // Guarded per-entry find: capture each entry's id once; a
+              // throwing id getter skips that entry instead of aborting
+              // the scan (or landing a half-read row).
+              let fetched: WallpaperItem | undefined;
+              for (const entry of listed) {
+                let entryId: unknown;
+                try { entryId = entry.wallpaperId; } catch { continue; }
+                if (entryId === targetId) { fetched = entry; break; }
+              }
+              // Validate the TARGET entry itself before any bump/spend:
+              // a per-read-varying getter could have turned the matched
+              // row invalid between the list validation and this find —
+              // such a row is a failed fetch, never a landing.
+              let fetchedId: string | null = null;
+              if (fetched) {
+                try {
+                  const capturedId: unknown = fetched.wallpaperId;
+                  if (typeof capturedId === 'string' && capturedId && capturedId === targetId && isValidWallpaperEntry(fetched)) {
+                    fetchedId = capturedId;
                   }
-                  const merged = mergeListedWallpapers(state.wallpapers, [fetched], pendingWrites)[0];
-                  return { wallpapers: merged ? upsertWallpaper(state.wallpapers, merged) : state.wallpapers };
-                });
+                } catch { fetchedId = null; }
+                if (fetchedId === null) libraryFetchFailed = true;
+              }
+              if (fetched && fetchedId !== null) {
+                wallpaper = fetched;
+                // Tombstone discipline with the at-fetch-start capture: a tombstone
+                // that existed BEFORE this fetch means the fetched row is a legit
+                // re-add — spend the tombstone and upsert. A tombstone added DURING
+                // the fetch (a delete landed while the list was in flight) wins:
+                // skip the upsert entirely.
+                const tombstonedDuringFetch = wasDeletedDuringFlight(
+                  fetchedId, deleteGenerationsAtCapture, deleteInFlightAtStart,
+                );
+                if (!tombstonedDuringFetch) {
+                  // Spend is a no-op when no tombstone is present, and its
+                  // in-flight guards refuse to spend for a delete still (or
+                  // formerly, at capture) in flight — safe to call plainly.
+                  spendDeletedWallpaperTombstones([fetchedId], deleteInFlightAtStart);
+                  // Landed-seq discipline: data that landed during the fetch is
+                  // fresher than this snapshot. Only upsert when the id is still
+                  // ABSENT locally; when it landed during the flight, skip the
+                  // fetched fields instead of overwriting the fresher local ones.
+                  const landedDuringFetch = liveWallpapersLandedSeq !== startWallpapersLandedSeq;
+                  const presentNow = get().wallpapers.some((w) => w.wallpaperId === fetchedId);
+                  const skipFetchedFields = landedDuringFetch && presentNow;
+                  if (!skipFetchedFields) {
+                    // A landed upsert: bump the landed epoch (like every other landing)
+                    // so an in-flight loadAll snapshot predating it reads as stale.
+                    liveWallpapersLandedSeq += 1;
+                  }
+                  // Pending-aware merge (not a wholesale replace): a debounced edit
+                  // that arrived locally for this id during the fetch keeps its value.
+                  set((state) => {
+                    if (skipFetchedFields && state.wallpapers.some((w) => w.wallpaperId === fetchedId)) {
+                      return state;
+                    }
+                    const merged = mergeListedWallpapers(state.wallpapers, [fetched], pendingWrites)[0];
+                    return { wallpapers: merged ? upsertWallpaper(state.wallpapers, merged) : state.wallpapers };
+                  });
+                }
               }
             }
           } catch { libraryFetchFailed = true; /* still unknown locally: the backend probe below decides */ }
@@ -5434,6 +5624,13 @@ export const useAppStore = create<AppState>((set, get) => {
         const favoriteSeqAtListStart = new Map(favoriteSeqByWallpaper);
         const favoriteSettledSeqAtListStart = new Map(favoriteSettledSeqByWallpaper);
         const listed = await invoke<WallpaperItem[]>('library_list_wallpapers');
+        // Validate the re-list BEFORE the set (and the tombstone spends
+        // inside it): a malformed payload (non-array, null/primitive
+        // entry, missing/non-string id, non-string present title,
+        // throwing getter/iterator) is a failed landing read — it
+        // publishes nothing and spends nothing, and the caller surfaces
+        // the failure like any other preset-land error.
+        if (!isValidWallpaperList(listed)) throw new Error('library_list_wallpapers returned a malformed wallpaper list');
         set((state) => {
           // A wallpaper deleted during the flight (tombstoned, or present at
           // fetch start and gone now) must not be brought back by the preset
@@ -5553,6 +5750,11 @@ export const useAppStore = create<AppState>((set, get) => {
       // throw happened before registration.
       let partialSnapshot: Partial<AppSettings> = {};
       let invokeAborted = false;
+      // The pre-write settings snapshot, read INSIDE the guarded region
+      // below (declared here with the chain reservation): an unguarded
+      // entry read threw BEFORE the try while this slot was already
+      // reserved, and the queued callback then phantom-invoked `{}`.
+      let before: AppSettings | null = null;
       const chainedUpdate = settingsUpdateChain.then(() => {
         if (invokeAborted) return undefined;
         // Record backend entry for THIS write seq (see
@@ -5571,12 +5773,6 @@ export const useAppStore = create<AppState>((set, get) => {
       };
       void chainedUpdate.then(clearSettingsInvokeInFlight, clearSettingsInvokeInFlight);
       settingsUpdateChain = chainedUpdate.then(() => undefined, () => undefined);
-      const before = get().settings;
-      // Seed the last-confirmed value only when nothing is in flight (then the local
-      // value IS confirmed): a write starting behind another write's optimistic
-      // value must roll back to that confirmed value, never to the predecessor's
-      // still-unconfirmed optimistic one.
-      if (settingsInFlight === 0) { confirmedSettings = before; confirmedSettingsSeq = seq; }
       // Set once THIS write's `settings_update` invoke has resolved: only
       // then can a catch below be a verification-read failure on a LANDED
       // write (see the superseded intended-check in the catch).
@@ -5597,9 +5793,21 @@ export const useAppStore = create<AppState>((set, get) => {
         // incremented before the try, such a throw stuck both counters
         // forever (`settingsInFlight`/`settingsWriteRuns` never draining
         // wedges every later write gate and cache converge).
+        // Captured before the increment: seed the last-confirmed value only
+        // when nothing was in flight at entry (then the local value IS
+        // confirmed): a write starting behind another write's optimistic
+        // value must roll back to that confirmed value, never to the
+        // predecessor's still-unconfirmed optimistic one.
+        const nothingInFlightAtEntry = settingsInFlight === 0;
         settingsInFlight++;
         settingsWriteRuns++;
         try {
+          // The `before` settings read lives INSIDE this guarded region:
+          // a throwing `get().settings` read flags `invokeAborted` below
+          // so the already-reserved chain slot resolves without ever
+          // phantom-invoking settings_update with the default `{}`.
+          before = get().settings;
+          if (nothingInFlightAtEntry) { confirmedSettings = before; confirmedSettingsSeq = seq; }
           partialSnapshot = snapshotSettingsPatch(partial);
           // Show the change at once; the backend value replaces it when the write returns.
           if (before) set({ settings: { ...before, ...partialSnapshot } });

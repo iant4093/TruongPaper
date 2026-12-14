@@ -129,6 +129,13 @@ struct SidecarLimits {
     watch_dir: Option<PathBuf>,
     /// Kill the process when cancelled.
     cancel: Option<Arc<CancelSignal>>,
+    /// Sign-in attempt generation (`SteamSession::account_generation`
+    /// token captured at attempt start): a sign-in run rechecks it under
+    /// `login_gate` immediately before spawning and refuses to spawn
+    /// when it has moved on (a cancel/logout queued while the attempt
+    /// waited — e.g. during its token-forget quiesce — bumped the
+    /// generation, so this attempt is no longer the live one).
+    login_generation: Option<u64>,
 }
 
 /// Total size and newest modification time of the files under `dir` (bounded walk), so a
@@ -1038,6 +1045,24 @@ async fn run_sidecar(
         let gate = session.login_gate.lock().await;
         // Only one sign-in at a time, so an old QR session cannot reopen the window later.
         session.cancel_logins_inner().await;
+        // Generation recheck before spawn: a cancel/logout queued while
+        // this attempt waited (on the gate during its quiesce, then —
+        // tokio's mutex is FIFO — strictly ahead of this lock wait)
+        // bumps `account_generation` before we acquire the gate, so a
+        // changed generation means the attempt was cancelled/superseded
+        // before its sidecar ever started. Refuse to spawn instead of
+        // running a sign-in nobody wants (the save-side recheck would
+        // reject its result, but the sidecar itself prompts for 2FA and
+        // rewrites the account store's token in the meantime). The
+        // gate stays held across the spawn+register below, so no bump
+        // can land between this check and the registration either.
+        if let Some(expected) = limits.login_generation {
+            if session.account_generation.load(Ordering::SeqCst) != expected {
+                return Err(
+                    "Steam sign-in was cancelled or superseded; please sign in again".into(),
+                );
+            }
+        }
         Some(gate)
     } else {
         None
@@ -2519,7 +2544,11 @@ async fn undo_commit_if_first_install_rolled_back(
 /// rollback — the row/tombstone undo above owns that state) or when
 /// the rescan fails (warned; the row keeps the new-copy values rather
 /// than failing the rollback path).
-async fn resync_restored_previous_copy(state: &AppState, target: &Path) {
+async fn resync_restored_previous_copy(
+    state: &AppState,
+    target: &Path,
+    own_import: Option<&crate::commands::library::WallpaperImportGuard>,
+) {
     if std::fs::symlink_metadata(target).is_err() {
         return;
     }
@@ -2527,7 +2556,13 @@ async fn resync_restored_previous_copy(state: &AppState, target: &Path) {
         Ok((found, local)) => {
             state.library.invalidate_all();
             let conn = state.db.lock();
-            if let Err(err) = upsert_synced(&conn, &found, &local, None) {
+            // Pass the caller's OWN import guard: the download flow
+            // holds its guard (covering `target`) across the whole
+            // install/rollback, and `upsert_synced` skips folders a
+            // *foreign* import owns — with `None` here its own folder
+            // read as foreign-mid-import and the restored copy was
+            // never re-upserted.
+            if let Err(err) = upsert_synced(&conn, &found, &local, own_import) {
                 tracing::warn!(
                     "rolled-back download restored {} but re-upserting its row from the \
                      restored copy failed: {err}",
@@ -2723,8 +2758,18 @@ async fn bootstrap_core_assets_if_needed(session: Arc<SteamSession>, root: PathB
     // immediately, then re-check. A winner that succeeded makes waiters exit via the
     // re-check; a winner that failed lets the next waiter retry as leader.
     let _flight = session.core_assets_bootstrap_lock.lock().await;
+    // Still-signed-in recheck: `user` was the signed-in account when this
+    // bootstrap was registered at download completion; a sign-out (or an
+    // account switch) landing while the flight queued must not let the
+    // bootstrap spawn a sidecar authenticated as the captured account.
+    let still_signed_in = || {
+        session
+            .account()
+            .is_some_and(|account| account.eq_ignore_ascii_case(&user))
+    };
     if session.is_shutting_down()
         || session.registrations_quiesced()
+        || !still_signed_in()
         || !core_assets_needed(&root).await
     {
         return;
@@ -2741,7 +2786,10 @@ async fn bootstrap_core_assets_if_needed(session: Arc<SteamSession>, root: PathB
     };
     // The shutdown flag was checked before the filelist build above; re-check right before
     // the sidecar run (run_sidecar re-checks again immediately before spawn/register).
-    if session.is_shutting_down() || session.registrations_quiesced() {
+    // The signed-in account is rechecked here too, at the spawn point:
+    // signing out during the filelist build must not spawn a bootstrap
+    // for the account that was captured at registration.
+    if session.is_shutting_down() || session.registrations_quiesced() || !still_signed_in() {
         return;
     }
     let result = run_sidecar(
@@ -2753,6 +2801,7 @@ async fn bootstrap_core_assets_if_needed(session: Arc<SteamSession>, root: PathB
             inactivity: Some(DOWNLOAD_INACTIVITY),
             watch_dir: Some(root.clone()),
             cancel: None,
+            login_generation: None,
         },
         |_| {},
     )
@@ -2915,6 +2964,7 @@ pub async fn steam_download_workshop_item(
                 inactivity: Some(DOWNLOAD_INACTIVITY),
                 watch_dir: Some(staging_dir.clone()),
                 cancel: Some(Arc::clone(&download_guard.cancel)),
+                login_generation: None,
             };
             run_sidecar(&state.steam, args, false, None, limits, |ev| match &ev {
                 SidecarEvent::ProgressPercent(pct) => {
@@ -3298,7 +3348,7 @@ pub async fn steam_download_workshop_item(
                     // Previous copy restored: its row still carries
                     // the discarded new copy's metadata from the
                     // commit upsert — rescan the restored folder.
-                    resync_restored_previous_copy(&state, &out_dir).await;
+                    resync_restored_previous_copy(&state, &out_dir, _import_guard.as_ref()).await;
                 }
                 if !rollback_verified {
                     tracing::warn!(
@@ -3316,7 +3366,7 @@ pub async fn steam_download_workshop_item(
                 rollback_verified =
                     verify_or_restore_previous_copy(&out_dir, &backup_dir).await;
                 if rollback_verified {
-                    resync_restored_previous_copy(&state, &out_dir).await;
+                    resync_restored_previous_copy(&state, &out_dir, _import_guard.as_ref()).await;
                 }
                 if !rollback_verified {
                     tracing::warn!(
@@ -3362,7 +3412,7 @@ pub async fn steam_download_workshop_item(
             let present =
                 verify_or_restore_previous_copy(&out_dir, &backup_dir).await;
             if present {
-                resync_restored_previous_copy(&state, &out_dir).await;
+                resync_restored_previous_copy(&state, &out_dir, _import_guard.as_ref()).await;
             }
             if present || !existed {
                 crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
@@ -3405,7 +3455,7 @@ pub async fn steam_download_workshop_item(
                             tombstone_before_commit,
                         )
                         .await;
-                        resync_restored_previous_copy(&state, &out_dir).await;
+                        resync_restored_previous_copy(&state, &out_dir, _import_guard.as_ref()).await;
                     }
                 }
                 if rollback_verified {
@@ -3448,7 +3498,7 @@ pub async fn steam_download_workshop_item(
                     tombstone_before_commit,
                 )
                 .await;
-                resync_restored_previous_copy(&state, &out_dir).await;
+                resync_restored_previous_copy(&state, &out_dir, _import_guard.as_ref()).await;
                 crate::commands::library::reapply_wallpaper(
                     &app,
                     &state,
@@ -3562,7 +3612,10 @@ pub async fn steam_login_qr(app: AppHandle, state: State<'_, AppState>) -> Resul
         qr_login_args(),
         true,
         None,
-        SidecarLimits::default(),
+        SidecarLimits {
+            login_generation: Some(login_generation),
+            ..SidecarLimits::default()
+        },
         |ev| match &ev {
             SidecarEvent::LoggedInUsername(user) => account = Some(user.clone()),
             other => emit_auth(&app, other),
@@ -3680,7 +3733,10 @@ pub async fn steam_login_credentials(
         args,
         true,
         Some(password),
-        SidecarLimits::default(),
+        SidecarLimits {
+            login_generation: Some(login_generation),
+            ..SidecarLimits::default()
+        },
         |ev| emit_auth(&app, &ev),
     );
     match tokio::time::timeout(SIGN_IN_TIMEOUT, run).await {

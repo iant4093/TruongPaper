@@ -4,7 +4,7 @@ import { compareWallpapers, isApplicationWallpaperType, isCancelMessage, useAppS
 import { toast } from '../../store/feedback';
 import { WALLPAPER_TYPE_LABEL, OFFLINE_NOTICE, offlinePhotosForDisplay, photoPreviewSrc, plural, rustTrim, wallpaperPreviewSrc } from '../../lib/format';
 import { useSlashToFocus } from '../../lib/hooks';
-import type { Playlist, WallpaperItem, WallpaperSource, WallpaperType } from '../../types/ipc';
+import type { PhotoItem, Playlist, WallpaperItem, WallpaperSource, WallpaperType } from '../../types/ipc';
 import { Dropdown } from '../Dropdown';
 import { LocalImport } from '../LocalImport';
 import { ViewHeader, SegmentedControl } from '../ui';
@@ -104,6 +104,41 @@ export const safeQuerySelector = (selector: string): Element | null => {
   try { return document.querySelector(selector); } catch { return null; }
 };
 
+/** A photo row usable for a preview: a plain record (non-null, non-array
+ *  object) with a string `filePath` — the one field `photoPreviewSrc`
+ *  dereferences unconditionally. Anything else (null, a primitive, an
+ *  array, a missing/non-string filePath, a throwing getter) reads as
+ *  ABSENT, never a throw through the preview memo. */
+const validPhotoPreviewRow = (photo: unknown): PhotoItem | undefined => {
+  try {
+    if (!photo || typeof photo !== 'object' || Array.isArray(photo)) return undefined;
+    const filePath: unknown = (photo as { filePath?: unknown }).filePath;
+    return typeof filePath === 'string' ? photo as PhotoItem : undefined;
+  } catch { return undefined; }
+};
+
+/** Guarded playlist-name lookup for the apply toast: a non-array list,
+ *  null/foreign entries, throwing getters, or a non-string name all read
+ *  as the generic 'Playlist' label instead of throwing the apply before
+ *  it starts. The list is read inside the guard (a throwing `playlists`
+ *  getter on the snapshot must not escape either). */
+const safePlaylistName = (state: { playlists?: unknown }, playlistId: string): string => {
+  try {
+    const playlists: unknown = state.playlists;
+    if (!Array.isArray(playlists)) return 'Playlist';
+    for (const p of playlists) {
+      try {
+        if (!p || typeof p !== 'object') continue;
+        const pid: unknown = (p as { playlistId?: unknown }).playlistId;
+        if (pid !== playlistId) continue;
+        const name: unknown = (p as { name?: unknown }).name;
+        return typeof name === 'string' && name ? name : 'Playlist';
+      } catch { continue; }
+    }
+    return 'Playlist';
+  } catch { return 'Playlist'; }
+};
+
 /** Match against title, type (id and label, singular and plural) and Workshop id. */
 export function matchesLibrarySearch(w: WallpaperItem, search: string): boolean {
   if (!search) return true;
@@ -193,13 +228,32 @@ export const AllWallpapersView: React.FC<{
   const activeMonitorId = activeMonitor?.monitorId;
   const activeSource = activeMonitor?.activeSource;
   const currentPhoto = (() => {
-    const byMonitor = photoStatus?.currentPhotoByMonitor;
-    return activeMonitorId && byMonitor && Object.hasOwn(byMonitor, activeMonitorId) ? byMonitor[activeMonitorId] ?? null : null;
+    try {
+      const byMonitor = photoStatus?.currentPhotoByMonitor;
+      return activeMonitorId && byMonitor && Object.hasOwn(byMonitor, activeMonitorId) ? byMonitor[activeMonitorId] ?? null : null;
+    } catch { return null; }
   })();
-  const photoPreview = useMemo(
-    () => photoPreviewSrc(currentPhoto ?? offlinePhotosForDisplay(photoStatus, activeMonitor, matchOrientation)[0]),
-    [currentPhoto, photoStatus, activeMonitor, matchOrientation],
-  );
+  // Preview rows are validated before `photoPreviewSrc` (which dereferences
+  // `filePath` unconditionally): a malformed current entry reads as absent
+  // and falls through to the queue, and malformed queue rows are filtered
+  // out BEFORE the orientation filter (which destructures width/height
+  // per row) so a later valid row still supplies the preview.
+  const photoPreview = useMemo(() => {
+    const validCurrent = validPhotoPreviewRow(currentPhoto);
+    if (validCurrent) return photoPreviewSrc(validCurrent);
+    try {
+      const rawQueue: unknown = photoStatus?.unusedQueue;
+      const queue = Array.isArray(rawQueue)
+        ? rawQueue.flatMap((entry) => { const valid = validPhotoPreviewRow(entry); return valid ? [valid] : []; })
+        : [];
+      const sanitizedStatus = photoStatus ? { ...photoStatus, unusedQueue: queue } : photoStatus;
+      const displayQueue = offlinePhotosForDisplay(sanitizedStatus, activeMonitor, matchOrientation);
+      const firstValid = Array.isArray(displayQueue)
+        ? displayQueue.map((entry) => validPhotoPreviewRow(entry)).find((entry) => entry !== undefined)
+        : undefined;
+      return firstValid ? photoPreviewSrc(firstValid) : undefined;
+    } catch { return undefined; }
+  }, [currentPhoto, photoStatus, activeMonitor, matchOrientation]);
   /** A playlist tile shows its first wallpaper, or the current photo for photo-only lists. */
   const playlistPreviews = useMemo(() => {
     const map = new Map<string, string | undefined>();
@@ -1002,7 +1056,17 @@ export const AllWallpapersView: React.FC<{
     catch (err) { cancelPromise = Promise.reject(err); }
     void cancelPromise
       .then((found) => {
-        if (found) { endFlightUnlessRetrying(); return; }
+        if (found) {
+          // SteamWorkshopView parity: a cancel begun DURING a retry shared
+          // that retry's flight, so this settle defers the flight-end to
+          // the retry, which must be able to end it — that requires this
+          // settle to clear the cancelling mark ITSELF (dismiss-guarded:
+          // a dismiss that handled this settle owns any newer mark),
+          // not leave it for the downloadsById effect. An ordinary cancel
+          // keeps the mark until the cancelled progress lands.
+          if (retryFlightShared && !dismissHandledThisSettle()) clearDownloadCancelling(workshopId);
+          endFlightUnlessRetrying(); return;
+        }
         if (dismissHandledThisSettle()) { endFlightUnlessRetrying(); return; }
         clearDownloadCancelling(workshopId);
         toast.info('That download is not running yet. Try again in a moment.');
@@ -1049,7 +1113,12 @@ export const AllWallpapersView: React.FC<{
     try { retryPromise = Promise.resolve(downloadWorkshopItem(workshopId)); }
     catch (err) { retryPromise = Promise.reject(err); }
     void retryPromise
-      .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
+      .catch((e) => {
+        const genNow = downloadFlightGenRef.current.get(workshopId) ?? 0;
+        const dismissHandled = genNow !== flightGen
+          && genNow === downloadDismissHandledGenRef.current.get(workshopId);
+        if (!dismissHandled && !isCancelMessage(e)) toast.error(e, 'Download failed');
+      })
       .finally(() => {
         const genNow = downloadFlightGenRef.current.get(workshopId) ?? 0;
         const ownsFlight = genNow === flightGen
@@ -1098,7 +1167,7 @@ export const AllWallpapersView: React.FC<{
       const st = useAppStore.getState();
       const playlistId = id.startsWith(PLAYLIST_PREFIX) ? id.slice(PLAYLIST_PREFIX.length) : null;
       title = id === PHOTOS_ID ? 'Photography'
-        : playlistId ? `playlist “${st.playlists.find((p) => p.playlistId === playlistId)?.name ?? 'Playlist'}”`
+        : playlistId ? `playlist “${safePlaylistName(st, playlistId)}”`
           : st.wallpapers.find((w) => w.wallpaperId === id)?.title ?? 'Wallpaper';
       const source: WallpaperSource = id === PHOTOS_ID ? { kind: 'photo_api' }
         : playlistId ? { kind: 'playlist', playlistId } : { kind: 'workshop', wallpaperId: id };
@@ -1690,14 +1759,14 @@ export const AllWallpapersView: React.FC<{
         <div className="view-loading" role="alert" data-focus-block="load-failed" onFocusCapture={() => { loadFailedHadFocusRef.current = true; }}>
           {loaded ? 'Could not refresh your library.' : 'Could not load your library.'}
           <button type="button" className="button" style={{ marginLeft: 10 }}
-            onClick={(event) => { const hadFocusAtInitiation = document.activeElement === event.currentTarget || loadFailedHadFocusRef.current; loadFailedHadFocusRef.current = hadFocusAtInitiation; loadFailedInitiationHadFocusRef.current = hadFocusAtInitiation; void refreshAll().catch(() => {}); }}>Retry</button>
+            onClick={(event) => { const hadFocusAtInitiation = document.activeElement === event.currentTarget || loadFailedHadFocusRef.current; loadFailedHadFocusRef.current = hadFocusAtInitiation; loadFailedInitiationHadFocusRef.current = hadFocusAtInitiation; let refreshPromise: Promise<void>; try { refreshPromise = Promise.resolve(refreshAll()); } catch (err) { refreshPromise = Promise.reject(err); } void refreshPromise.catch(() => { loadFailedHadFocusRef.current = false; loadFailedInitiationHadFocusRef.current = false; }); }}>Retry</button>
         </div>
       )}
       {showSoftPlaylistsFailed && (
         <div className="view-loading" role="alert" data-focus-block="soft-failed" onFocusCapture={() => { softFailedHadFocusRef.current = true; }}>
           Could not load your playlists.
           <button type="button" className="button" style={{ marginLeft: 10 }}
-            onClick={(event) => { const hadFocusAtInitiation = document.activeElement === event.currentTarget || softFailedHadFocusRef.current; softFailedHadFocusRef.current = hadFocusAtInitiation; softFailedInitiationHadFocusRef.current = hadFocusAtInitiation; void refreshAll().catch(() => {}); }}>Retry</button>
+            onClick={(event) => { const hadFocusAtInitiation = document.activeElement === event.currentTarget || softFailedHadFocusRef.current; softFailedHadFocusRef.current = hadFocusAtInitiation; softFailedInitiationHadFocusRef.current = hadFocusAtInitiation; let refreshPromise: Promise<void>; try { refreshPromise = Promise.resolve(refreshAll()); } catch (err) { refreshPromise = Promise.reject(err); } void refreshPromise.catch(() => { softFailedHadFocusRef.current = false; softFailedInitiationHadFocusRef.current = false; }); }}>Retry</button>
         </div>
       )}
       {!loaded && !loadFailed && <div className="view-loading" role="status">Loading…</div>}

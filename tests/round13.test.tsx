@@ -398,6 +398,59 @@ describe('store', () => {
     ]);
   });
 
+  it('round-47 #94: rollback re-read RESOLVED-MALFORMED (null/array/string) on a REJECTED update — synthesis publishes the confirmed base and throws the ORIGINAL update error (never the malformed-value error)', async () => {
+    for (const garbage of [null, ['not', 'settings'], 'not-settings-47'] as const) {
+      invokeMock.mockReset();
+      useAppStore.setState({ settings: { fpsCap: 30 } as never });
+      let gets = 0;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'settings_update') throw new Error('update refused47');
+        if (cmd === 'settings_get') {
+          gets += 1;
+          return garbage;
+        }
+        return null;
+      });
+      // The malformed re-read is a read FAILURE (inner catch): the
+      // rollback publishes the last confirmed settings ({fpsCap:30},
+      // synthesized/confirmed base — NOT the garbage, NOT optimistic 99)
+      // and the ORIGINAL update error propagates.
+      await expect(useAppStore.getState().updateSettings({ fpsCap: 99 } as never)).rejects.toThrow('update refused47');
+      expect(useAppStore.getState().settings).toEqual({ fpsCap: 30 });
+      expect(gets).toBe(1); // exactly one rollback re-read, no retry loop
+      expect(invokeMock.mock.calls).toEqual([
+        ['settings_update', { settings: { fpsCap: 99 } }],
+        ['settings_get', undefined],
+      ]);
+    }
+  });
+
+  it('round-47 #94: rollback re-read RESOLVED-MALFORMED (string) on a LANDED write — synthesis publishes the canonical intended value and RESOLVES (never throws the verify error over landed evidence)', async () => {
+    useAppStore.setState({ settings: { fpsCap: 30 } as never });
+    let gets = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') return null; // LANDED
+      if (cmd === 'settings_get') {
+        gets += 1;
+        if (gets === 1) throw new Error('verify read down47');
+        return 'not-settings-47'; // malformed rollback re-read
+      }
+      return null;
+    });
+    // Both verification reads failed (throw, then malformed resolve) on a
+    // LANDED write: synthesis notes/publishes the intended canonical
+    // value (60) over the confirmed base and the write RESOLVES — the
+    // verify error must not surface as a false failure.
+    await expect(useAppStore.getState().updateSettings({ fpsCap: 60 } as never)).resolves.toBeUndefined();
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60 });
+    expect(gets).toBe(2);
+    expect(invokeMock.mock.calls).toEqual([
+      ['settings_update', { settings: { fpsCap: 60 } }],
+      ['settings_get', undefined],
+      ['settings_get', undefined],
+    ]);
+  });
+
   it('cancelWorkshopDownload reports whether a download was found', async () => {
     invokeMock.mockResolvedValueOnce(false);
     await expect(useAppStore.getState().cancelWorkshopDownload('2841928371')).resolves.toBe(false);

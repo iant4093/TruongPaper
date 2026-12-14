@@ -2034,5 +2034,102 @@ describe('GpuPicker', () => {
     // Picking the bogus-kind GPU emits its adapter key.
     await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Bogus Kind GPU (other)' })); });
     expect(onChange).toHaveBeenCalledWith('adapter:Bogus Kind GPU');
+    // Round-47 #96: the KindBoom entry is not merely present — it is
+    // PICKABLE and emits its adapter key like any usable entry.
+    const combo2 = screen.getByRole('combobox', { name: 'Graphics card' });
+    await act(async () => { fireEvent.click(combo2); });
+    expect(screen.getAllByRole('option').map((o) => o.textContent ?? '')).toContain('KindBoom GPU (other)');
+    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'KindBoom GPU (other)' })); });
+    expect(onChange).toHaveBeenCalledWith('adapter:KindBoom GPU');
+    expect(onChange).toHaveBeenCalledTimes(2);
+  });
+
+  it('round-47 #96: THROWING inUse / recommended getters — each degrades per-field to false (recommended mapping falls through; in-use line falls to the next usable entry), picker never crashes', async () => {
+    const throwingRecommended: Record<string, unknown> = { name: 'RecBoom GPU', kind: 'dedicated', inUse: false };
+    Object.defineProperty(throwingRecommended, 'recommended', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('recommended getter exploded47'); },
+    });
+    const throwingInUse: Record<string, unknown> = { name: 'UseBoom GPU', kind: 'integrated', recommended: true };
+    Object.defineProperty(throwingInUse, 'inUse', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('inUse getter exploded47'); },
+    });
+    invokeMock.mockResolvedValue([
+      throwingRecommended,
+      throwingInUse,
+      { name: 'Plain GPU', kind: 'dedicated', inUse: true, recommended: false },
+    ]);
+    const onChange = vi.fn();
+    await act(async () => { render(<GpuPicker value="auto" onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+    // Auto follows the genuinely-recommended UseBoom entry (its inUse
+    // throw does not affect the recommended derivation), and the
+    // throwing-recommended entry carries NO ', recommended' suffix.
+    expect(combo.textContent).toContain('UseBoom GPU (integrated, recommended)');
+    // In-use line: UseBoom reads false (throwing getter), so the next
+    // usable in-use entry (Plain) drives the status line.
+    expect(screen.getByRole('status').textContent).toBe('In use: Plain GPU');
+    await act(async () => { fireEvent.click(combo); });
+    const options = screen.getAllByRole('option').map((o) => o.textContent ?? '');
+    expect(options).toContain('RecBoom GPU (dedicated)');
+    expect(options).toContain('UseBoom GPU (integrated, recommended)');
+    expect(options).toContain('Plain GPU (dedicated)');
+    expect(options.join(' ')).not.toContain('RecBoom GPU (dedicated, recommended)');
+    // Picking the throwing-recommended entry still emits its key.
+    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'RecBoom GPU (dedicated)' })); });
+    expect(onChange).toHaveBeenCalledWith('adapter:RecBoom GPU');
+  });
+
+  it('round-47 #96: throwing-recommended FALLBACK mapping — when the only recommended read throws, auto falls back to the first integrated usable entry', async () => {
+    const throwingRecommended: Record<string, unknown> = { name: 'RecBoom Integrated', kind: 'integrated', inUse: false };
+    Object.defineProperty(throwingRecommended, 'recommended', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('recommended getter exploded47b'); },
+    });
+    invokeMock.mockResolvedValue([
+      { name: 'Dedicated First', kind: 'dedicated', inUse: false, recommended: false },
+      throwingRecommended,
+    ]);
+    await act(async () => { render(<GpuPicker value="auto" onChange={vi.fn()} />); });
+    const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+    // No usable recommended flag → integrated fallback drives auto, and
+    // that entry carries the ', recommended' suffix as the mapped one.
+    expect(combo.textContent).toContain('RecBoom Integrated (integrated, recommended)');
+  });
+
+  it('round-47 #96: type-ahead EXACTLY-650ms boundary — at exactly 650ms the window has EXPIRED (strict <): the next letter starts FRESH (a <= mutant would accumulate)', async () => {
+    vi.useFakeTimers();
+    try {
+      const onChange = vi.fn();
+      const options: Array<readonly [string, string]> = [
+        ['alpine', 'Alpine'], ['apple', 'Apple'], ['beta', 'Beta'],
+      ];
+      await act(async () => { render(<Dropdown label="Test" value="beta" options={options} onChange={onChange} />); });
+      const combo = screen.getByRole('combobox', { name: 'Test' });
+      combo.focus();
+      const highlighted = () => screen.getAllByRole('option').findIndex((o) => o.className.includes('is-highlighted'));
+      await act(async () => { fireEvent.keyDown(combo, { key: 'a' }); });
+      expect(highlighted()).toBe(0); // Alpine via fresh 'a'
+      // EXACTLY 650ms later: `now - time < 650` is false → 'p' starts a
+      // FRESH search. No option starts with 'p', so the highlight stays
+      // on Alpine. A <=650 mutant would accumulate 'ap' → Apple (1).
+      await act(async () => { await vi.advanceTimersByTimeAsync(650); });
+      await act(async () => { fireEvent.keyDown(combo, { key: 'p' }); });
+      expect(highlighted()).toBe(0); // fresh 'p' matched nothing; Alpine stands
+      // Sanity twin inside the window: 'a' now (fresh 'p' recorded at
+      // T=650; +649ms) accumulates to 'pa'... also no match — instead
+      // verify the OTHER boundary from the recorded fresh 'p': a 'b' at
+      // +649ms must ACCUMULATE onto 'p' (→ 'pb', no match, stays), while
+      // at +651ms from that keystroke a fresh 'b' lands on Beta.
+      await act(async () => { await vi.advanceTimersByTimeAsync(649); });
+      await act(async () => { fireEvent.keyDown(combo, { key: 'b' }); });
+      expect(highlighted()).toBe(0); // accumulated 'pb' matched nothing
+      await act(async () => { await vi.advanceTimersByTimeAsync(651); });
+      await act(async () => { fireEvent.keyDown(combo, { key: 'b' }); });
+      expect(highlighted()).toBe(2); // fresh 'b' → Beta
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

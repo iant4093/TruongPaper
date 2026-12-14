@@ -18,7 +18,7 @@ export async function isApplicationTrusted(wallpaperId: string): Promise<boolean
 async function currentFingerprint(wallpaperId: string): Promise<string | null> {
   try {
     const fingerprint = await invoke<string>('application_fingerprint', { wallpaperId });
-    return typeof fingerprint === 'string' && fingerprint ? fingerprint : null;
+    return typeof fingerprint === 'string' && rustTrim(fingerprint) ? fingerprint : null;
   } catch {
     return null;
   }

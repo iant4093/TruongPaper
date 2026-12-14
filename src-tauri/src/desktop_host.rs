@@ -3976,6 +3976,25 @@ fn installed_scene_is_stale(installed: Option<[f32; 2]>, desired: [f32; 2]) -> b
     installed != Some(desired)
 }
 
+/// Whether the installed scene may be kept across this sync pass. The
+/// installed canvas must match the desired one; a span-size change since
+/// the last sync normally forbids the keep (the running copy was laid
+/// out for the old canvas) — but a span toggle *away and back* lands on
+/// the same canvas again, and when no correct-size resubmit is in
+/// flight to preserve (`load_preservable` false), the span change alone
+/// must not force a pointless reload of a scene already laid out for
+/// exactly the desired canvas. With a preservable resubmit in flight
+/// the keep is still refused on a span change, so `finish_scene`
+/// installs it instead of stranding it behind the kept copy. Pure;
+/// unit tested.
+fn keep_installed_scene(
+    span_size_changed: bool,
+    load_preservable: bool,
+    installed_matches_desired: bool,
+) -> bool {
+    installed_matches_desired && (!span_size_changed || !load_preservable)
+}
+
 /// Whether an in-flight (`awaiting_*`) scene load already targets
 /// `desired` for `generation`, so a sync pass must preserve it instead of
 /// clearing the await / discarding a ready result and submitting a
@@ -4555,6 +4574,16 @@ impl MonitorRenderer {
         }
         self.content = Content::None;
         self.installed_scene_size = None;
+        // Drop the previous frame's transition layers with the scene (and
+        // their cached bind groups): keeping them let the next photo
+        // install resurrect the stale `to` texture as its transition
+        // `from`, and left compositor caches referencing dropped views.
+        // The failure surface itself is the black clear `frame` presents
+        // for `Content::None` + `load_failed`.
+        self.from = None;
+        self.to = None;
+        self.transition_started = None;
+        self.compositor.invalidate_caches();
         self.load_failed = true;
         self.dirty = true;
         self.pending_error = Some(WallpaperErrorPayload {
@@ -4835,12 +4864,10 @@ impl MonitorRenderer {
         // the installed scene's canvas still matches; a correct
         // in-flight/ready resubmit (this generation, this size) is
         // preserved through either a keep or a stale-canvas reload.
-        let keep_scene = matches!(&active, ActiveRuntime::Scene(desc)
-        if matches!(&self.content, Content::Scene(scene) if same_scene(&scene.desc, desc))
-            && !span_size_changed
-            && desired_scene_size.is_some_and(|desired| {
-                !installed_scene_is_stale(self.installed_scene_size, desired)
-            }));
+        // Preservation is decided first: the keep below keys on it (see
+        // `keep_installed_scene`), so a span toggle away-and-back whose
+        // canvas matches again keeps the installed scene only when no
+        // correct-size resubmit is in flight to preserve.
         let saved_awaiting_photo = self.awaiting_photo;
         let saved_awaiting_scene_size = self.awaiting_scene_size;
         let saved_awaiting_photo_cap = self.awaiting_photo_cap;
@@ -4858,6 +4885,15 @@ impl MonitorRenderer {
                     desired,
                 )
             });
+        let keep_scene = matches!(&active, ActiveRuntime::Scene(desc)
+        if matches!(&self.content, Content::Scene(scene) if same_scene(&scene.desc, desc))
+            && desired_scene_size.is_some_and(|desired| {
+                keep_installed_scene(
+                    span_size_changed,
+                    preserve_inflight_scene_load,
+                    !installed_scene_is_stale(self.installed_scene_size, desired),
+                )
+            }));
         if preserve_inflight_scene_load {
             self.awaiting_photo = saved_awaiting_photo;
             self.awaiting_scene_size = saved_awaiting_scene_size;
@@ -4926,9 +4962,12 @@ impl MonitorRenderer {
                 // load window had nothing to draw but a cleared surface.
                 // Re-applying / restoring the scene already on screen keeps it running; only
                 // changed user properties are pushed to it. A changed span size
-                // is not a keep, though: the running copy was laid out for the
-                // old union canvas, so it must reload at the new one below
-                // (a cap-only change does not affect a scene and still keeps).
+                // is not a keep when the running copy sits on the old canvas:
+                // it must reload at the new one below (a cap-only change does
+                // not affect a scene and still keeps). The one span-change
+                // keep is the toggle away-and-back: the installed canvas
+                // matches the desired one again and no correct-size resubmit
+                // is in flight to preserve (see `keep_installed_scene`).
                 // `keep_scene` (computed before the entry clear) also
                 // requires the installed canvas to match, so a stale-canvas
                 // scene reloads even when the synced span record already
@@ -5160,6 +5199,15 @@ impl MonitorRenderer {
                 }
                 self.content = Content::None;
                 self.installed_scene_size = None;
+                // Drop the pre-load frame's transition layers too (the
+                // kept-through-load `from`/`to`, cleared on the success
+                // install above): on failure they must not resurrect as
+                // the next photo's transition source, and their cached
+                // bind groups must not outlive the dropped textures.
+                self.from = None;
+                self.to = None;
+                self.transition_started = None;
+                self.compositor.invalidate_caches();
                 self.load_failed = true;
                 self.pending_error = Some(WallpaperErrorPayload {
                     monitor_id: self.monitor_id.clone(),
@@ -7483,6 +7531,27 @@ mod tests {
             Some([1920.0, 1080.0]),
             [1920.0, 1080.0]
         ));
+    }
+
+    #[test]
+    fn keep_installed_scene_allows_span_toggle_away_and_back() {
+        // No span change, canvas matches: keep (preservable or not — the
+        // keep path wins when nothing about the canvas moved).
+        assert!(super::keep_installed_scene(false, false, true));
+        assert!(super::keep_installed_scene(false, true, true));
+        // Span toggle away-and-back: the span record changed but the
+        // installed canvas matches the desired one again, and no
+        // correct-size resubmit is in flight — the span change alone
+        // must not force a reload.
+        assert!(super::keep_installed_scene(true, false, true));
+        // Same canvas match, but a correct-size resubmit is in flight:
+        // refuse the keep on a span change so `finish_scene` installs
+        // the resubmit instead of stranding it behind the kept copy.
+        assert!(!super::keep_installed_scene(true, true, true));
+        // Installed canvas stale: never a keep, whatever the span did.
+        assert!(!super::keep_installed_scene(false, false, false));
+        assert!(!super::keep_installed_scene(true, false, false));
+        assert!(!super::keep_installed_scene(true, true, false));
     }
 
     #[test]

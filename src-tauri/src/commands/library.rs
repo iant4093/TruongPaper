@@ -730,8 +730,14 @@ fn tombstone_dir_best_effort(db: &std::sync::Arc<Mutex<rusqlite::Connection>>, d
             // superseded) instead of keeping the tombstone so the
             // restore can retry. Tombstoning means the copy here is
             // refused/stranded, so no live-row license may survive it.
-            clear_live_row_overrides_canonical(&conn, &dir.to_string_lossy());
-            db::add_pending_delete_dir(&conn, &dir.to_string_lossy()).map_err(|e| e.to_string())
+            // The override clear is part of this attempt's success
+            // condition (not best-effort): if it fails, the tombstone
+            // add must not read as success either — a surviving marker
+            // licenses the sweep to keep this folder as the live row's
+            // copy, so the whole attempt retries (see the loop below).
+            clear_live_row_overrides_canonical(&conn, &dir.to_string_lossy()).and_then(|()| {
+                db::add_pending_delete_dir(&conn, &dir.to_string_lossy()).map_err(|e| e.to_string())
+            })
         };
         match result {
             Ok(()) => return,
@@ -1395,12 +1401,34 @@ fn live_row_override_dirs_snapshot(conn: &rusqlite::Connection) -> Vec<String> {
         .collect()
 }
 
-/// Clears every live-row-override marker denoting `dir`, under any spelling.
-fn clear_live_row_overrides_canonical(conn: &rusqlite::Connection, dir: &str) {
+/// Clears every live-row-override marker denoting `dir`, under any
+/// spelling. Fallible: a failed marker write (or a covering marker
+/// still set afterwards) is an `Err`, never silently swallowed —
+/// callers that tombstone a folder on top of this clear (see
+/// `tombstone_dir_best_effort`) must keep retrying while the marker
+/// that licenses keeping the folder still stands.
+fn clear_live_row_overrides_canonical(
+    conn: &rusqlite::Connection,
+    dir: &str,
+) -> Result<(), String> {
+    let mut first_err: Option<String> = None;
     for key in live_row_override_keys_covering(conn, dir) {
-        let _ = truongpaper_core::set_setting(conn, &key, &false);
+        if let Err(err) = truongpaper_core::set_setting(conn, &key, &false) {
+            first_err.get_or_insert_with(|| err.to_string());
+        }
     }
-    let _ = clear_live_row_override(conn, dir);
+    if let Err(err) = clear_live_row_override(conn, dir) {
+        first_err.get_or_insert(err);
+    }
+    if !live_row_override_keys_covering(conn, dir).is_empty() {
+        first_err.get_or_insert_with(|| {
+            format!("live-row override marker for {dir} is still set after clearing it")
+        });
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// Live `wallpaper_configs` rows whose `install_dir` denotes `dir` (canonically).
@@ -1566,7 +1594,7 @@ fn rollback_pending_delete(
             // the marker as proof the folder at the destination is the live
             // row's own copy and discard the previous copy's aside instead
             // of restoring it.
-            clear_live_row_overrides_canonical(conn, pending_dir);
+            let _ = clear_live_row_overrides_canonical(conn, pending_dir);
             Ok(())
         }
         Err(clear_err) => {
@@ -2450,7 +2478,7 @@ pub async fn library_import_local(
                 }
             };
             if tombstone_cleared {
-                clear_live_row_overrides_canonical(&conn, &found.install_dir);
+                let _ = clear_live_row_overrides_canonical(&conn, &found.install_dir);
             }
             // A re-read failure after the upsert likewise defers to the end
             // (captured, row treated as unreadable below) instead of
@@ -2808,7 +2836,7 @@ pub async fn library_delete_wallpaper(
         // under a pre-move spelling (the sweep/listings detect markers canonically).
         // Clearing it before the fallible writes above would, on their failure,
         // strip the protection from a still-live row whose delete just aborted.
-        clear_live_row_overrides_canonical(&conn, &row.install_dir);
+        let _ = clear_live_row_overrides_canonical(&conn, &row.install_dir);
         row.install_dir.clone()
     };
     // Delete the row *first*, before switching monitors off or scrubbing playlists:
@@ -3002,7 +3030,7 @@ pub async fn library_delete_wallpaper(
         let conn = state.db.lock();
         // Canonical: a marker left under a different spelling would otherwise survive
         // and (with the sweep's verified-live-row rule) linger misleadingly.
-        clear_live_row_overrides_canonical(&conn, &pending_dir);
+        let _ = clear_live_row_overrides_canonical(&conn, &pending_dir);
     }
     let (switched, _captured, _switched_sources) =
         switch_monitors_off(&app, &state, &wallpaper_id, true).await;
@@ -3650,7 +3678,7 @@ pub fn sweep_pending_deletes(conn: &rusqlite::Connection, app_data_dir: &Path) {
             }
             match clear_pending_delete_dir(conn, &dir) {
                 Ok(()) => {
-                    clear_live_row_overrides_canonical(conn, &dir);
+                    let _ = clear_live_row_overrides_canonical(conn, &dir);
                     for live_dir in &live_rows {
                         let _ = clear_live_row_override(conn, live_dir);
                     }
@@ -3696,7 +3724,7 @@ pub fn sweep_pending_deletes(conn: &rusqlite::Connection, app_data_dir: &Path) {
                 // persistence failure keep it so a later sweep retries.
                 if note_wallpaper_completed_delete(Some(conn), &dir) {
                     let _ = clear_pending_delete_dir(conn, &dir);
-                    clear_live_row_overrides_canonical(conn, &dir);
+                    let _ = clear_live_row_overrides_canonical(conn, &dir);
                 }
             }
             continue;
@@ -3746,7 +3774,7 @@ pub fn sweep_pending_deletes(conn: &rusqlite::Connection, app_data_dir: &Path) {
                 // persistence failure keep it so a later sweep retries.
                 if note_wallpaper_completed_delete(Some(conn), &dir) {
                     let _ = clear_pending_delete_dir(conn, &dir);
-                    clear_live_row_overrides_canonical(conn, &dir);
+                    let _ = clear_live_row_overrides_canonical(conn, &dir);
                 }
             }
             Err(err) => {

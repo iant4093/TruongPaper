@@ -821,6 +821,20 @@ impl ParticleSystemInstance {
     /// instead of the old `ZERO`, which born-originated cursor-linked
     /// points at the child anchor rather than the mouse.
     pub(crate) fn prewarm_with_cursor(&mut self, cursor: Vec3) {
+        // Standalone prewarm entry: one fresh transition budget for
+        // the whole warm-up (shared by every chunk below — minting
+        // one per chunk in `step` let chunked/nested prewarms spend
+        // the per-step transition cap over and over).
+        let mut transition_budget = MAX_PERIODIC_TRANSITIONS_PER_STEP;
+        self.prewarm_with_budget(cursor, &mut transition_budget);
+    }
+
+    /// [`Self::prewarm_with_cursor`] charging every chunk (and every
+    /// nested child prewarm reached through its steps) to the
+    /// CALLER's transition budget: a child created mid-step by
+    /// `make_child` spends the live step's budget instead of a
+    /// fresh one per chunk/nesting level.
+    pub(crate) fn prewarm_with_budget(&mut self, cursor: Vec3, transition_budget: &mut usize) {
         let prewarm = self.spec.starttime.min(10.0);
         if prewarm > 0.0 {
             // Budget total particle-steps (~50k): 200 fixed steps at a 10k maxcount
@@ -872,11 +886,11 @@ impl ParticleSystemInstance {
             // plus one final remainder step so the simulated warm-up
             // covers exactly `prewarm`.
             for _ in 0..steps.saturating_sub(1) {
-                self.step(dt, cursor);
+                self.step_inner(dt, cursor, transition_budget);
             }
             let remainder = prewarm as f64 - dt as f64 * steps.saturating_sub(1) as f64;
             if remainder > 0.0 {
-                self.step(remainder as f32, cursor);
+                self.step_inner(remainder as f32, cursor, transition_budget);
             }
             self.prewarming = false;
         }
@@ -2822,7 +2836,13 @@ impl CompiledInitializer {
                         .filter(|n| n.is_finite())
                         .unwrap_or(default)
                 };
-                let mirror = init.get("limitbehavior").and_then(|v| v.as_str()) == Some("mirror")
+                // Canonical trim/fold match, like the initializer
+                // name dispatch above: `" Mirror "` is the mirror
+                // behavior, not a distinct unknown value.
+                let mirror = init
+                    .get("limitbehavior")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("mirror"))
                     || init
                         .get("flags")
                         .and_then(|v| v.as_u64())
@@ -3626,7 +3646,13 @@ fn parse_vec3_json_array(items: &[Value], default: Vec3) -> Vec3 {
             return;
         }
         match crate::scene_assets::unwrap_value(v) {
-            Value::Number(n) => out.push(n.to_string()),
+            // Exponent rendering: the plain `Display` form of a large
+            // magnitude (`1e200`) is a 200-digit token that the string
+            // parser's token-length cap then skips unparsed, shifting
+            // every later component into the wrong axis. `{:e}` keeps
+            // the token short (and saturates exactly like the string
+            // spelling) at every magnitude.
+            Value::Number(n) => out.push(format!("{n:e}")),
             Value::BigNumber(_, lex) => out.push(lex.clone()),
             Value::String(s) => out.extend(s.split_whitespace().map(str::to_string)),
             Value::Array(inner) => {
@@ -4162,6 +4188,45 @@ mod round13_tests {
         }
         assert_eq!(sys.particles.len(), 1);
         assert_eq!(sys.particles[0].age, 16_777_218.0);
+    }
+
+    #[test]
+    fn round47_vec3_array_exponent_render_and_limitbehavior_canonical() {
+        // Array numbers render in exponent form: `1e200` stays a short
+        // token that saturates in-slot instead of a 200-digit token
+        // the string parser's length cap skips (shifting components).
+        assert_eq!(
+            parse_vec3_json(Some(&Value::parse("[1e200, 2, 3]").unwrap()), Vec3::ZERO),
+            Vec3::new(f32::MAX, 2.0, 3.0)
+        );
+        assert_eq!(
+            parse_vec3_json(Some(&Value::parse("[1e-200, 2, 3]").unwrap()), Vec3::ZERO),
+            Vec3::new(0.0, 2.0, 3.0)
+        );
+        // `limitbehavior` matches canonically (trim + case fold).
+        for value in [r#""mirror""#, r#"" Mirror ""#, r#""MIRROR""#] {
+            let init = Value::parse(&format!(
+                r#"{{"name":"mapsequencearoundcontrolpoint","limitbehavior":{value}}}"#
+            ))
+            .unwrap();
+            assert!(
+                matches!(
+                    CompiledInitializer::compile(&init),
+                    CompiledInitializer::MapSequenceAround { mirror: true, .. }
+                ),
+                "{value}"
+            );
+        }
+        let init =
+            Value::parse(r#"{"name":"mapsequencearoundcontrolpoint","limitbehavior":"loop"}"#)
+                .unwrap();
+        assert!(
+            matches!(
+                CompiledInitializer::compile(&init),
+                CompiledInitializer::MapSequenceAround { mirror: false, .. }
+            ),
+            "non-mirror behavior stays non-mirror"
+        );
     }
 
     #[test]

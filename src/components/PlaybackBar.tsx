@@ -69,6 +69,24 @@ const safeFilterMonitors = (monitors: unknown, pred: (m: MonitorEntry) => boolea
   } catch { return []; }
 };
 
+/** A display string field (title/message/monitor name): only a non-empty
+ *  string survives — a non-string (number/object/array) or empty value
+ *  reads as undefined so callers substitute their fallback label instead
+ *  of rendering a non-string React child (which throws) or "[object
+ *  Object]". */
+const stringFieldOf = (value: unknown): string | undefined =>
+  typeof value === 'string' && value.length > 0 ? value : undefined;
+
+/** Per-entry guarded `wallpapers.find(by id)`: a non-array list, a
+ *  non-string target id, or a throwing `find` reads as no match; bad
+ *  entries are skipped via per-entry guarded reads, never thrown through. */
+const safeFindWallpaperById = (list: unknown, wallpaperId: unknown): PlaybackState['wallpapers'][number] | undefined => {
+  try {
+    if (typeof wallpaperId !== 'string' || !wallpaperId || !Array.isArray(list)) return undefined;
+    return list.find((w) => safeRead(() => (w as { wallpaperId?: string } | null)?.wallpaperId, undefined) === wallpaperId) as PlaybackState['wallpapers'][number] | undefined;
+  } catch { return undefined; }
+};
+
 /** A monitor entry's `activeSource.kind`, guarded: a null/foreign source
  *  (or a throwing getter) reads as undefined, never a throw. */
 const activeSourceKindOf = (entry: unknown): string | undefined =>
@@ -243,10 +261,16 @@ function usePlaybackInfo() {
       const { wallpaper, photo } = drawn;
       const policy = monitor ? s.policyStateByMonitor[monitor.monitorId] : undefined;
       const autoPaused = s.systemPowerReasons.length > 0 || (!!monitor && !!policy && policy !== 'playing');
+      // Title/monitor-name string guards: a non-string stored title or
+      // name must fall back to the label, never render as a React child.
+      const wallpaperTitle = stringFieldOf(safeRead(() => wallpaper?.title, undefined));
+      const photoTitle = wallpaperTitle ? undefined : stringFieldOf(safeRead(() => (photo ? photoAlbumTitle(photo, safeRead(() => s.photoStatus?.albumTitles, undefined)) : undefined), undefined));
+      const infoTitle = safeRead(() => drawnMonitor?.activeSource.kind, undefined) === 'none' ? 'No wallpaper'
+        : wallpaperTitle ?? photoTitle ?? 'No wallpaper selected';
       return {
         monitorId: monitor?.monitorId,
         drawnMonitorId: drawnMonitor?.monitorId,
-        monitorName: monitor?.name,
+        monitorName: stringFieldOf(safeRead(() => monitor?.name, undefined)),
         paused: monitor?.userPaused ?? false,
         autoPaused,
         kind: drawnMonitor?.activeSource.kind,
@@ -260,10 +284,9 @@ function usePlaybackInfo() {
         itemId: drawnMonitor?.activeWallpaperId ?? photo?.id ?? null,
         canRotate: drawnMonitor?.activeSource.kind === 'photo_api' || drawnMonitor?.activeSource.kind === 'playlist',
         playlistName: drawnMonitor?.activeSource.kind === 'playlist'
-          ? s.playlists.find((p) => drawnMonitor.activeSource.kind === 'playlist' && p.playlistId === drawnMonitor.activeSource.playlistId)?.name
+          ? stringFieldOf(s.playlists.find((p) => drawnMonitor.activeSource.kind === 'playlist' && p.playlistId === drawnMonitor.activeSource.playlistId)?.name)
           : undefined,
-        title: drawnMonitor?.activeSource.kind === 'none' ? 'No wallpaper'
-          : wallpaper?.title ?? (photo ? photoAlbumTitle(photo, s.photoStatus?.albumTitles) : 'No wallpaper selected'),
+        title: infoTitle,
         preview: wallpaperPreviewSrc(wallpaper) ?? photoPreviewSrc(photo),
       };
     } catch {
@@ -300,13 +323,17 @@ function usePlaybackInfo() {
       let playlistName: string | undefined;
       try {
         playlistName = kind === 'playlist'
-          ? (Array.isArray(s.playlists) ? s.playlists.find((p) => p?.playlistId === playlistId)?.name : undefined)
+          ? stringFieldOf(Array.isArray(s.playlists) ? s.playlists.find((p) => p?.playlistId === playlistId)?.name : undefined)
           : undefined;
       } catch { playlistName = undefined; }
       let title = 'No wallpaper selected';
       try {
+        // String-type guards (parity with the main leg): a non-string
+        // stored title/album name falls back to the generic label.
         title = kind === 'none' ? 'No wallpaper'
-          : wallpaper?.title ?? (photo ? photoAlbumTitle(photo, s.photoStatus?.albumTitles) : 'No wallpaper selected');
+          : stringFieldOf(safeRead(() => wallpaper?.title, undefined))
+            ?? (photo ? stringFieldOf(safeRead(() => photoAlbumTitle(photo, safeRead(() => s.photoStatus?.albumTitles, undefined)), undefined)) : undefined)
+            ?? 'No wallpaper selected';
       } catch { title = 'No wallpaper selected'; }
       let preview: string | undefined;
       try { preview = wallpaperPreviewSrc(wallpaper) ?? photoPreviewSrc(photo); } catch { preview = undefined; }
@@ -314,7 +341,7 @@ function usePlaybackInfo() {
       // `userPaused` / `photo.id` getter must degrade only that field,
       // never escape the fallback selector (its whole purpose).
       const fallbackMonitorId = safeRead(() => monitor?.monitorId, undefined);
-      const fallbackMonitorName = safeRead(() => monitor?.name, undefined);
+      const fallbackMonitorName = stringFieldOf(safeRead(() => monitor?.name, undefined));
       const fallbackPaused = safeRead(() => monitor?.userPaused ?? false, false);
       const fallbackPhotoId = safeRead(() => photo?.id ?? null, null);
       return {
@@ -390,7 +417,7 @@ const LoadErrorEntry: React.FC<{
   const targetNextPending = usePlaybackNextPending(drawnMonitorId ?? monitorId);
   return <LoadErrorCard
     title={title}
-    message={safeRead(() => failure.message, 'Wallpaper failed to load')}
+    message={stringFieldOf(safeRead(() => failure.message, undefined)) ?? 'Wallpaper failed to load'}
     monitorName={monitorName}
     retrying={retrying}
     actionsDisabled={actionsDisabled || targetNextPending}
@@ -418,11 +445,11 @@ const LoadErrors: React.FC<{
       .filter(([monitorId, failure]) => liveIds.has(monitorId) && !!failure && typeof failure === 'object')
       .map(([monitorId, failure]) => {
         const failureWallpaperId = safeRead(() => (failure as { wallpaperId?: string }).wallpaperId, undefined);
-        const matched = wallpaperList.find((w) => safeRead(() => w?.wallpaperId, undefined) === failureWallpaperId);
+        const matched = safeFindWallpaperById(wallpaperList, failureWallpaperId);
         return (
           <LoadErrorEntry key={monitorId} monitorId={monitorId} failure={failure}
-            title={safeRead(() => matched?.title, undefined) ?? 'Wallpaper'}
-            monitorName={monitorCount > 1 ? safeRead(() => findMonitorById(monitorList, monitorId)?.name, undefined) : undefined}
+            title={stringFieldOf(safeRead(() => matched?.title, undefined)) ?? 'Wallpaper'}
+            monitorName={monitorCount > 1 ? stringFieldOf(safeRead(() => findMonitorById(monitorList, monitorId)?.name, undefined)) : undefined}
             retrying={retryingIds.has(monitorId)}
             actionsDisabled={actionsDisabled}
             onRetry={onRetry} />

@@ -23,9 +23,9 @@ use windows::Win32::System::Registry::{
 /// caller's fresh writes).
 static SET_ACCENT_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG,
-    WM_SETTINGCHANGE,
+    EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, SendMessageTimeoutW, GWL_EXSTYLE, GWL_STYLE,
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
 };
 
 const ACCENT_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent");
@@ -239,16 +239,30 @@ fn send_setting_change(hwnd: HWND, timeout_ms: u32) -> Result<(), String> {
 ///
 /// Round-46: even that key can collide for a recycled handle reused by
 /// a new window of the same pid/tid/class (e.g. a same-process
-/// successor window). Win32 has no window-creation-time API, so the
-/// key adds the two best available creation discriminators captured
-/// at enumeration: a hash of the window title text and its window
-/// rect. A genuinely new window reusing the handle will differ in at
-/// least one of them in all but contrived cases (same process/class,
-/// same title, same rect, created and enumerated within the same
-/// broadcast); a title/rect change on the *same* window between
-/// enumerations merely risks one duplicate idempotent
+/// successor window). Win32 has no window-creation-time API
+/// (`GetWindowThreadProcessId` returns only pid/tid, and
+/// `GetWindowInfo` reports rect/borders/status — no creation stamp),
+/// so the key adds the two best available creation discriminators
+/// captured at enumeration: a hash of the window title text and its
+/// window rect. A genuinely new window reusing the handle will differ
+/// in at least one of them in all but contrived cases (same
+/// process/class, same title, same rect, created and enumerated
+/// within the same broadcast); a title/rect change on the *same*
+/// window between enumerations merely risks one duplicate idempotent
 /// `WM_SETTINGCHANGE` to it, and the shared broadcast deadline still
 /// bounds the loop.
+///
+/// Round-47: the key is extended with the window's `style` and
+/// `exstyle` (`GWL_STYLE`/`GWL_EXSTYLE` at enumeration), giving
+/// `(hwnd, pid, tid, class, title, rect, style, exstyle)`. That is
+/// the creation discriminator available from Win32: no creation-time
+/// or handle-generation query exists, and a snapshot-diff generation
+/// cannot distinguish a successor recreated between enumerations
+/// from the original. Residual (accepted, indistinguishable): a
+/// same-thread/same-class successor reusing the handle with the same
+/// title, rect, style and exstyle within one broadcast still matches
+/// the attempted key and is skipped — every Win32-visible identity
+/// field agrees, so no dedupe key can separate it.
 #[derive(Clone, PartialEq)]
 struct BroadcastWindow {
     hwnd: HWND,
@@ -261,6 +275,10 @@ struct BroadcastWindow {
     /// `(left, top, right, bottom)` from `GetWindowRect` at
     /// enumeration (all zero when the query fails).
     rect: (i32, i32, i32, i32),
+    /// `GWL_STYLE` bits at enumeration (round-47 dedupe discriminator).
+    style: u32,
+    /// `GWL_EXSTYLE` bits at enumeration (round-47 dedupe discriminator).
+    exstyle: u32,
 }
 
 /// Hashes `hwnd`'s title text (round-46 dedupe discriminator): reads
@@ -308,6 +326,11 @@ impl BroadcastWindow {
         // SAFETY: `rect` outlives the call and is sized for it; a
         // failed query leaves the zero rect.
         let _ = unsafe { GetWindowRect(hwnd, &mut rect) };
+        // SAFETY: read-only style queries on `hwnd`; a failed query
+        // returns 0 (the zero discriminator, like the zero rect) and
+        // the other key fields still discriminate.
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 };
+        let exstyle = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
         Self {
             hwnd,
             pid,
@@ -315,6 +338,8 @@ impl BroadcastWindow {
             class: String::from_utf16_lossy(&class_buf[..len]),
             title_hash,
             rect: (rect.left, rect.top, rect.right, rect.bottom),
+            style,
+            exstyle,
         }
     }
 }
@@ -442,9 +467,11 @@ fn broadcast_setting_change(deadline: std::time::Instant) -> Result<(), String> 
             }
         };
         // Dedupe on the full `(HWND, pid, tid, class, title_hash,
-        // rect)` key (round-45, extended round-46): a reused `HWND`
-        // belonging to a new window is fresh and must be sent to,
-        // while the same window re-enumerated matches its key.
+        // rect, style, exstyle)` key (round-45, extended round-46/47):
+        // a reused `HWND` belonging to a new window is fresh and must
+        // be sent to, while the same window re-enumerated matches its
+        // key. Residual: a successor identical in every key field is
+        // indistinguishable (see `BroadcastWindow`).
         let fresh: Vec<BroadcastWindow> = now_windows
             .into_iter()
             .filter(|window| !attempted.contains(window))

@@ -1835,8 +1835,8 @@ describe('<SteamAuthModal />', () => {
       await act(async () => { useAppStore.setState({ steamSigningIn: false }); });
       expect(document.activeElement).toBe(codeInput); // no parker fired on the flag change
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Steam app (QR)' })); });
-      expect(screen.queryByPlaceholderText('Authenticator 2FA Code')).toBeNull(); // 2FA form unmounted
-      expect(screen.getByRole('button', { name: 'Show QR code' })).toBeTruthy(); // QR panel showing
+      expect(screen.queryByPlaceholderText('Authenticator 2FA Code')).not.toBeNull(); // R47: 2FA form stays mounted on the QR tab while need2Fa is present
+      expect(screen.queryByRole('button', { name: 'Show QR code' })).toBeNull(); // R47: code form mounts on QR tab while need2Fa present (no QR panel)
       await act(async () => { (document.activeElement as HTMLElement | null)?.blur(); });
       expect(document.activeElement).toBe(document.body);
       await act(async () => { useAppStore.setState({ need2Fa: null }); });

@@ -496,6 +496,62 @@ fn existing_wallpaper_spellings(conn: &Connection) -> Result<BTreeMap<String, St
 /// exact equality misses a retry that already persisted the resolved
 /// spelling, and would drop it as superseded instead of materializing
 /// it for live-apply.
+/// Merges a canonical-twin pending entry (`loser`) into the winner
+/// entry for the same wallpaper: the winner's fields stand, the loser
+/// fills only its gaps — `favorite` is OR-ed, properties union by key
+/// (winner's value wins a conflict), adjustments come from the loser
+/// only when the winner has none, and presets append those the winner
+/// does not already carry (by preset id). Two pending keys spelling
+/// one wallpaper (a zero-padded twin beside the canonical key) must
+/// collapse this way: applying only the first and leaving the twin
+/// pending re-applied it on the next pass (double-counted, overwriting
+/// the winner's fields), and staging a new deferral under the twin's
+/// spelling split one wallpaper's customizations across two records.
+fn merge_pending_loser_into_winner(
+    winner: &mut PendingWallpaperCustomization,
+    loser: PendingWallpaperCustomization,
+) {
+    winner.favorite |= loser.favorite;
+    match (&mut winner.properties, loser.properties) {
+        (Some(existing), Some(loser_props)) => {
+            for (key, value) in loser_props {
+                existing.entry(key).or_insert(value);
+            }
+        }
+        (None, Some(loser_props)) => winner.properties = Some(loser_props),
+        _ => {}
+    }
+    if winner.adjustments.is_none() {
+        winner.adjustments = loser.adjustments;
+    }
+    if !loser.presets.is_empty() {
+        for preset in loser.presets {
+            if !winner
+                .presets
+                .iter()
+                .any(|existing| existing.preset_id == preset.preset_id)
+            {
+                winner.presets.push(preset);
+            }
+        }
+    }
+}
+
+/// The existing pending key canonically equal to `id`, if any: a
+/// staging merge for `id` must land on that key (the winner), not
+/// create a second twin record beside it.
+fn pending_canonical_wallpaper_key(
+    pending: &PendingWallpaperCustomizations,
+    id: &str,
+) -> Option<String> {
+    let canonical = db::wallpaper_id_canonical_key(id);
+    pending
+        .wallpapers
+        .keys()
+        .find(|key| db::wallpaper_id_canonical_key(key) == canonical)
+        .cloned()
+}
+
 fn monitor_sources_canonically_equal(a: &WallpaperSource, b: &WallpaperSource) -> bool {
     match (a, b) {
         (
@@ -563,19 +619,28 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
     // than a per-id resolve call, whose miss scan would re-read every
     // config id for each not-yet-present pending id. Writes below use
     // that resolved stored spelling.
-    let mut ready_wallpapers: Vec<(String, String)> = Vec::new();
-    // Dedupe by canonical key: two pending keys spelling one wallpaper
+    // Group by canonical key: two pending keys spelling one wallpaper
     // (a zero-padded twin beside the canonical key) resolve to the same
-    // stored row — applying both would double-count and let the second
-    // overwrite the first's fields. First key (map order) wins.
-    let mut ready_canonical_keys: BTreeSet<String> = BTreeSet::new();
+    // stored row. The first key (map order) is the winner; its twins
+    // are merged into it at apply time (see
+    // `merge_pending_loser_into_winner`) and REMOVED with it, so a
+    // twin never lingers to re-apply (double-count, overwriting the
+    // winner's fields) on the next pass.
+    let mut ready_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for id in pending.wallpapers.keys() {
         let canonical_key = db::wallpaper_id_canonical_key(id);
-        if let Some(stored_id) = existing.get(&canonical_key) {
-            if ready_canonical_keys.insert(canonical_key) {
-                ready_wallpapers.push((id.clone(), stored_id.clone()));
-            }
+        if existing.contains_key(&canonical_key) {
+            ready_groups
+                .entry(canonical_key)
+                .or_default()
+                .push(id.clone());
         }
+    }
+    let mut ready_wallpapers: Vec<(String, String, Vec<String>)> = Vec::new();
+    for (canonical_key, mut ids) in ready_groups {
+        let stored_id = existing[&canonical_key].clone();
+        let winner = ids.remove(0);
+        ready_wallpapers.push((winner, stored_id, ids));
     }
     // Drop tallies for the cleaning/caps below, mirroring the direct
     // import path: reapply runs the same validation, so an over-cap or
@@ -594,10 +659,18 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
     // record with many wallpapers/sources blow past the import totals.
     let mut applied_presets_total = 0usize;
     let mut dropped_excess_presets_total = 0usize;
-    for (id, stored_id) in ready_wallpapers {
-        let Some(entry) = pending.wallpapers.remove(&id) else {
+    for (id, stored_id, twin_ids) in ready_wallpapers {
+        let Some(mut entry) = pending.wallpapers.remove(&id) else {
             continue;
         };
+        // Merge and remove every canonical twin of the applied winner
+        // (see the grouping above): the twin's fields land on this
+        // apply, and no twin key survives in the saved pending record.
+        for twin_id in &twin_ids {
+            if let Some(loser) = pending.wallpapers.remove(twin_id) {
+                merge_pending_loser_into_winner(&mut entry, loser);
+            }
+        }
         changed = true;
         if entry.favorite {
             db::set_wallpaper_favorite(conn, &stored_id, true)?;
@@ -944,7 +1017,13 @@ pub(crate) async fn drain_pending_monitor_refresh(
             continue;
         }
         let still_persisted = match db::monitor_sources(&state.db.lock()) {
-            Ok(sources) => sources.get(monitor_id) == Some(source),
+            // Canonical compare: the materialized source carries the
+            // resolved stored spelling while the persisted row may
+            // carry a trimmed twin spelling — exact equality read that
+            // as superseded and dropped a live refresh.
+            Ok(sources) => sources
+                .get(monitor_id)
+                .is_some_and(|persisted| monitor_sources_canonically_equal(persisted, source)),
             Err(err) => {
                 // DB error is not "superseded": log and keep the entry
                 // queued so a later drain retries it.
@@ -962,7 +1041,7 @@ pub(crate) async fn drain_pending_monitor_refresh(
         if state
             .host
             .monitor(monitor_id)
-            .is_some_and(|rt| rt.source == *source)
+            .is_some_and(|rt| monitor_sources_canonically_equal(&rt.source, source))
         {
             continue;
         }
@@ -1293,13 +1372,21 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
                 )
             })
             .collect();
-        let mut favorite_ids: BTreeSet<String> = backup.favorites.iter().cloned().collect();
+        // Canonical-key set (not raw spellings): a live favorite stored
+        // under a twin spelling must still dedupe the resolved pending
+        // favorite, or the export carries the same favorite twice.
+        let mut favorite_keys: BTreeSet<String> = backup
+            .favorites
+            .iter()
+            .map(|favorite| db::wallpaper_id_canonical_key(favorite))
+            .collect();
         for (id, entry) in &pending_customizations.wallpapers {
             let resolved_id = resolved_by_canonical
                 .get(&db::wallpaper_id_canonical_key(id))
                 .cloned()
                 .unwrap_or_else(|| id.clone());
-            if entry.favorite && favorite_ids.insert(resolved_id.clone()) {
+            if entry.favorite && favorite_keys.insert(db::wallpaper_id_canonical_key(&resolved_id))
+            {
                 backup.favorites.push(resolved_id.clone());
             }
             if let Some(props) = &entry.properties {
@@ -2975,52 +3062,89 @@ pub fn apply_backup(
         || loaded_over_cap
     {
         let mut pending = loaded_pending;
+        // Collapse canonical twins already in the loaded record at
+        // staging time: merge each loser into the first key (map
+        // order) for its canonical wallpaper and drop the loser key,
+        // so the record saved below never carries two pending entries
+        // for one wallpaper (see `merge_pending_loser_into_winner`).
+        {
+            let mut winner_by_canonical: BTreeMap<String, String> = BTreeMap::new();
+            let mut loser_keys: Vec<String> = Vec::new();
+            for key in pending.wallpapers.keys() {
+                let canonical = db::wallpaper_id_canonical_key(key);
+                match winner_by_canonical.get(&canonical) {
+                    None => {
+                        winner_by_canonical.insert(canonical, key.clone());
+                    }
+                    Some(_) => loser_keys.push(key.clone()),
+                }
+            }
+            for loser_key in loser_keys {
+                let canonical = db::wallpaper_id_canonical_key(&loser_key);
+                let Some(winner_key) = winner_by_canonical.get(&canonical).cloned() else {
+                    continue;
+                };
+                let Some(loser) = pending.wallpapers.remove(&loser_key) else {
+                    continue;
+                };
+                if let Some(winner) = pending.wallpapers.get_mut(&winner_key) {
+                    merge_pending_loser_into_winner(winner, loser);
+                }
+            }
+        }
         // Enforce MAX_PENDING_WALLPAPER_CUSTOMIZATIONS on the merged record:
         // each deferred collection is capped separately above, so their
         // union (plus any loaded record) could exceed the distinct-wallpaper
         // cap. Updates to existing ids never grow the record; inserts of new
         // ids beyond the cap are dropped (deterministic iteration order).
+        // Every field merge keys CANONICALLY: a deferred id whose
+        // canonical twin already sits in the record merges into that
+        // twin's key instead of creating a second pending entry.
         let mut merge_truncated = false;
         for id in &deferred_favorites {
-            if pending.wallpapers.contains_key(id)
+            let target =
+                pending_canonical_wallpaper_key(&pending, id).unwrap_or_else(|| id.clone());
+            if pending.wallpapers.contains_key(&target)
                 || pending.wallpapers.len() < MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
             {
-                pending.wallpapers.entry(id.clone()).or_default().favorite = true;
+                pending.wallpapers.entry(target).or_default().favorite = true;
             } else {
                 merge_truncated = true;
             }
         }
         for (id, props) in &deferred_properties {
-            if pending.wallpapers.contains_key(id)
+            let target =
+                pending_canonical_wallpaper_key(&pending, id).unwrap_or_else(|| id.clone());
+            if pending.wallpapers.contains_key(&target)
                 || pending.wallpapers.len() < MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
             {
-                pending.wallpapers.entry(id.clone()).or_default().properties = Some(props.clone());
+                pending.wallpapers.entry(target).or_default().properties = Some(props.clone());
             } else {
                 merge_truncated = true;
             }
         }
         for (id, adj) in &deferred_adjustments {
-            if pending.wallpapers.contains_key(id)
+            let target =
+                pending_canonical_wallpaper_key(&pending, id).unwrap_or_else(|| id.clone());
+            if pending.wallpapers.contains_key(&target)
                 || pending.wallpapers.len() < MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
             {
-                pending
-                    .wallpapers
-                    .entry(id.clone())
-                    .or_default()
-                    .adjustments = Some(adj.clone());
+                pending.wallpapers.entry(target).or_default().adjustments = Some(adj.clone());
             } else {
                 merge_truncated = true;
             }
         }
         for (id, presets) in &deferred_presets {
+            let target =
+                pending_canonical_wallpaper_key(&pending, id).unwrap_or_else(|| id.clone());
             // An empty deferred list never overwrites a stored one:
             // (older records could carry `[]` entries) merging it would
             // erase the existing presets with this import's empty list.
             if !presets.is_empty()
-                && (pending.wallpapers.contains_key(id)
+                && (pending.wallpapers.contains_key(&target)
                     || pending.wallpapers.len() < MAX_PENDING_WALLPAPER_CUSTOMIZATIONS)
             {
-                pending.wallpapers.entry(id.clone()).or_default().presets = presets.clone();
+                pending.wallpapers.entry(target).or_default().presets = presets.clone();
             } else if !presets.is_empty() {
                 merge_truncated = true;
             }
@@ -3855,7 +3979,13 @@ pub async fn backup_import(
                     // (see `RefreshOutcome::Unverified`) instead of
                     // misreporting the monitor as superseded.
                     let still_imported = match db::monitor_sources(&state.db.lock()) {
-                        Ok(sources) => Ok(sources.get(&monitor_id) == Some(&source)),
+                        // Canonical compare (trimmed resolved spelling
+                        // vs the persisted trimmed spelling): exact
+                        // equality misread a twin-spelled persisted
+                        // source as superseded.
+                        Ok(sources) => Ok(sources.get(&monitor_id).is_some_and(|persisted| {
+                            monitor_sources_canonically_equal(persisted, &source)
+                        })),
                         Err(err) => Err(err.to_string()),
                     };
                     match still_imported {

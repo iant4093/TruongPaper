@@ -713,26 +713,28 @@ function hasAuthorRuleForPropertyUncached(el: Element, property: string): boolea
               try {
                 const cssTextStr = typeof rec.cssText === 'string' ? rec.cssText : '';
                 const isSupports = rec.type === 12 || cssTextStr.startsWith('@supports');
-                // @container (type 17 / @container text / a bare
-                // conditionText with no media identity): NEVER treated
-                // as @media — a container query cannot be evaluated
-                // through matchMedia (its size context is the ancestor
-                // container, not the viewport), so the descent is
-                // refused (applies=false) rather than gated on the
-                // wrong condition.
+                // Bare conditionText (round-47): a grouping rule whose
+                // ONLY condition field is conditionText (no
+                // mediaText/media, no type 4/@media identity) evaluates
+                // via matchMedia WHEN the text parses as a media query
+                // (looksLikeMediaQueryText) — otherwise it is a
+                // container-shaped query (named container, inline/
+                // block-size features) whose size context matchMedia
+                // cannot evaluate, so descent is refused
+                // (applies=false) rather than gated on the viewport.
+                // Typed @container (type 17 / @container text) always
+                // refuses, media-shaped or not.
+                const bareConditionText = (!isSupports && rec.type !== 4 && !cssTextStr.startsWith('@media')
+                  && mediaTextOf(recObj) === null) ? conditionTextOf(recObj) : null;
+                const bareMediaShaped = bareConditionText !== null && looksLikeMediaQueryText(bareConditionText);
                 const isContainer = rec.type === 17 || cssTextStr.startsWith('@container')
-                  || (!isSupports && rec.type !== 4 && !cssTextStr.startsWith('@media')
-                    && mediaTextOf(recObj) === null && conditionTextOf(recObj) !== null);
-                // @media ONLY for media conditions: a bare conditionText
-                // (the @container/@supports shape) is NOT a media query
-                // and must never be fed to the media evaluator — media
-                // rules are identified by type 4 / @media text / a real
-                // media-condition field (mediaText/media), and only then
-                // does the media evaluator gate the descent. The
-                // conditionText fallback inside the media branch covers
-                // media-shaped fixtures that carry only that field.
+                  || (bareConditionText !== null && !bareMediaShaped);
+                // @media for media conditions: type 4 / @media text / a
+                // real media-condition field (mediaText/media), or a
+                // media-shaped bare conditionText (evaluated through
+                // matchMedia via the conditionText fallback below).
                 const isMedia = !isContainer && (rec.type === 4 || cssTextStr.startsWith('@media')
-                  || !isSupports && mediaTextOf(recObj) !== null);
+                  || (!isSupports && mediaTextOf(recObj) !== null) || bareMediaShaped);
                 if (isSupports) applies = supportsMatches(recObj);
                 else if (isContainer) applies = false;
                 else if (isMedia) applies = mediaMatches(mediaTextOf(recObj) ?? conditionTextOf(recObj));
@@ -828,6 +830,30 @@ const authorRuleMediaTextOf = (rec: Record<string, unknown>): string | null => {
   } catch { /* no media condition */ }
   return null;
 };
+/** Whether a bare `conditionText` (a grouping rule carrying NO
+ *  mediaText/media identity, type or @media text) parses as a MEDIA
+ *  query: every comma part must start with a media type (only/not
+ *  allowed), or with a parenthesised feature condition, and must not
+ *  use container-only inline/block-size features. A named container
+ *  query ('sidebar (min-width: …)') or a container-only feature
+ *  condition is NOT media-shaped and refuses descent; a media-shaped
+ *  bare conditionText is evaluated through matchMedia exactly like a
+ *  typed @media rule. Shared by the uncached scan and the signature
+ *  sampler so both classify a bare conditionText identically. */
+function looksLikeMediaQueryText(raw: string): boolean {
+  const text = raw.trim().toLowerCase();
+  if (!text) return false;
+  return text.split(',').every((part) => {
+    let t = part.trim();
+    if (!t) return false;
+    if (t.startsWith('only ')) t = t.slice(5).trim();
+    else if (t.startsWith('not ')) t = t.slice(4).trim();
+    if (/^(screen|print|all|speech|tty|tv|projection|handheld|braille|embossed)\b/.test(t)) return true;
+    if (/\b(?:inline-size|block-size)\b/.test(t)) return false;
+    return t.startsWith('(');
+  });
+}
+
 /** Minimal media evaluator for the signature snapshot in environments
  *  without matchMedia (jsdom) — mirrors the uncached scan's simple
  *  evaluator: comma = OR, media type, min/max width/height and
@@ -941,19 +967,22 @@ function authorRuleSignature(el: Element): string {
         if (cond !== null) {
           const ruleCssText = typeof rec.cssText === 'string' ? rec.cssText : '';
           const isSupports = rec.type === 12 || ruleCssText.startsWith('@supports');
-          // @container (type 17 / @container text / bare conditionText
-          // with no media identity) mirrors the scan: never a media
-          // rule, so no media-match bit is folded for it.
+          // Bare conditionText mirrors the scan (round-47): a
+          // media-shaped bare conditionText IS a media rule here (its
+          // match bit folds in below so a breakpoint flip
+          // invalidates), while a container-shaped one (typed
+          // @container, or bare text that does not parse as a media
+          // query) never folds a bit.
+          const bareConditionText = (!isSupports && rec.type !== 4 && !ruleCssText.startsWith('@media')
+            && authorRuleMediaTextOf(rec as Record<string, unknown>) === null) ? cond : null;
+          const bareMediaShaped = bareConditionText !== null && looksLikeMediaQueryText(bareConditionText);
           const isContainer = rec.type === 17 || ruleCssText.startsWith('@container')
-            || (!isSupports && rec.type !== 4 && !ruleCssText.startsWith('@media')
-              && authorRuleMediaTextOf(rec as Record<string, unknown>) === null
-              && authorRuleConditionTextOf(rec as Record<string, unknown>) !== null);
+            || (bareConditionText !== null && !bareMediaShaped);
           // Fold the CURRENT media-match bit ONLY for actual @media rules
-          // (type 4 / @media text / a real media-condition field): a bare
-          // conditionText (@container/@supports shape) is not a media
-          // query and its text alone is hashed, mirroring the scan.
+          // (type 4 / @media text / a real media-condition field / a
+          // media-shaped bare conditionText), mirroring the scan.
           const isMedia = !isContainer && (rec.type === 4 || ruleCssText.startsWith('@media')
-            || (!isSupports && authorRuleMediaTextOf(rec as Record<string, unknown>) !== null));
+            || (!isSupports && authorRuleMediaTextOf(rec as Record<string, unknown>) !== null) || bareMediaShaped);
           conditionPart = `@${hashSample(cond)}`;
           if (!isSupports && isMedia) conditionPart += `:${authorRuleMediaMatches(cond) ? 1 : 0}`;
         }
@@ -1091,10 +1120,67 @@ function hasAuthorRuleForProperty(el: Element, property: string): boolean {
       return typeof value === 'string' ? value : '';
     } catch { return '?'; }
   };
-  const elTag = partOf(() => (el as Element).tagName);
-  const elId = partOf(() => (typeof el.getAttribute === 'function' ? el.getAttribute('id') : null) ?? (el as HTMLElement).id);
-  const elClass = partOf(() => (typeof el.getAttribute === 'function' ? el.getAttribute('class') : null) ?? (el as HTMLElement).className);
-  signature += `|el:${elTag}#${elId}.${elClass}`;
+  // Bounded element fingerprint (round-47 widening): tag + id + class
+  // alone miss attribute selectors ([data-state="on"]), descendant
+  // selectors (ancestor attribute/class flips), and structural
+  // pseudo-classes (:first-child/:nth-child/:empty depend on sibling
+  // position/count and child count) — all of which can flip the
+  // verdict for the SAME element object with sheets unchanged. The
+  // fingerprint therefore also samples attribute names+values
+  // (bounded count/length), the composed parent's fingerprint, the
+  // previous/next sibling fingerprints, the sibling index (capped),
+  // and the child count — every read independently guarded.
+  const attrSampleOf = (node: unknown, limit: number): string => {
+    try {
+      const attrs = (node as Element).attributes;
+      if (!attrs || typeof attrs !== 'object') return '-';
+      let count = 0;
+      try { count = typeof attrs.length === 'number' && Number.isFinite(attrs.length) ? attrs.length : 0; } catch { count = 0; }
+      const parts: string[] = [];
+      const n = Math.min(count, limit);
+      for (let i = 0; i < n; i += 1) {
+        try {
+          const attr = attrs[i];
+          if (!attr) { parts.push('?'); continue; }
+          const aname = partOf(() => attr.name);
+          const aval = partOf(() => String(attr.value).slice(0, 32));
+          parts.push(`${aname}=${aval}`);
+        } catch { parts.push('?'); }
+      }
+      return `${count}[${parts.join(',')}]`;
+    } catch { return '?'; }
+  };
+  const nodeFingerprint = (node: unknown, attrLimit: number): string => {
+    try {
+      if (!node || typeof node !== 'object') return '-';
+      const n = node as Element;
+      const tag = partOf(() => n.tagName);
+      const id = partOf(() => (typeof n.getAttribute === 'function' ? n.getAttribute('id') : null) ?? (n as HTMLElement).id);
+      const cls = partOf(() => (typeof n.getAttribute === 'function' ? n.getAttribute('class') : null) ?? (n as HTMLElement).className);
+      const kids = partOf(() => String(n.childElementCount));
+      return `${tag}#${id}.${cls}(${attrSampleOf(n, attrLimit)})kids:${kids}`;
+    } catch { return '?'; }
+  };
+  const elFp = nodeFingerprint(el, 12);
+  let parentFp = '-';
+  try { parentFp = nodeFingerprint(composedParent(el), 6); } catch { parentFp = '?'; }
+  let siblingFp = '?';
+  try {
+    const prevSib = (el as Element).previousElementSibling;
+    const nextSib = (el as Element).nextElementSibling;
+    let idxPart = '?';
+    try {
+      let idx = 0;
+      let capped = false;
+      for (let s = prevSib; s; s = s.previousElementSibling) {
+        idx += 1;
+        if (idx >= 16) { capped = true; break; }
+      }
+      idxPart = `${idx}${capped ? '+' : ''}`;
+    } catch { idxPart = '?'; }
+    siblingFp = `prev:${nodeFingerprint(prevSib, 4)}|next:${nodeFingerprint(nextSib, 4)}|idx:${idxPart}`;
+  } catch { siblingFp = '?'; }
+  signature += `|el:${elFp}|parent:${parentFp}|sib:${siblingFp}`;
   try {
     const hit = authorRulePropertyCache.get(el)?.get(property);
     if (hit && hit.signature === signature) return hit.value;
@@ -2255,7 +2341,13 @@ function collectFocusable(root: HTMLElement): HTMLElement[] {
 let gatheringPortaledPopovers = false;
 
 function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HTMLElement[] {
-  let items = collectFocusable(root).filter(isTabbable);
+  // Per-element guarded isTabbable: one element whose tabbability
+  // reads throw (foreign stub/mocked getter) is SKIPPED instead of
+  // aborting the whole filter (and the tab order with it).
+  const guardedIsTabbable = (el: HTMLElement): boolean => {
+    try { return isTabbable(el); } catch { return false; }
+  };
+  let items = collectFocusable(root).filter(guardedIsTabbable);
   // Collect portaled/top-layer popovers whose invoker is in scope: an open
   // popover moved to <body> (or an unassigned light-DOM popover child of a
   // shadow host inside the dialog) is outside the flat walk above, so
@@ -2314,7 +2406,7 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
       }
       for (const popoverEl of includedPopovers) {
         if (popoverEl === (root as Element)) continue;
-        for (const extra of collectFocusable(popoverEl as HTMLElement).filter(isTabbable)) {
+        for (const extra of collectFocusable(popoverEl as HTMLElement).filter(guardedIsTabbable)) {
           if (!items.includes(extra)) items.push(extra);
         }
       }
@@ -2352,6 +2444,10 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
       catch {
         try { rootKey = el.ownerDocument as object; } catch { rootKey = el; }
       }
+      // A nullish resolved root (mock getRootNode/ownerDocument) must
+      // not merge unrelated radios under one shared null key: fall
+      // back to the element itself (singleton group) for the record.
+      if (rootKey === null || rootKey === undefined) rootKey = el;
       let formKey: HTMLFormElement | null = null;
       try { formKey = (el as HTMLInputElement).form ?? null; } catch { formKey = null; }
       if (!radioGroups.has(rootKey)) radioGroups.set(rootKey, new Map());
@@ -2388,8 +2484,15 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
         // otherwise the first tabbable member carries the group's stop.
         // isTabbable/checked are guarded per member (a throwing member
         // reads as not-tabbable / not-checked, never an escape).
-        const focusableMembers = fullMembers.filter((m) => { try { return isTabbable(m); } catch { return false; } });
+        const focusableMembers = fullMembers.filter(guardedIsTabbable);
         representative = focusableMembers.find((m) => radioCheckedOf(m)) ?? focusableMembers[0];
+        // Guarded-scan fallback: the full-root scan yielded members
+        // but NO usable (tabbable) representative — e.g. every
+        // candidate's name/form/tabbability read threw at scan time
+        // while the in-root recorded members (already tabbable when
+        // collected) remain readable. Fall back to those recorded
+        // members instead of leaving the group with no tab stop.
+        if (!representative) representative = members.find((m) => radioCheckedOf(m)) ?? members[0];
       } else {
         representative = members.find((m) => radioCheckedOf(m)) ?? members[0];
       }
@@ -3398,6 +3501,21 @@ export function useModalFocus(
     const onKey = (event: KeyboardEvent, iframeElement?: HTMLIFrameElement) => {
       // Capture phase + stopImmediatePropagation: one Escape closes only the top layer.
       if (event.key === 'Escape') {
+        // IME shield FIRST (round-47): an Escape that ends (or is
+        // swallowed by) an IME composition must not close the dialog
+        // out from under the composing user (keyCode 229 is the
+        // composition keydown in engines that do not set isComposing).
+        // Shield the escape layers with stopImmediatePropagation ONLY —
+        // never preventDefault: the browser's default handling is what
+        // CANCELS the composition, and preventing it would strand the
+        // composing user. This precedes the repeat handling below, so
+        // a REPEAT composing Escape is likewise swallowed with no
+        // preventDefault instead of hitting the repeat branch's
+        // preventDefault-and-stop swallow.
+        if (event.isComposing || event.keyCode === 229) {
+          event.stopImmediatePropagation();
+          return;
+        }
         // Held-Escape auto-repeat: ignore repeats entirely. The first press
         // already closed the top layer; a repeat reaching THIS (underlying)
         // modal is the same held press and must not close it too. When this
@@ -3412,16 +3530,6 @@ export function useModalFocus(
             event.stopPropagation();
             event.stopImmediatePropagation();
           }
-          return;
-        }
-        // An Escape that ends (or is swallowed by) an IME composition must not
-        // close the dialog out from under the composing user (keyCode 229 is the
-        // composition keydown in engines that do not set isComposing). Shield
-        // the escape layers with stopImmediatePropagation ONLY — never
-        // preventDefault: the browser's default handling is what CANCELS the
-        // composition, and preventing it would strand the composing user.
-        if (event.isComposing || event.keyCode === 229) {
-          event.stopImmediatePropagation();
           return;
         }
         if (!isTopEscapeLayer(liveLayer())) return; // a newer layer (a confirm dialog) owns this key press
@@ -4420,6 +4528,15 @@ export function useModalFocus(
         const safeIsConnected = (el: HTMLElement | null | undefined): el is HTMLElement => {
           try { return !!el?.isConnected; } catch { return false; }
         };
+        // Guarded composedContains for the restore reads below: a
+        // throwing parent-chain/getter walk reads as "not contained"
+        // instead of escaping the cleanup mid-restore.
+        const safeComposedContains = (ancestor: Element | null | undefined, el: Element | null | undefined): boolean => {
+          try {
+            if (!ancestor || !el) return false;
+            return composedContains(ancestor, el);
+          } catch { return false; }
+        };
         let cleanupBody: unknown;
         let cleanupDocumentElement: unknown;
         try { cleanupBody = document.body; } catch { cleanupBody = undefined; }
@@ -4452,7 +4569,7 @@ export function useModalFocus(
           try { return isProgrammaticallyFocusable(el); } catch { return false; }
         };
         const prevUsable = safeIsConnected(prev) && prev !== cleanupBody && prev !== cleanupDocumentElement
-          && (!topRemaining || (!!topDialog && composedContains(topDialog, prev)))
+          && (!topRemaining || (!!topDialog && safeComposedContains(topDialog, prev)))
           && (!topRemaining || focusableNow(prev));
         // prevUsable is trusted only with LANDED verification (like the
         // candidates below): a focus() that silently no-ops (e.g. a
@@ -4464,7 +4581,7 @@ export function useModalFocus(
         }
         if (!prevLanded && topRemaining && topDialog) {
           const usable = (el: HTMLElement | null | undefined): el is HTMLElement =>
-            !!el && el.isConnected && composedContains(topDialog, el) && focusableNow(el);
+            !!el && safeIsConnected(el) && safeComposedContains(topDialog, el) && focusableNow(el);
           // Each candidate is read/gated in its OWN try, and the tabbable
           // fallback in a separate one: previously all three shared one
           // try whose catch reset candidates=[], discarding valid
@@ -4490,7 +4607,8 @@ export function useModalFocus(
           for (const candidate of candidates) {
             if (!candidate || candidate === landed) continue;
             try { candidate.focus(); } catch { continue; }
-            const activeNow = deepActiveElement(document);
+            let activeNow: Element | null = null;
+            try { activeNow = deepActiveElement(document); } catch { activeNow = null; }
             // Guarded activeElement read: a throwing getter keeps the
             // deep-active verdict already computed instead of
             // escaping the candidate loop.
@@ -4510,7 +4628,7 @@ export function useModalFocus(
             // each verified, so a no-op focus() falls through instead of
             // stranding focus on <body>.
             const prevInTop = safeIsConnected(prev) && prev !== cleanupBody && prev !== cleanupDocumentElement
-              && composedContains(topDialog, prev);
+              && safeComposedContains(topDialog, prev);
             const lastResort: Array<HTMLElement | undefined> = [];
             if (prevInTop && prev) lastResort.push(prev);
             try { lastResort.push(tabbableIn(topDialog)[0]); } catch { /* no tabbable */ }
@@ -4547,7 +4665,10 @@ export function useModalFocus(
               // already marked unmounted, dialog element may still be
               // connected at passive-cleanup time) or a disconnected
               // dialog restores to the tracker now.
-              if (modalMountedRef.current && closingDialog && closingDialog.isConnected) return;
+              // safeIsConnected: a throwing isConnected getter reads
+              // as disconnected (restore now) instead of escaping
+              // into the catch and stranding the tracker fallback.
+              if (modalMountedRef.current && safeIsConnected(closingDialog)) return;
               focusOutsideDialogFallback(closingDialog)?.focus();
             } catch { /* stranded: best-effort tracker */ }
           };

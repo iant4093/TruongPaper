@@ -921,13 +921,21 @@ export const useFeedback = create<FeedbackState>((set, get) => {
       // A subscriber may have answered this ask while a previous attempt's
       // publish was notifying (settling its token): never republish a
       // settled ask as a phantom prompt.
-      if (isConfirmTokenSettled(token)) return;
+      if (isConfirmTokenSettled(token)) {
+        // Settled-exit mop-up: a subscriber may have dropped other known
+        // tokens from state while settling this one — settle any absent.
+        settleKnownConfirmTokensAbsentFromCurrentState();
+        return;
+      }
       const versionAtCompute = confirmStateVersion;
       const state = get();
       try { void safeEntryWithId<ConfirmRequest>(state.confirm); } catch { /* probe only */ }
       void queueSnapshotsOf(safeQueueOf(state));
       if (confirmStateVersion !== versionAtCompute) continue;
-      if (isConfirmTokenSettled(token)) return;
+      if (isConfirmTokenSettled(token)) {
+        settleKnownConfirmTokensAbsentFromCurrentState();
+        return;
+      }
       // Incomplete-suffix tokens are COLLECTED in the updater and settled
       // only after this publish verifies landed (the post-set checks
       // below): settling inside would resolve them `false` even when the
@@ -1010,6 +1018,10 @@ export const useFeedback = create<FeedbackState>((set, get) => {
           settleCollectedConfirmTokensAbsentFromCurrentState(suffixTokensHolder.tokens, new Set([token]));
           settlePublishedConfirm(token, entryId, false);
         }
+        // Settled-during-publish ABSENT (or present-and-removed above):
+        // mop up any other known token this publish dropped from state
+        // instead of leaving its ask hanging.
+        settleKnownConfirmTokensAbsentFromCurrentState();
         return;
       }
       const after = get();
@@ -1037,6 +1049,10 @@ export const useFeedback = create<FeedbackState>((set, get) => {
       if (tokenByConfirmId.get(entryId) === token) tokenByConfirmId.delete(entryId);
       try { tokenByConfirmEntry.delete(entry); } catch { /* identity lookup only */ }
     }
+    // Retry-exhaustion mop-up: a publish that never landed may have dropped
+    // other known tokens along the way (partial snapshots, aborted merges)
+    // — settle any still absent from current state, never hang them.
+    settleKnownConfirmTokensAbsentFromCurrentState();
   };
 
   /** Pin-aware wrapper: the token stays retention-pinned for the whole

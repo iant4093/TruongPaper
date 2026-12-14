@@ -125,7 +125,12 @@ const albumsFeaturedWriteListeners = new Set<() => void>();
 const notifyAlbumsFeaturedWrite = (): void => {
   const pending = albumsFeaturedWritePendingCount > 0;
   if (pending !== albumsFeaturedWritePendingSnapshot) albumsFeaturedWritePendingSnapshot = pending;
-  albumsFeaturedWriteListeners.forEach((listener) => listener());
+  // Per-listener guarded notify over a snapshot: one throwing
+  // subscriber must never escape into the tracked write (finally
+  // included) or starve the remaining listeners.
+  for (const listener of [...albumsFeaturedWriteListeners]) {
+    try { listener(); } catch { /* one bad listener must not block the rest */ }
+  }
 };
 export const isAlbumsFeaturedWritePending = (): boolean => albumsFeaturedWritePendingCount > 0;
 const subscribeAlbumsFeaturedWrite = (listener: () => void): (() => void) => {
@@ -279,7 +284,12 @@ let playbackNextPendingSnapshot: ReadonlySet<string> = new Set();
 const playbackNextPendingListeners = new Set<() => void>();
 const notifyPlaybackNextPending = (): void => {
   playbackNextPendingSnapshot = new Set(playbackNextPendingByMonitor.keys());
-  playbackNextPendingListeners.forEach((listener) => listener());
+  // Per-listener guarded notify over a snapshot (featured-registry
+  // parity): one throwing subscriber must never escape the claim
+  // begin/end or starve the remaining listeners.
+  for (const listener of [...playbackNextPendingListeners]) {
+    try { listener(); } catch { /* one bad listener must not block the rest */ }
+  }
 };
 export const tryBeginPlaybackNext = (monitorId: string): number | null => {
   if (!monitorId || playbackNextPendingByMonitor.has(monitorId)) return null;
@@ -577,14 +587,26 @@ export const refreshLiveLandedForNext = async (monitorId: string): Promise<boole
 
 /** The Photography transition (playlists can pick their own). */
 export const PhotoTransitionControls: React.FC = () => {
-  const settings = useAppStore((s) => s.settings);
+  // Guarded selector: a throwing `settings` getter degrades to the
+  // null (loading) fallback instead of throwing out of render.
+  const settings = useAppStore((s) => { try { return s.settings; } catch { return null; } });
   // Settings not loaded yet: show loading placeholders (values absent from
   // the options) and disable, instead of posing as the defaults.
   const loading = settings === null;
-  const rawType = settings?.transitionType ?? 'liquid_glass';
+  // Guarded field reads: a throwing transitionType/duration getter on a
+  // foreign settings object degrades to the same defaults the nullish
+  // path uses, never a render throw.
+  const rawType = ((): TransitionType | undefined => {
+    try { return settings?.transitionType; } catch { return undefined; }
+  })() ?? 'liquid_glass';
   const type = (Object.keys(TRANSITION_LABEL) as TransitionType[]).includes(rawType) ? rawType : 'liquid_glass';
   const typeOptions = (Object.keys(TRANSITION_LABEL) as Array<keyof typeof TRANSITION_LABEL>).map((k) => [k, TRANSITION_LABEL[k]] as const);
-  const seconds = settings?.transitionDurationSeconds ?? 1.2;
+  const seconds = ((): number => {
+    try {
+      const v = settings?.transitionDurationSeconds;
+      return typeof v === 'number' && Number.isFinite(v) ? v : 1.2;
+    } catch { return 1.2; }
+  })();
   const updateSettings = useAppStore((s) => s.updateSettings);
   const saveSettings = (patch: Partial<AppSettings>): Promise<void> => gatedSettingsSave(updateSettings, patch);
   // Show the exact current value (as a custom option) instead of snapping the picker
@@ -612,18 +634,21 @@ export const PhotoTransitionControls: React.FC = () => {
 };
 
 export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }) => {
-  const settings = useAppStore((s) => s.settings);
-  const hasPhotoStatus = useAppStore((s) => s.photoStatus !== null && s.photoStatus !== undefined);
-  const photoRefilling = useAppStore((s) => s.photoStatus?.isRefilling ?? false);
+  // Guarded selectors: a throwing settings/photoStatus/isRefilling
+  // getter degrades to the loading/false fallbacks instead of
+  // throwing out of the selector and taking the drawer down.
+  const settings = useAppStore((s) => { try { return s.settings; } catch { return null; } });
+  const hasPhotoStatus = useAppStore((s) => { try { return s.photoStatus !== null && s.photoStatus !== undefined; } catch { return false; } });
+  const photoRefilling = useAppStore((s) => { try { return !!s.photoStatus?.isRefilling; } catch { return false; } });
   // Shared settings-busy state (backup import / save in flight): the
   // "Photos from" write is gated like every other write in this panel
   // instead of landing ungated mid-restore / mid-refill.
   const settingsBusy = useSettingsBusy();
   const backupImporting = settingsBusy.backupAction === 'import';
   const settingsSavePending = settingsBusy.savingCount > 0;
-  const mode = useAppStore((s) => s.photoStatus?.filterMode ?? 'all');
-  const featuredOnly = useAppStore((s) => s.photoStatus?.featuredOnly ?? false);
-  const persistedFeaturedOnly = useAppStore((s) => persistedAlbumsFeaturedOnly(s.photoStatus));
+  const mode = useAppStore((s) => { try { return s.photoStatus?.filterMode ?? 'all'; } catch { return 'all' as FilterMode; } });
+  const featuredOnly = useAppStore((s) => { try { return !!s.photoStatus?.featuredOnly; } catch { return false; } });
+  const persistedFeaturedOnly = useAppStore((s) => { try { return persistedAlbumsFeaturedOnly(s.photoStatus); } catch { return null; } });
   const albumCount = useAppStore((s) => {
     try {
       const list: unknown = s.savedAlbums;
@@ -762,9 +787,24 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
     if (document.activeElement !== document.body) return;
     photosFromWrapRef.current?.querySelector<HTMLElement>('.dropdown-trigger:not(:disabled)')?.focus();
   }, [photosFromDisabled]);
-  const rawFit = settings?.defaultFitMode;
+  // Guarded settings field reads: a throwing getter degrades to the
+  // same fallbacks the nullish path uses (fill / 1800s).
+  const rawFit = ((): FitMode | undefined => {
+    try { return settings?.defaultFitMode; } catch { return undefined; }
+  })();
   const fit = rawFit && Object.hasOwn(FIT_MODE_LABEL, rawFit) ? rawFit : 'fill';
-  const rotationSeconds = settings?.rotationIntervalSeconds ?? 1800;
+  const rotationSeconds = ((): number => {
+    try {
+      const v = settings?.rotationIntervalSeconds;
+      return typeof v === 'number' && Number.isFinite(v) ? v : 1800;
+    } catch { return 1800; }
+  })();
+  const skipMismatchedOrientation = ((): boolean => {
+    try {
+      const v = settings?.skipMismatchedOrientation;
+      return v === undefined || v === null ? true : !!v;
+    } catch { return true; }
+  })();
   const rotationOptions = PHOTO_ROTATION_INTERVALS.some((r) => r.seconds === rotationSeconds)
     ? PHOTO_ROTATION_INTERVALS
     : [...PHOTO_ROTATION_INTERVALS, { seconds: rotationSeconds, label: `${rotationSeconds}s` }];
@@ -811,7 +851,7 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
       </div>
       <PhotoTransitionControls />
       <ToggleRow label="Match photo orientation to display"
-        checked={!loading && (settings?.skipMismatchedOrientation ?? true)}
+        checked={!loading && skipMismatchedOrientation}
         disabled={loading}
         onChange={(skipMismatchedOrientation) => { if (!loading) void saved(saveSettings({ skipMismatchedOrientation })); }} />
       <button type="button" className="button" onClick={onMore}>Albums, storage and history…</button>
@@ -872,7 +912,13 @@ let parkWatcherPrevIds: Set<string> | null = null;
 let playlistIncarnationSeq = 0;
 const playlistIncarnationById = new Map<string, number>();
 const currentPlaylistIncarnation = (playlistId: string): number => {
-  try { return playlistIncarnationById.get(playlistId) ?? 0; } catch { return 0; }
+  // Trim-keyed lookup: incarnation seqs are recorded under the TRIMMED
+  // store id, so a padded caller id must resolve to that same entry
+  // (raw-key fallback kept for any legacy padded seeding).
+  try {
+    const trimmed = typeof playlistId === 'string' ? rustTrim(playlistId) : playlistId;
+    return playlistIncarnationById.get(trimmed) ?? playlistIncarnationById.get(playlistId) ?? 0;
+  } catch { return 0; }
 };
 const parkIncarnationStale = (park: ParkedPlaylistDraft, playlistId: string): boolean => {
   try {
@@ -915,8 +961,18 @@ const ensureParkInvalidationWatcher = (): void => {
             // Disappearance: tombstone-bump the incarnation (a later
             // recreate gets a fresh seq, so any park stamped before the
             // deletion reads stale at reseed) and purge its park.
+            // Trim-keyed purge: parks are keyed by the RAW draft id
+            // (possibly padded) while store ids here are trimmed, so
+            // purge every park whose key trims to the vanished id —
+            // a bare delete(id) missed padded-key parks entirely.
             try { playlistIncarnationById.set(id, ++playlistIncarnationSeq); } catch { /* best-effort */ }
-            if (parkedPlaylistDrafts.has(id)) parkedPlaylistDrafts.delete(id);
+            try {
+              for (const parkKey of [...parkedPlaylistDrafts.keys()]) {
+                try {
+                  if (typeof parkKey === 'string' && rustTrim(parkKey) === id) parkedPlaylistDrafts.delete(parkKey);
+                } catch { /* skip the unreadable key */ }
+              }
+            } catch { /* purge is best-effort */ }
           }
         }
         for (const id of currentIds) {
@@ -1733,7 +1789,40 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         const returnedId: unknown = (returned as { playlistId?: unknown } | null)?.playlistId;
         if (typeof returnedId === 'string' && rustTrim(returnedId)) returnedPlaylistId = returnedId;
       } catch { returnedPlaylistId = savingFor; }
-      advanceBaseJson(playlistJson(returned), returnedPlaylistId);
+      // Malformed-result trust gate (round-47): the returned copy is
+      // consumed below for the base token, the save-park draft/base,
+      // and the untouched draft adoption — a null/partial/wrong-id
+      // result (mock or foreign savePlaylist) must not poison any of
+      // them. Trust requires the same (trimmed) playlist id, a usable
+      // name, a valid mode, a finite interval and an items array;
+      // anything else falls back to the SUBMITTED draft snapshot (the
+      // exact payload sent, cloned by value) for base/park/draft.
+      const submittedSnapshot: Playlist = (() => {
+        try {
+          return clonePlaylistDraft({ ...submittedDraft, name: rustTrim(submittedDraft.name) }, submittedDraft);
+        } catch {
+          try { return clonePlaylistDraft(submittedDraft); } catch { return submittedDraft; }
+        }
+      })();
+      const trustedReturned: Playlist | null = ((): Playlist | null => {
+        try {
+          if (!returned || typeof returned !== 'object' || Array.isArray(returned)) return null;
+          const rec = returned as unknown as Record<string, unknown>;
+          const rid: unknown = rec.playlistId;
+          const rname: unknown = rec.name;
+          const rmode: unknown = rec.mode;
+          const rinterval: unknown = rec.intervalSeconds;
+          const ritems: unknown = rec.items;
+          if (typeof rid !== 'string' || rustTrim(rid) === '' || rustTrim(rid) !== rustTrim(savingFor)) return null;
+          if (typeof rname !== 'string' || rustTrim(rname) === '') return null;
+          if (rmode !== 'photos_only' && rmode !== 'workshop_only' && rmode !== 'mixed') return null;
+          if (typeof rinterval !== 'number' || !Number.isFinite(rinterval)) return null;
+          if (!Array.isArray(ritems)) return null;
+          return returned as Playlist;
+        } catch { return null; }
+      })();
+      const effectiveReturned: Playlist = trustedReturned ?? submittedSnapshot;
+      advanceBaseJson(playlistJson(effectiveReturned), trustedReturned ? returnedPlaylistId : savingFor);
       // Mid-save unmount park (see the unmount effect): it still holds the
       // PRE-save draft, and the setDraft below only reaches this (possibly
       // unmounted) instance's refs — a remount would reseed the submitted
@@ -1756,8 +1845,8 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
           ? clonePlaylistStash(editorStashRef.current)
           : (existingPark?.stash ? clonePlaylistStash(existingPark.stash) : null);
         parkedPlaylistDrafts.set(savingFor, {
-          draft: untouched || !currentForSaving ? clonePlaylistDraft(returned) : clonePlaylistDraft(currentForSaving),
-          baseJson: playlistJson(returned),
+          draft: untouched || !currentForSaving ? clonePlaylistDraft(effectiveReturned) : clonePlaylistDraft(currentForSaving),
+          baseJson: playlistJson(effectiveReturned),
           // Save-landing park: stamped with the tick of the base advance
           // to `returned` just above (baseTick) and its own write tick, so
           // freshness (own-save proof / unmount preference) is decidable
@@ -1769,7 +1858,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
           stash: stashForSaving,
         });
       }
-      if (playlistJson(draftRef.current) === playlistJson(submittedDraft)) setDraft(sanitizePlaylistDraft(returned));
+      if (playlistJson(draftRef.current) === playlistJson(submittedDraft)) setDraft(sanitizePlaylistDraft(effectiveReturned));
       // Guarded toast name (PlaylistsView save parity): a malformed
       // save result (non-string/blank/throwing `name`) must not throw
       // here and turn a landed save into an error — fall back to the
@@ -1861,17 +1950,39 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // drawer and steal focus back to App's opener).
     const drawerOpenAtDeleteStart = active;
     deleteClosedWhileFlightRef.current = !active;
+    // Trim-key comparisons (round-47): the captured deleting id and
+    // the live/start selections may carry different padding for the
+    // same playlist (store rows vs selection ids), so identity here
+    // is trimmed-equality — a strict === missed the still-showing /
+    // own-scrub cases and stranded App's detailsOpen latch.
+    const trimmedIdsEqual = (a: unknown, b: unknown): boolean => {
+      try {
+        if (a === b) return true;
+        return typeof a === 'string' && typeof b === 'string'
+          && rustTrim(a) !== '' && rustTrim(a) === rustTrim(b);
+      } catch { return a === b; }
+    };
     const shouldCloseAfterDelete = (): boolean => {
       if (!drawerOpenAtDeleteStart || !activeRef.current || deleteClosedWhileFlightRef.current) return false;
       const now = useAppStore.getState();
-      const stillShowing = now.selectedPlaylistId === deletingFor
+      const stillShowing = trimmedIdsEqual(now.selectedPlaylistId, deletingFor)
         && !now.selectedWallpaperId && !now.selectedPhotoSource;
-      const ownScrub = selectionAtStart.playlistId === deletingFor
+      const ownScrub = trimmedIdsEqual(selectionAtStart.playlistId, deletingFor)
         && !now.selectedPlaylistId && !now.selectedWallpaperId && !now.selectedPhotoSource
-        && now.selectedWallpaperId === selectionAtStart.wallpaperId
+        && trimmedIdsEqual(now.selectedWallpaperId, selectionAtStart.wallpaperId)
         && now.selectedPhotoSource === selectionAtStart.photo;
       return stillShowing || ownScrub;
     };
+    // Guarded name snapshot for every delete/undo toast below: a
+    // throwing/non-string `name` must not escape the confirm, the
+    // success toast (inside the delete try — a throw there read as a
+    // failed delete), or the undo refusal. Captured ONCE here.
+    const deletingName: string = (() => {
+      try {
+        const n: unknown = playlist.name;
+        return typeof n === 'string' && n !== '' ? n : 'Playlist';
+      } catch { return 'Playlist'; }
+    })();
     // Dirty-draft detail in the confirmation itself (PlaylistsView
     // parity): a dirty draft open for this playlist is discarded by
     // the delete and is NOT what Undo restores (Undo re-saves the
@@ -1879,7 +1990,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     const dirtyDraftDetail = dirty
       ? 'You have unsaved edits to this playlist open — deleting it will discard them, and Undo restores the saved version, not your edits.'
       : undefined;
-    if (!(await confirmAction(`Delete the playlist “${playlist.name}”?`, 'Delete playlist', dirtyDraftDetail))) return;
+    if (!(await confirmAction(`Delete the playlist “${deletingName}”?`, 'Delete playlist', dirtyDraftDetail))) return;
     if (savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
     // Post-confirm load-gate recheck: a refresh failing while the confirm
     // was up must stop the stale delete from proceeding.
@@ -1913,7 +2024,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         // refuses to overwrite a possibly-recreated playlist instead of
         // throwing a TypeError out of rustTrim and losing the Undo.
         if (playlistStillExistsInStore(playlist)) {
-          throw new Error(`“${playlist.name}” already exists again, so undo did not overwrite it.`);
+          throw new Error(`“${deletingName}” already exists again, so undo did not overwrite it.`);
         }
         // Live load gate before the write (PlaylistsView parity): a
         // refresh failing while the Undo toast sat up must stop the
@@ -1935,7 +2046,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // The mounted check matters when the switch unmounted this panel
       // (playlistRef is then frozen at the deleted id and would pass alone).
       if (shouldCloseAfterDelete()) onClose();
-      toast.info(`Deleted “${playlist.name}”`, undoDelete);
+      toast.info(`Deleted “${deletingName}”`, undoDelete);
     } catch (err) {
       // Post-row backend failure ("Playlist deleted, but …" — the row is
       // gone and the store already repaired local state before rethrowing):

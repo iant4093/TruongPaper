@@ -2595,16 +2595,62 @@ impl PuppetAnimator {
     /// Advances by `dt * rate` and returns `final[i] = world[i] * offset[i]` per bone.
     /// Without a (known) animation every matrix is the identity (rest pose).
     pub fn bone_matrices(&mut self, skeleton: &PuppetSkeleton, dt: f32) -> Vec<Mat4> {
+        let anim = self.animation_id.and_then(|id| skeleton.animation(id));
+        // Accumulate in f64 and wrap, so `time` stays small enough for
+        // f32 to represent frame-sized increments: an unbounded f32
+        // accumulator stalls once `dt` drops below half the ULP of
+        // `time` (after ~12 days at 60fps `time` exceeds 2^20s, where
+        // the f32 ULP is 0.0625s — the animation then advances in
+        // coarse steps and eventually freezes outright). A looping
+        // (or mirrored) animation wraps by its exact period, keeping
+        // the phase continuous; with no (usable) period a generic
+        // 2^16-second wrap bounds the accumulator (the f32 ULP there
+        // is ~0.0078s, still below a 60fps frame). `Single` needs no
+        // wrap: its pose clamps at the last frame by construction.
+        let mut t = if self.time.is_finite() {
+            f64::from(self.time)
+        } else {
+            0.0
+        };
         if dt.is_finite() && self.rate.is_finite() {
-            self.time += dt * self.rate;
+            t += f64::from(dt) * f64::from(self.rate);
         }
         // A pre-seeded inf/NaN time (or an overflowing advance) would stick forever:
         // `animation_frame_pair` rejects non-finite times, so every later pose is rest.
+        if !t.is_finite() {
+            t = 0.0;
+        }
+        let period = anim.and_then(|a| {
+            if a.mode == PuppetAnimationMode::Single
+                || !a.fps.is_finite()
+                || a.fps <= 0.0
+                || a.length == 0
+            {
+                return None;
+            }
+            let frames = if a.mode == PuppetAnimationMode::Mirror {
+                2.0 * f64::from(a.length)
+            } else {
+                f64::from(a.length)
+            };
+            let p = frames / f64::from(a.fps);
+            (p.is_finite() && p > 0.0).then_some(p)
+        });
+        t = match period {
+            Some(p) => t.rem_euclid(p),
+            None if anim.is_none()
+                || anim.is_some_and(|a| a.mode != PuppetAnimationMode::Single) =>
+            {
+                t.rem_euclid(65_536.0)
+            }
+            None => t,
+        };
+        self.time = t as f32;
         if !self.time.is_finite() {
             self.time = 0.0;
         }
         let n = skeleton.bones.len();
-        let Some(anim) = self.animation_id.and_then(|id| skeleton.animation(id)) else {
+        let Some(anim) = anim else {
             return vec![Mat4::IDENTITY; n];
         };
         let pair = animation_frame_pair(anim.mode, self.time, anim.fps, anim.length);
@@ -3681,6 +3727,76 @@ mod tests {
         animator.rate = f32::INFINITY;
         let _ = animator.bone_matrices(&skeleton, 0.016);
         assert!(animator.time.is_finite(), "{}", animator.time);
+    }
+
+    #[test]
+    fn animator_time_wraps_instead_of_freezing_at_large_values() {
+        // A looping animation wraps by its exact period (3 frames at
+        // 1fps = 3s): a pre-seeded huge time (where the f32 ULP is
+        // seconds) reduces in f64, so a frame-sized dt still advances
+        // the pose instead of stalling.
+        let skeleton = PuppetSkeleton {
+            version: 0,
+            bones: vec![PuppetBone {
+                name: "root".into(),
+                parent: None,
+                transform: Mat4::IDENTITY,
+            }],
+            animations: vec![PuppetAnimation {
+                id: 7,
+                name: "loop".into(),
+                mode: PuppetAnimationMode::Loop,
+                fps: 1.0,
+                length: 3,
+                bone_frames: vec![vec![
+                    PuppetFrame {
+                        position: Vec3::ZERO,
+                        angle: Vec3::ZERO,
+                        scale: Vec3::ONE,
+                    },
+                    PuppetFrame {
+                        position: Vec3::new(10.0, 0.0, 0.0),
+                        angle: Vec3::ZERO,
+                        scale: Vec3::ONE,
+                    },
+                    PuppetFrame {
+                        position: Vec3::new(20.0, 0.0, 0.0),
+                        angle: Vec3::ZERO,
+                        scale: Vec3::ONE,
+                    },
+                ]],
+            }],
+            offsets: vec![Mat4::IDENTITY],
+        };
+        let mut animator = PuppetAnimator {
+            time: 3_000_000.5,
+            rate: 1.0,
+            animation_id: Some(7),
+        };
+        let bones = animator.bone_matrices(&skeleton, 0.25);
+        // 3000000.75 mod 3 = 0.75: halfway between frames 0 and 1.
+        assert!((animator.time - 0.75).abs() < 1e-6, "{}", animator.time);
+        assert!(bones[0].abs_diff_eq(Mat4::from_translation(Vec3::new(7.5, 0.0, 0.0)), 1e-5));
+        // And it keeps advancing from the wrapped value.
+        let _ = animator.bone_matrices(&skeleton, 0.25);
+        assert!((animator.time - 1.0).abs() < 1e-6, "{}", animator.time);
+        // No animation: the generic 2^16s wrap bounds the accumulator.
+        let rest = PuppetAnimator {
+            time: 70_000.0,
+            rate: 1.0,
+            animation_id: None,
+        };
+        let mut rest = rest;
+        let bare = PuppetSkeleton {
+            animations: Vec::new(),
+            ..skeleton.clone()
+        };
+        let _ = rest.bone_matrices(&bare, 0.016);
+        assert!(
+            rest.time < 65_536.0 && rest.time.is_finite(),
+            "{}",
+            rest.time
+        );
     }
 
     #[test]

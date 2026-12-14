@@ -1836,3 +1836,73 @@ it('round-46 #95: unchanged-search FAILED resubmit leg — resubmitting the same
   expect(browses()).toBe(2);
   expect(screen.getByRole('button', { name: 'Preview Test mountain' })).toBeTruthy();
 });
+
+it('round-47 #95: totalPages-MALFORMED legs — NaN / fractional / negative / string / null totalPages each surface "Unexpected response"+Retry (no tiles, aria-busy released); healed Retry browses; totalPages 0 (empty) is VALID', async () => {
+  let payload: unknown = { ...page, totalPages: Number.NaN };
+  invokeMock.mockImplementation(async (cmd: string) => (cmd === 'steam_browse_workshop' ? payload : { residentBytes: 32 * 1024 * 1024 }));
+  render(<WorkshopBrowser />);
+  const browses = () => invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop').length;
+  expect(await screen.findByRole('alert')).toBeTruthy();
+  expect(screen.getByRole('alert').textContent).toContain('Unexpected response from Steam Workshop.');
+  for (const badTotalPages of [1.5, -1, '3', null, Number.POSITIVE_INFINITY]) {
+    payload = { ...page, totalPages: badTotalPages };
+    const before = browses();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })); });
+    await waitFor(() => expect(browses()).toBe(before + 1));
+    expect(screen.getByRole('alert').textContent, String(badTotalPages)).toContain('Unexpected response from Steam Workshop.');
+    expect(screen.queryByRole('button', { name: 'Preview Test mountain' })).toBeNull();
+    expect(document.querySelector('.workshop-browse-grid')?.getAttribute('aria-busy')).toBe('false');
+  }
+  // totalPages 0 with no items is a VALID empty page (not malformed):
+  // no error banner, empty state shows.
+  payload = { ...page, items: [], totalItems: 0, totalPages: 0 };
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })); });
+  expect(await screen.findByText(/No wallpapers match these filters/)).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
+  // HEAL: a valid page after the empty one re-renders its tile — submit
+  // an unchanged search to refetch (Retry button is gone in the valid
+  // state, the search resubmit drives the fetch).
+  payload = page;
+  const searchInput = screen.getByLabelText('Search Steam Workshop');
+  await act(async () => { fireEvent.submit(searchInput.closest('form')!); });
+  // Unchanged + healthy is a no-op (pinned by the round-46 leg above), so
+  // force the refetch with a sort change instead.
+  await act(async () => { fireEvent.click(screen.getByRole('combobox', { name: 'Workshop sort' })); });
+  await act(async () => { fireEvent.click(await screen.findByRole('option', { name: 'Newest' })); });
+  expect(await screen.findByRole('button', { name: 'Preview Test mountain' })).toBeTruthy();
+});
+
+it('round-47 #95: item/tag-ENTRY malformed legs — null/id-less items skipped (good tiles render, numeric title degrades), malformed tag groups/tags sanitized without throwing', async () => {
+  const goodItem = { ...item, workshopId: 'good47tile', title: 'Good47 tile' };
+  const numericTitleItem = { ...item, workshopId: 'numtitle47tile', title: 42, tags: 'not-an-array' };
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'steam_browse_workshop') {
+      return {
+        ...page,
+        items: [null, 'a-string-item', { title: 'Id-less47' }, numericTitleItem, goodItem],
+        tagGroups: [
+          { name: 'Miscellaneous', tags: [null, { tag: 42, label: 'Numeric47' }, { tag: 'good-tag47', label: 5 }, { tag: 'ok-tag47', label: 'Okay47' }] },
+          null,
+          { name: 42, tags: [{ tag: 'dropped47', label: 'Dropped47' }] },
+          { name: 'Genre', tags: 'not-an-array' },
+        ],
+      };
+    }
+    return { residentBytes: 32 * 1024 * 1024 };
+  });
+  render(<WorkshopBrowser />);
+  // Good tile renders; the numeric-title item renders with a degraded
+  // (empty) title; null/string/id-less entries are skipped, never thrown.
+  expect(await screen.findByRole('button', { name: 'Preview Good47 tile' })).toBeTruthy();
+  expect(document.querySelector('[data-workshop-tile="numtitle47tile"]')).toBeTruthy();
+  expect(document.querySelectorAll('[data-workshop-tile]')).toHaveLength(2);
+  expect(screen.queryByRole('alert')).toBeNull();
+  // Tag filters: open Filters — Miscellaneous shows only the sanitized
+  // string tags (numeric label falls back to the tag itself), malformed
+  // groups/tags never render.
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Filters/ })); });
+  expect(screen.getByLabelText('good-tag47')).toBeTruthy();
+  expect(screen.getByLabelText('Okay47')).toBeTruthy();
+  expect(screen.queryByLabelText('Numeric47')).toBeNull();
+  expect(screen.queryByLabelText('Dropped47')).toBeNull();
+});

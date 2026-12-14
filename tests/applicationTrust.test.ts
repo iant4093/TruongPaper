@@ -20,8 +20,12 @@ import { ensureApplicationTrusted, isApplicationTrusted } from '../src/component
 const app = (id: string) => ({ wallpaperId: id, title: 'Desktop Aquarium (EXE)', type: 'application' as const });
 
 type Script = {
-  trusted: boolean[]; // consumed in order; the last value repeats
-  fingerprints: Array<string | null>; // consumed in order; the last repeats
+  // Round-47 #95: unknown[] (not boolean[]) — truthy/falsy NON-boolean
+  // verdicts ('yes', 1, 0, '') pin the truthiness semantics of the gate.
+  trusted: unknown[]; // consumed in order; the last value repeats
+  // Round-47 #95: unknown[] — non-string/blank fingerprint resolutions
+  // (42, '', '   ') pin the prompt-time abort path. null = invoke THROWS.
+  fingerprints: Array<unknown>; // consumed in order; the last repeats
   // Round-28 #7: when true, application_set_trusted rejects like the
   // backend's atomic fingerprint-mismatch refusal.
   setTrustedRejects?: boolean;
@@ -568,5 +572,63 @@ describe('applicationTrust (round-27 #20)', () => {
     await expect(ensureApplicationTrusted({ wallpaperId: 'workshop:scene', title: 'Scene', type: 'scene' })).resolves.toBe(true);
     expect(invokeMock).not.toHaveBeenCalled();
     expect(confirmMock).not.toHaveBeenCalled();
+  });
+
+  it('round-47 #95: TRUTHY-NONBOOLEAN verdicts — is_trusted resolving "yes"/1/{…} short-circuits true with NO prompt, NO fingerprint read, NO write; falsy non-booleans (0/"") proceed to the prompt path', async () => {
+    // Truthy non-boolean at the INITIAL gate: treated as trusted (the
+    // gate is a truthiness read, exactly like the real boolean path).
+    for (const verdict of ['yes', 1, { trusted: 'hostile47' }] as const) {
+      invokeMock.mockReset();
+      confirmMock.mockReset();
+      const calls = scriptBackend({ trusted: [verdict], fingerprints: ['fp-unused47'] });
+      confirmMock.mockResolvedValue(true);
+      const id = `workshop:app-truthy47-${typeof verdict}`;
+      await expect(ensureApplicationTrusted(app(id))).resolves.toBe(true);
+      expect(countCmd(calls, 'application_is_trusted'), String(verdict)).toBe(1);
+      expect(countCmd(calls, 'application_fingerprint'), String(verdict)).toBe(0);
+      expect(countCmd(calls, 'application_set_trusted'), String(verdict)).toBe(0);
+      expect(confirmMock, String(verdict)).not.toHaveBeenCalled();
+      // The raw wrapper passes the verdict through verbatim (no ===true coercion).
+      await expect(isApplicationTrusted(id)).resolves.toBe(verdict);
+    }
+    // Falsy non-boolean at the gate does NOT short-circuit: prompt path runs.
+    for (const verdict of [0, ''] as const) {
+      invokeMock.mockReset();
+      confirmMock.mockReset();
+      const calls = scriptBackend({ trusted: [verdict, verdict, true], fingerprints: ['fp-falsy47'] });
+      confirmMock.mockResolvedValue(true);
+      const id = `workshop:app-falsy47-${String(verdict)}`;
+      await expect(ensureApplicationTrusted(app(id))).resolves.toBe(true);
+      expect(confirmMock).toHaveBeenCalledTimes(1);
+      expect(countCmd(calls, 'application_set_trusted')).toBe(1);
+      expect(countCmd(calls, 'application_is_trusted')).toBe(3);
+    }
+  });
+
+  it('round-47 #95: prompt-time fingerprint UNREADABLE / BLANK / NON-STRING — abort BEFORE prompting (no confirm, no trust write), error names the wallpaper', async () => {
+    const cases: Array<{ label: string; fingerprints: unknown[] }> = [
+      { label: 'unreadable (invoke throws)', fingerprints: [null] },
+      { label: 'blank empty string', fingerprints: [''] },
+      { label: 'non-string number', fingerprints: [42] },
+      { label: 'non-string object', fingerprints: [{ sha256: 'fp47' }] },
+      // Whitespace-only LAST: `currentFingerprint` checks truthiness but
+      // not rustTrim-emptiness, so this case currently PROMPTS (and
+      // resolves false) instead of aborting — the prod-owned divergence
+      // this leg pins against (see the round-47 report).
+      { label: 'blank whitespace-only', fingerprints: ['   '] },
+    ];
+    for (const { label, fingerprints } of cases) {
+      invokeMock.mockReset();
+      confirmMock.mockReset();
+      const calls = scriptBackend({ trusted: [false], fingerprints });
+      confirmMock.mockResolvedValue(true);
+      const id = `workshop:app-fp47-${label.length}`;
+      await expect(ensureApplicationTrusted(app(id)), label).rejects.toThrow(/Could not read the current executable fingerprint/);
+      // Aborted BEFORE the prompt: consent can never bind to unreadable bytes.
+      expect(confirmMock, label).not.toHaveBeenCalled();
+      expect(countCmd(calls, 'application_set_trusted'), label).toBe(0);
+      expect(countCmd(calls, 'application_fingerprint'), label).toBe(1);
+      expect(countCmd(calls, 'application_is_trusted'), label).toBe(1); // gate read only
+    }
   });
 });

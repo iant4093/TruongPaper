@@ -191,13 +191,47 @@ fn get_number(v: &Value, key: &str) -> Option<f64> {
     }
 }
 
+/// Sole-array flattening for list fields, at both levels (mirroring
+/// the schema parser's `tolerant_list`): a field-level sole nested
+/// array (`"passes": [[…]]`) flattens to its inner list repeatedly,
+/// and each entry that is itself a sole-element array (`[[…], …]`)
+/// unwraps to the entry object inside it. Without the field level
+/// the inner array became one bogus entry (and errored the whole
+/// file); without the entry level a wrapped entry did the same.
+fn flatten_sole_array_items<'a>(mut items: Vec<&'a Value>) -> Vec<&'a Value> {
+    // Field level: `[[…]]` -> inner list, repeatedly through any
+    // `{value}` wrappers around the sole element.
+    while items.len() == 1 {
+        match unwrap_value(items[0]) {
+            Value::Array(inner) => items = inner.iter().collect(),
+            _ => break,
+        }
+    }
+    // Entry level: a sole-element array entry unwraps (through any
+    // `{value}` layers) to the entry inside it, repeatedly.
+    items
+        .into_iter()
+        .map(|entry| {
+            let mut cur = entry;
+            loop {
+                match unwrap_value(cur) {
+                    Value::Array(inner) if inner.len() == 1 => cur = &inner[0],
+                    _ => break cur,
+                }
+            }
+        })
+        .collect()
+}
+
 fn get_array<'a>(v: &'a Value, key: &str) -> Vec<&'a Value> {
     match get_unwrapped(v, key) {
-        Some(Value::Array(items)) => items.iter().collect(),
+        Some(Value::Array(items)) => flatten_sole_array_items(items.iter().collect()),
         // Sole-element form: a single spec object where the list belongs
         // (`"passes": {…}` / `"fbos": {…}` / `"bind": {…}` instead of a
         // one-element array) reads as that one element, not as empty.
-        Some(obj @ Value::Object(entries)) if !entries.is_empty() => vec![obj],
+        Some(obj @ Value::Object(entries)) if !entries.is_empty() => {
+            flatten_sole_array_items(vec![obj])
+        }
         _ => Vec::new(),
     }
 }
@@ -1073,9 +1107,14 @@ impl MaterialFile {
         // `get_array` lists; a missing/scalar `passes` still errors.
         let pass_source = get_unwrapped(v, "passes")
             .ok_or(SceneAssetError::MissingField("material", "passes"))?;
+        // Sole-array flattening (field `[[…]]` and per-entry sole
+        // arrays), like the `get_array` lists: a wrapped pass list
+        // reads as the passes inside it, not one bogus entry.
         let pass_values: Vec<&Value> = match pass_source {
-            Value::Array(items) => items.iter().collect(),
-            Value::Object(entries) if !entries.is_empty() => vec![pass_source],
+            Value::Array(items) => flatten_sole_array_items(items.iter().collect()),
+            Value::Object(entries) if !entries.is_empty() => {
+                flatten_sole_array_items(vec![pass_source])
+            }
             _ => {
                 return Err(SceneAssetError::MissingField("material", "passes"));
             }
@@ -1528,5 +1567,47 @@ mod tests {
         let mat = MaterialFile::from_json_str(&src).unwrap();
         assert_eq!(mat.passes[0].combos.len(), 250);
         assert!(mat.passes[0].combos.contains_key("k249"));
+    }
+
+    #[test]
+    fn round47_sole_array_flatten_field_and_entry() {
+        // Field-level sole nested arrays flatten for fbos/passes/bind.
+        let f = EffectFile::from_json_str(
+            r#"{"fbos":[[{"name":"a"}]],"passes":[[{"bind":[[{"name":"x","index":1}]]}]]}"#,
+        )
+        .unwrap();
+        assert_eq!(f.fbos[0].name, "a");
+        assert_eq!(f.passes[0].bind[0].index, 1);
+        // Entry-level sole-element arrays unwrap to the entry object.
+        let f = EffectFile::from_json_str(
+            r#"{"fbos":[[{"name":"a"}],{"name":"b"}],"passes":[{"bind":[[{"name":"x","index":2}],{"name":"y","index":3}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(f.fbos.len(), 2);
+        assert_eq!(f.fbos[0].name, "a");
+        assert_eq!(f.fbos[1].name, "b");
+        assert_eq!(f.passes[0].bind.len(), 2);
+        assert_eq!(f.passes[0].bind[0].index, 2);
+        // Material passes flatten at both levels; texture slots too.
+        let m = MaterialFile::from_json_str(
+            r#"{"passes":[[{"shader":"s","textures":[["bg"],"fg"]}],[{"shader":"t","textures":[["only"]]}]]}"#,
+        )
+        .unwrap();
+        assert_eq!(m.passes.len(), 2);
+        assert_eq!(m.passes[0].shader, "s");
+        assert_eq!(
+            m.passes[0].textures,
+            vec![Some("bg".to_string()), Some("fg".to_string())]
+        );
+        assert_eq!(m.passes[1].shader, "t");
+        assert_eq!(m.passes[1].textures, vec![Some("only".to_string())]);
+        // A field-level sole nested texture list flattens as a list.
+        let m =
+            MaterialFile::from_json_str(r#"{"passes":[{"shader":"s","textures":[["bg","fg"]]}]}"#)
+                .unwrap();
+        assert_eq!(
+            m.passes[0].textures,
+            vec![Some("bg".to_string()), Some("fg".to_string())]
+        );
     }
 }

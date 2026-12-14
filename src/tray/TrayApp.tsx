@@ -187,8 +187,11 @@ export const TrayApp: React.FC = () => {
   const isPaused = activeMonitor?.userPaused ?? false;
   const { wallpaper: currentWallpaper, photo: currentPhoto } =
     currentWallpaperForMonitor(activeMonitor, wallpapers, photoStatus);
-  const isPlaylist = activeMonitor?.activeSource.kind === 'playlist';
-  const canRotate = isPlaylist || activeMonitor?.activeSource.kind === 'photo_api';
+  const activeSourceKind = ((): string | undefined => {
+    try { return activeMonitor?.activeSource?.kind; } catch { return undefined; }
+  })();
+  const isPlaylist = activeSourceKind === 'playlist';
+  const canRotate = isPlaylist || activeSourceKind === 'photo_api';
   const albumTitles = useAppStore((s) => s.photoStatus?.albumTitles);
   const currentTitle = currentWallpaper?.title ?? (currentPhoto ? photoAlbumTitle(currentPhoto, albumTitles) : 'No wallpaper selected');
   const currentPreview = wallpaperPreviewSrc(currentWallpaper) || photoPreviewSrc(currentPhoto);
@@ -198,10 +201,29 @@ export const TrayApp: React.FC = () => {
       ? `${currentPhoto.width} × ${currentPhoto.height} · ${formatBytes(currentPhoto.bytes)}`
       : null;
 
-  const loadFailure = activeMonitorId ? wallpaperErrors[activeMonitorId] : undefined;
+  const loadFailure = ((): typeof wallpaperErrors[string] | undefined => {
+    try {
+      if (!activeMonitorId) return undefined;
+      const map: unknown = wallpaperErrors;
+      if (!map || typeof map !== 'object') return undefined;
+      return (map as Record<string, typeof wallpaperErrors[string] | undefined>)[activeMonitorId];
+    } catch { return undefined; }
+  })();
   const failedTitle = loadFailure
-    ? wallpapers.find((w) => w.wallpaperId === loadFailure.wallpaperId)?.title ?? 'Wallpaper'
+    ? ((): string => {
+        try {
+          const wid: unknown = loadFailure.wallpaperId;
+          const hit = Array.isArray(wallpapers) ? wallpapers.find((w) => { try { return !!w && w.wallpaperId === wid; } catch { return false; } }) : undefined;
+          return typeof hit?.title === 'string' && hit.title ? hit.title : 'Wallpaper';
+        } catch { return 'Wallpaper'; }
+      })()
     : '';
+  const loadFailureMessage = ((): string => {
+    try {
+      const m: unknown = loadFailure?.message;
+      return typeof m === 'string' && m ? m : 'Wallpaper failed to load';
+    } catch { return 'Wallpaper failed to load'; }
+  })();
   // Scoped per monitor (a set, not a single id): two displays' retries can
   // overlap after a mid-retry switch, and neither may clear or inherit the
   // other's "Trying…" mark.
@@ -223,14 +245,14 @@ export const TrayApp: React.FC = () => {
     applyMonitorSource(monitorId, source)
       // Dismiss only the error instance captured at retry start: a fresh error
       // landing during the retry must survive this settle.
-      .then(() => { if (useAppStore.getState().wallpaperErrors[monitorId] === failureAtStart) dismissWallpaperError(monitorId); })
+      .then(() => { try { if (useAppStore.getState().wallpaperErrors?.[monitorId] === failureAtStart) dismissWallpaperError(monitorId); } catch { /* hostile map: keep card */ } })
       .catch(async (error) => {
         // Like the Next path: the retry may have landed with only its
         // follow-up refresh failing. Re-read live state once; if the error
         // instance captured at retry start is gone (landed/cleared), the
         // retry worked — no error over a successful retry.
         try { await refreshLive(); } catch { /* fall through to the live check */ }
-        const landed = useAppStore.getState().wallpaperErrors[monitorId] === undefined;
+        const landed = ((): boolean => { try { return useAppStore.getState().wallpaperErrors?.[monitorId] === undefined; } catch { return false; } })();
         if (!landed && seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error));
       })
       .finally(() => setRetryingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; }));
@@ -502,7 +524,7 @@ export const TrayApp: React.FC = () => {
             </div>
           )}
           {loadFailure && activeMonitorId && (
-            <LoadErrorCard className="tray-load-error" title={failedTitle} message={loadFailure.message}
+            <LoadErrorCard className="tray-load-error" title={failedTitle} message={loadFailureMessage}
               monitorName={monitors.length > 1 ? activeMonitor?.name : undefined}
               retrying={retryingLoad}
               actionsDisabled={switching}

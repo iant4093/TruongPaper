@@ -201,11 +201,21 @@ fn stable_tail_segments(path: &str) -> Option<String> {
 
 /// Primary suffix input for a panel with a `UID` port segment: the stable
 /// adapter segment plus the `UID`, unconditionally
-/// (`5&1d5ab3f3:UID4352`). `UID` numbers are per-adapter, so identical
-/// panels on different adapters can share one; including the adapter
-/// segment in every such panel's primary hash (not only while a collision
-/// is currently present) keeps the id deterministic per adapter and
-/// stable when a same-`UID` sibling on another adapter is unplugged.
+/// (`5&1d5ab3f3:UID4352:<raw-tail hash>`). `UID` numbers are per-adapter,
+/// so identical panels on different adapters can share one; including the
+/// adapter segment in every such panel's primary hash (not only while a
+/// collision is currently present) keeps the id deterministic per adapter
+/// and stable when a same-`UID` sibling on another adapter is unplugged.
+/// The raw-tail hash (round-47, mirroring the no-adapter branch below) is
+/// appended in the adapter branch too: the adapter/`UID` decomposition
+/// drops the popped child enumerator before the `UID`
+/// ([`adapter_device_path_segment`]) and every non-`UID` segment after
+/// the first `UID`, so two panels differing only in dropped segments
+/// would otherwise collide in their primary id and be told apart only
+/// while both are connected. Hashing the whole raw tail separates them
+/// (at the same tradeoff the no-adapter branch already makes: an
+/// enumerator flip on driver reinstall renames the panel instead of
+/// silently sharing the sibling's id).
 /// When no adapter segment parses (the `UID` is the first/only tail
 /// subcomponent the adapter parser can see), the bare `UID` must not be
 /// used either: identical panels on different adapters would collide in
@@ -218,14 +228,18 @@ fn stable_tail_segments(path: &str) -> Option<String> {
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 fn uid_with_adapter_suffix(path: &str) -> Option<String> {
     let uid = stable_device_path_suffix(path)?;
+    // Raw instance tail for the target-ish discriminator below (shared by
+    // both branches): hashing it covers every segment the adapter/`UID`
+    // decomposition drops — the popped child enumerator and any
+    // non-`UID` segments after the first `UID`.
+    let raw_tail = device_path_instance_tail(path)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.trim().to_string());
     match adapter_device_path_segment(path) {
-        Some(adapter) if !adapter.is_empty() => Some(format!("{adapter}:{uid}")),
-        _ => {
-            let raw_tail = device_path_instance_tail(path)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| path.trim().to_string());
-            Some(format!("{uid}:{}", tail_hash(&raw_tail)))
+        Some(adapter) if !adapter.is_empty() => {
+            Some(format!("{adapter}:{uid}:{}", tail_hash(&raw_tail)))
         }
+        _ => Some(format!("{uid}:{}", tail_hash(&raw_tail))),
     }
 }
 
@@ -956,13 +970,36 @@ mod tests {
             r"\\?\DISPLAY#DEL41B8#5&1d5ab3f3&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
         let path_b =
             r"\\?\DISPLAY#DEL41B8#7&307b5912&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        // Adapter branch (round-47): adapter + `UID` + raw-tail hash, so
+        // segments the decomposition drops (the popped child enumerator
+        // and non-`UID` segments after the `UID`) also discriminate —
+        // exactly the raw-tail hash the no-adapter branch already carried.
         assert_eq!(
             uid_with_adapter_suffix(path_a).as_deref(),
-            Some("5&1d5ab3f3:UID4352")
+            Some(format!("5&1d5ab3f3:UID4352:{}", tail_hash("5&1d5ab3f3&0&UID4352")).as_str())
         );
         assert_ne!(
             uid_with_adapter_suffix(path_a),
             uid_with_adapter_suffix(path_b)
+        );
+        // Differing only in the popped child enumerator (`0` vs `1`, the
+        // segment `adapter_device_path_segment` drops): the raw-tail
+        // hash still separates the panels instead of colliding their
+        // primary ids.
+        assert_ne!(
+            uid_with_adapter_suffix(r"\\?\DISPLAY#DEL41B8#5&1d5ab3f3&0&UID4352#{}"),
+            uid_with_adapter_suffix(r"\\?\DISPLAY#DEL41B8#5&1d5ab3f3&1&UID4352#{}")
+        );
+        // Differing only in a non-`UID` segment after the `UID` (also
+        // dropped by the adapter/`UID` decomposition): separated too.
+        assert_ne!(
+            uid_with_adapter_suffix(r"\\?\DISPLAY#DEL41B8#5&1d5ab3f3&0&UID4352&AAAA#{}"),
+            uid_with_adapter_suffix(r"\\?\DISPLAY#DEL41B8#5&1d5ab3f3&0&UID4352&BBBB#{}")
+        );
+        assert_eq!(
+            uid_with_adapter_suffix(path_a),
+            uid_with_adapter_suffix(path_a),
+            "identical raw tails hash identically (deterministic)"
         );
         let id_of = |p: &str| {
             panel_stable_id(

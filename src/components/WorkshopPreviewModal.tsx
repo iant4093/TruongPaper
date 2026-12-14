@@ -26,6 +26,19 @@ const clampDownloadPercent = (value: unknown): number => {
   return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : 0;
 };
 
+/** Guarded field read: a throwing getter yields the fallback. */
+const safeReadField = <T,>(read: () => T, fallback: T): T => {
+  try { return read(); } catch { return fallback; }
+};
+
+/** Plain-record guard for store collections read during render: a null /
+ *  non-object / array shape reads as an empty record instead of throwing
+ *  through an index read. */
+const safeRecordOf = (value: unknown): Record<string, unknown> => {
+  try { return !!value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
+  catch { return {}; }
+};
+
 /** Guarded error text: the store's errorMessage reads `.message` /
  *  String(err) unguarded, so a hostile error value (throwing getter or
  *  toString) must be contained here before it can escape a catch. */
@@ -450,7 +463,18 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   const closeWorkshopPreview = useAppStore((s) => s.closeWorkshopPreview);
   const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
   const selectWallpaper = useAppStore((s) => s.selectWallpaper);
-  const guestStatus = useAppStore((s) => (preview ? s.guestAvailability[preview.workshopId] : undefined));
+  // Collection-guarded selector: a null/non-object guestAvailability map
+  // (or a throwing entry read) reads as no status, never a selector throw.
+  const guestStatus = useAppStore((s) => {
+    try {
+      if (!preview) return undefined;
+      const workshopId: unknown = preview.workshopId;
+      if (typeof workshopId !== 'string' || !workshopId) return undefined;
+      const availability: unknown = s.guestAvailability;
+      if (!availability || typeof availability !== 'object') return undefined;
+      return (availability as Record<string, unknown>)[workshopId] as GuestAvailability | undefined;
+    } catch { return undefined; }
+  });
 
   const download = useAppStore((s) => s.downloadWorkshopItem);
   // Re-wrap a replaced download action so external starts stay tracked
@@ -475,7 +499,12 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // must also show here, and vice versa (requestCancel marks both).
   const sharedCancelling = useCancellingDownloads();
   const cancelling = preview ? cancellingById.has(preview.workshopId) || sharedCancelling.has(preview.workshopId) : false;
-  const downloadError = preview ? downloadErrorsById.get(preview.workshopId) ?? null : null;
+  const downloadError = (() => {
+    try {
+      const raw: unknown = preview ? downloadErrorsById.get(preview.workshopId) : undefined;
+      return typeof raw === 'string' && raw ? raw : null;
+    } catch { return null; }
+  })();
   const applyingById = useApplyingById();
   const applying = preview ? applyingById.has(preview.workshopId) : false;
   const cancelHadFocusRef = useRef(false);
@@ -679,7 +708,29 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // Disabled while probing in all cases: with no cached status the answer is
   // unknown until the first probe settles, so GG must not be offered yet.
   const guestUnavailable = displayedGuestStatus === 'unavailable' || guestRefreshing;
-  const progressState = preview ? downloadsById[preview.workshopId]?.state : undefined;
+  // Collection-guarded progress snapshots: downloadsById reads through a
+  // plain-record guard, the entry/state/error are each snapshotted ONCE
+  // safely — a null/non-object map, a non-object entry, or a throwing
+  // getter reads as no progress instead of throwing the render. Every
+  // later reader (effects, error derivation, JSX) uses these snapshots.
+  const safeDownloadsById = safeRecordOf(downloadsById);
+  const guardedPreviewId = (() => {
+    const raw: unknown = safeReadField(() => preview?.workshopId, undefined);
+    return typeof raw === 'string' && raw ? raw : null;
+  })();
+  const progress = (() => {
+    if (!guardedPreviewId) return undefined;
+    const entry: unknown = safeReadField(() => safeDownloadsById[guardedPreviewId], undefined);
+    return entry && typeof entry === 'object' ? entry as { state?: unknown; error?: unknown; progressPercent?: unknown; source?: unknown } : undefined;
+  })();
+  const progressState = (() => {
+    const raw: unknown = safeReadField(() => progress?.state, undefined);
+    return typeof raw === 'string' ? raw : undefined;
+  })();
+  const progressError = (() => {
+    const raw: unknown = safeReadField(() => progress?.error, undefined);
+    return typeof raw === 'string' && raw ? raw : null;
+  })();
   // Effective starting state: this modal's in-flight start for the previewed id
   // (survives close/reopen), or any active store download for it. Rendering
   // derives it fresh on every downloadsById change instead of trusting the
@@ -705,7 +756,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // a fallback after those records; Steam (the store's retry default)
   // is last.
   const entrySource: WorkshopDownloadSource | null = (() => {
-    const raw = (downloadsById[preview?.workshopId ?? ''] as unknown as { source?: unknown } | undefined)?.source;
+    const raw: unknown = safeReadField(() => progress?.source, undefined);
     return raw === 'ggnetwork' || raw === 'steam' ? raw : null;
   })();
   const externalAttemptSource: WorkshopDownloadSource =
@@ -912,7 +963,6 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
       successor?.focus();
     });
   }
-  const progress = preview ? downloadsById[preview.workshopId] : undefined;
   // Downloading→finished: the focused Cancel button unmounts (or its
   // Cancelling… disable already dropped focus), stranding focus on <body>.
   // Hand it to the modal successor when the transition lands.
@@ -1001,10 +1051,27 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // entries at start; a Library-started retry's zombie is suppressed here
   // until its own settle writes a fresh error).
   const error = startingForPreview ? null
-    : progress?.state === 'downloading' || progress?.state === 'completed' ? null
-      : (progress?.state === 'error' && progress.error ? progress.error : downloadError);
-  const installed = preview ? wallpapers.find((w) => w.workshopId === preview.workshopId) : undefined;
-  const monitorId = selectedMonitorId ?? monitors[0]?.monitorId;
+    : progressState === 'downloading' || progressState === 'completed' ? null
+      : (progressState === 'error' && progressError ? progressError : downloadError);
+  // Collection-guarded installs/monitors: a non-array wallpapers list or
+  // null/foreign entries (throwing workshopId getters) read as "not
+  // installed" per entry; a non-array monitors list reads as no display
+  // instead of throwing the render. Ids are string-checked snapshots.
+  const installed = (() => {
+    try {
+      if (!guardedPreviewId || !Array.isArray(wallpapers)) return undefined;
+      return wallpapers.find((w) => safeReadField(() => (w as { workshopId?: unknown } | null)?.workshopId, undefined) === guardedPreviewId);
+    } catch { return undefined; }
+  })();
+  const monitorId = (() => {
+    const selectedRaw: unknown = selectedMonitorId;
+    if (typeof selectedRaw === 'string' && selectedRaw) return selectedRaw;
+    try {
+      const first: unknown = Array.isArray(monitors) ? monitors[0] : undefined;
+      const firstId: unknown = safeReadField(() => (first as { monitorId?: unknown } | null)?.monitorId, undefined);
+      return typeof firstId === 'string' && firstId ? firstId : undefined;
+    } catch { return undefined; }
+  })();
   // Installed landing after a downloading→finished handoff: the Download
   // actions the handoff focused unmount as Apply Now swaps in, dropping
   // focus to <body> — and progressState does not change again for the
@@ -1022,8 +1089,34 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     applyBtn?.focus();
   }, [installed, preview?.workshopId]);
 
-  const previewPercent = progress ? clampDownloadPercent(progress.progressPercent) : 0;
-  const previewTotalBytes = preview && Number.isFinite(preview.fileSizeBytes) && preview.fileSizeBytes > 0 ? preview.fileSizeBytes : 0;
+  const previewPercent = progress ? clampDownloadPercent(safeReadField(() => progress.progressPercent, undefined)) : 0;
+  // Preview field snapshots (each read ONCE, safely): a non-string
+  // workshopId/title reads as '' (never a throwing/non-string React
+  // child), a non-finite file size as 0, and timeUpdated must be a finite
+  // in-range number whose Date is valid — anything else (NaN, Infinity,
+  // a string/object, out-of-Date-range) renders no "Updated" label
+  // instead of "Invalid Date".
+  const previewWorkshopId = guardedPreviewId ?? '';
+  const previewTitle = (() => {
+    const raw: unknown = safeReadField(() => preview?.title, undefined);
+    return typeof raw === 'string' ? raw : '';
+  })();
+  const previewFileSizeBytes = (() => {
+    const raw: unknown = safeReadField(() => preview?.fileSizeBytes, undefined);
+    return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0;
+  })();
+  const updatedLabel = (() => {
+    try {
+      const raw: unknown = safeReadField(() => preview?.timeUpdated, undefined);
+      if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return '';
+      const ms = raw * 1000;
+      if (!Number.isFinite(ms)) return '';
+      const date = new Date(ms);
+      if (!Number.isFinite(date.getTime())) return '';
+      return ` • Updated ${date.toLocaleDateString()}`;
+    } catch { return ''; }
+  })();
+  const previewTotalBytes = previewFileSizeBytes;
   const downloadedBytes = preview && progress
     ? Math.min(previewTotalBytes, Math.max(0, (previewTotalBytes * previewPercent) / 100))
     : 0;
@@ -1089,17 +1182,17 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
               <div style={{ display: 'flex', gap: 6 }}>
                 <Badge>{previewType}</Badge>
-                <Badge tone="muted">#{preview.workshopId}</Badge>
+                <Badge tone="muted">#{previewWorkshopId}</Badge>
               </div>
               <button type="button" className="button" aria-label="Close preview" style={{ padding: '6px 10px' }} onClick={closeWorkshopPreview}>
                 <X size={14} />
               </button>
             </div>
-            <Thumb src={safeWorkshopPreviewUrl(preview.previewUrl)} alt={preview.title} height={200} />
-            <h3 style={{ margin: '14px 0 4px', fontSize: 17 }}>{preview.title}</h3>
+            <Thumb src={safeWorkshopPreviewUrl(safeReadField(() => preview.previewUrl, undefined))} alt={previewTitle} height={200} />
+            <h3 style={{ margin: '14px 0 4px', fontSize: 17 }}>{previewTitle}</h3>
             <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-              {formatBytes(preview.fileSizeBytes)}
-              {preview.timeUpdated ? ` • Updated ${new Date(preview.timeUpdated * 1000).toLocaleDateString()}` : ''}
+              {formatBytes(previewFileSizeBytes)}
+              {updatedLabel}
             </div>
             {previewDescription && (
               <p tabIndex={descriptionEmpty ? undefined : 0} title={descriptionEmpty ? undefined : strippedDescription}
@@ -1109,7 +1202,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
             )}
 
             <div style={{ marginTop: 16 }}>
-              {!installed && progress?.state !== 'downloading' && (
+              {!installed && progressState !== 'downloading' && (
                 <div className="workshop-download-actions">
                   {previewType !== 'Application' && (
                     <button className="button button-primary" disabled={!!startingForPreview || guestUnavailable} onClick={(event) => void startDownload('ggnetwork', event.currentTarget)}>
@@ -1117,7 +1210,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
                     </button>
                   )}
                   <button className="button" disabled={!!startingForPreview} onClick={(event) => void startDownload('steam', event.currentTarget)}>
-                    {startingForPreview === 'steam' ? 'Starting download…' : progress?.state === 'error' && startingForPreview !== 'ggnetwork' ? 'Retry with Steam' : 'Download with Steam'}
+                    {startingForPreview === 'steam' ? 'Starting download…' : progressState === 'error' && startingForPreview !== 'ggnetwork' ? 'Retry with Steam' : 'Download with Steam'}
                   </button>
                   {startingForPreview && (
                     <button type="button" className="button" disabled={cancelling}
@@ -1129,17 +1222,17 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
                   )}
                 </div>
               )}
-              {!installed && progress?.state !== 'downloading' && previewType !== 'Application' && (
+              {!installed && progressState !== 'downloading' && previewType !== 'Application' && (
                 <p style={{ fontSize: 11, color: 'var(--text-muted)', margin: '10px 0 0' }}>
                   GGNetwork is a third-party mirror, not run by Steam or TruongPaper. Downloading with Steam needs your own Steam account.
                 </p>
               )}
               {!installed && error && <p role="alert" className="workshop-error">{error}</p>}
-              {!installed && progress?.state === 'downloading' && (
+              {!installed && progressState === 'downloading' && (
                 <>
                   <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 6 }}>
                     Downloading chunks... {Math.round(previewPercent)}% ({formatBytes(downloadedBytes)} /{' '}
-                    {formatBytes(preview.fileSizeBytes)})
+                    {formatBytes(previewFileSizeBytes)})
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 6 }}>
                     <button type="button" ref={downloadCancelBtnRef} className="button" disabled={cancelling}
@@ -1147,7 +1240,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
                       onBlur={(event) => { if (event.relatedTarget instanceof Node) cancelHadFocusRef.current = false; }}
                       onClick={(event) => requestCancel(event.currentTarget)}>{cancelling ? 'Cancelling…' : 'Cancel download'}</button>
                   </div>
-                  <div role="progressbar" aria-label={`Downloading ${preview.title}`} aria-valuemin={0} aria-valuemax={100}
+                  <div role="progressbar" aria-label={`Downloading ${previewTitle}`} aria-valuemin={0} aria-valuemax={100}
                     aria-valuenow={Math.round(previewPercent)}
                     style={{ height: 6, borderRadius: 999, background: 'rgba(255,255,255,0.12)' }}>
                     <div

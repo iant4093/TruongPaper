@@ -31,9 +31,15 @@ pub struct DiscoveredWorkshopWallpaper {
 pub fn find_default_steam_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
 
+    // Round-47 slice-85: share account_store's home resolution
+    // instead of `env::var("HOME")`: var_os keeps a non-UTF8 HOME's
+    // bytes, an empty HOME falls through to the passwd (euid
+    // getpwuid_r union on macOS, then /etc/passwd, then conventional
+    // /Users/<USER>) candidates, and a relative HOME fails closed
+    // with no candidates (a CWD-relative Steam root is never adopted).
     #[cfg(target_os = "macos")]
-    if let Ok(home) = std::env::var("HOME") {
-        let mac_steam = PathBuf::from(home).join("Library/Application Support/Steam");
+    for home in crate::account_store::home_dir_candidates() {
+        let mac_steam = home.join("Library/Application Support/Steam");
         if mac_steam.is_dir() {
             roots.push(mac_steam);
         }
@@ -53,8 +59,16 @@ pub fn find_default_steam_roots() -> Vec<PathBuf> {
             }
         }
         for env_key in ["PROGRAMFILES(X86)", "PROGRAMFILES"] {
-            if let Ok(base) = std::env::var(env_key) {
-                roots.push(PathBuf::from(base).join("Steam"));
+            // Round-47 slice-85: filtering parity with
+            // account_store's env roots — var_os (non-UTF8-safe),
+            // non-empty, and absolute only (an empty/relative base
+            // would otherwise yield a CWD-relative `Steam` root).
+            if let Some(base) = std::env::var_os(env_key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+            {
+                roots.push(base.join("Steam"));
             }
         }
         for drive in ['C', 'D', 'E', 'F'] {

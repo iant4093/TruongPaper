@@ -6,7 +6,7 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { installBrowserPreviewMocksIfNeeded } from '../src/dev/mockTauri';
 import { invoke } from '@tauri-apps/api/core';
 import { App } from '../src/App';
-import { DownloadCard } from '../src/components/WallpaperCard';
+import { DownloadCard, isDownloadRetrying } from '../src/components/WallpaperCard';
 import { useAppStore } from '../src/store/useAppStore';
 import { useFeedback } from '../src/store/feedback';
 
@@ -491,6 +491,46 @@ describe('Library downloads', () => {
     expect(screen.getByText('Aurora Peaks')).toBeTruthy();
     expect(useAppStore.getState().downloadsById['123']).toMatchObject({ state: 'error', error: 'Disk full' });
     expect(within(card).getByRole('button', { name: 'Retry download: Aurora Peaks' })).toBeTruthy();
+  });
+
+  it('round-47 #96: SAME-TICK dismiss-during-retry (App) — Retry click then Dismiss click in one task: dismiss wins (card+entry gone), the late retry REJECTION toasts nothing over the dismissal, retrying mark cleared, no resurrection', async () => {
+    await openApp();
+    let rejectRetry!: (error: Error) => void;
+    const retryGate = new Promise<void>((_resolve, reject) => { rejectRetry = reject; });
+    const retryStub = vi.fn(async () => { await retryGate; });
+    useAppStore.setState({
+      downloadWorkshopItem: retryStub as never,
+      downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 5, state: 'error', error: 'Disk full' } },
+    });
+    useFeedback.setState({ toasts: [] });
+    const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
+    const retryBtn = within(card).getByRole('button', { name: 'Retry download: Aurora Peaks' });
+    const dismissBtn = within(card).getByRole('button', { name: 'Dismiss download: Aurora Peaks' });
+    // SAME TICK: both clicks dispatched synchronously in ONE task (raw
+    // dispatchEvent, no act flush between) — the dismiss lands while the
+    // retry flight is still pending, before the re-render that would
+    // disable Dismiss under 'Retrying…'.
+    act(() => {
+      retryBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      dismissBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+    });
+    await vi.waitFor(() => expect(retryStub).toHaveBeenCalledTimes(1));
+    await act(async () => {});
+    // Dismiss handled the flight: entry + card are gone immediately.
+    expect(useAppStore.getState().downloadsById['123']).toBeUndefined();
+    expect(screen.queryByText('Aurora Peaks')).toBeNull();
+    // The pending retry now REJECTS: its settle must stay silent (the
+    // dismiss already handled this flight generation — no 'Download
+    // failed' toast over the dismissal), clear the retrying mark, and
+    // resurrect nothing.
+    rejectRetry(new Error('retry exploded47'));
+    await act(async () => {});
+    await act(async () => {});
+    expect(useFeedback.getState().toasts.some((t) => t.message.includes('retry exploded47'))).toBe(false);
+    expect(useFeedback.getState().toasts.some((t) => t.tone === 'error')).toBe(false);
+    expect(isDownloadRetrying('123')).toBe(false);
+    expect(useAppStore.getState().downloadsById['123']).toBeUndefined();
+    expect(screen.queryByText('Aurora Peaks')).toBeNull();
   });
 
   it('a REJECTED cancel settle does NOT steal focus when the user tabbed away mid-flight', async () => {

@@ -1246,6 +1246,21 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       if (target instanceof Node && listRef.current?.contains(target)) return;
       const currentMenu = menuRef.current;
       if (!currentMenu) return;
+      if (isActivation) {
+        // Space/Enter preventDefault ONLY when a highlighted item exists
+        // (highlight>=0 with a live item) or the target is not an
+        // editable field: with no highlight over an editable opener,
+        // the press belongs to the field (typing a space, submitting /
+        // newlining) and must pass through untouched instead of being
+        // swallowed by a menu that would not act on it anyway.
+        let targetIsEditable = false;
+        try {
+          targetIsEditable = editableTarget(target) !== null
+            || (target instanceof HTMLElement && target.isContentEditable);
+        } catch { targetIsEditable = false; }
+        const highlightedItem = highlightRef.current >= 0 ? currentMenu.items[highlightRef.current] : undefined;
+        if (!highlightedItem && targetIsEditable) return;
+      }
       event.preventDefault();
       event.stopPropagation();
       if (isActivation) {

@@ -54,6 +54,12 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   class Media extends EventTarget {
     paused = true;
     ended = false;
+    // Round-47 #93: the fake's native play() records the element's
+    // currentTime AT CALL TIME (before any state flip), so a leg can
+    // assert SEEK-ORDER — the ended-restart thaw must seek to 0 BEFORE
+    // play() reaches the native, not merely end at currentTime 0 after.
+    currentTime = 0;
+    playCurrentTimes: number[] = [];
     // Real Element.isConnected (round-21 #98): the in-document fixtures
     // start connected; detached/pool legs flip it to false to simulate
     // SPA removal / never-connected pool voices. Without the field the
@@ -504,6 +510,9 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     // and failPlay paths still return promises like the real API.
     failPlaySync = false;
     play(): Promise<void> {
+      // Round-47 #93: record currentTime at native-play entry (guarded:
+      // a throwing currentTime getter rig must not break the fake play).
+      try { this.playCurrentTimes.push(this.currentTime); } catch { this.playCurrentTimes.push(Number.NaN); }
       if (this.failPlaySync) { this.paused = true; throw new Error('NotAllowedError: play() threw synchronously'); }
       if (this.failPlay) { this.paused = true; return Promise.reject(new Error('NotAllowedError: play() was rejected')); }
       this.paused = false;
@@ -10433,6 +10442,9 @@ it('round-46 #93: ended-deferred-restart POSITIVE — play() while ended records
     expect(ct(el).currentTime).toBe(0);
     expect(el.paused).toBe(false);
     expect(playing.paused).toBe(false); // control replayed
+    // Round-47 #93 seek-order: the native play() saw currentTime 0 (the
+    // seek landed BEFORE the play call, recorded by the fake at entry).
+    expect(el.playCurrentTimes).toEqual([0]);
   }
   // Phase B — detach/reattach while paused must KEEP the restart flag:
   // removal parks the intent, reinsertion while still paused rejoins the
@@ -10676,6 +10688,164 @@ it('round-46 #93: source-reset multi-record continuation — hostile removedNode
     expect(() => p.mutationObservers[0].cb([hostile, good] as never)).not.toThrow();
     win.__truongpaper_set_paused(false);
     expect(idle.paused).toBe(true); // append reset leg discarded, hostile target notwithstanding
+    expect(playing.paused).toBe(false);
+  }
+});
+
+it('round-47 #93: UNPAUSED reattach ended-restart — restart intent parked while detached, thaw passes detached, reinsertion while unpaused seeks 0 THEN plays (fake records seek order); no-flag twin stays spent', async () => {
+  const p = page();
+  const { win, playing } = p;
+  const observer = p.mutationObservers[0];
+  // Phase A — ended-deferred restart intent, detached through the thaw,
+  // reattached while UNPAUSED: the reattach itself performs the restart
+  // (seek-to-0 first, then native play) and consumes the flag.
+  {
+    const el = new p.Media();
+    el.tagName = 'VIDEO';
+    el.ended = true;
+    el.currentTime = 77;
+    win.__truongpaper_set_paused(true);
+    await playing.play();
+    await el.play(); // ended-deferred restart intent
+    el.isConnected = false;
+    observer.cb([{ target: p.root, addedNodes: [], removedNodes: [el] }] as never); // park detached-resume
+    win.__truongpaper_set_paused(false); // thaw passes while detached: nothing plays off-DOM
+    expect(el.paused).toBe(true);
+    expect(el.currentTime).toBe(77);
+    expect(el.playCurrentTimes).toEqual([]); // native play never reached yet
+    el.isConnected = true;
+    observer.cb([{ target: p.root, addedNodes: [el], removedNodes: [] }] as never); // reattach UNPAUSED
+    expect(el.currentTime).toBe(0); // restarted on reattach…
+    expect(el.paused).toBe(false);
+    expect(el.playCurrentTimes).toEqual([0]); // …with the seek BEFORE the native play
+    expect(playing.paused).toBe(false);
+  }
+  // Phase B — no-URL twin: deferred play recorded while NOT ended (no
+  // restart flag), element ends while detached, reattach while unpaused
+  // must stay spent: no seek, no native play.
+  {
+    const el = new p.Media();
+    el.tagName = 'VIDEO';
+    el.ended = false;
+    el.currentTime = 66;
+    win.__truongpaper_set_paused(true);
+    await playing.play();
+    await el.play(); // deferred intent WITHOUT the restart flag
+    el.ended = true;
+    el.isConnected = false;
+    observer.cb([{ target: p.root, addedNodes: [], removedNodes: [el] }] as never);
+    win.__truongpaper_set_paused(false);
+    el.isConnected = true;
+    observer.cb([{ target: p.root, addedNodes: [el], removedNodes: [] }] as never);
+    expect(el.currentTime).toBe(66); // no restart seek
+    expect(el.paused).toBe(true); // spent ended media stays paused
+    expect(el.playCurrentTimes).toEqual([]); // native play never called
+    expect(playing.paused).toBe(false);
+  }
+});
+
+it('round-47 #93: wrapped play() throwing `ended` getter with a NATIVELY PLAYING element (paused=false) — pauseMedia still runs (unknown = not-ended, mirroring the restart read), no escape, thaw replays without seek; heal-to-ended twin skips', async () => {
+  const p = page();
+  const { win, playing } = p;
+  const armThrowingEnded = (el: InstanceType<typeof p.Media>) => {
+    Object.defineProperty(el, 'ended', {
+      configurable: true,
+      enumerable: true,
+      get() { throw new Error('ended getter exploded47'); },
+    });
+  };
+  // Phase A — heal to NOT ended before thaw: the already-playing element
+  // is paused by the wrapped play (pauseMedia leg), intent replayed at
+  // thaw with NO seek (throwing read minted no restart flag).
+  {
+    const el = new p.Media();
+    el.tagName = 'VIDEO';
+    el.paused = false; // natively playing (autoplay), host about to pause
+    el.currentTime = 44;
+    armThrowingEnded(el);
+    expect(() => el.ended).toThrow(/exploded47/); // precondition
+    win.__truongpaper_set_paused(true);
+    await playing.play();
+    await expect(el.play()).resolves.toBeUndefined(); // no escape into the page
+    expect(el.paused).toBe(true); // pauseMedia ran despite the throwing read
+    expect(el.playCurrentTimes).toEqual([]); // wrapped-suppressed: native play not called
+    delete (el as unknown as Record<string, unknown>).ended;
+    el.ended = false;
+    win.__truongpaper_set_paused(false);
+    expect(el.paused).toBe(false); // replayed at thaw
+    expect(el.currentTime).toBe(44); // NO restart seek
+    expect(el.playCurrentTimes).toEqual([44]); // native play at the pre-thaw position
+    expect(playing.paused).toBe(false);
+  }
+  // Phase B — heal to ENDED before thaw: no restart flag was minted by
+  // the throwing read, so the thaw skips the ended element entirely.
+  {
+    const el = new p.Media();
+    el.tagName = 'VIDEO';
+    el.paused = false;
+    el.currentTime = 33;
+    armThrowingEnded(el);
+    win.__truongpaper_set_paused(true);
+    await playing.play();
+    await expect(el.play()).resolves.toBeUndefined();
+    expect(el.paused).toBe(true);
+    delete (el as unknown as Record<string, unknown>).ended;
+    el.ended = true;
+    win.__truongpaper_set_paused(false);
+    expect(el.paused).toBe(true); // skipped as spent ended media
+    expect(el.currentTime).toBe(33); // no restart seek
+    expect(el.playCurrentTimes).toEqual([]);
+    expect(playing.paused).toBe(false);
+  }
+});
+
+it('round-47 #93: prune-DRAIN hostile-record leg — queuedRecords [hostile, good] drained via takeRecords (NOT the observer callback): the good record’s source-reset leg still discards, drain baseline still notes', async () => {
+  const p = page();
+  const { win, idle, playing } = p;
+  // Phase A — hostile addedNodes getter FIRST in the queued batch.
+  {
+    win.__truongpaper_set_paused(true);
+    await idle.play(); // deferred while paused
+    await playing.play(); // control
+    expect(idle.paused).toBe(true);
+    const sourceNode = new p.FakeSourceElement();
+    const hostile: { target: typeof idle; removedNodes: unknown[] } = { target: idle, removedNodes: [] };
+    Object.defineProperty(hostile, 'addedNodes', {
+      configurable: true,
+      enumerable: true,
+      get() { throw new Error('drain addedNodes exploded47'); },
+    });
+    const good = { target: idle, addedNodes: [sourceNode], removedNodes: [] };
+    const takeBefore = p.mutationObservers[0].takeRecords.mock.calls.length;
+    p.mutationObservers[0].queuedRecords.push(hostile as never, good as never);
+    // Trigger the PRUNE (via an empty callback): queuedRecords are taken
+    // and drained through drainRecords — the observer cb never sees them.
+    expect(() => p.mutationObservers[0].cb([])).not.toThrow();
+    expect(p.mutationObservers[0].takeRecords.mock.calls.length).toBeGreaterThan(takeBefore);
+    expect(p.mutationObservers[0].queuedRecords).toHaveLength(0); // drained, not discarded
+    win.__truongpaper_set_paused(false);
+    expect(idle.paused).toBe(true); // good record's reset leg discarded despite hostile first
+    expect(playing.paused).toBe(false);
+  }
+  // Phase B — hostile TARGET getter first, good APPEND-reset record second.
+  {
+    win.__truongpaper_set_paused(true);
+    await idle.play();
+    await playing.play();
+    const source = new p.FakeSourceElement();
+    source.parentNode = idle;
+    const hostile: { addedNodes: unknown[]; removedNodes: unknown[] } = { addedNodes: [], removedNodes: [] };
+    Object.defineProperty(hostile, 'target', {
+      configurable: true,
+      enumerable: true,
+      get() { throw new Error('drain target exploded47'); },
+    });
+    const good = { target: idle, addedNodes: [source], removedNodes: [] };
+    p.mutationObservers[0].queuedRecords.push(hostile as never, good as never);
+    expect(() => p.mutationObservers[0].cb([])).not.toThrow();
+    expect(p.mutationObservers[0].queuedRecords).toHaveLength(0);
+    win.__truongpaper_set_paused(false);
+    expect(idle.paused).toBe(true); // drain append leg discarded, hostile target notwithstanding
     expect(playing.paused).toBe(false);
   }
 });

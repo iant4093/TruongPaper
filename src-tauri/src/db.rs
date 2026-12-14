@@ -534,29 +534,39 @@ fn wallpaper_ids_equivalent(a: &str, b: &str) -> bool {
             .is_some_and(|canonical| Some(canonical) == canonical_workshop_wallpaper_id(b))
 }
 
-/// Winner rank of a stored spelling `id` against the trimmed/canonical
-/// target `trimmed`, shared by [`sorted_wallpaper_ids_equivalent`] (the
+/// Winner rank of a stored spelling `id` against the CANONICAL target
+/// key `canonical` (see [`wallpaper_id_canonical_key`]), shared by
+/// [`sorted_wallpaper_ids_equivalent`] (the
 /// `resolve_stored_wallpaper_id` ordering) and `list_wallpapers`' winner
-/// pick so both choose the same row: exact spelling first, then
-/// trim-equal, then canonical-only (zero-padded) matches — the
-/// trim-equal rank deliberately precedes the canonical-only rank —
-/// each by length then lexicographically.
-fn wallpaper_id_winner_rank(id: &str, trimmed: &str) -> (usize, usize, usize, String) {
+/// pick so both choose the same row: the canonical spelling itself
+/// (`workshop:1`) first — the workshop numeric canonical rank is
+/// PRIMARY, ahead of a trim-equal exact spelling (`" workshop:1 "`)
+/// and ahead of a canonical-only zero-padded match (`workshop:001`) —
+/// then trim-equal, then canonical-only, each by length then
+/// lexicographically. For non-workshop ids the canonical key is the
+/// trimmed spelling, so this reduces to exact/trim-equal ordering.
+/// (Ranking against the merely-trimmed input instead let a
+/// zero-padded input's exact row (`workshop:001`) win resolve while
+/// the listing picked the canonical row.)
+fn wallpaper_id_winner_rank(id: &str, canonical: &str) -> (usize, usize, usize, String) {
     (
-        usize::from(id != trimmed),
-        usize::from(id.trim() != trimmed),
+        usize::from(id != canonical),
+        usize::from(id.trim() != canonical),
         id.len(),
         id.to_string(),
     )
 }
 
-/// `ids` filtered to those equivalent to `trimmed` (already trimmed),
-/// exact spelling first, then trim-equivalent, then canonical-only
-/// (zero-padded) matches, each by length then lexicographically.
+/// `ids` filtered to those equivalent to `trimmed`, ordered by
+/// [`wallpaper_id_winner_rank`] against the canonical key of
+/// `trimmed` (canonical spelling first, then trim-equal, then
+/// canonical-only zero-padded matches), each by length then
+/// lexicographically — the same winner `list_wallpapers` picks.
 fn sorted_wallpaper_ids_equivalent(mut ids: Vec<String>, trimmed: &str) -> Vec<String> {
+    let canonical = wallpaper_id_canonical_key(trimmed);
     ids.retain(|id| wallpaper_ids_equivalent(id, trimmed));
     ids.sort_by(|a, b| {
-        wallpaper_id_winner_rank(a, trimmed).cmp(&wallpaper_id_winner_rank(b, trimmed))
+        wallpaper_id_winner_rank(a, &canonical).cmp(&wallpaper_id_winner_rank(b, &canonical))
     });
     ids.dedup();
     ids
@@ -605,7 +615,8 @@ pub fn list_wallpapers(conn: &Connection) -> DbResult<Vec<WallpaperRow>> {
             Some(&incumbent_idx) => {
                 // Same winner ordering as the resolve path
                 // (`wallpaper_id_winner_rank`, keyed on the canonical
-                // target): exact, then trim-equal, then canonical-only.
+                // target): canonical spelling primary, then
+                // trim-equal, then canonical-only.
                 wallpaper_id_winner_rank(&row.wallpaper_id, &key)
                     < wallpaper_id_winner_rank(&rows[incumbent_idx].wallpaper_id, &key)
             }
@@ -635,18 +646,22 @@ pub fn list_wallpapers(conn: &Connection) -> DbResult<Vec<WallpaperRow>> {
     Ok(winners)
 }
 
-/// The stored `wallpaper_id` spelling `wallpaper_id` resolves to
-/// (trimmed input, trim-equivalent stored row), exact spelling first —
-/// the wallpaper counterpart of [`resolve_stored_playlist_id`]: legacy
-/// rows stored under a padded spelling stayed invisible to exact-PK
-/// lookups even though callers hand back trimmed ids. The miss scan
-/// also matches canonical numeric workshop twins (zero-padded rows,
+/// The stored `wallpaper_id` spelling `wallpaper_id` resolves to —
+/// the winner by canonical-key rank (see
+/// [`wallpaper_id_winner_rank`]: canonical numeric workshop spelling
+/// primary over trim-equal exact), so resolve and `list_wallpapers`
+/// always pick the same row for one wallpaper. (The wallpaper
+/// counterpart of [`resolve_stored_playlist_id`].) The miss scan also
+/// matches canonical numeric workshop twins (zero-padded rows,
 /// `workshop:001` for `workshop:1` — only when both canonicalize
 /// equal, see [`canonical_workshop_wallpaper_id`]), so padded and
 /// zero-padded legacy rows converge on one winner row instead of
-/// splitting reads/writes across spellings. The exact-trimmed probe is
-/// the fast path; the scan (below) only runs on a miss, so hot lookups
-/// against canonical rows stay single-query.
+/// splitting reads/writes across spellings. The exact-trimmed probe
+/// is the fast path only when the trimmed input IS its canonical key
+/// (an exact hit is then the unbeatable rank winner, so hot lookups
+/// against canonical rows stay single-query); a zero-padded input
+/// falls through to the scan so the canonical row wins over the
+/// input's own exact zero-padded twin.
 pub(crate) fn resolve_stored_wallpaper_id(
     conn: &Connection,
     wallpaper_id: &str,
@@ -660,7 +675,11 @@ pub(crate) fn resolve_stored_wallpaper_id(
         )
         .optional()
         .map_err(e)?;
-    if exact.is_some() {
+    // Fast path only for a canonical input: an exact hit on a
+    // zero-padded input (`workshop:001`) must NOT win over the
+    // canonical row (`workshop:1`) or a trim-equal canonical twin —
+    // fall through to the rank-ordered scan (see the doc above).
+    if exact.is_some() && trimmed == wallpaper_id_canonical_key(trimmed) {
         return Ok(exact);
     }
     let mut stmt = conn

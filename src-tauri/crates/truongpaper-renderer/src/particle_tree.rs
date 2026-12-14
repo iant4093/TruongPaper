@@ -319,6 +319,7 @@ impl ParticleSystemInstance {
         anchor: Vec3,
         burst: bool,
         cursor: Vec3,
+        transition_budget: &mut usize,
     ) -> ParticleSystemInstance {
         let mut inst = ParticleSystemInstance::new_unwarmed(Arc::clone(file));
         // `new_unwarmed` already draws a distinct seed (shared with
@@ -347,8 +348,11 @@ impl ParticleSystemInstance {
             // own starttime on top of the outer one.
         } else {
             // Prewarm at the live cursor (layer space; the child converts
-            // by its own anchor in `step_self`), not at `ZERO`.
-            inst.prewarm_with_cursor(cursor);
+            // by its own anchor in `step_self`), not at `ZERO`, charging
+            // the caller's shared transition budget: a fresh budget per
+            // child/chunk/nesting level let a mid-step creation spend
+            // the per-step periodic-transition cap repeatedly.
+            inst.prewarm_with_budget(cursor, transition_budget);
         }
         inst
     }
@@ -422,6 +426,7 @@ impl ParticleSystemInstance {
                                 sat_add(self.anchor, spec.origin),
                                 false,
                                 cursor,
+                                transition_budget,
                             );
                             g.instances.push(ChildInstance {
                                 parent_id: 0,
@@ -504,7 +509,8 @@ impl ParticleSystemInstance {
                             break;
                         };
                         let pos = sat_add(self.abs_position(p), spec.origin);
-                        let inst = self.make_child(&spec, &file, pos, false, cursor);
+                        let inst =
+                            self.make_child(&spec, &file, pos, false, cursor, transition_budget);
                         g.instances.push(ChildInstance {
                             parent_id: p.id,
                             inst,
@@ -542,8 +548,14 @@ impl ParticleSystemInstance {
                         let Some(slot) = BudgetSlot::acquire(&self.budget) else {
                             break;
                         };
-                        let inst =
-                            self.make_child(&spec, &file, sat_add(*pos, spec.origin), true, cursor);
+                        let inst = self.make_child(
+                            &spec,
+                            &file,
+                            sat_add(*pos, spec.origin),
+                            true,
+                            cursor,
+                            transition_budget,
+                        );
                         g.instances.push(ChildInstance {
                             parent_id: 0,
                             inst,
@@ -1065,7 +1077,15 @@ mod tests {
         sys.groups[0].instances[0].orphan = true;
         sys.groups[0].instances[0].inst.anchor = Vec3::new(9999.0, 0.0, 0.0);
         let slot = BudgetSlot::acquire(&sys.budget).expect("tree budget slot");
-        let mut live = sys.make_child(&spec, &file, Vec3::new(5555.0, 0.0, 0.0), false, Vec3::ZERO);
+        let mut child_budget = crate::particles::MAX_PERIODIC_TRANSITIONS_PER_STEP;
+        let mut live = sys.make_child(
+            &spec,
+            &file,
+            Vec3::new(5555.0, 0.0, 0.0),
+            false,
+            Vec3::ZERO,
+            &mut child_budget,
+        );
         for _ in 0..10 {
             live.step(0.05, Vec3::ZERO);
         }
@@ -1716,8 +1736,9 @@ mod tests {
             maxcount: 1,
             probability: 1.0,
         };
-        let a = parent.make_child(&spec, &file, Vec3::ZERO, true, Vec3::ZERO);
-        let b = parent.make_child(&spec, &file, Vec3::ZERO, true, Vec3::ZERO);
+        let mut budget = crate::particles::MAX_PERIODIC_TRANSITIONS_PER_STEP;
+        let a = parent.make_child(&spec, &file, Vec3::ZERO, true, Vec3::ZERO, &mut budget);
+        let b = parent.make_child(&spec, &file, Vec3::ZERO, true, Vec3::ZERO, &mut budget);
         assert_ne!(a.instance_seed, b.instance_seed);
         assert_ne!(a.rng_state, b.rng_state);
         assert_ne!(a.rng_state, 0x853C_49E6_748F_EA9B);

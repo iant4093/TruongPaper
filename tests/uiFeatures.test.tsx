@@ -509,7 +509,9 @@ describe('toasts and confirmations', () => {
       expect(screen.queryByText('Dismissable36')).toBeNull();
       expect(useFeedback.getState().toasts).toEqual([]); // store entry gone, not just host-hidden
     } finally {
-      useFeedback.setState({ dismiss: realDismiss });
+      // Round-47 #92: stub-restore act-wrapped in its OWN try — a naked
+      // setState outside act warns, and a throw would mask the failure.
+      try { await act(async () => { useFeedback.setState({ dismiss: realDismiss }); }); } catch { /* keep cleaning up */ }
     }
   });
 
@@ -532,7 +534,8 @@ describe('toasts and confirmations', () => {
       expect(dismissSpy).toHaveBeenCalledWith(toastId);
       expect(useFeedback.getState().toasts).toEqual([]); // store entry gone, not just hidden
     } finally {
-      useFeedback.setState({ dismiss: realDismiss });
+      // Round-47 #92: stub-restore act-wrapped in its OWN try (twin above).
+      try { await act(async () => { useFeedback.setState({ dismiss: realDismiss }); }); } catch { /* keep cleaning up */ }
     }
   });
 
@@ -1222,7 +1225,11 @@ describe('Library cards', () => {
       await waitFor(() => expect(useAppStore.getState().monitors[0].activeWallpaperId).toBe(LOFI));
       expect(await screen.findByText('Now showing Lo-fi Train Window')).toBeTruthy();
     } finally {
+      // Round-47 #92: restore VERIFIED against the backend, not the store
+      // mirror — a restore that resolves without landing must fail here.
       await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+      const listed = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
+      expect(listed.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(before);
     }
   });
 
@@ -1248,12 +1255,19 @@ describe('Library cards', () => {
       await waitFor(() => expect(useAppStore.getState().wallpapers.some((w) => w.title === 'temp')).toBe(false));
       expect(await screen.findByText('Removed temp')).toBeTruthy();
     } finally {
-      // Even when an assertion above failed before the UI removal ran, the
-      // throwaway import must not leak into the shared preview backend.
+      // Round-47 #92: backend-keyed cleanup — the leftover is found in the
+      // BACKEND list (not the possibly-stale store mirror), deleted, and
+      // the deletion VERIFIED backend-side so a failed assertion above
+      // can neither leak the temp import nor mask its own failure.
+      const listed = await invoke<Array<{ wallpaperId: string; title?: string }>>('library_list_wallpapers');
       const leftover = tempId
-        ? useAppStore.getState().wallpapers.find((w) => w.wallpaperId === tempId)
-        : useAppStore.getState().wallpapers.find((w) => w.title === 'temp');
-      if (leftover) await act(async () => { await useAppStore.getState().deleteWallpaper(leftover.wallpaperId); });
+        ? listed.find((w) => w.wallpaperId === tempId)
+        : listed.find((w) => w.title === 'temp');
+      if (leftover) {
+        await act(async () => { await useAppStore.getState().deleteWallpaper(leftover.wallpaperId); });
+        const relisted = await invoke<Array<{ wallpaperId: string }>>('library_list_wallpapers');
+        expect(relisted.some((w) => w.wallpaperId === leftover.wallpaperId)).toBe(false);
+      }
     }
   });
 
@@ -1273,10 +1287,14 @@ describe('Library cards', () => {
       expect(screen.getByText(/No favorites yet/)).toBeTruthy();
       expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === NEON)?.isFavorite).toBe(false);
     } finally {
-      // Unstar in finally: a failed assertion above must not leak Neon as a
-      // favorite into the shared preview backend for later tests.
-      if (useAppStore.getState().wallpapers.find((w) => w.wallpaperId === NEON)?.isFavorite) {
+      // Round-47 #92: backend-keyed unstar + verify — the decision reads
+      // the BACKEND list (a stale store mirror must not skip the unstar),
+      // and the re-list proves the backend flag actually cleared.
+      const listed = await invoke<Array<{ wallpaperId: string; isFavorite?: boolean }>>('library_list_wallpapers');
+      if (listed.find((w) => w.wallpaperId === NEON)?.isFavorite) {
         await act(async () => { await useAppStore.getState().setWallpaperFavorite(NEON, false); });
+        const relisted = await invoke<Array<{ wallpaperId: string; isFavorite?: boolean }>>('library_list_wallpapers');
+        expect(relisted.find((w) => w.wallpaperId === NEON)?.isFavorite).toBeFalsy();
       }
     }
   });
@@ -1292,8 +1310,12 @@ describe('Library cards', () => {
       await act(async () => { fireEvent.click(drawer.getByRole('button', { name: /Favorited/ })); });
       expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === LOFI)?.isFavorite).toBe(false);
     } finally {
-      if (useAppStore.getState().wallpapers.find((w) => w.wallpaperId === LOFI)?.isFavorite) {
+      // Round-47 #92: backend-keyed unstar + verify (Neon twin above).
+      const listed = await invoke<Array<{ wallpaperId: string; isFavorite?: boolean }>>('library_list_wallpapers');
+      if (listed.find((w) => w.wallpaperId === LOFI)?.isFavorite) {
         await act(async () => { await useAppStore.getState().setWallpaperFavorite(LOFI, false); });
+        const relisted = await invoke<Array<{ wallpaperId: string; isFavorite?: boolean }>>('library_list_wallpapers');
+        expect(relisted.find((w) => w.wallpaperId === LOFI)?.isFavorite).toBeFalsy();
       }
     }
   });
@@ -1359,7 +1381,10 @@ describe('keyboard navigation in the grid', () => {
       // The tile after Photography is a playlist, set straight from the Library.
       await waitFor(() => expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'playlist', playlistId: expectedPlaylist!.playlistId }));
     } finally {
+      // Round-47 #92: restore VERIFIED against the backend monitors_list.
       await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+      const listed = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
+      expect(listed.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(before);
     }
 
     (document.activeElement as HTMLElement).blur();
@@ -2129,9 +2154,15 @@ describe('Displays: clone to all displays and lock screen', () => {
       }
       await expect(invoke<boolean>('application_is_trusted', { wallpaperId: APP })).resolves.toBe(true);
     } finally {
-      await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
-      await act(async () => { await realApply('DISPLAY-1', before1); });
-      await act(async () => { await realApply('DISPLAY-2', before2); });
+      // Round-47 #92: clone-test finally in the own-try pattern (each op
+      // guarded so a throwing restore cannot skip the others), then
+      // VERIFIED against the backend monitors_list for BOTH displays.
+      try { await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); }); } catch { /* keep cleaning up */ }
+      try { await act(async () => { await realApply('DISPLAY-1', before1); }); } catch { /* keep cleaning up */ }
+      try { await act(async () => { await realApply('DISPLAY-2', before2); }); } catch { /* keep cleaning up */ }
+      const listed = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
+      expect(listed.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(before1);
+      expect(listed.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource).toEqual(before2);
     }
   });
 
@@ -2192,7 +2223,10 @@ describe('No wallpaper', () => {
       expect(document.querySelector('.now-playing-title')?.textContent).toBe('No wallpaper');
       expect((screen.getByRole('button', { name: 'No wallpaper' }) as HTMLButtonElement).disabled).toBe(true);
     } finally {
+      // Round-47 #92: restore VERIFIED against the backend monitors_list.
       await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+      const listed = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
+      expect(listed.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(before);
     }
   });
 });
@@ -2453,7 +2487,8 @@ describe('Settings: backup & restore', () => {
         wallpapers: useAppStore.getState().wallpapers.length,
       }).toEqual(countsBefore);
     } finally {
-      useAppStore.setState({ importBackup: realImportBackup });
+      // Round-47 #92: stub-restore act-wrapped in its OWN try.
+      try { await act(async () => { useAppStore.setState({ importBackup: realImportBackup }); }); } catch { /* keep cleaning up */ }
     }
   });
 
@@ -2488,7 +2523,8 @@ describe('Settings: backup & restore', () => {
         && t.message.includes('launch at login was skipped')
         && t.message.includes('1 display could not be refreshed (DISPLAY-2)'))).toBe(true));
     } finally {
-      useAppStore.setState({ importBackup: realImportBackup });
+      // Round-47 #92: stub-restore act-wrapped in its OWN try.
+      try { await act(async () => { useAppStore.setState({ importBackup: realImportBackup }); }); } catch { /* keep cleaning up */ }
     }
   });
 
@@ -2536,7 +2572,8 @@ describe('Settings: backup & restore', () => {
       expect(useFeedback.getState().toasts).toEqual([]);
     } finally {
       invokeSpy.mockRestore();
-      useAppStore.setState({ importBackup: realImportBackup });
+      // Round-47 #92: stub-restore act-wrapped in its OWN try.
+      try { await act(async () => { useAppStore.setState({ importBackup: realImportBackup }); }); } catch { /* keep cleaning up */ }
     }
   });
 
@@ -3024,7 +3061,10 @@ describe('Settings: backup & restore', () => {
       expect(await screen.findByText('Saved')).toBeTruthy();
       expect(useAppStore.getState().settings!.fpsCap).toBe('display_native');
     } finally {
+      // Round-47 #92: restore VERIFIED via settings_get (backend truth).
       await act(async () => { await useAppStore.getState().updateSettings({ fpsCap: fpsCapBefore }); });
+      const restored = await invoke<{ fpsCap: unknown }>('settings_get');
+      expect(restored.fpsCap).toBe(fpsCapBefore);
     }
   });
 });
@@ -3707,7 +3747,8 @@ describe('Workshop page', () => {
       await act(async () => { fireEvent.click(errorSignIn); });
       expect(useAppStore.getState().authModalOpen).toBe(true);
     } finally {
-      useAppStore.setState({ inspectWorkshopUrl: original });
+      // Round-47 #92: stub-restore act-wrapped in its OWN try.
+      try { await act(async () => { useAppStore.setState({ inspectWorkshopUrl: original }); }); } catch { /* keep cleaning up */ }
       await act(async () => { useAppStore.getState().closeSteamAuthModal(); });
     }
   });
@@ -4842,7 +4883,10 @@ describe('status banner and photo timer', () => {
         expect(saved.photoDownloadsPerDay).toBe(48);
       });
     } finally {
+      // Round-47 #92: restore VERIFIED via settings_get.
       await act(async () => { await useAppStore.getState().updateSettings({ photoDownloadsPerDay: downloadsPerDayBefore }); });
+      const restored = await invoke<{ photoDownloadsPerDay: unknown }>('settings_get');
+      expect(restored.photoDownloadsPerDay).toBe(downloadsPerDayBefore);
     }
   });
 });
@@ -4914,7 +4958,10 @@ describe('playlist form', () => {
         expect(saved.transitionType).toBe('blur_dissolve');
       });
     } finally {
+      // Round-47 #92: restore VERIFIED via settings_get.
       await act(async () => { await useAppStore.getState().updateSettings({ transitionType: transitionBefore }); });
+      const restored = await invoke<{ transitionType: unknown }>('settings_get');
+      expect(restored.transitionType).toBe(transitionBefore);
     }
   });
 });
@@ -4951,6 +4998,10 @@ describe('round-42 dialog-cancel + double-click legs (slice 92)', () => {
       expect(screen.queryByText('Backup saved')).toBeNull();
       expect(useFeedback.getState().toasts).toEqual([]);
     } finally {
+      // Round-47 #92: RELEASE the dialog gate first — a failed assert
+      // above must not strand the gated dialog (busy held) into later
+      // tests; resolving an already-released gate is a no-op.
+      try { await act(async () => { releaseDialog(null); }); } catch { /* keep cleaning up */ }
       invokeSpy.mockRestore();
     }
   });
@@ -4982,6 +5033,8 @@ describe('round-42 dialog-cancel + double-click legs (slice 92)', () => {
       expect(invokeSpy.mock.calls.some(([cmd]) => cmd === 'backup_import')).toBe(false);
       expect(useFeedback.getState().toasts).toEqual([]);
     } finally {
+      // Round-47 #92: RELEASE the dialog gate first (export twin above).
+      try { await act(async () => { releaseDialog(null); }); } catch { /* keep cleaning up */ }
       invokeSpy.mockRestore();
     }
   });

@@ -1,6 +1,6 @@
 //! `playlist_list` / `playlist_save` / `playlist_delete`.
 
-use crate::commands::monitor::{apply_source, lock_monitor_apply};
+use crate::commands::monitor::lock_monitor_apply;
 use crate::commands::photo::PhotoServiceState;
 use crate::db;
 use crate::models::{Playlist, PlaylistItem, WallpaperSource};
@@ -378,68 +378,59 @@ pub async fn playlist_delete(
                         Ok(())
                     }
                 } else {
-                    // Final single-hold recheck + persist (mirroring
-                    // the disconnected branch above): under ONE DB-lock
-                    // hold, verify the persisted source is still the
-                    // deleted playlist (or already the PhotoApi
-                    // fallback) and — for the resurrect case — persist
-                    // PhotoApi in that same hold, so no newer persisted
-                    // choice (e.g. a DB-only backup import) can slip
-                    // between the check and the write and then be
-                    // overwritten by the live apply below. A persisted
-                    // source that is neither now is a newer user
-                    // choice: skip the fallback draw entirely instead
-                    // of clobbering it.
-                    let precheck: Result<bool, String> = {
-                        let conn = state.db.lock();
-                        let verified = db::monitor_sources(&conn).and_then(|sources| {
-                            let cur = sources.get(monitor_id);
-                            let is_fallback = crate::scheduler::planned_source_is_current(
-                                cur,
-                                &WallpaperSource::PhotoApi,
-                            );
-                            let is_deleted =
-                                cur.is_some_and(|s| source_is_deleted_playlist(s, &deleted_source));
-                            db::get_playlist(&conn, &playlist_id)
-                                .map(|p| (is_fallback, is_deleted, p.is_none()))
-                        });
-                        match verified {
-                            Err(err) => Err(format!(
-                                "could not verify the persisted source before the photo fallback for {monitor_id}: {err}"
-                            )),
-                            Ok((is_fallback, is_deleted, playlist_gone)) => {
-                                if is_deleted && playlist_gone {
-                                    match db::set_monitor_source(
-                                        &conn,
-                                        monitor_id,
-                                        &WallpaperSource::PhotoApi,
-                                    ) {
-                                        Ok(()) => Ok(true),
-                                        Err(err) => Err(format!(
-                                            "could not persist the photo fallback for {monitor_id}: {err}"
-                                        )),
-                                    }
-                                } else if is_fallback {
-                                    Ok(true)
-                                } else {
-                                    Ok(false)
+                    // Final recheck + persist ATOMIC with the apply's
+                    // own persist (mirroring the disconnected branch
+                    // above, and closing the window the old split left):
+                    // the guard closure runs under the same DB-lock hold
+                    // that writes PhotoApi inside
+                    // `apply_photo_fallback_checked`, so no newer
+                    // persisted choice (e.g. a DB-only backup import)
+                    // can slip between the check and the write and then
+                    // be overwritten by the live apply. (The old form
+                    // checked+ persisted here, released the lock, then
+                    // applied — a choice landing in that window was
+                    // persisted over sight-unseen.) A persisted source
+                    // that is neither the deleted playlist nor already
+                    // the PhotoApi fallback now is a newer user choice:
+                    // the fallback apply returns `Ok(false)` and draws
+                    // nothing instead of clobbering it.
+                    let applied_res = crate::commands::monitor::apply_photo_fallback_checked(
+                        &app,
+                        &state,
+                        &photo,
+                        monitor_id,
+                        |conn| {
+                            let verified = db::monitor_sources(conn).and_then(|sources| {
+                                let cur = sources.get(monitor_id);
+                                let is_fallback = crate::scheduler::planned_source_is_current(
+                                    cur,
+                                    &WallpaperSource::PhotoApi,
+                                );
+                                let is_deleted = cur.is_some_and(|s| {
+                                    source_is_deleted_playlist(s, &deleted_source)
+                                });
+                                db::get_playlist(conn, &playlist_id)
+                                    .map(|p| (is_fallback, is_deleted, p.is_none()))
+                            });
+                            match verified {
+                                Err(err) => Err(format!(
+                                    "could not verify the persisted source before the photo fallback for {monitor_id}: {err}"
+                                )),
+                                Ok((is_fallback, is_deleted, playlist_gone)) => {
+                                    Ok(is_fallback || (is_deleted && playlist_gone))
                                 }
                             }
-                        }
-                    };
+                        },
+                    )
+                    .await;
                     let mut applied = false;
-                    let res = match precheck {
+                    let res = match applied_res {
                         Ok(true) => {
                             applied = true;
-                            apply_source(
-                                &app,
-                                &state,
-                                &photo,
-                                monitor_id,
-                                &WallpaperSource::PhotoApi,
-                            )
-                            .await
+                            Ok(())
                         }
+                        // Superseded by a newer persisted choice at the
+                        // persist point: nothing was written or drawn.
                         Ok(false) => Ok(()),
                         Err(msg) => Err(msg),
                     };

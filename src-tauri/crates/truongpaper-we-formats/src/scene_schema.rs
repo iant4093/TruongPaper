@@ -1527,6 +1527,47 @@ fn unwrap_authored_value(mut v: serde_json::Value) -> serde_json::Value {
     v
 }
 
+/// Round-47 slice-86: failure-path multi-key unwrap, mirroring
+/// `authored_convertible`'s conversion-failure branch. A multi-key
+/// `{"value": …, "extra": …}` object is legitimate DATA in general
+/// (see [`unwrap_authored_value`]) and is left alone by it — but in a
+/// position that requires a specific non-object shape (a whole list
+/// field, a texture/sound string entry, a combos scalar), a raw
+/// object there cannot convert at all, so its `value` member is the
+/// authored payload: unwrap it (repeating through
+/// `unwrap_authored_value` layers and further multi-key `value`
+/// members) instead of yielding empty/placeholder. Non-objects and
+/// objects without a `value` member pass through unchanged, so
+/// callers only reach for this after their primary parse has failed
+/// (non-array/non-string/unconvertible), never as a first resort on
+/// data-carrying maps.
+fn failure_value_member_unwrap(mut v: serde_json::Value) -> serde_json::Value {
+    loop {
+        let inner = match &v {
+            serde_json::Value::Object(obj) => obj.get("value").cloned(),
+            _ => None,
+        };
+        match inner {
+            Some(inner) => v = unwrap_authored_value(inner),
+            None => break,
+        }
+    }
+    v
+}
+
+/// Whole-field list unwrap: [`unwrap_authored_value`] first (sole-
+/// `value`/binding layers); only when that does NOT yield an array
+/// (the raw parse would be empty/non-array) does the multi-key
+/// failure unwrap above get its turn at the authored list.
+fn unwrap_list_field(v: serde_json::Value) -> serde_json::Value {
+    let v = unwrap_authored_value(v);
+    if v.is_array() {
+        v
+    } else {
+        failure_value_member_unwrap(v)
+    }
+}
+
 /// Treats an explicit JSON `null` like a missing field.
 /// Plain optional field that Wallpaper Engine may also write as a user-property binding
 /// (`{ "user": "...", "value": ... }`, e.g. `parallaxDepth` in 3233141951): takes the binding's
@@ -1752,7 +1793,10 @@ fn effects_or_empty<'de, D>(deserializer: D) -> Result<Vec<SceneEffectRef>, D::E
 where
     D: Deserializer<'de>,
 {
-    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
+    // Round-47 slice-86: a multi-key whole-field wrapper
+    // (`{"value":[…],"extra":…}`) failure-unwraps to its list when
+    // the raw value is not an array.
+    let v = unwrap_list_field(serde_json::Value::deserialize(deserializer)?);
     Ok(match v {
         serde_json::Value::Array(arr) => {
             // Field-level sole nested array flatten (`[[…]]` → inner
@@ -1762,7 +1806,11 @@ where
             let mut arr = arr;
             loop {
                 if arr.len() == 1 {
-                    let inner = unwrap_authored_value(arr[0].clone());
+                    // Round-47 slice-86: a sole multi-key wrapper
+                    // holding the array (`[{"value":[…],"extra":…}]`)
+                    // flattens too (failure-unwrap, only taken when
+                    // the candidate actually is an array).
+                    let inner = failure_value_member_unwrap(unwrap_authored_value(arr[0].clone()));
                     if let serde_json::Value::Array(inner_arr) = inner {
                         arr = inner_arr;
                         continue;
@@ -1801,7 +1849,8 @@ where
     D: Deserializer<'de>,
     T: DeserializeOwned + Default,
 {
-    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
+    // Round-47 slice-86: multi-key whole-field wrapper failure-unwrap.
+    let v = unwrap_list_field(serde_json::Value::deserialize(deserializer)?);
     Ok(match v {
         serde_json::Value::Array(arr) => {
             // Field-level sole nested array flatten (`[[…]]` → inner
@@ -1810,7 +1859,11 @@ where
             let mut arr = arr;
             loop {
                 if arr.len() == 1 {
-                    let inner = unwrap_authored_value(arr[0].clone());
+                    // Round-47 slice-86: a sole multi-key wrapper
+                    // holding the array (`[{"value":[…],"extra":…}]`)
+                    // flattens too (failure-unwrap, only taken when
+                    // the candidate actually is an array).
+                    let inner = failure_value_member_unwrap(unwrap_authored_value(arr[0].clone()));
                     if let serde_json::Value::Array(inner_arr) = inner {
                         arr = inner_arr;
                         continue;
@@ -1848,7 +1901,8 @@ fn bind_slots<'de, D>(deserializer: D) -> Result<Vec<EffectBindSlot>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
+    // Round-47 slice-86: multi-key whole-field wrapper failure-unwrap.
+    let v = unwrap_list_field(serde_json::Value::deserialize(deserializer)?);
     Ok(match v {
         serde_json::Value::Array(arr) => {
             // Field-level sole nested array flatten (`[[…]]` → inner
@@ -1856,7 +1910,11 @@ where
             let mut arr = arr;
             loop {
                 if arr.len() == 1 {
-                    let inner = unwrap_authored_value(arr[0].clone());
+                    // Round-47 slice-86: a sole multi-key wrapper
+                    // holding the array (`[{"value":[…],"extra":…}]`)
+                    // flattens too (failure-unwrap, only taken when
+                    // the candidate actually is an array).
+                    let inner = failure_value_member_unwrap(unwrap_authored_value(arr[0].clone()));
                     if let serde_json::Value::Array(inner_arr) = inner {
                         arr = inner_arr;
                         continue;
@@ -2038,7 +2096,8 @@ fn texture_slots<'de, D>(deserializer: D) -> Result<Vec<Option<String>>, D::Erro
 where
     D: Deserializer<'de>,
 {
-    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
+    // Round-47 slice-86: multi-key whole-field wrapper failure-unwrap.
+    let v = unwrap_list_field(serde_json::Value::deserialize(deserializer)?);
     Ok(match v {
         serde_json::Value::Array(arr) => {
             // Field-level sole nested array flatten (`[[…]]` → inner
@@ -2048,7 +2107,11 @@ where
             let mut arr = arr;
             loop {
                 if arr.len() == 1 {
-                    let inner = unwrap_authored_value(arr[0].clone());
+                    // Round-47 slice-86: a sole multi-key wrapper
+                    // holding the array (`[{"value":[…],"extra":…}]`)
+                    // flattens too (failure-unwrap, only taken when
+                    // the candidate actually is an array).
+                    let inner = failure_value_member_unwrap(unwrap_authored_value(arr[0].clone()));
                     if let serde_json::Value::Array(inner_arr) = inner {
                         arr = inner_arr;
                         continue;
@@ -2061,13 +2124,23 @@ where
                     // Entry unwrap: sole-`value` layers and sole-element
                     // arrays repeatedly (like `tolerant_list` entries),
                     // so a wrapped slot's string is judged on the real
-                    // entry value.
+                    // entry value. Round-47 slice-86: a multi-key
+                    // entry object is not a string at all, so its
+                    // `value` member failure-unwraps before `as_str`
+                    // (a non-string member still yields the `None`
+                    // placeholder, preserving slot indices).
                     let mut e = unwrap_authored_value(e.clone());
                     loop {
                         match &e {
                             serde_json::Value::Array(inner) if inner.len() == 1 => {
                                 e = unwrap_authored_value(inner[0].clone());
                             }
+                            serde_json::Value::Object(obj) => match obj.get("value") {
+                                Some(inner) => {
+                                    e = unwrap_authored_value(inner.clone());
+                                }
+                                None => break,
+                            },
                             _ => break,
                         }
                     }
@@ -2099,8 +2172,14 @@ where
         obj.into_iter()
             .filter_map(|(k, val)| {
                 // Authored binding/wrapper objects contribute their
-                // innermost `value` (like `unbound`).
-                let val = unwrap_authored_value(val);
+                // innermost `value` (like `unbound`). Round-47
+                // slice-86: a multi-key wrapper object cannot convert
+                // to an int/bool at all, so its `value` member
+                // failure-unwraps first — its boolean then maps 0/1
+                // below like a bare boolean combo (a plain scalar
+                // entry, including a sole-`"value"` data combo's int,
+                // is untouched: it is not an object).
+                let val = failure_value_member_unwrap(unwrap_authored_value(val));
                 // Booleans map 0/1 (mirroring the renderer's combo parser):
                 // dropping them lost the combo entirely and let the
                 // material's own combos win the merge.
@@ -2117,7 +2196,12 @@ where
         _ => HashMap::new(),
     };
     if parsed.is_empty() {
-        let unwrapped = unwrap_authored_value(v);
+        // Round-47 slice-86: the empty-gated fallback also reaches a
+        // multi-key whole-map wrapper (`{"value":{…},"extra":…}`),
+        // whose entries are not ints as a raw map — a sole-`"value"`
+        // data combo with an int value parsed non-empty above and
+        // never reaches this, exactly as before.
+        let unwrapped = failure_value_member_unwrap(unwrap_authored_value(v));
         if let serde_json::Value::Object(obj) = unwrapped {
             parsed = parse_obj(obj);
         }
@@ -2131,7 +2215,8 @@ fn de_sound_list<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Erro
 where
     D: Deserializer<'de>,
 {
-    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
+    // Round-47 slice-86: multi-key whole-field wrapper failure-unwrap.
+    let v = unwrap_list_field(serde_json::Value::deserialize(deserializer)?);
     Ok(match v {
         serde_json::Value::Array(arr) => {
             // Field-level sole nested array flatten (`[[…]]` → inner
@@ -2141,7 +2226,11 @@ where
             let mut arr = arr;
             loop {
                 if arr.len() == 1 {
-                    let inner = unwrap_authored_value(arr[0].clone());
+                    // Round-47 slice-86: a sole multi-key wrapper
+                    // holding the array (`[{"value":[…],"extra":…}]`)
+                    // flattens too (failure-unwrap, only taken when
+                    // the candidate actually is an array).
+                    let inner = failure_value_member_unwrap(unwrap_authored_value(arr[0].clone()));
                     if let serde_json::Value::Array(inner_arr) = inner {
                         arr = inner_arr;
                         continue;
@@ -2156,12 +2245,22 @@ where
                         // sole-element arrays repeatedly (like
                         // `tolerant_list` entries), so a wrapped entry's
                         // string is judged on the real entry value.
+                        // Round-47 slice-86: a multi-key entry object
+                        // is not a string, so its `value` member
+                        // failure-unwraps before `as_str` (a non-string
+                        // member stays dropped, as before).
                         let mut e = unwrap_authored_value(e.clone());
                         loop {
                             match &e {
                                 serde_json::Value::Array(inner) if inner.len() == 1 => {
                                     e = unwrap_authored_value(inner[0].clone());
                                 }
+                                serde_json::Value::Object(obj) => match obj.get("value") {
+                                    Some(inner) => {
+                                        e = unwrap_authored_value(inner.clone());
+                                    }
+                                    None => break,
+                                },
                                 _ => break,
                             }
                         }
@@ -3265,6 +3364,102 @@ mod tests {
         assert_eq!(holder.level.as_ref().unwrap().default_value(), &2.5);
         assert_eq!(holder.depth, Some(3.5));
         assert_eq!(holder.width, Some(960));
+    }
+
+    #[test]
+    fn round47_multi_key_value_wrappers_failure_unwrap_in_list_fields() {
+        // Round-47 slice-86: a multi-key `{"value":[…],"extra":…}`
+        // whole-field wrapper is not an array to `unwrap_authored_value`,
+        // so it failure-unwraps (like `authored_convertible`) in every
+        // list deserializer instead of yielding empty/None.
+        let scene =
+            parse_scene_json(r#"{"objects":{"value":[{"name":"a"},{"name":"b"}],"extra":1}}"#)
+                .unwrap();
+        assert_eq!(scene.objects.len(), 2);
+        assert_eq!(scene.objects[0].name, "a");
+        assert_eq!(scene.objects[1].name, "b");
+
+        let scene = parse_scene_json(
+            r#"{"objects":[{"name":"x","effects":{"value":[{"file":"e1"},{"file":"e2"}],"extra":true}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(scene.objects[0].effects.len(), 2);
+        assert_eq!(scene.objects[0].effects[0].file, "e1");
+        assert_eq!(scene.objects[0].effects[1].file, "e2");
+
+        // bind_slots: whole-field wrapper unwraps; the out-of-range
+        // index entry inside is still skipped.
+        let effect = parse_effect_json(
+            r#"{"passes":[{"material":"m","bind":{"value":[{"name":"g_Texture0","index":0},{"name":"g_Texture1","index":9}],"extra":1}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(effect.passes[0].bind.len(), 1);
+        assert_eq!(effect.passes[0].bind[0].index, 0);
+
+        // texture_slots: whole-field wrapper unwraps, and multi-key
+        // string entries unwrap their `value` before `as_str` (the
+        // null slot keeps its index).
+        let material = parse_material_json(
+            r#"{"passes":[{"shader":"s","textures":{"value":[{"value":"bg.png","extra":1},null,{"value":"fg.png","x":2}],"extra":9}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            material.passes[0].textures,
+            vec![Some("bg.png".to_string()), None, Some("fg.png".to_string())]
+        );
+
+        // de_sound_list: whole-field + entry multi-key unwraps; the
+        // numeric entry stays dropped.
+        let scene = parse_scene_json(
+            r#"{"objects":[{"name":"x","sound":{"value":[{"value":"a.ogg","extra":1},"b.ogg",42],"extra":2}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            scene.objects[0].sound,
+            Some(vec!["a.ogg".to_string(), "b.ogg".to_string()])
+        );
+
+        // combos_map: multi-key boolean entries failure-unwrap their
+        // `value` and map true->1 / false->0 (ints likewise); a
+        // non-scalar member still drops only its own entry.
+        let scene = parse_scene_json(
+            &json!({
+                "objects": [{
+                    "effects": [{
+                        "file": "e",
+                        "passes": [{
+                            "combos": {
+                                "ON": { "value": true, "extra": 1 },
+                                "OFF": { "value": false, "extra": 2 },
+                                "N": { "value": 3, "extra": 3 },
+                                "bad": { "value": [], "extra": 4 }
+                            }
+                        }]
+                    }]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let combos = &scene.objects[0].effects[0].passes[0].combos;
+        assert_eq!(combos.get("ON"), Some(&1));
+        assert_eq!(combos.get("OFF"), Some(&0));
+        assert_eq!(combos.get("N"), Some(&3));
+        assert!(!combos.contains_key("bad"));
+
+        // combos_map whole-map wrapper behind the empty-gated
+        // fallback: raw entries are not ints, the failure-unwrapped
+        // inner map is the real combos map.
+        #[derive(serde::Deserialize)]
+        struct ComboHolder {
+            #[serde(default, deserialize_with = "combos_map")]
+            combos: std::collections::HashMap<String, i32>,
+        }
+        let holder: ComboHolder = serde_json::from_value(json!({
+            "combos": { "value": { "WRAPPED": 1 }, "extra": "x" }
+        }))
+        .unwrap();
+        assert_eq!(holder.combos.get("WRAPPED"), Some(&1));
     }
 
     #[test]

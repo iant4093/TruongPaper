@@ -4159,6 +4159,14 @@ globalThis.__WEColor = {
         // function/class declaration-name charging (see below).
         const __braceKind45 = [];
         const __parenControl45 = [];
+        // Round-47 #2: parallel for-paren frame stack (one entry per
+        // '(' alongside __parenControl45): `{ stage, depth }` for a
+        // for/for-await header paren, null otherwise. `stage` is
+        // 'lhs' until the header's top-level `of` keyword or a
+        // top-level `;` (classic-for separator) ends it; `depth` is
+        // __bracketDepth45 just before the '(' (inside the header at
+        // its top level the depth is depth+1).
+        const __forParen47 = [];
         const __ternaryDepths45 = [];
         let __bracketDepth45 = 0;
         let __lastColonBlock45 = false;
@@ -4323,6 +4331,14 @@ globalThis.__WEColor = {
             if (prevSig === '{') return __braceTop45() === 'object' ? 'object' : 'block';
             if (prevSig === ':') return __lastColonBlock45 ? 'block' : 'object';
             if ((prevSig === 'return' || prevSig === 'yield') && __restricted46 === prevSig) return __restrictedLT46 ? 'block' : 'object';
+            // Round-47 #1: await/let are value context for a following
+            // `/` (bare identifiers in sloppy code), but a following
+            // `{` keeps its operator/pattern classification — an
+            // awaited object operand, or a let destructuring pattern
+            // (whose close must stay a value for a following for-of
+            // `of`) — instead of falling through to block on the new
+            // prevIsValue43=true.
+            if (prevSig === 'await' || prevSig === 'let') return 'object';
             if (prevIsValue43) return 'block';
             return 'object';
         };
@@ -4335,6 +4351,14 @@ globalThis.__WEColor = {
             if (sig45 === '{') return brace45 !== 'object';
             if (sig45 === ':') return !!colon45;
             return val45;
+        };
+        // Round-47 #2: the active for-header frame when the innermost
+        // '(' is a for/for-await header still in its lhs stage and
+        // the scan is at that header's top bracket depth (not nested
+        // in a pattern, call, or body inside the head).
+        const __forHeadTop47 = () => {
+            const fr47 = __forParen47.length ? __forParen47[__forParen47.length - 1] : null;
+            return fr47 && fr47.stage === 'lhs' && __bracketDepth45 === fr47.depth + 1 ? fr47 : null;
         };
         // Round-44 #2: parameter counting in a parallel bracket-frame
         // stack (same single pass, so strings/comments/regex/templates
@@ -4680,11 +4704,48 @@ globalThis.__WEColor = {
                 // depth, or a completed class name before it); in
                 // those positions prevIsValue43=false also makes a
                 // following `{` an object literal, not a block.
+                // Round-47 #1: await/yield/let are NOT in the list.
+                // They are keywords only in async/generator/module
+                // contexts this scanner cannot see (a mode, not a
+                // token), and as bare sloppy identifiers a following
+                // `/` is division (`var yield=8; yield/2`, spread
+                // `[...await/2]`). They are therefore ALWAYS value
+                // context for regexAllowed (and prevIsValue43). Trade-
+                // off, documented: a genuine operator operand that is
+                // a regex literal (`await /re/`, `yield /re/` in an
+                // async/generator function) is misread as division,
+                // so fake declarators inside such a regex would be
+                // charged — legit async/generator code with a regex
+                // directly after await/yield is rare, while division
+                // after these identifiers is common. (`const`/`var`
+                // stay expression-expecting: a regex can never follow
+                // a declaration keyword, and a bare `const`/`var`
+                // identifier is not valid sloppy code. `yield` still
+                // arms the restricted production below for `{`
+                // classification; let/await `{` classification is
+                // kept in __braceKindForOpen45.)
+                // Round-47 #2: `of` is expression-expecting only as
+                // the for-of keyword: inside an active for-header
+                // paren frame at its top depth, in lhs stage (no
+                // top-level `;` yet, no earlier `of`), after a
+                // completed lhs token — and not directly after a
+                // declaration keyword, where it is the binding name
+                // (`for(let of of …)`). The old prevIsValueBefore45-
+                // only test let an ASI newline leak a value context
+                // across a statement boundary (`let of=8` ⏎ `of/2`
+                // read as a regex, hiding the declarators behind the
+                // division); a newline inside a for header is just
+                // whitespace, so a multi-line for-of head still
+                // counts. Outside any for paren, `of` is always an
+                // ordinary identifier.
                 let exprExpecting46 = false;
                 if (!memberPrefix45) {
-                    if (word === 'return' || word === 'typeof' || word === 'new' || word === 'delete' || word === 'void' || word === 'in' || word === 'instanceof' || word === 'case' || word === 'await' || word === 'yield' || word === 'else' || word === 'do' || word === 'let' || word === 'const' || word === 'var' || word === 'throw') exprExpecting46 = true;
+                    if (word === 'return' || word === 'typeof' || word === 'new' || word === 'delete' || word === 'void' || word === 'in' || word === 'instanceof' || word === 'case' || word === 'else' || word === 'do' || word === 'const' || word === 'var' || word === 'throw') exprExpecting46 = true;
                     else if (word === 'default' && (prevSigBefore44 === 'export' || ((prevSigBefore44 === '' || prevSigBefore44 === ';' || prevSigBefore44 === '{' || prevSigBefore44 === '}' || prevSigBefore44 === ':') && __braceTop45() !== 'object'))) exprExpecting46 = true;
-                    else if (word === 'of' && prevIsValueBefore45) exprExpecting46 = true;
+                    else if (word === 'of' && prevIsValueBefore45 && prevSigBefore44 !== 'let' && prevSigBefore44 !== 'const' && prevSigBefore44 !== 'var') {
+                        const forHead47 = __forHeadTop47();
+                        if (forHead47) { exprExpecting46 = true; forHead47.stage = 'iterable'; }
+                    }
                     else if (word === 'extends') {
                         const head46 = __classHeadTop46();
                         const headAt46 = head46 && head46.braceDepth === __braceDepth46 && head46.bracketDepth === __bracketDepth45 && head46.tplDepth === tplBrace.length ? head46 : null;
@@ -4748,10 +4809,14 @@ globalThis.__WEColor = {
                 i++; continue;
             }
             if (ch === '[') { __bracketDepth45++; __pendingDeclName45 = ''; __arrowBody45 = false; __declOpen35('['); __paramOpen44('['); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
-            if (ch === '(') { __parenControl45.push(!__paramLastIdentMember44 && (prevSig === 'if' || prevSig === 'for' || prevSig === 'while' || prevSig === 'with' || prevSig === 'catch' || (prevSig === 'await' && __forAwait45))); __bracketDepth45++; __pendingDeclName45 = ''; __arrowBody45 = false; __declOpen35('('); __paramOpen44('('); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
-            if (ch === ')' || ch === ']') { __declClose35(ch); __paramPendingFn44 = false; __paramClose44(ch); __pendingDeclName45 = ''; __arrowBody45 = false; if (__bracketDepth45 > 0) __bracketDepth45--; let isControlParen45 = false; if (ch === ')') isControlParen45 = __parenControl45.length ? __parenControl45.pop() : false; prevSig = ch; regexAllowed = isControlParen45; prevIsValue43 = !isControlParen45; i++; continue; }
+            if (ch === '(') { __parenControl45.push(!__paramLastIdentMember44 && (prevSig === 'if' || prevSig === 'for' || prevSig === 'while' || prevSig === 'with' || prevSig === 'catch' || (prevSig === 'await' && __forAwait45))); __forParen47.push(!__paramLastIdentMember44 && (prevSig === 'for' || (prevSig === 'await' && __forAwait45)) ? { stage: 'lhs', depth: __bracketDepth45 } : null); __bracketDepth45++; __pendingDeclName45 = ''; __arrowBody45 = false; __declOpen35('('); __paramOpen44('('); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
+            if (ch === ')' || ch === ']') { __declClose35(ch); __paramPendingFn44 = false; __paramClose44(ch); __pendingDeclName45 = ''; __arrowBody45 = false; if (__bracketDepth45 > 0) __bracketDepth45--; let isControlParen45 = false; if (ch === ')') { isControlParen45 = __parenControl45.length ? __parenControl45.pop() : false; if (__forParen47.length) __forParen47.pop(); } prevSig = ch; regexAllowed = isControlParen45; prevIsValue43 = !isControlParen45; i++; continue; }
             if (ch === ',') { __declComma35(); __paramPendingFn44 = false; __paramComma44(); __pendingDeclName45 = ''; __arrowBody45 = false; prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
             if (ch === ';') {
+                // Round-47 #2: a top-level `;` ends the for-header lhs
+                // stage (classic-for separator): a later `of` in this
+                // header is an ordinary identifier, never the keyword.
+                if (__forParen47.length) { const fr47 = __forParen47[__forParen47.length - 1]; if (fr47 && __bracketDepth45 === fr47.depth + 1) fr47.stage = 'done'; }
                 if (__declStack35.length && !__declStack35[__declStack35.length - 1].brackets.length) __declStack35.pop();
                 __paramPendingFn44 = false; __paramMark44(); __pendingDeclName45 = ''; __arrowBody45 = false;
                 prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue;
@@ -20324,7 +20389,7 @@ export function update(v) { return v; }",
         );
         assert_eq!(
             format!("{out1}|{out2}|{out3}|{out4}"),
-            "let|let|let|let|7|7|let|let|function|XRangeError|XRangeError|XRangeError|XRangeError|3|NaN|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|7|7|function|function|120|5|7|2|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|6|[object Promise]|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|let|3|function|XRangeError|XTypeError|XRangeError|XRangeError|let|XRangeError|XTypeError|XRangeError|function|function|function|function|function|function|XRangeError|XRangeError"
+            "let|let|let|let|7|7|let|let|function|XRangeError|XRangeError|XRangeError|XRangeError|3|NaN|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|7|7|function|function|120|5|7|2|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|6|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|let|3|function|XRangeError|XTypeError|XRangeError|XRangeError|let|XRangeError|XTypeError|XRangeError|function|function|function|function|function|function|XRangeError|XRangeError"
         );
         // #3 through the registration prescan too.
         let err = e
@@ -20390,6 +20455,52 @@ export function update(v) { return v; }",
         )
         .unwrap();
     }
+    #[test]
+    fn round47_bare_await_yield_let_of_identifiers_and_for_of_contexts() {
+        // Round-47 #1 (slice-79): bare await/yield/let are identifiers
+        // in sloppy code, so a following `/` is division and the real
+        // declarators behind it count (XRangeError) instead of being
+        // hidden inside a misread regex. #2: `of` is expression-
+        // expecting only as the for-of keyword inside a for-header
+        // paren frame — an ASI-newline `of` statement is an ordinary
+        // identifier (division), while same-line and multi-line
+        // for-of heads (including destructuring lhs) still hide a
+        // regex iterable, reaching native runtime (XTypeError when
+        // iterating a RegExp) rather than the scanner cap.
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(30));
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 parts.push(att(() => String(eval('var yield=8; yield/2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('var await=8; await/2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('var let=8; let/2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('var await=8; let q47=[...await/2]; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('var of=8\nof/2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('var of=8; of/2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('for(let x47 of /let ' + names(1200) + '/) 0'))));
+                 parts.push(att(() => String(eval('for(let x47\nof /let ' + names(1200) + '/) 0'))));
+                 parts.push(att(() => String(eval('for(let {a47} of /let ' + names(1200) + '/) 0'))));
+                 parts.push(att(() => String(eval('for(const [b47] of /let ' + names(1200) + '/) 0'))));
+                 parts.push(String(eval('var yield=8; yield/2')));
+                 parts.push(String(eval('var await=8; await/2')));
+                 parts.push(String(eval('var let=8; let/2')));
+                 parts.push(String(eval('var of=8\nof/2')));
+                 parts.push(att(() => String(eval('for(let of of /let ' + names(1200) + '/) 0'))));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XTypeError|XTypeError|XTypeError|XTypeError|4|4|4|4|XTypeError"
+        );
+    }
+
     #[test]
     fn round36_concat_and_to_locale_string_cap_spreadable_and_preserve_legit() {
         // Round-36 #1/#2: concat prescan only capped genuine arrays with

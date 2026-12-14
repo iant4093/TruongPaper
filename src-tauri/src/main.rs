@@ -1429,6 +1429,62 @@ fn consume_escape_body(chars: &[char], i: &mut usize, out: &mut String) -> Optio
     Some(())
 }
 
+/// Byte index just past the `>` of a named-group opening at
+/// `atom[open]` (`(`), or `None` when the `(` at `open` does not open
+/// a named group. Handles the x-mode spaced forms (`(? P <name>`,
+/// `(? <name>`, with `#` comments between header tokens — whitespace
+/// and comments are ignored by the engine in verbose mode); the
+/// unspaced forms are the zero-whitespace case. Lookbehinds
+/// (`(?<=…)` / `(?<!…)`, spaced or not) and backreferences
+/// (`(?P=name)`) are not named openings.
+fn spaced_named_group_end(atom: &str, open: usize) -> Option<usize> {
+    let chars: Vec<(usize, char)> = atom[open..].char_indices().collect();
+    let mut idx = 0usize;
+    let skip_ws_comments = |chars: &[(usize, char)], idx: &mut usize| loop {
+        match chars.get(*idx) {
+            Some((_, c)) if c.is_whitespace() => *idx += 1,
+            Some((_, '#')) => {
+                while *idx < chars.len() && chars[*idx].1 != '\n' {
+                    *idx += 1;
+                }
+            }
+            _ => return,
+        }
+    };
+    let peek = |chars: &Vec<(usize, char)>, idx: usize| chars.get(idx).map(|(_, c)| *c);
+    skip_ws_comments(&chars, &mut idx);
+    if peek(&chars, idx) != Some('(') {
+        return None;
+    }
+    idx += 1;
+    skip_ws_comments(&chars, &mut idx);
+    if peek(&chars, idx) != Some('?') {
+        return None;
+    }
+    idx += 1;
+    skip_ws_comments(&chars, &mut idx);
+    if peek(&chars, idx) == Some('P') {
+        idx += 1;
+        skip_ws_comments(&chars, &mut idx);
+    }
+    if peek(&chars, idx) != Some('<') {
+        return None;
+    }
+    idx += 1;
+    skip_ws_comments(&chars, &mut idx);
+    if matches!(peek(&chars, idx), Some('=') | Some('!')) {
+        return None; // lookbehind, not a named group
+    }
+    while idx < chars.len() {
+        let (pos, c) = chars[idx];
+        idx += 1;
+        if c == '>' {
+            return Some(open + pos + c.len_utf8());
+        }
+    }
+    None
+}
+
 /// One repeat copy of `atom` with every named-group opening
 /// (`(?P<name>` / `(?<name>`) rewritten to a non-capturing `(?:`: a
 /// quantified named group (`(?P<x>a){3}`) expanded textually would
@@ -1483,19 +1539,12 @@ fn noncapturing_named_copy(atom: &str) -> String {
             i += ch.len_utf8();
             continue;
         }
-        let named_open = if atom[i..].starts_with("(?P<") {
-            Some(i + 4)
-        } else if atom[i..].starts_with("(?<")
-            && !matches!(atom[i + 3..].chars().next(), Some('=') | Some('!'))
-        {
-            Some(i + 3)
-        } else {
-            None
-        };
-        if let Some(name_start) = named_open {
-            if let Some(end) = atom[name_start..].find('>') {
+        // Named openings, including the x-mode spaced forms
+        // (`(? P <name>` — see `spaced_named_group_end`).
+        if ch == '(' {
+            if let Some(end) = spaced_named_group_end(atom, i) {
                 out.push_str("(?:");
-                i = name_start + end + 1;
+                i = end;
                 continue;
             }
         }
@@ -1515,10 +1564,39 @@ fn group_verbose_state(chars: &[char], paren_next: usize, enclosing: bool) -> (b
     if chars.get(paren_next) != Some(&'?') {
         return (enclosing, false);
     }
+    // In verbose mode the regex engine ignores whitespace (and `#`
+    // comments) everywhere outside a class — including inside a group
+    // header, so `(? x : …)`, `(?x # c\n : …)` and the spaced named
+    // forms `(? P <name>…)` parse with the same flags. Skip such runs
+    // whenever the state *currently in force* is verbose (the enclosing
+    // state, or `x` already seen in this header); in non-verbose mode
+    // they are not ignored by the engine, so nothing is skipped.
+    fn skip_ws_comments(chars: &[char], j: &mut usize, verbose: bool) {
+        if !verbose {
+            return;
+        }
+        loop {
+            match chars.get(*j) {
+                Some(c) if c.is_whitespace() => *j += 1,
+                Some('#') => {
+                    while *j < chars.len() && chars[*j] != '\n' {
+                        *j += 1;
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
     let mut j = paren_next + 1;
-    // Named groups: `(?P<name>` / `(?<name>` carry no flags.
-    if chars.get(j) == Some(&'P') && chars.get(j + 1) == Some(&'<') {
-        return (enclosing, false);
+    skip_ws_comments(chars, &mut j, enclosing);
+    // Named groups: `(?P<name>` / `(?<name>` (and their x-mode spaced
+    // forms `(? P <name>` / `(? <name>`) carry no flags.
+    if chars.get(j) == Some(&'P') {
+        let mut k = j + 1;
+        skip_ws_comments(chars, &mut k, enclosing);
+        if chars.get(k) == Some(&'<') {
+            return (enclosing, false);
+        }
     }
     if chars.get(j) == Some(&'<') {
         return (enclosing, false);
@@ -1527,6 +1605,10 @@ fn group_verbose_state(chars: &[char], paren_next: usize, enclosing: bool) -> (b
     let mut negated = false;
     let mut saw_flag = false;
     while j < chars.len() {
+        skip_ws_comments(chars, &mut j, verbose);
+        if j >= chars.len() {
+            break;
+        }
         match chars[j] {
             '-' if !negated => {
                 negated = true;
@@ -1711,9 +1793,31 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                 // `\b{start}` / `\b{end}` / `\b{start-half}` /
                 // `\b{end-half}` are the regex crate's Unicode word-
                 // boundary *assertion* syntax, not a literal `{`: the
-                // preceding atom is exactly the `\b` escape, so preserve
-                // the whole assertion verbatim (literalizing it to
-                // `\x7bstart\x7d` would match the literal text instead).
+                // preceding atom is exactly the `\b` escape. Preserving
+                // the braces verbatim breaks the rebuild (upstream's
+                // field tokenizer ends the field at the inner `}` and
+                // the whole directive is dropped), while hex-escaping
+                // them (`\b\x7bstart\x7d`) would match the literal text
+                // instead of the assertion — and the regex crate has
+                // no lookaround spelling for a word-boundary start.
+                // So abandon the rewrite for this field entirely
+                // (`None` below): the caller then falls back to the
+                // plain upstream parse of the ORIGINAL value. Residual
+                // (verified against tracing-subscriber): upstream's
+                // field tokenizer truncates the value at the inner
+                // `}` (the regex compiler sees an unclosed `\b{start`),
+                // so a field directive carrying a boundary assertion
+                // is dropped by the upstream parse with or without our
+                // rewrite, and a quantifier in the same field keeps
+                // upstream's quantifier limitation too. Skipping the
+                // rewrite is still the right choice: it never
+                // literalizes the assertion into a wrong-matching
+                // directive, and every other field/directive is
+                // unaffected. (Preserving the braces verbatim in a
+                // rebuilt directive broke the same upstream parse —
+                // the directive was dropped either way, but with the
+                // quantifier expansions of OTHER fields in it also
+                // lost to the failed rebuild parse.)
                 // The `\b` atom was already registered by the escape arm;
                 // the assertion extends that same atom.
                 let boundary_assertion = frames
@@ -1732,17 +1836,10 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                             )
                     };
                 if boundary_assertion {
-                    let mut j = i + 1;
-                    while j < chars.len() && chars[j] != '}' {
-                        j += 1;
-                    }
-                    out.push('{');
-                    for ch in &chars[i + 1..j] {
-                        out.push(*ch);
-                    }
-                    out.push('}');
-                    i = j + 1;
-                    continue;
+                    // Skip our rewrite entirely for this field (see the
+                    // comment above): the caller falls back to the
+                    // upstream parse of the original value.
+                    return None;
                 }
                 // Try a quantifier `{n}` / `{n,}` / `{n,m}` (+ lazy suffix),
                 // allowing padding spaces (`{2, 3}`, `{ 2 , 3 }`): the
@@ -1799,9 +1896,23 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                             return None;
                         }
                         let mut k = close + 1;
-                        if k < chars.len() && matches!(chars[k], '?' | '+') {
-                            k += 1; // lazy/possessive: match-existence is unchanged
+                        if k < chars.len() && chars[k] == '?' {
+                            // Lazy suffix on this quantifier: dropping
+                            // it cannot change match existence (only
+                            // preference among equally-matching spans),
+                            // which is all a filter directive observes.
+                            k += 1;
                         }
+                        // A `+` here is NOT a possessive suffix to
+                        // consume: the regex crate has no possessive
+                        // quantifiers, so `a{2}+` is a *stacked*
+                        // repetition — the `+` applies to the whole
+                        // preceding atom (here, the wrapped expansion
+                        // pushed below as one atom). Leave `k` on the
+                        // `+` so the main loop's quantifier-suffix arm
+                        // emits it after the expansion: `(?:aa)+`.
+                        // Swallowing it (the old lazy/possessive
+                        // treatment) silently changed `a{2}+` to `aa`.
                         // Cumulative OUTPUT cap checked *during* expansion
                         // (before allocating/pushing the expanded form):
                         // nested quantifiers multiply — each expansion
@@ -1937,6 +2048,21 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                 out.push_str("\\x3d");
                 i += 1;
                 frames.last_mut()?.atoms.push(start);
+            }
+            '#' if frames.last().is_some_and(|f| f.verbose) => {
+                // Verbose-mode comment: `#` runs to end-of-line and the
+                // engine ignores the whole span. Copy it verbatim (the
+                // terminating newline is handled by the whitespace arm
+                // below, and a comment may also run to EOF) but
+                // register no atom and open no frames for its content:
+                // `(`, `{`, `,` etc. inside a comment are not pattern
+                // structure — letting them register shifted every
+                // following quantifier expansion and group depth.
+                // Class and escaped `\#` never reach this arm.
+                while i < chars.len() && chars[i] != '\n' {
+                    out.push(chars[i]);
+                    i += 1;
+                }
             }
             _ => {
                 // Verbose (`(?x)`) whitespace is ignored by the regex
@@ -2946,12 +3072,27 @@ mod tests {
             split_directives(r"t[{msg=a\,b}]=info, valid=debug"),
             vec![r"t[{msg=a\,b}]=info", " valid=debug"]
         );
-        // regex-crate `\b{start}`-family assertions are preserved
-        // verbatim, not literalized to `\x7bstart\x7d`.
-        let rw = |v: &str| rewrite_field_value(v).unwrap();
-        assert_eq!(rw(r"\b{start}a{2}"), r"\b{start}(?:aa)");
-        assert_eq!(rw(r"\b{end-half}x"), r"\b{end-half}x");
-        assert_eq!(rw(r"a\b{end}"), r"a\b{end}");
+        // regex-crate `\b{start}`-family assertions: preserving the
+        // braces verbatim breaks the rebuilt directive (upstream's
+        // field tokenizer ends the field at the inner `}`), and
+        // hex-escaping them would match literal text — so our rewrite
+        // is SKIPPED for any field carrying one (`None`), and the
+        // caller falls back to the upstream parse of the original
+        // value, which handles the assertion correctly. (Residual,
+        // documented in `rewrite_field_value`: a boundary assertion
+        // combined with a `{n,m}` quantifier in one field keeps
+        // upstream's quantifier mis-split.)
+        assert_eq!(rewrite_field_value(r"\b{start}a{2}"), None);
+        assert_eq!(rewrite_field_value(r"\b{end-half}x"), None);
+        assert_eq!(rewrite_field_value(r"a\b{end}"), None);
+        // Residual (verified against tracing-subscriber): upstream's
+        // field tokenizer truncates the value at the assertion's
+        // inner `}` (`\b{start` fails regex compilation), so a field
+        // directive carrying `\b{…}` is dropped by the upstream parse
+        // with or without our rewrite — skipping the rewrite at
+        // least never literalizes the assertion into a
+        // wrong-matching directive, and directives without boundary
+        // assertions are unaffected.
     }
 
     #[test]
@@ -2973,6 +3114,22 @@ mod tests {
         assert_eq!(rw(r"(?-x:(?x)a {2})"), r"(?-x:(?x)(?:a a ))");
         // Outside x-mode a space IS the quantified atom.
         assert_eq!(rw("a {2}"), "a(?:  )");
+        // A `+` after a `{n,m}` quantifier is a STACKED repetition on
+        // the whole expansion (the regex crate has no possessive
+        // quantifiers), not a suffix to swallow: `a{2}+` is `(?:aa)+`,
+        // and a following lazy `?` rides along in the output.
+        assert_eq!(rw("a{2}+"), "(?:aa)+");
+        assert_eq!(rw("a{2}+?"), "(?:aa)+?");
+        // Verbose-mode `#` comments run to end-of-line: their content
+        // opens no frames and registers no atoms (the `( {2}` inside
+        // the comment is inert), while a quantifier after the comment
+        // still expands over its real preceding atom.
+        assert_eq!(rw("(?x)a # ( {2}\n b{2}"), "(?x)a # ( {2}\n (?:bb)");
+        // X-mode spaced group headers: whitespace/comments after `(?`
+        // still parse the flags (`(? x : …)` is verbose inside), and a
+        // spaced named group de-captures on repeat copies.
+        assert_eq!(rw(r"(?x:(? x : a {2}))"), r"(?x:(? x : (?:a a )))");
+        assert_eq!(rw(r"(?x)(? P <x> a){2}"), r"(?x)(?:(? P <x> a)(?: a))");
     }
 
     #[test]

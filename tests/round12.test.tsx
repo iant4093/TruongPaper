@@ -436,6 +436,86 @@ describe('load', () => {
     }
   });
 
+  it('round-47 #94 (round12): presets MALFORMED resolved legs — string/array/null-entry/non-array-list/id-less entries soft-fail the presets slice DISTINCTLY (presetsLoadFailed, prior preserved, not loaded-claimed), whole load still lands', async () => {
+    const priorPresets = { 'workshop:1': [{ presetId: 'keep-p47', wallpaperId: 'workshop:1', name: 'Keep47', properties: {}, adjustments: {} }] } as never;
+    const malformedPayloads: unknown[] = [
+      'not-an-object',
+      [{ presetId: 'array-p47' }],
+      { 'workshop:1': [null] },
+      { 'workshop:1': 'not-a-list' },
+      { 'workshop:1': [{ name: 'Id-less47', properties: {}, adjustments: {} }] },
+      { 'workshop:1': [{ presetId: 42, wallpaperId: 'workshop:1', name: 'Numeric47', properties: {}, adjustments: {} }] },
+    ];
+    for (const payload of malformedPayloads) {
+      invokeMock.mockClear();
+      useAppStore.setState({
+        presetsByWallpaper: priorPresets, presetsLoaded: true, presetsLoadFailed: false,
+        loaded: false, loadFailed: false,
+      });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'wallpaper_list_presets') return payload;
+        if (cmd === 'monitors_list') return [{ monitorId: 'M1', userPaused: false }];
+        if (cmd === 'library_list_wallpapers') return [item('workshop:1')];
+        if (cmd === 'photo_get_status') return { filterMode: 'all', cachedBytes: 47 };
+        if (cmd === 'settings_get') return { fpsCap: 47 };
+        if (cmd === 'photo_list_albums') return [];
+        if (cmd === 'playlist_list') return [];
+        return null;
+      });
+      await expect(useAppStore.getState().refreshAll()).resolves.toBeUndefined();
+      const s = useAppStore.getState();
+      expect(s.loaded).toBe(true);
+      expect(s.loadFailed).toBe(false);
+      // Presets slice soft-failed: failure flagged, loaded NOT claimed
+      // (distinct shape-failure semantics, albums twin), prior map intact.
+      expect(s.presetsLoadFailed).toBe(true);
+      expect(s.presetsLoaded).toBe(false);
+      expect(s.presetsByWallpaper).toEqual(priorPresets);
+      // Other slices land their distinct values.
+      expect(s.wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:1']);
+      expect(s.settings).toMatchObject({ fpsCap: 47 });
+    }
+  });
+
+  it('round-47 #94 (round12): playlists RESOLVED-malformed leg — malformed entries/non-array soft-fail ONLY the playlists slice (prior + selection survive, playlistsLoaded false), whole load still lands', async () => {
+    const priorPlaylists = [{ playlistId: 'keep47pl', name: 'Keep47pl', mode: 'mixed', intervalSeconds: 60, items: [] }];
+    const malformedPayloads: unknown[] = [
+      [null],
+      [{ name: 'Id-less47pl', mode: 'mixed', intervalSeconds: 60, items: [] }],
+      [{ playlistId: 42, name: 'Numeric47pl', mode: 'mixed', intervalSeconds: 60, items: [] }],
+      'not-an-array',
+      [{ playlistId: 'good47pl', name: 'Good47pl', mode: 'mixed', intervalSeconds: 60, items: [] }, null],
+    ];
+    for (const payload of malformedPayloads) {
+      invokeMock.mockClear();
+      useAppStore.setState({
+        playlists: priorPlaylists as never, playlistsLoaded: true, selectedPlaylistId: 'keep47pl',
+        loaded: false, loadFailed: false,
+      });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'playlist_list') return payload;
+        if (cmd === 'monitors_list') return [{ monitorId: 'M1', userPaused: false }];
+        if (cmd === 'library_list_wallpapers') return [item('workshop:1')];
+        if (cmd === 'photo_get_status') return { filterMode: 'all', cachedBytes: 48 };
+        if (cmd === 'settings_get') return { fpsCap: 48 };
+        if (cmd === 'photo_list_albums') return [];
+        if (cmd === 'wallpaper_list_presets') return {};
+        return null;
+      });
+      await expect(useAppStore.getState().refreshAll()).resolves.toBeUndefined();
+      const s = useAppStore.getState();
+      expect(s.loaded).toBe(true);
+      expect(s.loadFailed).toBe(false);
+      // Soft-fail slice, not whole load: gate reads false (never proven
+      // loaded by this malformed read), prior list + selection survive.
+      expect(s.playlistsLoaded).toBe(false);
+      expect(s.playlists).toEqual(priorPlaylists);
+      expect(s.selectedPlaylistId).toBe('keep47pl');
+      expect(s.settings).toMatchObject({ fpsCap: 48 });
+      expect(s.wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:1']);
+    }
+  });
+
   it('round-46 #94 (round12): light-load REJECTING invoke — a rejected light fetch flags loadFailed, lands NO slices (all-or-nothing), keeps prior state; the next light success clears it', async () => {
     const priorMonitors = [{ monitorId: 'M-prior46', userPaused: false, name: 'Prior' } as never];
     const priorWallpapers = [item('workshop:prior46')];

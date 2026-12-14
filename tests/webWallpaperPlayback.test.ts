@@ -578,7 +578,27 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   const clearIntervalNative = vi.fn((handle: number) => { timerHandles.delete(handle); });
   // Sandbox Element/AudioContext so creation-while-paused paths are exercised.
   class FakeAnimation {
-    playState = 'running';
+    // Round-50 #93 throwing-playState MODE: a real prototype accessor
+    // pair (backing level) so a test can poison reads from birth
+    // (constructor/animate options) or mid-flight
+    // (setThrowingPlayStateForTest) while writes still land — the
+    // preload's guarded reads must treat unknown as 'running' without
+    // any getter escape. Heal returns the backing level readably.
+    private playStateLevel = 'running';
+    private playStateThrowing = false;
+    pauseCalls = 0;
+    playCalls = 0;
+    reverseCalls = 0;
+    get playState() {
+      if (this.playStateThrowing) throw new Error('FakeAnimation playState getter exploded50');
+      return this.playStateLevel;
+    }
+    set playState(value: string) { this.playStateLevel = value; }
+    setThrowingPlayStateForTest(throwing: boolean) { this.playStateThrowing = throwing; }
+    healPlayStateForTest(): string {
+      this.playStateThrowing = false;
+      return this.playStateLevel;
+    }
     // Real prototype playbackRate accessor: the preload's rate-setter trap
     // looks up the descriptor on Animation.prototype (walking the chain)
     // and only installs when a configurable setter exists — a plain field
@@ -623,6 +643,12 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       this.keyframes = args[0];
       this.timelineArg = args[1];
       this.id = (args[2] as { id?: string } | undefined)?.id ?? '';
+      // Throwing-playState mode from birth (round-50 #93): poisoned
+      // BEFORE the preload's creation wraps read playState, so the
+      // ctor/animate wrap legs exercise guarded reads at creation.
+      if ((args[2] as { throwingPlayState?: unknown } | undefined)?.throwingPlayState === true) {
+        this.playStateThrowing = true;
+      }
       // Timeline lands on the INTERNAL SLOT (timelineLevel), bypassing the
       // prototype `timeline` setter (round-25): assigning through the JS
       // setter fired the preload's prototype seek trap DURING construction,
@@ -632,8 +658,8 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       // the fake must too, so the wraps are the only pausers at creation.
       if (args.length > 1) this.timelineLevel = args[1];
     }
-    pause() { this.playState = 'paused'; }
-    play() { this.playState = 'running'; }
+    pause() { this.pauseCalls += 1; this.playState = 'paused'; }
+    play() { this.playCalls += 1; this.playState = 'running'; }
     // The preload wraps Animation.prototype.play AND .reverse: both are
     // direct WAAPI starts that must re-pause/rate-sync while paused.
     // Native reverse() negates the playback rate (a zero rate lands at
@@ -644,6 +670,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     // setter would let the preload's rate-setter TRAP do the re-sync and
     // the reverse-wrap sign-sync leg would pass with the wrap deleted.
     reverse() {
+      this.reverseCalls += 1;
       this.rateLevel = this.rateLevel === 0 ? -1 : -this.rateLevel;
       this.playState = 'running';
     }
@@ -791,7 +818,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       }
       return this.children;
     }
-    animate(keyframes?: unknown, options?: { id?: string }) { return new FakeAnimation(keyframes, undefined, options); }
+    animate(keyframes?: unknown, options?: { id?: string; throwingPlayState?: boolean }) { return new FakeAnimation(keyframes, undefined, options); }
     attachShadow(init?: { mode?: string }) {
       const root = new FakeShadowRoot(this);
       // Real semantics: a CLOSED root is returned to the caller but is
@@ -2705,20 +2732,31 @@ it('Attr node fakes throw for REUSED and DETACHED nodes (real DOM attachment sem
   expect(source2.src).toBe('');
 });
 
-it('paused Attr-THROW legs: a throwing set/removeAttributeNode clears only the TARGET element deferred play (production clears before the native call)', async () => {
+it('paused Attr-THROW legs: a throwing setAttributeNode clears only the TARGET element deferred play (production clears before the native call), while a throwing removeAttributeNode clears NOTHING (round-50 presence-probe + clear-after-native-success)', async () => {
   const p = page();
   const { win, idle, playing } = p;
-  // Leg 1 — the throwing op targets idle itself: the media wrap clears
-  // idle's deferred play BEFORE the native removeAttributeNode throws
-  // /not associated/ for the detached node (web-wallpaper-playback.js
-  // media wraps clear-then-call), so the deferred play does NOT survive
-  // on idle — while the control (playing) still replays.
+  // Leg 1 — removeAttributeNode THROWS for a detached node: the round-50
+  // wrap probes presence, calls native FIRST (throws /not associated/),
+  // and only then would reset — so the throw propagates before any
+  // clear and idle's deferred play SURVIVES to replay at thaw (the old
+  // unconditional pre-native clear discarded it for a no-op removal).
   win.__truongpaper_set_paused(true);
   await idle.play();
   await playing.play();
   expect(() => idle.removeAttributeNode({ name: 'src', value: 'detached.mp4' })).toThrow(/not associated/);
   win.__truongpaper_set_paused(false);
-  expect(idle.paused).toBe(true); // NOT replayed: cleared pre-native, throw or not
+  expect(idle.paused).toBe(false); // SURVIVED: native threw before the clear
+  expect(playing.paused).toBe(false); // control replayed
+  // Leg 1b — a SUCCESSFUL removal of an ATTACHED src node still resets:
+  // presence probe hits, native succeeds, clear lands after it.
+  const attachedSrc = { name: 'src', value: 'attached-remove.mp4' };
+  idle.setAttributeNode(attachedSrc);
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  expect(idle.removeAttributeNode(attachedSrc)).toBe(attachedSrc);
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed: attached removal reset the intent
   expect(playing.paused).toBe(false); // control replayed
   // Leg 2 — the throwing op targets the OTHER element: playing tries to
   // setAttributeNode a node already owned by idle (/already in use/). The
@@ -8685,14 +8723,23 @@ it('round-37 #26a: throwing context.state BETWEEN good contexts — pause + thaw
   expect(() => win.__truongpaper_set_paused(true)).not.toThrow();
   expect(good1.suspend).toHaveBeenCalledTimes(1);
   expect(good2.suspend).toHaveBeenCalledTimes(1); // CONTINUED past the throwing-state context
+  // Round-50 #93 (stale-assert fix): unknown state reads as RUNNING in
+  // the pause sweep (round-49 guarded read), so the bad context IS
+  // suspend-called exactly once — the old "never suspended" pin
+  // canonized the collector-skip bug. (Prod-owned if this fails.)
+  expect(badState.suspend).toHaveBeenCalledTimes(1);
   expect(playing.paused).toBe(true); // media sweep after the contexts still ran
   expect(animation.playState).toBe('paused'); // animation sweep still ran
-  // Heal the getter, then thaw: the goods resume (bad was never suspended).
+  // Heal the getter, then thaw: the goods resume, and the bad context
+  // resumes exactly once too — it IS in the host-suspended set (the
+  // suspend-called assert above), and the thaw resumes its set members
+  // without re-reading their pre-suspend state. (Round-50 #93: the old
+  // resume-0 pin matched the stale never-suspended assumption.)
   Object.defineProperty(badState, 'state', { configurable: true, writable: true, value: 'running' });
   win.__truongpaper_set_paused(false);
   expect(good1.resume).toHaveBeenCalledTimes(1);
   expect(good2.resume).toHaveBeenCalledTimes(1);
-  expect(badState.resume).toHaveBeenCalledTimes(0);
+  expect(badState.resume).toHaveBeenCalledTimes(1);
 });
 
 it('round-38 #21: throwing state poisoned AFTER pause (during suspended) — THAW collection guards exercised (liveSuspendedContexts skips it, liveMasterContexts skips it, addSuspendedContext sibling guard skips it)', async () => {
@@ -11275,5 +11322,200 @@ it('round-49 #93: ended-restart SPENT-NESS downstream at all 3 consumption sites
     expect(el.playCurrentTimes).toEqual([66]);
     expect(playing.paused).toBe(false);
   }
+});
+
+// ---------------------------------------------------------------------------
+// Round-50 slice 93: throwing-playState sweeps/wraps/creation, AudioContext
+// flip-flop poison, sync-throw + thaw-ended off-document volume probes,
+// and the rejected-play paused-poisoned cleanup.
+
+it('round-50 #93: pauseAnimations sweep with a throwing-playState animation BETWEEN goods — guarded read treats unknown as running (its pause() still runs, sweep continues to siblings), and the thaw replays it the same way', () => {
+  const p = page();
+  const { win, animation, reveal } = p;
+  let badLevel = 'running';
+  let badPause = 0;
+  let badPlay = 0;
+  const badAnim: Record<string, unknown> = {
+    id: 'sweep-throw-50',
+    playbackRate: 1,
+    pause() { badPause += 1; badLevel = 'paused'; },
+    play() { badPlay += 1; badLevel = 'running'; },
+  };
+  Object.defineProperty(badAnim, 'playState', {
+    configurable: true, enumerable: true,
+    get() { throw new Error('sweep playState exploded50'); },
+    set(v: string) { badLevel = v; },
+  });
+  const otherAnim = {
+    id: 'sweep-other-50',
+    playState: 'running',
+    playbackRate: 1,
+    pause() { this.playState = 'paused'; },
+    play() { this.playState = 'running'; },
+  };
+  const live = p.document.getAnimations() as unknown[];
+  live.splice(1, 0, badAnim);
+  live.push(otherAnim);
+  expect(() => win.__truongpaper_set_paused(true)).not.toThrow();
+  expect(animation.playState).toBe('paused');
+  expect(badPause).toBe(1); // unknown treated as running: pause still landed
+  expect(badLevel).toBe('paused');
+  expect(otherAnim.playState).toBe('paused'); // CONTINUED past the hostile entry
+  expect(reveal.playState).toBe('running');
+  expect(() => win.__truongpaper_set_paused(false)).not.toThrow();
+  expect(badPlay).toBe(1);
+  expect(badLevel).toBe('running');
+  expect(animation.playState).toBe('running');
+  expect(otherAnim.playState).toBe('running');
+});
+
+it('round-50 #93: play()/reverse() while host-paused with a POISONED playState (FakeAnimation throwing mode) — wrapped calls do not throw, re-pause lands, and reverse keeps its negated rate', () => {
+  const p = page();
+  const { win } = p;
+  type AnimCtor = new (keyframes?: unknown, timeline?: unknown, options?: { id?: string }) => InstanceType<typeof p.FakeAnimation>;
+  const Anim = (win as unknown as { Animation: AnimCtor }).Animation;
+  win.__truongpaper_set_paused(true);
+  const anim = new Anim(undefined, undefined, { id: 'poison-play-50' });
+  expect(anim.playState).toBe('paused'); // born-paused via the wrapped ctor
+  anim.setThrowingPlayStateForTest(true);
+  const pausesBefore = anim.pauseCalls;
+  expect(() => anim.play()).not.toThrow();
+  expect(anim.playCalls).toBeGreaterThanOrEqual(1);
+  expect(anim.pauseCalls).toBe(pausesBefore + 1); // wrap re-paused despite unreadable state
+  expect(() => anim.reverse()).not.toThrow();
+  expect(anim.reverseCalls).toBe(1);
+  expect(anim.pauseCalls).toBe(pausesBefore + 2);
+  expect(anim.healPlayStateForTest()).toBe('paused');
+  expect(anim.playbackRate).toBe(-1); // reverse negation preserved through the guarded sync
+  win.__truongpaper_set_paused(false);
+});
+
+it('round-50 #93: FakeAnimation throwing-playState CREATION legs — ctor-form and animate()-form animations born poisoned while host-paused are born-paused by the creation wraps (guarded read, pause lands, no escape), with a normal control', () => {
+  const p = page();
+  const { win } = p;
+  win.__truongpaper_set_paused(true);
+  // Through window.Animation — the preload's WRAPPED constructor (the
+  // raw fake class would bypass the creation wrap entirely).
+  type AnimCtor = new (keyframes?: unknown, timeline?: unknown, options?: { id?: string; throwingPlayState?: boolean }) => InstanceType<typeof p.FakeAnimation>;
+  const Anim = (win as unknown as { Animation: AnimCtor }).Animation;
+  const ctorAnim = new Anim(undefined, undefined, { id: 'ctor-throw-50', throwingPlayState: true });
+  expect(ctorAnim.pauseCalls).toBe(1);
+  expect(ctorAnim.healPlayStateForTest()).toBe('paused');
+  const element = new p.FakeElement();
+  const animateAnim = element.animate(undefined, { id: 'animate-throw-50', throwingPlayState: true }) as InstanceType<typeof p.FakeAnimation>;
+  expect(animateAnim.pauseCalls).toBe(1);
+  expect(animateAnim.healPlayStateForTest()).toBe('paused');
+  const okAnim = element.animate(undefined, { id: 'animate-ok-50' }) as InstanceType<typeof p.FakeAnimation>;
+  expect(okAnim.playState).toBe('paused'); // control: unpoisoned creation also born-paused
+  win.__truongpaper_set_paused(false);
+});
+
+it('round-50 #93: AudioContext flip-flop sibling poison — a context whose state getter alternates running/throwing between reads sits BETWEEN two goods; pause+thaw sweeps continue past it, goods suspend/resume exactly once, and the flip-flop context is suspend-called (unknown reads as running)', async () => {
+  const p = page();
+  const { win, AudioNode, playing, animation } = p;
+  const makeContext = () => {
+    const ctx = {
+      destination: {},
+      state: 'running' as string,
+      createGain: vi.fn(() => ({ gain: { value: 1 } })),
+      addEventListener: vi.fn(),
+      suspend: vi.fn(async () => { ctx.state = 'suspended'; }),
+      resume: vi.fn(async () => { ctx.state = 'running'; }),
+    };
+    new AudioNode(ctx).connect(ctx.destination);
+    return ctx;
+  };
+  win.__truongpaper_set_volume(0.5);
+  await playing.play();
+  const good1 = makeContext();
+  const flip = makeContext();
+  const good2 = makeContext();
+  let flipReads = 0;
+  Object.defineProperty(flip, 'state', {
+    configurable: true,
+    get() {
+      flipReads += 1;
+      if (flipReads % 2 === 0) throw new Error('flip state getter exploded50');
+      return 'running';
+    },
+  });
+  expect(() => win.__truongpaper_set_paused(true)).not.toThrow();
+  expect(good1.suspend).toHaveBeenCalledTimes(1);
+  expect(good2.suspend).toHaveBeenCalledTimes(1); // CONTINUED past the flip-flop sibling
+  expect(flip.suspend).toHaveBeenCalledTimes(1); // unknown reads as running at the sweep
+  expect(playing.paused).toBe(true);
+  expect(animation.playState).toBe('paused');
+  Object.defineProperty(flip, 'state', { configurable: true, writable: true, value: 'running' });
+  expect(() => win.__truongpaper_set_paused(false)).not.toThrow();
+  expect(good1.resume).toHaveBeenCalledTimes(1);
+  expect(good2.resume).toHaveBeenCalledTimes(1);
+  expect(flip.resume).toHaveBeenCalledTimes(1);
+});
+
+it('round-50 #93: wrapped play() SYNC-THROW on an off-document element — throw surfaces verbatim, the element leaves activeMedia (volume probe: later set_volume does NOT reach it while the document control syncs), and a healed retry re-tracks it', async () => {
+  const p = page();
+  const { win, playing } = p;
+  const outsider = new p.Media();
+  outsider.tagName = 'AUDIO';
+  outsider.isConnected = false; // never-connected: document query cannot reach it
+  win.__truongpaper_set_volume(0.5);
+  outsider.failPlaySync = true;
+  expect(() => outsider.play()).toThrow('threw synchronously');
+  expect(outsider.paused).toBe(true);
+  expect(outsider.outputLevel()).toBeCloseTo(0.5); // synced by trackMedia at the play attempt
+  win.__truongpaper_set_volume(0.25);
+  expect(outsider.outputLevel()).toBeCloseTo(0.5); // NOT swept: deleted from activeMedia on sync-throw
+  expect(playing.outputLevel()).toBeCloseTo(0.25); // document control swept
+  outsider.failPlaySync = false;
+  await outsider.play();
+  expect(outsider.paused).toBe(false);
+  win.__truongpaper_set_volume(0.3);
+  expect(outsider.outputLevel()).toBeCloseTo(0.3); // re-tracked by the successful play
+});
+
+it('round-50 #93: thaw-ended OFF-DOCUMENT volume probe — an element that ends WHILE paused (no restart intent) is skipped at thaw AND deleted from activeMedia, so a later set_volume cannot reach the off-document element (document control still syncs)', async () => {
+  const p = page();
+  const { win, playing } = p;
+  const outsider = new p.Media();
+  outsider.tagName = 'AUDIO';
+  outsider.isConnected = false;
+  win.__truongpaper_set_volume(0.5);
+  await outsider.play();
+  expect(outsider.paused).toBe(false);
+  expect(outsider.outputLevel()).toBeCloseTo(0.5);
+  win.__truongpaper_set_paused(true);
+  expect(outsider.paused).toBe(true);
+  outsider.ended = true; // ends while paused: NO play-while-ended restart intent
+  const playsBefore = outsider.playCurrentTimes.length;
+  win.__truongpaper_set_paused(false);
+  expect(outsider.playCurrentTimes).toHaveLength(playsBefore); // thaw did not replay ended media
+  expect(outsider.paused).toBe(true);
+  win.__truongpaper_set_volume(0.25);
+  expect(outsider.outputLevel()).toBeCloseTo(0.5); // deleted from activeMedia at thaw: unswept
+  expect(playing.outputLevel()).toBeCloseTo(0.25);
+});
+
+it('round-50 #93: rejected-play PAUSED-POISONED cleanup — the rejection cleanup reads `paused` through a throwing getter: the read is guarded (no escape, rejection still surfaces) and the element STAYS tracked (volume probe syncs it, unlike a clean rejection which deletes it)', async () => {
+  const p = page();
+  const { win } = p;
+  const extra = new p.Media();
+  extra.tagName = 'AUDIO';
+  win.__truongpaper_set_volume(0.5);
+  extra.failPlay = true; // native play() rejects and leaves it paused
+  let pausedLevel = true;
+  Object.defineProperty(extra, 'paused', {
+    configurable: true, enumerable: true,
+    get() { throw new Error('paused getter exploded50'); },
+    set(v: boolean) { pausedLevel = v; },
+  });
+  await expect(extra.play()).rejects.toThrow('play() was rejected');
+  await Promise.resolve();
+  await Promise.resolve();
+  win.__truongpaper_set_volume(0.25);
+  expect(extra.outputLevel()).toBeCloseTo(0.25); // STILL tracked: guarded cleanup kept it
+  Object.defineProperty(extra, 'paused', { configurable: true, writable: true, enumerable: true, value: pausedLevel });
+  extra.failPlay = false;
+  await extra.play();
+  expect(extra.paused).toBe(false); // healed element plays normally
 });
 

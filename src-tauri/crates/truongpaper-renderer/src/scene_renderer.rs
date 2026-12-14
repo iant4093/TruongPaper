@@ -1008,15 +1008,23 @@ fn fs_layer_color(in: VsOut) -> @location(0) vec4<f32> {
     let mode = i32(u.color.x + 0.5);
     var rgb = l;
     switch mode {
-        case 1, 5: { rgb = min(b, l); }
+        case 1: { rgb = min(b, l); }
+        // Darker Color (WE imageblending enum): the WHOLE colour with
+        // the lesser total luminance wins — not case 1's per-channel
+        // min, which mixes channels from both colours into a third
+        // colour neither input had.
+        case 5: { rgb = select(l, b, dot(b, vec3<f32>(0.3, 0.59, 0.11)) <= dot(l, vec3<f32>(0.3, 0.59, 0.11))); }
         case 2: { rgb = b * l; }
         case 3: { rgb = select(1.0 - min(vec3(1.0), (1.0 - clamp(b, vec3(0.0), vec3(1.0))) / l), l, l <= vec3(0.0)); }
         case 4: { rgb = max(b + l - 1.0, vec3(0.0)); }
         case 20: { rgb = max(b - l, vec3(0.0)); }
-        case 6, 10: { rgb = max(b, l); }
+        case 6: { rgb = max(b, l); }
+        // Lighter Color: the whole colour with the greater total
+        // luminance wins (mirrors Darker Color case 5).
+        case 10: { rgb = select(l, b, dot(b, vec3<f32>(0.3, 0.59, 0.11)) >= dot(l, vec3<f32>(0.3, 0.59, 0.11))); }
         case 7: { rgb = b + l - b * l; }
         case 8: { rgb = select(min(vec3(1.0), b / max(1.0 - l, vec3(1e-4))), l, l >= vec3(1.0)); }
-        case 9: { rgb = b + l; }
+        case 9: { rgb = min(b + l, vec3<f32>(1.0)); }
         case 11: { rgb = mix(2.0 * b * l, 1.0 - 2.0 * (1.0 - b) * (1.0 - l), step(vec3(0.5), b)); }
         case 12: {
             let low = b - (1.0 - 2.0 * l) * b * (1.0 - b);
@@ -1648,6 +1656,12 @@ struct GpuEffectLayer {
     /// frees budget can retry the allocation (see
     /// `refresh_effect_layer_size`).
     output_desired: bool,
+    /// Set by `refresh_effect_layer_size` when a previously-missing
+    /// (budget-failed) target/output allocation retries successfully:
+    /// gates the degraded-step rebuild in `rebind_effect_layer` so a
+    /// plain rebind never recompiles passes that failed for other
+    /// reasons. Consumed (cleared) by that rebuild.
+    targets_retried: bool,
 }
 
 /// Render group of a composition layer (Wallpaper Engine composition layers render their
@@ -1861,6 +1875,14 @@ pub struct SceneRenderer {
     /// load, with the reason. Without this negative cache every layer naming the same bad
     /// texture re-decoded it from disk on the render thread.
     failed_textures: HashMap<String, String>,
+    /// Remounted VFS retained from the last load, for rebuilding
+    /// degraded effect steps (`Pass(None)` / passthrough copies) when
+    /// a budget-failed target allocation retries successfully on a
+    /// live resize — `render` has no VFS handle, and `build_we_pass`
+    /// needs one to read shader sources. Remounted from the load
+    /// VFS's public dirs (bundled dir carried over); rebuild failures
+    /// fail soft to the degraded step.
+    shader_vfs: Option<Box<WeVirtualFileSystem>>,
     layers: Vec<Option<GpuLayer>>,
     /// Composition layer whose group each layer draws into (`None` = the scene).
     group_owner: Vec<Option<usize>>,
@@ -2129,10 +2151,10 @@ fn uploaded_resolution(resolution: Vec4, uploaded: (u32, u32)) -> (Vec4, [f32; 2
 }
 
 /// `images[0][0]` of a `.tex` decoded to RGBA8.
-struct DecodedTex {
-    rgba: Vec<u8>,
-    width: u32,
-    height: u32,
+pub struct DecodedTex {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
     resolution: Vec4,
     uv_scale: [f32; 2],
     format: TexFormat,
@@ -2141,7 +2163,7 @@ struct DecodedTex {
 }
 
 /// Result of decoding a `.tex` asset.
-enum TexDecode {
+pub enum TexDecode {
     Image(DecodedTex),
     /// `FIF_MP4` texture: frames come from a platform decoder at runtime
     /// ([`SceneRenderer::upload_video_frame`]); `width`/`height` size the placeholder texture.
@@ -2159,6 +2181,12 @@ pub struct PredecodedTextures {
 }
 
 impl PredecodedTextures {
+    /// The decoded result recorded for `path`, when predecode covered
+    /// it (the scene texture paths from `scene_texture_paths`).
+    pub fn get(&self, path: &str) -> Option<&Result<TexDecode, String>> {
+        self.map.get(path)
+    }
+
     pub fn len(&self) -> usize {
         self.map.len()
     }
@@ -4164,6 +4192,22 @@ fn decode_tex_file(bytes: &[u8]) -> Result<TexDecode, String> {
     }))
 }
 
+/// Bind-group layout entries of the color-blend backdrop (group 1 of
+/// `fs_layer_color`: the non-filterable scene-copy texture), shared
+/// with the smoke example so its hand-built layout matches production.
+pub fn color_blend_backdrop_layout_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
+    [wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }]
+}
+
 pub fn simple_layout_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
     let vis = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
     [
@@ -4248,7 +4292,7 @@ pub fn particle_refract_bind_group_layout_entries() -> [wgpu::BindGroupLayoutEnt
     ]
 }
 
-fn layer_vertex_layout(attrs: &[wgpu::VertexAttribute]) -> wgpu::VertexBufferLayout<'_> {
+pub fn layer_vertex_layout(attrs: &[wgpu::VertexAttribute]) -> wgpu::VertexBufferLayout<'_> {
     wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<LayerVertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
@@ -4256,7 +4300,11 @@ fn layer_vertex_layout(attrs: &[wgpu::VertexAttribute]) -> wgpu::VertexBufferLay
     }
 }
 
-const COMPOSITE_ATTRS: [wgpu::VertexAttribute; 2] =
+/// Production `LayerVertex` vertex attributes for the scene composite
+/// pipelines (position + texcoord), shared with the smoke example so
+/// its hand-built pipelines validate the exact layout production draws
+/// with (mirrors [`PARTICLE_ATTRS`]).
+pub const COMPOSITE_ATTRS: [wgpu::VertexAttribute; 2] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2];
 /// Production `SpriteParticleVertex` layout (68-byte stride), shared
 /// with the smoke example's hand-built particle pipelines so they
@@ -4393,16 +4441,7 @@ impl SceneRenderer {
         let color_blend_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("scene_color_blend_backdrop"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                }],
+                entries: &color_blend_backdrop_layout_entries(),
             });
         let color_blend_pipeline = Self::build_composite_pipeline(
             device,
@@ -4462,6 +4501,7 @@ impl SceneRenderer {
             model_depth_live_synced: 0,
             particle_buffer_bytes_left: MAX_FBO_BYTES,
             puppet_cache: HashMap::new(),
+            shader_vfs: None,
         };
         for blend in [
             BlendMode::Normal,
@@ -5058,6 +5098,9 @@ impl SceneRenderer {
         if let Some(view) = base_copy_view {
             fx.base_copy = Some(self.make_simple_draw(device, view));
         }
+        // Consume the target-retry flag up front (see the rebuild below).
+        let targets_retried = fx.targets_retried;
+        fx.targets_retried = false;
         let GpuEffectLayer {
             plan,
             targets,
@@ -5074,6 +5117,125 @@ impl SceneRenderer {
                 targets.get(&RenderTargetId::FboA),
             ) {
                 pass.texel_scale = shrink_ratio((d.width, d.height), (t.width, t.height));
+            }
+        }
+        // Target-retry rebuild: steps degraded at load because their
+        // target allocation budget-failed (`Pass(None)`, or a
+        // passthrough `Copy` of the pre-effect buffer for a failed
+        // effect) rebuild for real now that the retry allocated the
+        // target. Gated on `targets_retried` (set only by a successful
+        // retry allocation in `refresh_effect_layer_size`) so plain
+        // rebinds never recompile unrelated broken passes; a rebuild
+        // that still fails keeps the degraded step for the next retry.
+        if targets_retried {
+            if let Some(vfs) = self.shader_vfs.as_deref() {
+                let target_format = |id: &RenderTargetId| match id {
+                    RenderTargetId::FullFrame | RenderTargetId::Scene => Some(HDR_FORMAT),
+                    other => targets.get(other).map(|t: &GpuTarget| t.format),
+                };
+                let mut rebuilt_effects: std::collections::HashSet<usize> = Default::default();
+                for (gpu_step, plan_step) in steps.iter_mut().zip(plan.steps.iter()) {
+                    let EffectStep::Pass(p) = plan_step else {
+                        continue;
+                    };
+                    if !matches!(gpu_step, GpuStep::Pass(None) | GpuStep::Copy { .. }) {
+                        continue;
+                    }
+                    let Some(fmt) = target_format(&p.target) else {
+                        continue;
+                    };
+                    let mut bindings: BTreeMap<u32, SlotBinding<'_>> = BTreeMap::new();
+                    for (slot, b) in &p.textures {
+                        bindings.insert(
+                            *slot,
+                            match b {
+                                TextureBinding::Target(id) => self.target_binding(
+                                    id,
+                                    targets,
+                                    plan.all_fbos().find(|f| &f.id == id).and_then(|f| f.uvs),
+                                ),
+                                TextureBinding::Asset(path) => self.asset_binding(path),
+                            },
+                        );
+                    }
+                    let tex0_format = match p.textures.get(&0) {
+                        Some(TextureBinding::Asset(path)) => {
+                            self.textures.get(path).and_then(|t| t.tex_format)
+                        }
+                        _ => None,
+                    };
+                    if let Ok(mut pass) = self.build_we_pass(
+                        device,
+                        vfs,
+                        &p.shader,
+                        &p.combos,
+                        &p.constants,
+                        &bindings,
+                        tex0_format,
+                        p.target.clone(),
+                        fmt,
+                        p.blending,
+                    ) {
+                        pass.effect_index = p.effect_index;
+                        pass.pass_index = p.pass_index;
+                        if let (Some(d), Some(t)) = (
+                            plan.all_fbos().find(|f| f.id == p.target),
+                            targets.get(&p.target),
+                        ) {
+                            pass.texel_scale =
+                                shrink_ratio((d.width, d.height), (t.width, t.height));
+                        }
+                        *gpu_step = GpuStep::Pass(Some(Box::new(pass)));
+                        rebuilt_effects.insert(p.effect_index);
+                    }
+                }
+                if !rebuilt_effects.is_empty() {
+                    // Restore planned copies for effects whose passes
+                    // are whole again (every pass step is a real pass):
+                    // copies degraded to passthrough/`Pass(None)` ride
+                    // only on failed effects at load.
+                    let complete: std::collections::HashSet<usize> = rebuilt_effects
+                        .iter()
+                        .copied()
+                        .filter(|ei| {
+                            plan.steps
+                                .iter()
+                                .zip(steps.iter())
+                                .all(|(ps, gs)| match ps {
+                                    EffectStep::Pass(p) if p.effect_index == *ei => {
+                                        matches!(gs, GpuStep::Pass(Some(_)))
+                                    }
+                                    _ => true,
+                                })
+                        })
+                        .collect();
+                    for (gpu_step, plan_step) in steps.iter_mut().zip(plan.steps.iter()) {
+                        let EffectStep::Copy {
+                            source,
+                            target,
+                            effect_index,
+                            ..
+                        } = plan_step
+                        else {
+                            continue;
+                        };
+                        if !complete.contains(effect_index) {
+                            continue;
+                        }
+                        let degraded = matches!(gpu_step, GpuStep::Pass(None))
+                            || matches!(gpu_step, GpuStep::Copy { source: s, .. } if s != source);
+                        if degraded {
+                            *gpu_step = GpuStep::Copy {
+                                draw: self.make_simple_draw(
+                                    device,
+                                    self.target_binding(source, targets, None).view,
+                                ),
+                                source: source.clone(),
+                                target: target.clone(),
+                            };
+                        }
+                    }
+                }
             }
         }
         for (gpu_step, plan_step) in steps.iter_mut().zip(plan.steps.iter()) {
@@ -5280,7 +5442,7 @@ impl SceneRenderer {
                 refunded: false,
                 retry: false,
             });
-        } else if fx.output_desired && layer.id.is_some() {
+        } else if fx.direct.is_none() && fx.output_desired && layer.id.is_some() {
             // Load-time budget failure left no output entry: retry
             // the desired allocation now that shrinking jobs refund
             // first (pass 1) — it may fit this time.
@@ -5375,6 +5537,15 @@ impl SceneRenderer {
                 continue;
             }
             let (w, h) = allocated.unwrap_or((1, 1));
+            if job.retry
+                && allocated.is_some()
+                && matches!(job.kind, RebuildKind::Target(_) | RebuildKind::Output)
+            {
+                // A previously-missing target now exists: degraded
+                // steps (`Pass(None)`/passthrough copies) rebuild in
+                // the rebind below.
+                fx.targets_retried = true;
+            }
             match job.kind {
                 RebuildKind::Output => {
                     if let Some(id) = layer.id {
@@ -6060,6 +6231,16 @@ impl SceneRenderer {
         keep_textures: bool,
     ) -> Vec<String> {
         let mut warnings = Vec::new();
+        // Retain a remounted VFS for degraded-step rebuilds on target
+        // retry (see the `shader_vfs` field): same dirs + bundled dir
+        // as the load VFS, remounted so the mmap-backed packages get a
+        // second handle rather than cloning the (non-clone) mount.
+        {
+            let mut remounted =
+                WeVirtualFileSystem::mount(vfs.wallpaper_dir.clone(), vfs.core_assets_dir.clone());
+            remounted.bundled_assets_dir = vfs.bundled_assets_dir.clone();
+            self.shader_vfs = Some(Box::new(remounted));
+        }
         let (w, h) = clamp_scene_size(device, graph.scene_size);
         // Free what the previous scene left behind; this scene reloads what it needs.
         self.used_textures.clear();
@@ -7784,6 +7965,7 @@ impl SceneRenderer {
             group: None,
             members_need_full_frame: false,
             output_desired: false,
+            targets_retried: false,
         })
     }
 

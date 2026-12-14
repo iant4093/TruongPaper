@@ -547,4 +547,39 @@ describe('Import URL and slug parser', () => {
     expect(parseImportLink('000000')).toEqual({ kind: 'photo_album', albumSlug: '000000' });
     expect(parseImportLink('0000000000')).toEqual({ kind: 'photo_album', albumSlug: '0000000000' });
   });
+
+  it('round-50 #95: normalizeGuardPath spellings — backslash separators, %2e dot-segments (all four .. spellings), plain dot segments, and tab/newline-split markers all hit the failed-workshop terminal guard (null, never a bogus album slug), while markerless album forms still parse', () => {
+    const guardedNulls = [
+      // Backslash separators (URL parser treats \ as / for special schemes).
+      'https://steamcommunity.com/sharedfiles\\filedetails/?id=12345',
+      'https://steamcommunity.com\\sharedfiles\\filedetails',
+      'steam:\\url\\communityfilepage',
+      'https://steamcommunity.com/sharedfiles\\CommunityFilePage',
+      // %2e dot spellings.
+      'https://steamcommunity.com/sharedfiles/%2e/filedetails/?id=abc',
+      'https://steamcommunity.com/sharedfiles/%2E/filedetails/?id=abc',
+      'https://steamcommunity.com/sharedfiles/%2e%2e/sharedfiles/filedetails/?id=12345',
+      'https://steamcommunity.com/sharedfiles/.%2e/sharedfiles/filedetails/?id=abc',
+      'https://steamcommunity.com/sharedfiles/%2e./sharedfiles/filedetails/?id=abc',
+      'https://steamcommunity.com/%2e%2e/sharedfiles/filedetails/?id=abc',
+      // Plain dot segments.
+      'https://steamcommunity.com/sharedfiles/./filedetails/?id=abc',
+      'https://steamcommunity.com/sharedfiles/../sharedfiles/filedetails/?id=abc',
+      // Tab/LF/CR-split markers (URL parser removes them everywhere).
+      'https://steamcommunity.com/sharedfiles/file\tdetails/?id=abc',
+      'https://steamcommunity.com/sharedfiles/file\ndetails/?id=abc',
+      'https://steamcommunity.com/sharedfiles/communi\ttyfilepage',
+    ];
+    for (const input of guardedNulls) {
+      expect(parseImportLink(input), JSON.stringify(input)).toBeNull();
+    }
+    // Markerless forms are NOT guarded: host-root /album/filedetails is a
+    // real album slug, and a leading-.. album path still resolves.
+    expect(parseImportLink('https://iantruongphotography.com/album/filedetails')).toEqual({
+      kind: 'photo_album', albumSlug: 'filedetails',
+    });
+    expect(parseImportLink('../album/cape-horn-11-7')).toEqual({
+      kind: 'photo_album', albumSlug: 'cape-horn-11-7',
+    });
+  });
 });

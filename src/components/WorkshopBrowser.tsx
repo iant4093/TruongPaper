@@ -124,7 +124,10 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
       debounceTimerRef.current = undefined;
       const latest = inputRef.current;
       if (parseImportLink(latest)?.kind === 'steam_workshop') { pendingSearchRef.current = null; return; }
-      if (useAppStore.getState().inspectedWorkshop || previewingRef.current) { pendingSearchRef.current = latest; return; }
+      // Guarded live read: a throwing getState/inspectedWorkshop getter
+      // reads as "no preview open" instead of throwing the debounce timer.
+      const previewOpenNow = safeReadValue(() => useAppStore.getState().inspectedWorkshop, undefined);
+      if (previewOpenNow || previewingRef.current) { pendingSearchRef.current = latest; return; }
       if (previewRequest.current !== scheduledForPreviewRequest) {
         // Token moved again during this window: re-arm for the latest box
         // value under the current token instead of dropping the search.
@@ -297,7 +300,14 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   // when the preview settles (failure) or its modal closes (success) — not
   // only when a later browse load settles.
   const activatedTileRef = useRef<string | null>(null);
-  const inspectedId = useAppStore((s) => s.inspectedWorkshop?.workshopId ?? null);
+  // Guarded selector: a throwing inspectedWorkshop/workshopId getter (or a
+  // non-string id) reads as no preview (null), never a selector throw.
+  const inspectedId = useAppStore((s) => {
+    try {
+      const raw: unknown = s.inspectedWorkshop?.workshopId;
+      return typeof raw === 'string' && raw ? raw : null;
+    } catch { return null; }
+  });
   const focusPreviewTile = useCallback((id: string) => {
     const escaped = escapeCssAttributeValue(id);
     // An invalid selector (exotic id) is "no tile", never a throw.
@@ -321,9 +331,14 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
       // landed on <body>, bounded so a user focus move wins immediately.
       let attempts = 0;
       const tryRestore = () => {
-        const dialog = document.querySelector('[role="dialog"]');
-        const ae = document.activeElement;
-        const inDialog = dialog !== null && ae instanceof Node && dialog.contains(ae);
+        // Guarded frame reads: a throwing querySelector/activeElement
+        // read aborts this attempt instead of escaping the rAF loop.
+        let dialog: Element | null = null;
+        try { dialog = document.querySelector('[role="dialog"]'); } catch { dialog = null; }
+        let ae: Element | null = null;
+        try { ae = document.activeElement; } catch { ae = null; }
+        let inDialog = false;
+        try { inDialog = dialog !== null && ae instanceof Node && dialog.contains(ae); } catch { inDialog = false; }
         if (active && ae === document.body && !dialog) { focusPreviewTile(id); return; }
         if (attempts++ < 120 && (ae === document.body || inDialog)) requestAnimationFrame(tryRestore);
       };
@@ -364,7 +379,13 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
         // the tile when that modal closes instead.
         requestAnimationFrame(() => {
           if (request !== previewRequest.current) return;
-          if (!useAppStore.getState().inspectedWorkshop && document.activeElement === document.body) focusPreviewTile(id);
+          // Guarded frame reads: a throwing getState/inspectedWorkshop or
+          // activeElement read reads as "not stranded" (no restore) instead
+          // of escaping the frame.
+          const previewOpenAtFrame = safeReadValue(() => useAppStore.getState().inspectedWorkshop, undefined);
+          let stranded = false;
+          try { stranded = document.activeElement === document.body; } catch { stranded = false; }
+          if (!previewOpenAtFrame && stranded) focusPreviewTile(id);
         });
       } else if (pendingSearchRef.current !== null) {
         // Superseded settle (e.g. the tab-hide bump above): its token no
@@ -577,9 +598,13 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
         const tileAuthorValue: unknown = safeReadValue(() => item.author, undefined);
         const tileAuthor = typeof tileAuthorValue === 'string' && tileAuthorValue ? tileAuthorValue : 'Workshop creator';
         const tileSubscribersValue: unknown = safeReadValue(() => item.subscribers, undefined);
-        const tileSubscribers = typeof tileSubscribersValue === 'number' && Number.isFinite(tileSubscribersValue) ? tileSubscribersValue : 0;
+        // Non-negative subscribers: a negative count must never render
+        // "-5 subscribers".
+        const tileSubscribers = typeof tileSubscribersValue === 'number' && Number.isFinite(tileSubscribersValue) ? Math.max(0, tileSubscribersValue) : 0;
         const tileRatingValue: unknown = safeReadValue(() => item.rating, undefined);
-        const tileRating = typeof tileRatingValue === 'number' && Number.isFinite(tileRatingValue) ? tileRatingValue : 0;
+        // Rating clamped to the 0..5 star scale: "7/5" (or a negative
+        // rating passing the >0 gate) can never render.
+        const tileRating = typeof tileRatingValue === 'number' && Number.isFinite(tileRatingValue) ? Math.max(0, Math.min(5, tileRatingValue)) : 0;
         const tilePreviewUrl: unknown = safeReadValue(() => item.previewUrl, undefined);
         const tileType = workshopTypeFromTags(tileTags);
         return <button key={tileId} type="button" className="workshop-result card" data-workshop-tile={tileId} aria-label={`Preview ${tileTitle}`} aria-describedby={`workshop-tile-desc-${tileId}`} onClick={() => void preview(tileId)} disabled={!!previewing}>

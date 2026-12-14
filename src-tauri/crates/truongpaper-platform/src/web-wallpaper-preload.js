@@ -735,6 +735,25 @@
       }
     } catch (err) { /* best-effort */ }
   };
+  // Method-identity recheck before invoking (round-50, mirroring the
+  // directory `deliverFiles` stale-handler recheck): re-resolve the
+  // installed method through `resolveNow` (the same resolver that
+  // produced `capturedFn`) and report a stable replacement only when
+  // two further resolves agree on a DIFFERENT fn than the captured
+  // one. A fresh-per-access getter (every resolve a new bound
+  // identity, so the two re-resolves disagree with each other) is NOT
+  // a replacement — any bound instance is the same method slot, so
+  // delivery proceeds with the captured fn. A throwing re-resolve is
+  // UNKNOWN: report replaced (abort, never invoke the stale fn) so
+  // the attempt's records are unmarked and a later replay retries.
+  const methodIdentityStablyReplaced = (resolveNow, capturedFn) => {
+    let currentFn;
+    try { currentFn = resolveNow(); } catch (err) { return true; }
+    if (currentFn === capturedFn) return false;
+    let checkFn;
+    try { checkFn = resolveNow(); } catch (err) { return true; }
+    return checkFn === currentFn;
+  };
   // Per-listener+method "dispatch landed while unresolvable" sequence
   // (round-37): bumped by `deliverProperties` whenever a payload dispatch
   // finds no callable method. The watcher pairs it with the buffer
@@ -1134,6 +1153,31 @@
           deliveryCalled = false;
           continue;
         }
+        // Method-identity recheck before invoking (round-50, mirroring
+        // the directory stale-handler recheck): marking/copy above can
+        // run page getters that replace this method on the listener
+        // since `fn` was captured — invoking the stale fn would deliver
+        // to a handler no longer installed (the replacement receives
+        // this payload via its own setter/watcher replay). A stable
+        // replacement (or an unreadable re-read) aborts this delivery:
+        // unmark the called records (never invoked) and continue, so a
+        // later return of the captured fn still receives the payload.
+        // A fresh-per-access getter is not a replacement (see
+        // `methodIdentityStablyReplaced`) and proceeds with `fn`. The
+        // re-reads can themselves switch the listener or dispatch a
+        // newer generation, so both are rechecked last, as in the
+        // directory reconcile's post-handler staleness recheck.
+        const generationBeforeMethodRecheck = payloadGeneration(name);
+        if (methodIdentityStablyReplaced(() => listener[name], fn)
+            || propertyListener !== listener
+            || payloadGeneration(name) !== generationBeforeMethodRecheck) {
+          if (deliveryCalled) {
+            markDeliveryCalled(listener, name, effectiveFn, invocationPayload, false);
+            markWatcherReplayCalled(listener, name, invocationPayload, false);
+          }
+          deliveryCalled = false;
+          continue;
+        }
         // Actual call: the in-flight attempt was already flipped to
         // called inside the loop above, after the last generation
         // recheck (round-46), so reentrant replay during the callback
@@ -1523,7 +1567,46 @@
       // invoking with the now-stale `value` would resurrect the old
       // state. Recapture and retry in the bounded loop (its dedupe
       // suppresses when the fresh state already reached this fn).
+      // Unmark the called-by-default records from 1503-1504 first
+      // (round-50, mirroring the round-49 generation-move rollback in
+      // `deliverProperties`): this fn was never invoked with the stale
+      // `value`, so leaving them called would claim a delivery it
+      // never received (and suppress the fresh replay that checks
+      // them at the new generation).
       if (payloadGeneration('setPaused') !== generationAtResolve) {
+        markDeliveryCalled(listener, 'setPaused', effectiveFn, value, false);
+        markWatcherReplayCalled(listener, 'setPaused', value, false);
+        value = hostPaused;
+        if (!value && !force) return false;
+        if (attempt === 7) return false;
+        continue;
+      }
+      // Method-identity recheck before invoking (round-50, mirroring
+      // the directory stale-handler recheck and the apply delivery
+      // above): recording above can run page getters that replace
+      // `setPaused` since `fn` was resolved — invoking the stale fn
+      // would resurrect the pause state on a superseded handler (the
+      // replacement receives this generation via its setter/watcher
+      // replay). A stable replacement aborts with the just-written
+      // records unmarked (never invoked, so a later return of this
+      // listener must not read them as delivered); a fresh-per-access
+      // getter is not a replacement and proceeds with `fn`. The
+      // re-resolves can themselves switch the listener or dispatch a
+      // newer generation, so both are rechecked last and handled
+      // exactly as the post-recording rechecks above.
+      if (methodIdentityStablyReplaced(() => resolveSetPausedFn(listener), fn)) {
+        markDeliveryCalled(listener, 'setPaused', effectiveFn, value, false);
+        markWatcherReplayCalled(listener, 'setPaused', value, false);
+        return false;
+      }
+      if (propertyListener !== listener) {
+        markDeliveryCalled(listener, 'setPaused', effectiveFn, value, false);
+        markWatcherReplayCalled(listener, 'setPaused', value, false);
+        return false;
+      }
+      if (payloadGeneration('setPaused') !== generationAtResolve) {
+        markDeliveryCalled(listener, 'setPaused', effectiveFn, value, false);
+        markWatcherReplayCalled(listener, 'setPaused', value, false);
         value = hostPaused;
         if (!value && !force) return false;
         if (attempt === 7) return false;
@@ -1637,6 +1720,13 @@
   // the full snapshot instead of having the old fn's deliveries
   // suppress them.
   const directoryAddedFnUnknown = {};
+  // Bound-getter adoption sentinel (round-50): stored as the recorded
+  // fn once a fresh-per-access (bound) Added handler has been adopted
+  // for a listener, so that adoption — and only that first one —
+  // clears the delivered set (see the identity check in
+  // `deliverDirectorySnapshotToListener`). Later bound ticks keep the
+  // sentinel and never re-clear (the set alone dedupes them).
+  const directoryAddedFnBound = {};
   const directoryAddedFnByListener = new WeakMap();
   // A throwing read anywhere in this conversion is an UNKNOWN snapshot
   // and propagates (round-42): the old per-leg catches turned a hostile
@@ -1717,7 +1807,9 @@
     // Added-handler identity check (see `directoryAddedFnByListener`):
     // a stable fn that appeared or replaced the previously reconciled
     // one forgets the delivered set below; a fresh-per-access getter
-    // (re-resolve differs) never resets — its set alone dedupes.
+    // (re-resolve differs) resets only on its first adoption
+    // (round-50, clearing delivered-known marks — see below), after
+    // which its set alone dedupes.
     try {
       let addedFnNow;
       // A throwing getter is UNKNOWN, not "no handler" (round-38), and
@@ -1750,8 +1842,15 @@
           const lastKnownFn = prior
             ? (prior.fn === directoryAddedFnUnknown ? prior.lastKnownFn : prior.fn)
             : undefined;
+          // Preserve an earlier bound-getter adoption alongside the
+          // sentinel (round-50): a bound handler returning after a
+          // throwing-read interlude is the SAME slot already adopted,
+          // so its next adoption below must not re-clear (and
+          // re-deliver) the set it already received.
+          const boundAdopted = !!prior
+            && (prior.fn === directoryAddedFnBound || !!prior.boundAdopted);
           directoryAddedFnByListener.set(listener, {
-            fn: directoryAddedFnUnknown, lastKnownFn,
+            fn: directoryAddedFnUnknown, lastKnownFn, boundAdopted,
           });
         } catch (e) { /* best-effort */ }
       }
@@ -1777,6 +1876,32 @@
             : (!recorded || recorded.fn !== addedFnNow);
           if (clearDelivered) delivered.clear();
           directoryAddedFnByListener.set(listener, { fn: addedFnNow });
+        } else if (reresolveKnown && freshPerAccess) {
+          // Bound-getter first adoption (round-50): a fresh-per-access
+          // handler can never be recorded by identity, so this branch
+          // used to skip adoption entirely — and the delivered-known
+          // marks added while no Added handler existed (the
+          // `deliveredAdded === false` leg below, which marks files
+          // known so a later removal reconciles) then suppressed the
+          // new bound handler's first Added delivery forever. Clear
+          // those marks on the FIRST bound adoption only (no record,
+          // a genuine non-function record, a stable-fn record, or an
+          // adopted-from-unknown record without a bound adoption),
+          // so the bound handler receives the full snapshot like a
+          // stable first appearance; record the bound sentinel so
+          // later bound ticks (which re-resolve to a new identity
+          // every time) never re-clear the set they just delivered
+          // into. A genuine non-function reconcile in between resets
+          // the record to `undefined` below, so a bound handler
+          // reappearing after a real absence clears again, exactly
+          // as a stable fn would.
+          const recorded = directoryAddedFnByListener.get(listener);
+          const alreadyBoundAdopted = !!recorded
+            && (recorded.fn === directoryAddedFnBound || !!recorded.boundAdopted);
+          if (!alreadyBoundAdopted) delivered.clear();
+          directoryAddedFnByListener.set(listener, {
+            fn: directoryAddedFnBound, boundAdopted: true,
+          });
         }
       } else if (addedFnKnown) {
         directoryAddedFnByListener.set(listener, { fn: undefined });
@@ -2377,6 +2502,30 @@
               }
               return;
             }
+            // Method-identity recheck before invoking (round-50,
+            // mirroring the directory stale-handler recheck): the
+            // record/copy/mark steps above can run page getters that
+            // replace this method since `current` was resolved —
+            // invoking the stale fn would replay to a handler no
+            // longer installed (the replacement is picked up by the
+            // next tick's `lastSeen` identity change, its records
+            // unmarked here so it still receives this payload). A
+            // fresh-per-access getter is not a replacement and
+            // proceeds with `current`. The re-resolves can themselves
+            // switch the listener or dispatch a newer generation, so
+            // both are rechecked last against a just-captured
+            // generation. Abort unmarks (never invoked) and returns;
+            // the next tick retries against the fresh state.
+            const generationBeforeMethodRecheck = payloadGeneration(name);
+            if (methodIdentityStablyReplaced(() => resolveListenerMethod(listener, name, own), current)
+                || propertyListener !== listener
+                || payloadGeneration(name) !== generationBeforeMethodRecheck) {
+              if (deliveryCalled) {
+                markDeliveryCalled(listener, name, current, payload, false);
+                markWatcherReplayCalled(listener, name, payload, false);
+              }
+              return;
+            }
             // The attempt was already flipped to called inside the
             // loop, after the last generation recheck (round-46).
             current.call(listener, deliveryCopy);
@@ -2780,6 +2929,50 @@
           // switch (round-48), as in the loop: never invoked, so
           // never read back as delivered.
           if (propertyListener !== listener) {
+            if (deliveryCalled) {
+              markDeliveryCalled(listener, name, effectiveFn, payload, false);
+              markWatcherReplayCalled(listener, name, payload, false);
+            }
+            return;
+          }
+          // Method-identity recheck before invoking (round-50,
+          // mirroring the directory stale-handler recheck): the
+          // record/copy/mark steps above can run page getters that
+          // replace this method since `targetFn` was captured —
+          // invoking it would replay to a handler no longer
+          // installed (the replacement receives this payload via its
+          // own setter/watcher replay). Installed identity here is
+          // the setter box (`own.value` still the assigned `fn`) plus
+          // a stable re-resolve: a box change, or two further
+          // resolves agreeing on a different FUNCTION than
+          // `effectiveFn`, aborts with the called records unmarked
+          // (never invoked). A fresh-per-access getter is not a
+          // replacement and proceeds with `targetFn`; a re-resolve
+          // yielding no function keeps the assigned fn, as at the
+          // getter-result resolve above (an unreadable descriptor
+          // also resolves to no function, and must not suppress a
+          // valid assigned target). Skipped while a foreign setter
+          // is on the stack (reentrant inner assignment): its getter
+          // is stale there, exactly as at that earlier resolve — the
+          // box check still applies. The re-resolves can themselves
+          // switch the listener or dispatch a newer generation, so
+          // both are rechecked last against a just-captured
+          // generation.
+          const generationBeforeMethodRecheck = payloadGeneration(name);
+          let methodReplaced = false;
+          if (own.hasOwn && own.value !== fn) {
+            methodReplaced = true;
+          } else if (!own.callingSourceSetter) {
+            try {
+              const resolvedNow = resolveListenerMethod(listener, name, own);
+              if (typeof resolvedNow === 'function' && resolvedNow !== effectiveFn) {
+                methodReplaced = resolveListenerMethod(listener, name, own) === resolvedNow;
+              }
+            } catch (err) { methodReplaced = true; }
+          }
+          if (methodReplaced
+              || propertyListener !== listener
+              || payloadGeneration(name) !== generationBeforeMethodRecheck) {
             if (deliveryCalled) {
               markDeliveryCalled(listener, name, effectiveFn, payload, false);
               markWatcherReplayCalled(listener, name, payload, false);

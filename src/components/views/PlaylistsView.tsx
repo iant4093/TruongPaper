@@ -273,15 +273,23 @@ const canonicalWallpaperIdKey = (id: unknown): string | null => {
   } catch { return null; }
 };
 
-/** Canonical numeric wallpaper-id VALUE for import parse (round-49): a
- *  purely numeric id (optionally `workshop:`-prefixed) is rewritten to
- *  its plain numeric spelling so downstream raw-id writes target the
- *  installed wallpaper; any other id keeps its trimmed spelling. */
+/** Canonical numeric wallpaper-id VALUE for import parse (round-49,
+ *  backend-resolvable spelling round-50): a purely numeric id
+ *  (optionally `workshop:`-prefixed) is rewritten to the canonical
+ *  `workshop:<digits>` spelling with leading zeros dropped, so the
+ *  value written into an export file / downstream raw-id writes
+ *  (`monitor_update_property`, preset save) resolves in the backend:
+ *  its canonical-workshop equivalence requires the `workshop:` prefix
+ *  (`canonical_workshop_wallpaper_id` strips exactly that prefix), so
+ *  a BARE numeric spelling never equates with the stored
+ *  `workshop:<id>` row there — bare numeric is only safe for the
+ *  frontend-internal match key above. Any other id keeps its trimmed
+ *  spelling. */
 const canonicalWallpaperIdValue = (id: string): string => {
   try {
     const trimmed = rustTrim(id);
     const match = /^(?:workshop:)?(\d+)$/i.exec(trimmed);
-    return match ? match[1].replace(/^0+(?=\d)/, '') : trimmed;
+    return match ? `workshop:${match[1].replace(/^0+(?=\d)/, '')}` : trimmed;
   } catch { return id; }
 };
 
@@ -387,9 +395,13 @@ const findStoredPlaylist = (playlistId: unknown): unknown => {
     if (!list) return undefined;
     return list.find((entry) => {
       try {
-        if (!entry || typeof entry !== 'object') return false;
-        const entryId = (entry as { playlistId?: unknown }).playlistId;
-        return typeof entryId === 'string' && rustTrim(entryId) === targetId;
+        // Seq-aware (round-50): seq-form store entries carry no
+        // `playlistId` property — resolve through
+        // safeTrimmedPlaylistId (canonicalizePlaylist / raw seq head)
+        // so a seq-form stored playlist is FOUND here (draft-open
+        // existence + save reconciliation) instead of reading as
+        // deleted/new.
+        return safeTrimmedPlaylistId(entry) === targetId;
       } catch { return false; }
     });
   } catch { return undefined; }
@@ -564,7 +576,11 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
       ...p,
       playlistId,
       name: rustTrim(p.name),
-      items: p.items.map((i) => (i.kind === 'workshop' ? { kind: 'workshop' as const, wallpaperId: rustTrim(i.wallpaperId) } : i)),
+      // Imported workshop picks rewrite to the backend-resolvable
+      // `workshop:<canonical digits>` spelling (round-50): a bare or
+      // zero-padded numeric id would miss the stored `workshop:<id>`
+      // row in backend raw-id writes.
+      items: p.items.map((i) => (i.kind === 'workshop' ? { kind: 'workshop' as const, wallpaperId: canonicalWallpaperIdValue(i.wallpaperId) } : i)),
     });
   }
   // A present-but-non-array section is CORRUPT, not empty: coercing it to
@@ -1803,7 +1819,16 @@ export const PlaylistsView: React.FC<{
       // seq-form store entry cannot round-trip differently than the
       // checks promised (validity above refused every null copy).
       playlists: filePlaylists,
-      presets: exportPresets,
+      // Preset wallpaper ids carry the backend-resolvable canonical
+      // spelling in the file (round-50): numeric zeros dropped, the
+      // `workshop:` prefix kept/added — a bare numeric stored spelling
+      // would miss the stored row on a backend restore.
+      presets: exportPresets.map((preset) => {
+        try {
+          const wid: unknown = (preset as { wallpaperId?: unknown } | null)?.wallpaperId;
+          return typeof wid === 'string' ? { ...preset, wallpaperId: canonicalWallpaperIdValue(wid) } : preset;
+        } catch { return preset; }
+      }),
       albumSlugs: exportAlbumSlugs,
     };
     // Serialize ONCE, before the save dialog, and refuse an oversized file

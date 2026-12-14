@@ -103,8 +103,9 @@ struct WebpPrescan {
     /// decoder allocated before failing), `zTXt`/`iTXt` at raw growth +
     /// retained compressed copy at its exact length, `tEXt` at raw
     /// growth + retained Latin-1 `String` growth peak (up to 2 B/byte
-    /// in UTF-8), `eXIf` at raw growth + cloned retained buffer —
-    /// every counted entry also charged [`PNG_ENTRY_OVERHEAD_BYTES`].
+    /// in UTF-8), `eXIf` at raw growth + TWO copies (the retained
+    /// buffer and the `orientation()` clone of it) — every counted
+    /// entry also charged [`PNG_ENTRY_OVERHEAD_BYTES`].
     /// The raw-buffer growth is charged on new-maximum chunk sizes
     /// only (one reused Vec). Capped at
     /// [`MAX_DECODE_BYTES`]; `0` for non-PNG inputs. The bound is also
@@ -656,8 +657,10 @@ fn png_text_keyword_high_count<R: BufRead + Seek>(
 /// - `tEXt`: raw chunk buffer growth plus the retained Latin-1
 ///   `String` growth peak on its up-to-2B/byte UTF-8 expansion plus
 ///   per-entry overhead.
-/// - `eXIf`: raw chunk buffer growth plus the cloned retained
-///   buffer plus per-entry overhead.
+/// - `eXIf`: raw chunk buffer growth plus TWO copies of the chunk
+///   (the buffer retained in `Info` for the decode and the clone
+///   the default `orientation()` makes via `exif_metadata()` when the
+///   caller asks for the orientation) plus per-entry overhead.
 /// The raw chunk buffer is ONE Vec the png reader reuses for every
 /// chunk, so its growth transient is charged only on new-maximum chunk
 /// sizes (the positive delta of the growth peak between successive
@@ -1009,7 +1012,11 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                 let raw_delta = raw_growth_delta(&mut max_raw_chunk_len, chunk_len);
                 // First eXIf only (wherever it appears — png retains it
                 // when parsed, including after IDAT): raw chunk buffer
-                // growth delta + cloned retained copy (exact length) +
+                // growth delta + retained copy (exact length) + the
+                // `orientation()` clone of that copy (the `image`
+                // crate's default `orientation()` clones the retained
+                // eXIf via `exif_metadata()`; both copies must fit the
+                // retained peak the callers check before asking) +
                 // entry overhead. Duplicates are benignly rejected
                 // pre-clone: raw growth delta only.
                 let extra = if seen_exif
@@ -1025,7 +1032,7 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                 } else {
                     seen_exif = true;
                     raw_delta
-                        .saturating_add(chunk_len)
+                        .saturating_add(chunk_len.saturating_mul(2))
                         .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
                 };
                 if charge(&mut bound, extra) {
@@ -3287,8 +3294,9 @@ fn check_decoder_limits<D: ImageDecoder>(
         //   at the final doubling reserve — a >256 MiB input peaks at
         //   ~768 MiB transiently, far past its ~257 MiB length);
         // - PNG: pre-IDAT ancillary retention (decompressed `iCCP` profile,
-        //   compressed `zTXt`/`iTXt`, 2x `tEXt`/`eXIf`) from the prescan's
-        //   measured chunk walk;
+        //   compressed `zTXt`/`iTXt`, 2x `tEXt`/`eXIf` — eXIf counts the
+        //   retained copy plus the `orientation()` clone) from the
+        //   prescan's measured chunk walk;
         // - GIF: the temporary subframe buffer for a first frame that
         //   cannot be written directly into the canvas output.
         if prescan.is_jpeg {
@@ -3998,13 +4006,13 @@ mod tests {
             // Keyword UTF-8 expansion growth: the keyword is "k" (no
             // byte >= 0x80 before its NUL), so growth is 0.
             .saturating_add(png_growth_peak(2000))
-            .saturating_add(2000)
+            .saturating_add(4000)
             .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
             .saturating_add(png_capacity_bound(1).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES))
             .saturating_add(png_capacity_bound(1).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES));
         assert_eq!(
             bound, expected,
-            "raw growth once at the largest chunk; retained charges per entry (iCCP profile peak, zTXt exact copy + keyword expansion bound, tEXt expanded peak pre-IDAT only, eXIf copy; post-final-IDAT tEXt peek-only 0; 112B/entry overhead)"
+            "raw growth once at the largest chunk; retained charges per entry (iCCP profile peak, zTXt exact copy + keyword expansion bound, tEXt expanded peak pre-IDAT only, eXIf retained+orientation clones; post-final-IDAT tEXt peek-only 0; 112B/entry overhead)"
         );
     }
 

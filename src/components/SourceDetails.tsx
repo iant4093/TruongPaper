@@ -565,7 +565,16 @@ export const capturedDrawnItemId = (state: ReturnType<typeof useAppStore.getStat
     if (!snap.drawnMonitorId || !Array.isArray(state.monitors)) return null;
     const entry = state.monitors.find((m) => { try { return !!m && m.monitorId === snap.drawnMonitorId; } catch { return false; } });
     if (!entry) return null;
-    try { if (entry.activeWallpaperId) return entry.activeWallpaperId; } catch { /* fall through to resolved */ }
+    // '' parity with the claim snapshot (round-50): the claim's itemId
+    // is `activeWallpaperId ?? photo?.id` — an EMPTY string is not
+    // nullish, so the claim captured '' and only a later '' releases
+    // it. Returning a resolved photo id here instead would read as a
+    // changed item and falsely release the claim. Any non-nullish
+    // value (including '') wins, exactly like the claim snapshot.
+    try {
+      const claimedId: unknown = entry.activeWallpaperId;
+      if (claimedId !== null && claimedId !== undefined) return claimedId as string;
+    } catch { /* fall through to resolved */ }
     const resolved = currentWallpaperForMonitor(entry, state.wallpapers, state.photoStatus);
     if (resolved.photo) return resolved.photo.id;
     if (snap.drawsSpan && !resolved.wallpaper) {
@@ -2138,21 +2147,36 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     const trimmedIdsEqual = trimmedPlaylistIdsEqual;
     const shouldCloseAfterDelete = (): boolean => {
       if (!drawerOpenAtDeleteStart || !activeRef.current || deleteClosedWhileFlightRef.current) return false;
-      // Guarded settle read (round-49): a throwing getState/field
-      // getter must not escape the success path (it read as a FAILED
-      // delete and stranded the drawer latch) — an unreadable live
-      // selection falls back to the START-captured selection: the
-      // delete started showing this playlist with no other selection
-      // in place, so the close is our own scrub's.
+      // Guarded settle read (round-49, per-field partial snapshot
+      // round-50): a throwing getState yields no live snapshot and
+      // falls back to the START-captured selection below (the delete
+      // started showing this playlist with no other selection in
+      // place, so the close is our own scrub's) — never escaping the
+      // success path as a FAILED delete. When the state is readable,
+      // each field is read in its own guarded leg: one throwing
+      // getter yields `undefined` for THAT field only, preserving the
+      // readable fields so a mid-flight switch (readable
+      // wallpaper/photo) still vetoes the close.
       let live: { playlistId: unknown; wallpaperId: unknown; photo: unknown } | null = null;
-      try {
-        const now = useAppStore.getState();
+      let nowState: ReturnType<typeof useAppStore.getState> | null = null;
+      try { nowState = useAppStore.getState(); } catch { nowState = null; }
+      if (nowState) {
+        const field = (read: () => unknown): unknown => { try { return read(); } catch { return undefined; } };
         live = {
-          playlistId: now.selectedPlaylistId,
-          wallpaperId: now.selectedWallpaperId,
-          photo: now.selectedPhotoSource,
+          playlistId: field(() => nowState.selectedPlaylistId),
+          wallpaperId: field(() => nowState.selectedWallpaperId),
+          photo: field(() => nowState.selectedPhotoSource),
         };
-      } catch { live = null; }
+        // Per-field fallback merge (round-50): an unreadable live field
+        // falls back to that field's START-captured value, while every
+        // readable live field judges live — the per-field form of the
+        // whole-snapshot fallback in the `!live` branch below.
+        live = {
+          playlistId: live.playlistId !== undefined ? live.playlistId : selectionAtStart.playlistId,
+          wallpaperId: live.wallpaperId !== undefined ? live.wallpaperId : selectionAtStart.wallpaperId,
+          photo: live.photo !== undefined ? live.photo : selectionAtStart.photo,
+        };
+      }
       if (!live) {
         return trimmedIdsEqual(selectionAtStart.playlistId, deletingFor)
           && !selectionAtStart.wallpaperId && !selectionAtStart.photo;

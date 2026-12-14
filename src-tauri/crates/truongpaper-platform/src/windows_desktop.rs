@@ -34,7 +34,7 @@ const WM_SPAWN_WORKERW: u32 = 0x052C;
 /// only read-only queries), so reaching the cap means a pathological
 /// cycle rather than a legitimate placement — the walk's only
 /// remaining false-fail/read-guard.
-const MAX_SIBLING_WALK: u32 = 10_000;
+pub(crate) const MAX_SIBLING_WALK: u32 = 10_000;
 
 #[derive(Debug, Clone, Copy)]
 pub struct DesktopHandles {
@@ -403,7 +403,7 @@ unsafe fn setup_desktop_layer_once() -> Option<DesktopHandles> {
         let mut cur = GetWindow(progman, GW_HWNDNEXT).ok();
         let mut hops = 0;
         while let Some(h) = cur {
-            if h.0.is_null() || hops > 64 {
+            if h.0.is_null() || hops > MAX_SIBLING_WALK {
                 break;
             }
             if window_class_is(h, "WorkerW") {
@@ -1033,13 +1033,23 @@ pub unsafe fn keep_over_monitor(
     if let Some(parent) = true_parent {
         let _ = MapWindowPoints(None, Some(parent), &mut pts);
     }
+    // Zero-size guard (round-50): a degenerate (zero-width/zero-height,
+    // or inverted, saturating to 0) target bounds must never reach
+    // `SetWindowPos` on this rect-only leg — it would collapse the
+    // wallpaper window to a zero size. Refuse the move instead; the
+    // caller retries once a real monitor rect is available.
+    let width = saturating_rect_span(monitor_bounds.left, monitor_bounds.right);
+    let height = saturating_rect_span(monitor_bounds.top, monitor_bounds.bottom);
+    if width == 0 || height == 0 {
+        return false;
+    }
     SetWindowPos(
         hwnd,
         None,
         pts[0].x,
         pts[0].y,
-        saturating_rect_span(monitor_bounds.left, monitor_bounds.right),
-        saturating_rect_span(monitor_bounds.top, monitor_bounds.bottom),
+        width,
+        height,
         SWP_NOZORDER | SWP_NOACTIVATE,
     )
     .is_ok()
@@ -1667,13 +1677,48 @@ pub fn display_gpu_names() -> Vec<String> {
             // and must not be named as a display GPU.
             let mut outputs = 0u32;
             let mut index = 0u32;
-            while let Ok(output) = adapter.EnumOutputs(index) {
+            // `DXGI_ERROR_NOT_FOUND` is the ONLY normal end of the outputs
+            // loop too (index past the last output, round-50): any other
+            // `EnumOutputs` error is transient (device removed/unstable
+            // driver mid-enumeration) — stop this adapter's output count
+            // there and warn loudly instead of silently treating the
+            // partial count as complete, mirroring the adapter loop
+            // above. Retrying the same index could spin forever.
+            loop {
+                let output = match adapter.EnumOutputs(index) {
+                    Ok(output) => output,
+                    Err(err) if err.code().0 as u32 == DXGI_ERROR_NOT_FOUND => break,
+                    Err(err) => {
+                        tracing::warn!(
+                            "DXGI output enumeration for adapter {} stopped on transient \
+                             error {:#010x} at output {}; using {} attached output(s) \
+                             collected so far",
+                            i - 1,
+                            err.code().0 as u32,
+                            index,
+                            outputs
+                        );
+                        break;
+                    }
+                };
                 index += 1;
-                if output
-                    .GetDesc()
-                    .is_ok_and(|desc| desc.AttachedToDesktop.as_bool())
-                {
-                    outputs += 1;
+                // A `GetDesc` failure is UNKNOWN attachment, not a known
+                // detached output (round-50): warn and skip only that
+                // output (not counted, enumeration continues) instead of
+                // silently folding it into the detached count.
+                match output.GetDesc() {
+                    Ok(desc) if desc.AttachedToDesktop.as_bool() => {
+                        outputs += 1;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            "DXGI output {} description read failed ({err}) for adapter {}; \
+                             skipping that output (attachment unknown, not counted as detached)",
+                            index - 1,
+                            i - 1
+                        );
+                    }
                 }
             }
             if outputs == 0 {

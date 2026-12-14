@@ -2425,7 +2425,7 @@ impl WallpaperHost {
             let same_window =
                 matches!(&rt.active, ActiveRuntime::Webview { label: l, .. } if l == label);
             if !same_window {
-                self.webview_vfs.write().remove(label);
+                self.prune_webview_vfs(std::slice::from_ref(label));
             }
         }
         drop(monitors);
@@ -2683,8 +2683,35 @@ impl WallpaperHost {
                     );
                 }
             }
+            // Per-webview VFS mounts of disconnecting monitors go with
+            // their runtimes (their windows are closed by the geometry
+            // plan; even if that close is missed, the mount must not
+            // leak). A label still referenced by a connected monitor's
+            // runtime is kept. Pruned under the monitors hold, like the
+            // runtime-replacement removal in `replace_runtime_locked`.
+            let live_labels: std::collections::HashSet<&str> = monitors
+                .iter()
+                .filter(|(id, _)| connected.contains(*id))
+                .filter_map(|(_, rt)| match &rt.active {
+                    ActiveRuntime::Webview { label, .. } => Some(label.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let gone_labels: Vec<String> = monitors
+                .iter()
+                .filter(|(id, _)| !connected.contains(*id))
+                .filter_map(|(_, rt)| match &rt.active {
+                    ActiveRuntime::Webview { label, .. }
+                        if !live_labels.contains(label.as_str()) =>
+                    {
+                        Some(label.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
             monitors.retain(|id, _| connected.contains(id));
             stash.retain(|(source_id, _), _| connected.contains(source_id));
+            self.prune_webview_vfs(&gone_labels);
             // Publish the connected set while still holding the monitors
             // lock: `audio_demand` reads the monitors map and the connected
             // set in one monitors-held snapshot, so releasing the lock
@@ -3100,6 +3127,21 @@ impl WallpaperHost {
 
     pub fn remove_webview_vfs(&self, label: &str) {
         self.webview_vfs.write().remove(label);
+    }
+
+    /// Drops the per-webview VFS registrations for `labels` in one hold.
+    /// Called when wallpaper windows are destroyed (their labels can never
+    /// be re-registered by a later build: labels are unique per build) and
+    /// when a monitor disconnects, so a destroyed window's mount does not
+    /// leak for the process lifetime. Unknown labels are a no-op.
+    pub fn prune_webview_vfs(&self, labels: &[String]) {
+        if labels.is_empty() {
+            return;
+        }
+        let mut vfs = self.webview_vfs.write();
+        for label in labels {
+            vfs.remove(label);
+        }
     }
 
     /// Wallpaper windows only read their own mount. Studio windows can use the active mount.
@@ -5830,6 +5872,49 @@ mod tests {
         host.set_webview_vfs("wallpaper-B", "wb", vb);
         host.shutdown();
         assert!(host.vfs_for_webview("wallpaper-B").is_none());
+    }
+
+    #[test]
+    fn retain_monitors_prunes_disconnected_webview_vfs() {
+        let host = WallpaperHost::new();
+        let dir = std::env::temp_dir();
+        let mount = || Arc::new(WeVirtualFileSystem::mount(dir.clone(), dir.clone()));
+        let (va, vb) = (mount(), mount());
+        let web = |label: &str| ActiveRuntime::Webview {
+            kind: WebviewKind::Web,
+            label: label.into(),
+            preview_path: None,
+        };
+        host.set_runtime(
+            "A",
+            web("wallpaper-A"),
+            UniversalAdjustments::default(),
+            false,
+        );
+        host.set_runtime(
+            "B",
+            web("wallpaper-B"),
+            UniversalAdjustments::default(),
+            false,
+        );
+        host.set_webview_vfs("wallpaper-A", "wa", va);
+        host.set_webview_vfs("wallpaper-B", "wb", vb.clone());
+        // Disconnecting A drops its runtime *and* its window's VFS mount;
+        // B's mount survives.
+        host.retain_monitors(&["B".to_string()]);
+        assert!(host.vfs_for_webview("wallpaper-A").is_none());
+        assert!(Arc::ptr_eq(
+            &host.vfs_for_webview("wallpaper-B").unwrap(),
+            &vb
+        ));
+        // The prune helper drops exactly the named labels.
+        host.set_webview_vfs("wallpaper-B2", "wb2", mount());
+        host.prune_webview_vfs(&["wallpaper-B2".to_string(), "wallpaper-missing".to_string()]);
+        assert!(host.vfs_for_webview("wallpaper-B2").is_none());
+        assert!(Arc::ptr_eq(
+            &host.vfs_for_webview("wallpaper-B").unwrap(),
+            &vb
+        ));
     }
 
     #[test]

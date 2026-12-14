@@ -278,6 +278,12 @@ fn trim_punctuation_padding(directive: &str) -> String {
     // the escaped char instead of the pre-escape char, so e.g. `=\a"..."`
     // missed that the quote starts a field value.
     let mut prev_significant: Option<char> = None;
+    // Whether the most recent significant `=` was the field frame's
+    // separator (the first `=` that put the frame in-value): only THAT
+    // `=` hugs a boundary for the whitespace trim below. A later
+    // value-internal `=` (`{msg=a= b}`) is regex content, and the run
+    // after it is value whitespace to preserve, not padding to drop.
+    let mut prev_eq_was_separator = false;
     // Verbose (`(?x)`) state per `(` frame (+ base state), so `#`
     // comment content is preserved verbatim and pushes/pops nothing,
     // toggles no quotes, and its whitespace is never trimmed.
@@ -289,6 +295,7 @@ fn trim_punctuation_padding(directive: &str) -> String {
         let ch = chars[i];
         if in_comment {
             out.push(ch);
+            prev_eq_was_separator = false;
             if ch == '\n' {
                 in_comment = false;
             }
@@ -297,6 +304,7 @@ fn trim_punctuation_padding(directive: &str) -> String {
         }
         if in_quote {
             out.push(ch);
+            prev_eq_was_separator = false;
             if escaped {
                 escaped = false;
             } else if ch == '\\' {
@@ -319,6 +327,7 @@ fn trim_punctuation_padding(directive: &str) -> String {
                 }
             }
             escaped = false;
+            prev_eq_was_separator = false;
             out.push(ch);
             i += 1;
             continue;
@@ -424,7 +433,10 @@ fn trim_punctuation_padding(directive: &str) -> String {
                 // whitespace, not padding.
                 let at_field_depth = stack.len() == field_depth;
                 let boundary = at_field_depth
-                    && ((!prev_escaped && prev.is_some_and(|p| matches!(p, '{' | '=' | ',')))
+                    && ((!prev_escaped
+                        && prev.is_some_and(|p| {
+                            matches!(p, '{' | ',') || (p == '=' && prev_eq_was_separator)
+                        }))
                         || next.is_some_and(|n| matches!(n, ',' | '}')));
                 if !boundary {
                     out.extend(&chars[i..j]);
@@ -463,6 +475,7 @@ fn trim_punctuation_padding(directive: &str) -> String {
             i = j;
             continue;
         }
+        let mut eq_was_separator = false;
         match ch {
             '[' => {
                 let in_class = matches!(stack.last(), Some(Frame::Class));
@@ -532,6 +545,9 @@ fn trim_punctuation_padding(directive: &str) -> String {
                 if matches!(stack.last(), Some(Frame::Brace)) {
                     if let Some(top) = brace_in_values.last_mut() {
                         if !top.0 {
+                            // The first `=` at this frame is the field
+                            // separator (see `prev_eq_was_separator`).
+                            eq_was_separator = true;
                             top.0 = true;
                             let idx = brace_in_values.len() - 1;
                             in_value_brace_indices.push(idx);
@@ -557,6 +573,7 @@ fn trim_punctuation_padding(directive: &str) -> String {
         // Non-whitespace, non-escaped structural/content char (whitespace
         // runs are handled above): it is the new prev_significant.
         prev_significant = Some(ch);
+        prev_eq_was_separator = ch == '=' && eq_was_separator;
         out.push(ch);
         i += 1;
     }
@@ -1016,13 +1033,15 @@ fn split_salvage_pieces(segment: &str) -> Vec<&str> {
             }
         }
     }
-    if in_quote {
-        // Unclosed quote at the end: the quote-aware scan above never split
-        // on commas after the quote opened, so the whole tail is one piece
-        // and no sibling after it can salvage. Fall back to a raw comma
-        // split for the current piece (the one holding the quote): pieces
-        // already split before it stay as they are, and the raw split of
-        // the tail at least exposes the absorbed siblings as pieces.
+    if in_quote || in_comment {
+        // Unclosed quote (or unterminated verbose-mode `#` comment) at
+        // the end: the aware scan above never split on commas after the
+        // quote/comment opened, so the whole tail is one piece and no
+        // sibling after it can salvage. Fall back to a raw comma split
+        // for the current piece (the one holding the quote/comment):
+        // pieces already split before it stay as they are, and the raw
+        // split of the tail at least exposes the absorbed siblings as
+        // pieces.
         for piece in segment[start..].split(',') {
             pieces.push(piece);
         }
@@ -1110,11 +1129,15 @@ fn fresh_bracketed_directive_piece(piece: &str) -> bool {
                 }
                 // Span-only form: the closing `]` must be the directive's
                 // own — followed by padding, then `=` (the level
-                // separator) or the end of the piece. A class `]` inside
-                // a regex value is followed by field/directive content
-                // (`}`, `]`, …), never by `=`/end.
+                // separator). A bare `[bar]` piece (nothing after the
+                // `]`) is a regex-class piece of some field value, not
+                // a span-only directive start: class pieces appear as
+                // whole salvage fragments (`…,[bar],…`), and treating
+                // one as a fresh directive split real siblings at the
+                // class. A class `]` inside a value is likewise
+                // followed by `}`/`]` content, never by `=`.
                 let after_close = after_open[name_end + delimiter.len_utf8()..].trim_start();
-                after_close.is_empty() || after_close.starts_with('=')
+                after_close.starts_with('=')
             }
             _ => false,
         }
@@ -1303,6 +1326,9 @@ struct SegmentField {
 fn find_span_close(s: &str, open: usize) -> Option<usize> {
     let mut stack: Vec<char> = vec!['['];
     let mut class_stage: Vec<u8> = vec![2];
+    // Ordinary `[` brackets seen in the span name itself (see the
+    // span-name-level arms below): their balancing `]` is name content.
+    let mut span_name_brackets = 0usize;
     let mut brace_depth = 0usize;
     let mut in_quote = false;
     let mut escaped = false;
@@ -1378,6 +1404,24 @@ fn find_span_close(s: &str, open: usize) -> Option<usize> {
             ) =>
             {
                 in_quote = true;
+            }
+            // At the span-name level (only the initial `[` frame, no
+            // fields brace open yet) parens/brackets are ordinary name
+            // characters: a span named `a(b)` or `a[b]` must not open a
+            // group/class frame whose closer never comes (or worse,
+            // consumes the span's own `]`). Frame tracking resumes
+            // inside the fields `{...}` (`brace_depth > 0`), where
+            // parens/classes are regex structure again.
+            '[' | '(' if stack.len() == 1 && brace_depth == 0 && !in_class => {
+                if ch == '[' {
+                    span_name_brackets += 1;
+                }
+                prev_significant = Some(ch);
+            }
+            ']' if stack.len() == 1 && brace_depth == 0 && span_name_brackets > 0 => {
+                // The `]` balancing an ordinary `[` in the span name.
+                span_name_brackets -= 1;
+                prev_significant = Some(ch);
             }
             '[' => {
                 let frame = if in_class || brace_depth > 0 {
@@ -1621,9 +1665,13 @@ fn skip_escape_pad(chars: &[char], i: &mut usize, verbose: bool) {
 /// `{`/`}` pair would end the field at the upstream tokenizer), and
 /// unbraced `\uXXXX`/`\UXXXXXXXX` consumed at full width (a following
 /// quantifier must expand over the whole escape, not its last digit).
-/// Braced `\p{..}`/`\P{..}` likewise consume whole-atom with their
-/// braces hex-escaped (`\x7b`/`\x7d`, separators inside likewise) in the
-/// rebuilt pattern. Escaped field separators (`\,`/`\}`/`\{`/`\=`)
+/// Braced `\p{..}`/`\P{..}` likewise consume whole-atom, but keep
+/// their braces (and interior) LITERAL in the rebuilt pattern:
+/// hex-escaping them (`\p\x7bL\x7d`) is not a Unicode-property escape
+/// at all — the regex parser reads `\p` followed by `\x7b…` and
+/// rejects it (`UnicodeClassInvalid`, verified against
+/// tracing-subscriber), so the hex form could never match what the
+/// author wrote. Escaped field separators (`\,`/`\}`/`\{`/`\=`)
 /// become hex escapes. `None` on a malformed escape. `verbose` is
 /// the x-mode state in force at the escape (false inside a character
 /// class, where whitespace is literal): it gates the pad skipping
@@ -1697,16 +1745,14 @@ fn consume_escape_body(
                 if j >= chars.len() {
                     return None;
                 }
-                out.push_str("\\x7b");
+                // Keep the property escape verbatim — literal braces
+                // and interior (see the fn doc): hex-escaping after
+                // `\p`/`\P` destroys the Unicode-property syntax.
+                out.push('{');
                 for ch in &chars[*i + 1..j] {
-                    match ch {
-                        ',' => out.push_str("\\x2c"),
-                        '{' => out.push_str("\\x7b"),
-                        '=' => out.push_str("\\x3d"),
-                        other => out.push(*other),
-                    }
+                    out.push(*ch);
                 }
-                out.push_str("\\x7d");
+                out.push('}');
                 *i = j + 1;
             } else if *i < chars.len() {
                 out.push(chars[*i]);
@@ -2389,6 +2435,10 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                         // let one field grow without bound. Exceeding the
                         // cap rejects the rewrite (caller fall back).
                         const MAX_REWRITTEN_FIELD_BYTES: usize = 1024 * 1024;
+                        // Past this many extra repetitions the optional
+                        // tail goes FLAT (see the estimate below) instead
+                        // of nesting one group per repetition.
+                        const MAX_NESTED_OPTIONAL_TAIL: usize = 16;
                         let expansion_len = match max {
                             Some(m) => {
                                 if m < min {
@@ -2398,11 +2448,25 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                                 if extra > 1000 {
                                     return None;
                                 }
-                                // `min` copies + the nested-optional tail
-                                // (`(?:atom<tail>)?` per extra repetition).
+                                // `min` copies + the optional tail per
+                                // extra repetition: nested (`(?:atom<tail>)?`,
+                                // +6/copy) for small counts, flat independent
+                                // optionals (`(?:atom)?` sequential, +5/copy)
+                                // past `MAX_NESTED_OPTIONAL_TAIL` — the nested
+                                // form's depth equals the count, so a large
+                                // bound like `a{0,100}` would exceed the regex
+                                // parser's nest limit and fail to compile; the
+                                // flat form is depth-2 at any count and matches
+                                // the same language (any number of identical
+                                // optional copies in sequence).
+                                let per_extra = if extra > MAX_NESTED_OPTIONAL_TAIL {
+                                    atom.len().saturating_add(5)
+                                } else {
+                                    atom.len().saturating_add(6)
+                                };
                                 atom.len().checked_mul(min as usize).and_then(|base| {
                                     extra
-                                        .checked_mul(atom.len().saturating_add(6))
+                                        .checked_mul(per_extra)
                                         .and_then(|tail| base.checked_add(tail))
                                 })
                             }
@@ -2459,15 +2523,36 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                                 }
                                 let extra = m - min;
                                 let mut tail = String::new();
-                                // Build inside-out so the textual copy
-                                // order (and thus which copy is first)
-                                // is preserved: the outermost wrap holds
-                                // the first tail copy.
-                                for idx in (0..extra).rev() {
-                                    let copy = repeat_copy((min + idx) as usize);
-                                    tail = format!("(?:{}{})?", copy, tail);
-                                    if tail.len() > MAX_REWRITTEN_FIELD_BYTES {
-                                        return None;
+                                if extra as usize > MAX_NESTED_OPTIONAL_TAIL {
+                                    // Flat bounded-repeat form: sequential
+                                    // independent optionals (`(?:atom)?` per
+                                    // extra copy) — constant nesting depth, so
+                                    // `a{0,100}` stays within the parser nest
+                                    // limit (the nested form's depth would be
+                                    // the count itself). Language-equivalent:
+                                    // the copies are identical, so any count
+                                    // 0..=extra of leading copies matches the
+                                    // same strings.
+                                    for idx in 0..extra {
+                                        let copy = repeat_copy((min + idx) as usize);
+                                        tail.push_str("(?:");
+                                        tail.push_str(&copy);
+                                        tail.push_str(")?");
+                                        if tail.len() > MAX_REWRITTEN_FIELD_BYTES {
+                                            return None;
+                                        }
+                                    }
+                                } else {
+                                    // Build inside-out so the textual copy
+                                    // order (and thus which copy is first)
+                                    // is preserved: the outermost wrap holds
+                                    // the first tail copy.
+                                    for idx in (0..extra).rev() {
+                                        let copy = repeat_copy((min + idx) as usize);
+                                        tail = format!("(?:{}{})?", copy, tail);
+                                        if tail.len() > MAX_REWRITTEN_FIELD_BYTES {
+                                            return None;
+                                        }
                                     }
                                 }
                                 expansion.push_str(&tail);
@@ -2801,16 +2886,36 @@ fn rewrite_problematic_directive(candidate: &str) -> Option<String> {
     }
     let mut rebuilt_fields: Vec<String> = Vec::with_capacity(fields.len());
     let mut needs_rewrite = false;
-    for field in &fields {
+    // Aggregate rebuilt-directive size cap: each field's rewrite is
+    // individually capped (see `rewrite_field_value`), but a directive
+    // with many rewritten fields could still rebuild far past the
+    // normalize cap — track the running total (target/span/level
+    // overhead + per-field bytes + separators) and abandon the
+    // rewrite (caller falls back to the plain parse) past it.
+    let mut rebuilt_len = target.len()
+        + span_name.as_ref().map_or(0, String::len)
+        + level.as_ref().map_or(0, |level| level.len() + 1)
+        + 4;
+    for (idx, field) in fields.iter().enumerate() {
         match &field.value {
             Some(value) => {
                 let rewritten = rewrite_field_value(value)?;
                 if rewritten != *value {
                     needs_rewrite = true;
                 }
+                rebuilt_len += field.name.len() + 1 + rewritten.len() + usize::from(idx > 0);
+                if rebuilt_len > MAX_NORMALIZE_DIRECTIVE_BYTES {
+                    return None;
+                }
                 rebuilt_fields.push(format!("{}={}", field.name, rewritten));
             }
-            None => rebuilt_fields.push(field.name.clone()),
+            None => {
+                rebuilt_len += field.name.len() + usize::from(idx > 0);
+                if rebuilt_len > MAX_NORMALIZE_DIRECTIVE_BYTES {
+                    return None;
+                }
+                rebuilt_fields.push(field.name.clone());
+            }
         }
     }
     if !needs_rewrite {
@@ -2828,6 +2933,9 @@ fn rewrite_problematic_directive(candidate: &str) -> Option<String> {
     if let Some(level) = &level {
         out.push('=');
         out.push_str(level);
+    }
+    if out.len() > MAX_NORMALIZE_DIRECTIVE_BYTES {
+        return None;
     }
     Some(out)
 }
@@ -3148,10 +3256,14 @@ mod tests {
             "[ns:span]=debug",
             "valid[ns:span]=debug",
             "[\u{30b9}\u{30d1}\u{30f3}]=debug",
-            "[span]",
             "[span] = debug",
         ] {
             assert!(fresh_bracketed_directive_piece(piece), "{piece:?}");
+        }
+        // A bare class piece (nothing after `]`) is not a span-only
+        // start, even though the same spelling with `=level` is.
+        for piece in ["[bar]", "[span]", "valid[bar]"] {
+            assert!(!fresh_bracketed_directive_piece(piece), "{piece:?}");
         }
     }
 
@@ -3170,6 +3282,22 @@ mod tests {
             vec![r#"bad[{msg="a"#, "valid=debug"]
         );
         let filter = build_env_filter(r#"bad[{msg="a,valid=debug"#, "truongpaper=info");
+        let text = filter.to_string();
+        assert!(text.contains("valid=debug"), "{text}");
+        assert!(!text.contains("bad"), "{text}");
+    }
+
+    #[test]
+    fn eof_verbose_comment_falls_back_to_raw_comma_split_for_salvage() {
+        // An unterminated verbose-mode comment at EOF absorbs every
+        // following comma exactly like an unclosed quote: the salvage
+        // split must fall back to raw commas for the tail so the
+        // absorbed sibling still salvages.
+        assert_eq!(
+            split_salvage_pieces("bad[{msg=(?x)a # note,valid=debug"),
+            vec!["bad[{msg=(?x)a # note", "valid=debug"]
+        );
+        let filter = build_env_filter("bad[{msg=(?x)a # note,valid=debug", "truongpaper=info");
         let text = filter.to_string();
         assert!(text.contains("valid=debug"), "{text}");
         assert!(!text.contains("bad"), "{text}");
@@ -3479,6 +3607,73 @@ mod tests {
     }
 
     #[test]
+    fn span_close_treats_parens_and_brackets_in_span_name_as_ordinary() {
+        // `(`/`[` (and their balancing `]`/` )`) inside a span name are
+        // name characters, not frames: the close is the span's own
+        // final `]`, and the fields rewrite still applies past them.
+        for raw in ["t[a(b)]", "t[a[b]c]", "t[a(b[c])]"] {
+            assert_eq!(find_span_close(raw, 1), Some(raw.len() - 1), "{raw}");
+        }
+        let rewritten = rewrite_problematic_directive("t[a(b){msg=x{2}}]=info")
+            .expect("paren span name rewrites");
+        assert!(rewritten.contains("a(b)"), "{rewritten}");
+        assert!(rewritten.contains("(?:xx)"), "{rewritten}");
+        let rewritten = rewrite_problematic_directive("t[a[b]c{msg=x{2}}]=info")
+            .expect("bracket span name rewrites");
+        assert!(rewritten.contains("a[b]c"), "{rewritten}");
+    }
+
+    #[test]
+    fn value_internal_equals_whitespace_is_preserved_in_trim() {
+        // Only the FIRST `=` (the field separator) hugs a trim
+        // boundary: whitespace after a value-internal `=` is regex
+        // content and survives normalization verbatim, while padding
+        // around the separator/`}` still drops.
+        assert_eq!(
+            normalize_directive("t[{msg=a= b}] = debug"),
+            "t[{msg=a= b}]=debug"
+        );
+        assert_eq!(
+            normalize_directive("t[{msg= a= b }] = debug"),
+            "t[{msg=a= b}]=debug"
+        );
+        assert_eq!(
+            normalize_directive("t[{msg==  x}] = debug"),
+            "t[{msg==  x}]=debug"
+        );
+    }
+
+    #[test]
+    fn large_bounded_repeat_uses_flat_tail_within_nest_limit() {
+        let rw = |v: &str| rewrite_field_value(v).unwrap();
+        // Small counts keep the nested-optional tail.
+        assert_eq!(rw("a{0,3}"), "(?:(?:a(?:a(?:a)?)?)?)");
+        // Large counts go flat: sequential independent optionals at
+        // constant depth, so `a{0,100}` stays within the parser nest
+        // limit instead of nesting 100 groups deep.
+        let expected = format!("(?:{})", "(?:a)?".repeat(100));
+        assert_eq!(rw("a{0,100}"), expected);
+        let expected = format!("(?:aa{})", "(?:a)?".repeat(50));
+        assert_eq!(rw("a{2,52}"), expected);
+        // The flat form still parses upstream as one directive.
+        assert!(parse_directive_lenient("t[{msg=a{0,100}}]=info").is_some());
+    }
+
+    #[test]
+    fn rebuilt_directive_aggregate_size_cap_abandons_rewrite() {
+        // Many individually-capped field expansions must not rebuild
+        // a directive past the aggregate normalize cap.
+        let small = "t[{msg=a{0,100}}]=info";
+        assert!(rewrite_problematic_directive(small).is_some());
+        let fields: Vec<String> = (0..200).map(|i| format!("f{i}=a{{0,100}}")).collect();
+        let huge = format!("t[{{{}}}]=info", fields.join(","));
+        assert!(
+            rewrite_problematic_directive(&huge).is_none(),
+            "aggregate rebuilt size past the cap must abandon the rewrite"
+        );
+    }
+
+    #[test]
     fn escaped_separators_hex_escape_in_rebuilt_values() {
         let rw = |v: &str| rewrite_field_value(v).unwrap();
         assert_eq!(rw(r"a\,b\}c\=d\{e"), r"a\x2cb\x7dc\x3dd\x7be");
@@ -3513,11 +3708,18 @@ mod tests {
     }
 
     #[test]
-    fn braced_property_escapes_escape_braces_in_rebuilt_values() {
+    fn braced_property_escapes_keep_literal_braces_in_rebuilt_values() {
+        // `\p{...}`/`\P{...}` stay verbatim (literal braces and
+        // interior): hex-escaping after `\p` breaks the property
+        // syntax entirely (`\p\x7bL\x7d` is `UnicodeClassInvalid`).
         let rw = |v: &str| rewrite_field_value(v).unwrap();
-        assert_eq!(rw(r"\p{L}"), r"\p\x7bL\x7d");
-        assert_eq!(rw(r"\p{gc=Letter}"), r"\p\x7bgc\x3dLetter\x7d");
-        assert_eq!(rw(r"[\p{L}]"), r"[\p\x7bL\x7d]");
+        assert_eq!(rw(r"\p{L}"), r"\p{L}");
+        assert_eq!(rw(r"\P{L}"), r"\P{L}");
+        assert_eq!(rw(r"\p{gc=Letter}"), r"\p{gc=Letter}");
+        assert_eq!(rw(r"[\p{L}]"), r"[\p{L}]");
+        // Still one whole atom: a quantifier expands over the whole
+        // braced escape, not over its closing brace.
+        assert_eq!(rw(r"\p{L}{2}"), r"(?:\p{L}\p{L})");
     }
 
     #[test]
@@ -3674,7 +3876,7 @@ mod tests {
         // X-mode pad after an escape letter: `\x 41` / `\p {L}` are
         // whole atoms (quantifiers expand over them, pad dropped).
         assert_eq!(rw(r"(?x)\x 41{2}"), r"(?x)(?:\x41\x41)");
-        assert_eq!(rw(r"(?x)\p {L}{2}"), r"(?x)(?:\p\x7bL\x7d\p\x7bL\x7d)");
+        assert_eq!(rw(r"(?x)\p {L}{2}"), r"(?x)(?:\p{L}\p{L})");
         assert_eq!(rw(r"(?x)\u 0061{2}"), r"(?x)(?:\u0061\u0061)");
         // Outside x-mode the pad is literal: `\x 41` stays malformed.
         assert_eq!(rewrite_field_value(r"\x 41"), None);

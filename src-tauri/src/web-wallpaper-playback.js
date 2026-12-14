@@ -211,6 +211,21 @@
         // drain has named this element yet.
         lastObserverDrainGen: -1,
         lastObserverDrainSyncEpisode: -1,
+        // Wrapped-`play()` generation (round-50): incremented ONLY by
+        // the capture-sources recording in the wrapped `play()`
+        // (`recordDeferredPlay(element, true, ...)`), never by the
+        // other `recordDeferredPlay` callers (host pause, reattach).
+        // The pure-append stale-budget spare keys off this counter's
+        // advance since the last drain baseline
+        // (`lastObserverDrainPlayGen`, -1 = no drain baseline yet)
+        // instead of `gen`: every non-play recording re-stamps the
+        // same intent (host-pause sweep, detach reattach) whether or
+        // not a `play()` was ever issued after the append, so a `gen`
+        // advance alone was no evidence of post-append play intent
+        // and wrongly spared pre-append intent a pure append should
+        // have cleared.
+        playGen: 0,
+        lastObserverDrainPlayGen: -1,
         // Play-time `<source>` snapshot (round-33, item 2): the direct
         // `<source>` children present when the CURRENT intent was
         // recorded by the wrapped `play()` (`lastPlayGen` == that
@@ -286,6 +301,10 @@
     // ended-restart intent into the thaw.
     state.endedDeferredRestart = !!restartIfEnded;
     if (captureSources) {
+      // A wrapped `play()` actually happened (round-50): advance the
+      // play-only generation the pure-append stale budget keys off,
+      // even if the source snapshot below then fails to collect.
+      state.playGen = (state.playGen || 0) + 1;
       try {
         state.lastPlaySources = collectPlaySourceNodes(element);
         state.lastPlayGen = state.gen;
@@ -370,10 +389,13 @@
   // The stale-budget approximation: remember the intent generation (and
   // sync-reset counter) as of the end of the last drain that NAMED the
   // element as a record target; an observer pure leg then spares the
-  // intent when `gen` advanced since that baseline and no synchronous
-  // reset landed in between (any play since the last drain is assumed
-  // post-append). A legit pre-append intent recorded before the last
-  // drain has `gen == lastObserverDrainGen` and is cleared as before;
+  // intent when the play generation advanced since that baseline and no
+  // synchronous reset landed in between (any wrapped `play()` since the
+  // last drain is assumed post-append — round-50: keyed on `playGen`,
+  // NOT `gen`, so a non-play `recordDeferredPlay` re-stamp (host pause,
+  // reattach) advancing `gen` alone no longer spares). A legit
+  // pre-append intent recorded before the last drain has
+  // `playGen == lastObserverDrainPlayGen` and is cleared as before;
   // an element no drain has named yet (`-1`) keeps the pre-round-32
   // detection-generation behavior from THIS spare — round-33 item 2
   // adds the play-time fingerprint spare for that case (a wrapped
@@ -388,6 +410,7 @@
         const state = mediaIntentStates.get(target);
         if (!state) continue;
         state.lastObserverDrainGen = state.gen;
+        state.lastObserverDrainPlayGen = state.playGen || 0;
         state.lastObserverDrainSyncEpisode = state.syncResetEpisode;
       }
     } catch {}
@@ -489,16 +512,22 @@
       // the `<source>` append in the same task, before this observer
       // callback ran — `detectionGen` (callback entry) already
       // includes it, so the deferred clear below would wrongly drop a
-      // post-append intent. Spare when the generation advanced since
-      // the last drain that named this element AND no synchronous
+      // post-append intent. Spare when the PLAY generation advanced
+      // since the last drain that named this element AND no synchronous
       // reset landed since that drain: the sync counter is what keeps
       // a handled-sync-then-observer swap clearing (its post-sync play
-      // advanced `gen` too, but a sync reset intervened, and the
-      // append it discards is the one after that play). The episode
-      // opened+handled above still dedupes the paired `emptied`.
+      // advanced `playGen` too, but a sync reset intervened, and the
+      // append it discards is the one after that play). Round-50: the
+      // advance tested is `playGen` (wrapped `play()` recordings
+      // only), not `gen` — a non-play `recordDeferredPlay` re-stamp
+      // (host pause / reattach recording the same pre-append intent
+      // again after the append) advances `gen` without any play
+      // having been issued after the append, and must not spare a
+      // pure append. The episode opened+handled above still dedupes
+      // the paired `emptied`.
       if (staleBudgetSpare && detectionGen !== undefined
-          && state.lastObserverDrainGen >= 0
-          && state.gen > state.lastObserverDrainGen
+          && state.lastObserverDrainPlayGen >= 0
+          && (state.playGen || 0) > state.lastObserverDrainPlayGen
           && state.syncResetEpisode === state.lastObserverDrainSyncEpisode) {
         // Mirror the fingerprint spare below (round-43): the spare covers
         // this intent whichever leg scheduled it, so cancel a pending
@@ -816,12 +845,14 @@
         allContexts.delete(ref);
         continue;
       }
-      // Per-ref guard (round-37): a throwing `state` getter skips only
-      // this context for this sweep (kept tracked), so the pause loop
-      // in `__truongpaper_set_paused` still reaches every later
-      // context — the collection itself must not throw first.
+      // Per-ref guard (round-37 + round-50): a throwing `state` getter
+      // reads UNKNOWN = not closed, so this context stays in the live
+      // list for this sweep (the pause loop's own guarded read then
+      // treats unknown as running and suspends it), and the collection
+      // itself never throws first — every later context is still
+      // reached.
       let closed;
-      try { closed = context.state === 'closed'; } catch { continue; }
+      try { closed = context.state === 'closed'; } catch { closed = false; }
       if (closed) {
         allContexts.delete(ref);
         masterNodes.delete(context);
@@ -1544,8 +1575,23 @@
     if (typeof media.removeAttributeNode === 'function') {
       const nativeRemoveAttributeNode = media.removeAttributeNode;
       media.removeAttributeNode = function (attr) {
-        if (attrResets(attr)) resetDeferredPlay(this);
-        return nativeRemoveAttributeNode.call(this, attr);
+        // Presence probe + clear only after the native removal
+        // succeeds (round-50, mirroring the `removeAttributeNodeNS`
+        // twin): unlike the string forms, `removeAttributeNode`
+        // THROWS when the node is not associated with this element,
+        // so the old unconditional pre-native clear discarded the
+        // deferred play for a removal that changed nothing (and then
+        // threw anyway) — and likewise when the native call throws
+        // for any other reason. Probe node presence first (the NS
+        // twin's `attributeNodeRemovalChanges` by namespace/local
+        // name), call native, and only then reset: a throw from the
+        // native call propagates before the clear is reached.
+        const resets = attrResets(attr);
+        const willRemove = resets
+          && attributeNodeRemovalChanges(this, attr?.namespaceURI ?? null, attr?.localName ?? attr?.name);
+        const removed = nativeRemoveAttributeNode.call(this, attr);
+        if (willRemove) resetDeferredPlay(this);
+        return removed;
       };
     }
     // NS node forms: `setAttributeNodeNS(ns, attr)` resets on the attr's
@@ -1663,8 +1709,18 @@
       if (typeof sourceProto.removeAttributeNode === 'function') {
         const nativeSourceRemoveAttributeNode = sourceProto.removeAttributeNode;
         sourceProto.removeAttributeNode = function (attr) {
-          if (String(attr?.name ?? '').toLowerCase().split(':').pop() === 'src') clearParentMedia(this);
-          return nativeSourceRemoveAttributeNode.call(this, attr);
+          // Presence probe + parent clear only after the native
+          // removal succeeds (round-50, media twin above and the
+          // `removeAttributeNodeNS` twin below): a detached/foreign
+          // node throws natively, and the old unconditional
+          // pre-native clear discarded the parent's deferred play
+          // for a removal that changed nothing.
+          const resets = String(attr?.name ?? '').toLowerCase().split(':').pop() === 'src';
+          const willRemove = resets
+            && attributeNodeRemovalChanges(this, attr?.namespaceURI ?? null, attr?.localName ?? attr?.name);
+          const removed = nativeSourceRemoveAttributeNode.call(this, attr);
+          if (willRemove) clearParentMedia(this);
+          return removed;
         };
       }
       // NS attribute resets on the `<source>` element itself, like the
@@ -4146,10 +4202,21 @@
       // trap unwrapping below still have to run, and the stale entry is
       // dropped so every later thaw does not re-throw it.
       for (const animation of [...runningAnimations]) {
-        try {
-          if (animation.playState === 'paused') animation.play();
-        } catch {
-          runningAnimations.delete(animation);
+        // Guarded `playState` read (round-50): a throwing getter used
+        // to fall into the catch below, dropping the animation without
+        // resuming it. Membership in `runningAnimations` at thaw is
+        // itself the evidence this animation was running when the
+        // host paused it, so an UNKNOWN (throwing) read resumes with
+        // `play()` exactly like a known `'paused'` — only a readable
+        // non-paused state skips the resume. A throwing `play()`
+        // still drops only this entry.
+        let playState;
+        let playStateKnown = true;
+        try { playState = animation.playState; } catch { playStateKnown = false; }
+        if (!playStateKnown || playState === 'paused') {
+          try { animation.play(); } catch {
+            runningAnimations.delete(animation);
+          }
         }
       }
       runningAnimations.clear();

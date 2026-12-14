@@ -1093,6 +1093,16 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                         if off + 1 + values > end {
                             return false;
                         }
+                        // An all-zero quantization table divides by zero
+                        // in any decoder: it defines no usable table, so
+                        // (like an empty/truncated segment) it must not
+                        // satisfy the SOS gate's saw-DQT flag.
+                        if bytes[off + 1..off + 1 + values]
+                            .iter()
+                            .all(|&value| value == 0)
+                        {
+                            return false;
+                        }
                         dqt_defined[tq as usize] = true;
                         off += 1 + values;
                         tables += 1;
@@ -1853,6 +1863,121 @@ mod tests {
             let mut mutated = bytes.clone();
             mutated.splice(2..2, [0xFF, marker]);
             assert!(!is_jpeg(&mutated), "early marker {marker:#x} must reject");
+        }
+    }
+
+    #[test]
+    fn jpeg_check_sos_rst_dri_dc_and_zero_dqt_legs() {
+        // Slice-97 legs over a real encoder output: SOS selector/header
+        // relations, the DRI-restart-interval gate on entropy RSTn
+        // markers, DC-class DHT limits, and the all-zero DQT rejection.
+        let img = image::RgbImage::from_pixel(8, 8, image::Rgb([200, 30, 30]));
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 82)
+            .encode_image(&img)
+            .unwrap();
+        assert!(is_jpeg(&bytes));
+        let segment_range = |data: &[u8], wanted: u8| -> Option<(usize, usize)> {
+            let mut pos = 2usize;
+            while pos + 3 < data.len() {
+                if data[pos] != 0xFF {
+                    return None;
+                }
+                let marker = data[pos + 1];
+                if marker == 0xDA {
+                    return None;
+                }
+                let len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+                if marker == wanted {
+                    return Some((pos, pos + 2 + len));
+                }
+                pos += 2 + len;
+            }
+            None
+        };
+        let sos_at = bytes
+            .windows(2)
+            .position(|w| w == [0xFF, 0xDA])
+            .expect("encoder emits SOS");
+        let sos_header = sos_at + 2; // first SOS length byte
+        let sos_len = u16::from_be_bytes([bytes[sos_header], bytes[sos_header + 1]]) as usize;
+        let ns = bytes[sos_header + 2] as usize;
+        assert!(ns >= 1 && sos_len == 6 + 2 * ns, "baseline SOS layout");
+
+        // SOS leg: Td/Ta selector naming table ids > 3 rejects.
+        {
+            let mut mutated = bytes.clone();
+            mutated[sos_header + 4] = 0xFF;
+            assert!(!is_jpeg(&mutated), "SOS selector 0xFF must reject");
+        }
+        // SOS leg: a baseline scan with Ss != 0 rejects.
+        {
+            let mut mutated = bytes.clone();
+            mutated[sos_header + 3 + 2 * ns] = 1;
+            assert!(!is_jpeg(&mutated), "baseline Ss=1 must reject");
+        }
+        // SOS leg: Ns beyond the SOF component count rejects (header
+        // length no longer matches `6 + 2*Ns` either way).
+        {
+            let mut mutated = bytes.clone();
+            mutated[sos_header + 2] = (ns + 1) as u8;
+            assert!(!is_jpeg(&mutated), "SOS Ns+1 must reject");
+        }
+        // DRI/RST legs: an RST0 spliced into the entropy stream is legal
+        // only under a preceding DRI with interval > 0.
+        let entropy_at = sos_header + sos_len;
+        for (interval, accepted) in [(0u16, false), (2u16, true)] {
+            let mut mutated = bytes.clone();
+            let mut dri = vec![0xFF, 0xDD, 0, 4];
+            dri.extend_from_slice(&interval.to_be_bytes());
+            mutated.splice(sos_at..sos_at, dri);
+            // The RST splice point shifts by the inserted DRI segment.
+            mutated.splice(entropy_at + 6..entropy_at + 6, [0xFF, 0xD0]);
+            assert_eq!(
+                is_jpeg(&mutated),
+                accepted,
+                "DRI interval {interval} with entropy RST0"
+            );
+        }
+        // DRI leg: a DRI segment whose length is not exactly 4 rejects.
+        {
+            let mut mutated = bytes.clone();
+            mutated.splice(sos_at..sos_at, [0xFF, 0xDD, 0, 3, 0]);
+            assert!(!is_jpeg(&mutated), "short DRI must reject");
+        }
+        // DC leg: a DC-class Huffman table defining > 15 symbols is not
+        // a table any encoder wrote (DC symbols are difference
+        // categories, at most 15).
+        {
+            let mut mutated = bytes.clone();
+            while let Some((start, end)) = segment_range(&mutated, 0xC4) {
+                mutated.drain(start..end);
+            }
+            let mut payload: Vec<u8> = Vec::new();
+            // DC table 0 with 16 length-1... counts sum to 16 symbols.
+            payload.push(0x00);
+            payload.extend_from_slice(&[16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            payload.extend_from_slice(&(0u8..16).collect::<Vec<_>>());
+            // A well-formed AC table 0 alongside it.
+            payload.push(0x10);
+            payload.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            payload.extend_from_slice(&[0, 1]);
+            let seg_len = (payload.len() + 2) as u16;
+            let mut segment = vec![0xFF, 0xC4];
+            segment.extend_from_slice(&seg_len.to_be_bytes());
+            segment.extend_from_slice(&payload);
+            mutated.splice(2..2, segment);
+            assert!(!is_jpeg(&mutated), "DC table with 16 symbols must reject");
+        }
+        // DQT leg: zeroing every value of a present DQT table rejects
+        // (an all-zero quantizer is not a defined table).
+        {
+            let (start, end) = segment_range(&bytes, 0xDB).expect("encoder emits DQT");
+            let mut mutated = bytes.clone();
+            for byte in &mut mutated[start + 5..end] {
+                *byte = 0;
+            }
+            assert!(!is_jpeg(&mutated), "all-zero DQT table must reject");
         }
     }
 

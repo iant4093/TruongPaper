@@ -4,7 +4,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { listen } from '@tauri-apps/api/event';
 import { currentWallpaperForMonitor, isApplicationWallpaperType, useAppStore } from '../store/useAppStore';
 import { toast } from '../store/feedback';
-import { photoAlbumTitle, photoPreviewSrc, rustTrim, sourceKey, wallpaperPreviewSrc } from '../lib/format';
+import { photoAlbumTitle, photoPreviewSrc, rustTrim, wallpaperPreviewSrc } from '../lib/format';
 import type { WallpaperChangedPayload } from '../types/ipc';
 import { LoadErrorCard } from './LoadErrorCard';
 import { Thumb } from './ui';
@@ -85,6 +85,35 @@ const safeFindWallpaperById = (list: unknown, wallpaperId: unknown): PlaybackSta
     if (typeof wallpaperId !== 'string' || !wallpaperId || !Array.isArray(list)) return undefined;
     return list.find((w) => safeRead(() => (w as { wallpaperId?: string } | null)?.wallpaperId, undefined) === wallpaperId) as PlaybackState['wallpapers'][number] | undefined;
   } catch { return undefined; }
+};
+
+/** Item-identity normalization shared by the claim snapshot and every
+ *  clearance read: only a non-empty string is an identity — ''/non-string
+ *  (or a throwing read, via safeRead) reads as null so the claim and the
+ *  clearance can never disagree about an empty/active id. */
+const normalizeItemId = (value: unknown): string | null =>
+  typeof value === 'string' && value ? value : null;
+
+/** Guarded source key for the routed-group recount: known kinds only
+ *  (workshop/playlist need a non-empty string id; photo_api/none key by
+ *  kind) — an unknown kind, a missing/non-string id, or a foreign source
+ *  reads as NO key (null), never a bogus `w:undefined`/`p:undefined`. */
+const playbackSourceKeyOf = (entry: unknown): string | null => {
+  try {
+    const source: unknown = (entry as { activeSource?: unknown } | null | undefined)?.activeSource;
+    if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
+    const kind: unknown = (source as { kind?: unknown }).kind;
+    if (kind === 'photo_api' || kind === 'none') return kind;
+    if (kind === 'workshop') {
+      const id: unknown = (source as { wallpaperId?: unknown }).wallpaperId;
+      return typeof id === 'string' && id ? `w:${id}` : null;
+    }
+    if (kind === 'playlist') {
+      const id: unknown = (source as { playlistId?: unknown }).playlistId;
+      return typeof id === 'string' && id ? `p:${id}` : null;
+    }
+    return null;
+  } catch { return null; }
 };
 
 /** A monitor entry's `activeSource.kind`, guarded: a null/foreign source
@@ -188,12 +217,24 @@ export function drawnPlaybackFor(state: PlaybackState, monitorId: string | undef
         return !!stamp && stamp === spanSourceId;
       });
       const spanKind = activeSourceKindOf(spanSource);
-      const spanKey = safeRead<string | null>(() => sourceKey(spanSource.activeSource), null);
+      // Unknown-kind spans get NO key (playbackSourceKeyOf): a `p:undefined`
+      // style bogus key must never recount a routed group.
+      const spanKey = playbackSourceKeyOf(spanSource);
       const routedGroupSize = spanKind && spanKind !== 'none' && spanKind !== 'photo_api' && spanKey !== null
         ? safeFilterMonitors(state.monitors, (m) => {
-            if (safeRead(() => sourceKey(m.activeSource), null) !== spanKey) return false;
-            const memberItem = currentWallpaperForMonitor(m, state.wallpapers, state.photoStatus).wallpaper;
-            return !(memberItem && isPinnedNativePlaybackType(memberItem.type));
+            // Skip undefined-identity members (no usable string monitorId
+            // — two id-less displays must not masquerade as a ≥2 group)
+            // and key-less members, then count only ELIGIBLE non-pinned
+            // members (MonitorsView threshold parity): a pinned member
+            // draws its own runtime, and an ineligible member cannot be
+            // the drawn span picture either.
+            const memberId = monitorIdOf(m);
+            if (typeof memberId !== 'string' || !memberId) return false;
+            if (playbackSourceKeyOf(m) !== spanKey) return false;
+            const memberItem = safeRead(() => currentWallpaperForMonitor(m, state.wallpapers, state.photoStatus).wallpaper, undefined);
+            const memberType: unknown = safeRead(() => memberItem?.type, undefined);
+            if (memberItem && isPinnedNativePlaybackType(memberType)) return false;
+            return safeRead(() => isSpanEligibleMonitor(m, state.monitors, state.wallpapers, state.photoStatus), false);
           }).length
         : 0;
       // Geometry clause requires a non-null (non-empty string) monitorId
@@ -249,18 +290,30 @@ type NextSnapshot = {
  *  id under the CAPTURED drawsSpan flag) — current routing is never
  *  recomputed. */
 function capturedDrawnItemId(state: PlaybackState, snap: NextSnapshot): string | null {
-  // Guarded reads: a foreign/throwing store entry must not crash the
-  // clearance checks — on any throw, report the captured identity
-  // unchanged (no false clear of a pending Next).
+  // Parity with the claim snapshot (runNext): identity is the drawn
+  // entry's activeWallpaperId normalized (''/non-string read as absent),
+  // else the resolved photo id, else (span-routed, no resolved
+  // wallpaper) the routed photo id. Each leg is read ONCE under its own
+  // guard: a throwing activeWallpaperId read falls back to the PHOTO leg
+  // (not the whole-check bail), and a throw from the resolved leg reports
+  // the captured identity unchanged (no false clear of a pending Next).
   try {
     const entry = findMonitorById(state.monitors, snap.drawnMonitorId);
     if (!entry) return null;
-    if (entry.activeWallpaperId) return entry.activeWallpaperId;
-    const resolved = currentWallpaperForMonitor(entry, state.wallpapers, state.photoStatus);
-    if (resolved.photo) return resolved.photo.id;
-    if (snap.drawsSpan && !resolved.wallpaper) {
-      const routed = routedSpanPhoto(entry, state.monitors, state.wallpapers, state.photoStatus);
-      if (routed) return routed.id;
+    const activeId = normalizeItemId(safeRead(() => entry.activeWallpaperId, undefined));
+    if (activeId) return activeId;
+    let resolved: ReturnType<typeof currentWallpaperForMonitor>;
+    try {
+      resolved = currentWallpaperForMonitor(entry, state.wallpapers, state.photoStatus);
+    } catch {
+      return snap.itemId;
+    }
+    const photoId = normalizeItemId(safeRead(() => resolved.photo?.id, undefined));
+    if (photoId) return photoId;
+    if (snap.drawsSpan && !safeRead(() => resolved.wallpaper, undefined)) {
+      const routed = safeRead(() => routedSpanPhoto(entry, state.monitors, state.wallpapers, state.photoStatus), null);
+      const routedId = normalizeItemId(safeRead(() => routed?.id, undefined));
+      if (routedId) return routedId;
     }
     return null;
   } catch {
@@ -301,6 +354,10 @@ function usePlaybackInfo() {
       const photoTitle = wallpaperTitle ? undefined : stringFieldOf(safeRead(() => (photo ? photoAlbumTitle(photo, safeRead(() => s.photoStatus?.albumTitles, undefined)) : undefined), undefined));
       const infoTitle = safeRead(() => drawnMonitor?.activeSource.kind, undefined) === 'none' ? 'No wallpaper'
         : wallpaperTitle ?? photoTitle ?? 'No wallpaper selected';
+      // Normalized identity (claim parity): ''/non-string active id reads
+      // as absent so the photo id is the fallback, exactly as at claim.
+      const drawnActiveWallpaperId = normalizeItemId(safeRead(() => drawnMonitor?.activeWallpaperId, undefined));
+      const drawnPhotoId = normalizeItemId(safeRead(() => photo?.id, undefined));
       return {
         monitorId: monitor?.monitorId,
         drawnMonitorId: drawnMonitor?.monitorId,
@@ -308,19 +365,23 @@ function usePlaybackInfo() {
         paused: monitor?.userPaused ?? false,
         autoPaused,
         kind: drawnMonitor?.activeSource.kind,
-        activeWallpaperId: drawnMonitor?.activeWallpaperId ?? null,
+        activeWallpaperId: drawnActiveWallpaperId,
         // Item identity (not title/preview metadata): what "next" actually
         // changes. The drawn entry's activeWallpaperId is the identity the
         // backend reports — a library lookup miss must not fall through to a
         // photo id (or null) and misdetect the change. When no entry is
         // drawn from the span (independent/pinned), drawnMonitor IS this
         // display, so its own identity is used exactly as before.
-        itemId: drawnMonitor?.activeWallpaperId ?? photo?.id ?? null,
+        itemId: drawnActiveWallpaperId ?? drawnPhotoId,
         canRotate: drawnMonitor?.activeSource.kind === 'photo_api' || drawnMonitor?.activeSource.kind === 'playlist',
         playlistName: drawnMonitor?.activeSource.kind === 'playlist'
           ? stringFieldOf(safeRead(() => {
             const list: unknown = s.playlists;
             const targetId: unknown = (drawnMonitor.activeSource as { playlistId?: unknown }).playlistId;
+            // Require a non-empty string target: an undefined/null/''/
+            // non-string target must not match a playlist entry whose own
+            // playlistId reads undefined and borrow its name.
+            if (typeof targetId !== 'string' || !targetId) return undefined;
             return Array.isArray(list)
               ? list.find((p) => safeRead(() => (p as { playlistId?: unknown } | null)?.playlistId, undefined) === targetId)?.name
               : undefined;
@@ -359,19 +420,26 @@ function usePlaybackInfo() {
       } catch { policy = undefined; }
       let powerPaused = false;
       try { powerPaused = Array.isArray(s.systemPowerReasons) && s.systemPowerReasons.length > 0; } catch { powerPaused = false; }
-      let kind: string | undefined;
-      let activeWallpaperId: string | null = null;
+      // Per-FIELD guards: kind / activeWallpaperId / playlistId each read
+      // under their OWN safeRead, so one throwing getter degrades only
+      // that field (a throwing activeWallpaperId must not lose a valid
+      // kind, and vice versa) — never the whole fallback leg.
+      const rawKind: unknown = safeRead(() => monitor?.activeSource?.kind, undefined);
+      const kind: string | undefined = typeof rawKind === 'string' ? rawKind : undefined;
+      const activeWallpaperId: string | null = normalizeItemId(safeRead(() => monitor?.activeWallpaperId, undefined));
       let playlistId: string | undefined;
-      try {
-        kind = monitor?.activeSource?.kind;
-        activeWallpaperId = monitor?.activeWallpaperId ?? null;
-        if (kind === 'playlist') playlistId = (monitor?.activeSource as { playlistId?: string } | undefined)?.playlistId;
-      } catch { kind = undefined; activeWallpaperId = null; playlistId = undefined; }
+      if (kind === 'playlist') {
+        const rawPlaylistId: unknown = safeRead(() => (monitor?.activeSource as { playlistId?: unknown } | undefined)?.playlistId, undefined);
+        playlistId = typeof rawPlaylistId === 'string' && rawPlaylistId ? rawPlaylistId : undefined;
+      }
       let playlistName: string | undefined;
       try {
-        playlistName = kind === 'playlist'
-          ? stringFieldOf(Array.isArray(s.playlists) ? s.playlists.find((p) => p?.playlistId === playlistId)?.name : undefined)
-          : undefined;
+        // Per-entry guarded find + non-empty string target: an undefined
+        // target must not match an entry with an undefined playlistId.
+        if (kind === 'playlist' && playlistId && Array.isArray(s.playlists)) {
+          const found = s.playlists.find((p) => safeRead(() => (p as { playlistId?: unknown } | null)?.playlistId, undefined) === playlistId);
+          playlistName = stringFieldOf(safeRead(() => found?.name, undefined));
+        }
       } catch { playlistName = undefined; }
       let title = 'No wallpaper selected';
       try {
@@ -390,7 +458,7 @@ function usePlaybackInfo() {
       const fallbackMonitorId = safeRead(() => monitor?.monitorId, undefined);
       const fallbackMonitorName = stringFieldOf(safeRead(() => monitor?.name, undefined));
       const fallbackPaused = safeRead(() => monitor?.userPaused ?? false, false);
-      const fallbackPhotoId = safeRead(() => photo?.id ?? null, null);
+      const fallbackPhotoId = normalizeItemId(safeRead(() => photo?.id, undefined));
       return {
         monitorId: fallbackMonitorId,
         drawnMonitorId: fallbackMonitorId,
@@ -539,6 +607,12 @@ export const PlaybackBar: React.FC = () => {
     return () => { cancelled = true; unlisten?.(); };
   }, []);
   const nextPendingRef = useRef(false);
+  // Synchronous in-flight mirrors: React state (pending/retryingIds) lags a
+  // same-tick second activation behind the render commit, so a duplicate
+  // runOnce/retry started in that window must be refused by these refs —
+  // claimed synchronously at entry, released in the flight's finally.
+  const pendingSyncRef = useRef(false);
+  const retryingSyncRef = useRef(new Set<string>());
   const applyMonitorSourceForRetry = useAppStore((s) => s.applyMonitorSource);
   const dismissWallpaperError = useAppStore((s) => s.dismissWallpaperError);
   // Shared per-monitor Next claim (SourceDetails registry): a Next fired
@@ -568,7 +642,7 @@ export const PlaybackBar: React.FC = () => {
     // Next in flight disables retries just like `pending` does — the
     // shared-claim check below only covers a claim keyed by the drawn
     // entry, and a routing flip could re-key it mid-flight.
-    if (retryingIds.has(monitorId) || pending || nextPendingRef.current) return;
+    if (retryingSyncRef.current.has(monitorId) || retryingIds.has(monitorId) || pendingSyncRef.current || pending || nextPendingRef.current) return;
     const stateNow = useAppStore.getState();
     // Retry pending is keyed by the DRAWN monitor for this error's
     // display — not the carrier monitor id. Prefer the claim key the
@@ -593,6 +667,10 @@ export const PlaybackBar: React.FC = () => {
     const source = safeRead(() => monitor.activeSource, undefined);
     if (!source) return;
     const removalSeq = removalSeqRef.current;
+    // Synchronous claim BEFORE the async chain: a second activation in
+    // the same tick (before the retryingIds state commit renders) sees
+    // the ref and refuses instead of firing a duplicate apply.
+    retryingSyncRef.current.add(monitorId);
     setRetryingIds((set) => new Set(set).add(monitorId));
     // Deferred invocation: a synchronous throw from the apply call must
     // route into the catch below (and the finally) instead of escaping
@@ -623,10 +701,16 @@ export const PlaybackBar: React.FC = () => {
         void landed;
         toast.error(err, 'Could not set wallpaper');
       })
-      .finally(() => setRetryingIds((set) => { const next = new Set(set); next.delete(monitorId); return next; }));
+      .finally(() => {
+        retryingSyncRef.current.delete(monitorId);
+        setRetryingIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
+      });
   };
   const runOnce = (action: () => Promise<unknown>): Promise<unknown> | undefined => {
-    if (pending || nextPendingRef.current || drawnNextPendingAtClick() || retryingIds.size > 0) return undefined;
+    if (pendingSyncRef.current || pending || nextPendingRef.current || drawnNextPendingAtClick() || retryingSyncRef.current.size > 0 || retryingIds.size > 0) return undefined;
+    // Synchronous claim: `pending` state lags a same-tick duplicate
+    // activation; the ref refuses it before any render lands.
+    pendingSyncRef.current = true;
     setPending(true);
     // Deferred invocation: a synchronous throw from action() must still
     // reach the finally (Promise.resolve(action()) evaluated action()
@@ -636,7 +720,7 @@ export const PlaybackBar: React.FC = () => {
     // synchronous throw from the action body (invoked inside `.then`)
     // surfaces as a rejection those handlers toast on — voiding it left
     // the throw an unhandled rejection with no toast at all.
-    return Promise.resolve().then(action).finally(() => setPending(false));
+    return Promise.resolve().then(action).finally(() => { pendingSyncRef.current = false; setPending(false); });
   };
   // "Next" stays pending until the display's item actually changes (the store's
   // wallpaper://changed handling updates the item identity), not merely until
@@ -700,7 +784,7 @@ export const PlaybackBar: React.FC = () => {
     }
   }), []);
   const runNext = () => {
-    if (!info.monitorId || pending || nextPending || drawnNextPendingAtClick() || retryingIds.size > 0) return;
+    if (!info.monitorId || pendingSyncRef.current || pending || nextPending || drawnNextPendingAtClick() || retryingSyncRef.current.size > 0 || retryingIds.size > 0) return;
     const clickedMonitorId = info.monitorId;
     let snap: NextSnapshot | null = null;
     let claimed = false;
@@ -746,9 +830,10 @@ export const PlaybackBar: React.FC = () => {
         drawnMonitorId: drawnMonitorIdAtClaim,
         drawsSpan: safeRead(() => drawnAtClaim.drawsSpan === true, false),
         routingEpoch: `${drawnMonitorIdAtClaim ?? ''}:${safeJsonStringify(drawnActiveSourceAtClaim) ?? ''}`,
-        itemId: typeof drawnActiveWallpaperIdRaw === 'string'
-          ? drawnActiveWallpaperIdRaw
-          : typeof drawnPhotoIdRaw === 'string' ? drawnPhotoIdRaw : null,
+        // Normalized exactly like capturedDrawnItemId's reads: ''/non-string
+        // active id is absent (photo fallback), never an '' identity the
+        // clearance could never reproduce.
+        itemId: normalizeItemId(drawnActiveWallpaperIdRaw) ?? normalizeItemId(drawnPhotoIdRaw),
       };
       const flightSnap = snap;
       nextSnapshotRef.current = snap;
@@ -808,7 +893,7 @@ export const PlaybackBar: React.FC = () => {
   const none = info.kind === 'none';
   const state = !info.monitorId ? 'No display' : none ? 'System wallpaper' : info.paused ? 'Paused' : info.autoPaused ? 'Auto-paused' : 'Playing';
   const removeWallpaper = () => {
-    if (!info.monitorId || pending || nextPending || drawnNextPendingAtClick() || retryingIds.size > 0) return;
+    if (!info.monitorId || pendingSyncRef.current || pending || nextPending || drawnNextPendingAtClick() || retryingSyncRef.current.size > 0 || retryingIds.size > 0) return;
     removalSeqRef.current += 1;
     const monitorId = info.monitorId;
     // Removal verification baseline, captured at click time: the TARGET

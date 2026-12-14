@@ -1236,6 +1236,15 @@ fn destroy(app: &AppHandle, label: &str) {
     // otherwise accumulate in `SUSPEND_GATE` forever.
     SUSPEND_GATE.lock().remove(label);
     HOME_FAILURE_STREAK.lock().remove(label);
+    // The window's host VFS registration goes too: every destroy path
+    // (replacement, geometry close on disconnect, bridge stale cleanup,
+    // shutdown) funnels through here, and labels are unique per build, so
+    // no live window can still need this label's mount. (Build-failure
+    // paths in `show` remove it directly as well; the bridge host is set
+    // by `start` before any window exists.)
+    if let Some(host) = BRIDGE_HOST.get() {
+        host.prune_webview_vfs(&[label.to_string()]);
+    }
     if let Some(window) = app.get_webview_window(label) {
         if let Err(err) = window.destroy() {
             tracing::warn!("closing wallpaper window {label}: {err}");

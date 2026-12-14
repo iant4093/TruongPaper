@@ -196,12 +196,6 @@ vec3 BlendLinearBurn(vec3 b, float l) { return BlendLinearBurn(b, vec3(l)); }
 vec4 BlendLinearBurn(vec4 b, float l) { return BlendLinearBurn(b, vec4(l)); }
 #define BlendOpacity(base, blend, F, opacity) mix(base, F(base, blend), opacity)
 vec3 ApplyBlending(int mode, vec3 base, vec3 layer, float amount) {
-    // Modes 5/10 are Darker/Lighter Color (WE imageblending enum): the
-    // whole colour with the lesser/greater total luminance wins,
-    // returned unmixed (the amount is ignored, exactly like the enum
-    // modes in WE — not a per-channel min/max mixed toward the base).
-    if (mode == 5) return TpBlendLum(base) <= TpBlendLum(layer) ? base : layer;
-    if (mode == 10) return TpBlendLum(base) >= TpBlendLum(layer) ? base : layer;
     vec3 result = layer;
     if (mode == 1) result = min(base, layer);
     else if (mode == 2) result = base * layer;
@@ -211,10 +205,16 @@ vec3 ApplyBlending(int mode, vec3 base, vec3 layer, float amount) {
     // for every `0 < l < 1e-4` with `base` near 1).
     else if (mode == 3) result = BlendColorBurn(base, layer);
     else if (mode == 4) result = max(base + layer - 1.0, vec3(0.0));
+    // Modes 5/10 are Darker/Lighter Color (WE imageblending enum): the
+    // whole colour with the lesser/greater total luminance wins (not a
+    // per-channel min/max) — then mixed toward the base by `amount`
+    // like every other mode (the final `mix` below).
+    else if (mode == 5) result = TpBlendLum(base) <= TpBlendLum(layer) ? base : layer;
     else if (mode == 6) result = max(base, layer);
     else if (mode == 7) result = base + layer - base * layer;
     else if (mode == 8) result = mix(min(vec3(1.0), base / max(1.0 - layer, vec3(1e-4))), layer, step(vec3(1.0), layer));
     else if (mode == 9) result = min(base + layer, vec3(1.0));
+    else if (mode == 10) result = TpBlendLum(base) >= TpBlendLum(layer) ? base : layer;
     else if (mode == 11) result = mix(2.0 * base * layer, 1.0 - 2.0 * (1.0 - base) * (1.0 - layer), step(vec3(0.5), base));
     else if (mode == 12) result = mix(base - (1.0 - 2.0 * layer) * base * (1.0 - base), base + (2.0 * layer - 1.0) * (sqrt(max(base, vec3(0.0))) - base), step(vec3(0.5), layer));
     else if (mode == 13) result = mix(2.0 * base * layer, 1.0 - 2.0 * (1.0 - base) * (1.0 - layer), step(vec3(0.5), layer));

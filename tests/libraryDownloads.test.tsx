@@ -1500,4 +1500,65 @@ describe('download previews', () => {
     expect(img).toBeTruthy();
     expect(img!.getAttribute('src')).toBe(previewUrl);
   }, 15000);
+
+  it('round-50 #96: Library DISMISS-during-cancel TWIN — cancel pending, error flip swaps the card, Dismiss removes the entry while the flight survives; the late settle is silent (no not-running toast, no focus steal) yet ENDS the flight, so a fresh cancel after a new download runs', async () => {
+    await openApp();
+    const ID = '77700196';
+    let releaseCancel!: () => void;
+    const cancelGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+    let cancelCalls = 0;
+    const cancelStub = vi.fn(async () => {
+      cancelCalls += 1;
+      if (cancelCalls === 1) await cancelGate;
+      return false;
+    });
+    const realCancel = useAppStore.getState().cancelWorkshopDownload;
+    await act(async () => {
+      useAppStore.setState({
+        cancelWorkshopDownload: cancelStub as never,
+        downloadsById: { [ID]: { workshopId: ID, title: 'Lib Flip96', progressPercent: 40, state: 'downloading' } },
+      });
+    });
+    try {
+      const cardEl = await screen.findByText('Lib Flip96');
+      const card = (cardEl.closest('.download-card') ?? cardEl.closest('article'))! as HTMLElement;
+      const withinCard = within(card);
+      await act(async () => { fireEvent.click(withinCard.getByRole('button', { name: 'Cancel download: Lib Flip96' })); });
+      expect(cancelStub).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(withinCard.getByRole('button', { name: 'Cancel download: Lib Flip96' }).textContent).toContain('Cancelling…'));
+      // Error flip while the cancel is pending: card swaps to Retry/Dismiss.
+      await act(async () => {
+        useAppStore.setState((s) => ({
+          downloadsById: { ...s.downloadsById, [ID]: { ...s.downloadsById[ID], state: 'error', error: 'Disk full96' } },
+        }));
+      });
+      expect(withinCard.getByRole('button', { name: 'Dismiss download: Lib Flip96' })).toBeTruthy();
+      useFeedback.setState({ toasts: [] });
+      const search = screen.getByRole('textbox', { name: 'Search library' }) as HTMLInputElement;
+      search.focus();
+      expect(document.activeElement).toBe(search);
+      await act(async () => { fireEvent.click(withinCard.getByRole('button', { name: 'Dismiss download: Lib Flip96' })); });
+      expect(useAppStore.getState().downloadsById[ID]).toBeUndefined();
+      expect(screen.queryByText('Lib Flip96')).toBeNull();
+      // Late settle: silent + no focus steal.
+      await act(async () => { releaseCancel(); });
+      await act(async () => {});
+      await act(async () => {});
+      expect(useFeedback.getState().toasts.some((t) => t.message.includes('not running yet'))).toBe(false);
+      expect(useFeedback.getState().toasts.some((t) => t.message.includes('Could not cancel'))).toBe(false);
+      expect(document.activeElement).toBe(search);
+      // Fresh download, fresh cancel: flight was ended by the late settle.
+      await act(async () => {
+        useAppStore.setState({ downloadsById: { [ID]: { workshopId: ID, title: 'Lib Flip96', progressPercent: 10, state: 'downloading' } } });
+      });
+      const card2El = await screen.findByText('Lib Flip96');
+      const card2 = (card2El.closest('.download-card') ?? card2El.closest('article'))! as HTMLElement;
+      await act(async () => { fireEvent.click(within(card2).getByRole('button', { name: 'Cancel download: Lib Flip96' })); });
+      expect(cancelStub).toHaveBeenCalledTimes(2);
+    } finally {
+      try { releaseCancel(); } catch { /* keep restoring */ }
+      try { await act(async () => { useAppStore.setState({ cancelWorkshopDownload: realCancel }); }); } catch { /* keep restoring */ }
+      expect(useAppStore.getState().cancelWorkshopDownload).toBe(realCancel);
+    }
+  });
 });

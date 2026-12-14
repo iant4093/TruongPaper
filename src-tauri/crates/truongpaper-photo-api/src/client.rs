@@ -277,6 +277,89 @@ fn transport_err(e: reqwest::Error) -> PhotoApiError {
     PhotoApiError::Transport(e.to_string())
 }
 
+/// Maximum redirects followed by the reqwest transport (mirrors the app
+/// client's custom policy cap).
+pub const MAX_PHOTO_REDIRECTS: usize = 5;
+
+/// The hardened client the reqwest transport sends through: built once
+/// with `Policy::none()` so [`send_validated_get`] can follow redirects
+/// manually and validate EVERY hop before requesting it. reqwest
+/// policies are builder-level (there is no per-request override), so a
+/// caller-supplied client's own following cannot be intercepted —
+/// checking only the final `resp.url()` would let an intermediate hop
+/// leave the domain (and come back) unnoticed. Timeouts/user-agent
+/// mirror the app client; `None` only if the one-time build fails, in
+/// which case the caller's client is used as-is (final-URL check only).
+fn hardened_photo_client() -> Option<reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(concat!("TruongPaper/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(Duration::from_secs(15))
+                .read_timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .ok()
+        })
+        .clone()
+}
+
+/// Sends one GET, following redirects MANUALLY (at most
+/// [`MAX_PHOTO_REDIRECTS`]) so EVERY hop URL is validated against the
+/// photo-API domain BEFORE it is requested. The initial URL is
+/// re-validated here as well as by callers; `query` applies to the
+/// first request only (a redirect's `Location` carries its own query).
+async fn send_validated_get(
+    client: &reqwest::Client,
+    url: &str,
+    query: &[(&str, &str)],
+) -> PhotoApiResult<reqwest::Response> {
+    if !is_allowed_image_url(url) {
+        return Err(PhotoApiError::Rejected(
+            "request to a non-photo-API host".into(),
+        ));
+    }
+    let effective = hardened_photo_client().unwrap_or_else(|| client.clone());
+    let mut current =
+        Url::parse(url).map_err(|_| PhotoApiError::Rejected("invalid request URL".into()))?;
+    let mut redirects = 0usize;
+    loop {
+        let mut req = effective.get(current.clone());
+        if redirects == 0 && !query.is_empty() {
+            req = req.query(query);
+        }
+        let resp = req.send().await.map_err(transport_err)?;
+        if !is_allowed_image_url(resp.url().as_str()) {
+            return Err(PhotoApiError::Rejected(
+                "redirected to a non-photo-API host".into(),
+            ));
+        }
+        if !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            return Ok(resp);
+        }
+        let Some(location) = resp.headers().get(reqwest::header::LOCATION) else {
+            return Ok(resp);
+        };
+        if redirects >= MAX_PHOTO_REDIRECTS {
+            return Err(PhotoApiError::Rejected("too many redirects".into()));
+        }
+        let location = location
+            .to_str()
+            .map_err(|_| PhotoApiError::Rejected("invalid redirect location".into()))?;
+        let next = current
+            .join(location)
+            .map_err(|_| PhotoApiError::Rejected("invalid redirect location".into()))?;
+        if !is_allowed_image_url(next.as_str()) {
+            return Err(PhotoApiError::Rejected(
+                "redirected to a non-photo-API host".into(),
+            ));
+        }
+        redirects += 1;
+        current = next;
+    }
+}
+
 fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     headers
         .get(reqwest::header::RETRY_AFTER)
@@ -302,11 +385,10 @@ impl PhotoTransport for reqwest::Client {
                 "request to a non-photo-API host".into(),
             ));
         }
-        let mut req = self.get(url);
-        if !query.is_empty() {
-            req = req.query(query);
-        }
-        let mut resp = req.send().await.map_err(transport_err)?;
+        // Every redirect hop is validated on-domain before it is
+        // followed (see `send_validated_get`); the final-URL check
+        // below stays as a belt-and-braces assertion.
+        let mut resp = send_validated_get(self, url, query).await?;
         if !is_allowed_image_url(resp.url().as_str()) {
             return Err(PhotoApiError::Rejected(
                 "redirected to a non-photo-API host".into(),
@@ -380,7 +462,7 @@ impl PhotoTransport for reqwest::Client {
                 "download from a non-photo-API host".into(),
             ));
         }
-        let mut resp = self.get(url).send().await.map_err(transport_err)?;
+        let mut resp = send_validated_get(self, url, &[]).await?;
         if !is_allowed_image_url(resp.url().as_str()) {
             return Err(PhotoApiError::Rejected(
                 "redirected to a non-photo-API host".into(),

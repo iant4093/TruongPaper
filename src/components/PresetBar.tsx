@@ -39,6 +39,23 @@ const releasePresetBusy = (token: string): void => {
   if (presetBusyClaimCount() === 0) setPlaylistsBusy({ savingDraft: false });
 };
 
+/** Live-preset id (round-50): a preset counts as LIVE for selection /
+ *  applied-target purposes only when its id is usable (non-blank after
+ *  Rust trim) AND its name is non-blank — a preset whose name was
+ *  blanked wholesale (backup restore) is as dead as a deleted one, so
+ *  keeping it selected/applied would roll every later failure back to
+ *  a phantom. presetId/name are read ONCE each here. */
+const livePresetIdOf = (p: unknown): string | null => {
+  try {
+    if (!p || typeof p !== 'object') return null;
+    const pid: unknown = (p as { presetId?: unknown }).presetId;
+    if (typeof pid !== 'string' || rustTrim(pid) === '') return null;
+    const pname: unknown = (p as { name?: unknown }).name;
+    if (typeof pname !== 'string' || rustTrim(pname) === '') return null;
+    return pid;
+  } catch { return null; }
+};
+
 export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) => {
   // Unique mount token for this instance's busy claims (see registry above).
   const [busyToken] = useState(() => `preset-bar-${++presetBusyClaimSeq}`);
@@ -150,18 +167,29 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
     // Guarded reconcile: a non-array list or a malformed entry (null,
     // non-string/throwing presetId) is skipped instead of throwing
     // out of the effect — only string ids can match the selection.
+    // LIVE = usable id AND non-blank name (round-50): a preset whose
+    // name was blanked no longer counts, and the signature carries
+    // each entry's name VALIDITY so a name blanking/restoring (same
+    // ids, validity flip) still re-runs the reconcile instead of
+    // early-returning on an unchanged id signature. presetId/name are
+    // read ONCE each per entry.
     const ids: string[] = [];
+    const sigParts: string[] = [];
     try {
       if (Array.isArray(presets)) {
         for (const p of presets) {
           try {
             const pid: unknown = (p as { presetId?: unknown } | null)?.presetId;
-            if (typeof pid === 'string') ids.push(pid);
+            const pname: unknown = (p as { name?: unknown } | null)?.name;
+            const usableId = typeof pid === 'string' && rustTrim(pid) !== '';
+            const nameValid = typeof pname === 'string' && rustTrim(pname) !== '';
+            sigParts.push(`${typeof pid === 'string' ? pid : '<non-string>'}\u0001${usableId ? 1 : 0}\u0001${nameValid ? 1 : 0}`);
+            if (usableId && nameValid) ids.push(pid as string);
           } catch { /* skip the malformed entry */ }
         }
       }
     } catch { /* unreadable list: ids stay empty */ }
-    const sig = ids.join('\u0000');
+    const sig = sigParts.join('\u0000');
     if (prevPresetIdsRef.current === sig) return;
     prevPresetIdsRef.current = sig;
     const idSet = new Set(ids);
@@ -344,7 +372,10 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
       let savedPresetStillLive = false;
       try {
         const livePresets: unknown = useAppStore.getState().presetsByWallpaper?.[wallpaperId];
-        if (Array.isArray(livePresets) && livePresets.some((p) => { try { return !!p && typeof p === 'object' && (p as { presetId?: unknown }).presetId === savedPresetId; } catch { return false; } })) {
+        // Live = usable id AND non-blank name (round-50, livePresetIdOf):
+        // a wholesale replacement blanking the saved preset's name
+        // during the flight must not leave it as the applied target.
+        if (Array.isArray(livePresets) && livePresets.some((p) => livePresetIdOf(p) === savedPresetId)) {
           appliedIdRef.current = savedPresetId;
           savedPresetStillLive = true;
         }
@@ -411,7 +442,10 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
         // id as the rollback target every later failure rolls back to.
         try {
           const livePresets: unknown = useAppStore.getState().presetsByWallpaper?.[wallpaperId];
-          if (Array.isArray(livePresets) && livePresets.some((p) => { try { return !!p && typeof p === 'object' && (p as { presetId?: unknown }).presetId === presetId; } catch { return false; } })) {
+          // Live = usable id AND non-blank name (round-50 parity with
+          // the selection reconcile): a name-blanked replacement
+          // during the flight is not an applied rollback target.
+          if (Array.isArray(livePresets) && livePresets.some((p) => livePresetIdOf(p) === presetId)) {
             appliedIdRef.current = presetId;
           }
         } catch { /* unreadable list: leave the applied target unchanged */ }

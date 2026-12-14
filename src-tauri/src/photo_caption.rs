@@ -412,7 +412,11 @@ pub fn caption_for_in(
 ) -> PhotoCaption {
     // A whitespace-only slug or known title is not a title: trim both, fall back from a
     // blank known title to the slug-derived one, and drop an empty result entirely.
-    let slug = album_slug.trim();
+    // The slug canonicalizes (URL/padded/uppercased spellings key
+    // identically to the stored titles — see `canonical_album_slug`)
+    // instead of carrying the caller's raw spelling into the caption.
+    let slug_owned = canonical_album_slug(album_slug);
+    let slug = slug_owned.as_str();
     let known = known_title
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
@@ -530,7 +534,15 @@ impl CameraSettings {
             parts.push(camera);
         }
         if let Some(f) = self.focal_length_mm.filter(|f| *f > 0.0) {
-            parts.push(format!("{}mm", f.round() as i64));
+            // Degenerate tiny focal lengths round to `0mm` at integer
+            // precision — a nonsense caption for a real (if unusual)
+            // reading. Show the decimal instead below 0.5mm.
+            let rounded = f.round();
+            if rounded >= 1.0 {
+                parts.push(format!("{}mm", rounded as i64));
+            } else {
+                parts.push(format!("{}mm", trim_decimal(f)));
+            }
         }
         if let Some(n) = self.f_number.filter(|n| *n > 0.0) {
             // Round from the exact EXIF rational when present (see
@@ -540,6 +552,13 @@ impl CameraSettings {
                 .filter(|(num, den)| *num > 0 && *den > 0)
                 .map(|(num, den)| format_rational_tenths(num, den))
                 .unwrap_or_else(|| trim_decimal(n));
+            // Degenerate tiny f-numbers round to `f/0` at tenth
+            // precision; clamp the display to the smallest tenth.
+            let shown = if shown == "0" {
+                "0.1".to_string()
+            } else {
+                shown
+            };
             parts.push(format!("f/{shown}"));
         }
         if let Some(t) = self.exposure_s.filter(|t| *t > 0.0) {
@@ -549,12 +568,20 @@ impl CameraSettings {
             parts.push(if t < 1.0 {
                 // `1/t` is `den/num`; round that half-up in integers from
                 // the exact rational (floor((2*den + num) / (2*num))).
-                let denom_s = rational
-                    .map(|(num, den)| {
-                        ((2 * u64::from(den) + u64::from(num)) / (2 * u64::from(num))).to_string()
-                    })
-                    .unwrap_or_else(|| ((1.0 / t).round() as i64).to_string());
-                format!("1/{denom_s}s")
+                let denom = rational
+                    .map(|(num, den)| (2 * u64::from(den) + u64::from(num)) / (2 * u64::from(num)))
+                    .unwrap_or_else(|| (1.0 / t).round() as u64);
+                if denom <= 1 {
+                    // Degenerate sub-second exposure whose reciprocal
+                    // rounds to 1 (`1/1s`): show decimal seconds
+                    // instead, which keeps the value the reader saw.
+                    let shown = rational
+                        .map(|(num, den)| format_rational_tenths(num, den))
+                        .unwrap_or_else(|| trim_decimal(t));
+                    format!("{shown}s")
+                } else {
+                    format!("1/{denom}s")
+                }
             } else {
                 let shown = rational
                     .map(|(num, den)| format_rational_tenths(num, den))
@@ -905,7 +932,11 @@ fn exif_settings_from_jpeg<R: Read + Seek>(reader: &mut R) -> Option<CameraSetti
             let mut body = vec![0u8; body_len as usize];
             reader.read_exact(&mut body).ok()?;
             if body.starts_with(b"Exif\0\0") {
-                return parse_tiff(&body[6..]);
+                // A first APP1 whose TIFF payload does not parse must not
+                // end the walk: a later APP1 may carry the real EXIF.
+                if let Some(settings) = parse_tiff(&body[6..]) {
+                    return Some(settings);
+                }
             }
         } else {
             reader.seek(SeekFrom::Current(body_len as i64)).ok()?;
@@ -949,7 +980,11 @@ pub fn parse_jpeg_exif(jpeg: &[u8]) -> Option<CameraSettings> {
         // two length bytes, then `len - 2` body bytes.
         let body = jpeg.get(marker_at + 3..marker_at + 1 + len)?;
         if marker == 0xE1 && body.starts_with(b"Exif\0\0") {
-            return parse_tiff(&body[6..]);
+            // Continue to a later APP1 when this one's TIFF payload does
+            // not parse (see the streaming reader above).
+            if let Some(settings) = parse_tiff(&body[6..]) {
+                return Some(settings);
+            }
         }
         pos = marker_at + 1 + len;
     }
@@ -1116,11 +1151,28 @@ fn parse_tiff(data: &[u8]) -> Option<CameraSettings> {
     let ifd0 = tiff.u32(4)? as usize;
     let mut out = CameraSettings::default();
     let mut exif_ifd = None;
+    // Duplicate tags keep the FIRST VALID value: a later duplicate —
+    // valid or not — never overwrites an earlier valid read, and a
+    // `None` result (undecodable duplicate) never erases one either.
+    // A first duplicate that itself fails to decode leaves the field
+    // unset, so a later valid duplicate still lands.
     for (tag, typ, count, entry) in tiff.entries(ifd0) {
         match tag {
-            0x010F => out.make = tiff.ascii(typ, count, entry),
-            0x0110 => out.model = tiff.ascii(typ, count, entry),
-            0x8769 => exif_ifd = tiff.integer(typ, count, entry),
+            0x010F => {
+                if out.make.is_none() {
+                    out.make = tiff.ascii(typ, count, entry);
+                }
+            }
+            0x0110 => {
+                if out.model.is_none() {
+                    out.model = tiff.ascii(typ, count, entry);
+                }
+            }
+            0x8769 => {
+                if exif_ifd.is_none() {
+                    exif_ifd = tiff.integer(typ, count, entry);
+                }
+            }
             _ => {}
         }
     }
@@ -1128,15 +1180,27 @@ fn parse_tiff(data: &[u8]) -> Option<CameraSettings> {
         for (tag, typ, count, entry) in tiff.entries(ifd as usize) {
             match tag {
                 0x829A => {
-                    out.exposure_rational = tiff.rational_pair(typ, count, entry);
-                    out.exposure_s = out.exposure_rational.map(|(n, d)| n as f64 / d as f64);
+                    if out.exposure_rational.is_none() {
+                        out.exposure_rational = tiff.rational_pair(typ, count, entry);
+                        out.exposure_s = out.exposure_rational.map(|(n, d)| n as f64 / d as f64);
+                    }
                 }
                 0x829D => {
-                    out.f_number_rational = tiff.rational_pair(typ, count, entry);
-                    out.f_number = out.f_number_rational.map(|(n, d)| n as f64 / d as f64);
+                    if out.f_number_rational.is_none() {
+                        out.f_number_rational = tiff.rational_pair(typ, count, entry);
+                        out.f_number = out.f_number_rational.map(|(n, d)| n as f64 / d as f64);
+                    }
                 }
-                0x8827 => out.iso = tiff.integer(typ, count, entry),
-                0x920A => out.focal_length_mm = tiff.rational(typ, count, entry),
+                0x8827 => {
+                    if out.iso.is_none() {
+                        out.iso = tiff.integer(typ, count, entry);
+                    }
+                }
+                0x920A => {
+                    if out.focal_length_mm.is_none() {
+                        out.focal_length_mm = tiff.rational(typ, count, entry);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1575,5 +1639,140 @@ pub(crate) mod tests {
         assert_eq!(text.album.as_deref(), Some("Day 6 - Dresden"));
         let none = overlay_text(OverlayPrefs::default(), Some(&caption), now, false);
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn degenerate_camera_line_values_never_render_zero() {
+        // Tiny focal length: integer rounding would print `0mm`.
+        let s = CameraSettings {
+            focal_length_mm: Some(0.4),
+            ..Default::default()
+        };
+        assert_eq!(s.line().as_deref(), Some("0.4mm"));
+        // Tiny f-number: tenth rounding would print `f/0`.
+        let s = CameraSettings {
+            f_number: Some(0.04),
+            f_number_rational: Some((1, 25)),
+            ..Default::default()
+        };
+        assert_eq!(s.line().as_deref(), Some("f/0.1"));
+        let s = CameraSettings {
+            f_number: Some(0.04),
+            ..Default::default()
+        };
+        assert_eq!(s.line().as_deref(), Some("f/0.1"));
+        // Sub-second exposure whose reciprocal rounds to 1 shows
+        // decimal seconds, not `1/1s`.
+        let s = CameraSettings {
+            exposure_s: Some(0.8),
+            exposure_rational: Some((4, 5)),
+            ..Default::default()
+        };
+        assert_eq!(s.line().as_deref(), Some("0.8s"));
+        let s = CameraSettings {
+            exposure_s: Some(0.9),
+            ..Default::default()
+        };
+        assert_eq!(s.line().as_deref(), Some("0.9s"));
+        // Ordinary sub-second fractions still use the reciprocal form.
+        let s = CameraSettings {
+            exposure_s: Some(0.5),
+            ..Default::default()
+        };
+        assert_eq!(s.line().as_deref(), Some("1/2s"));
+    }
+
+    #[test]
+    fn jpeg_walk_continues_to_later_app1_when_first_tiff_is_bad() {
+        let sample = sample_exif();
+        // Splice a bad-EXIF APP1 (right `Exif\0\0` prefix, garbage TIFF
+        // payload) in ahead of the sample's APP1 segment.
+        let mut bad = vec![0xFF, 0xD8, 0xFF, 0xE1, 0, 12];
+        bad.extend_from_slice(b"Exif\0\0XX\x99\x99");
+        bad.extend_from_slice(&sample[2..]);
+        let via_slice = parse_jpeg_exif(&bad).expect("second APP1 parses (slice walk)");
+        assert_eq!(
+            via_slice.line().as_deref(),
+            Some("Canon EOS R7 · 12mm · f/6.3 · 1/125s · ISO 100")
+        );
+        let mut cursor = std::io::Cursor::new(bad);
+        let via_stream =
+            exif_settings_from_jpeg(&mut cursor).expect("second APP1 parses (stream walk)");
+        assert_eq!(via_stream, via_slice);
+    }
+
+    #[test]
+    fn duplicate_tiff_tags_keep_first_valid_value() {
+        // IFD0: Make (count-0 invalid), Make "Canon", Make "Nikon",
+        // Model "EOS" (inline), Model "Bad" (later duplicate).
+        let strings = b"Canon\0Nikon\0Bad\0";
+        let n = 5u16;
+        let strings_at = 8 + 2 + n as usize * 12 + 4;
+        let canon_at = strings_at as u32;
+        let nikon_at = canon_at + 6;
+        let bad_at = nikon_at + 6;
+        let mut t: Vec<u8> = b"II*\0".to_vec();
+        t.extend_from_slice(&8u32.to_le_bytes());
+        t.extend_from_slice(&n.to_le_bytes());
+        let entry = |t: &mut Vec<u8>, tag: u16, typ: u16, count: u32, value: [u8; 4]| {
+            t.extend_from_slice(&tag.to_le_bytes());
+            t.extend_from_slice(&typ.to_le_bytes());
+            t.extend_from_slice(&count.to_le_bytes());
+            t.extend_from_slice(&value);
+        };
+        let ptr = |v: u32| v.to_le_bytes();
+        // Make, count 0: undecodable — must not shadow the valid twin.
+        entry(&mut t, 0x010F, 2, 0, ptr(0));
+        entry(&mut t, 0x010F, 2, 6, ptr(canon_at));
+        // Make again, valid but later: must NOT overwrite "Canon".
+        entry(&mut t, 0x010F, 2, 6, ptr(nikon_at));
+        // Model inline (4 bytes fit the value field).
+        entry(&mut t, 0x0110, 2, 4, *b"EOS\0");
+        // Model duplicate via offset: must NOT overwrite "EOS".
+        entry(&mut t, 0x0110, 2, 4, ptr(bad_at));
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t.extend_from_slice(strings);
+        let settings = parse_tiff(&t).expect("tiff parses");
+        assert_eq!(settings.make.as_deref(), Some("Canon"));
+        assert_eq!(settings.model.as_deref(), Some("EOS"));
+    }
+
+    #[test]
+    fn caption_for_in_canonicalizes_the_slug() {
+        let caption = caption_for_in(
+            " https://example.com/album/Foo-Bar?x=1 ",
+            None,
+            Path::new("/nonexistent/photo.jpg"),
+            None,
+        );
+        assert_eq!(caption.album_slug, "foo-bar");
+        assert_eq!(caption.album.as_deref(), Some("Foo Bar"));
+    }
+
+    #[test]
+    fn store_album_titles_canonicalizes_keys_and_drops_blanks() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(truongpaper_core::SQLITE_SCHEMA_SQL)
+            .unwrap();
+        store_album_titles(
+            &conn,
+            [
+                (" Foo-Bar ", " Foo Title "),
+                ("blank-slug", "   "),
+                ("https://example.com/album/Baz-Qux?x=1", "Baz Title"),
+            ],
+        );
+        let titles: HashMap<String, String> =
+            get_setting(&conn, SETTING_ALBUM_TITLES).unwrap().unwrap();
+        assert_eq!(titles.len(), 2, "{titles:?}");
+        assert_eq!(titles["foo-bar"], "Foo Title");
+        assert_eq!(titles["baz-qux"], "Baz Title");
+        // A later canonical twin replaces the stored title; the
+        // canonical key (not the raw spelling) carries it.
+        store_album_titles(&conn, [("FOO-BAR", "Newer Title")]);
+        assert_eq!(
+            known_album_title(&conn, " https://example.com/album/foo-bar "),
+            Some("Newer Title".to_string())
+        );
     }
 }

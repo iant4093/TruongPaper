@@ -8,11 +8,23 @@
 // from the reduced-precision formats Wallpaper Engine uploads.
 #ifndef FORMAT_RGBA8888
 #define FORMAT_RGBA8888 0
+#endif
+#ifndef FORMAT_RGBA8
 #define FORMAT_RGBA8 0
+#endif
+#ifndef FORMAT_DXT5
 #define FORMAT_DXT5 4
+#endif
+#ifndef FORMAT_DXT3
 #define FORMAT_DXT3 6
+#endif
+#ifndef FORMAT_DXT1
 #define FORMAT_DXT1 7
+#endif
+#ifndef FORMAT_RG88
 #define FORMAT_RG88 8
+#endif
+#ifndef FORMAT_R8
 #define FORMAT_R8 9
 #endif
 
@@ -46,7 +58,13 @@ vec4 ConvertTexture0Format(vec4 sample) {
 #if TEX0FORMAT == FORMAT_R8
     return vec4(1.0, 1.0, 1.0, ConvertSampleR8(sample));
 #elif TEX0FORMAT == FORMAT_RG88
-    return ConvertSampleRG88(sample);
+    // Greyscale image with alpha (per WE docs): the RG88 upload layout
+    // is (r, r, r, g) — the first stored channel replicated into rgb,
+    // the second stored channel in alpha — so the conversion is that
+    // swizzle, NOT a normal decompression (`ConvertSampleRG88` above
+    // is the normal-map helper; non-normal RG88 data (masks/heights)
+    // must pass through un-decompressed here).
+    return vec4(sample.r, sample.r, sample.r, sample.a);
 #else
     return sample;
 #endif
@@ -62,20 +80,23 @@ vec3 DecompressNormal(vec3 compressed) {
 }
 
 vec3 DecompressNormal(vec4 compressed) {
-    // RG88-packed form: ny travels in `.a` (the (r,r,r,g) upload
-    // layout), not `.g` — see `ConvertSampleRG88`.
-    return DecompressNormal(vec3(compressed.r, compressed.a, compressed.b));
+    // DXT5n-packed form (WE docs): the normal was compiled in DXT5n
+    // format, where X is stored in the alpha channel and Y in the
+    // green channel (the DXT5 alpha block and the 6-bit green channel
+    // compress those two components at the highest precision; R/B are
+    // blanked with Y). So the xy pair comes from `.ag`, NOT `.rg` —
+    // reading `.r` reconstructed nx from the blanked Y copy.
+    return DecompressNormal(vec3(compressed.a, compressed.g, compressed.b));
 }
 
-// `DecompressNormal` keeping the source alpha as a mask (the packed
-// normal textures carry their coverage in alpha). This is the
-// RGBA/DXT-packed path: ny travels in `.g` and the mask in `.a`, so it
-// must NOT delegate to the vec4 `DecompressNormal` overload above —
-// that one is the RG88 path, where ny travels in `.a` (the (r,r,r,g)
-// upload layout; RG88-fed callers reach it via `ConvertSampleRG88`,
-// whose normalized vec4 carries ny in both `.g` and `.a`).
+// `DecompressNormal` keeping a mask channel alongside the normal.
+// Same DXT5n packing (X in `.a`, Y in `.g`), but the mask is carried
+// in `.r` (the blanked-red slot) instead of the alpha — alpha already
+// carries the normal X component here, so the coverage mask cannot
+// ride in `.a` as it does for a plain RGBA normal.
 vec4 DecompressNormalWithMask(vec4 compressed) {
-    return vec4(DecompressNormal(compressed.rgb), compressed.a);
+    vec3 packed = DecompressNormal(vec3(compressed.a, compressed.g, compressed.b));
+    return vec4(packed, compressed.r);
 }
 
 vec4 DecompressNormalWithMask(vec3 compressed, float mask) {

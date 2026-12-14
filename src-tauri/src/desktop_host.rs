@@ -88,7 +88,8 @@ fn next_partial_retry_delay(current: Duration) -> Duration {
 /// permanently corrupt photo backs off (2, 4, 8, 16, 30, 30...) instead of
 /// re-decoding and warning every [`PARTIAL_RETRY_INITIAL`] forever. The attempt
 /// counter resets only on a successful install (decode *and* texture upload;
-/// see `finish_photo`).
+/// see `finish_photo`). Scene loads (`finish_scene`) share this schedule for
+/// their paced reload retry.
 fn photo_retry_delay(attempt: u32) -> Duration {
     let mut delay = PARTIAL_RETRY_INITIAL;
     // Four doublings reach the cap (2 -> 4 -> 8 -> 16 -> 30); further attempts
@@ -146,6 +147,9 @@ fn preview_unregistered_deferrable(
 const LIVE_MONITORS_TTL: Duration = Duration::from_secs(5);
 /// Largest offscreen scene target edge.
 const MAX_SCENE_TARGET_DIMENSION: f32 = 8192.0;
+/// Most pixels in the host scene target (mirrors the `SceneRenderer` target
+/// budget in `truongpaper-renderer`'s `scene_renderer.rs`).
+const MAX_SCENE_TARGET_PIXELS: u64 = 40_000_000;
 /// Scene load failed on a monitor: `{ monitorId, wallpaperId, message }`.
 pub const EVENT_WALLPAPER_ERROR: &str = "wallpaper://error";
 /// Non-fatal scene problems (skipped scripts, fallback shaders, ...):
@@ -715,6 +719,37 @@ fn prune_renderer_diag_snapshot(monitor_id: &str) {
 fn scene_target_dimension(v: f32) -> u32 {
     let v = if v.is_finite() { v } else { 1.0 };
     v.clamp(1.0, MAX_SCENE_TARGET_DIMENSION).round() as u32
+}
+
+/// Host scene-target extent for a scene of `scene_w`×`scene_h`: each side
+/// NaN-safe via [`scene_target_dimension`], then scaled down (aspect kept)
+/// to the smaller of the device's `max_texture_dimension_2d` (and
+/// [`MAX_SCENE_TARGET_DIMENSION`]) and the [`MAX_SCENE_TARGET_PIXELS`]
+/// budget — the same clamp `SceneRenderer` applies to its own targets
+/// (`fit_extent`/`clamp_scene_size` in `scene_renderer.rs`, private there),
+/// which a per-side 8192 clamp alone missed: an 8192×8192 target both
+/// exceeds a 4096-limited device (validation rejects `create_texture`) and
+/// the 40 MP budget. Never returns a zero side. Pure; unit tested.
+fn scene_target_extent(scene_w: f32, scene_h: f32, device_max_dimension: u32) -> (u32, u32) {
+    let (w, h) = (
+        scene_target_dimension(scene_w),
+        scene_target_dimension(scene_h),
+    );
+    let max_dim = device_max_dimension
+        .max(1)
+        .min(MAX_SCENE_TARGET_DIMENSION as u32);
+    let mut scale = 1.0f64
+        .min(max_dim as f64 / w as f64)
+        .min(max_dim as f64 / h as f64);
+    let px = w as f64 * h as f64 * scale * scale;
+    if px > MAX_SCENE_TARGET_PIXELS as f64 {
+        scale *= (MAX_SCENE_TARGET_PIXELS as f64 / px).sqrt();
+    }
+    if scale >= 1.0 {
+        return (w, h);
+    }
+    let fit = |v: u32| ((v as f64 * scale).floor() as u32).clamp(1, max_dim);
+    (fit(w), fit(h))
 }
 
 /// How an old and a new monitor layout differ (by monitor id).
@@ -4103,6 +4138,21 @@ struct MonitorRenderer {
     /// new generation (not on a backoff retry, which forgets the synced
     /// generation as `None`).
     photo_retry_attempt: u32,
+    /// A scene load failed for the current generation (`finish_scene`):
+    /// when this comes due the sync pass forgets the synced generation so
+    /// `sync_content` re-submits the load (paced, with exponential backoff
+    /// per [`photo_retry_delay`]) instead of stranding the failure until a
+    /// manual reapply — a transient CPU/GPU load failure (unreadable file,
+    /// loader panic on the worker) must recover on its own. Blocked scenes
+    /// do not arm this: `fail_scene` clears it and their reload rides the
+    /// fault-block expiry instead.
+    scene_retry_at: Option<Instant>,
+    /// Consecutive scene-load failures for the current load chain: the
+    /// next failure's delay is `photo_retry_delay(scene_retry_attempt)`.
+    /// Reset on a successful install and on a genuinely new generation
+    /// (not on a backoff retry, which forgets the synced generation as
+    /// `None`).
+    scene_retry_attempt: u32,
 }
 
 /// Renderer state that survives a surface rebuild of an unchanged display.
@@ -4152,6 +4202,12 @@ struct Carry {
     /// Consecutive photo-decode failures carried across the rebuild (see
     /// `MonitorRenderer::photo_retry_attempt`).
     photo_retry_attempt: u32,
+    /// A failed scene load's paced retry (see `MonitorRenderer`): carried
+    /// across the rebuild so the retry still fires instead of stranding.
+    scene_retry_at: Option<Instant>,
+    /// Consecutive scene-load failures carried across the rebuild (see
+    /// `MonitorRenderer::scene_retry_attempt`).
+    scene_retry_attempt: u32,
 }
 
 /// Prefers an sRGB swapchain format (photos are uploaded as `Rgba8UnormSrgb`).
@@ -4277,6 +4333,8 @@ impl MonitorRenderer {
             preview_insert_wait_since: None,
             photo_retry_at: None,
             photo_retry_attempt: 0,
+            scene_retry_at: None,
+            scene_retry_attempt: 0,
         })
     }
 
@@ -4304,6 +4362,8 @@ impl MonitorRenderer {
             preview_insert_wait_since,
             photo_retry_at,
             photo_retry_attempt,
+            scene_retry_at,
+            scene_retry_attempt,
             ..
         } = self;
         Carry {
@@ -4327,6 +4387,8 @@ impl MonitorRenderer {
             preview_insert_wait_since,
             photo_retry_at,
             photo_retry_attempt,
+            scene_retry_at,
+            scene_retry_attempt,
         }
     }
 
@@ -4351,6 +4413,8 @@ impl MonitorRenderer {
         self.preview_insert_wait_since = carry.preview_insert_wait_since;
         self.photo_retry_at = carry.photo_retry_at;
         self.photo_retry_attempt = carry.photo_retry_attempt;
+        self.scene_retry_at = carry.scene_retry_at;
+        self.scene_retry_attempt = carry.scene_retry_attempt;
         self.dirty = true;
     }
 
@@ -4585,6 +4649,13 @@ impl MonitorRenderer {
         self.transition_started = None;
         self.compositor.invalidate_caches();
         self.load_failed = true;
+        // A blocked scene reloads when its fault block expires (render
+        // loop), not on the paced load retry: clear any retry a previous
+        // load failure armed so the two recovery paths cannot race (the
+        // retry forgetting the generation would re-emit this failure
+        // every backoff while the block stands).
+        self.scene_retry_at = None;
+        self.scene_retry_attempt = 0;
         self.dirty = true;
         self.pending_error = Some(WallpaperErrorPayload {
             monitor_id: self.monitor_id.clone(),
@@ -4842,8 +4913,12 @@ impl MonitorRenderer {
         // still recorded, and resetting would restart the backoff (and
         // re-emit the error card) mid-chain. A backoff retry forgets the
         // generation as `None`, so it must keep the counter escalating too.
+        // The scene-load chain (`scene_retry_attempt`) follows the same
+        // rule: a genuinely new generation restarts its backoff, a paced
+        // scene retry (generation forgotten as `None`) keeps escalating.
         if photo_retry_reset_for_sync(self.generation, generation) {
             self.photo_retry_attempt = 0;
+            self.scene_retry_attempt = 0;
         }
         self.generation = Some(generation);
         self.synced_span_size = span_size;
@@ -4851,8 +4926,9 @@ impl MonitorRenderer {
         self.dirty = true;
         self.load_failed = false;
         // A fresh submission supersedes any paced decode retry armed by the
-        // previous attempt's failure.
+        // previous attempt's failure (and any paced scene-load retry).
         self.photo_retry_at = None;
+        self.scene_retry_at = None;
         let active = rt.map(|r| r.active.clone()).unwrap_or_default();
         // Decide the keep/resubmit and in-flight preservation *before*
         // clearing the await markers: this entry used to clear
@@ -5188,6 +5264,10 @@ impl MonitorRenderer {
                 // the healthy scene just installed, so clear it here.
                 self.load_failed = false;
                 self.pending_error = None;
+                // Installed: any paced scene-load retry chain is done
+                // (mirrors `finish_photo`'s reset on successful install).
+                self.scene_retry_at = None;
+                self.scene_retry_attempt = 0;
                 release_free_memory();
                 tracing::debug!(
                     "scene {}: render thread busy {:?} for this switch",
@@ -5215,11 +5295,37 @@ impl MonitorRenderer {
                 self.transition_started = None;
                 self.compositor.invalidate_caches();
                 self.load_failed = true;
-                self.pending_error = Some(WallpaperErrorPayload {
-                    monitor_id: self.monitor_id.clone(),
-                    wallpaper_id: rt.and_then(|r| r.wallpaper_id.clone()),
-                    message: format!("Scene failed to load: {err}"),
-                });
+                // Only the first failure of a load chain emits: the paced
+                // retries below re-attempt the same generation, and
+                // re-emitting the error card on every backoff retry would
+                // spam `wallpaper://error` for a failure already shown
+                // (same rule as `finish_photo`). The counter resets on
+                // success above and on a genuinely new generation (see
+                // `sync_content`), so each generation's first failure
+                // emits exactly once.
+                if self.scene_retry_attempt == 0 {
+                    self.pending_error = Some(WallpaperErrorPayload {
+                        monitor_id: self.monitor_id.clone(),
+                        wallpaper_id: rt.and_then(|r| r.wallpaper_id.clone()),
+                        message: format!("Scene failed to load: {err}"),
+                    });
+                }
+                // Arm the paced reload retry with exponential backoff (2 s
+                // doubling to the 30 s cap, like the photo retry): the
+                // render loop forgets the synced generation when it comes
+                // due so `sync_content` re-submits this load, so a
+                // transient failure (unreadable file moment, worker panic
+                // turned `Err` above) recovers without a manual reapply
+                // instead of stranding the generation failed forever,
+                // while a permanently broken scene backs off instead of
+                // reloading every 2 s. Generation currency was rechecked
+                // at the top of this function (host generation, synced
+                // generation, await), so this arms only for the load the
+                // host still wants; the due-time forget in the render
+                // loop rechecks again before resubmitting.
+                let delay = photo_retry_delay(self.scene_retry_attempt);
+                self.scene_retry_attempt = self.scene_retry_attempt.saturating_add(1);
+                self.scene_retry_at = Some(Instant::now() + delay);
             }
         }
     }
@@ -5832,9 +5938,12 @@ fn finish_scene_gpu(
         textures,
     } = cpu;
     let scene_size = runtime.graph().scene_size;
-    let (w, h) = (
-        scene_target_dimension(scene_size.x),
-        scene_target_dimension(scene_size.y),
+    // Device limit + pixel budget (see `scene_target_extent`): a per-side
+    // clamp alone could exceed a low-limit device or the target budget.
+    let (w, h) = scene_target_extent(
+        scene_size.x,
+        scene_size.y,
+        device.limits().max_texture_dimension_2d,
     );
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("desktop_scene_target"),
@@ -6938,11 +7047,14 @@ fn run_renderer(
             // `sync_content` last ran) retries here: its expiry is wall-clock
             // only, so nothing else would ever reopen the gate for it.
             preview_retry_pending: monitors.iter().any(|m| m.preview_retry_pending),
-            // A failed photo decode's paced retry coming due likewise only
-            // ever becomes actionable with wall-clock time passing.
-            photo_retry_due: monitors
-                .iter()
-                .any(|m| m.load_failed && m.photo_retry_at.is_some_and(|at| Instant::now() >= at)),
+            // A failed photo decode's (or scene load's) paced retry coming
+            // due likewise only ever becomes actionable with wall-clock
+            // time passing.
+            photo_retry_due: monitors.iter().any(|m| {
+                m.load_failed
+                    && (m.photo_retry_at.is_some_and(|at| Instant::now() >= at)
+                        || m.scene_retry_at.is_some_and(|at| Instant::now() >= at))
+            }),
             // A timed-out embedded-video pause/settings dispatch retries on
             // the next pass: its due-ness is wall-clock/dispatch state only,
             // so nothing else reopens the gate for a paused (idle) scene.
@@ -7054,8 +7166,14 @@ fn run_renderer(
                 .collect::<Vec<_>>(),
         );
         for (m, owner) in monitors.iter_mut().zip(&owners) {
-            if let Content::Scene(scene) = &mut m.content {
-                if scene.sound_owner && !*owner {
+            let loses_owner =
+                matches!(&m.content, Content::Scene(scene) if scene.sound_owner && !*owner);
+            if loses_owner {
+                // Attribute any fault in the stop to this monitor's scene:
+                // without marking, the guard still points at the previous
+                // monitor's scene from the last marked pass.
+                m.mark_current();
+                if let Content::Scene(scene) = &mut m.content {
                     scene.set_sound_owner(false);
                 }
             }
@@ -7112,6 +7230,23 @@ fn run_renderer(
             {
                 m.generation = None;
             }
+            // A paced scene-load retry coming due retriggers the load the
+            // same way: forget the synced generation so `sync_content`
+            // below re-submits instead of early-returning on it forever.
+            // Same generation recheck as the photo retry above: only forget
+            // when the synced generation is still the host's current one,
+            // so a genuinely new generation still resets the failure chain
+            // in `sync_content` instead of inheriting the backoff.
+            if m.load_failed
+                && m.scene_retry_at.is_some_and(|at| Instant::now() >= at)
+                && rt.is_some_and(|runtime| m.generation == Some(runtime.generation))
+                && matches!(
+                    rt.map(|runtime| &runtime.active),
+                    Some(ActiveRuntime::Scene(_))
+                )
+            {
+                m.generation = None;
+            }
             m.mark_current();
             let own_rt = snapshot
                 .iter()
@@ -7152,8 +7287,14 @@ fn run_renderer(
                 .collect::<Vec<_>>(),
         );
         for (m, owner) in monitors.iter_mut().zip(&owners) {
-            if let Content::Scene(scene) = &mut m.content {
-                if scene.sound_owner && !*owner {
+            let loses_owner =
+                matches!(&m.content, Content::Scene(scene) if scene.sound_owner && !*owner);
+            if loses_owner {
+                // Attribute any fault in the stop to this monitor's scene:
+                // without marking, the guard still points at the previous
+                // monitor's scene from the last marked pass.
+                m.mark_current();
+                if let Content::Scene(scene) = &mut m.content {
                     scene.set_sound_owner(false);
                 }
             }
@@ -8006,6 +8147,25 @@ mod tests {
             scene_target_dimension(1.0e9),
             MAX_SCENE_TARGET_DIMENSION as u32
         );
+    }
+
+    #[test]
+    fn scene_target_extent_honours_the_device_limit_and_pixel_budget() {
+        // Under both caps: unchanged.
+        assert_eq!(scene_target_extent(1920.0, 1080.0, 8192), (1920, 1080));
+        // Device limit alone: aspect kept, both sides within the limit.
+        assert_eq!(scene_target_extent(8000.0, 2000.0, 4096), (4096, 1024));
+        // The historical per-side cap still applies above the device limit.
+        assert_eq!(scene_target_extent(20000.0, 1000.0, 16384), (8192, 1000));
+        // Pixel budget alone: 8192x8192 would be ~67 MP, scaled to fit 40 MP.
+        let (w, h) = scene_target_extent(8192.0, 8192.0, 16384);
+        assert_eq!(w, h, "square stays square");
+        assert!(w <= 8192 && h <= 8192);
+        assert!(u64::from(w) * u64::from(h) <= MAX_SCENE_TARGET_PIXELS);
+        assert!(w > 6000, "budget scaling should not over-shrink: {w}");
+        // NaN sides and a zero device limit never produce a zero extent.
+        assert_eq!(scene_target_extent(f32::NAN, 100.0, 8192), (1, 100));
+        assert_eq!(scene_target_extent(100.0, 100.0, 0), (1, 1));
     }
 
     #[test]

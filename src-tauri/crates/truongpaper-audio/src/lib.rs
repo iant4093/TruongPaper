@@ -691,16 +691,56 @@ mod cpal_backend {
         fn start(&mut self, ring: Arc<Mutex<StereoRingBuffer>>) -> anyhow::Result<f32> {
             self.stop();
             let host = cpal::default_host();
-            let (device, config) = find_device(&host)
-                .ok_or_else(|| anyhow::anyhow!("no loopback audio device available"))?;
-            let sample_rate = config.sample_rate().0 as f32;
+            let candidates = candidate_devices(&host);
+            if candidates.is_empty() {
+                anyhow::bail!("no loopback audio device available");
+            }
             self.failed.store(false, Ordering::Relaxed);
-            let stream = build_capture_stream(&device, &config, ring, Arc::clone(&self.failed))
-                .ok_or_else(|| anyhow::anyhow!("unsupported loopback sample format"))?;
-            stream.play()?;
-            self.device_name = device.name().ok();
-            self.stream = Some(stream);
-            Ok(sample_rate)
+            // Try EVERY (device, config) candidate before giving up: a
+            // preferred config a driver rejects at build/play time must
+            // not fail the whole capture when a default config (or the
+            // next matching loopback device) would have worked — the
+            // worker's retry would otherwise re-pick the same candidate
+            // and fail identically forever.
+            let mut last_error = String::from("unsupported loopback sample format");
+            for (device, configs) in &candidates {
+                for config in configs {
+                    let sample_rate = config.sample_rate().0 as f32;
+                    let Some(stream) = build_capture_stream(
+                        device,
+                        config,
+                        Arc::clone(&ring),
+                        Arc::clone(&self.failed),
+                    ) else {
+                        last_error = format!(
+                            "build failed for {} @ {} Hz {}ch {:?}",
+                            device.name().unwrap_or_default(),
+                            config.sample_rate().0,
+                            config.channels(),
+                            config.sample_format()
+                        );
+                        continue;
+                    };
+                    match stream.play() {
+                        Ok(()) => {
+                            self.device_name = device.name().ok();
+                            self.stream = Some(stream);
+                            return Ok(sample_rate);
+                        }
+                        Err(err) => {
+                            last_error = format!(
+                                "play failed for {} @ {} Hz: {err}",
+                                device.name().unwrap_or_default(),
+                                config.sample_rate().0
+                            );
+                            tracing::warn!(
+                                "Audio loopback start failed ({last_error}); trying next candidate"
+                            );
+                        }
+                    }
+                }
+            }
+            anyhow::bail!("no loopback audio device/config could be started: {last_error}")
         }
 
         fn stop(&mut self) {
@@ -786,6 +826,67 @@ mod cpal_backend {
             }
         }
         best.map(|(_, cfg)| cfg)
+    }
+
+    /// Every config worth trying to open capture on `device`, best
+    /// first and deduped: the searched preferred input config, then
+    /// the device defaults (output — the WASAPI loopback enumeration —
+    /// and input). `start` falls through this list on build/play
+    /// failure instead of giving up on the first rejected config.
+    fn candidate_configs(device: &cpal::Device) -> Vec<cpal::SupportedStreamConfig> {
+        let mut configs: Vec<cpal::SupportedStreamConfig> = Vec::new();
+        let mut push = |cfg: Option<cpal::SupportedStreamConfig>| {
+            if let Some(cfg) = cfg {
+                if !configs.contains(&cfg) {
+                    configs.push(cfg);
+                }
+            }
+        };
+        push(preferred_input_config(device));
+        push(device.default_output_config().ok());
+        push(device.default_input_config().ok());
+        configs
+    }
+
+    /// All loopback candidate devices with their configs, best first.
+    /// Windows has exactly one loopback target (the default output
+    /// device opened as input); macOS may enumerate several matching
+    /// virtual drivers — `start` tries each in turn.
+    #[cfg(target_os = "windows")]
+    fn candidate_devices(
+        host: &cpal::Host,
+    ) -> Vec<(cpal::Device, Vec<cpal::SupportedStreamConfig>)> {
+        host.default_output_device()
+            .map(|dev| {
+                let configs = candidate_configs(&dev);
+                (dev, configs)
+            })
+            .into_iter()
+            .filter(|(_, configs)| !configs.is_empty())
+            .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn candidate_devices(
+        host: &cpal::Host,
+    ) -> Vec<(cpal::Device, Vec<cpal::SupportedStreamConfig>)> {
+        let Ok(devices) = host.input_devices() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for dev in devices {
+            let name = dev.name().unwrap_or_default().to_ascii_lowercase();
+            if name.contains("blackhole")
+                || name.contains("loopback")
+                || name.contains("soundflower")
+            {
+                let configs = candidate_configs(&dev);
+                if !configs.is_empty() {
+                    out.push((dev, configs));
+                }
+            }
+        }
+        out
     }
 
     #[cfg(target_os = "windows")]

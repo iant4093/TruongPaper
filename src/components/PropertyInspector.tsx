@@ -11,6 +11,7 @@ import { toast } from '../store/feedback';
 import { adjustmentWriteKey, propertyWriteKey, wallpaperWrites } from '../lib/writeQueue';
 import type {
   FitMode,
+  ProjectJsonProperty,
   ProjectJsonSchema,
   UniversalAdjustments,
 } from '../types/ipc';
@@ -74,6 +75,121 @@ export function propertyBoolValue(value: string | number | boolean | undefined):
   // spellings count too, so '1.0' / ' 1.00 ' are on, '0.0' is off.
   return asBool(value) ?? false;
 }
+
+/** Guarded numeric conversion (round-50): `Number()` THROWS on Symbols
+ *  (and on objects with throwing valueOf/Symbol.toPrimitive) — slider
+ *  min/max/step/precision/display and sort-order conversions of a
+ *  foreign-seeded value must degrade to the caller's fallback instead
+ *  of throwing out of render. Non-finite results also read fallback. */
+const safeNumber = (value: unknown, fallback: number): number => {
+  try {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : fallback;
+  } catch { return fallback; }
+};
+
+/** Per-field guarded read for plain prop snapshots / foreign records:
+ *  one throwing getter reads as absent instead of escaping its caller. */
+const safeFieldRead = (obj: unknown, key: string): unknown => {
+  try { return (obj as Record<string, unknown> | null | undefined)?.[key]; } catch { return undefined; }
+};
+
+/** Color-value validity (shared by the sanitation below): a non-empty
+ *  trimmed string that is either a valid hex color or carries at
+ *  least three finite numeric components (WE `r g b` floats). */
+const isValidColorValue = (v: unknown): boolean => {
+  if (typeof v !== 'string') return false;
+  try {
+    const t = v.trim();
+    if (t === '') return false;
+    if (t.startsWith('#')) return normalizeHex(t) !== null;
+    const parts = t.split(/[\s,]+/).filter(Boolean).map(Number);
+    return parts.length >= 3 && parts.every((n) => Number.isFinite(n));
+  } catch { return false; }
+};
+
+/** Shared stored-value sanitation (round-50): ONE normalization used by
+ *  BOTH `effectiveValues` (what visibility conditions judge) and the
+ *  controls (what the user sees), so display and conditions can never
+ *  disagree about a stored/default value:
+ *  - slider: Number('') === 0 clamped into [min, max]; a finite value
+ *    clamped into [min, max] (the control's clamped thumb); anything
+ *    else (null/undefined/non-numeric/Symbol) the definition value
+ *    clamped, or min when the definition is non-numeric too.
+ *  - bool: propertyBoolValue's WE-encoding parse (junk reads false).
+ *  - color: a valid color string verbatim, else the white picker
+ *    fallback in WE format ('1 1 1').
+ *  - textinput: scalar stringified (the textbox displays
+ *    String(value)); null/object/Symbol reads empty.
+ *  Other types return `undefined` ("no sanitation": keep the value). */
+type SanitizePropShape = { type?: unknown; min?: unknown; max?: unknown; value?: unknown };
+const sanitizeStoredValue = (prop: SanitizePropShape, value: unknown): string | number | boolean | undefined => {
+  const type: unknown = safeFieldRead(prop, 'type');
+  if (type === 'slider') {
+    const min = safeNumber(safeFieldRead(prop, 'min'), 0);
+    const max = Math.max(min, safeNumber(safeFieldRead(prop, 'max'), 100));
+    if (value === '') return Math.min(max, Math.max(min, 0));
+    if (value !== null && value !== undefined) {
+      const n = safeNumber(value, NaN);
+      if (Number.isFinite(n)) return Math.min(max, Math.max(min, n));
+    }
+    const def = safeNumber(safeFieldRead(prop, 'value'), NaN);
+    return Math.min(max, Math.max(min, Number.isFinite(def) ? def : min));
+  }
+  if (type === 'bool') {
+    return propertyBoolValue(value as string | number | boolean | undefined);
+  }
+  if (type === 'color') {
+    return isValidColorValue(value) ? (value as string) : '1 1 1';
+  }
+  if (type === 'textinput') {
+    return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' ? String(value) : '';
+  }
+  return undefined;
+};
+
+/** Validated scene fit mode: only the four known spellings pass;
+ *  anything else (foreign/invalid/missing) reads the 'fill' default. */
+const safeFitModeValue = (value: unknown): FitMode =>
+  value === 'fill' || value === 'fit_blur' || value === 'fit_black' || value === 'stretch' ? value : 'fill';
+
+const ADJUSTMENT_DEFAULTS: UniversalAdjustments = {
+  volume: 1, muted: false, audioSensitivity: 1, playbackSpeed: 1, fitMode: 'fill',
+  zoom: 1, offsetX: 0, offsetY: 0, brightness: 0, contrast: 1, saturation: 1, hueShift: 0,
+};
+
+/** Guarded PLAIN copy of an adjustments record (round-50): every known
+ *  field is read in its own guarded leg (finite-number else default,
+ *  boolean else false, fitMode validated else 'fill', with per-field
+ *  safe reads for volume/playbackSpeed/fitMode) — a null/non-object
+ *  record, a throwing getter, or a hostile extra field can neither
+ *  throw nor ride a spread into the next adjustment write. */
+const plainAdjustmentsCopy = (raw: unknown): UniversalAdjustments => {
+  const out: UniversalAdjustments = { ...ADJUSTMENT_DEFAULTS };
+  if (!raw || typeof raw !== 'object') return out;
+  const numField = (key: string, fallback: number): number => {
+    try {
+      const v: unknown = (raw as Record<string, unknown>)[key];
+      return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+    } catch { return fallback; }
+  };
+  out.volume = numField('volume', 1);
+  out.audioSensitivity = numField('audioSensitivity', 1);
+  out.playbackSpeed = numField('playbackSpeed', 1);
+  out.zoom = numField('zoom', 1);
+  out.offsetX = numField('offsetX', 0);
+  out.offsetY = numField('offsetY', 0);
+  out.brightness = numField('brightness', 0);
+  out.contrast = numField('contrast', 1);
+  out.saturation = numField('saturation', 1);
+  out.hueShift = numField('hueShift', 0);
+  try {
+    const m: unknown = (raw as { muted?: unknown }).muted;
+    out.muted = typeof m === 'boolean' ? m : false;
+  } catch { out.muted = false; }
+  try { out.fitMode = safeFitModeValue((raw as { fitMode?: unknown }).fitMode); } catch { out.fitMode = 'fill'; }
+  return out;
+};
 
 /**
  * Safely evaluates Wallpaper Engine property visibility conditions such as:
@@ -1480,7 +1596,17 @@ export function resolveLocalizedText(
   if (typeof rawText === 'object') return '';
   if (typeof rawText !== 'string') return boundLocalizedLabel(stripTagsSinglePass(String(rawText)).trim());
   if (!rawText) return '';
-  const localization = project.general?.localization;
+  // Guarded localization read (round-50): a null/non-object project (or
+  // a throwing `general`/`localization` getter) degrades to "no
+  // localization" (raw-text fallback below) instead of throwing.
+  const localization: Record<string, Record<string, string>> | undefined = ((): Record<string, Record<string, string>> | undefined => {
+    try {
+      const general: unknown = (project as { general?: unknown } | null | undefined)?.general;
+      if (!general || typeof general !== 'object') return undefined;
+      const loc: unknown = (general as { localization?: unknown }).localization;
+      return loc && typeof loc === 'object' ? loc as Record<string, Record<string, string>> : undefined;
+    } catch { return undefined; }
+  })();
   // Own-property, string-only lookup: rawText like "constructor"/"toString" would otherwise
   // resolve through Object.prototype to a function and throw on .replace below.
   const lookup = (map: Record<string, string> | undefined): string | undefined => {
@@ -2035,27 +2161,82 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
   active = true,
 }) => {
   const sortedProperties = useMemo(() => {
-    const propsMap = project.general?.properties ?? {};
-    return Object.entries(propsMap)
-      // Spread FIRST, explicit key LAST: a crafted prop's own `key` field
-      // must not overwrite the authoritative map key (wrong read/write key
-      // and duplicate React keys downstream).
-      .map(([key, prop]) => ({ ...prop, key }))
-      .sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+    // Guarded map read (round-50): a null/non-object project, a
+    // throwing `general`/`properties` getter, or a non-object
+    // properties value degrades to "no properties" instead of
+    // throwing out of render.
+    let propsMap: Record<string, unknown> = {};
+    try {
+      const general: unknown = (project as { general?: unknown } | null | undefined)?.general;
+      const props: unknown = general && typeof general === 'object' && !Array.isArray(general)
+        ? (general as { properties?: unknown }).properties
+        : undefined;
+      if (props && typeof props === 'object' && !Array.isArray(props)) propsMap = props as Record<string, unknown>;
+    } catch { propsMap = {}; }
+    let entries: Array<[string, unknown]> = [];
+    try { entries = Object.entries(propsMap); } catch { entries = []; }
+    const mapped: Array<ProjectJsonProperty & { key: string }> = [];
+    for (const [key, prop] of entries) {
+      try {
+        if (!prop || typeof prop !== 'object' || Array.isArray(prop)) {
+          // Non-object prop: only the authoritative map key survives
+          // (renders as a plain heading downstream, never a crash).
+          mapped.push({ key } as ProjectJsonProperty & { key: string });
+          continue;
+        }
+        // Spread FIRST, explicit key LAST: a crafted prop's own `key` field
+        // must not overwrite the authoritative map key (wrong read/write key
+        // and duplicate React keys downstream).
+        try {
+          mapped.push({ ...prop, key } as ProjectJsonProperty & { key: string });
+        } catch {
+          // Per-field snapshot fallback: one throwing getter loses
+          // only its own field, not the whole property (or list).
+          const plain: Record<string, unknown> = { key };
+          for (const field of ['type', 'text', 'value', 'order', 'min', 'max', 'step', 'fraction', 'precision', 'options', 'condition', 'image', 'url', 'alignment', 'style', 'color', 'hue', 'alerttype', 'fileType', 'mode']) {
+            try { plain[field] = (prop as Record<string, unknown>)[field]; } catch { /* field unreadable: absent */ }
+          }
+          mapped.push(plain as unknown as ProjectJsonProperty & { key: string });
+        }
+      } catch {
+        try { mapped.push({ key } as ProjectJsonProperty & { key: string }); } catch { /* unreadable entry skipped */ }
+      }
+    }
+    // Order conversion via safeNumber (round-50): a Symbol/non-numeric
+    // order falls back to 999 instead of throwing in the comparator.
+    return mapped.sort((a, b) => safeNumber(a.order, 999) - safeNumber(b.order, 999));
   }, [project]);
 
   // Conditions must see each property's default when the user has not set it yet: a property
   // whose default satisfies the condition (e.g. `enable_rain` defaults true) must show.
   const effectiveValues = useMemo(() => {
-    const out: Record<string, string | number | boolean> = { ...values };
+    // Build from PROP KEYS via guarded reads (round-50) instead of
+    // spreading `values`: a null/non-object values record (or one
+    // with a throwing getter / throwing ownKeys trap) must not throw
+    // here — each prop's stored entry is hasOwn+read in its own
+    // guarded leg, and an unreadable/absent entry simply falls
+    // through to the default substitution below. `__proto__` keys
+    // land as own entries via defineProperty.
+    const out: Record<string, string | number | boolean> = {};
+    for (const buildProp of sortedProperties) {
+      try {
+        if (!values || typeof values !== 'object') break;
+        if (!Object.hasOwn(values, buildProp.key)) continue;
+        const storedEntry: unknown = (values as Record<string, unknown>)[buildProp.key];
+        if (storedEntry === undefined) continue;
+        Object.defineProperty(out, buildProp.key, {
+          value: storedEntry as string | number | boolean, enumerable: true, configurable: true, writable: true,
+        });
+      } catch { /* unreadable stored entry: substitution below judges this prop */ }
+    }
     // Displayed slider value for an empty-string source: the control
     // reads Number('') === 0 and clamps it into [min, max] — conditions
     // must judge THAT, not the min substitution below.
     const sliderClampedZero = (minRaw: unknown, maxRaw: unknown): number => {
-      const minNum = Number(minRaw);
-      const min = Number.isFinite(minNum) ? minNum : 0;
-      const maxNum = Number(maxRaw);
-      const max = Math.max(min, Number.isFinite(maxNum) ? maxNum : 100);
+      // safeNumber (round-50): Symbol/throwing min/max degrade to the
+      // 0/100 fallbacks instead of throwing Number() out of the memo.
+      const min = safeNumber(minRaw, 0);
+      const max = Math.max(min, safeNumber(maxRaw, 100));
       return Math.min(max, Math.max(min, Number('')));
     };
     for (const prop of sortedProperties) {
@@ -2099,7 +2280,12 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           hasSubstitute = true;
         } else if (prop.value !== undefined && (prop.value as unknown) !== null
           && !(prop.value === '' && (prop.type === 'color' || prop.type === 'slider'))) {
-          substitute = prop.value;
+          // Shared sanitation (round-50): an explicit default judges
+          // in the same normalized form its control displays (color
+          // invalid -> white '1 1 1', slider out-of-range -> clamped,
+          // textinput scalar -> string); types sanitizeStoredValue
+          // does not handle keep the raw default.
+          substitute = sanitizeStoredValue(prop, prop.value) ?? prop.value;
           hasSubstitute = true;
         } else if (prop.type === 'bool') {
           substitute = false;
@@ -2112,8 +2298,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           if (prop.value === '') {
             substitute = sliderClampedZero(prop.min, prop.max);
           } else {
-            const min = Number(prop.min);
-            substitute = Number.isFinite(min) ? min : 0;
+            substitute = safeNumber(prop.min, 0);
           }
           hasSubstitute = true;
         } else if (prop.type === 'text' || prop.type === 'textinput' || prop.type === 'file'
@@ -2154,43 +2339,14 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
         finalHas = Object.hasOwn(out, prop.key);
         finalVal = finalHas ? out[prop.key] : undefined;
       } catch { finalHas = false; finalVal = undefined; }
-      if (finalHas && (prop.type === 'slider' || prop.type === 'bool' || prop.type === 'color')) {
-        let sanitized: string | number | boolean | undefined;
-        let hasSanitized = false;
-        if (prop.type === 'slider') {
-          let invalidSlider = false;
-          try { invalidSlider = !Number.isFinite(Number(finalVal)); } catch { invalidSlider = true; }
-          if (invalidSlider) {
-            const minNum = Number(prop.min);
-            const min = Number.isFinite(minNum) ? minNum : 0;
-            const maxNum = Number(prop.max);
-            const max = Math.max(min, Number.isFinite(maxNum) ? maxNum : 100);
-            let defNum = NaN;
-            try { defNum = Number(prop.value); } catch { defNum = NaN; }
-            const fallbackNum = Number.isFinite(defNum) ? defNum : min;
-            sanitized = Math.min(max, Math.max(min, fallbackNum));
-            hasSanitized = true;
-          }
-        } else if (prop.type === 'bool') {
-          if (typeof finalVal !== 'boolean') {
-            sanitized = propertyBoolValue(finalVal as string | number | boolean | undefined);
-            hasSanitized = true;
-          }
-        } else {
-          const isValidColor = (v: unknown): boolean => {
-            if (typeof v !== 'string') return false;
-            const t = v.trim();
-            if (t === '') return false;
-            if (t.startsWith('#')) return normalizeHex(t) !== null;
-            const parts = t.split(/[\s,]+/).filter(Boolean).map(Number);
-            return parts.length >= 3 && parts.every((n) => Number.isFinite(n));
-          };
-          if (!isValidColor(finalVal)) {
-            sanitized = '1 1 1';
-            hasSanitized = true;
-          }
-        }
-        if (hasSanitized) {
+      if (finalHas && (prop.type === 'slider' || prop.type === 'bool' || prop.type === 'color' || prop.type === 'textinput')) {
+        // Shared sanitizeStoredValue (round-50): the SAME normalization
+        // the controls display — slider clamped/fallback, bool parsed,
+        // color white fallback, textinput stringified — so conditions
+        // judge exactly the value on screen. `undefined` means the
+        // type carries no sanitation (value kept verbatim).
+        const sanitized = sanitizeStoredValue(prop, finalVal);
+        if (sanitized !== undefined) {
           Object.defineProperty(out, prop.key, {
             value: sanitized, enumerable: true, configurable: true, writable: true,
           });
@@ -2281,7 +2437,12 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
 
   const handleAdjustmentChange = (patch: Partial<UniversalAdjustments>, immediate = false) => {
     // Build on the latest local value so rapid ticks never overwrite each other.
-    const next = { ...adjustmentsRef.current, ...patch };
+    // Guarded plain copy (round-50): spread a per-field-safe copy of
+    // adjustmentsRef (volume/speed/fitMode safe-read with defaults)
+    // instead of the raw record — a null/foreign ref or a throwing
+    // getter must not throw here or smuggle hostile fields into the
+    // write; the patch then applies on the plain base.
+    const next = { ...plainAdjustmentsCopy(adjustmentsRef.current), ...patch };
     adjustmentsRef.current = next;
     onAdjustmentChange(next);
     const writeKey = adjustmentWriteKey(wallpaperId);
@@ -2411,31 +2572,53 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
     groupMembersByKey.set(groupKey, members);
   }
 
-  // Guarded adjustment numerics (round-49): a foreign adjustments
-  // object (non-numeric playbackSpeed/volume, a throwing getter)
-  // must render with numeric fallbacks instead of throwing on
-  // `.toFixed` or posing a non-numeric slider value.
+  // Guarded adjustment numerics (round-49, display clamping round-50):
+  // a foreign adjustments object (non-numeric playbackSpeed/volume, a
+  // throwing getter, a null record) must render with numeric
+  // fallbacks instead of throwing on `.toFixed` or posing a
+  // non-numeric slider value. The DISPLAYED values clamp to their
+  // slider ranges — volume to [0, 1] (the % readout and thumb agree),
+  // speed to the slider's own [0.1, max(2, speed)] range (a stored
+  // speed above 2 still shows in full, per the slider's expanding
+  // max; a below-min speed displays at the min it renders at).
   const safeVolume: number = ((): number => {
     try {
       const v: unknown = (adjustments as { volume?: unknown } | null | undefined)?.volume;
-      return typeof v === 'number' && Number.isFinite(v) ? v : 1;
+      const n = typeof v === 'number' && Number.isFinite(v) ? v : 1;
+      return Math.min(1, Math.max(0, n));
     } catch { return 1; }
   })();
   const safePlaybackSpeed: number = ((): number => {
     try {
       const v: unknown = (adjustments as { playbackSpeed?: unknown } | null | undefined)?.playbackSpeed;
-      return typeof v === 'number' && Number.isFinite(v) ? v : 1;
+      const n = typeof v === 'number' && Number.isFinite(v) ? v : 1;
+      return Math.min(Math.max(2, n), Math.max(0.1, n));
     } catch { return 1; }
+  })();
+  // Guarded fit mode (round-50): adjustments.fitMode read through the
+  // validator — a null adjustments record, a throwing getter, or an
+  // unknown spelling renders the 'fill' default instead of throwing
+  // or posing a Dropdown value outside its options.
+  const safeFitMode: FitMode = ((): FitMode => {
+    try { return safeFitModeValue((adjustments as { fitMode?: unknown } | null | undefined)?.fitMode); } catch { return 'fill'; }
+  })();
+  // Guarded project type (round-50): a null/non-object project (or a
+  // throwing `type` getter) simply is not a scene project.
+  const isSceneProject: boolean = ((): boolean => {
+    try {
+      const t: unknown = (project as { type?: unknown } | null | undefined)?.type;
+      return typeof t === 'string' && rustTrim(t).toLowerCase() === 'scene';
+    } catch { return false; }
   })();
 
   return (
     <div className="property-inspector">
-      {typeof project.type === 'string' && project.type.trim().toLowerCase() === 'scene' && (
+      {isSceneProject && (
         <section>
           <h4>Framing</h4>
           <Dropdown
             label="Scene fit mode"
-            value={adjustments.fitMode}
+            value={safeFitMode}
             options={SCENE_FIT_OPTIONS}
             onChange={(fitMode) => handleAdjustmentChange({ fitMode }, true)}
           />
@@ -2519,7 +2702,20 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           const plainLabel = (propType === 'color' || propType === 'combo' || propType === 'file'
             || propType === 'scenetexture' || propType === 'directory' || propType === 'usershortcut')
             ? markdownPlainText(label) : '';
-          const currentVal = (Object.hasOwn(values, prop.key) ? values[prop.key] : undefined) ?? prop.value;
+          // Guarded stored read (round-50): a null/non-object `values`
+          // record or a throwing hasOwn/value getter degrades to the
+          // definition value instead of throwing Object.hasOwn(null)
+          // out of the render loop. Stored null/undefined still falls
+          // through to prop.value via `??`, as before.
+          const currentVal = ((): string | number | boolean | undefined => {
+            let stored: unknown;
+            try {
+              if (values && typeof values === 'object' && Object.hasOwn(values, prop.key)) {
+                stored = (values as Record<string, unknown>)[prop.key];
+              }
+            } catch { stored = undefined; }
+            return ((stored ?? prop.value) as string | number | boolean | undefined);
+          })();
 
           // Title entries are layout headings: display-only static text,
           // never an editable textbox. WE `text` entries are likewise
@@ -2577,23 +2773,23 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           }
 
           if (prop.type === 'slider') {
-            const num = (v: unknown, fallback: number) => { const n = Number(v); return Number.isFinite(n) ? n : fallback; };
-            const min = num(prop.min, 0);
-            const max = Math.max(min, num(prop.max, 100));
+            // safeNumber conversions (round-50): Symbol/throwing
+            // min/max/step/precision degrade to fallbacks instead of
+            // throwing Number() out of render.
+            const min = safeNumber(prop.min, 0);
+            const max = Math.max(min, safeNumber(prop.max, 100));
             const range = max - min;
-            const stepRaw = Number(prop.step);
+            const stepRaw = safeNumber(prop.step, NaN);
             const step = Number.isFinite(stepRaw) && stepRaw > 0 ? stepRaw : (prop.fraction && range > 0 ? range / 100 : 1);
-            const rawValue = Number(currentVal);
-            // A null/undefined value displays the implicit min (mirroring
-            // effectiveValues): Number(null) is 0, which displayed 0 on a
-            // negative-min slider instead of its min.
-            const sliderValue = Math.min(max, Math.max(min,
-              currentVal === null || currentVal === undefined ? min
-                : Number.isFinite(rawValue) ? rawValue : num(prop.value, min)));
+            // Shared sanitizeStoredValue (round-50): the displayed
+            // slider value IS the normalized value conditions judge —
+            // '' -> clamped 0, finite -> clamped, invalid/null ->
+            // definition clamped or min.
+            const sliderValue = sanitizeStoredValue(prop, currentVal) as number;
             // WE stores `precision` as decimal places + 1: display that many
             // fewer places (precision 2 = 1 place). Without the field, a
             // fraction slider shows 2 places and an integer slider none.
-            const precisionRaw = Number((prop as unknown as { precision?: unknown }).precision);
+            const precisionRaw = safeNumber(safeFieldRead(prop, 'precision'), NaN);
             // Clamp to toFixed's 0..100 range: a huge precision value would
             // make toFixed throw a RangeError at render.
             const sliderDecimals = Number.isFinite(precisionRaw) && precisionRaw >= 1
@@ -2622,7 +2818,9 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           }
 
           if (prop.type === 'bool') {
-            const checked = propertyBoolValue(currentVal as string | number | boolean | undefined);
+            // Shared sanitizeStoredValue (round-50): the checkbox
+            // state is the same normalized bool conditions judge.
+            const checked = sanitizeStoredValue(prop, currentVal) === true;
             return (
               <label key={prop.key} className="property-field property-row">
                 <span>{renderMarkdownLite(label)}</span>
@@ -2636,12 +2834,16 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           }
 
           if (prop.type === 'color') {
+            // Shared sanitizeStoredValue (round-50): the picker shows
+            // the same normalized color conditions judge (invalid ->
+            // white '1 1 1' -> #ffffff; valid verbatim -> its hex).
+            const colorDisplayValue = sanitizeStoredValue(prop, currentVal) ?? currentVal;
             return (
               <ColorPicker
                 key={prop.key}
                 label={renderMarkdownLite(label)}
                 labelText={plainLabel}
-                value={weColorToHex(String(currentVal))}
+                value={weColorToHex(String(colorDisplayValue))}
                 onChange={(hex) => handleChange(prop.key, hexToWeColor(hex))}
               />
             );
@@ -2833,7 +3035,9 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
               <input
                 type="text"
                 className="button"
-                value={String(currentVal ?? '')}
+                // Shared sanitizeStoredValue (round-50): the textbox
+                // shows the same normalized string conditions judge.
+                value={String(sanitizeStoredValue(prop, currentVal) ?? '')}
                 // Cap at the backend's 4096 code points in the handler
                 // (maxLength counts UTF-16 units): an uncapped paste was
                 // written, rejected, and silently discarded on blur.

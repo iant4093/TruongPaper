@@ -3594,14 +3594,20 @@ pub fn prune_backups(dir: &Path, keep: usize, preserve: Option<&Path>) {
     }
 }
 
-/// Snapshot path for `filename`: next to the live DB in `dir` normally, but
-/// `VACUUM INTO` binds the path as text, so a non-UTF-8 app-data path (which
-/// `to_string_lossy` would corrupt into a *different* path full of U+FFFD)
-/// must not be used verbatim. Fall back to an ASCII-only snapshot directory
-/// under the system temp dir (then the working directory), first whose
-/// joined path is valid UTF-8; `prune_backups` is then run on that directory
-/// too by the caller.
-fn vacuum_snapshot_path(dir: &Path, filename: &str) -> Option<PathBuf> {
+/// Snapshot candidates for `filename`, in preference order: next to the
+/// live DB in `dir` normally, but `VACUUM INTO` binds the path as text,
+/// so a non-UTF-8 app-data path (which `to_string_lossy` would corrupt
+/// into a *different* path full of U+FFFD) must not be used verbatim.
+/// Fall back to an ASCII-only snapshot directory under the system temp
+/// dir, then the working directory — the cwd-joined form first so the
+/// snapshot's parent is a real directory (`prune_backups` on that
+/// parent works), then an explicit `./` form: a bare relative
+/// filename's parent is "" and pruning "" silently did nothing,
+/// accumulating snapshots in the cwd. Only UTF-8-valid joined paths
+/// are candidates, and [`backup_database`] tries each in turn, so an
+/// uncreatable primary directory (permission, a file in the way)
+/// falls through to the next candidate instead of failing outright.
+fn vacuum_snapshot_candidates(dir: &Path, filename: &str) -> Vec<PathBuf> {
     let mut candidates = vec![dir.join(filename)];
     if let Some(temp) = std::env::temp_dir().to_str() {
         candidates.push(
@@ -3610,15 +3616,14 @@ fn vacuum_snapshot_path(dir: &Path, filename: &str) -> Option<PathBuf> {
                 .join(filename),
         );
     }
-    // Working-directory fallback, cwd-joined first so the snapshot's parent
-    // is a real directory (`prune_backups` on that parent works), then an
-    // explicit `./` form: a bare relative filename's parent is "" and
-    // pruning "" silently did nothing, accumulating snapshots in the cwd.
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join(filename));
     }
     candidates.push(PathBuf::from(".").join(filename));
-    candidates.into_iter().find(|path| path.to_str().is_some())
+    candidates
+        .into_iter()
+        .filter(|path| path.to_str().is_some())
+        .collect()
 }
 
 /// Snapshot of the live database next to it before an import rewrites it.
@@ -3632,18 +3637,36 @@ fn backup_database(conn: &Connection, dir: &Path) -> Result<PathBuf, String> {
         now_ms(),
         std::process::id()
     );
-    let target = vacuum_snapshot_path(dir, &filename).ok_or_else(|| {
-        "Could not back up the database before import: no UTF-8 snapshot path available".to_string()
-    })?;
-    if let Some(parent) = target.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    // The path is valid UTF-8 by construction (`vacuum_snapshot_path`), so
-    // the lossy conversion here is the identity. (SQLite accepts a bound
+    // Try each candidate in turn: `create_dir_all` failure (or a
+    // `VACUUM INTO` failure at that path) moves on to the next
+    // candidate instead of aborting the import. The path is valid
+    // UTF-8 by construction (`vacuum_snapshot_candidates`), so the
+    // lossy conversion here is the identity. (SQLite accepts a bound
     // parameter for `VACUUM INTO`.)
-    conn.execute("VACUUM INTO ?1", [target.to_str().unwrap_or_default()])
-        .map_err(|e| format!("Could not back up the database before import: {e}"))?;
-    Ok(target)
+    let mut last_err: Option<String> = None;
+    for target in vacuum_snapshot_candidates(dir, &filename) {
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                last_err = Some(format!("{}: {err}", parent.display()));
+                continue;
+            }
+        }
+        match conn.execute("VACUUM INTO ?1", [target.to_str().unwrap_or_default()]) {
+            Ok(_) => return Ok(target),
+            Err(err) => {
+                // A partial snapshot at a failed candidate must not be
+                // mistaken for the backup (or collide with a retry).
+                let _ = std::fs::remove_file(&target);
+                last_err = Some(err.to_string());
+            }
+        }
+    }
+    Err(format!(
+        "Could not back up the database before import: no snapshot path available{}",
+        last_err
+            .map(|err| format!(" (last failure: {err})"))
+            .unwrap_or_default()
+    ))
 }
 
 /// Writes `contents` to `target` atomically (temp sibling + rename), so an interrupted write
@@ -3764,16 +3787,29 @@ pub(crate) fn list_all_presets(
         .collect::<Result<Vec<_>, _>>()
         .map_err(s)?;
     let mut out = BTreeMap::new();
-    // One entry per canonical wallpaper: `list_presets` resolves
-    // canonical twins, so iterating every distinct stored spelling
-    // would repeat the same resolved list under each twin key.
+    // One entry per canonical wallpaper, keyed by the RESOLVED
+    // wallpaper id (the same id every preset in the list carries —
+    // `list_presets` resolves canonical twins): iterating every
+    // distinct stored spelling would repeat the same resolved list
+    // under each twin key, and keying by the first stored spelling
+    // (alphabetical `ORDER BY` winner, often a padded/zero-padded
+    // twin) mis-keyed the entry the presets themselves name.
     let mut seen_keys: BTreeSet<String> = BTreeSet::new();
     for id in ids {
         if !seen_keys.insert(db::wallpaper_id_canonical_key(&id)) {
             continue;
         }
         let presets = list_presets(conn, &id)?;
-        out.insert(id, presets);
+        let resolved_id = presets
+            .first()
+            .map(|preset| preset.wallpaper_id.clone())
+            .unwrap_or_else(|| {
+                db::resolve_stored_wallpaper_id(conn, &id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| id.trim().to_string())
+            });
+        out.insert(resolved_id, presets);
     }
     Ok(out)
 }
@@ -3894,7 +3930,7 @@ pub async fn backup_import(
             let snapshot = backup_database(&conn, &dir)?;
             prune_backups(&dir, KEEP_PRE_IMPORT_BACKUPS, Some(&snapshot));
             // A non-UTF-8 app-data path puts the snapshot in the temp
-            // fallback directory instead (see `vacuum_snapshot_path`): prune
+            // fallback directory instead (see `vacuum_snapshot_candidates`): prune
             // there too, or those snapshots accumulate unbounded.
             // An empty parent (bare relative snapshot) means "." — pruning
             // "" would silently fail and accumulate cwd snapshots.
@@ -4860,7 +4896,10 @@ mod tests {
     fn snapshot_path_falls_back_when_the_app_data_dir_is_not_utf8() {
         use std::os::unix::ffi::OsStrExt;
         let bad_dir = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/bad-\xff-dir"));
-        let path = vacuum_snapshot_path(&bad_dir, "snap.bak").expect("a fallback exists");
+        let path = vacuum_snapshot_candidates(&bad_dir, "snap.bak")
+            .into_iter()
+            .next()
+            .expect("a fallback exists");
         assert!(
             path.to_str().is_some(),
             "the VACUUM INTO path must be valid UTF-8, got {path:?}"
@@ -4900,6 +4939,29 @@ mod tests {
     }
 
     #[test]
+    fn database_snapshot_falls_through_when_primary_dir_is_uncreatable() {
+        // The primary snapshot dir is blocked by a regular file, so
+        // `create_dir_all` fails there: the next candidate (the temp
+        // snapshot dir) must be tried instead of failing the import.
+        let conn = test_db();
+        add_wallpaper(&conn, "workshop:1", None);
+        let blocker = std::env::temp_dir().join(format!(
+            "truongpaper-bk-blocker-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let file = backup_database(&conn, &blocker).unwrap();
+        assert!(file.is_file(), "{file:?}");
+        assert_ne!(file.parent(), Some(blocker.as_path()));
+        let snapshot = Connection::open(&file).unwrap();
+        assert_eq!(db::list_wallpapers(&snapshot).unwrap().len(), 1);
+        drop(snapshot);
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(&blocker);
+    }
+
+    #[test]
     fn lists_presets_for_every_wallpaper() {
         let conn = test_db();
         add_wallpaper(&conn, "workshop:1", None);
@@ -4911,6 +4973,33 @@ mod tests {
         let all = list_all_presets(&conn).unwrap();
         assert_eq!(all["workshop:1"].len(), 2);
         assert_eq!(all["workshop:2"][0].name, "C");
+    }
+
+    #[test]
+    fn list_all_presets_keys_by_resolved_wallpaper_id() {
+        // Slice-97 canonical leg: a preset stored under a padded,
+        // zero-padded twin spelling lists under the resolved
+        // (`workshop:1`) id its presets carry — one entry, not keyed
+        // by the stored twin spelling that sorts first.
+        let conn = test_db();
+        add_wallpaper(&conn, "workshop:1", None);
+        add_wallpaper(&conn, " workshop:001 ", None);
+        conn.execute(
+            "INSERT INTO wallpaper_presets (preset_id, wallpaper_id, preset_name,
+                user_properties_json, adjustments_json, created_at)
+             VALUES ('pr1', ' workshop:001 ', 'A', '{}', '{}', 1)",
+            [],
+        )
+        .unwrap();
+        let all = list_all_presets(&conn).unwrap();
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert!(
+            all.contains_key("workshop:1"),
+            "keys: {:?}",
+            all.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(all["workshop:1"].len(), 1);
+        assert_eq!(all["workshop:1"][0].wallpaper_id, "workshop:1");
     }
 
     #[test]

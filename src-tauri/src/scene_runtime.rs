@@ -3197,6 +3197,59 @@ mod tests {
     }
 
     #[test]
+    fn slice97_number_text_and_diagnostics_legs() {
+        // NaN legs: a NaN script value is never truthy visibility, and
+        // a NaN alpha/brightness initial reads as the finite 0.
+        assert!(!slot_bool_value("NaN"));
+        assert!(!slot_bool_value("  NaN  "));
+        assert!(!slot_bool_value("0"));
+        assert!(!slot_bool_value("false"));
+        assert!(slot_bool_value("1"));
+        assert!(slot_bool_value("-0.5"));
+        assert_eq!(initial_value_expr(Some(ScriptProperty::Alpha), "NaN"), "0");
+        assert_eq!(
+            initial_value_expr(Some(ScriptProperty::Brightness), "inf"),
+            "0"
+        );
+        // Padded-text leg: a Text property's authored whitespace is
+        // content — the initial expression keeps the raw (untrimmed)
+        // string, unlike the numeric/boolean spellings that trim.
+        assert_eq!(
+            initial_value_expr(Some(ScriptProperty::Text), "  padded  "),
+            "\"  padded  \""
+        );
+        assert_eq!(
+            initial_value_expr(Some(ScriptProperty::Text), " padded"),
+            "\" padded\""
+        );
+        // Diag-cap leg: external notes dedupe and the merged log
+        // stays capped at 50 even with duplicates flooding past the
+        // cap; `replace_diagnostics` resets the external set.
+        let t = scene_dir("diag-cap");
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        rt.add_diagnostics((0..80).map(|i| format!("cap-note {}", i % 40)));
+        let d = rt.diagnostics();
+        assert!(d.len() <= 50, "diagnostics never exceed the cap: {d:?}");
+        assert_eq!(
+            d.iter().filter(|m| m.contains("cap-note")).count(),
+            40,
+            "distinct external notes deduped under the cap"
+        );
+        // Flooding past the cap with further distinct notes saturates
+        // at exactly 50 merged entries.
+        rt.add_diagnostics((0..80).map(|i| format!("flood-note {i}")));
+        assert_eq!(rt.diagnostics().len(), 50, "diagnostics capped at 50");
+        rt.replace_diagnostics(["only-this".to_string()]);
+        let d = rt.diagnostics();
+        assert!(d.iter().any(|m| m == "only-this"), "{d:?}");
+        assert!(
+            !d.iter().any(|m| m.contains("cap-note")),
+            "replace drops the previous external notes: {d:?}"
+        );
+        assert!(d.len() <= 50);
+    }
+
+    #[test]
     fn cursor_events_and_input_reach_scripts() {
         let t = TempDir::new("cursor");
         t.write(

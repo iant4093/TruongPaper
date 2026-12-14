@@ -1299,3 +1299,114 @@ describe('round-49 #95 LocalImport listener + foreign-dialog legs', () => {
     }
   });
 });
+
+describe('round-50 #95 LocalImport hostile rect fields + guarded title', () => {
+  const dispatchRealPointer = (type: string, target: Element, init: { pointerId: number; clientX: number; clientY: number }) => {
+    const ev = new MouseEvent(type, {
+      bubbles: true, cancelable: true, composed: true,
+      button: 0, clientX: init.clientX, clientY: init.clientY,
+    }) as MouseEvent & { pointerId: number; pointerType: string };
+    Object.defineProperties(ev, {
+      pointerId: { value: init.pointerId },
+      pointerType: { value: 'mouse' },
+    });
+    act(() => { target.dispatchEvent(ev); });
+  };
+  const openMenuLocal = () => {
+    const trigger = screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
+    fireEvent.click(trigger);
+    expect(screen.queryByRole('menu')).toBeTruthy();
+    return { trigger, items: screen.getAllByRole('menuitem') };
+  };
+  const rectSpyOn = (el: Element, rect: unknown) =>
+    vi.spyOn(el, 'getBoundingClientRect').mockImplementation(() => rect as DOMRect);
+
+  it('hostile rect FIELDS degrade to outside (throwing left / string left / NaN right / Infinity top): release on the pressed item closes the menu, nothing escapes, no import', () => {
+    render(<LocalImport />);
+    const hostileRects: Array<{ label: string; make: () => Record<string, unknown> }> = [
+      {
+        label: 'throwing left getter',
+        make: () => {
+          const r: Record<string, unknown> = { right: 10, top: 0, bottom: 10, x: 0, y: 0, width: 10, height: 10 };
+          Object.defineProperty(r, 'left', { configurable: true, enumerable: true, get() { throw new Error('left exploded95'); } });
+          return r;
+        },
+      },
+      { label: 'string left', make: () => ({ left: '0', right: 10, top: 0, bottom: 10, x: 0, y: 0, width: 10, height: 10 }) },
+      { label: 'NaN right', make: () => ({ left: 0, right: Number.NaN, top: 0, bottom: 10, x: 0, y: 0, width: 10, height: 10 }) },
+      { label: 'Infinity top', make: () => ({ left: 0, right: 10, top: Number.POSITIVE_INFINITY, bottom: 10, x: 0, y: 0, width: 10, height: 10 }) },
+    ];
+    let pointerId = 950;
+    for (const { label, make } of hostileRects) {
+      const { trigger, items } = openMenuLocal();
+      const spy = rectSpyOn(items[1], make());
+      try {
+        dispatchRealPointer('pointerdown', items[1], { pointerId, clientX: 5, clientY: 5 });
+        dispatchRealPointer('pointerup', items[1], { pointerId, clientX: 5, clientY: 5 });
+      } finally { spy.mockRestore(); }
+      expect(screen.queryByRole('menu'), label).toBeNull();
+      expect(trigger.getAttribute('aria-expanded'), label).toBe('false');
+      expect(document.activeElement, label).toBe(trigger);
+      expect(invokeMock, label).not.toHaveBeenCalled();
+      pointerId += 1;
+    }
+  });
+
+  it('per-read-varying rect fields are snapshotted ONCE: a left getter that flips 0→9999 after the first read still rules the release INSIDE (menu stays, click lands), with exactly one left read', async () => {
+    render(<LocalImport />);
+    const { trigger, items } = openMenuLocal();
+    let leftReads = 0;
+    const varyingRect: Record<string, unknown> = { right: 100, top: 0, bottom: 100, x: 0, y: 0, width: 100, height: 100 };
+    Object.defineProperty(varyingRect, 'left', {
+      configurable: true, enumerable: true,
+      get() { leftReads += 1; return leftReads === 1 ? 0 : 9999; },
+    });
+    const spy = rectSpyOn(items[1], varyingRect);
+    try {
+      dispatchRealPointer('pointerdown', items[1], { pointerId: 975, clientX: 50, clientY: 50 });
+      dispatchRealPointer('pointerup', items[1], { pointerId: 975, clientX: 50, clientY: 50 });
+    } finally { spy.mockRestore(); }
+    expect(leftReads).toBe(1);
+    expect(screen.queryByRole('menu')).toBeTruthy();
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    openMock.mockResolvedValue('/Users/me/clip.mp4');
+    await act(async () => { fireEvent.click(items[1]); });
+    expect(invokeMock).toHaveBeenCalledWith('library_import_local', { path: '/Users/me/clip.mp4' });
+  });
+
+  it('guarded SUCCESS title: throwing / non-string / blank titles still SEND the success status with the generic fallback (item lands + selects, onImported fires with the item)', async () => {
+    const phases: Array<{ label: string; makeItem: () => Record<string, unknown> }> = [
+      {
+        label: 'throwing title getter',
+        makeItem: () => {
+          const it: Record<string, unknown> = { wallpaperId: 'local:title-throw95', type: 'video', userProperties: {}, adjustments: {} };
+          Object.defineProperty(it, 'title', { configurable: true, enumerable: true, get() { throw new Error('title exploded95'); } });
+          return it;
+        },
+      },
+      { label: 'numeric title', makeItem: () => ({ wallpaperId: 'local:title-num95', title: 42, type: 'video', userProperties: {}, adjustments: {} }) },
+      { label: 'blank title', makeItem: () => ({ wallpaperId: 'local:title-blank95', title: '   ', type: 'video', userProperties: {}, adjustments: {} }) },
+      { label: 'empty title', makeItem: () => ({ wallpaperId: 'local:title-empty95', title: '', type: 'video', userProperties: {}, adjustments: {} }) },
+    ];
+    for (const { label, makeItem } of phases) {
+      const hostileItem = makeItem();
+      // Stub the STORE action directly: the real action repairs ack
+      // titles from the path before the component ever sees them, so
+      // only a seeded hostile return value exercises the component's
+      // guarded-title fallback itself.
+      await act(async () => {
+        useAppStore.setState({ importLocalWallpaper: (async () => hostileItem) as never });
+      });
+      openMock.mockResolvedValue('/Users/me/clip.mp4');
+      const status = vi.fn();
+      const onImported = vi.fn();
+      render(<LocalImport onStatus={status} onImported={onImported} />);
+      fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
+      await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+      expect(status, label).toHaveBeenLastCalledWith('Imported “wallpaper”.');
+      expect(onImported, label).toHaveBeenCalledWith(hostileItem);
+      cleanup();
+      useAppStore.setState(initial, true);
+    }
+  });
+});

@@ -63,7 +63,9 @@ const sanitizePlaylistItemsList = (raw: unknown): PlaylistItem[] => {
           if (seqKind === 'photo_api_draw' && item.length === 1) { out.push({ kind: 'photo_api_draw' }); continue; }
           if (seqKind === 'workshop' && item.length === 2) {
             try { seqId = item[1]; } catch { continue; }
-            if (typeof seqId === 'string') out.push({ kind: 'workshop', wallpaperId: seqId });
+            // Blank/whitespace-only workshop ids are unusable picks
+            // (round-50): dropped, never seeded into the draft/stash.
+            if (typeof seqId === 'string' && rustTrim(seqId) !== '') out.push({ kind: 'workshop', wallpaperId: seqId });
           }
           continue;
         }
@@ -75,8 +77,10 @@ const sanitizePlaylistItemsList = (raw: unknown): PlaylistItem[] => {
         let wallpaperId: unknown;
         try { wallpaperId = (item as { wallpaperId?: unknown }).wallpaperId; } catch { continue; }
         if (kind === 'workshop') {
-          // Serializable plain copy only for a string-id workshop pick.
-          if (typeof wallpaperId === 'string') out.push({ kind: 'workshop', wallpaperId });
+          // Serializable plain copy only for a usable string-id workshop
+          // pick (round-50): a blank/whitespace-only id drops the pick
+          // instead of seeding an unusable tile/draft item.
+          if (typeof wallpaperId === 'string' && rustTrim(wallpaperId) !== '') out.push({ kind: 'workshop', wallpaperId });
           continue;
         }
         // Unknown kind: keep a plain serializable copy (string kind,
@@ -167,7 +171,16 @@ export const PlaylistEditor: React.FC<{
   onStashChange?: (stash: PlaylistModeStash) => void;
 }> = ({ value: draft, onChange, compact, disabled = false, stash: stashProp, onStashChange }) => {
   const wallpapers = useAppStore((s) => s.wallpapers);
-  const photoSeconds = useAppStore((s) => s.settings?.transitionDurationSeconds ?? 1.2);
+  // Guarded numeric selector (round-50): a throwing/non-numeric
+  // transitionDurationSeconds (foreign seeded settings) falls back to
+  // the 1.2 default instead of throwing out of render or posing a
+  // non-numeric duration downstream.
+  const photoSeconds = useAppStore((s) => {
+    try {
+      const v: unknown = (s as { settings?: { transitionDurationSeconds?: unknown } | null } | null)?.settings?.transitionDurationSeconds;
+      return typeof v === 'number' && Number.isFinite(v) ? v : 1.2;
+    } catch { return 1.2; }
+  });
   // Guarded library list (round-48): a non-array/falsey wallpapers slice
   // or a null/non-object entry must not throw the editor render — such
   // entries are skipped, and a throwing `type` read skips only that
@@ -798,12 +811,17 @@ export const PlaylistEditor: React.FC<{
                 const foundKind = !found ? 'Not in library' : ((): string => {
                   try { return canonicalWallpaperTypeLabel(found.type); } catch { return 'Photo'; }
                 })();
+                // Found-entry preview (round-50): a pick whose library
+                // entry exists (e.g. now typed photo) tiles with that
+                // entry's previewPath instead of a blank thumb; only a
+                // truly missing pick renders the empty placeholder.
+                const foundPreview = found ? ((): string | undefined => { try { return wallpaperPreviewSrc(found); } catch { return undefined; } })() : undefined;
                 return (
                   <button key={`missing:${missingId}`} type="button" className="playlist-pick is-on"
                     aria-pressed={true} aria-label={`Remove ${foundTitle}${found ? '' : ' (not in library)'}`} title={foundTitle}
                     disabled={disabled} onClick={() => toggle(missingId)}>
                     <span className="playlist-pick-thumb">
-                      <Thumb src={undefined} alt="" height="auto" lazy />
+                      <Thumb src={foundPreview} alt="" height="auto" lazy />
                       <span className="playlist-pick-check" aria-hidden="true"><Check size={12} strokeWidth={3} /></span>
                     </span>
                     <span className="playlist-pick-title">{foundTitle}</span>
@@ -856,32 +874,53 @@ export const playlistIsValid = (p: Playlist) => {
   // unreadable shape reads as invalid instead of throwing out of render.
   try {
     if (!p || typeof p !== 'object') return false;
-    if (typeof p.name !== 'string' || typeof p.playlistId !== 'string') return false;
-    const items: unknown = p.items;
-    if (!Array.isArray(items)) return false;
-    const name = trimRustWs(p.name);
+    // Single snapshot of EVERY field this call judges (round-50): name,
+    // playlistId, mode, interval, items (per-item kind/wallpaperId) and
+    // transition (type/durationSeconds) are each read ONCE here — a
+    // getter returning different values per read must not smuggle a
+    // second spelling past the checks below (the round-49 snapshot
+    // covered only mode/interval; name/id/items re-reads could still
+    // judge a different playlist than the one validated).
+    const nameRaw: unknown = p.name;
+    const playlistIdRaw: unknown = p.playlistId;
+    const modeSnapshot: unknown = p.mode;
+    const intervalSnapshot: unknown = p.intervalSeconds;
+    const itemsRaw: unknown = p.items;
+    const rawTransition: unknown = p.transition;
+    if (typeof nameRaw !== 'string' || typeof playlistIdRaw !== 'string') return false;
+    if (!Array.isArray(itemsRaw)) return false;
+    const name = trimRustWs(nameRaw);
+    const playlistId = trimRustWs(playlistIdRaw);
+    // Per-item plain snapshot: kind read once; wallpaperId read once
+    // for workshop picks only (a photo draw never reads it, so a
+    // throwing wallpaperId getter there stays valid as before). An
+    // unreadable kind snapshots as an invalid sentinel item.
+    const items: Array<{ kind: unknown; wallpaperId: unknown }> = [];
+    for (const rawItem of itemsRaw) {
+      let kind: unknown;
+      try { kind = (rawItem as PlaylistItem | null)?.kind; } catch { kind = undefined; }
+      let wallpaperId: unknown;
+      if (kind === 'workshop') {
+        try { wallpaperId = (rawItem as { wallpaperId?: unknown } | null)?.wallpaperId; } catch { wallpaperId = undefined; }
+      }
+      items.push({ kind, wallpaperId });
+    }
     // Mode enum + interval shape are part of validity (the backend
     // rejects both): an unknown mode must not fall through to the
     // mixed branch, and a fractional/negative/non-finite interval
     // (a foreign-seeded draft) is unsavable even with items present.
-    // Snapshotted ONCE (round-49): a getter returning different
-    // values per read must judge ONE mode/interval for this call.
-    const modeSnapshot: unknown = p.mode;
-    const intervalSnapshot: unknown = p.intervalSeconds;
     const modeValid = modeSnapshot === 'photos_only' || modeSnapshot === 'workshop_only' || modeSnapshot === 'mixed';
     const intervalOk = typeof intervalSnapshot === 'number'
       && Number.isFinite(intervalSnapshot)
       && Number.isInteger(intervalSnapshot)
       && intervalSnapshot >= 0;
     const modeOk = modeValid && (modeSnapshot === 'photos_only'
-      ? items.some((i) => (i as PlaylistItem | null)?.kind === 'photo_api_draw')
+      ? items.some((i) => i.kind === 'photo_api_draw')
       : modeSnapshot === 'workshop_only'
-        ? items.some((i) => (i as PlaylistItem | null)?.kind === 'workshop')
+        ? items.some((i) => i.kind === 'workshop')
         : items.length > 0);
-    const idsOk = [...trimRustWs(p.playlistId)].length <= 512
-      && items.every((i) => {
-        const item = i as PlaylistItem | null;
-        if (!item || typeof item !== 'object') return false;
+    const idsOk = [...playlistId].length <= 512
+      && items.every((item) => {
         // Only the two backend item kinds are savable: a photo draw, or
         // a workshop pick with a usable id. Any other kind (bogus,
         // missing, non-string) is invalid even in mixed mode — the
@@ -897,15 +936,16 @@ export const playlistIsValid = (p: Playlist) => {
     // finite numeric duration — a string/array/null-ish transition or
     // a non-numeric duration is unsavable, not silently dropped here.
     let transitionOk = true;
-    const rawTransition: unknown = p.transition;
     if (rawTransition !== undefined && rawTransition !== null) {
       if (!rawTransition || typeof rawTransition !== 'object' || Array.isArray(rawTransition)) {
         transitionOk = false;
       } else {
         const tr = rawTransition as { type?: unknown; durationSeconds?: unknown };
-        const typeOk = tr.type === 'crossfade' || tr.type === 'smooth_crossfade'
-          || tr.type === 'blur_dissolve' || tr.type === 'liquid_glass' || tr.type === 'liquid_glass_morph';
-        transitionOk = typeOk && typeof tr.durationSeconds === 'number' && Number.isFinite(tr.durationSeconds);
+        const typeSnapshot: unknown = tr.type;
+        const durationSnapshot: unknown = tr.durationSeconds;
+        const typeOk = typeSnapshot === 'crossfade' || typeSnapshot === 'smooth_crossfade'
+          || typeSnapshot === 'blur_dissolve' || typeSnapshot === 'liquid_glass' || typeSnapshot === 'liquid_glass_morph';
+        transitionOk = typeOk && typeof durationSnapshot === 'number' && Number.isFinite(durationSnapshot);
       }
     }
     return modeOk && intervalOk && idsOk && transitionOk && items.length <= MAX_PLAYLIST_ITEMS && name !== '' && [...name].length <= MAX_PLAYLIST_NAME_LENGTH;

@@ -12,6 +12,7 @@ import { AllWallpapersView } from './components/views/AllWallpapersView';
 import { useAppStore } from './store/useAppStore';
 import { toast, useFeedback } from './store/feedback';
 import { usePageVisible } from './lib/hooks';
+import { rustTrim } from './lib/format';
 import type { Playlist } from './types/ipc';
 import type { PlaylistModeStash } from './components/PlaylistEditor';
 
@@ -208,13 +209,24 @@ const EMPTY_FEEDBACK_TOASTS: never[] = [];
  *  callers a non-callable. */
 const NOOP_ACTION = (): void => {};
 
+/** Trim-match for ids (Rust trim BOTH sides, mirroring DetailsDrawer's
+ *  `trimmedIdEquals` parity): a padded stored id still matches its trimmed
+ *  counterpart in current-source/selection matching; a blank/empty trimmed
+ *  id never matches (two empty ids are not the same entity). */
+const trimmedIdEquals = (a: unknown, b: unknown): boolean => {
+  try {
+    return typeof a === 'string' && typeof b === 'string' && rustTrim(a) !== '' && rustTrim(a) === rustTrim(b);
+  } catch { return false; }
+};
+
 /** First usable monitor entry of a list: the fallback when no entry
- *  matches the selected id is the first VALID entry, not blindly `[0]` —
- *  a null/primitive/array entry at the head is treated as missing and
- *  skipped instead of posing as the fallback display. Each entry probe
- *  is individually guarded (a throwing proxy/`Array.isArray` reads as
- *  missing and the scan continues). */
-const firstValidMonitorEntry = (list: readonly unknown[]): unknown => {
+ *  matches the selected id is the first entry with a USABLE non-empty
+ *  string `monitorId`, not blindly `[0]` — a null/primitive/array entry
+ *  at the head (or one whose id is ''/non-string) is treated as missing
+ *  and skipped instead of posing as the fallback display. Each entry
+ *  probe is individually guarded (a throwing proxy/`Array.isArray` reads
+ *  as missing and the scan continues). */
+const firstUsableMonitorEntry = (list: readonly unknown[]): unknown => {
   // Manual next() loop: `for...of` steps the iterator BETWEEN entries,
   // outside any per-entry guard, so a hostile Symbol.iterator whose step
   // throws (or whose step/entry getters throw per-read) would escape the
@@ -246,8 +258,12 @@ const firstValidMonitorEntry = (list: readonly unknown[]): unknown => {
     let entry: unknown;
     try { entry = step.value; } catch { continue; }
     try {
-      if (entry && typeof entry === 'object' && !Array.isArray(entry)) return entry;
-    } catch { /* hostile entry: keep scanning for the first valid one */ }
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        let entryId: unknown;
+        try { entryId = (entry as { monitorId?: unknown }).monitorId; } catch { continue; }
+        if (typeof entryId === 'string' && entryId.length > 0) return entry;
+      }
+    } catch { /* hostile entry: keep scanning for the first usable one */ }
   }
   return undefined;
 };
@@ -582,6 +598,10 @@ export const App: React.FC = () => {
     };
   }, []);
   const [dormant, setDormant] = useState(false);
+  // Effective dormancy derived at render: the visible commit must render
+  // the view immediately instead of flashing blank for the one commit
+  // before the visible-effect above clears `dormant`.
+  const effectiveDormant = dormant && !pageVisible;
   const refreshLive = useAppStore((s) => {
     try {
       const value: unknown = s.refreshLive;
@@ -590,14 +610,18 @@ export const App: React.FC = () => {
   });
   // Displays can change while Studio sits hidden: reload them when it is shown or focused.
   useEffect(() => {
-    if (!pageVisible) return;
     // Normalized: a synchronous throw (or a non-promise return) from
     // `refreshLive` becomes a caught rejection instead of escaping the
     // effect / the focus listener into the root boundary.
     const refresh = (): void => {
       void Promise.resolve().then(() => refreshLive()).catch(() => {});
     };
-    refresh();
+    // The focus listener registers even while hidden: returning early
+    // here left NO listener behind when the effect ran hidden, so a
+    // focus that recovered visibility before `pageVisible` caught up
+    // never refreshed the displays. The immediate refresh stays gated
+    // on visibility; the focus event itself is the recovery signal.
+    if (pageVisible) refresh();
     try { window.addEventListener('focus', refresh); } catch { /* no window events */ }
     return () => {
       try { window.removeEventListener('focus', refresh); } catch { /* already gone */ }
@@ -718,7 +742,7 @@ export const App: React.FC = () => {
       return (Array.isArray(list) ? list : []).some((w) => {
         try {
           const entryId: unknown = w?.wallpaperId;
-          return typeof entryId === 'string' && entryId === selectedId;
+          return trimmedIdEquals(entryId, selectedId);
         } catch { return false; }
       });
     } catch { return false; }
@@ -731,7 +755,7 @@ export const App: React.FC = () => {
       return (Array.isArray(list) ? list : []).some((p) => {
         try {
           const entryId: unknown = p?.playlistId;
-          return typeof entryId === 'string' && entryId === selectedId;
+          return trimmedIdEquals(entryId, selectedId);
         } catch { return false; }
       });
     } catch { return false; }
@@ -835,12 +859,16 @@ export const App: React.FC = () => {
       try { loadParkedHeadingRef.current = null; } catch { /* ref write guarded */ }
       return;
     }
-    // Guarded focus, flags cleared ALWAYS: a throwing ref read or focus()
-    // (hostile ref proxy, detached button) must still settle the retry
-    // flags instead of leaving them latched for the next failure.
+    // Guarded focus; the retry refs clear ONLY when focus actually
+    // landed on the replacement Retry (verified via activeElement): a
+    // throwing ref read, a missing/detached button, or a focus() that
+    // no-ops keeps the refs for a successor settle to retry against.
     let retryBtn: HTMLButtonElement | null = null;
     try { retryBtn = loadRetryBtnRef.current; } catch { retryBtn = null; }
-    try { retryBtn?.focus(); } catch { /* focus is best-effort here */ } finally {
+    let landed = false;
+    try { retryBtn?.focus(); } catch { /* focus is best-effort here */ }
+    try { landed = !!retryBtn && document.activeElement === retryBtn; } catch { landed = false; }
+    if (landed) {
       try { loadRetryHadFocusRef.current = false; } catch { /* ref write guarded */ }
       try { loadParkedHeadingRef.current = null; } catch { /* ref write guarded */ }
     }
@@ -874,11 +902,30 @@ export const App: React.FC = () => {
         // nor leave the retry flags latched — the writes run regardless.
         let hadFocus = false;
         try { hadFocus = !!loadRetryHadFocusRef.current; } catch { hadFocus = false; }
+        // Clear the retry refs ONLY when focus actually landed on the
+        // heading (verified via activeElement + the heading still being
+        // mounted): a settle whose heading has not mounted yet (or whose
+        // focus() no-ops) keeps the refs so a successor settle can land
+        // the focus instead of stranding it on <body>. No prior retry
+        // focus, or focus that never stranded (the user moved it), has
+        // nothing to land and clears as before.
+        let wasStranded = false;
+        let landed = false;
         try {
-          if (hadFocus && loadFocusStranded()) focusViewHeadingEarly();
+          wasStranded = hadFocus && loadFocusStranded();
+          if (wasStranded) {
+            const target = focusViewHeadingEarly();
+            let connected = false;
+            try { connected = !!target && !!target.isConnected; } catch { connected = false; }
+            let isActive = false;
+            try { isActive = !!target && document.activeElement === target; } catch { isActive = false; }
+            landed = connected && isActive;
+          }
         } catch { /* heading focus is best-effort */ }
-        try { loadRetryHadFocusRef.current = false; } catch { /* ref write guarded */ }
-        try { loadParkedHeadingRef.current = null; } catch { /* ref write guarded */ }
+        if (!hadFocus || !wasStranded || landed) {
+          try { loadRetryHadFocusRef.current = false; } catch { /* ref write guarded */ }
+          try { loadParkedHeadingRef.current = null; } catch { /* ref write guarded */ }
+        }
       })
       // Guarded text (same-file `safeErrorText`): `errorMessage` can throw
       // (revoked proxy, throwing message/toString) and an empty/falsy
@@ -984,9 +1031,9 @@ export const App: React.FC = () => {
         } catch { /* keep scanning: a hostile entry is simply not the match */ }
       }
       if (m === undefined) {
-        // First VALID entry is the fallback: a null/primitive head entry
-        // is missing, not the display to inspect.
-        m = firstValidMonitorEntry(monitors);
+        // First usable entry (non-empty string id) is the fallback: a
+        // null/primitive/id-less head entry is missing, not the display.
+        m = firstUsableMonitorEntry(monitors);
       }
       if (!m) return false;
       let source: unknown;
@@ -1002,14 +1049,14 @@ export const App: React.FC = () => {
         try {
           const sourceId: unknown = (source as { playlistId?: unknown }).playlistId;
           const selectedId: unknown = s.selectedPlaylistId;
-          return typeof sourceId === 'string' && sourceId.length > 0 && selectedId === sourceId;
+          return trimmedIdEquals(sourceId, selectedId);
         } catch { return false; }
       }
       if (kind === 'workshop') {
         try {
           const sourceId: unknown = (source as { wallpaperId?: unknown }).wallpaperId;
           const selectedId: unknown = s.selectedWallpaperId;
-          return typeof sourceId === 'string' && sourceId.length > 0 && selectedId === sourceId;
+          return trimmedIdEquals(sourceId, selectedId);
         } catch { return false; }
       }
       // 'none' shows the system wallpaper: neither the photo source nor any selection is current.
@@ -1044,7 +1091,7 @@ export const App: React.FC = () => {
     try {
       const inspected: unknown = s.inspectedWorkshop;
       const value: unknown = (inspected as { workshopId?: unknown } | null | undefined)?.workshopId;
-      return typeof value === 'string' ? value : null;
+      return typeof value === 'string' && value.length > 0 ? value : null;
     } catch { return null; }
   });
   // The preview boundary key must stay stable while the modal's exit
@@ -1243,7 +1290,7 @@ export const App: React.FC = () => {
       }
     } catch { /* iteration failure: fall through to the first-valid fallback */ }
     if (m === undefined) {
-      m = firstValidMonitorEntry(monitorList);
+      m = firstUsableMonitorEntry(monitorList);
     }
     let source: { kind?: unknown; wallpaperId?: unknown; playlistId?: unknown } | null = null;
     try {
@@ -1259,8 +1306,9 @@ export const App: React.FC = () => {
     let kind: unknown;
     try { kind = source.kind; } catch { setDetailsOpen(false); return; }
     // 'none' has no selection of its own: don't latch the drawer open onto
-    // whatever stale selection happens to exist.
-    if (kind === 'none') return;
+    // whatever stale selection happens to exist — and clear any latch a
+    // previous selection left open.
+    if (kind === 'none') { setDetailsOpen(false); return; }
     // Only select (and latch open) when the target is actually inspectable
     // (loaded): selecting first would destroy the prior selection for an
     // unloaded id that selects nothing showable. Checking first keeps it.
@@ -1282,23 +1330,21 @@ export const App: React.FC = () => {
         // inspectable, even if a foreign entry carries that same
         // non-string id — the drawer must not latch open (below) for an
         // id the guarded select could never select.
-        inspectable = typeof capturedWallpaperId === 'string' && capturedWallpaperId.length > 0
-          && (Array.isArray(wallpapers) ? wallpapers : []).some((w) => {
-            try {
-              const entryId: unknown = w?.wallpaperId;
-              return typeof entryId === 'string' && entryId === capturedWallpaperId;
-            } catch { return false; }
-          });
+        inspectable = (Array.isArray(wallpapers) ? wallpapers : []).some((w) => {
+          try {
+            const entryId: unknown = w?.wallpaperId;
+            return trimmedIdEquals(entryId, capturedWallpaperId);
+          } catch { return false; }
+        });
       } else if (kind === 'playlist') {
         capturedPlaylistId = source.playlistId;
         const playlists: unknown = s.playlists;
-        inspectable = typeof capturedPlaylistId === 'string' && capturedPlaylistId.length > 0
-          && (Array.isArray(playlists) ? playlists : []).some((p) => {
-            try {
-              const entryId: unknown = p?.playlistId;
-              return typeof entryId === 'string' && entryId === capturedPlaylistId;
-            } catch { return false; }
-          });
+        inspectable = (Array.isArray(playlists) ? playlists : []).some((p) => {
+          try {
+            const entryId: unknown = p?.playlistId;
+            return trimmedIdEquals(entryId, capturedPlaylistId);
+          } catch { return false; }
+        });
       }
     } catch { inspectable = false; }
     if (!inspectable) { setDetailsOpen(false); return; }
@@ -1576,9 +1622,9 @@ export const App: React.FC = () => {
         } catch { /* keep scanning */ }
       }
       if (m === undefined) {
-        // First VALID entry is the fallback: a null/primitive head entry
-        // is missing, not the display to inspect.
-        m = firstValidMonitorEntry(monitors);
+        // First usable entry (non-empty string id) is the fallback: a
+        // null/primitive/id-less head entry is missing, not the display.
+        m = firstUsableMonitorEntry(monitors);
       }
       let source: unknown;
       try { source = (m as { activeSource?: unknown } | undefined)?.activeSource; } catch { return false; }
@@ -1597,7 +1643,7 @@ export const App: React.FC = () => {
         return (Array.isArray(wallpapers) ? wallpapers : []).some((w) => {
           try {
             const entryId: unknown = w?.wallpaperId;
-            return typeof entryId === 'string' && entryId === wallpaperId;
+            return trimmedIdEquals(entryId, wallpaperId);
           } catch { return false; }
         });
       }
@@ -1610,7 +1656,7 @@ export const App: React.FC = () => {
         return (Array.isArray(playlists) ? playlists : []).some((p) => {
           try {
             const entryId: unknown = p?.playlistId;
-            return typeof entryId === 'string' && entryId === playlistId;
+            return trimmedIdEquals(entryId, playlistId);
           } catch { return false; }
         });
       }
@@ -1671,7 +1717,24 @@ export const App: React.FC = () => {
   // A playlist deleted from the details drawer must not leave the Playlists
   // tab's App-lifted draft open for a playlist that no longer exists.
   const clearPlaylistDraftFor = useCallback((playlistId: string) => {
-    setPlaylistDraftState((prev) => (prev && (prev.draft?.playlistId === playlistId || prev.original?.playlistId === playlistId) ? null : prev));
+    setPlaylistDraftState((prev) => {
+      if (!prev) return prev;
+      // Trim compare with individually guarded draft/original id reads: a
+      // padded stored id matches its trimmed counterpart, and a throwing
+      // getter on one side degrades that side to no-match instead of
+      // escaping the updater.
+      const entryMatches = (entry: unknown): boolean => {
+        try {
+          const id: unknown = (entry as { playlistId?: unknown } | null | undefined)?.playlistId;
+          return trimmedIdEquals(id, playlistId);
+        } catch { return false; }
+      };
+      let draft: unknown;
+      try { draft = prev.draft; } catch { draft = undefined; }
+      let original: unknown;
+      try { original = prev.original; } catch { original = undefined; }
+      return (entryMatches(draft) || entryMatches(original)) ? null : prev;
+    });
   }, []);
 
   // Retryable lazy components for this render's reset nonces (tab-switch
@@ -1806,7 +1869,7 @@ export const App: React.FC = () => {
             <div key={activeTab} ref={viewContentRef} className={`view-content${activeTab === 'settings' ? ' settings-enter' : ''}`}>
               <ErrorBoundary key={`${activeTab}:${activeViewNonce}`}
                 onError={() => handleViewBoundaryError(activeTab, activeViewNonce)}>
-                <Suspense fallback={<div className="view-loading" role="status">Loading…</div>}>{dormant ? null : view}</Suspense>
+                <Suspense fallback={<div className="view-loading" role="status">Loading…</div>}>{effectiveDormant ? null : view}</Suspense>
               </ErrorBoundary>
             </div>
           </main>

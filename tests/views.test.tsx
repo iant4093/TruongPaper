@@ -1781,3 +1781,102 @@ describe('round-47 #96 TrayApp hostile wallpaperErrors / activeSource', () => {
     expect(await trayUi.findByRole('button', { name: 'Next photo' })).toBeTruthy();
   });
 });
+
+describe('round-50 #92 top-button drawer content identity', () => {
+  it('the top Current-wallpaper button opens THE CURRENT wallpaper\'s details (content identity, not just any drawer): closed-drawer click lands the monitor-current wallpaper title in the visible drawer and no other wallpaper\'s', async () => {
+    await act(async () => { render(<App />); });
+    await screen.findByRole('button', { name: 'Details for Neon Rain City' });
+    expect(screen.queryByRole('complementary', { name: 'Wallpaper details' })).toBeNull();
+    const state = useAppStore.getState();
+    // Put a KNOWN workshop wallpaper on the selected display first (the
+    // mock default source is the photo source, whose drawer has no
+    // wallpaper-title heading to identify by).
+    const neon = state.wallpapers.find((w) => w.title === 'Neon Rain City')!;
+    const currentId = neon.wallpaperId;
+    const monitorId = state.selectedMonitorId ?? state.monitors[0]?.monitorId;
+    expect(monitorId).toBeTruthy();
+    const originalSource = state.monitors.find((m) => m.monitorId === monitorId)?.activeSource;
+    await act(async () => {
+      await useAppStore.getState().applyMonitorSource(monitorId!, { kind: 'workshop', wallpaperId: currentId });
+    });
+    expect(useAppStore.getState().monitors.find((m) => m.monitorId === monitorId)?.activeWallpaperId).toBe(currentId);
+    expect(screen.queryByRole('complementary', { name: 'Wallpaper details' })).toBeNull();
+    const currentTitle = neon.title;
+    const otherTitle = state.wallpapers.find((w) => w.wallpaperId !== currentId && w.title && w.type !== 'photo')?.title;
+    const topButton = screen.getByRole('button', { name: /^Current wallpaper$/ });
+    await act(async () => { fireEvent.click(topButton); });
+    const drawer = await screen.findByRole('complementary', { name: 'Wallpaper details' });
+    const slot = drawer.closest('.inspector-slot')!;
+    expect(slot.getAttribute('aria-hidden')).toBe('false');
+    const withinDrawer = within(drawer);
+    // Content identity: the CURRENT wallpaper's title heading is the
+    // drawer's h3, and a different wallpaper's title is absent.
+    expect(withinDrawer.getByRole('heading', { level: 3, name: currentTitle! })).toBeTruthy();
+    if (otherTitle && otherTitle !== currentTitle) {
+      expect(withinDrawer.queryByRole('heading', { level: 3, name: otherTitle })).toBeNull();
+    }
+    // The top button now offers to hide THIS drawer.
+    expect(screen.getByRole('button', { name: /^Hide details$/ })).toBeTruthy();
+    // Restore the backend monitor source: the apply above mutated the
+    // SHARED mock backend, and later Tray legs in this file read the
+    // default photo source as their control.
+    if (originalSource) {
+      await act(async () => { await useAppStore.getState().applyMonitorSource(monitorId!, originalSource); });
+    }
+  });
+});
+
+describe('round-50 #96 TrayApp hostile wallpaperId/title', () => {
+  it('throwing activeWallpaperId on the selected monitor: the wallpaper half degrades (photo half + controls survive, no render throw); healing restores the wallpaper title', async () => {
+    const tray = await act(async () => render(<TrayApp />));
+    const trayUi = within(tray.container);
+    await trayUi.findByRole('button', { name: 'Next photo' });
+    const originalMonitors = useAppStore.getState().monitors;
+    const selectedId = useAppStore.getState().selectedMonitorId ?? originalMonitors[0].monitorId;
+    const NEON_TRAY96 = 'workshop:2841928371';
+    // Point the selected monitor at the Neon workshop wallpaper, then poison its id read.
+    const hostile = originalMonitors.map((m) => ({ ...m }));
+    const target = hostile.find((m) => m.monitorId === selectedId)! as unknown as Record<string, unknown>;
+    target.activeSource = { kind: 'workshop', wallpaperId: NEON_TRAY96 };
+    Object.defineProperty(target, 'activeWallpaperId', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('activeWallpaperId exploded96'); },
+    });
+    await act(async () => { useAppStore.setState({ monitors: hostile as never }); });
+    await act(async () => {});
+    // No throw through render; tray controls survive in their degraded
+    // form (workshop source with no resolvable wallpaper -> Use photos).
+    expect(trayUi.getByRole('button', { name: /Next photo|Use photos/ })).toBeTruthy();
+    expect(tray.container.querySelector('.tray-wallpaper-title')?.textContent).not.toBe('Neon Rain City');
+    // Heal: plain id back — the workshop title resolves again.
+    await act(async () => { useAppStore.setState({ monitors: originalMonitors }); });
+    await act(async () => {});
+    expect(trayUi.getByRole('button', { name: /Next|Use photos/ })).toBeTruthy();
+  });
+
+  it('throwing wallpaper TITLE on the current wallpaper: title degrades to No wallpaper selected (never a render throw over the tray); healing restores the verbatim title', async () => {
+    const tray = await act(async () => render(<TrayApp />));
+    const trayUi = within(tray.container);
+    await trayUi.findByRole('button', { name: 'Next photo' });
+    const originalMonitors = useAppStore.getState().monitors;
+    const originalWallpapers = useAppStore.getState().wallpapers;
+    const selectedId = useAppStore.getState().selectedMonitorId ?? originalMonitors[0].monitorId;
+    const NEON_TRAY96 = 'workshop:2841928371';
+    const hostileWallpapers = originalWallpapers.map((w) => ({ ...w }));
+    const neon = hostileWallpapers.find((w) => w.wallpaperId === NEON_TRAY96)! as unknown as Record<string, unknown>;
+    Object.defineProperty(neon, 'title', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('wallpaper title exploded96'); },
+    });
+    const monitors = originalMonitors.map((m) => (m.monitorId === selectedId
+      ? { ...m, activeSource: { kind: 'workshop', wallpaperId: NEON_TRAY96 }, activeWallpaperId: NEON_TRAY96 }
+      : { ...m }));
+    await act(async () => { useAppStore.setState({ wallpapers: hostileWallpapers as never, monitors: monitors as never }); });
+    await act(async () => {});
+    expect(tray.container.querySelector('.tray-wallpaper-title')?.textContent).toBe('No wallpaper selected');
+    expect(trayUi.getByRole('button', { name: /Next|Use photos/ })).toBeTruthy();
+    await act(async () => { useAppStore.setState({ wallpapers: originalWallpapers, monitors: monitors as never }); });
+    await act(async () => {});
+    await vi.waitFor(() => expect(tray.container.querySelector('.tray-wallpaper-title')?.textContent).toBe('Neon Rain City'));
+  });
+});

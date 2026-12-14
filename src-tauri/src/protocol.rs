@@ -208,25 +208,29 @@ pub fn serve(
     }
     // Belt-and-braces: percent-decode before the reserved-name predicate too (the
     // predicate decodes itself, but a multiply-encoded reserved name must never
-    // reach the VFS layer that decodes again). Decode until stable (bounded:
-    // 16 levels) instead of a fixed three: a quintuple-encoded NUL
-    // (`%2525252500`) evaded a 3-level cap — still the literal `%00` at
-    // level 3 while the predicate/downstream layers decode on to the real
-    // NUL. Each level is retained for the NUL sweep below. Termination is
-    // stable-output, the level cap, or a length-preserving/growing level
-    // (lossy UTF-8 replacement can hold or grow the byte length while the
-    // result carries no further decodable `%XX`); every produced level is
+    // reach the VFS layer that decodes again). Decode until stable instead of
+    // a fixed level cap: a quintuple-encoded NUL (`%2525252500`) evaded a
+    // 3-level cap — still the literal `%00` at level 3 while the
+    // predicate/downstream layers decode on to the real NUL — and a deeper
+    // nesting evaded even a fixed 16-level cap. The loop therefore runs
+    // while the output both changes AND shrinks (a `%XX` decode replaces
+    // three chars with at most… the decoded byte(s); lossy UTF-8 replacement
+    // can hold or grow the byte length, ending the descent), hard-bounded by
+    // the input length: every productive level strictly shrinks, so no more
+    // than `path.len()` levels can ever be productive. Each level is
+    // retained for the NUL sweep below, and every produced level is
     // retained before any break so the sweep still sees it.
     let mut decode_levels: Vec<String> = vec![uri.path().to_string()];
-    for _ in 0..16 {
+    let max_decode_levels = decode_levels[0].len();
+    for _ in 0..max_decode_levels {
         let current = decode_levels.last().cloned().unwrap_or_default();
         let next = percent_decode(&current);
         if next == current {
             break;
         }
-        let length_preserving = next.len() >= current.len();
+        let shrinks = next.len() < current.len();
         decode_levels.push(next);
-        if length_preserving {
+        if !shrinks {
             break;
         }
     }
@@ -405,6 +409,18 @@ mod tests {
             let res = serve(Some(&host), "main", req(encoded, None));
             assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{encoded}");
         }
+        // Nesting deeper than any fixed level cap (20 levels) is still
+        // refused: decoding runs until stable, bounded by input length.
+        let mut deep = "%00".to_string();
+        for _ in 0..20 {
+            deep = deep.replace('%', "%25");
+        }
+        let res = serve(
+            Some(&host),
+            "main",
+            req(&format!("clip.mp4{deep}.png"), None),
+        );
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{deep}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

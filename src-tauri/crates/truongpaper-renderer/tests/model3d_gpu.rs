@@ -1,5 +1,6 @@
 //! GPU test for 3D model drawing: a near cube must occlude a far cube drawn after it
 //! (skipped when no adapter is available).
+mod common;
 use glam::{Mat4, Quat, Vec3, Vec4};
 use truongpaper_renderer::model3d::{
     ModelBlend, ModelCull, ModelFrame, ModelMaterial, ModelResources, DEFAULT_LIGHT_DIR,
@@ -242,4 +243,201 @@ fn without_depth_test_the_later_cube_overwrites() {
         return;
     };
     assert_eq!(&center[..3], &[255, 0, 0], "painter's order without depth");
+}
+
+/// Synthetic static `.mdl` bytes (MDLV0023: one skin, bounding box,
+/// 0xF vertex block of 48-byte vertices, u16 indices) for the shared
+/// [`cube`] mesh — the real on-disk format the production loader parses.
+fn synthetic_cube_mdl() -> Vec<u8> {
+    let mesh = cube();
+    let mut b = b"MDLV0023\0".to_vec();
+    b.extend(0u32.to_le_bytes()); // flags
+    b.extend(1u32.to_le_bytes()); // skin count
+    b.extend(0u32.to_le_bytes());
+    b.extend_from_slice(b"materials/cube.json\0");
+    b.extend(0u32.to_le_bytes()); // separator word
+    for v in [-1.0f32, -1.0, -1.0, 1.0, 1.0, 1.0] {
+        b.extend(v.to_le_bytes()); // bbox min/max
+    }
+    b.extend(0xFu32.to_le_bytes()); // vertex format: pos|normal|tangent|uv
+    b.extend(((mesh.vertices.len() * 48) as u32).to_le_bytes());
+    for v in &mesh.vertices {
+        for f in v
+            .position
+            .iter()
+            .chain(&v.normal)
+            .chain(&v.tangent)
+            .chain(&v.uv)
+        {
+            b.extend(f.to_le_bytes());
+        }
+    }
+    b.extend(((mesh.indices.len() * 2) as u32).to_le_bytes());
+    for i in &mesh.indices {
+        b.extend((*i as u16).to_le_bytes());
+    }
+    b
+}
+
+/// Uncompressed RGBA8888 `.tex` (TEXV0005 / TEXB0003, one mip).
+fn tex_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut b = Vec::new();
+    let mut cstr = |b: &mut Vec<u8>, s: &str| {
+        b.extend_from_slice(s.as_bytes());
+        b.push(0);
+    };
+    cstr(&mut b, "TEXV0005");
+    cstr(&mut b, "TEXI0001");
+    for v in [
+        0i32,
+        0,
+        width as i32,
+        height as i32,
+        width as i32,
+        height as i32,
+        0,
+    ] {
+        b.extend(v.to_le_bytes());
+    }
+    cstr(&mut b, "TEXB0003");
+    for v in [
+        1i32,
+        -1,
+        1,
+        width as i32,
+        height as i32,
+        0,
+        0,
+        rgba.len() as i32,
+    ] {
+        b.extend(v.to_le_bytes());
+    }
+    b.extend_from_slice(rgba);
+    b
+}
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let frac = (bits & 0x3ff) as f32;
+    match exp {
+        0 => sign * frac * 2f32.powi(-24),
+        31 => {
+            if frac == 0.0 {
+                sign * f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
+        _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+    }
+}
+
+/// End-to-end: synthetic `.mdl` bytes on disk -> `SceneGraph::load` ->
+/// `SceneRenderer::load` -> render to an HDR target. The cube's front
+/// face must land green at the centre (diffuse texel), proving the
+/// whole model path (mdl parse, material, texture upload, model draw)
+/// — the direct `ModelResources` tests above never touch it.
+#[test]
+fn scene_graph_model_layer_renders_synthetic_mdl_to_hdr() {
+    use truongpaper_renderer::scene_renderer::{FrameUniformInputs, HDR_FORMAT};
+    use truongpaper_renderer::{CameraState, SceneGraph, SceneRenderer};
+    use truongpaper_we_formats::WeVirtualFileSystem;
+
+    let t = common::TempDir::new("model3d-e2e");
+    std::fs::create_dir_all(t.path().join("models")).unwrap();
+    std::fs::write(t.path().join("models/cube.mdl"), synthetic_cube_mdl()).unwrap();
+    t.write(
+        "materials/cube.json",
+        r#"{ "passes": [ { "shader": "genericmodel", "blending": "none",
+            "depthtest": "enabled", "depthwrite": "enabled", "textures": ["diffuse"] } ] }"#,
+    );
+    let green = tex_rgba(8, 8, &[0u8, 255, 0, 255].repeat(64).as_slice());
+    std::fs::create_dir_all(t.path().join("materials")).unwrap();
+    std::fs::write(t.path().join("materials/diffuse.tex"), &green).unwrap();
+    t.write(
+        "scene.json",
+        r#"{ "general": { "orthogonalprojection": { "width": 64, "height": 64 },
+               "clearcolor": "0 0 0" },
+        "objects": [ { "name": "Cube", "model": "models/cube.mdl",
+                       "origin": "32 32 0", "size": "32 32" } ] }"#,
+    );
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let vfs = WeVirtualFileSystem::mount(t.path().to_path_buf(), t.path().join("no-core"));
+    let graph = SceneGraph::load(&vfs, "scene.json", None, glam::Vec2::splat(64.0)).unwrap();
+    let mut renderer = SceneRenderer::new(&device, &queue, HDR_FORMAT, graph.scene_size);
+    let warnings = renderer.load(&device, &queue, &vfs, &graph);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let diags = renderer.diagnostics();
+    assert!(diags.is_empty(), "{diags:?}");
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: HDR_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (512 * 64) as u64,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    renderer.render(
+        &device,
+        &queue,
+        &mut encoder,
+        &view,
+        &graph,
+        &CameraState::new(),
+        &FrameUniformInputs::default(),
+    );
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::ImageCopyBuffer {
+            buffer: &buffer,
+            layout: wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(512),
+                rows_per_image: Some(64),
+            },
+        },
+        target.size(),
+    );
+    queue.submit(Some(encoder.finish()));
+    let slice = buffer.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    device.poll(wgpu::Maintain::Wait);
+    let data = slice.get_mapped_range();
+    let px = |x: u32, y: u32| -> [f32; 4] {
+        let i = ((y * 64 + x) * 8) as usize;
+        [
+            f16_to_f32(u16::from_le_bytes([data[i], data[i + 1]])),
+            f16_to_f32(u16::from_le_bytes([data[i + 2], data[i + 3]])),
+            f16_to_f32(u16::from_le_bytes([data[i + 4], data[i + 5]])),
+            f16_to_f32(u16::from_le_bytes([data[i + 6], data[i + 7]])),
+        ]
+    };
+    let center = px(32, 32);
+    assert!(
+        center[1] > 0.5 && center[0] < 0.4 && center[2] < 0.4,
+        "cube front face must draw diffuse green at the centre, got {center:?}"
+    );
+    let corner = px(2, 2);
+    assert!(
+        corner[1] < 0.1,
+        "corner outside the cube must stay clear, got {corner:?}"
+    );
 }

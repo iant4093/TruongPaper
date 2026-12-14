@@ -344,6 +344,13 @@ pub fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     // rules applies regardless of which side a stored blob came from.
     s.photo_caption_by_monitor
         .retain(|k, _| !k.trim().is_empty());
+    // Trim the battery/transition spellings BEFORE core's sanitize
+    // canonicalizes them: core matches exact strings, so a padded
+    // `" continue_playing "` / `" smooth_crossfade "` read there fell
+    // through to the defaults (`pause_animations` / `liquid_glass`)
+    // before the app-level trims below ever saw the intended value.
+    s.battery_policy = s.battery_policy.trim().to_string();
+    s.transition_type = s.transition_type.trim().to_string();
     // Core-owned bounds (rotation-interval cap, cache-budget clamp, caption caps).
     // Semantics are identical to the constants above, which now only name the
     // app-level rotation minimum / UI contract for callers and tests.
@@ -907,6 +914,23 @@ mod tests {
             ..AppSettings::default()
         });
         assert_eq!(legacy.battery_policy, "continue_playing");
+        // Padded battery/transition spellings trim BEFORE core's
+        // sanitize canonicalizes them (slice-97 trim legs): without the
+        // pre-trim, core's exact-string match defaulted them away.
+        let padded = sanitize_settings(AppSettings {
+            battery_policy: "  continue_playing  ".into(),
+            transition_type: "  smooth_crossfade  ".into(),
+            ..AppSettings::default()
+        });
+        assert_eq!(padded.battery_policy, "continue_playing");
+        assert_eq!(padded.transition_type, "crossfade");
+        let padded_legacy = sanitize_settings(AppSettings {
+            battery_policy: " continue ".into(),
+            transition_type: " liquid_glass_morph ".into(),
+            ..AppSettings::default()
+        });
+        assert_eq!(padded_legacy.battery_policy, "continue_playing");
+        assert_eq!(padded_legacy.transition_type, "liquid_glass");
         let unknown = sanitize_settings(AppSettings {
             battery_policy: "bogus".into(),
             ..AppSettings::default()

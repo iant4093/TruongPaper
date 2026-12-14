@@ -353,9 +353,14 @@ where
                             .map(str::to_string),
                     }
                 }),
-                scriptproperties: obj
-                    .get("scriptproperties")
-                    .and_then(|p| serde_json::from_value(p.clone()).ok()),
+                scriptproperties: obj.get("scriptproperties").and_then(|p| {
+                    // Sole-array unwrap only (`[{...}]` authored around
+                    // the map): a sole `"value"` key inside stays a
+                    // literal property name (see the note above).
+                    serde_json::from_value(p.clone())
+                        .ok()
+                        .or_else(|| serde_json::from_value(sole_array_unwrap(p.clone())).ok())
+                }),
                 value: match obj.get("value") {
                     Some(v) => bound_value_or(v, fallback),
                     None => fallback(),
@@ -1348,6 +1353,37 @@ fn sole_root_unwrapped(mut v: serde_json::Value) -> (serde_json::Value, bool) {
     }
 }
 
+/// Whether `serialized` is exactly the all-default result for `T`,
+/// probed by parsing `{}` as `T` and re-serializing (the placeholder
+/// probe [`failure_unwrap_tolerant_entry`] applies via `T::default()`,
+/// for targets with no `Default` bound like the root document types:
+/// a `{}` parse IS their all-default result). Types that cannot parse
+/// `{}` at all have no placeholder result (`false`).
+fn serialized_is_placeholder<T>(serialized: &serde_json::Value) -> bool
+where
+    T: DeserializeOwned + Serialize,
+{
+    serde_json::from_value::<T>(serde_json::json!({}))
+        .ok()
+        .and_then(|default| serde_json::to_value(&default).ok())
+        .is_some_and(|default_json| default_json == *serialized)
+}
+
+/// Repeated sole-element array unwrap (`[{...}]`, `[[{...}]]`): a
+/// whole-field/value authored as a one-element array unwraps to its
+/// sole element. Sole-`value` objects are NOT unwrapped here — callers
+/// use this only where a sole-`"value"`-key map is data, not a wrapper.
+fn sole_array_unwrap(mut v: serde_json::Value) -> serde_json::Value {
+    loop {
+        match v {
+            serde_json::Value::Array(arr) if arr.len() == 1 => {
+                v = arr.into_iter().next().unwrap_or(serde_json::Value::Null);
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Value-first conversion with root sole-array/sole-value unwrapping:
 /// a document authored as `[{…}]` or `{"value": {…}}` (repeatedly)
 /// converts to `T` from its sole inner value instead of failing — or,
@@ -1371,11 +1407,24 @@ where
         let failure_candidate = sole_root_unwrapped(failure_value_member_unwrap(value.clone())).0;
         if failure_candidate != value {
             if let Ok(orig) = serde_json::from_value::<T>(value.clone()) {
-                if let Ok(serialized) = serde_json::to_value(&orig) {
-                    if matches!(serialized, serde_json::Value::Object(ref obj) if obj.contains_key("value"))
-                    {
-                        return Ok(orig);
+                // Gate (same as `failure_unwrap_tolerant_entry`): the
+                // failure-unwrap gets its turn ONLY when the primary
+                // parse failed (handled below) or yielded exactly the
+                // placeholder/default result — a primary parse that
+                // consumed real non-default data (the wrapper's other
+                // keys are `T` fields) is data and is kept verbatim.
+                let placeholder = match serde_json::to_value(&orig) {
+                    Ok(serialized) => {
+                        if matches!(serialized, serde_json::Value::Object(ref obj) if obj.contains_key("value"))
+                        {
+                            return Ok(orig);
+                        }
+                        serialized_is_placeholder::<T>(&serialized)
                     }
+                    Err(_) => false,
+                };
+                if !placeholder {
+                    return Ok(orig);
                 }
                 if let Ok(converted) = serde_json::from_value::<T>(failure_candidate) {
                     return Ok(converted);
@@ -1813,11 +1862,24 @@ where
         let failure_candidate = sole_root_unwrapped(failure_value_member_unwrap(v.clone())).0;
         if failure_candidate != v {
             if let Ok(orig) = serde_json::from_value::<T>(v.clone()) {
-                if let Ok(j) = serde_json::to_value(&orig) {
-                    if matches!(j, serde_json::Value::Object(ref obj) if obj.contains_key("value"))
-                    {
-                        return Ok(orig);
+                // Gate (same as `failure_unwrap_tolerant_entry`): only a
+                // placeholder/default primary parse (serialized exactly
+                // to `T::default()`) lets the failure-unwrap win — a
+                // primary parse with real non-default section data is
+                // kept (the wrapper's other keys are section fields).
+                let default_json = serde_json::to_value(T::default()).ok();
+                let placeholder = match serde_json::to_value(&orig) {
+                    Ok(j) => {
+                        if matches!(j, serde_json::Value::Object(ref obj) if obj.contains_key("value"))
+                        {
+                            return Ok(orig);
+                        }
+                        default_json.is_some() && Some(j) == default_json
                     }
+                    Err(_) => false,
+                };
+                if !placeholder {
+                    return Ok(orig);
                 }
                 if let Ok(converted) = serde_json::from_value::<T>(failure_candidate.clone()) {
                     return Ok(converted);
@@ -2109,7 +2171,12 @@ where
     D: Deserializer<'de>,
 {
     let v = serde_json::Value::deserialize(deserializer)?;
-    Ok(serde_json::from_value(v).ok())
+    // Sole-array fallback (`[{...}]` around the map): the primary parse
+    // above already failed (a map target never parses an array), and a
+    // sole-`"value"`-key map stays data because only arrays unwrap here.
+    Ok(serde_json::from_value(v.clone())
+        .ok()
+        .or_else(|| serde_json::from_value(sole_array_unwrap(v)).ok()))
 }
 
 /// Integer-from-finite-float conversion with an explicit range check: an
@@ -2342,9 +2409,34 @@ where
         // whose entries are not ints as a raw map — a sole-`"value"`
         // data combo with an int value parsed non-empty above and
         // never reaches this, exactly as before.
-        let unwrapped = failure_value_member_unwrap(unwrap_authored_value(v));
-        if let serde_json::Value::Object(obj) = unwrapped {
-            parsed = parse_obj(obj);
+        // Sole-array layers unwrap between the authored/failure steps
+        // (`[{…}]`, `{"value":[{…}],"extra":…}`, `[{"value":{…},…}]`):
+        // each Object candidate is tried as the raw map FIRST (so a
+        // sole-`"value"` data combo inside the array keeps its int),
+        // and only an empty try failure-unwraps further.
+        let mut candidate = failure_value_member_unwrap(unwrap_authored_value(v));
+        loop {
+            match candidate {
+                serde_json::Value::Array(arr) if arr.len() == 1 => {
+                    candidate = arr.into_iter().next().unwrap_or(serde_json::Value::Null);
+                }
+                serde_json::Value::Object(obj) => {
+                    let before = serde_json::Value::Object(obj.clone());
+                    let attempt = parse_obj(obj.clone());
+                    if !attempt.is_empty() {
+                        parsed = attempt;
+                        break;
+                    }
+                    let next = failure_value_member_unwrap(unwrap_authored_value(
+                        serde_json::Value::Object(obj),
+                    ));
+                    if next == before {
+                        break;
+                    }
+                    candidate = next;
+                }
+                _ => break,
+            }
         }
     }
     Ok(parsed)
@@ -3847,6 +3939,72 @@ mod tests {
             mat_pass.constantshadervalues.get("value"),
             Some(&json!("x"))
         );
+    }
+
+    #[test]
+    fn multi_key_failure_unwrap_gated_on_placeholder_and_sole_array_maps() {
+        // Root gate: a primary parse with real non-default data (the
+        // wrapper's other key is a SceneFile field) is kept verbatim —
+        // the `value` member does NOT win.
+        let scene = parse_scene_json(
+            r#"{"value":{"objects":[{"name":"wrapped"}]},"camera":{"center":"9 9 9"}}"#,
+        )
+        .unwrap();
+        assert_eq!(scene.camera.center, "9 9 9");
+        assert!(scene.objects.is_empty(), "non-placeholder primary is data");
+        // Section gate: same at `camera` — real `eye` data keeps the
+        // primary parse (center stays default, `value` ignored).
+        let scene =
+            parse_scene_json(r#"{"camera":{"value":{"center":"5 5 5"},"eye":"8 8 8"}}"#).unwrap();
+        assert_eq!(scene.camera.eye, "8 8 8");
+        assert_eq!(scene.camera.center, "0 0 0");
+
+        // Sole-array whole-map fallback (combos / opt_value_map /
+        // scriptproperties): `[{...}]` around the real map unwraps,
+        // and a sole-`"value"` data entry inside the array survives.
+        #[derive(serde::Deserialize)]
+        struct MapHolder {
+            #[serde(default, deserialize_with = "combos_map")]
+            combos: std::collections::HashMap<String, i32>,
+            #[serde(default, deserialize_with = "opt_value_map")]
+            overrides: Option<std::collections::HashMap<String, serde_json::Value>>,
+        }
+        let holder: MapHolder = serde_json::from_value(json!({
+            "combos": [{"ON": 1}],
+            "overrides": [{"value": {"nested": true}}]
+        }))
+        .unwrap();
+        assert_eq!(holder.combos.get("ON"), Some(&1));
+        assert_eq!(
+            holder.overrides.as_ref().and_then(|m| m.get("value")),
+            Some(&json!({ "nested": true }))
+        );
+        let holder: MapHolder = serde_json::from_value(json!({
+            "combos": [{"value": 3}]
+        }))
+        .unwrap();
+        assert_eq!(holder.combos.get("value"), Some(&3));
+
+        let bound: UserBoundValue<i32> = serde_json::from_value(json!({
+            "script": "s()",
+            "scriptproperties": [{"prop": 1}],
+            "value": 2
+        }))
+        .unwrap();
+        match bound {
+            UserBoundValue::Bound {
+                scriptproperties,
+                value,
+                ..
+            } => {
+                assert_eq!(value, 2);
+                assert_eq!(
+                    scriptproperties.as_ref().and_then(|m| m.get("prop")),
+                    Some(&json!(1))
+                );
+            }
+            UserBoundValue::Plain(_) => panic!("expected binding"),
+        }
     }
 
     #[test]

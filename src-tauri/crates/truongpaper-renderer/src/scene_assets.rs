@@ -705,9 +705,43 @@ impl EffectCondition {
 }
 
 fn condition_number(v: &Value) -> Option<f64> {
-    // Scalar-position failure-unwrap: a multi-key
-    // `{"value": 4, "extra": …}` condition value converts through its
-    // `value` member instead of dropping the condition to absent.
+    // Condition-object VALUE EXTRACTION (the `usable` check and the
+    // scalar extraction in `condition_from_value`): sole-`value`
+    // unwrapping only. The round-49 multi-key failure-unwrap here
+    // regressed named condition objects: `{"op": "ge", "value":
+    // {"op": "lt", "value": 3}}` read the INNER object's `value` (3)
+    // as the outer condition's value (and an in-list of one named
+    // object matched that number) instead of the value being
+    // unusable — the outer condition must fall back to its
+    // `condition` spelling / demote to the never marker, never
+    // extract a nested condition object's member. Multi-key failure
+    // unwrapping is reserved for scalar LEAF positions after shape
+    // validation (`condition_number_leaf`, in-list members).
+    match unwrap_value(v) {
+        Value::Number(n) | Value::BigNumber(n, _) if n.is_finite() => Some(*n),
+        Value::Bool(b) => Some(f64::from(*b)),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
+        _ => None,
+    }
+}
+
+/// [`condition_number`] for scalar LEAF positions whose shape was
+/// already validated by the caller (members of an in-list array): a
+/// multi-key `{"value": 4, "extra": …}` member converts through its
+/// `value` member here, because the array position cannot hold a
+/// condition object — the member is a leaf candidate, not a nested
+/// condition to extract from.
+fn condition_number_leaf(v: &Value) -> Option<f64> {
+    // A member that is itself a condition object (carries `op` or
+    // `name`) is not a leaf candidate even inside an array: extracting
+    // its `value` member would resurrect the round-49 regression for
+    // nested conditions. It contributes no candidate, so an in-list
+    // of only such members demotes to the never marker.
+    if let Value::Object(entries) = unwrap_value(v) {
+        if entries.iter().any(|(k, _)| k == "op" || k == "name") {
+            return None;
+        }
+    }
     match scalar_unwrapped(v) {
         Value::Number(n) | Value::BigNumber(n, _) if n.is_finite() => Some(*n),
         Value::Bool(b) => Some(f64::from(*b)),
@@ -754,7 +788,7 @@ fn condition_from_value(name: &str, v: &Value) -> Option<EffectCondition> {
             let values: Vec<f64> = items
                 .iter()
                 .take(MAX_CONDITION_VALUES)
-                .filter_map(condition_number)
+                .filter_map(condition_number_leaf)
                 .collect();
             if values.is_empty() {
                 // Empty/all-nonnumeric in-list: never matches (an
@@ -791,7 +825,7 @@ fn condition_from_value(name: &str, v: &Value) -> Option<EffectCondition> {
         let values: Vec<f64> = items
             .iter()
             .take(MAX_CONDITION_VALUES)
-            .filter_map(condition_number)
+            .filter_map(condition_number_leaf)
             .collect();
         if values.is_empty() {
             // Empty/all-nonnumeric in-list: never matches (see the
@@ -1004,10 +1038,27 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
                 // as entries and silently dropped the op (eq instead
                 // of ge). The `never` marker and default-eq forms keep
                 // the demotion (wrapper-around-a-list / scalar forms).
-                let legit_value_with_op = tmp.iter().any(|c| {
-                    c.name == "value"
-                        && matches!(c.op.as_str(), "ge" | "gt" | "le" | "lt" | "ne" | "in")
-                });
+                // A NAMED condition object under the `value` key
+                // (`{"value": {"name": "BLUR", "op": "ge", "value": 2}}`)
+                // is not a legit `value` combo: the raw entry parse
+                // names it "value" (spurious) while the unwrapped
+                // candidate parses it under its own name — named
+                // objects take the never-marker demotion path like
+                // the default-eq forms, so the unwrapped parse wins.
+                let value_entry_named = matches!(raw, Value::Object(entries)
+                if entries
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == "value")
+                    .is_some_and(|(_, val)| {
+                        matches!(val, Value::Object(_))
+                            && get_str(val, "name").is_some_and(|n| !n.trim().is_empty())
+                    }));
+                let legit_value_with_op = !value_entry_named
+                    && tmp.iter().any(|c| {
+                        c.name == "value"
+                            && matches!(c.op.as_str(), "ge" | "gt" | "le" | "lt" | "ne" | "in")
+                    });
                 // Binding-key demotion, generalised from the sole-`value`
                 // case: when every raw key is a binding key
                 // (`value`/`user`/`script`/`scriptproperties`) and the
@@ -1607,6 +1658,44 @@ mod tests {
         let v = Value::parse(r#"{"conditions":{"x":1,"x":"abc"}}"#).unwrap();
         let out = parse_conditions(&v);
         assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn round50_condition_number_no_nested_condition_extraction() {
+        // Round-49 regression: condition-object value extraction must
+        // not failure-unwrap a nested condition object — the outer
+        // `value` here is itself a comparison object, so the usable
+        // `condition` spelling wins (ge 4), never the inner value (3).
+        let c = condition_from_value(
+            "x",
+            &Value::parse(r#"{"op":"ge","value":{"op":"lt","value":3},"condition":4}"#).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((c.op.as_str(), c.value), ("ge", 4.0), "{c:?}");
+        // Without a fallback spelling the condition is absent, not
+        // extracted from the nested object.
+        assert!(condition_from_value(
+            "x",
+            &Value::parse(r#"{"op":"ge","value":{"op":"lt","value":3}}"#).unwrap(),
+        )
+        .is_none());
+        // Array members ARE scalar leaves: a multi-key scalar wrapper
+        // member converts through its `value` member.
+        let c = condition_from_value(
+            "x",
+            &Value::parse(r#"{"op":"in","value":[{"value":4,"extra":1},5]}"#).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(c.values, vec![4.0, 5.0], "{c:?}");
+        // A named condition object as the only in-list member yields
+        // no candidates -> the never marker (demotion), not its value.
+        let c = condition_from_value(
+            "x",
+            &Value::parse(r#"{"op":"in","value":[{"name":"y","op":"ge","value":4}]}"#).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(c.op, "never", "{c:?}");
+        assert!(!c.matches(4.0));
     }
 
     #[test]

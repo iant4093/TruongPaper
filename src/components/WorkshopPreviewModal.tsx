@@ -22,8 +22,12 @@ const TRUSTED_PREVIEW_HOSTS = ['steamusercontent.com', 'steamstatic.com', 'akama
  *  bar width all read through this so a NaN/Infinity/>100 progress event
  *  can never render "NaN%", an out-of-range aria value, or an over-wide bar. */
 const clampDownloadPercent = (value: unknown): number => {
-  const n = Number(value);
-  return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : 0;
+  // Guarded Number(): a hostile value (throwing valueOf/toString, a
+  // Symbol) must read as 0, never throw through the render.
+  try {
+    const n = Number(value);
+    return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : 0;
+  } catch { return 0; }
 };
 
 /** Guarded field read: a throwing getter yields the fallback. */
@@ -31,12 +35,23 @@ const safeReadField = <T,>(read: () => T, fallback: T): T => {
   try { return read(); } catch { return fallback; }
 };
 
-/** Plain-record guard for store collections read during render: a null /
- *  non-object / array shape reads as an empty record instead of throwing
+/** Plain-record SNAPSHOT copy for store collections read during render: a
+ *  null / non-object / array shape reads as an empty record, and a live
+ *  map is copied key-by-key (each value read once, guarded) into a plain
+ *  object — spreads/destructures of the result can never invoke live
+ *  getters (a throwing enumerable entry drops only itself) or throw
  *  through an index read. */
 const safeRecordOf = (value: unknown): Record<string, unknown> => {
-  try { return !!value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
-  catch { return {}; }
+  try {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+    let keys: string[];
+    try { keys = Object.keys(value as Record<string, unknown>); } catch { return {}; }
+    const out: Record<string, unknown> = {};
+    for (const key of keys) {
+      try { out[key] = (value as Record<string, unknown>)[key]; } catch { /* drop this entry */ }
+    }
+    return out;
+  } catch { return {}; }
 };
 
 /** Selector-safe guest-availability snapshot (mirrors the guestStatus
@@ -487,6 +502,17 @@ const invalidateAttempts = (): void => {
 
 export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = ({ onExitComplete }) => {
   const preview = useAppStore((s) => s.inspectedWorkshop);
+  // Single guarded workshopId snapshot at the TOP: preview.workshopId is
+  // read exactly once here into a plain string|null, and EVERY derivation,
+  // effect, handler and render below keys off this snapshot — never a raw
+  // re-read of preview.workshopId (a throwing/changing getter can neither
+  // throw render nor pair one line's id with another's).
+  const guardedPreviewId: string | null = (() => {
+    try {
+      const raw: unknown = preview?.workshopId;
+      return typeof raw === 'string' && raw ? raw : null;
+    } catch { return null; }
+  })();
   const authModalOpen = useAppStore((s) => s.authModalOpen);
   const downloadsById = useAppStore((s) => s.downloadsById);
   const wallpapers = useAppStore((s) => s.wallpapers);
@@ -499,9 +525,9 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // (or a throwing entry read) reads as no status, never a selector throw.
   const guestStatus = useAppStore((s) => {
     try {
-      if (!preview) return undefined;
-      const workshopId: unknown = preview.workshopId;
-      if (typeof workshopId !== 'string' || !workshopId) return undefined;
+      // The top snapshot id (never a raw preview.workshopId re-read).
+      const workshopId = guardedPreviewId;
+      if (!workshopId) return undefined;
       const availability: unknown = s.guestAvailability;
       if (!availability || typeof availability !== 'object') return undefined;
       return (availability as Record<string, unknown>)[workshopId] as GuestAvailability | undefined;
@@ -530,15 +556,15 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // Library/Workshop cards (this modal's local registry never saw it)
   // must also show here, and vice versa (requestCancel marks both).
   const sharedCancelling = useCancellingDownloads();
-  const cancelling = preview ? cancellingById.has(preview.workshopId) || sharedCancelling.has(preview.workshopId) : false;
+  const cancelling = guardedPreviewId ? cancellingById.has(guardedPreviewId) || sharedCancelling.has(guardedPreviewId) : false;
   const downloadError = (() => {
     try {
-      const raw: unknown = preview ? downloadErrorsById.get(preview.workshopId) : undefined;
+      const raw: unknown = guardedPreviewId ? downloadErrorsById.get(guardedPreviewId) : undefined;
       return typeof raw === 'string' && raw ? raw : null;
     } catch { return null; }
   })();
   const applyingById = useApplyingById();
-  const applying = preview ? applyingById.has(preview.workshopId) : false;
+  const applying = guardedPreviewId ? applyingById.has(guardedPreviewId) : false;
   const cancelHadFocusRef = useRef(false);
   // Focus records for the starting→downloading transition: the Download
   // button that started the flight, and the downloading-state Cancel button.
@@ -557,13 +583,13 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // Now: the landing effect below consumes this and moves focus there.
   const downloadFinishedAwaitingInstallRef = useRef<string | null>(null);
   const settleRefocusSeqRef = useRef(0);
-  const prevEpisodeIdRef = useRef<string | undefined>(preview?.workshopId);
-  const previewIdRef = useRef<string | undefined>(preview?.workshopId);
+  const prevEpisodeIdRef = useRef<string | undefined>(guardedPreviewId ?? undefined);
+  const previewIdRef = useRef<string | undefined>(guardedPreviewId ?? undefined);
   // Keep the LAST OPEN id until exit-complete unmount: assigning the
   // closed preview's undefined here made the unmount cleanup below skip
   // its stale-status publish (keyed by this ref), losing the guest badge
   // until the next probe.
-  if (preview?.workshopId) previewIdRef.current = preview.workshopId;
+  if (guardedPreviewId) previewIdRef.current = guardedPreviewId;
   // Episode change (preview opened/switched/closed) invalidates every
   // in-flight attempt token from the previous episode; unmount does too.
   // Close/reopen must not reset the starting download (still pre-progress,
@@ -578,7 +604,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     // supply) later external download handoffs in this one.
     downloadFocusOriginRef.current = null;
     downloadFinishedAwaitingInstallRef.current = null;
-    const pid = preview?.workshopId;
+    const pid = guardedPreviewId ?? undefined;
     const prevPid = prevEpisodeIdRef.current;
     prevEpisodeIdRef.current = pid;
     if (prevPid && prevPid !== pid) {
@@ -590,7 +616,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
         setCancellingEntry(prevPid, false);
       }
     }
-  }, [preview?.workshopId]);
+  }, [guardedPreviewId]);
   useEffect(() => () => {
     invalidateAttempts();
     downloadFocusOriginRef.current = null;
@@ -628,8 +654,8 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // apart — the first probe settling must not clear the second probe's
   // refreshing state. Only the current token may apply.
   React.useEffect(() => {
-    if (!preview) return;
-    const workshopId = preview.workshopId;
+    if (!preview || !guardedPreviewId) return;
+    const workshopId = guardedPreviewId;
     const probeToken = nextAttemptToken(workshopId, 'probe');
     latestProbeByWorkshop.set(workshopId, { token: probeToken, settled: false });
     const captured = currentGuestStatus(workshopId);
@@ -740,9 +766,9 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
       const entry = attemptsFor(workshopId);
       if (entry.probe === probeToken) entry.probe += 1;
     };
-  }, [preview?.workshopId]);
+  }, [guardedPreviewId]);
   const displayedGuestStatus = guestStatus
-    ?? (preview ? staleGuestById.get(preview.workshopId) : undefined);
+    ?? (guardedPreviewId ? staleGuestById.get(guardedPreviewId) : undefined);
   // Disabled while probing in all cases: with no cached status the answer is
   // unknown until the first probe settles, so GG must not be offered yet.
   const guestUnavailable = displayedGuestStatus === 'unavailable' || guestRefreshing;
@@ -752,10 +778,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // getter reads as no progress instead of throwing the render. Every
   // later reader (effects, error derivation, JSX) uses these snapshots.
   const safeDownloadsById = safeRecordOf(downloadsById);
-  const guardedPreviewId = (() => {
-    const raw: unknown = safeReadField(() => preview?.workshopId, undefined);
-    return typeof raw === 'string' && raw ? raw : null;
-  })();
+  // (guardedPreviewId is the single top snapshot above — defined once.)
   const progress = (() => {
     if (!guardedPreviewId) return undefined;
     const entry: unknown = safeReadField(() => safeDownloadsById[guardedPreviewId], undefined);
@@ -798,14 +821,14 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     return raw === 'ggnetwork' || raw === 'steam' ? raw : null;
   })();
   const externalAttemptSource: WorkshopDownloadSource =
-    (preview ? startingById.get(preview.workshopId) : undefined)
-    ?? (preview ? lastStartSourceByWorkshop.get(preview.workshopId) : undefined)
-    ?? (preview ? storeDownloadSourceFor(preview.workshopId, storeDownloadSources) : null)
+    (guardedPreviewId ? startingById.get(guardedPreviewId) : undefined)
+    ?? (guardedPreviewId ? lastStartSourceByWorkshop.get(guardedPreviewId) : undefined)
+    ?? (guardedPreviewId ? storeDownloadSourceFor(guardedPreviewId, storeDownloadSources) : null)
     ?? entrySource
     ?? 'steam';
-  const startingForPreview: WorkshopDownloadSource | null = preview
-    ? startingById.get(preview.workshopId)
-      ?? (retryingDownloads.has(preview.workshopId) ? externalAttemptSource : null)
+  const startingForPreview: WorkshopDownloadSource | null = guardedPreviewId
+    ? startingById.get(guardedPreviewId)
+      ?? (retryingDownloads.has(guardedPreviewId) ? externalAttemptSource : null)
       ?? (progressState === 'downloading' ? externalAttemptSource : null)
     : null;
   // A finished, failed or cancelled download ends the "Cancelling…" state:
@@ -813,9 +836,9 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // transitions globally, so a remount seeding a finished state still
   // clears a preserved mark when the transition already happened.
   const requestCancel = (sourceEl?: HTMLElement) => {
-    if (!preview || cancelling || isDownloadCancelling(preview.workshopId)) return;
+    if (!guardedPreviewId || cancelling || isDownloadCancelling(guardedPreviewId)) return;
     const hadFocus = !!sourceEl && document.activeElement === sourceEl;
-    const cancellingFor = preview.workshopId;
+    const cancellingFor = guardedPreviewId;
     const attempt = nextAttemptToken(cancellingFor, 'cancel');
     // A settle from a superseded preview/attempt must not clear the current
     // preview's Cancelling state or toast over it.
@@ -876,10 +899,10 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
       });
   };
   const startDownload = async (source: WorkshopDownloadSource, sourceEl?: HTMLElement) => {
-    if (!preview || startingSnapshot.has(preview.workshopId) || isDownloadRetrying(preview.workshopId)) return;
+    if (!guardedPreviewId || startingSnapshot.has(guardedPreviewId) || isDownloadRetrying(guardedPreviewId)) return;
     const hadFocus = !!sourceEl && document.activeElement === sourceEl;
     downloadHadFocusRef.current = hadFocus;
-    const startedFor = preview.workshopId;
+    const startedFor = guardedPreviewId;
     const startToken = nextAttemptToken(startedFor, 'start');
     downloadFocusOriginRef.current = { workshopId: startedFor, token: startToken, el: sourceEl ?? null, source };
     // Token-checked like apply/cancel: a superseded start must not open the
@@ -914,7 +937,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
       // record it as an EXTERNAL attempt source (see
       // externalStartSourceByWorkshop above).
       modalOwnedStartId = startedFor;
-      await download(preview.workshopId, source); succeeded = true;
+      await download(startedFor, source); succeeded = true;
     }
     catch (err) {
       if (safeIsCancelMessage(err)) return; // the user stopped it
@@ -1026,7 +1049,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     // refocuses its Steam button (not the GGNetwork primary) whichever of
     // the start-settle / progress-transition refocuses lands last, and a
     // superseded attempt's handoff never fires at all.
-    const previewWorkshopId = preview?.workshopId;
+    const previewWorkshopId = guardedPreviewId ?? undefined;
     const origin = downloadFocusOriginRef.current;
     const originForPreview = origin && previewWorkshopId && origin.workshopId === previewWorkshopId ? origin : null;
     const originStillCurrent = (): boolean => !!originForPreview
@@ -1134,7 +1157,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // effect above to rerun. Land on Apply Now instead.
   useEffect(() => {
     if (!installed || !preview) return;
-    if (downloadFinishedAwaitingInstallRef.current !== preview.workshopId) return;
+    if (downloadFinishedAwaitingInstallRef.current !== guardedPreviewId) return;
     downloadFinishedAwaitingInstallRef.current = null;
     if (document.activeElement !== document.body) return;
     const dialog = dialogRef.current;
@@ -1143,7 +1166,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
       .find((b) => b.textContent?.includes('Apply Now'))
       ?? dialog.querySelector<HTMLElement>('.button-primary:not(:disabled)');
     applyBtn?.focus();
-  }, [installed, preview?.workshopId]);
+  }, [installed, guardedPreviewId]);
 
   const previewPercent = progress ? clampDownloadPercent(safeReadField(() => progress.progressPercent, undefined)) : 0;
   // Preview field snapshots (each read ONCE, safely): a non-string

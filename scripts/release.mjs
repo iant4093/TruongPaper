@@ -90,14 +90,13 @@ function removeAllFlagOccurrences(flag) {
   }
 }
 
-const notes = peekValueFlag('--notes') ?? '';
-removeAllFlagOccurrences('--notes');
-
 // `--help`/`-h`/`-V`/`--version` (including clustered shorts, before
 // the `--` terminator, so a runner
 // arg's help flag stays forwarded to Cargo) pass straight through to
-// the Tauri CLI and exit with its status — BEFORE any config/target
-// validation, the signing-key check, or the DepotDownloader bundle
+// the Tauri CLI and exit with its status — BEFORE any `--notes`
+// validation (a valueless `--notes` next to `--help` must not fail
+// here; the flag is still stripped below), config/target validation,
+// the signing-key check, or the DepotDownloader bundle
 // step below, none of which a help/version print needs (and all of
 // which would otherwise run, then fail the missing-archive check
 // after the CLI already answered). The forwarded args are the same
@@ -121,12 +120,16 @@ removeAllFlagOccurrences('--notes');
   };
   const passthrough = args.slice(0, end).some((a) => isHelpOrVersion(a));
   if (passthrough) {
+    removeAllFlagOccurrences('--notes');
     const tauriCli = join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
     const helpBuild = spawnSync(process.execPath, [tauriCli, 'build', ...args], { cwd: root, stdio: 'inherit' });
     if (helpBuild.error) fail(`Failed to run the Tauri CLI: ${helpBuild.error.message}`);
     process.exit(helpBuild.status ?? 1);
   }
 }
+const notes = peekValueFlag('--notes') ?? '';
+removeAllFlagOccurrences('--notes');
+
 /**
  * The target triple as typed, in ANY form the Tauri CLI accepts: `--target v`,
  * `--target=v`, `-t v`, `-tv`, `-t=v`, and boolean-short clusters carrying `-t`
@@ -299,7 +302,17 @@ function mergeConfigPatches(target, source) {
 function tomlQuoteStep(quote, text, i) {
   const ch = text[i];
   if (quote === '"""' || quote === "'''") {
-    if (text.startsWith(quote, i)) return ['', 3];
+    if (ch === quote[0]) {
+      // A run at the end of a multiline string: 3 quotes close it, but
+      // 4-5 trailing quotes are 1-2 CONTENT quotes plus the closing
+      // triple (`'''x''''` ends with a literal `'`). Consume the whole
+      // 4/5 run as the close — leaving the extra quote(s) outside would
+      // re-open a phantom string and swallow the rest of the line. A
+      // run of 6+ closes at the first triple (the rest re-opens).
+      let run = 0;
+      while (text[i + run] === ch) run += 1;
+      if (run >= 3) return ['', run >= 6 ? 3 : run];
+    }
     if (quote === '"""' && ch === '\\' && i + 1 < text.length) return [quote, 2];
     return [quote, 1];
   }
@@ -431,13 +444,24 @@ function parseTomlScalarOrComposite(text) {
   }
   // Prefixed integers (0x/0o/0b): strip ALL underscores in the digit part
   // (stripping only the first truncated 0xff_ff_ff… at the second `_`).
-  const prefixedInt = /^([+-]?)(0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+)$/.exec(value);
+  // Underscores must sit BETWEEN digits (TOML rule): a leading, trailing
+  // or doubled underscore (`0x_`, `0x1__2`, `0x1_`) is an invalid number,
+  // never a silent NaN/`parseInt` truncation — the digit-part pattern
+  // `d(_?d)*` enforces exactly that.
+  const prefixedInt = /^([+-]?)(0x[0-9a-fA-F](?:_?[0-9a-fA-F])*|0o[0-7](?:_?[0-7])*|0b[01](?:_?[01])*)$/.exec(value);
   if (prefixedInt) {
     const radix = prefixedInt[2][1] === 'x' ? 16 : prefixedInt[2][1] === 'o' ? 8 : 2;
     const magnitude = Number.parseInt(prefixedInt[2].slice(2).replaceAll('_', ''), radix);
     return prefixedInt[1] === '-' ? -magnitude : magnitude;
   }
-  if (/^[+-]?[\d_]+(?:\.[\d_]+)?(?:[eE][+-]?[\d_]+)?$/.test(value)) return Number(value.replaceAll('_', ''));
+  if (/^[+-]?\d(?:_?\d)*(?:\.\d(?:_?\d)*)?(?:[eE][+-]?\d(?:_?\d)*)?$/.test(value)) return Number(value.replaceAll('_', ''));
+  // Numeric-looking but invalid (bad underscore placement: `_`, `1__2`,
+  // `1_`, `1_.5`, `0x_`, `0o8`, …): reject outright instead of falling
+  // through to the bare-token literal below, which would silently keep
+  // the misspelling as a string/config value.
+  if (/^[+-]?(?:0[xob][\dA-Za-z_]*|[\d_][\d_]*(?:\.[\d_]*)?(?:[eE][+-]?[\d_]*)?)$/.test(value)) {
+    throw new Error(`unsupported TOML number ${value} (invalid digit/underscore placement, minimal TOML subset)`);
+  }
   // Bare tokens (datetimes and other TOML scalars a config may carry):
   // keep the literal text rather than guessing a conversion — but only a
   // single bare token: whitespace inside the value is trailing junk
@@ -454,7 +478,14 @@ function parseTomlScalarOrComposite(text) {
 }
 /** @param {string} dottedKey @returns {string[]} */
 function tomlKeySegments(dottedKey) {
-  return splitTopLevel(dottedKey, '.').map((k) => k.trim().replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1')).filter((k) => k.length > 0);
+  const segments = splitTopLevel(dottedKey, '.').map((k) => k.trim().replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1'));
+  // An empty segment (`a..b`, `.a`, `a.`, `a. .b`, a quoted `""`) is an
+  // invalid TOML key — filtering it out silently rewrites the key the
+  // config actually carries. Reject instead.
+  if (segments.some((k) => k.length === 0)) {
+    throw new Error(`unsupported TOML key "${dottedKey}" (empty TOML key segment, minimal TOML subset)`);
+  }
+  return segments;
 }
 /** @param {Record<string, unknown>} target @param {string} dottedKey @param {unknown} value */
 function assignTomlKeys(target, dottedKey, value) {
@@ -572,7 +603,14 @@ function stripTomlComment(line, state) {
   for (let i = 0; i < line.length; i += 1) {
     const ch = line[i];
     if (triple) {
-      if (line.startsWith(triple, i)) { triple = ''; i += 2; }
+      if (line.startsWith(triple, i)) {
+        // Consume a 4-5 quote trailing run whole (content quotes plus
+        // the closing triple), mirroring `tomlQuoteStep`.
+        let run = 0;
+        while (line[i + run] === triple[0]) run += 1;
+        triple = '';
+        i += (run >= 6 ? 3 : run) - 1;
+      }
       continue;
     }
     if (quote) {
@@ -1258,27 +1296,88 @@ mergeConfig(effectiveConf, combinedConfigPatch);
  *  uses when the effective config carries no version (absent, or deleted by
  *  an RFC 7396 `null` patch). */
 function cargoPackageVersion() {
+  /** Line-start offsets in `text` that sit OUTSIDE any TOML string or
+   *  comment, scanned with the shared `tomlQuoteStep` state: a `[table]`
+   *  header or a `version =` line inside a multiline string value (or
+   *  after a `#` comment opener with quotes in it) is string/comment
+   *  content, never a header/key — a regex over the raw text cannot
+   *  tell the difference and mis-slices the section at the first `[`
+   *  line inside a description string.
+   *  @param {string} text @returns {number[]} */
+  const outsideLineStarts = (text) => {
+    const starts = [0];
+    let quote = '';
+    let i = 0;
+    while (i < text.length) {
+      const ch = text[i];
+      if (quote) {
+        const [nextQuote, advance] = tomlQuoteStep(quote, text, i);
+        quote = nextQuote;
+        i += advance;
+        continue;
+      }
+      if (ch === '#') {
+        while (i < text.length && text[i] !== '\n') i += 1;
+        continue;
+      }
+      if (ch === '\n') {
+        starts.push(i + 1);
+        i += 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        const [nextQuote, advance] = tomlQuoteStep(quote, text, i);
+        quote = nextQuote;
+        i += advance;
+        continue;
+      }
+      i += 1;
+    }
+    return starts;
+  };
+  /** The single physical line starting at `start` in `text` (no `\n`). */
+  const lineAt = (/** @type {string} */ text, /** @type {number} */ start) => {
+    const nl = text.indexOf('\n', start);
+    return text.slice(start, nl < 0 ? text.length : nl).replace(/\r$/, '');
+  };
   /** The body of `[header]` (whitespace inside the brackets allowed, as
-   *  TOML permits `[ package ]`), up to the next table header.
+   *  TOML permits `[ package ]`), up to the next table header — both
+   *  located only at outside-string line starts (see above).
    *  @param {string} text @param {string} header @returns {string | undefined} */
   const sectionBody = (text, header) => {
     // Leading whitespace before `[` is legal TOML: the header anchor
     // must not demand column 0 (and a following header may likewise be
     // indented).
-    const head = new RegExp(`^[ \\t]*\\[\\s*${header}\\s*\\][^\\S\\n]*(?:#[^\\n]*)?$`, 'm').exec(text);
-    if (!head) return undefined;
-    const rest = text.slice(head.index + head[0].length);
-    const nextHead = /^[ \t]*\[/m.exec(rest);
-    return nextHead ? rest.slice(0, nextHead.index) : rest;
+    const headRe = new RegExp(`^[ \\t]*\\[\\s*${header}\\s*\\][^\\S\\n]*(?:#[^\\n]*)?$`);
+    const starts = outsideLineStarts(text);
+    for (let s = 0; s < starts.length; s += 1) {
+      const start = starts[s];
+      if (start >= text.length || !headRe.test(lineAt(text, start))) continue;
+      const nl = text.indexOf('\n', start);
+      const bodyStart = nl < 0 ? text.length : nl + 1;
+      for (let t = s + 1; t < starts.length; t += 1) {
+        const nextStart = starts[t];
+        if (nextStart >= text.length) break;
+        if (/^[ \t]*\[/.test(lineAt(text, nextStart))) return text.slice(bodyStart, nextStart);
+      }
+      return text.slice(bodyStart);
+    }
+    return undefined;
   };
   /** A `version = "…"` / `version = '…'` (basic or literal TOML string)
-   *  at line start within a section body.
+   *  at an outside-string line start within a section body.
    *  @param {string | undefined} body @returns {string | undefined} */
   const versionIn = (body) => {
     if (body === undefined) return undefined;
     // Leading whitespace before the key is legal TOML and common in
     // indented tables: do not anchor `version` at column 0.
-    return /^[ \t]*version\s*=\s*(?:"([^"]+)"|'([^']+)')/m.exec(body)?.slice(1).find((v) => v !== undefined);
+    const versionRe = /^[ \t]*version\s*=\s*(?:"([^"]+)"|'([^']+)')/;
+    for (const start of outsideLineStarts(body)) {
+      if (start >= body.length) continue;
+      const m = versionRe.exec(lineAt(body, start));
+      if (m) return m[1] !== undefined ? m[1] : m[2];
+    }
+    return undefined;
   };
   try {
     const cargo = readFileSync(join(root, 'src-tauri', 'Cargo.toml'), 'utf8');

@@ -70,8 +70,10 @@ const FILTERS = [
  *  `tags` (a number/object throws on spread; a string would spread into
  *  per-character haystack entries) and non-string entries must never reach
  *  the search haystack. Shared by the filter below as one sanitizer. */
-export const sanitizedProjectTags = (tags: unknown): string[] =>
-  Array.isArray(tags) ? tags.filter((tag): tag is string => typeof tag === 'string') : [];
+export const sanitizedProjectTags = (tags: unknown): string[] => {
+  try { return Array.isArray(tags) ? tags.filter((tag): tag is string => typeof tag === 'string') : []; }
+  catch { return []; }
+};
 
 /** Canonical wallpaper-type key mirroring AllWallpapersView's
  *  `canonicalWallpaperType`: Rust-trimmed and case-folded. Stored types
@@ -102,49 +104,94 @@ export function filterWorkshopItems(
   filter: WorkshopFilter,
   query: string
 ): WallpaperItem[] {
-  const q = query.trim().toLowerCase();
-  return items.filter((w) => {
-    if (canonicalWorkshopWallpaperType(w.type) === 'photo') return false;
-    // Local imports (wallpaperId `local:<hash>`, no workshopId) are not
-    // Workshop installations: they must not enter the Installed set at
-    // all, or they inflate its count/filter and strand the empty state.
-    if (!w.workshopId) return false;
-    switch (filter) {
-      case 'scene':
-      case 'video':
-      case 'web':
-      case 'application':
-        if (canonicalWorkshopWallpaperType(w.type) !== filter) return false;
-        break;
-      case 'audio':
-        if (!w.audioReactive) return false;
-        break;
-      case 'local_steam':
-        if (!isLocalSteamItem(w)) return false;
-        break;
-      case 'downloaded':
-        if (isLocalSteamItem(w)) return false;
-        break;
-      default:
-        break;
-    }
-    if (!q) return true;
-    const haystack = [
-      w.title,
-      w.workshopId ?? '',
-      w.wallpaperId,
-      ...sanitizedProjectTags(w.projectJson?.tags),
-      w.projectJson?.description ?? '',
-    ]
-      .join(' ')
-      .toLowerCase();
-    return haystack.includes(q);
-  });
+  // Guarded inputs: a non-string query (no `.trim`), a non-array items
+  // list, and null/foreign entries (throwing field getters) degrade per
+  // entry instead of throwing the Installed render.
+  const q = (() => {
+    try { return typeof query === 'string' ? query.trim().toLowerCase() : ''; } catch { return ''; }
+  })();
+  const list: unknown[] = (() => {
+    try { return Array.isArray(items) ? items : []; } catch { return []; }
+  })();
+  return list.filter((raw) => {
+    try {
+      if (!raw || typeof raw !== 'object') return false;
+      const w = raw as Record<string, unknown>;
+      // Per-entry field SNAPSHOT: each field is read ONCE here, so a
+      // changing/throwing getter can neither throw a later read nor pair
+      // one read's type with another's (the photo exclusion, the segment
+      // test and the haystack all judge this one snapshot). `type` in
+      // particular is read exactly once per entry.
+      const readField = (field: string): unknown => {
+        try { return w[field]; } catch { return undefined; }
+      };
+      const type = readField('type');
+      const canonicalType = canonicalWorkshopWallpaperType(type);
+      if (canonicalType === 'photo') return false;
+      // Local imports (wallpaperId `local:<hash>`, no workshopId) are not
+      // Workshop installations: they must not enter the Installed set at
+      // all, or they inflate its count/filter and strand the empty state.
+      const workshopId = readField('workshopId');
+      if (!workshopId) return false;
+      switch (filter) {
+        case 'scene':
+        case 'video':
+        case 'web':
+        case 'application':
+          if (canonicalType !== filter) return false;
+          break;
+        case 'audio':
+          if (!readField('audioReactive')) return false;
+          break;
+        case 'local_steam':
+        case 'downloaded': {
+          const installDir: unknown = readField('installDir');
+          const localSteam = typeof installDir === 'string'
+            ? /(?:^|[\\/])steamapps[\\/]workshop[\\/]content[\\/]431960(?=$|[\\/])/i.test(installDir)
+            : false;
+          if (filter === 'local_steam' && !localSteam) return false;
+          if (filter === 'downloaded' && localSteam) return false;
+          break;
+        }
+        default:
+          break;
+      }
+      if (!q) return true;
+      const projectJson: unknown = readField('projectJson');
+      const project = projectJson && typeof projectJson === 'object' && !Array.isArray(projectJson)
+        ? projectJson as Record<string, unknown>
+        : null;
+      let tags: unknown;
+      let description: unknown;
+      try { tags = project?.tags; } catch { tags = undefined; }
+      try { description = project?.description; } catch { description = undefined; }
+      const title: unknown = readField('title');
+      const wallpaperId: unknown = readField('wallpaperId');
+      const haystack = [
+        typeof title === 'string' ? title : '',
+        typeof workshopId === 'string' ? workshopId : '',
+        typeof wallpaperId === 'string' ? wallpaperId : '',
+        ...sanitizedProjectTags(tags),
+        typeof description === 'string' ? description : '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(q);
+    } catch { return false; }
+  }) as WallpaperItem[];
 }
 
 /** The only Steam account hint on this page; the full controls live in Settings. */
 export const SteamStatusLine: React.FC = () => {
-  const steamAccount = useAppStore((s) => s.steamAccount);
+  // String guard: a non-string account (object/number from a foreign
+  // store shape) must never render as a React child — it reads as signed
+  // out. The selector itself is guarded so a throwing getter degrades too.
+  const steamAccount = useAppStore((s) => {
+    try {
+      const value: unknown = s.steamAccount;
+      return typeof value === 'string' && value ? value : null;
+    } catch { return null; }
+  });
   const openSteamAuthModal = useAppStore((s) => s.openSteamAuthModal);
   return (
     <div className="steam-status" role="status">
@@ -644,7 +691,49 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       else safeQuerySelector<HTMLInputElement>('[aria-label="Search Workshop library"]')?.focus();
     }
   }, [downloadsById]);
-  const active = Object.values(downloadsById ?? {}).filter((d) => !!d && d.state !== 'completed');
+  // Live download cards: ONLY downloading/error are live — a cancelled (or
+  // unknown-state) entry is terminal and must not render a live Cancel/
+  // Retry card. Plain per-entry snapshots (id/title/state/error/percent
+  // each read once, strings type-guarded): a null/foreign entry, a throwing
+  // getter, a non-string title/error (a throwing React child), or a
+  // duplicate workshopId degrades/skips per entry instead of throwing the
+  // render or showing "[object Object]".
+  const active: Array<{ workshopId: string; title: string; state: 'downloading' | 'error'; error: string; progressPercent: number }> = (() => {
+    const out: Array<{ workshopId: string; title: string; state: 'downloading' | 'error'; error: string; progressPercent: number }> = [];
+    const seen = new Set<string>();
+    let values: unknown[] = [];
+    try {
+      const map: unknown = downloadsById;
+      if (map && typeof map === 'object') {
+        try { values = Object.values(map as Record<string, unknown>); } catch { values = []; }
+      }
+    } catch { values = []; }
+    for (const raw of values) {
+      try {
+        if (!raw || typeof raw !== 'object') continue;
+        const entry = raw as Record<string, unknown>;
+        const readField = (field: string): unknown => {
+          try { return entry[field]; } catch { return undefined; }
+        };
+        const state: unknown = readField('state');
+        if (state !== 'downloading' && state !== 'error') continue;
+        const workshopId: unknown = readField('workshopId');
+        if (typeof workshopId !== 'string' || !workshopId || seen.has(workshopId)) continue;
+        seen.add(workshopId);
+        const title: unknown = readField('title');
+        const error: unknown = readField('error');
+        const pct: unknown = readField('progressPercent');
+        out.push({
+          workshopId,
+          title: typeof title === 'string' ? title : '',
+          state,
+          error: typeof error === 'string' ? error : '',
+          progressPercent: typeof pct === 'number' && Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0,
+        });
+      } catch { /* skip this entry */ }
+    }
+    return out;
+  })();
   // Had-focus at activation, ground-truthed like the Library's dismiss
   // twin: the global downloadHadFocusRef alone is cleared by the away
   // tracker on a wheel/scroll even while the button stays focused, so a
@@ -931,7 +1020,9 @@ const syncingListeners = new Set<() => void>();
 const setSharedSyncing = (value: boolean): void => {
   if (sharedSyncing === value) return;
   sharedSyncing = value;
-  syncingListeners.forEach((listener) => listener());
+  // Per-listener guarded: one throwing subscriber must not break the
+  // others (or escape into runSync's claim, stranding its flight).
+  syncingListeners.forEach((listener) => { try { listener(); } catch { /* guarded */ } });
 };
 const subscribeSharedSyncing = (listener: () => void): (() => void) => {
   syncingListeners.add(listener);
@@ -954,7 +1045,7 @@ const loadRetryingListeners = new Set<() => void>();
 const setSharedLoadRetrying = (value: boolean): void => {
   if (sharedLoadRetrying === value) return;
   sharedLoadRetrying = value;
-  loadRetryingListeners.forEach((listener) => listener());
+  loadRetryingListeners.forEach((listener) => { try { listener(); } catch { /* guarded */ } });
 };
 const subscribeSharedLoadRetrying = (listener: () => void): (() => void) => {
   loadRetryingListeners.add(listener);
@@ -994,11 +1085,95 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   const inactiveSlashRef = useRef<HTMLInputElement>(null);
   useSlashToFocus(active ? searchRef : inactiveSlashRef);
 
-  const items = useMemo(() => filterWorkshopItems(wallpapers, filter, query), [wallpapers, filter, query]);
-  const workshopCount = useMemo(() => wallpapers.filter((w) => canonicalWorkshopWallpaperType(w.type) !== 'photo' && !!w.workshopId).length, [wallpapers]);
-  const activeMonitor = monitors.find((m) => m.monitorId === selectedMonitorId) ?? monitors[0];
-  const activeMonitorId = activeMonitor?.monitorId ?? null;
-  const activeSource = activeMonitor?.activeSource;
+  // Guarded installed-render snapshots: a non-array wallpapers/monitors
+  // list (or a hostile iterator) degrades to empty instead of throwing
+  // `.filter`/`.find` in render; per-entry fields are read once below.
+  const safeWallpapers: WallpaperItem[] = (() => {
+    try { return Array.isArray(wallpapers) ? wallpapers : []; } catch { return []; }
+  })();
+  const items = useMemo(() => filterWorkshopItems(safeWallpapers, filter, query), [safeWallpapers, filter, query]);
+  const workshopCount = useMemo(() => safeWallpapers.filter((w) => {
+    try {
+      if (!w || typeof w !== 'object') return false;
+      const type: unknown = (w as { type?: unknown }).type;
+      const workshopId: unknown = (w as { workshopId?: unknown }).workshopId;
+      return canonicalWorkshopWallpaperType(type) !== 'photo' && !!workshopId;
+    } catch { return false; }
+  }).length, [safeWallpapers]);
+  const safeMonitors: unknown[] = (() => {
+    try { return Array.isArray(monitors) ? monitors : []; } catch { return []; }
+  })();
+  // Active-monitor snapshot: monitorId/activeSource read ONCE (plain
+  // fields), so a throwing/changing getter can neither throw the render
+  // nor make the canApply/active derivations disagree.
+  const activeMonitorSnapshot = ((): { monitorId: string | null; activeSource: { kind: string; wallpaperId?: string; playlistId?: string } | undefined } => {
+    let found: unknown;
+    for (const m of safeMonitors) {
+      try {
+        if (!m || typeof m !== 'object') continue;
+        const mid: unknown = (m as { monitorId?: unknown }).monitorId;
+        if (mid === selectedMonitorId) { found = m; break; }
+        if (found === undefined) found = m;
+      } catch { /* skip this entry */ }
+    }
+    if (!found || typeof found !== 'object') return { monitorId: null, activeSource: undefined };
+    let monitorId: string | null = null;
+    try {
+      const raw: unknown = (found as { monitorId?: unknown }).monitorId;
+      monitorId = typeof raw === 'string' && raw ? raw : null;
+    } catch { monitorId = null; }
+    let activeSource: { kind: string; wallpaperId?: string; playlistId?: string } | undefined;
+    try {
+      const src: unknown = (found as { activeSource?: unknown }).activeSource;
+      if (src && typeof src === 'object' && !Array.isArray(src)) {
+        const kind: unknown = (src as { kind?: unknown }).kind;
+        if (typeof kind === 'string' && kind) {
+          const wid: unknown = (src as { wallpaperId?: unknown }).wallpaperId;
+          const pid: unknown = (src as { playlistId?: unknown }).playlistId;
+          activeSource = {
+            kind,
+            ...(typeof wid === 'string' ? { wallpaperId: wid } : {}),
+            ...(typeof pid === 'string' ? { playlistId: pid } : {}),
+          };
+        }
+      }
+    } catch { activeSource = undefined; }
+    return { monitorId, activeSource };
+  })();
+  const activeMonitorId = activeMonitorSnapshot.monitorId;
+  const activeSource = activeMonitorSnapshot.activeSource;
+  // Plain per-item render snapshots: fields read ONCE into plain values,
+  // entries without a usable string wallpaperId skipped (they cannot key
+  // or render a card) — a hostile item can neither throw the grid render
+  // nor feed a non-string child into WallpaperCard.
+  const renderItems = useMemo(() => items.flatMap((w) => {
+    try {
+      if (!w || typeof w !== 'object') return [];
+      const entry = w as unknown as Record<string, unknown>;
+      const readField = (field: string): unknown => {
+        try { return entry[field]; } catch { return undefined; }
+      };
+      const wallpaperId: unknown = readField('wallpaperId');
+      if (typeof wallpaperId !== 'string' || !wallpaperId) return [];
+      const title: unknown = readField('title');
+      const workshopId: unknown = readField('workshopId');
+      const previewPath: unknown = readField('previewPath');
+      const bytes: unknown = readField('bytes');
+      const installDir: unknown = readField('installDir');
+      return [{
+        wallpaperId,
+        workshopId: typeof workshopId === 'string' ? workshopId : undefined,
+        title: typeof title === 'string' ? title : '',
+        type: readField('type'),
+        previewPath: typeof previewPath === 'string' ? previewPath : undefined,
+        bytes: typeof bytes === 'number' && Number.isFinite(bytes) ? bytes : 0,
+        installDir: typeof installDir === 'string' ? installDir : '',
+        windowsOnly: readField('windowsOnly') === true,
+        audioReactive: readField('audioReactive') === true,
+        isFavorite: readField('isFavorite') === true,
+      } as unknown as WallpaperItem];
+    } catch { return []; }
+  }), [items]);
 
   const syncBtnRef = useRef<HTMLButtonElement>(null);
   const syncHadFocusRef = useRef(false);
@@ -1031,10 +1206,19 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     // the disabled render lands, or from a remount while a flight from
     // the previous mount is still running, must not fire a duplicate.
     if (loadRetrying || sharedLoadRetryInFlight) return;
+    // Guarded initiation reads BEFORE the in-flight claim: a throwing
+    // `currentTarget`/`activeElement` read must not strand
+    // sharedLoadRetryInFlight=true with no flight following it (every
+    // Retry would stay disabled forever). The button/had-focus snapshot
+    // is taken first, guarded per read; only then is the flight claimed.
+    const retryButton: HTMLButtonElement | null = (() => {
+      try { return event.currentTarget ?? null; } catch { return null; }
+    })();
+    let hadFocusAtInitiation = false;
+    try { hadFocusAtInitiation = document.activeElement === retryButton; } catch { hadFocusAtInitiation = false; }
+    try { hadFocusAtInitiation = hadFocusAtInitiation || !!loadRetryHadFocusRef.current; } catch { /* keep the activeElement verdict */ }
     sharedLoadRetryInFlight = true;
     const flight = ++sharedLoadRetrySeq;
-    const retryButton = event.currentTarget;
-    const hadFocusAtInitiation = document.activeElement === event.currentTarget || loadRetryHadFocusRef.current;
     loadRetryHadFocusRef.current = hadFocusAtInitiation;
     loadRetryInitiationHadFocusRef.current = hadFocusAtInitiation;
     setLoadRetrying(true);
@@ -1047,7 +1231,17 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
         if (sharedLoadRetrySeq !== flight) return;
         sharedLoadRetryInFlight = false;
         setLoadRetrying(false);
-        if (!rejected) return;
+        // Resolved-but-blocked: refreshAll RESOLVED yet the load still
+        // failed (live loadFailed stands — a dropped/failed refresh that
+        // resolves without landing) leaves the Retry block mounted and
+        // re-enabled with focus stranded on <body>. Treat it exactly like
+        // the rejected path below (refocus + clear the records); only a
+        // landed success (loadFailed cleared, block unmounted) leaves the
+        // records for the successor effects above.
+        const stillFailed = (() => {
+          try { return useAppStore.getState().loadFailed === true; } catch { return false; }
+        })();
+        if (!rejected && !stillFailed) return;
         // Disabled-now focus recovery on rejection: disabling the focused
         // Retry dropped its focus to <body>. Success unmounts the block
         // (the effects above reclaim to search), but a REJECTED retry
@@ -1067,7 +1261,10 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
           loadRetryHadFocusRef.current = false;
           if (!stillOwed) return;
           if (document.activeElement !== document.body) return;
-          if (retryButton.isConnected && !retryButton.disabled) retryButton.focus();
+          const retryAlive = (() => {
+            try { return !!retryButton?.isConnected && !retryButton.disabled; } catch { return false; }
+          })();
+          if (retryAlive) retryButton?.focus();
           else (searchRef.current ?? safeQuerySelector<HTMLInputElement>('[aria-label="Search Workshop library"]'))?.focus();
         });
       });
@@ -1328,7 +1525,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
           <button type="button" className="button" disabled={loadRetrying} aria-busy={loadRetrying} onPointerDown={() => { loadRetryHadFocusRef.current = true; }} onClick={onLoadRetry}>Retry</button>
         </div>
       )}
-      <VirtualGrid items={items} getKey={(w) => w.wallpaperId} label="Installed Workshop wallpapers"
+      <VirtualGrid items={renderItems} getKey={(w) => w.wallpaperId} label="Installed Workshop wallpapers"
         renderItem={(w, cell) => (
           <WallpaperCard id={w.wallpaperId} title={w.title} preview={wallpaperPreviewSrc(w)}
             kind={workshopWallpaperTypeLabel(w.type)} badge={w.windowsOnly ? 'Windows only' : isLocalSteamItem(w) ? 'Steam app' : undefined}

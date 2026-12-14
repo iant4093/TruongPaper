@@ -7,6 +7,11 @@ import { photoAlbumTitle, safeAlbumUrl } from '../src/lib/format';
 import { CancelledError, toast, useFeedback } from '../src/store/feedback';
 
 describe('photo album helpers', () => {
+  it("round-50 #96: EMPTY-STRING title falls back to the readable slug (an own '' title is no title, exactly like an absent one)", () => {
+    const photo = { albumSlug: 'day-6-dresden' };
+    expect(photoAlbumTitle(photo, { 'day-6-dresden': '' })).toBe('day 6 dresden');
+  });
+
   it('prefers the real album title', () => {
     const photo = { albumSlug: 'day-6-dresden' };
     expect(photoAlbumTitle(photo, { 'day-6-dresden': 'Day 6 - Dresden' })).toBe('Day 6 - Dresden');
@@ -154,13 +159,15 @@ describe('photo album helpers', () => {
     expect(shellOpen.test(emptyFallback), `empty fallback -> ${emptyFallback}`).toBe(true);
     const emptyAsIs = safeAlbumUrl({ albumSlug: '', albumUrl: 'https://iantruongphotography.com/album/' });
     expect(shellOpen.test(emptyAsIs), `empty as-is -> ${emptyAsIs}`).toBe(true);
-    // Dot-segment slugs: '.'/'..' must be emitted ENCODED (%2E form), not
-    // verbatim — a bare `/album/.` or `/album/..` final segment is resolved
-    // away by URL normalization when opened (to `/album/` resp. `/`), i.e.
-    // it opens the WRONG album. The %-escaped dots also satisfy the conf
-    // charset. (encodeURIComponent alone leaves '.' unescaped, so the
-    // encoder special-cases pure dot slugs.)
-    for (const [albumSlug, encoded] of [['.', '%2E'], ['..', '%2E%2E']] as const) {
+    // Dot-segment slugs: '.'/'..' must be emitted DOUBLE-encoded (%252E
+    // form, round-50 prod), not verbatim and not single-encoded — a bare
+    // `/album/.` or `/album/..` final segment is resolved away by URL
+    // normalization when opened (to `/album/` resp. `/`), and a single
+    // `%2E` segment is itself a dot segment after one decode. The
+    // %-escaped dots also satisfy the conf charset. (encodeURIComponent
+    // alone leaves '.' unescaped, so the encoder special-cases pure dot
+    // slugs.)
+    for (const [albumSlug, encoded] of [['.', '%252E'], ['..', '%252E%252E']] as const) {
       const url = safeAlbumUrl({ albumSlug, albumUrl: 'not a url' });
       expect(url, albumSlug).toBe(`https://iantruongphotography.com/album/${encoded}`);
       expect(shellOpen.test(url), `${albumSlug} -> ${url}`).toBe(true);

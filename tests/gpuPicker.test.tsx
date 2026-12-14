@@ -2306,4 +2306,17 @@ describe('GpuPicker', () => {
     ]);
     view.unmount();
   });
+
+  it('round-50 #96: multi-GPU subtitle — with TWO usable GPUs the subtitle is exactly the recommended line with NO one-GPU sentence; the single-GPU control carries it', async () => {
+    invokeMock.mockResolvedValue(twoGpus);
+    const multi = await act(async () => render(<GpuPicker value="auto" onChange={vi.fn()} />));
+    const multiSubtitle = screen.getByText('The recommended GPU drives your displays.');
+    expect(multiSubtitle.textContent).toBe('The recommended GPU drives your displays.');
+    expect(screen.queryByText(/This computer has one GPU/)).toBeNull();
+    multi.unmount();
+    invokeMock.mockResolvedValue([twoGpus[0]]);
+    const single = await act(async () => render(<GpuPicker value="auto" onChange={vi.fn()} />));
+    expect(screen.getByText(/This computer has one GPU\./)).toBeTruthy();
+    single.unmount();
+  });
 });

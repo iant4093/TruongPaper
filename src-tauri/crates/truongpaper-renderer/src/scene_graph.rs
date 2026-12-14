@@ -1531,6 +1531,20 @@ fn sole_value_unwrapped<'a>(v: &'a Value) -> &'a Value {
 fn sole_entry_unwrapped<'a>(mut v: &'a Value) -> &'a Value {
     loop {
         v = sole_value_unwrapped(v);
+        // Multi-key failure-unwrap: a whole-entry position requires an
+        // object (or the sole-element array below), so a multi-key
+        // `{"value": {…entry…}, "extra": …}` wrapper's `value` member
+        // is the authored entry when it lands on an object/array —
+        // mirroring `sole_objects_array`'s whole-field unwrap and the
+        // schema `entry_unwrapped`. Scalar members never unwrap into
+        // an entry position.
+        if matches!(v, Value::Object(_)) {
+            let failed = crate::scene_assets::failure_value_member_unwrap(v);
+            if !std::ptr::eq(failed, v) && matches!(failed, Value::Object(_) | Value::Array(_)) {
+                v = failed;
+                continue;
+            }
+        }
         if let Value::Array(a) = v {
             if a.len() == 1 {
                 let inner = sole_value_unwrapped(&a[0]);
@@ -2959,10 +2973,12 @@ impl SceneGraph {
             // Leaf unwrap: the attachment name itself may sit behind
             // a `{value}`/binding wrapper (`"attachment":
             // {"value": "head"}`), which the object-level unwrap
-            // above does not reach.
+            // above does not reach — scalar-position failure-unwrap
+            // covers the multi-key spelling too (`{"value": "head",
+            // "extra": …}`), since a name leaf cannot be an object.
             let Some(name) = obj
                 .get("attachment")
-                .map(crate::scene_assets::unwrap_value)
+                .map(crate::scene_assets::scalar_unwrapped)
                 .and_then(Value::as_str)
             else {
                 continue;

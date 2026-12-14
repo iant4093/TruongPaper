@@ -683,3 +683,25 @@ describe('<WorkshopImport />', () => {
     expect((input as HTMLInputElement).value).toBe('missing-album-42');
   });
 });
+
+it('round-50 #96: Workshop id 6/12-digit BOUNDARIES — bare ids at exactly 6 and 12 significant digits parse as steam_workshop (zero-padding stripped), 5 and 13 significant digits fall through to album slugs; the same boundaries inside ?id= URLs (bad lengths guard-null, never album fallthrough)', () => {
+  const steam = (workshopId: string) => ({ kind: 'steam_workshop', workshopId });
+  const album = (albumSlug: string) => ({ kind: 'photo_album', albumSlug });
+  // Bare ids: significance is counted AFTER stripping leading zeros.
+  expect(parseImportLink('123456')).toEqual(steam('123456'));
+  expect(parseImportLink('123456789012')).toEqual(steam('123456789012'));
+  expect(parseImportLink('0000123456')).toEqual(steam('123456'));
+  expect(parseImportLink('000123456789012')).toEqual(steam('123456789012'));
+  expect(parseImportLink('12345')).toEqual(album('12345'));
+  expect(parseImportLink('1234567890123')).toEqual(album('1234567890123'));
+  expect(parseImportLink('0000012345')).toEqual(album('0000012345'));
+  expect(parseImportLink('0001234567890123')).toEqual(album('0001234567890123'));
+  // ?id= boundaries in a workshop URL.
+  const url = (id: string) => `https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`;
+  expect(parseImportLink(url('123456'))).toEqual(steam('123456'));
+  expect(parseImportLink(url('123456789012'))).toEqual(steam('123456789012'));
+  expect(parseImportLink(url('000123456'))).toEqual(steam('123456'));
+  expect(parseImportLink(url('12345'))).toBeNull();
+  expect(parseImportLink(url('1234567890123'))).toBeNull();
+  expect(parseImportLink(url('000012345'))).toBeNull();
+});

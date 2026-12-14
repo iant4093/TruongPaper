@@ -128,7 +128,9 @@ function rustTrim(value: string): string {
  *  separator/dot spelling and falling through to the album parser. A
  *  leading `/` (the empty first segment) is never popped by `..`. */
 const normalizeGuardPath = (pathOnly: string): string => {
-  const slashed = pathOnly.replace(/\\/g, '/');
+  // TAB/LF/CR are removed EVERYWHERE (as the URL parser removes them), so a
+  // marker spelled `file\t...\ndetails` still matches the guard.
+  const slashed = pathOnly.replace(/[\t\n\r]/g, '').replace(/\\/g, '/');
   const out: string[] = [];
   for (const seg of slashed.split('/')) {
     const lowered = seg.toLowerCase();

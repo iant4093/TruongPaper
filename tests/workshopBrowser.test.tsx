@@ -2106,3 +2106,95 @@ it('round-48 #96: sort DEFAULT + TYPE legs — initial query is trending/7d with
   expectLastBrowse({ query: { search: '', sort: 'trending', page: 1, days: 30, tags: [] } });
   expect(screen.getByRole('combobox', { name: 'Trending period' }).textContent).toContain('This month');
 });
+
+it('round-50 #95: WorkshopPreview first-LIVE-monitor fallback — captured + fresh selections both dead, monitors list starts [null, throwing-id, LIVE-FIRST, LIVE-SECOND]: Apply Now applies to LIVE-FIRST (first usable id), never the dead selections or the raw [0] entry', async () => {
+  useFeedback.setState({ toasts: [] });
+  const throwingEntry: Record<string, unknown> = {};
+  Object.defineProperty(throwingEntry, 'monitorId', {
+    configurable: true, enumerable: true,
+    get() { throw new Error('monitorId exploded95'); },
+  });
+  useAppStore.setState({
+    inspectedWorkshop: item,
+    wallpapers: [installedItem('scene')],
+    monitors: [null, throwingEntry, { monitorId: 'LIVE-FIRST95' }, { monitorId: 'LIVE-SECOND95' }] as never,
+    selectedMonitorId: 'DEAD95',
+    guestAvailability: { '1234567890': 'available' },
+    downloadsById: {},
+  });
+  const selectWallpaper = vi.fn();
+  const applyMonitorSource = vi.fn(async () => {});
+  useAppStore.setState({ selectWallpaper, applyMonitorSource });
+  invokeMock.mockImplementation(async (cmd: string) => cmd === 'steam_guest_availability' ? { '1234567890': 'available' } : {});
+  render(<WorkshopPreviewModal />);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Apply Now' })); });
+  await vi.waitFor(() => expect(applyMonitorSource).toHaveBeenCalledTimes(1));
+  expect(applyMonitorSource).toHaveBeenCalledWith('LIVE-FIRST95', { kind: 'workshop', wallpaperId: INSTALLED_ID });
+  expect(selectWallpaper).toHaveBeenCalledWith(INSTALLED_ID);
+  expect(useFeedback.getState().toasts).toEqual([]);
+});
+
+it('round-50 #95: WorkshopPreview with NO live monitor (all entries dead) — Apply Now toasts No display is available, never selects/applies a bogus id, preview stays open', async () => {
+  useFeedback.setState({ toasts: [] });
+  const throwingEntry: Record<string, unknown> = {};
+  Object.defineProperty(throwingEntry, 'monitorId', {
+    configurable: true, enumerable: true,
+    get() { throw new Error('monitorId exploded95b'); },
+  });
+  useAppStore.setState({
+    inspectedWorkshop: item,
+    wallpapers: [installedItem('scene')],
+    monitors: [null, throwingEntry, { monitorId: '' }] as never,
+    selectedMonitorId: 'DEAD95',
+    guestAvailability: { '1234567890': 'available' },
+    downloadsById: {},
+  });
+  const selectWallpaper = vi.fn();
+  const applyMonitorSource = vi.fn(async () => {});
+  useAppStore.setState({ selectWallpaper, applyMonitorSource });
+  invokeMock.mockImplementation(async (cmd: string) => cmd === 'steam_guest_availability' ? { '1234567890': 'available' } : {});
+  render(<WorkshopPreviewModal />);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Apply Now' })); });
+  await vi.waitFor(() => expect(useFeedback.getState().toasts.at(-1)).toMatchObject({
+    tone: 'error',
+    message: expect.stringContaining('No display is available.'),
+  }));
+  expect(applyMonitorSource).not.toHaveBeenCalled();
+  expect(selectWallpaper).not.toHaveBeenCalled();
+  expect(screen.getByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+});
+
+it('round-50 #95: guest/downloads HOSTILE maps — a guestAvailability entry whose getter throws and a downloadsById entry whose state getter throws both read as absent: preview renders, download buttons enabled (not stuck Checking/Downloading), no escape', async () => {
+  useFeedback.setState({ toasts: [] });
+  const hostileGuest: Record<string, unknown> = { '9999999999': 'available' };
+  Object.defineProperty(hostileGuest, '1234567890', {
+    configurable: true, enumerable: true,
+    get() { throw new Error('guest entry exploded95'); },
+  });
+  const hostileEntry: Record<string, unknown> = { workshopId: '1234567890', title: 'Test mountain', progressPercent: 40 };
+  Object.defineProperty(hostileEntry, 'state', {
+    configurable: true, enumerable: true,
+    get() { throw new Error('download state exploded95'); },
+  });
+  useAppStore.setState({
+    inspectedWorkshop: item,
+    wallpapers: [],
+    monitors: [{ monitorId: 'M1' }] as never,
+    selectedMonitorId: 'M1',
+    guestAvailability: hostileGuest as never,
+    downloadsById: { '1234567890': hostileEntry } as never,
+  });
+  invokeMock.mockImplementation(async (cmd: string) => cmd === 'steam_guest_availability' ? { '1234567890': 'available' } : {});
+  render(<WorkshopPreviewModal />);
+  expect(screen.getByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+  expect(screen.getByText('Test mountain')).toBeTruthy();
+  const steamBtn = screen.getByRole('button', { name: 'Download with Steam' }) as HTMLButtonElement;
+  expect(steamBtn.disabled).toBe(false);
+  // The guest button may briefly read 'Checking GGNetwork…' while its
+  // refresh effect rechecks against the hostile map (snapshot-guarded);
+  // it must settle to the enabled 'Download via GGNetwork' label.
+  const guestBtn = await screen.findByRole('button', { name: /GGNetwork/ }) as HTMLButtonElement;
+  await vi.waitFor(() => expect(guestBtn.textContent).toBe('Download via GGNetwork'));
+  expect(guestBtn.disabled).toBe(false);
+  expect(screen.queryByText('Starting download…')).toBeNull();
+});

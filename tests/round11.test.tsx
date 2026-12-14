@@ -3420,3 +3420,169 @@ describe('round-49 #94 round11 legs', () => {
     expect(document.activeElement).not.toBe(nameInput());
   });
 });
+
+describe('round-50 #94 export canonical numeric equivalence + sparse holes', () => {
+  const validAlbum = { albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: '', isEnabled: true, addedAt: 0 };
+  const seedExport = (playlists: unknown, presetsByWallpaper: Record<string, unknown>, savedAlbums: unknown = [validAlbum]) => {
+    useAppStore.setState({
+      playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true,
+      playlists: playlists as never,
+      presetsByWallpaper: presetsByWallpaper as never,
+      savedAlbums: savedAlbums as never,
+    });
+  };
+  const runExport = async () => {
+    invokeMock.mockClear();
+    saveMock.mockClear();
+    useFeedback.setState({ toasts: [] });
+    render(<PlaylistsView />);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
+    cleanup();
+    const call = invokeMock.mock.calls.find(([cmd]) => cmd === 'playlist_export');
+    return call ? JSON.parse((call[1] as { contents: string }).contents) : null;
+  };
+  const playlistWith = (itemId: string) => ({
+    playlistId: 'pl-canon94', name: 'Canon94', mode: 'mixed', intervalSeconds: 60,
+    items: [{ kind: 'workshop', wallpaperId: itemId }],
+  });
+  const preset = (presetId: string, wallpaperId: string) => ({
+    presetId, wallpaperId, name: `P-${presetId}`, properties: {}, adjustments: {},
+  });
+
+  it('canonical numeric equivalence (workshop:001 ≡ 001 ≡ workshop:1): preset SELECTION matches across key/field/item spellings in both directions, non-equivalent ids excluded, and the exported item keeps its trimmed original spelling', async () => {
+    // Phase A — item workshop:001 references the preset filed under the
+    // canonical key workshop:1 (field also canonical).
+    seedExport([playlistWith('workshop:001')], { 'workshop:1': [preset('pa94', 'workshop:1')], 'workshop:2': [preset('px94', 'workshop:2')] });
+    const a = await runExport();
+    expect(a.presets.map((p: { presetId: string }) => p.presetId)).toEqual(['pa94']);
+    expect(a.playlists[0].items).toEqual([{ kind: 'workshop', wallpaperId: 'workshop:001' }]);
+    // Phase B — bare item 001 references a preset whose FIELD is 001
+    // under an unrelated map key (field-canon union path).
+    seedExport([playlistWith('001')], { 'workshop:unrelated94': [preset('pb94', '001')] });
+    const b = await runExport();
+    expect(b.presets.map((p: { presetId: string }) => p.presetId)).toEqual(['pb94']);
+    // Phase C — canonical item references a preset filed under the
+    // zero-padded KEY 0001 whose field names a different wallpaper
+    // (key-canon union path).
+    seedExport([playlistWith('workshop:1')], { '0001': [preset('pc94', 'workshop:999')] });
+    const c = await runExport();
+    expect(c.presets.map((p: { presetId: string }) => p.presetId)).toEqual(['pc94']);
+    // Phase D — no equivalent spelling anywhere: nothing exported.
+    seedExport([playlistWith('workshop:001')], { 'workshop:2': [preset('pd94', 'workshop:2')] });
+    const d = await runExport();
+    expect(d.presets).toEqual([]);
+  });
+
+  it('sparse-hole export legs: a hole in playlists / in a referenced presets list / in savedAlbums each REFUSES the export (no dialog, no playlist_export invoke) naming the hole by its 1-based index — holes never vanish behind a lossy success file', async () => {
+    // Playlists hole at index 1.
+    const holeyPlaylists: unknown[] = [playlistWith('workshop:1')];
+    holeyPlaylists.length = 2;
+    seedExport(holeyPlaylists, {});
+    const a = await runExport();
+    expect(a).toBeNull();
+    expect(saveMock).not.toHaveBeenCalled();
+    expect(useFeedback.getState().toasts.some((t) => t.tone === 'error' && t.message.includes('could not be saved to a file that can be loaded back') && t.message.includes('#2'))).toBe(true);
+    // Referenced presets-list hole at index 1 (key matches workshop:1).
+    const holeyPresets: unknown[] = [preset('ph94', 'workshop:1')];
+    holeyPresets.length = 2;
+    seedExport([playlistWith('workshop:1')], { 'workshop:1': holeyPresets });
+    const b = await runExport();
+    expect(b).toBeNull();
+    expect(saveMock).not.toHaveBeenCalled();
+    expect(useFeedback.getState().toasts.some((t) => t.tone === 'error' && t.message.includes('invalid'))).toBe(true);
+    // Saved-albums hole at index 1.
+    const holeyAlbums: unknown[] = [validAlbum];
+    holeyAlbums.length = 2;
+    seedExport([playlistWith('workshop:1')], {}, holeyAlbums);
+    const c = await runExport();
+    expect(c).toBeNull();
+    expect(saveMock).not.toHaveBeenCalled();
+    expect(useFeedback.getState().toasts.some((t) => t.message.includes('Album entry #2') && t.message.includes('invalid'))).toBe(true);
+  });
+
+  it('PresetBar whitespace OPTION leg: a padded presetId is a verbatim option value (apply receives it EXACTLY as padded) with a verbatim padded label; whitespace-only id/name presets are skipped as options', async () => {
+    useAppStore.setState({
+      presetsByWallpaper: { 'workshop:1': [
+        { presetId: ' p-pad94 ', wallpaperId: 'workshop:1', name: ' Padded94 ', properties: {}, adjustments: {} } as never,
+        { presetId: 'p2', wallpaperId: 'workshop:1', name: 'Day', properties: {}, adjustments: {} } as never,
+        { presetId: '   ', wallpaperId: 'workshop:1', name: 'BlankId94', properties: {}, adjustments: {} } as never,
+        { presetId: 'p9', wallpaperId: 'workshop:1', name: '   ', properties: {}, adjustments: {} } as never,
+      ] },
+    });
+    const appliedIds: string[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'wallpaper_apply_preset') appliedIds.push((args as { presetId: string }).presetId);
+      return null;
+    });
+    render(<PresetBar wallpaperId="workshop:1" />);
+    const combo = () => screen.getByRole('combobox', { name: 'Preset' });
+    await act(async () => { fireEvent.click(combo()); });
+    const options = await screen.findAllByRole('option');
+    expect(options.map((o) => o.textContent)).toEqual([
+      expect.stringContaining('Choose a preset'),
+      'Preset:  Padded94 ',
+      'Preset: Day',
+    ]);
+    expect(screen.queryByRole('option', { name: /BlankId94/ })).toBeNull();
+    await act(async () => { fireEvent.click(options[1]); });
+    await waitFor(() => expect(appliedIds).toEqual([' p-pad94 ']));
+    await waitFor(() => expect(combo().textContent).toContain('Preset:  Padded94 '));
+  });
+
+  it('PresetBar whitespace SAVE leg: a padded typed name submits the TRIMMED presetName; a padded returned preset (id + name, trim-nonblank) is accepted with verbatim Saved message + verbatim selection', async () => {
+    useAppStore.setState({ presetsByWallpaper: { 'workshop:1': [] } });
+    const savedPreset = { presetId: ' p-new94 ', wallpaperId: 'workshop:1', name: ' Padded94Preset ', properties: {}, adjustments: {} };
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'wallpaper_save_preset') return savedPreset;
+      return null;
+    });
+    render(<PresetBar wallpaperId="workshop:1" />);
+    const nameInput = () => screen.getByLabelText('Preset name') as HTMLInputElement;
+    const combo = () => screen.getByRole('combobox', { name: 'Preset' });
+    fireEvent.change(nameInput(), { target: { value: '  Padded94Preset  ' } });
+    await act(async () => { fireEvent.submit(nameInput().closest('form')!); });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'wallpaper_save_preset')).toEqual([
+      ['wallpaper_save_preset', { wallpaperId: 'workshop:1', presetName: 'Padded94Preset' }],
+    ]);
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Saved " Padded94Preset "'));
+    await waitFor(() => expect(nameInput().value).toBe(''));
+    await waitFor(() => expect(combo().textContent).toContain('Preset:  Padded94Preset '));
+  });
+
+  it('SteamAuth signing-in x corrupt/draw-failure PRIORITY (round11 seeds): while steamSigningIn stands, a corrupt (all-light) matrix AND a draw failure each outrank the Generating state — retry button shown, no canvas, no Generating text; the no-matrix signing-in control keeps Generating', async () => {
+    // Control: signing in, NO matrix at all — the legit generating window.
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true, steamSigningIn: true, qrMatrix: null as never });
+      render(<SteamAuthModal />);
+    });
+    expect(screen.getByText('Generating Steam QR session...')).toBeTruthy();
+    expect(document.querySelector('canvas')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Show QR code|New QR code/ })).toBeNull();
+    cleanup();
+    // Corrupt matrix while signing in: retry outranks generating.
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true, steamSigningIn: true, qrMatrix: [[false, false], [false, false]] as never });
+      render(<SteamAuthModal />);
+    });
+    expect(document.querySelector('canvas')).toBeNull();
+    expect(screen.queryByText('Generating Steam QR session...')).toBeNull();
+    expect(screen.getByRole('button', { name: /Show QR code|New QR code/ })).toBeTruthy();
+    cleanup();
+    // Draw failure (null 2d context) on a usable matrix while signing in:
+    // same priority — retry, not Generating, not a blank canvas.
+    const ctxSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => null as never);
+    try {
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true, steamSigningIn: true, qrMatrix: [[true, false], [false, true]] as never });
+        render(<SteamAuthModal />);
+      });
+      expect(document.querySelector('canvas')).toBeNull();
+      expect(screen.queryByText('Generating Steam QR session...')).toBeNull();
+      expect(screen.queryByText('QR code ready')).toBeNull();
+      expect(screen.getByRole('button', { name: /Show QR code|New QR code/ })).toBeTruthy();
+    } finally {
+      ctxSpy.mockRestore();
+      cleanup();
+    }
+  });
+});

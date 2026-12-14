@@ -359,33 +359,74 @@ export const PhotosApiView: React.FC = () => {
   // that would immediately re-record the just-cleared key. The next
   // focusin for that key consumes the suppression instead of recording.
   const newPhotosDropdownSuppressRef = useRef(false);
+  // An inert/hidden candidate can never take focus (the browser silently
+  // drops the focus() call, stranding focus on <body>): inert property or
+  // inert ancestor, the hidden attribute/property, aria-hidden ancestry, or
+  // a computed display:none / visibility:hidden all disqualify it. Every
+  // probe is individually guarded — a throwing probe reads as "not hidden
+  // by THAT signal" so a hostile DOM cannot disqualify every candidate.
+  const isSettleCandidateUsable = (el: HTMLElement): boolean => {
+    try {
+      let inert: unknown;
+      try { inert = (el as unknown as { inert?: unknown }).inert; } catch { inert = undefined; }
+      if (inert === true) return false;
+      try { if (el.closest?.('[inert]')) return false; } catch { /* probe skipped */ }
+      try { if (el.closest?.('[aria-hidden="true"]')) return false; } catch { /* probe skipped */ }
+      try {
+        if ((el as HTMLElement).hidden) return false;
+        if (el.getAttribute?.('hidden') !== null && el.getAttribute?.('hidden') !== undefined) return false;
+      } catch { /* probe skipped */ }
+      try {
+        const cs = window.getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
+      } catch { /* probe skipped */ }
+      return true;
+    } catch { return true; }
+  };
   const settleElForKey = (key: string): HTMLElement | null => {
     const root = photosRootRef.current;
     if (!root) return null;
-    // Safe query: a selector built from an exotic key must read as "no
-    // match", never throw into the settle machinery; on a miss, fall back
-    // to an attribute-equality scan, which needs no selector parsing.
-    let el: HTMLElement | null = null;
+    // Safe scan: a selector built from an exotic key must read as "no
+    // match", never throw into the settle machinery; the attribute scan
+    // needs no selector parsing. Candidates are SKIPPED when inert/hidden
+    // (a later usable element with the same key may still win) instead of
+    // returning the first inert/hidden match whose focus() would no-op.
+    let candidates: HTMLElement[] = [];
     try {
-      el = root.querySelector<HTMLElement>(`[data-settle-key="${escapeCssAttributeValue(key)}"]`) ?? null;
-    } catch { el = null; }
-    if (!el) {
+      candidates = [...root.querySelectorAll<HTMLElement>('[data-settle-key]')]
+        .filter((candidate) => {
+          try { return candidate.getAttribute('data-settle-key') === key; } catch { return false; }
+        });
+    } catch { candidates = []; }
+    if (candidates.length === 0) {
       try {
-        el = [...root.querySelectorAll<HTMLElement>('[data-settle-key]')]
-          .find((candidate) => candidate.getAttribute('data-settle-key') === key) ?? null;
-      } catch { el = null; }
+        const hit = root.querySelector<HTMLElement>(`[data-settle-key="${escapeCssAttributeValue(key)}"]`) ?? null;
+        if (hit) candidates = [hit];
+      } catch { candidates = []; }
     }
-    if (!el) return null;
-    // A key on a wrapper (the New photos Dropdown, whose trigger button
-    // carries no key of its own) resolves to the actual focusable control
-    // inside it — focusing the wrapper would not restore the control.
-    if (!/^(BUTTON|INPUT|SELECT|TEXTAREA)$/.test(el.tagName)) {
-      try {
-        return el.querySelector<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled)')
-          ?? el.querySelector<HTMLElement>('button, input, select, textarea') ?? el;
-      } catch { return el; }
+    for (const el of candidates) {
+      // A key on a wrapper (the New photos Dropdown, whose trigger button
+      // carries no key of its own) resolves to the actual focusable control
+      // inside it — focusing the wrapper would not restore the control.
+      // The first USABLE (not disabled/inert/hidden) descendant wins.
+      if (!/^(BUTTON|INPUT|SELECT|TEXTAREA)$/.test(el.tagName)) {
+        try {
+          const descendants = [...el.querySelectorAll<HTMLElement>('button, input, select, textarea')];
+          const usable = descendants.find((d) => {
+            try { return !('disabled' in d && (d as HTMLButtonElement).disabled) && isSettleCandidateUsable(d); }
+            catch { return false; }
+          });
+          const resolved = usable ?? descendants[0] ?? el;
+          if (isSettleCandidateUsable(resolved)) return resolved;
+          continue;
+        } catch {
+          if (isSettleCandidateUsable(el)) return el;
+          continue;
+        }
+      }
+      if (isSettleCandidateUsable(el)) return el;
     }
-    return el;
+    return null;
   };
   // Consume-or-clear for exit paths that never start a pending action
   // (confirm cancels, post-confirm aborts, invalid submits): the away
@@ -475,8 +516,15 @@ export const PhotosApiView: React.FC = () => {
     settleFocusKeyRef.current = null;
     if (!key || document.activeElement !== document.body) return;
     const el = settleElForKey(key);
-    if (el && !('disabled' in el && (el as HTMLButtonElement).disabled)) el.focus();
-    else focusPhotosHeading();
+    // Verify the focus actually LANDED after the attempt: an inert/hidden
+    // (or otherwise unfocusable) candidate silently drops focus(), leaving
+    // activeElement on <body> — fall back to the heading instead of
+    // stranding there believing the restore worked.
+    let landed = false;
+    if (el && !('disabled' in el && (el as HTMLButtonElement).disabled)) {
+      try { el.focus(); landed = document.activeElement === el; } catch { landed = false; }
+    }
+    if (!landed) focusPhotosHeading();
   }, [settlePending]);
   // Buttons that unmount ON ACTIVATION (Show more on its final page, the
   // albums/catalog Retry buttons whose error blocks clear on click) never
@@ -494,8 +542,11 @@ export const PhotosApiView: React.FC = () => {
     if (settleFocusKeyRef.current === key) settleFocusKeyRef.current = null;
     if (document.activeElement !== document.body) return;
     const el = settleElForKey(key);
-    if (el && !('disabled' in el && (el as HTMLButtonElement).disabled)) el.focus();
-    else focusPhotosHeading();
+    let landed = false;
+    if (el && !('disabled' in el && (el as HTMLButtonElement).disabled)) {
+      try { el.focus(); landed = document.activeElement === el; } catch { landed = false; }
+    }
+    if (!landed) focusPhotosHeading();
   });
   useEffect(() => {
     const insideRecorded = (target: EventTarget | null): boolean => {

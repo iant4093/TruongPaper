@@ -2216,3 +2216,95 @@ describe('round-47 #95 PropertyInspector file-picker dialog routing (cancel/arra
     }
   });
 });
+
+describe('round-50 #95 PropertyInspector hostile adjustments', () => {
+  const renderHostile = (hostile: unknown) => {
+    const onPropertyChange = vi.fn();
+    const onAdjustmentChange = vi.fn();
+    const utils = render(
+      <PropertyInspector
+        wallpaperId="workshop:1"
+        project={project}
+        values={{ enable_rain: true }}
+        adjustments={hostile as never}
+        onPropertyChange={onPropertyChange}
+        onAdjustmentChange={onAdjustmentChange}
+      />,
+    );
+    return { ...utils, onPropertyChange, onAdjustmentChange };
+  };
+  const volumeReadout = () => {
+    const slider = document.querySelectorAll('input[type="range"]')[0] as HTMLInputElement;
+    const row = slider.closest('label')!;
+    return { slider, text: row.querySelector('.property-value')?.textContent ?? '' };
+  };
+  const speedReadout = () => {
+    const slider = document.querySelectorAll('input[type="range"]')[1] as HTMLInputElement;
+    const row = slider.closest('label')!;
+    return { slider, text: row.querySelector('.property-value')?.textContent ?? '' };
+  };
+
+  it('throwing/wrong-typed fields + hostile extra: renders with defaults (100% / 1.00x / fill), and a volume change writes a PLAIN copy — hostile fields defaulted, extra field dropped, payload safely readable', () => {
+    const hostile: Record<string, unknown> = { ...adjustments, playbackSpeed: 'loud', zoom: 'wide', muted: 'yes' };
+    Object.defineProperty(hostile, 'volume', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('volume getter exploded95'); },
+    });
+    Object.defineProperty(hostile, 'fitMode', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('fitMode getter exploded95'); },
+    });
+    Object.defineProperty(hostile, 'evil95', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('evil getter exploded95'); },
+    });
+    const { onAdjustmentChange, unmount } = renderHostile(hostile);
+    try {
+      expect(volumeReadout().text).toBe('100%');
+      expect(speedReadout().text).toBe('1.00x');
+      // Scene fit dropdown renders the 'fill' default (no throw, no bogus value).
+      expect(screen.getByText(/Scene fit mode|Fill/)).toBeTruthy();
+      const { slider } = volumeReadout();
+      fireEvent.change(slider, { target: { value: '0.8' } });
+      expect(onAdjustmentChange).toHaveBeenCalledTimes(1);
+      const payload = onAdjustmentChange.mock.calls[0][0] as Record<string, unknown>;
+      expect(payload).toEqual({ ...adjustments, volume: 0.8 });
+      expect(Object.hasOwn(payload, 'evil95')).toBe(false);
+      expect(() => Object.values(payload)).not.toThrow();
+      fireEvent.pointerUp(slider);
+      expect(invokeMock).toHaveBeenCalledWith('monitor_update_adjustments', {
+        wallpaperId: 'workshop:1',
+        adjustments: { ...adjustments, volume: 0.8 },
+      });
+    } finally { unmount(); }
+  });
+
+  it('out-of-range numerics clamp for DISPLAY (volume 5→100% slider 1, -2→0%; speed 0.01→0.10x floor, 3→3.00x preserved above slider max 2)', () => {
+    const hi = { ...adjustments, volume: 5, playbackSpeed: 3 };
+    const a = renderHostile(hi);
+    try {
+      expect(volumeReadout().text).toBe('100%');
+      expect(volumeReadout().slider.value).toBe('1');
+      expect(speedReadout().text).toBe('3.00x');
+    } finally { a.unmount(); }
+    const lo = { ...adjustments, volume: -2, playbackSpeed: 0.01 };
+    const b = renderHostile(lo);
+    try {
+      expect(volumeReadout().text).toBe('0%');
+      expect(volumeReadout().slider.value).toBe('0');
+      expect(speedReadout().text).toBe('0.10x');
+    } finally { b.unmount(); }
+  });
+
+  it('null adjustments record: renders defaults and a speed change writes the plain defaults + patch (no throw)', () => {
+    const { onAdjustmentChange, unmount } = renderHostile(null);
+    try {
+      expect(volumeReadout().text).toBe('100%');
+      expect(speedReadout().text).toBe('1.00x');
+      const { slider } = speedReadout();
+      fireEvent.change(slider, { target: { value: '1.5' } });
+      // Null record → plain DEFAULTS base (volume 1, not the fixture's 0.5) + patch.
+      expect(onAdjustmentChange).toHaveBeenCalledWith({ ...adjustments, volume: 1, playbackSpeed: 1.5 });
+    } finally { unmount(); }
+  });
+});

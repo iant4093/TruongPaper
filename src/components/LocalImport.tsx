@@ -13,6 +13,15 @@ const VIDEO_FILTER = [{ name: 'Video', extensions: ['mp4', 'webm', 'mov', 'mkv']
 /** Busy is shared by every LocalImport instance (the Library shows two at once in its
  *  empty state): one import makes all of them inert, however they were started. */
 let sharedBusy = false;
+/** Synchronous check-and-set ownership for the shared flag (round-50):
+ *  pick() claims by flipping the MODULE flag synchronously (never the
+ *  render-lagged busyRef, which a second same-tick click on another
+ *  instance still reads as free before the re-render lands), and stamps
+ *  itself as owner — a finally clears the flag only when its own flight
+ *  still owns it, so a superseded flight can never clear a newer
+ *  flight's mark (or vice versa). */
+let sharedBusySeq = 0;
+let sharedBusyOwner = 0;
 const busyListeners = new Set<() => void>();
 const setSharedBusy = (value: boolean) => {
   if (sharedBusy === value) return;
@@ -75,6 +84,15 @@ export const LocalImport: React.FC<{
   const pressedInsideRef = useRef<HTMLElement | null>(null);
   const pressedPointerIdRef = useRef<number | null>(null);
   const pressTokenRef = useRef(0);
+  // Touch/pen drag-off click suppression (round-50): implicit pointer
+  // capture retargets the pointerup (and the compatibility click that
+  // follows it) to the PRESSED element even when the release lands
+  // outside its rect — without this flag the retargeted click would
+  // toggle the trigger back open (or re-pick an item) right after the
+  // drag-off close. Armed only for touch/pen drag-off closes in
+  // pointerUp; consumed by the next trigger click / pick; a guarded
+  // 0ms failsafe clears a stale arm whose click never lands.
+  const suppressClickAfterDragOffRef = useRef(false);
   const clearItemPress = () => {
     menuPointerDownRef.current = false;
     menuItemPressRef.current = false;
@@ -82,6 +100,22 @@ export const LocalImport: React.FC<{
     pressedInsideRef.current = null;
     pressedPointerIdRef.current = null;
     pressTokenRef.current += 1;
+  };
+  // Arm the drag-off click suppression for touch/pen only (round-50):
+  // a mouse drag-off fires no retargeted click on the pressed element
+  // (the click lands on the common ancestor), so suppressing there
+  // would swallow the next GENUINE click. Guarded pointerType read +
+  // guarded failsafe scheduling (a throwing timer must not escape
+  // pointerup before the close/cleanup above has run).
+  const armDragOffClickSuppression = (event: Event) => {
+    let pointerType: string | null = null;
+    try {
+      const value: unknown = (event as PointerEvent).pointerType;
+      pointerType = typeof value === 'string' ? value : null;
+    } catch { pointerType = null; }
+    if (pointerType !== 'touch' && pointerType !== 'pen') return;
+    suppressClickAfterDragOffRef.current = true;
+    try { window.setTimeout(() => { suppressClickAfterDragOffRef.current = false; }, 0); } catch { /* failsafe guarded: the click consumption below still clears it */ }
   };
 
   // A cancellation (CancelledError from the store, e.g. a tombstone-suppressed
@@ -305,7 +339,11 @@ export const LocalImport: React.FC<{
         const key = (event as KeyboardEvent).key;
         if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
           && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
-        if (document.activeElement !== document.body && event.target !== document.body) return;
+        // Single document.body snapshot (round-50): both comparisons
+        // judge the SAME body read — a body getter returning a fresh
+        // element per read must not split the verdict.
+        const bodySnapshot: unknown = document.body;
+        if (document.activeElement !== bodySnapshot && event.target !== bodySnapshot) return;
         importAwayRef.current = true;
       } catch { /* unreadable scroll-key read: not an away move */ }
     };
@@ -550,6 +588,9 @@ export const LocalImport: React.FC<{
           ? clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom
           : rect !== null;
         if (releaseItem !== pressedItem || !withinRect) {
+          // Touch/pen: suppress the capture-retargeted click that
+          // follows so it cannot re-pick/reopen (round-50).
+          armDragOffClickSuppression(event);
           clearItemPress();
           setChoosing(false);
           restoreTriggerFocusIfInside();
@@ -562,6 +603,7 @@ export const LocalImport: React.FC<{
       // outside-ish: close and restore focus to the trigger.
       const pressedInsideEarly = pressedInsideRef.current;
       if (pressedInsideEarly && !menuItemPressRef.current && safeHasClass(pressedInsideEarly, 'menu-popover')) {
+        armDragOffClickSuppression(event);
         clearItemPress();
         setChoosing(false);
         safeFocus(triggerRef.current);
@@ -583,6 +625,10 @@ export const LocalImport: React.FC<{
           ? clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom
           : rect !== null;
         if (!withinRect) {
+          // Touch/pen drag-off (round-50): the capture-retargeted
+          // click on the trigger would otherwise REOPEN the menu
+          // this release just closed — suppress that one click.
+          armDragOffClickSuppression(event);
           clearItemPress();
           setChoosing(false);
           restoreTriggerFocusIfInside();
@@ -735,7 +781,19 @@ export const LocalImport: React.FC<{
   }, [choosing]);
 
   const pick = async (kind: 'folder' | 'video') => {
-    if (busyRef.current) return;
+    // Drag-off click suppression (round-50): a capture-retargeted
+    // click landing on a menu item after a touch/pen drag-off must
+    // not open the file dialog — consume the arm and stop here.
+    if (suppressClickAfterDragOffRef.current) { suppressClickAfterDragOffRef.current = false; return; }
+    // Synchronous shared-busy check-and-set (round-50): judge the
+    // MODULE flag directly, never the render-lagged busyRef — a
+    // second instance's same-tick click (before its re-render lands
+    // the busy flip into busyRef) must still see the busy mark this
+    // flight is about to claim, and claim ownership synchronously so
+    // the finally below clears only THIS flight's mark.
+    if (sharedBusy) return;
+    const ownFlight = ++sharedBusySeq;
+    sharedBusyOwner = ownFlight;
     importFlightGenRef.current += 1;
     importInFlightRef.current = true;
     importAwayRef.current = false;
@@ -812,7 +870,13 @@ export const LocalImport: React.FC<{
       // Guarded notify + preserved refocus: a throwing busy notify must
       // never skip the settle refocus (sharedBusy itself is already
       // flipped before listeners run, and listeners are per-guarded).
-      try { setSharedBusy(false); } catch { /* notify guarded: refocus below still runs */ }
+      // Owner-gated clear (round-50): only the flight that still OWNS
+      // the shared mark clears it — a superseded flight's finally must
+      // never clear a newer flight's busy mark.
+      if (sharedBusyOwner === ownFlight) {
+        sharedBusyOwner = 0;
+        try { setSharedBusy(false); } catch { /* notify guarded: refocus below still runs */ }
+      }
       try { refocusTrigger(hadTriggerFocusAtStart); } catch { /* refocus guarded internally */ }
     }
   };
@@ -864,6 +928,10 @@ export const LocalImport: React.FC<{
           if (safeRead(() => event.repeat, false) && (keyValue === 'Enter' || keyValue === ' ' || keyValue === 'Spacebar')) safePreventDefault(event);
         }}
         onClick={() => {
+          // Touch/pen drag-off (round-50): the capture-retargeted click
+          // following a drag-off release lands here — consume the
+          // suppression arm and do NOT reopen the menu it just closed.
+          if (suppressClickAfterDragOffRef.current) { suppressClickAfterDragOffRef.current = false; return; }
           const next = !choosing;
           setChoosing(next);
           // Closing via the trigger: the focused menu item unmounts, so

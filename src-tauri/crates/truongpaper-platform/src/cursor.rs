@@ -178,7 +178,11 @@ unsafe fn effective_hovered_window(
         Ok(next) => next,
         Err(_) => return hovered,
     };
-    for _ in 0..512 {
+    // Sibling-walk magnitude (round-50): the top-level z-order chain is
+    // a `GW_HWNDNEXT` sibling walk like the desktop-layer walks, so it
+    // gets the same generous bound instead of stopping after 512
+    // unrelated top-level windows on a busy desktop.
+    for _ in 0..crate::win_desktop::MAX_SIBLING_WALK {
         if cur.0.is_null() {
             return hovered;
         }
@@ -548,15 +552,21 @@ pub fn query_normal_window_bounds_macos() -> Option<Vec<ScreenRect>> {
         }
         // Fully transparent windows (alpha 0 overlays) must not count as occluding covers.
         if let Some(alpha_ref) = dict.find(&k_alpha) {
-            // Unreadable alpha (round-45): a present alpha that is not
-            // a readable number (non-number, `to_f64()` `None`, or
-            // NaN) is unknown transparency — it may be a fully
-            // transparent overlay or an opaque cover, so incomplete
-            // instead of silently counting it as opaque.
+            // Unreadable/out-of-domain alpha (round-45 + round-50): a
+            // present alpha that is not a readable number (non-number,
+            // `to_f64()` `None`, or NaN) is unknown transparency — it
+            // may be a fully transparent overlay or an opaque cover, so
+            // incomplete instead of silently counting it as opaque. The
+            // readable value must also lie in the alpha domain
+            // (finite and `0.0..=1.0`, round-50): a negative, >1, or
+            // infinite reading is likewise unknown transparency (the
+            // old `!is_nan` filter counted >1/inf as opaque covers and
+            // negatives as transparent skips), so the list reads
+            // unknown here too.
             match alpha_ref
                 .downcast::<CFNumber>()
                 .and_then(|n| n.to_f64())
-                .filter(|alpha| !alpha.is_nan())
+                .filter(|alpha| alpha.is_finite() && (0.0..=1.0).contains(alpha))
             {
                 Some(alpha) if alpha <= 0.0 => continue,
                 Some(_) => {}

@@ -255,6 +255,33 @@ fn prepare_shader_stage(
     let masked_body = strip_comments(&expanded_body);
     let masked_lines: Vec<&str> = masked_body.lines().collect();
     let mut defined_macros: HashSet<String> = combos.keys().cloned().collect();
+    // Seed with the defines already emitted above the body (the GLSL
+    // preamble — `GLSL`, `mul`, `lerp`, `float2`, `texSample2D`, … —
+    // and the per-stage `attribute`/`varying` defines): a body
+    // `#ifdef GLSL` / `#if defined(GLSL)` is LIVE against the emitted
+    // text, so seeding only the combos read it as inactive and
+    // dropped its `#require LightingV1` stub (and mis-tracked every
+    // dependent branch) for the rest of the stage.
+    for line in WE_GLSL_PREAMBLE.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix("#define ") {
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                defined_macros.insert(name);
+            }
+        }
+    }
+    match stage {
+        WeShaderStage::Vertex => {
+            defined_macros.insert("attribute".to_string());
+            defined_macros.insert("varying".to_string());
+        }
+        WeShaderStage::Fragment => {
+            defined_macros.insert("varying".to_string());
+        }
+    }
     let mut seq_int_defines: HashMap<String, i64> =
         combos.iter().map(|(k, &v)| (k.clone(), v as i64)).collect();
     // `(parent_active, branch_active, branch_taken)` per `#if` level.
@@ -542,10 +569,18 @@ fn hoist_sampler_declarations(source: &str) -> String {
                 // 0, like the wrapped-declaration branch above) into
                 // the hoisted block instead of severing the declarator
                 // list at the `#include`.
+                // LAST hoisted chunk only: an earlier terminated hoisted
+                // sampler (`uniform sampler2D g_A;`) followed by an
+                // unterminated wrapped one (`uniform sampler2D g_B,`)
+                // still needs its continuation lines hoisted — the old
+                // `.all()` read the terminated first chunk as "done"
+                // and severed the wrapped declarator list at the
+                // `#include`.
                 let hoisted_unterminated = rendered
                     .iter()
-                    .filter(|(hoist, _)| *hoist)
-                    .all(|(_, chunk)| !strip_comments(chunk).contains(';'));
+                    .rev()
+                    .find(|(hoist, _)| *hoist)
+                    .is_some_and(|(_, chunk)| !strip_comments(chunk).contains(';'));
                 let mut joined_code: String = rendered
                     .iter()
                     .filter(|(hoist, _)| *hoist)
@@ -818,6 +853,7 @@ fn parse_varying_decl(core: &str) -> Option<(&str, usize, &str)> {
                 | "centroid"
                 | "noperspective"
                 | "sample"
+                | "invariant"
         )
     };
     // A balanced `layout(…)` prefix may lead the declaration
@@ -1037,6 +1073,7 @@ fn joined_varying_decl_lines(src: &str) -> Vec<String> {
                         | "centroid"
                         | "noperspective"
                         | "sample"
+                        | "invariant"
                 )
             })
     }
@@ -1411,6 +1448,7 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
                                             | "mediump"
                                             | "lowp"
                                             | "smooth"
+                                            | "invariant"
                                             | "varying"
                                             | "in"
                                             | "out"
@@ -1808,6 +1846,7 @@ fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
                 "centroid",
                 "noperspective",
                 "sample",
+                "invariant",
             ],
         );
         let mut parts = rest.splitn(2, char::is_whitespace);
@@ -1887,6 +1926,7 @@ fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
                             "centroid",
                             "noperspective",
                             "sample",
+                            "invariant",
                         ],
                     );
                     let mut parts = rest.split_whitespace();
@@ -2023,6 +2063,7 @@ fn declared_array_names(src: &str) -> HashMap<String, usize> {
                 "centroid",
                 "noperspective",
                 "sample",
+                "invariant",
             ],
         );
         let mut parts = rest.splitn(2, char::is_whitespace);
@@ -2088,6 +2129,7 @@ fn declared_array_names(src: &str) -> HashMap<String, usize> {
                             "centroid",
                             "noperspective",
                             "sample",
+                            "invariant",
                         ],
                     );
                     let mut parts = rest.split_whitespace();
@@ -2180,6 +2222,7 @@ fn declared_array_element_widths(src: &str) -> HashMap<String, (usize, usize)> {
                     "centroid",
                     "noperspective",
                     "sample",
+                    "invariant",
                 ],
             );
             let t = rest.trim_start();
@@ -2532,6 +2575,7 @@ fn declared_integer_names(src: &str) -> HashSet<String> {
                 "centroid",
                 "noperspective",
                 "sample",
+                "invariant",
             ],
         )
     }
@@ -3852,6 +3896,8 @@ fn rewrite_linked_assignments(
                 "*="
             } else if rest.starts_with("/=") {
                 "/="
+            } else if rest.starts_with("%=") {
+                "%="
             } else if rest.starts_with('=')
                 && !rest[1..].starts_with('=')
                 && !rest[1..].starts_with('>')
@@ -6421,6 +6467,7 @@ fn declared_scalar_types(src: &str) -> HashMap<String, String> {
                 "centroid",
                 "noperspective",
                 "sample",
+                "invariant",
             ],
         );
         let mut parts = rest.splitn(2, char::is_whitespace);
@@ -6490,6 +6537,7 @@ fn declared_scalar_types(src: &str) -> HashMap<String, String> {
                             "centroid",
                             "noperspective",
                             "sample",
+                            "invariant",
                         ],
                     );
                     let mut toks = rest.split_whitespace();
@@ -8393,6 +8441,16 @@ fn operand_is_int_literal(op: &str) -> bool {
         if i == hex_start {
             return false;
         }
+    } else if bytes.len() > 2 && bytes[0] == b'0' && matches!(bytes[1], b'b' | b'B') {
+        // HLSL binary literal (`0b1010`): integer-typed like hex.
+        i = 2;
+        let bin_start = i;
+        while i < bytes.len() && matches!(bytes[i], b'0' | b'1') {
+            i += 1;
+        }
+        if i == bin_start {
+            return false;
+        }
     } else {
         while i < bytes.len() && bytes[i].is_ascii_digit() {
             i += 1;
@@ -9290,7 +9348,7 @@ fn drop_unwritten_fragment_inputs(frag_450: &str, vert: &naga::Module) -> String
                 let first = after.split_whitespace().next().unwrap_or("");
                 if matches!(
                     first,
-                    "flat" | "centroid" | "noperspective" | "sample" | "smooth"
+                    "flat" | "centroid" | "noperspective" | "sample" | "smooth" | "invariant"
                 ) && after.len() > first.len()
                 {
                     after = after[first.len()..].trim_start();
@@ -9799,6 +9857,7 @@ fn wrapped_decl_starter(code: &str, keywords: &[&str]) -> bool {
                 | "centroid"
                 | "noperspective"
                 | "sample"
+                | "invariant"
         ) {
             continue;
         }
@@ -10094,6 +10153,7 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
                                         | "centroid"
                                         | "noperspective"
                                         | "sample"
+                                        | "invariant"
                                 ) && rest.len() > first.len()
                                 {
                                     rest = rest[first.len()..].trim_start();
@@ -10136,9 +10196,18 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
                 continue;
             }
             // Precision qualifiers may precede the keyword, as in the
-            // translator's `attr_input` strip.
+            // translator's `attr_input` strip — interleaved with
+            // `layout(…)` prefixes in any order (`layout(…) highp in …`,
+            // `flat layout(…) in …`), mirroring the 450 rewrite's
+            // `attr_input` loop, or the qualifier strip stops at the
+            // layout token and the attribute falls through unlocated.
             let mut r = t;
             loop {
+                let after_layout = skip_layout_prefix(r);
+                if after_layout.len() < r.trim_start().len() {
+                    r = after_layout;
+                    continue;
+                }
                 let first = r.split_whitespace().next().unwrap_or("");
                 if matches!(
                     first,
@@ -10150,6 +10219,7 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
                         | "centroid"
                         | "noperspective"
                         | "sample"
+                        | "invariant"
                 ) && r.len() > first.len()
                 {
                     r = r[first.len()..].trim_start();
@@ -10178,6 +10248,11 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
                         tail = &tail[..semi];
                     }
                     loop {
+                        let after_layout = skip_layout_prefix(tail);
+                        if after_layout.len() < tail.trim_start().len() {
+                            tail = after_layout;
+                            continue;
+                        }
                         let first = tail.split_whitespace().next().unwrap_or("");
                         if matches!(
                             first,
@@ -10189,6 +10264,7 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
                                 | "centroid"
                                 | "noperspective"
                                 | "sample"
+                                | "invariant"
                         ) && tail.len() > first.len()
                         {
                             tail = tail[first.len()..].trim_start();
@@ -10214,9 +10290,15 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
                 pending.push_front(remainder.to_string());
             }
             // Type token, skipping the qualifiers the translator's
-            // slot computation skips.
+            // slot computation skips (interleaved `layout(…)` too,
+            // like the 450 rewrite's type-token loop).
             let mut attr_rest = decl_rest;
             loop {
+                let after_layout = skip_layout_prefix(attr_rest);
+                if after_layout.len() < attr_rest.trim_start().len() {
+                    attr_rest = after_layout;
+                    continue;
+                }
                 let first = attr_rest.split_whitespace().next().unwrap_or("");
                 if matches!(
                     first,
@@ -10228,6 +10310,7 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
                         | "centroid"
                         | "noperspective"
                         | "sample"
+                        | "invariant"
                 ) && attr_rest.len() > first.len()
                 {
                     attr_rest = attr_rest[first.len()..].trim_start();
@@ -11095,6 +11178,7 @@ fn resumed_decl_prefix(masked_acc: &str) -> Option<String> {
                     | "centroid"
                     | "noperspective"
                     | "sample"
+                    | "invariant"
                     | "const"
                     | "static"
             ) && t.len() > first.len()
@@ -13296,6 +13380,7 @@ fn upgrade_to_naga_glsl450(
                                         | "centroid"
                                         | "noperspective"
                                         | "sample"
+                                        | "invariant"
                                 ) && rest.len() > first.len()
                                 {
                                     rest = rest[first.len()..].trim_start();
@@ -13397,6 +13482,7 @@ fn upgrade_to_naga_glsl450(
                             | "centroid"
                             | "noperspective"
                             | "sample"
+                            | "invariant"
                     ) && r.len() > first.len()
                     {
                         r = r[first.len()..].trim_start();
@@ -13467,6 +13553,7 @@ fn upgrade_to_naga_glsl450(
                             | "centroid"
                             | "noperspective"
                             | "sample"
+                            | "invariant"
                     ) && attr_rest.len() > first.len()
                     {
                         attr_rest = attr_rest[first.len()..].trim_start();
@@ -13617,6 +13704,7 @@ fn upgrade_to_naga_glsl450(
                                     | "centroid"
                                     | "noperspective"
                                     | "sample"
+                                    | "invariant"
                                     | "varying"
                                     | "in"
                                     | "out"
@@ -13664,6 +13752,7 @@ fn upgrade_to_naga_glsl450(
                                     | "centroid"
                                     | "noperspective"
                                     | "sample"
+                                    | "invariant"
                             ) && base.len() > first.len()
                             {
                                 base = base[first.len()..].trim_start();
@@ -13694,6 +13783,7 @@ fn upgrade_to_naga_glsl450(
                                         | "centroid"
                                         | "noperspective"
                                         | "sample"
+                                        | "invariant"
                                 ) && rest.len() > first.len()
                                 {
                                     rest = rest[first.len()..].trim_start();
@@ -13740,7 +13830,14 @@ fn upgrade_to_naga_glsl450(
                             }
                         } else if matches!(
                             tok,
-                            "highp" | "mediump" | "lowp" | "smooth" | "varying" | "in" | "out"
+                            "highp"
+                                | "mediump"
+                                | "lowp"
+                                | "smooth"
+                                | "invariant"
+                                | "varying"
+                                | "in"
+                                | "out"
                         ) {
                             continue;
                         } else {
@@ -13870,6 +13967,7 @@ fn upgrade_to_naga_glsl450(
                                     | "centroid"
                                     | "noperspective"
                                     | "sample"
+                                    | "invariant"
                             ) && decl_start.len() > first.len()
                             {
                                 decl_start = decl_start[first.len()..].trim_start();

@@ -12,6 +12,7 @@ import { useFeedback } from '../src/store/feedback';
 import { getSettingsBusyState, setSettingsBusy } from '../src/components/settingsBusy';
 import { OFFLINE_NOTICE } from '../src/lib/format';
 import { WriteQueue } from '../src/lib/writeQueue';
+import { sortLibrary } from '../src/components/views/AllWallpapersView';
 
 /** Wallpaper tiles (focusable, not clickable: the highlight marks the current wallpaper). */
 const tileEls = () => Array.from(document.querySelectorAll<HTMLElement>('[data-grid-select]'));
@@ -1276,5 +1277,87 @@ describe('settings and displays additions', () => {
       expect(unspannedMonitors.find((m) => m.monitorId === partner.monitorId)?.volume).toBe(0.25);
       expect(unspannedMonitors.find((m) => m.monitorId === useAppStore.getState().monitors[0].monitorId)?.volume).toBe(0.25);
     });
+  });
+
+  it('round-50 #95: PhotosApi backup-gate NEXT — while a backup import holds, Next photo refuses up front (error toast, ZERO rotate invokes, shared claim released immediately so the button is not wedged) and focus stays on Next (its settle record cleared on the gate refusal); clearing the hold, Next rotates', async () => {
+    await open('Photography');
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const invokeSpy = vi.spyOn(internals, 'invoke');
+    const rotates = () => invokeSpy.mock.calls.filter(([c]) => c === 'photo_rotate_next' || c === 'playback_next').length;
+    try {
+      // The PhotosApiView Next specifically (data-settle-key="next-photo"):
+      // the global PlaybackBar has its own 'Next photo' button whose
+      // handler is a different surface (its rotate would mask this gate).
+      await vi.waitFor(() => expect(document.querySelector('[data-settle-key="next-photo"]')).toBeTruthy());
+      const nextBtn = document.querySelector('[data-settle-key="next-photo"]') as HTMLButtonElement;
+      await act(async () => { setSettingsBusy({ backupAction: 'import' }); });
+      nextBtn.focus();
+      expect(document.activeElement).toBe(nextBtn);
+      const rotatesBefore = rotates();
+      await act(async () => { fireEvent.click(nextBtn); });
+      await act(async () => {});
+      // Gate refused BEFORE the claim/rotate: no backend rotation at all.
+      expect(rotates()).toBe(rotatesBefore);
+      await vi.waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'error' && t.message.includes('A backup is being restored'))).toBe(true));
+      // Settle-focus: the refusal cleared this caller's settle record —
+      // focus was never moved off Next (no reclaim, no strand to body).
+      expect(document.activeElement).toBe(nextBtn);
+      expect(nextBtn.disabled).toBe(false); // claim released immediately, not held to the failsafe
+      // Hold cleared: the very next click rotates (claim not wedged).
+      await act(async () => { setSettingsBusy({ backupAction: null }); });
+      await act(async () => { fireEvent.click(nextBtn); });
+      await vi.waitFor(() => expect(rotates()).toBe(rotatesBefore + 1));
+    } finally {
+      invokeSpy.mockRestore();
+      await act(async () => { setSettingsBusy({ backupAction: null }); });
+    }
+  });
+
+  it('round-50 #96: sortLibrary TYPE — primary key is the canonical type LABEL (application < photo < scene < video < web, padded/cased types canonicalized), name only breaks ties within a type', () => {
+    const mk = (wallpaperId: string, title: string, type: string) => ({ wallpaperId, title, type, bytes: 1 }) as never;
+    const items = [
+      mk('w:aaa-video', 'AAA Video', ' VIDEO '),
+      mk('w:zzz-scene', 'ZZZ Scene', 'scene'),
+      mk('w:bbb-web', 'BBB Web', 'web'),
+      mk('w:yyy-app', 'YYY App', 'application'),
+      mk('w:aaa-scene', 'AAA Scene', 'Scene'),
+      mk('w:mmm-photo', 'MMM Photo', 'photo'),
+    ];
+    expect(sortLibrary(items, 'type').map((w) => w.title)).toEqual([
+      'YYY App', 'MMM Photo', 'AAA Scene', 'ZZZ Scene', 'AAA Video', 'BBB Web',
+    ]);
+    // Input order preserved (no mutation of the caller's array).
+    expect(items.map((w) => (w as unknown as { title: string }).title)).toEqual([
+      'AAA Video', 'ZZZ Scene', 'BBB Web', 'YYY App', 'AAA Scene', 'MMM Photo',
+    ]);
+  });
+
+  it('round-50 #96: sortLibrary DEFAULT (title_desc) is the EXACT reverse of A–Z whatever the input order, and an unknown sort value falls to the same default', () => {
+    const mk = (wallpaperId: string, title: string) => ({ wallpaperId, title, type: 'scene', bytes: 1 }) as never;
+    const shuffled = [mk('w:mmm', 'MMM'), mk('w:aaa-video', 'AAA Video'), mk('w:zzz', 'ZZZ'), mk('w:aaa-scene', 'AAA Scene'), mk('w:bbb', 'BBB')];
+    const asc = sortLibrary(shuffled, 'name').map((w) => w.title);
+    expect(asc).toEqual(['AAA Scene', 'AAA Video', 'BBB', 'MMM', 'ZZZ']);
+    expect(sortLibrary(shuffled, 'title_desc').map((w) => w.title)).toEqual([...asc].reverse());
+    expect(sortLibrary(shuffled, 'bogus' as never).map((w) => w.title)).toEqual([...asc].reverse());
+    expect(sortLibrary([...shuffled].reverse(), 'title_desc').map((w) => w.title)).toEqual([...asc].reverse());
+  });
+
+  it('round-50 #96: Library sort SELECTED default — fresh prefs, legacy recent, and bogus persisted sorts all select Title Z–A in the Sort library dropdown', async () => {
+    const comboText = () => screen.getByRole('combobox', { name: 'Sort library' }).textContent;
+    localStorage.removeItem('truongpaper.library');
+    await act(async () => { render(<App />); });
+    await screen.findByRole('button', { name: 'Details for Neon Rain City' });
+    expect(comboText()).toContain('Title Z–A');
+    cleanup();
+    localStorage.setItem('truongpaper.library', JSON.stringify({ filter: 'all', sort: 'recent' }));
+    await act(async () => { render(<App />); });
+    await screen.findByRole('button', { name: 'Details for Neon Rain City' });
+    expect(comboText()).toContain('Title Z–A');
+    cleanup();
+    localStorage.setItem('truongpaper.library', JSON.stringify({ filter: 'all', sort: 'bogus-sort' }));
+    await act(async () => { render(<App />); });
+    await screen.findByRole('button', { name: 'Details for Neon Rain City' });
+    expect(comboText()).toContain('Title Z–A');
   });
 });

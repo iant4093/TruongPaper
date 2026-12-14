@@ -553,41 +553,129 @@ fn suffix_variant_keys(value: &str) -> Vec<String> {
 /// folder that no longer exists (its parent still does), and resolves a
 /// junction/symlink component of a *stored* path to the physical form the
 /// deleting-set/marker readers canonicalize to.
+/// Appends `rest`'s components to `out` resolving `.`/`..` and symlink
+/// components PHYSICALLY, component by component: a symlink component
+/// is substituted with its `read_link` target (even when dangling —
+/// `canonicalize` fails there, which is exactly how a lexical append
+/// used to collapse `<root>\link\..\old` to `<root>\old` while the
+/// physical folder is the link target's parent), and a following `..`
+/// then pops the substituted physical component. Components already
+/// resolved by the OS (`canonicalize` of an existing prefix) arrive
+/// symlink-free, so this only re-walks the not-yet-existing tail.
+fn append_components_physically(mut out: PathBuf, rest: &Path) -> PathBuf {
+    use std::collections::VecDeque;
+    use std::path::Component;
+    enum Comp {
+        Normal(std::ffi::OsString),
+        Parent,
+    }
+    fn comp_of(component: Component<'_>) -> Option<Comp> {
+        match component {
+            Component::CurDir => None,
+            Component::ParentDir => Some(Comp::Parent),
+            Component::Normal(os) => Some(Comp::Normal(os.to_os_string())),
+            // Root/prefix components of a relative tail do not occur;
+            // an absolute symlink target is split by the caller below.
+            _ => None,
+        }
+    }
+    // A whole-path fallback append carries the path's own root/prefix
+    // components first (a stripped tail never does).
+    let mut rest_comps = rest.components().peekable();
+    if out.as_os_str().is_empty() {
+        while let Some(component) = rest_comps.peek() {
+            match component {
+                Component::Normal(_) | Component::ParentDir => break,
+                Component::CurDir => {
+                    rest_comps.next();
+                }
+                other => {
+                    out.push(other.as_os_str());
+                    rest_comps.next();
+                }
+            }
+        }
+    }
+    let mut queue: VecDeque<Comp> = rest_comps.filter_map(comp_of).collect();
+    let mut depth = out
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count();
+    // Bound symlink substitutions so a link cycle cannot spin forever.
+    let mut substitutions = 0usize;
+    while let Some(comp) = queue.pop_front() {
+        match comp {
+            Comp::Parent => {
+                if depth > 0 {
+                    out.pop();
+                    depth -= 1;
+                } else if !out.is_absolute() {
+                    out.push("..");
+                }
+                // At an absolute root: drop the `..`.
+            }
+            Comp::Normal(name) => {
+                out.push(&name);
+                depth += 1;
+                let is_link =
+                    std::fs::symlink_metadata(&out).is_ok_and(|meta| meta.file_type().is_symlink());
+                if !is_link || substitutions >= 40 {
+                    continue;
+                }
+                let Ok(target) = std::fs::read_link(&out) else {
+                    continue;
+                };
+                substitutions += 1;
+                out.pop();
+                depth -= 1;
+                if target.is_absolute() {
+                    // Reset to the target's root/prefix, then requeue
+                    // its remaining components at the front.
+                    let mut new_out = PathBuf::new();
+                    let mut tcomps: Vec<Comp> = Vec::new();
+                    for component in target.components() {
+                        match component {
+                            Component::ParentDir => tcomps.push(Comp::Parent),
+                            Component::Normal(os) => tcomps.push(Comp::Normal(os.to_os_string())),
+                            Component::CurDir => {}
+                            other => new_out.push(other.as_os_str()),
+                        }
+                    }
+                    out = new_out;
+                    depth = 0;
+                    for c in tcomps.into_iter().rev() {
+                        queue.push_front(c);
+                    }
+                } else {
+                    let tcomps: Vec<Comp> = target.components().filter_map(comp_of).collect();
+                    for c in tcomps.into_iter().rev() {
+                        queue.push_front(c);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn canonical_or_lexical_path(path: &Path) -> PathBuf {
     let mut existing = path.to_path_buf();
     loop {
         if let Ok(canon) = existing.canonicalize() {
-            let mut out = canon;
             if let Ok(rest) = path.strip_prefix(&existing) {
-                for component in rest.components() {
-                    match component {
-                        std::path::Component::CurDir => {}
-                        std::path::Component::ParentDir => {
-                            out.pop();
-                        }
-                        other => out.push(other.as_os_str()),
-                    }
-                }
+                return append_components_physically(canon, rest);
             }
-            return out;
+            return canon;
         }
         match existing.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => existing = parent.to_path_buf(),
             _ => break,
         }
     }
-    // No existing ancestor at all (relative path in a missing directory): lexical only.
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+    // No existing ancestor at all (relative path in a missing directory):
+    // still resolve component-wise so a `..` after an existing relative
+    // symlink component pops its physical target, not the lexical name.
+    append_components_physically(PathBuf::new(), path)
 }
 
 /// The canonical-or-lexical form of `path` as a plain (verbatim-stripped,
@@ -3115,22 +3203,89 @@ fn create_link_at(target: &Path, link: &Path, is_dir: bool) -> std::io::Result<(
     }
 }
 
+/// Points the existing link at `link` at `new_target`, creating the
+/// replacement BEFORE the old link is disturbed where the platform
+/// allows it: for a FILE link the new link is made at a unique temp
+/// sibling path and rename-swapped over `link` (atomic on Unix,
+/// replace-existing on Windows), so a creation or rename failure
+/// leaves the original link intact at `link` — the old
+/// remove-then-recreate order lost the entry entirely when creation
+/// failed after the removal (and its restore recreation could fail
+/// too). Directory links/junctions keep remove-then-recreate: a
+/// rename cannot replace a directory link over the existing one.
+fn replace_link_with_target(
+    link: &Path,
+    new_target: &Path,
+    target_is_dir: bool,
+) -> std::io::Result<()> {
+    if target_is_dir {
+        remove_link_at(link, target_is_dir)?;
+        return create_link_at(new_target, link, target_is_dir);
+    }
+    static REMAP_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = link.parent().filter(|p| !p.as_os_str().is_empty());
+    let file_name = link
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "link".to_string());
+    for _attempt in 0..16 {
+        let tmp_name = format!(
+            ".{file_name}.truongpaper-remap-{}-{}",
+            std::process::id(),
+            REMAP_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let tmp = match parent {
+            Some(parent) => parent.join(&tmp_name),
+            None => PathBuf::from(&tmp_name),
+        };
+        match create_link_at(new_target, &tmp, false) {
+            Ok(()) => match std::fs::rename(&tmp, link) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    // Swap failed: the old link at `link` is untouched;
+                    // drop the temp sibling and surface the error.
+                    let _ = remove_link_at(&tmp, false);
+                    return Err(err);
+                }
+            },
+            // Name collision with a stale temp sibling: try the next.
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                // Creation failed before anything replaced the old
+                // link: `link` still carries its original target.
+                let _ = remove_link_at(&tmp, false);
+                return Err(err);
+            }
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a temp sibling name for link remap",
+    ))
+}
+
 /// Recreates the link at `link` with the `mapped` target. On failure the
 /// original target text is restored so the entry is never lost — and a
 /// restore failure surfaces instead of the original error's masking it
 /// (the caller rolls back `done`, which already records this entry).
+/// For file links the replacement is rename-swapped in
+/// ([`replace_link_with_target`]), so a failed remap normally leaves
+/// the original link untouched and the restore below is a no-op
+/// safety net (either way it re-points `link` through the same
+/// create-before-delete swap).
 fn remap_one_link(
     link: &Path,
     target: &Path,
     target_is_dir: bool,
     mapped: &Path,
 ) -> std::io::Result<()> {
-    remove_link_at(link, target_is_dir)?;
-    if let Err(err) = create_link_at(mapped, link, target_is_dir) {
-        return Err(match create_link_at(target, link, target_is_dir) {
-            Ok(()) => err,
-            Err(restore_err) => restore_err,
-        });
+    if let Err(err) = replace_link_with_target(link, mapped, target_is_dir) {
+        return Err(
+            match replace_link_with_target(link, target, target_is_dir) {
+                Ok(()) => err,
+                Err(restore_err) => restore_err,
+            },
+        );
     }
     Ok(())
 }
@@ -3382,10 +3537,11 @@ fn rollback(done: &[MovedEntry]) {
         if std::fs::read_link(&entry.from).ok().as_ref() == Some(original) {
             continue;
         }
-        let current_is_dir = link_is_dir_own(&meta, Path::new(""));
-        if remove_link_at(&entry.from, current_is_dir).is_ok() {
-            let _ = create_link_at(original, &entry.from, entry.original_link_is_dir);
-        }
+        // Restore through the same create-before-delete swap as the
+        // remap (file links): a failed restore recreation must not
+        // leave the entry with no link at all where the remove-first
+        // order would have unlinked it before failing.
+        let _ = replace_link_with_target(&entry.from, original, entry.original_link_is_dir);
     }
 }
 
@@ -4739,6 +4895,127 @@ mod tests {
         assert!(marker_matches(&real, &link));
         assert!(marker_matches(&link, &real));
         assert!(!marker_matches(&real, &root.join("elsewhere")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn marker_matches_resolves_dotdot_through_a_dangling_link_physically() {
+        // Slice-97 leg: `<root>/link/../old` where `link` dangles to
+        // `<root>/other/gone` names `<root>/other/old` physically —
+        // NOT the lexical collapse `<root>/old`. The canonical
+        // compare must resolve `..` through the dangling link
+        // component-wise (via `read_link`), never lexically.
+        let root = temp("dangling-dotdot-marker");
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(other.join("gone"), &link).unwrap();
+        let via_link = link.join("..").join("old");
+        assert!(marker_matches(&via_link, &other.join("old")));
+        assert!(marker_matches(&other.join("old"), &via_link));
+        assert!(!marker_matches(&via_link, &root.join("old")));
+        assert_eq!(
+            canonical_dir_string(&via_link),
+            canonical_dir_string(&other.join("old"))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn db_presence_blocked_legs() {
+        // Slice-97 Blocked legs: every non-regular entry at the DB
+        // path blocks (never reads as absent), while a regular file
+        // or a symlink to one is present.
+        let root = temp("db-presence-blocked");
+        let file = root.join("real.db");
+        std::fs::write(&file, b"db").unwrap();
+        let dir = root.join("a-directory.db");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dangling = root.join("dangling.db");
+        std::os::unix::fs::symlink(root.join("gone.db"), &dangling).unwrap();
+        let to_file = root.join("link-to-file.db");
+        std::os::unix::fs::symlink(&file, &to_file).unwrap();
+        let to_dir = root.join("link-to-dir.db");
+        std::os::unix::fs::symlink(&dir, &to_dir).unwrap();
+        assert!(matches!(db_presence(&file), DbPresence::Present));
+        assert!(matches!(
+            db_presence(&root.join("absent.db")),
+            DbPresence::Absent
+        ));
+        assert!(matches!(db_presence(&dir), DbPresence::Blocked));
+        assert!(matches!(db_presence(&dangling), DbPresence::Blocked));
+        assert!(matches!(db_presence(&to_file), DbPresence::Present));
+        assert!(matches!(db_presence(&to_dir), DbPresence::Blocked));
+        // The unknown-error sweep surfaces Blocked, and stays quiet
+        // for a present/absent pair.
+        assert!(db_presence_unknown_error(&[dangling.clone()]).is_some());
+        assert!(db_presence_unknown_error(&[file.clone(), root.join("absent.db")]).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rewrite_moved_paths_per_column_nontext_legs() {
+        // Slice-97 per-column legs: a non-TEXT value in one column
+        // must not shield the TEXT value in the OTHER column from
+        // rewriting, and the per-column UPDATE must leave the
+        // non-TEXT column byte-for-byte untouched.
+        let root = temp("rewrite-per-column");
+        let old = root.join("old");
+        let new = root.join("new");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        let conn = crate::state::test_db();
+        let blob = rusqlite::types::Value::Blob(vec![0xEE, 0x01]);
+        conn.execute(
+            "INSERT INTO wallpaper_configs
+                 (wallpaper_id, title, wallpaper_type, install_dir, preview_path, updated_at)
+             VALUES ('a', 't', 'scene', ?1, ?2, 0)",
+            params![old.join("w1").to_string_lossy().into_owned(), blob.clone()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO wallpaper_configs
+                 (wallpaper_id, title, wallpaper_type, install_dir, preview_path, updated_at)
+             VALUES ('b', 't', 'scene', ?1, ?2, 0)",
+            params![
+                blob,
+                old.join("w2").join("p.jpg").to_string_lossy().into_owned()
+            ],
+        )
+        .unwrap();
+        rewrite_moved_paths(&conn, &old, &new).unwrap();
+        let read = |id: &str| -> (String, String, Option<String>, Option<String>) {
+            conn.query_row(
+                "SELECT typeof(install_dir), typeof(preview_path),
+                        CASE WHEN typeof(install_dir) = 'text' THEN install_dir END,
+                        CASE WHEN typeof(preview_path) = 'text' THEN preview_path END
+                 FROM wallpaper_configs WHERE wallpaper_id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        };
+        let (inst_ty, prev_ty, inst, prev) = read("a");
+        assert_eq!(inst_ty, "text");
+        assert_eq!(prev_ty, "blob", "non-TEXT preview untouched");
+        assert_eq!(
+            inst.unwrap().replace('\\', "/"),
+            new.join("w1").to_string_lossy().replace('\\', "/")
+        );
+        assert!(prev.is_none());
+        let (inst_ty, prev_ty, inst, prev) = read("b");
+        assert_eq!(inst_ty, "blob", "non-TEXT install untouched");
+        assert_eq!(prev_ty, "text");
+        assert_eq!(
+            prev.unwrap().replace('\\', "/"),
+            new.join("w2")
+                .join("p.jpg")
+                .to_string_lossy()
+                .replace('\\', "/")
+        );
+        assert!(inst.is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 

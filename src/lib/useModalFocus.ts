@@ -3590,6 +3590,18 @@ export function useModalFocus(
   // token). A queued-but-unflushed registration is cancelled on cleanup
   // so a dialog unmounted before the flush never lands a phantom layer.
   const layerRef = useRef<symbol | null>(null);
+  // Scope record registered in the LAYOUT effect (round-50) and reused
+  // by the passive effect: the focus-outside tracker ignores focus
+  // inside any registered scope (see ensureFocusOutsideTracker), but a
+  // record pushed only in the passive effect leaves a commit window —
+  // descendant layout effects / autoFocus focusing inside this dialog
+  // BEFORE the passive registration lands get stored by the tracker as
+  // the "outside opener", clobbering the true pre-mount element.
+  // Registering during layout (before passive focus) closes that
+  // window; removal stays owned by the passive cleanup (the layout
+  // cleanup below only removes a record whose passive effect never
+  // ran — see its guard).
+  const layoutScopeRef = useRef<ModalScopeRecord | null>(null);
   // Layout-effect capture of the pre-modal focused element: passive
   // effects run child-before-parent, so in a SAME-COMMIT nested mount
   // the child's passive effect focuses inside the child FIRST and the
@@ -3656,12 +3668,50 @@ export function useModalFocus(
         }
       } catch { /* scope retarget guarded */ }
     });
+    // Register the scope root NOW, in layout (round-50): the
+    // focus-outside tracker containment-checks every registered scope
+    // (ensureFocusOutsideTracker), so a descendant/autoFocus focusin
+    // inside this dialog during the commit — before the passive
+    // effect below registers — is ignored instead of clobbering the
+    // tracked pre-mount opener. The record is created once per hook
+    // instance (layoutScopeRef) and reused by the passive effect,
+    // which stamps its layer token on it.
+    let layoutScope: ModalScopeRecord | null = null;
+    try {
+      let rec = layoutScopeRef.current;
+      if (!rec) {
+        rec = { dialogRef, initialFocusRef, token: null, lastFocused: null };
+        layoutScopeRef.current = rec;
+      }
+      try { rec.dialogRef = dialogRef; } catch { /* per-field guarded */ }
+      try { rec.initialFocusRef = initialFocusRef; } catch { /* per-field guarded */ }
+      try { rec.token = null; } catch { /* per-field guarded */ }
+      try { rec.lastFocused = null; } catch { /* per-field guarded */ }
+      if (!openModalScopes.includes(rec)) openModalScopes.push(rec);
+      layoutScope = rec;
+    } catch { layoutScope = null; }
     // Cancel the queued entry WHENEVER it still exists (not only when no
     // token landed): a direct passive push / retry flush may have set
     // layerRef while this entry is STILL queued (unflushed or awaiting
     // its bounded retry), and leaving it uncancelled let the later flush
     // land a phantom token after this dialog already cleaned up.
-    return () => { pending.cancelled = true; };
+    return () => {
+      pending.cancelled = true;
+      // Layout-cleanup scope removal (round-50): covers the unmount-
+      // before-passive case (the passive cleanup that normally splices
+      // the record never ran, which would leak the scope root into
+      // the tracker's containment set forever). On a normal unmount /
+      // active flip the splice is idempotent — the passive cleanup's
+      // own splice simply finds nothing (its removal precedes its
+      // top-remaining resolution either way), and a re-run setup
+      // re-pushes the same record.
+      try {
+        if (layoutScope) {
+          const at = openModalScopes.indexOf(layoutScope);
+          if (at >= 0) openModalScopes.splice(at, 1);
+        }
+      } catch { /* scope removal best-effort */ }
+    };
   }, [active, dialogRef, initialFocusRef]);
   useEffect(() => {
     if (!active) return;
@@ -3727,8 +3777,24 @@ export function useModalFocus(
     // ModalScopeRecord): the record's last-focused element is tracked on
     // focusin inside the dialog so a child's close can land back inside
     // this scope when its saved previous predates this scope's focus.
-    const scopeRecord: ModalScopeRecord = { dialogRef, initialFocusRef, token: layer, lastFocused: null };
-    openModalScopes.push(scopeRecord);
+    // Reuse the layout-registered record (round-50, see layoutScopeRef)
+    // so the tracker's containment set covers this dialog from the
+    // commit onward with no passive-registration window; stamp the
+    // passive layer token on it and push only if absent (a layout
+    // cleanup + re-run may have spliced/re-pushed it interleaved with
+    // this effect's own cleanup bookkeeping).
+    const scopeRecord: ModalScopeRecord = ((): ModalScopeRecord => {
+      let rec = layoutScopeRef.current;
+      if (!rec) {
+        rec = { dialogRef, initialFocusRef, token: layer, lastFocused: null };
+        layoutScopeRef.current = rec;
+      }
+      try { rec.dialogRef = dialogRef; } catch { /* per-field guarded */ }
+      try { rec.initialFocusRef = initialFocusRef; } catch { /* per-field guarded */ }
+      try { rec.token = layer; } catch { /* per-field guarded */ }
+      if (!openModalScopes.includes(rec)) openModalScopes.push(rec);
+      return rec;
+    })();
     const onScopeFocusIn = (event: FocusEvent) => {
       const target = event.target;
       const dialog = safeDialogRefElement(dialogRef);
@@ -4806,11 +4872,45 @@ export function useModalFocus(
       // the rescue focusin below is inside-dialog focus the tracker
       // ignores — without this restore the exit target would pose
       // as the pre-mount opener for the next modal's fallback.
+      // Round-50 normalization: a usable previous (connected, not
+      // body/html, outside THIS dialog AND outside every OTHER open
+      // scope) is restored as the tracker opener — never store a
+      // previous that lives inside another still-open scope. When
+      // previous is body/null/disconnected/inside-a-scope, the
+      // transient exit target the tracker just stored is CLEARED
+      // (only when the tracker still holds THAT transient — a
+      // legitimate earlier opener the exit focusin never overwrote,
+      // e.g. an exit landing on <body> which the tracker ignores,
+      // is left untouched).
       try {
         const prevEl = previous as HTMLElement | null;
-        if (prevEl && prevEl.isConnected && prevEl !== document.body && prevEl !== document.documentElement
-          && boundaryDialog && !composedContains(boundaryDialog, prevEl)) {
+        const prevUsableOutside = ((): boolean => {
+          try {
+            if (!prevEl || !prevEl.isConnected) return false;
+            if (prevEl === document.body || prevEl === document.documentElement) return false;
+            if (boundaryDialog && composedContains(boundaryDialog, prevEl)) return false;
+            for (const scope of openModalScopes) {
+              if (scope === scopeRecord) continue;
+              const scopeDialogEl = safeDialogRefElement(scope.dialogRef);
+              if (scopeDialogEl && composedContains(scopeDialogEl, prevEl)) return false;
+            }
+            return true;
+          } catch { return false; }
+        })();
+        if (prevUsableOutside && prevEl) {
           lastFocusOutsideDialog = prevEl;
+        } else {
+          const trackerNow = lastFocusOutsideDialog;
+          if (trackerNow) {
+            let holdsTransient = trackerNow === (target as HTMLElement);
+            if (!holdsTransient) {
+              try {
+                const deepNow = deepActiveElement(document) as HTMLElement | null;
+                holdsTransient = deepNow !== null && trackerNow === deepNow;
+              } catch { holdsTransient = false; }
+            }
+            if (holdsTransient) lastFocusOutsideDialog = null;
+          }
         }
       } catch { /* tracker restore is best-effort */ }
       if (!rescue || rescue === frame) {
@@ -5068,6 +5168,12 @@ export function useModalFocus(
             } else {
               focusTrackerIfDialogGone();
             }
+          } else {
+            // Disconnected prev (round-50): a captured opener that has
+            // since unmounted can never take focus — fall through to
+            // the tracker fallback like the body/null branch above
+            // instead of stranding focus on <body> with no restore.
+            focusTrackerIfDialogGone();
           }
         }
       }

@@ -97,6 +97,38 @@ describe('round-42 #98 browser-preview installer reset', () => {
     expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
   });
 
+  it('round-50 #98: label-switch PROBE — split/mismatched metadata (currentWindow=main, currentWebview=tray-popover) installed with tray-popover repairs EVERY label leg to tray-popover in one install while the invoke singleton + mutated backend survive; switching back repairs every leg to main the same way (a first-leg-wins probe would leave the webview leg stale)', async () => {
+    installBrowserPreviewMocksIfNeeded();
+    await invoke('settings_update', { settings: { fpsCap: 120 } });
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+    const internals = (window as unknown as {
+      __TAURI_INTERNALS__: {
+        invoke: unknown;
+        metadata: {
+          currentWindow: { label: string };
+          currentWebview: { label: string; windowLabel: string };
+        };
+      };
+    }).__TAURI_INTERNALS__;
+    const invokeBefore = internals.invoke;
+    // Tamper ONLY the webview legs: the install is now split/mismatched
+    // (window says main, webview says tray-popover). A probe that trusts
+    // the first leg it reads would misjudge this as a live main install.
+    internals.metadata.currentWebview.label = 'tray-popover';
+    internals.metadata.currentWebview.windowLabel = 'tray-popover';
+    expect(internals.metadata.currentWindow.label).toBe('main');
+    installBrowserPreviewMocksIfNeeded('tray-popover');
+    expect(getCurrentWindow().label).toBe('tray-popover');
+    expect(getCurrentWebview().label).toBe('tray-popover');
+    expect(internals.invoke).toBe(invokeBefore);
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+    installBrowserPreviewMocksIfNeeded();
+    expect(getCurrentWindow().label).toBe('main');
+    expect(getCurrentWebview().label).toBe('main');
+    expect(internals.invoke).toBe(invokeBefore);
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+  });
+
   it('round-44 #98: callback-field partial install — a live invoke whose callback field was deleted/non-function/throwing/with a bogus registry forces a FRESH reinstall (seed restored, fields usable again)', async () => {
     const internalsOf = () => (window as unknown as {
       __TAURI_INTERNALS__: Record<string, unknown>;

@@ -716,6 +716,26 @@ export const useFeedback = create<FeedbackState>((set, get) => {
             suffixTokensHolder.tokens = [...knownUnsettledConfirmTokens.keys()]
               .filter((candidate) => !presentTokens.has(candidate));
           }
+          // Queued-branch promotion: when the visible slot holds no live
+          // prompt (empty, shape-invalid, or a settled phantom), removing
+          // this queued entry must promote the next live queued question
+          // into the slot instead of leaving it stranded behind the
+          // empty/invalid occupant. A live visible prompt is kept.
+          const visibleFullSnap = latestVisible ? safeConfirmSnapshot(latestVisible.entry) : null;
+          if (confirmStateVersion !== versionAtUpdater) return {};
+          const visibleOccupied = !!visibleFullSnap?.shapeValid && !isConfirmTokenSettled(latestVisibleToken);
+          if (!visibleOccupied) {
+            const headSnap = snaps.find((snap) => !matches(snap.id, snap.token, snap.entry)
+              && snap.shapeValid && !isConfirmTokenSettled(snap.token));
+            if (headSnap) {
+              return {
+                confirm: headSnap.entry,
+                confirmQueue: snaps
+                  .filter((snap) => !matches(snap.id, snap.token, snap.entry) && snap !== headSnap)
+                  .map((snap) => snap.entry),
+              };
+            }
+          }
           return { confirmQueue: remainingEntries };
         }));
         const after = get();
@@ -1800,19 +1820,35 @@ useFeedback.subscribe((state, prev) => {
     // evicted like `answer()` evicts one — promote the queue head.
     const prevConfirmStrictToken = prevConfirmSnap
       ? tokenForConfirmEntryStrict(prevConfirmSnap.entry) : undefined;
-    const clearedForeignWithoutPromotion = stateConfirmMissing
-      && prevConfirmSnap !== null && prevConfirmStrictToken === undefined;
+    // Current slot liveness: an INVALID occupant (shape-invalid entry, or
+    // a settled phantom still sitting visible) is as absent as an empty
+    // slot for the promotion/flush triggers below — the old
+    // `stateConfirmMissing` (no readable-id snapshot) missed a
+    // shape-invalid occupant entirely, stranding the queue behind it.
+    const stateConfirmFullSnap = (() => { try { return safeConfirmSnapshot(state.confirm); } catch { return null; } })();
+    const stateSlotLive = !!stateConfirmFullSnap?.shapeValid
+      && !isConfirmTokenSettled(stateConfirmFullSnap
+        ? tokenForConfirmEntry(stateConfirmFullSnap.entry, stateConfirmFullSnap.id) : undefined);
+    const stateSlotEmptyOrInvalid = stateConfirmMissing || !stateSlotLive;
+    const stateQueueNonEmpty = stateQueue.length > 0;
+    // Foreign/invalid-head promotion also fires when the PREVIOUS slot held
+    // no readable snapshot at all (empty, or an invalid no-id occupant)
+    // and a queue is now stranded behind an empty/invalid current slot:
+    // there is no real head whose clearance would flush the queue, so the
+    // queue head promotes instead.
+    const clearedForeignWithoutPromotion = stateSlotEmptyOrInvalid && stateQueueNonEmpty
+      && (prevConfirmSnap === null || prevConfirmStrictToken === undefined);
     // Capture the partial-reset shape BEFORE the orphan loop below settles the
     // dropped visible request (which would make this check see it as settled):
     // visible cleared, queue left behind, no promotion — see the branch below.
     // A foreign/borrowed head (strict token undefined) is NOT this shape.
-    const clearedWithoutPromotion = stateConfirmMissing && prevConfirmId !== null
+    const clearedWithoutPromotion = stateSlotEmptyOrInvalid && prevConfirmId !== null
       && prevConfirmStrictToken !== undefined && !isConfirmTokenSettled(prevConfirmToken);
     // A cleared visible confirm that had ALREADY settled (its answer landed, but
     // the promotion was dropped by the same reset) is also a clear without
     // promotion — except its queued questions must be PROMOTED, not resolved
     // false: the visible answer already settled the head of the line.
-    const clearedSettledWithoutPromotion = stateConfirmMissing && prevConfirmId !== null && isConfirmTokenSettled(prevConfirmToken);
+    const clearedSettledWithoutPromotion = stateSlotEmptyOrInvalid && prevConfirmId !== null && isConfirmTokenSettled(prevConfirmToken);
     const prevSnapshots: Array<{ entry: ConfirmRequest; id: number; token: object | undefined }> = [
       ...(prevConfirmSnap ? [{ entry: prevConfirmSnap.entry, id: prevConfirmSnap.id, token: prevConfirmToken }] : []),
       // Token-strict prev tokens: a prev foreign/clone entry squatting on a
@@ -1997,8 +2033,12 @@ useFeedback.subscribe((state, prev) => {
             if (!finalQueueDetailed.incomplete) {
               const finalQueue = finalQueueDetailed.items;
               const finalLive = liveQueueOf(finalQueue);
-              const versionStable = confirmStateVersion === versionAtSnapshot;
+              // Slot-free re-read FIRST, version captured AFTER it: an ask
+              // seeded during the free-slot read bumps the version, and
+              // the recheck must catch it instead of pairing a stale
+              // version verdict with the fresh slot read.
               const slotStillFree = !confirmSlotOccupiedIn(safeGetState() ?? state);
+              const versionStable = confirmStateVersion === versionAtSnapshot;
               if (versionStable && slotStillFree) {
                 if (finalLive.length > 0) {
                   safeSet(() => useFeedback.setState({ confirm: finalLive[0], confirmQueue: finalLive.slice(1) }));
@@ -2115,8 +2155,12 @@ useFeedback.subscribe((state, prev) => {
               for (const target of finalTargets) {
                 if (target && rawResolversByToken.has(target)) finalWillSettle.add(target);
               }
-              const versionStable = confirmStateVersion === versionAtSnapshot;
+              // Slot-free re-read FIRST, version captured AFTER it: an ask
+              // seeded during the free-slot read bumps the version, and
+              // the recheck must catch it instead of pairing a stale
+              // version verdict with the fresh slot read.
               const slotStillFree = !confirmSlotOccupiedIn(safeGetState() ?? state);
+              const versionStable = confirmStateVersion === versionAtSnapshot;
               if (versionStable && slotStillFree) {
                 for (const snap of finalSnaps) {
                   try {

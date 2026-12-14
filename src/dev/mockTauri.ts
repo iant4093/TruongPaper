@@ -1817,16 +1817,46 @@ export function createMockBackend(
     };
   };
 
+  /** Canonical numeric-twin key: an optional `workshop:` prefix stripped
+   *  and leading zeros dropped, so `workshop:00123`, `00123` and `123` are
+   *  one wallpaper. Non-numeric ids have no canonical key (null). */
+  const canonicalNumericWallpaperKey = (value: unknown): string | null => {
+    try {
+      if (typeof value !== 'string') return null;
+      let bare = rustTrim(value);
+      if (/^workshop:/i.test(bare)) bare = rustTrim(bare.slice('workshop:'.length));
+      if (!/^\d+$/.test(bare)) return null;
+      return bare.replace(/^0+(?=\d)/, '');
+    } catch { return null; }
+  };
+
+  /** Wallpaper-id equivalence for the mock: trim-equivalent spellings, or
+   *  canonical numeric twins (see `canonicalNumericWallpaperKey`). */
+  const wallpaperIdsEquivalentForMock = (a: unknown, b: unknown): boolean => {
+    try {
+      if (typeof a !== 'string' || typeof b !== 'string') return false;
+      const trimmedA = rustTrim(a);
+      if (trimmedA !== '' && trimmedA === rustTrim(b)) return true;
+      const keyA = canonicalNumericWallpaperKey(a);
+      return keyA !== null && keyA === canonicalNumericWallpaperKey(b);
+    } catch { return false; }
+  };
+
   /** Trim-resolve a wallpaper id (Rust db `resolve_stored_wallpaper_id`):
    *  Rust-trim the input, prefer the exact stored spelling of the trimmed
-   *  id, else the first stored row whose trimmed id matches. Non-string
-   *  input resolves nothing. Returns the stored row (callers use its
-   *  canonical `wallpaperId` for every secondary lookup/write). */
+   *  id, else the first stored row whose trimmed id matches, else the
+   *  first canonical numeric twin. Non-string input resolves nothing.
+   *  Returns the stored row (callers use its canonical `wallpaperId` for
+   *  every secondary lookup/write). */
   const resolveWallpaperByTrimmedId = (wallpaperId: unknown): WallpaperItem | undefined => {
     if (typeof wallpaperId !== 'string') return undefined;
     const trimmed = rustTrim(wallpaperId);
+    const canonicalKey = canonicalNumericWallpaperKey(wallpaperId);
     return wallpapers.find((x) => x.wallpaperId === trimmed)
-      ?? wallpapers.find((x) => rustTrim(x.wallpaperId) === trimmed);
+      ?? wallpapers.find((x) => rustTrim(x.wallpaperId) === trimmed)
+      ?? (canonicalKey !== null
+        ? wallpapers.find((x) => canonicalNumericWallpaperKey(x.wallpaperId) === canonicalKey)
+        : undefined);
   };
 
   const findWallpaper = (wallpaperId: unknown) => {
@@ -1885,7 +1915,7 @@ export function createMockBackend(
 
   const playlistItemPlayable = (item: Playlist['items'][number]): boolean => {
     if (item.kind !== 'workshop') return true;
-    const w = wallpapers.find((x) => x.wallpaperId === item.wallpaperId);
+    const w = resolveWallpaperByTrimmedId(item.wallpaperId);
     // The mock platform is mac-shaped: Windows-only items are never playable here
     // (backend `workshop_playable` OS-support check), so playlists skip them.
     return !!w && !w.windowsOnly && (w.type !== 'application' || isApplicationTrustedNow(w));
@@ -2966,18 +2996,19 @@ export function createMockBackend(
         // fields drop like missing ones instead of rejecting).
         : jsonObjectSnapshot(args.query as Record<string, unknown>)) as Partial<WorkshopBrowseQuery>;
       const hasControl = (value: string) => /[\u0000-\u001f\u007f-\u009f]/.test(value);
-      const page = query.page === undefined ? 1 : query.page;
-      if (typeof page !== 'number' || !Number.isInteger(page) || page < 1 || page > 1000) {
-        throw new Error('Workshop page must be between 1 and 1000');
-      }
       // `sort: WorkshopSort` is an externally-tagged unit enum: the bare
       // string and the single-key map form `{"trending": null}` both
       // deserialize; anything else (incl. a seq-form element, which
-      // serializes as null) rejects.
+      // serializes as null) rejects. The sort enum validates BEFORE the
+      // page body check (serde enum deserialization precedes the body).
       const sort = unitEnumVariant(query.sort === undefined ? 'trending' : query.sort,
         ['trending', 'most_subscribed', 'newest', 'top_rated']);
       if (!sort) {
         throw new Error(`Unknown Workshop sort: ${String(query.sort)}`);
+      }
+      const page = query.page === undefined ? 1 : query.page;
+      if (typeof page !== 'number' || !Number.isInteger(page) || page < 1 || page > 1000) {
+        throw new Error('Workshop page must be between 1 and 1000');
       }
       const days = query.days === undefined ? 7 : query.days;
       if (![7, 30, 90, 365, -1].includes(days as number)) {
@@ -3523,7 +3554,7 @@ export function createMockBackend(
       // workshop_only left with only photo draws).
       const droppedPlaylists = new Set<string>();
       playlists = playlists
-        .map((p) => ({ ...p, items: p.items.filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId)) }))
+        .map((p) => ({ ...p, items: p.items.filter((i) => !(i.kind === 'workshop' && wallpaperIdsEquivalentForMock(i.wallpaperId, wallpaperId))) }))
         .filter((p) => {
           if (!p.items.some((item) => playlistItemAllowed(p, item))) droppedPlaylists.add(p.playlistId);
           return p.items.some((item) => playlistItemAllowed(p, item));
@@ -3612,13 +3643,17 @@ export function createMockBackend(
       const rawSource: unknown = args.source;
       let source: WallpaperSource;
       if (Array.isArray(rawSource)) {
-        const kind: unknown = rawSource.length > 0 ? rawSource[0] : undefined;
+        // Captured length SINGLE read: the arity verdicts and the gated
+        // element reads below all use this one length — a per-read-varying
+        // length getter must not pair one read's verdict with another's.
+        const sourceLength = rawSource.length;
+        const kind: unknown = sourceLength > 0 ? rawSource[0] : undefined;
         if (kind === 'photo_api' || kind === 'none') {
-          if (rawSource.length !== 1) throw new Error('Invalid wallpaper source');
+          if (sourceLength !== 1) throw new Error('Invalid wallpaper source');
           source = { kind };
         } else if (kind === 'workshop' || kind === 'playlist') {
-          const id: unknown = rawSource.length === 2 ? rawSource[1] : undefined;
-          if (rawSource.length !== 2 || typeof id !== 'string') throw new Error('Invalid wallpaper source');
+          const id: unknown = sourceLength === 2 ? rawSource[1] : undefined;
+          if (sourceLength !== 2 || typeof id !== 'string') throw new Error('Invalid wallpaper source');
           source = kind === 'workshop' ? { kind, wallpaperId: id } : { kind, playlistId: id };
         } else {
           throw new Error('Invalid wallpaper source');
@@ -4021,7 +4056,7 @@ export function createMockBackend(
       // never a silent no-op success.
       const playlistId = monitor.activeSource.playlistId;
       const playlist = findPlaylistByTrimmedId(playlistId);
-      if (!playlist) throw new Error(`Playlist '${playlistId}' not found`);
+      if (!playlist) throw new Error('This playlist has nothing to advance');
       const len = playlist.items.length;
       const stored = playlistIndexByMonitor.get(monitor.monitorId);
       const playableAt = (idx: number) => {
@@ -4175,18 +4210,20 @@ export function createMockBackend(
           // Serde seq form (internally-tagged enum): `[kind]` for the unit
           // photo_api_draw variant and `[kind, wallpaperId]` for workshop —
           // exact arity; a hole/null/function/symbol element serializes as
-          // null and rejects like a wrong-typed field.
-          const kindValue: unknown = rawItem.length > 0 ? rawItem[0] : undefined;
+          // null and rejects like a wrong-typed field. The length is
+          // captured ONCE and gates every read below.
+          const rawItemLength = rawItem.length;
+          const kindValue: unknown = rawItemLength > 0 ? rawItem[0] : undefined;
           const kind = (kindValue === undefined || typeof kindValue === 'function' || typeof kindValue === 'symbol')
             ? null : kindValue;
           if (kind === 'photo_api_draw') {
-            if (rawItem.length !== 1) throw new Error('Playlist photo_api_draw items must have exactly one field');
+            if (rawItemLength !== 1) throw new Error('Playlist photo_api_draw items must have exactly one field');
             items.push({ kind: 'photo_api_draw' as const });
             continue;
           }
           if (kind === 'workshop') {
-            const idValue: unknown = rawItem.length === 2 ? rawItem[1] : undefined;
-            if (rawItem.length !== 2 || typeof idValue !== 'string') {
+            const idValue: unknown = rawItemLength === 2 ? rawItem[1] : undefined;
+            if (rawItemLength !== 2 || typeof idValue !== 'string') {
               throw new Error('Playlist Workshop items need a wallpaper id');
             }
             const wallpaperId = rustTrim(idValue);
@@ -4215,7 +4252,11 @@ export function createMockBackend(
         }
         throw new Error(`Unknown playlist item kind: ${String(item.kind)}`);
       }
-      if (items.length === 0) throw new Error('Playlist must contain at least one item');
+      // Serde validation (mode enum, interval type, transition shape below)
+      // runs BEFORE the body checks (items-empty / mode-allowed, further
+      // down): Rust deserializes the whole `Playlist` argument before the
+      // command body runs, so a bogus interval/transition surfaces its
+      // serde error even on a playlist the body would reject anyway.
       // `mode: PlaylistMode` is an externally-tagged unit enum (string or
       // the `{"mixed": null}` map form); explicit null (incl. a JSON-dropped
       // seq element) rejects like the serde type error.
@@ -4224,9 +4265,6 @@ export function createMockBackend(
         throw new Error(`Unknown playlist mode: ${String(input.mode)}`);
       }
       const mode = (modeValue ?? 'mixed') as Playlist['mode'];
-      const allowed = items.some((item) =>
-        !(mode === 'photos_only' && item.kind === 'workshop') && !(mode === 'workshop_only' && item.kind === 'photo_api_draw'));
-      if (!allowed) throw new Error('Playlist has no items its mode allows');
       const rawInterval = input.intervalSeconds;
       if (rawInterval !== undefined
         && (typeof rawInterval !== 'number' || !Number.isFinite(rawInterval)
@@ -4251,11 +4289,18 @@ export function createMockBackend(
         // Serde seq form is ACCEPTED: `[type, durationSeconds]` in field order
         // (both required — a missing/short seq fails the type checks below);
         // extra elements beyond the 2 fields reject like the other seq handlers.
-        if (Array.isArray(rawTransitionValue) && rawTransitionValue.length > 2) {
+        // The length is captured ONCE and gates both index reads — a
+        // per-read-varying length getter must not pair the arity verdict
+        // with a read beyond the captured bound.
+        const transitionLength = Array.isArray(rawTransitionValue) ? rawTransitionValue.length : 0;
+        if (Array.isArray(rawTransitionValue) && transitionLength > 2) {
           throw new Error('Playlist transition must have at most 2 fields');
         }
         const rawTransition = (Array.isArray(rawTransitionValue)
-          ? { type: rawTransitionValue[0], durationSeconds: rawTransitionValue[1] }
+          ? {
+            type: transitionLength > 0 ? rawTransitionValue[0] : undefined,
+            durationSeconds: transitionLength > 1 ? rawTransitionValue[1] : undefined,
+          }
           // Map form: JSON-drop snapshot (own keys only; a function/symbol
           // field drops like a missing one and fails the type check below).
           : jsonObjectSnapshot(rawTransitionValue as Record<string, unknown>)) as Record<string, unknown>;
@@ -4287,6 +4332,12 @@ export function createMockBackend(
             ? Math.min(3, Math.max(Math.fround(0.3), Math.fround(duration))) : Math.fround(1.2),
         };
       }
+      // Body checks (after the serde mode/interval/transition validation
+      // above): at least one item, and at least one item its mode allows.
+      if (items.length === 0) throw new Error('Playlist must contain at least one item');
+      const allowed = items.some((item) =>
+        !(mode === 'photos_only' && item.kind === 'workshop') && !(mode === 'workshop_only' && item.kind === 'photo_api_draw'));
+      if (!allowed) throw new Error('Playlist has no items its mode allows');
       const playlist: Playlist = {
         playlistId: trimmedPlaylistId || newMockId('playlist'),
         name,
@@ -4903,6 +4954,11 @@ function installBrowserPreviewMocksSync(currentLabel: string, invokeProbeState: 
             let resolveProbe: () => void = () => {};
             const probePromise = new Promise<void>((resolve) => { resolveProbe = resolve; });
             invokeProbeState.promise = probePromise;
+            // Label capture at probe start: the async reinstall below must
+            // abort if the window's label has since changed (a newer
+            // installer call for the other window landed meanwhile) —
+            // reinstalling under this stale label would revert it.
+            const probeStartLabel = currentLabel;
             const settleProbe = (failed: boolean): void => {
               if (probeDone) return;
               probeDone = true;
@@ -4915,7 +4971,21 @@ function installBrowserPreviewMocksSync(currentLabel: string, invokeProbeState: 
                   stillLive = (liveInternals as { invoke?: unknown } | undefined)?.invoke === invokeFn;
                 } catch { stillLive = false; }
                 if (stillLive) {
-                  try { installBrowserPreviewMocksSync(currentLabel, { promise: null }); } catch { /* the fresh install is best-effort */ }
+                  // Abort the reinstall when the label changed since the
+                  // probe started: compare the live metadata label
+                  // against the captured probe-start label.
+                  let liveLabel: string | null = null;
+                  try {
+                    const liveInternals2: unknown = (window as unknown as { __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: unknown }; currentWebview?: { label?: unknown; windowLabel?: unknown } } } }).__TAURI_INTERNALS__;
+                    const metadata: unknown = (liveInternals2 as { metadata?: unknown } | undefined)?.metadata;
+                    const labelValue: unknown = (metadata as { currentWindow?: { label?: unknown } } | undefined)?.currentWindow?.label
+                      ?? (metadata as { currentWebview?: { label?: unknown } } | undefined)?.currentWebview?.label
+                      ?? (metadata as { currentWebview?: { windowLabel?: unknown } } | undefined)?.currentWebview?.windowLabel;
+                    liveLabel = typeof labelValue === 'string' ? labelValue : null;
+                  } catch { liveLabel = null; }
+                  if (liveLabel === probeStartLabel) {
+                    try { installBrowserPreviewMocksSync(currentLabel, { promise: null }); } catch { /* the fresh install is best-effort */ }
+                  }
                 }
               }
               resolveProbe();

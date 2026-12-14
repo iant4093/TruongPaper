@@ -633,3 +633,117 @@ describe('round-49 #94 landed-write rollback legs', () => {
     ]);
   });
 });
+
+describe('round-50 #94 round13 legs', () => {
+  it('IME+repeat COMBINED precedence: an Escape that is BOTH composing and auto-repeat takes the IME shield (stopImmediatePropagation only, NO preventDefault — fireEvent true) over the repeat swallow (preventDefault — fireEvent false); neither closes, in single and stacked layers; a plain repeat still preventDefaults', async () => {
+    const onClose = vi.fn();
+    const view = render(<Dialog onClose={onClose} />);
+    // Combined: isComposing + repeat. IME branch must win: not closed,
+    // and NOT default-prevented (composition cancel preserved) — the
+    // repeat branch alone would have preventDefaulted (false).
+    expect(fireEvent.keyDown(document, { key: 'Escape', isComposing: true, repeat: true })).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
+    // keyCode-229 + repeat: same IME precedence.
+    expect(fireEvent.keyDown(document, { key: 'Escape', keyCode: 229, repeat: true })).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
+    // Repeat WITHOUT composition: repeat branch — swallowed WITH
+    // preventDefault (false), still not closed.
+    expect(fireEvent.keyDown(document, { key: 'Escape', repeat: true })).toBe(false);
+    expect(onClose).not.toHaveBeenCalled();
+    // Fresh plain press closes once.
+    expect(fireEvent.keyDown(document, { key: 'Escape' })).toBe(false);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    view.unmount();
+    // Stacked: IME+repeat over a confirm+modal must close NEITHER layer
+    // (the confirm survives the composition escape entirely).
+    const onClose2 = vi.fn();
+    const view2 = render(<><Dialog onClose={onClose2} /><FeedbackHost /></>);
+    let answer: Promise<boolean> | undefined;
+    act(() => { answer = confirmAction('Sure50?', 'Yes'); });
+    expect(fireEvent.keyDown(document, { key: 'Escape', isComposing: true, repeat: true })).toBe(true);
+    expect(onClose2).not.toHaveBeenCalled();
+    // The confirm is still answerable (not silently settled false).
+    useFeedback.getState().answer(true, useFeedback.getState().confirm!.id);
+    await expect(answer).resolves.toBe(true);
+    expect(onClose2).not.toHaveBeenCalled();
+    // Fresh press now closes the modal.
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onClose2).toHaveBeenCalledTimes(1);
+    view2.unmount();
+  });
+
+  it('light snapshotValidMonitors: a throwing policyState (and volume twin) in a LIGHT load soft-fails ONLY the monitors slice — prior monitors/policy/selection kept by identity, load resolves, wallpaper slice lands', async () => {
+    const priorMonitors = [
+      { monitorId: 'M-light50', volume: 0.5, userPaused: false, policyState: 'prior50', activeSource: { kind: 'photo_api' } },
+    ] as never[];
+    const priorPolicy = { 'M-light50': 'prior50' };
+    const throwingEntry = (field: string) => {
+      const entry: Record<string, unknown> = {
+        monitorId: 'M-host13', volume: 0.4, userPaused: false, policyState: 'live13',
+        activeSource: { kind: 'photo_api' },
+      };
+      Object.defineProperty(entry, field, {
+        configurable: true, enumerable: true,
+        get() { throw new Error(`${field} light getter exploded50`); },
+      });
+      return entry;
+    };
+    for (const field of ['policyState', 'volume']) {
+      useAppStore.setState({
+        monitors: priorMonitors as never,
+        policyStateByMonitor: priorPolicy as never,
+        selectedMonitorId: 'M-light50',
+        wallpapers: [],
+        loaded: false,
+      });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'monitors_list') return [throwingEntry(field)];
+        if (cmd === 'photo_get_status') return { filterMode: 'all', featuredOnly: false, unusedQueue: [], favoritePhotos: [], currentPhotoByMonitor: {}, cachedBytes: 0, maxCacheBytes: 1, historyCount: 0, blacklistCount: 0, isRefilling: false, rateLimitRemaining: 100, offline: false, showingCachedOnly: false };
+        if (cmd === 'library_list_wallpapers') return [{ wallpaperId: 'workshop:light13', title: 'Light13', userProperties: {}, adjustments: {} }];
+        if (cmd === 'settings_get') return { fpsCap: 30 };
+        return null;
+      });
+      await useAppStore.getState().refreshAll({ light: true });
+      expect(Object.is(useAppStore.getState().monitors, priorMonitors), `${field}: prior monitors by identity`).toBe(true);
+      expect(useAppStore.getState().policyStateByMonitor).toBe(priorPolicy);
+      expect(useAppStore.getState().selectedMonitorId).toBe('M-light50');
+      expect(useAppStore.getState().loaded).toBe(true);
+      expect(useAppStore.getState().wallpapers.some((w) => w.wallpaperId === 'workshop:light13')).toBe(true);
+    }
+  });
+
+  it('synthesis hostile CONFIRMED base (round13): the confirmed settings object gains a throwing fpsCap getter AFTER the write seeds it; the landed write (both reads fail) RESOLVES via guarded-spread synthesis — fpsCap dropped, patch applied — and a later refused write rolls back to the safe synthesized copy', async () => {
+    const baseSettings: Record<string, unknown> = { fpsCap: 30, qualityPreset: 'low', transitionType: 'crossfade' };
+    useAppStore.setState({ settings: baseSettings as never });
+    let releaseUpdate!: () => void;
+    const updateGate = new Promise<void>((resolve) => { releaseUpdate = resolve; });
+    let updates = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') {
+        updates += 1;
+        if (updates === 1) await updateGate;
+        if (updates === 2) throw new Error('poison-check refused13');
+        return null;
+      }
+      if (cmd === 'settings_get') throw new Error('verify down13');
+      return null;
+    });
+    const writing = useAppStore.getState().updateSettings({ qualityPreset: 'high' } as never);
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'settings_update')).toBe(true));
+    Object.defineProperty(baseSettings, 'fpsCap', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('confirmed fpsCap exploded13'); },
+    });
+    releaseUpdate();
+    await expect(writing).resolves.toBeUndefined();
+    const synthesized = useAppStore.getState().settings as unknown as Record<string, unknown>;
+    expect(synthesized.qualityPreset).toBe('high');
+    expect(synthesized.transitionType).toBe('crossfade');
+    expect('fpsCap' in synthesized).toBe(false);
+    expect(() => synthesized.fpsCap).not.toThrow();
+    await expect(useAppStore.getState().updateSettings({ fpsCap: 60 } as never)).rejects.toThrow('poison-check refused13');
+    const rolledBack = useAppStore.getState().settings as unknown as Record<string, unknown>;
+    expect(rolledBack.qualityPreset).toBe('high');
+    expect('fpsCap' in rolledBack).toBe(false);
+  });
+});

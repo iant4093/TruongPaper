@@ -1730,16 +1730,20 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
         }
         let target = workshop_root.join(entry.file_name());
         let recover = |path: &Path| {
-            if target.exists()
+            // Occupancy is symlink-aware: a dangling link at the target
+            // counts as present (an invalid target to replace below),
+            // never as absent-with-a-free-rename.
+            let target_present = path_occupies(&target);
+            if target_present
                 && truongpaper_steam::local_sync::read_item_dir(&target, &name).is_some()
             {
                 // Target is a valid item (readable `project.json`): the
                 // install completed before the crash, so the backup is
                 // superseded and discarded.
                 let _ = std::fs::remove_dir_all(path);
-            } else if target.exists() && user_deleted(&target, path) {
+            } else if target_present && user_deleted(&target, path) {
                 let _ = std::fs::remove_dir_all(path);
-            } else if target.exists() {
+            } else if target_present {
                 // Target exists but is not a valid item (no readable
                 // object `project.json`): never discard the backup —
                 // it may be the last good copy. Replace the invalid
@@ -1808,6 +1812,10 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                 let _ = std::fs::remove_dir_all(path);
             } else {
                 let _ = std::fs::create_dir_all(workshop_root);
+                // Replace a dangling link that landed at the target
+                // after the presence check, so the rename installs
+                // the folder itself.
+                remove_dangling_link(&target);
                 let _ = std::fs::rename(path, &target);
             }
         };
@@ -1880,6 +1888,30 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
 /// from "app stopped mid-swap" even after the tombstone has been cleared.
 fn backup_generation_marker_path(backup: &Path) -> PathBuf {
     PathBuf::from(format!("{}.deleted-generation", backup.display()))
+}
+
+/// Whether an entry occupies `path` at all, dangling symlink included:
+/// `Path::exists` follows the final component, so a dangling link at a
+/// workshop target read as "absent" — install/recovery then renamed
+/// over (or beside) the link and misclassified the swap state. The
+/// `symlink_metadata` probe is the occupancy test those sites need.
+fn path_occupies(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Removes a dangling symlink at `path` (present per
+/// `symlink_metadata`, absent per `exists`) so a following rename onto
+/// `path` installs the folder itself instead of colliding with the
+/// dead link. A live target (symlink or otherwise) is left untouched.
+fn remove_dangling_link(path: &Path) {
+    if path.exists() {
+        return;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 fn read_backup_completed_generation(backup: &Path) -> Option<u64> {
@@ -2122,7 +2154,10 @@ fn install_staged(staged: &Path, target: &Path, backup: &Path) -> std::io::Resul
     if let Some(parent) = target.parent().filter(|p| !p.exists()) {
         std::fs::create_dir_all(parent)?;
     }
-    let had_old = target.exists();
+    // A dangling symlink at the target counts as an old copy present:
+    // it is moved aside to `backup` below like any other old target,
+    // instead of the staged rename landing on top of the dead link.
+    let had_old = path_occupies(target);
     let backup_exists = std::fs::symlink_metadata(backup).is_ok();
     // Generation snapshot at swap start, before any rename below and before
     // the marker write: a delete completing after this capture bumps beyond
@@ -2138,6 +2173,7 @@ fn install_staged(staged: &Path, target: &Path, backup: &Path) -> std::io::Resul
             // later user delete from a crash (see the fn doc above).
             write_backup_completed_generation(backup, generation_at_swap_start)?;
         }
+        remove_dangling_link(target);
         return match std::fs::rename(staged, target) {
             Ok(()) => {
                 // Swap verified: older preserved siblings are superseded
@@ -2251,6 +2287,7 @@ fn install_staged(staged: &Path, target: &Path, backup: &Path) -> std::io::Resul
             return Err(err);
         }
     }
+    remove_dangling_link(target);
     match std::fs::rename(staged, target) {
         Ok(()) => {
             // Swap verified: only now may the preserved older backup go,
@@ -2405,6 +2442,15 @@ fn rollback_installed_target(
                     }
                     Err(_) => {}
                 }
+            }
+            // The discarded backup's generation marker and stale
+            // siblings go with it — but only once the backup folder is
+            // actually gone (a surviving backup keeps its marker for
+            // the next recovery pass, exactly like the discard paths
+            // in `recover_install_leftovers`).
+            if std::fs::symlink_metadata(backup).is_err() {
+                remove_backup_generation_marker(backup);
+                cleanup_stale_backup_siblings(backup);
             }
             return Err(
                 "This wallpaper is being deleted; the previous copy was not restored".to_string(),
@@ -3007,7 +3053,10 @@ pub async fn steam_download_workshop_item(
     // snapshot taken here, before the blocking task even starts): a download that begins
     // after this call must not have its staging/backup deleted from under it.
     recover_install_leftovers_before_scan(&state).await?;
-    let existed = out_dir.exists();
+    // A dangling symlink at the output dir counts as existed: the
+    // install below replaces the link rather than treating this as a
+    // first download into a free path.
+    let existed = path_occupies(&out_dir);
     let staging = staging_dir.clone();
     // A staging folder that cannot be cleared (locked files) must fail the download instead
     // of mixing leftovers into the new install — but an *absent* staging folder (the
@@ -4592,6 +4641,85 @@ mod tests {
         std::fs::write(staged.join("project.json"), "first").unwrap();
         install_staged(&staged, &target, &backup).unwrap();
         assert!(target.join("project.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn blocked_rollback_discards_backup_marker_and_stale_siblings() {
+        // Slice-97 blocked leg: when a delete owns the folder, the
+        // rollback discards the previous copy AND its generation
+        // marker + stale siblings once the backup folder is gone.
+        let root = std::env::temp_dir().join(format!("tp-rollback-blocked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let workshop = root.join("wallpapers").join("workshop");
+        let target = workshop.join("42");
+        let backup = backup_dir_for(&workshop, "42");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("project.json"), "new").unwrap();
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("project.json"), "old").unwrap();
+        write_backup_completed_generation(&backup, 4).unwrap();
+        let stale = stale_backup_path(&backup);
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("project.json"), "stale").unwrap();
+        write_backup_completed_generation(&stale, 3).unwrap();
+
+        let err = rollback_installed_target(&target, &backup, &|| true).unwrap_err();
+        assert!(err.contains("being deleted"), "{err}");
+        assert!(
+            std::fs::symlink_metadata(&target).is_err(),
+            "new copy removed"
+        );
+        assert!(
+            std::fs::symlink_metadata(&backup).is_err(),
+            "backup discarded"
+        );
+        assert!(
+            std::fs::symlink_metadata(backup_generation_marker_path(&backup)).is_err(),
+            "generation marker removed with the discarded backup"
+        );
+        assert!(
+            std::fs::symlink_metadata(&stale).is_err(),
+            "stale sibling removed with the discarded backup"
+        );
+        assert!(
+            std::fs::symlink_metadata(backup_generation_marker_path(&stale)).is_err(),
+            "stale sibling marker removed too"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_at_target_counts_present_for_install() {
+        // A dangling link at the workshop target is an occupied path:
+        // the install moves it aside to the backup slot and lands the
+        // staged folder as a real directory at the target.
+        let root = std::env::temp_dir().join(format!("tp-install-dangling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let workshop = root.join("wallpapers").join("workshop");
+        let target = workshop.join("42");
+        let staged = staging_dir_for(&workshop, "42");
+        let backup = backup_dir_for(&workshop, "42");
+        std::fs::create_dir_all(&workshop).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), &target).unwrap();
+        assert!(path_occupies(&target));
+        assert!(!target.exists());
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("project.json"), "new").unwrap();
+        install_staged(&staged, &target, &backup).unwrap();
+        let meta = std::fs::symlink_metadata(&target).unwrap();
+        assert!(!meta.file_type().is_symlink(), "target is a real folder");
+        assert_eq!(
+            std::fs::read_to_string(target.join("project.json")).unwrap(),
+            "new"
+        );
+        assert!(
+            std::fs::symlink_metadata(&backup).is_ok(),
+            "the dangling link was moved aside as the old copy"
+        );
+        remove_dangling_link(&target);
+        assert!(target.exists(), "live target untouched by the helper");
         let _ = std::fs::remove_dir_all(&root);
     }
 

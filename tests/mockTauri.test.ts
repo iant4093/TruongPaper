@@ -5396,3 +5396,211 @@ describe('round-49 #91 mockTauri legs (playlist_save seq-form + svgThumb escape)
     expect(decoded).not.toContain('&amp;lt;');
   });
 });
+
+describe('round-50 #91 mockTauri legs', () => {
+  it('steam_browse_workshop validation MATRIX: page bounds, sort enum (string + map forms), days set, search code-point/control/type rules, tags count/length/control/type/sparse rules — each rejects with its own error; boundaries accepted', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const browse = (query: unknown) => backend.handle('steam_browse_workshop', { query });
+    const base = { search: '', sort: 'trending', page: 1, days: 7, tags: [] as string[] };
+    // page: integer 1..1000 only.
+    for (const page of [0, -1, 1001, 1.5, '2', null, true]) {
+      expect(() => browse({ ...base, page }), `page=${String(page)}`).toThrow('Workshop page must be between 1 and 1000');
+    }
+    expect((browse({ ...base, page: 1000 }) as { page: number }).page).toBe(1000);
+    // sort: bare string or single-key map form of a known variant only.
+    for (const sort of ['bogus', 'Trending', ['trending'], { bogus: null }, { trending: 1 }, 42, null]) {
+      expect(() => browse({ ...base, sort }), `sort=${JSON.stringify(sort)}`).toThrow(/Unknown Workshop sort/);
+    }
+    for (const sort of ['trending', 'most_subscribed', 'newest', 'top_rated', { newest: null }, { most_subscribed: null }]) {
+      expect(() => browse({ ...base, sort }), `sort ok=${JSON.stringify(sort)}`).not.toThrow();
+    }
+    // days: the trending-period set only.
+    for (const days of [0, 8, 14, '7', null]) {
+      expect(() => browse({ ...base, days }), `days=${String(days)}`).toThrow('Invalid trending period');
+    }
+    for (const days of [7, 30, 90, 365, -1]) {
+      expect(() => browse({ ...base, days }), `days ok=${days}`).not.toThrow();
+    }
+    // search: string, ≤200 CODE POINTS (astral counts once), no controls.
+    const sparseSearch = '𝄞'.repeat(201);
+    for (const search of [42, null, 'x'.repeat(201), sparseSearch, 'a\nb', 'a b', 'ab']) {
+      expect(() => browse({ ...base, search }), `search bad=${String(search).slice(0, 12)}`).toThrow('Search is too long or contains control characters');
+    }
+    expect(() => browse({ ...base, search: '𝄞'.repeat(200) })).not.toThrow();
+    // tags: array ≤16 of non-empty strings ≤80 code points, no controls; holes reject.
+    const holeyTags: string[] = [];
+    holeyTags.length = 2;
+    holeyTags[1] = 'Scene';
+    for (const tags of ['Scene', Array.from({ length: 17 }, () => 'Scene'), [''], ['x'.repeat(81)], ['a\tb'], [42], [null], holeyTags]) {
+      expect(() => browse({ ...base, tags }), `tags bad=${JSON.stringify(tags)?.slice(0, 24)}`).toThrow('Invalid Workshop filters');
+    }
+    expect(() => browse({ ...base, tags: Array.from({ length: 16 }, () => 'Scene') })).not.toThrow();
+    // Precedence: sort (serde enum deserialization) → page → days →
+    // search → tags (first bad field in that order wins).
+    expect(() => browse({ ...base, page: 0, sort: 'bogus', days: 0, search: 42, tags: 'x' })).toThrow(/Unknown Workshop sort/);
+    expect(() => browse({ ...base, page: 0, days: 0, search: 42 })).toThrow('Workshop page must be between 1 and 1000');
+    expect(() => browse({ ...base, days: 0, search: 42, tags: 'x' })).toThrow('Invalid trending period');
+    expect(() => browse({ ...base, search: 42, tags: 'x' })).toThrow('Search is too long or contains control characters');
+    // Query itself must be an object; a function-valued map field JSON-drops to missing.
+    for (const query of [null, 'x', 42]) {
+      expect(() => browse(query), `query=${String(query)}`).toThrow('Workshop browse query must be an object');
+    }
+    expect(() => browse({ ...base, search: () => '' })).not.toThrow();
+  });
+
+  it('steam_browse_workshop SEQ query form: [] is all-defaults, positional fields map in struct order (search/sort/page/days/tags), trailing fields default, >5 elements reject, in-length null/hole elements reject like wrong-typed fields', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const browse = (query: unknown) => backend.handle('steam_browse_workshop', { query }) as {
+      items: Array<{ title: string }>; page: number; totalPages: number; totalItems: number;
+    };
+    const all = browse([]);
+    expect(all.page).toBe(1);
+    expect(all.items).toHaveLength(3);
+    expect(browse(['mountain']).items.map((i) => i.title)).toEqual(['Quiet mountain lake']);
+    const page2 = browse(['', 'newest', 2, 30]);
+    expect(page2.page).toBe(2);
+    expect(page2.items.map((i) => i.title)).toEqual(['Minimal orbit', 'City after dark', 'Quiet mountain lake']);
+    expect(browse(['', 'trending', 1, 7, ['Scene']]).items.map((i) => i.title)).toEqual(['Quiet mountain lake']);
+    expect(() => browse(['', 'trending', 1, 7, [], 'extra'])).toThrow('Workshop browse query must have at most 5 fields');
+    expect(() => browse([null])).toThrow('Search is too long or contains control characters');
+    expect(() => browse(['', null])).toThrow(/Unknown Workshop sort/);
+    expect(() => browse(['', 'trending', null])).toThrow('Workshop page must be between 1 and 1000');
+    const holeySeq: unknown[] = new Array(3);
+    holeySeq[1] = 'trending';
+    holeySeq[2] = 1;
+    expect(() => browse(holeySeq)).toThrow('Search is too long or contains control characters');
+  });
+
+  it('monitor_update_adjustments SEQ form: full 12-field seq stores sanitized in struct order, truncated seq defaults trailing fields, [] is all-defaults, fitMode map-form element accepted; >12 elements, in-length holes and wrong-typed elements reject without storing', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const scene = 'workshop:2841928371';
+    const stored = () => backend.state().wallpapers.find((w) => w.wallpaperId === scene)!.adjustments as unknown as Record<string, unknown>;
+    const defaults = {
+      volume: 1, muted: false, audioSensitivity: 1, playbackSpeed: 1, fitMode: 'fill', zoom: 1,
+      offsetX: 0, offsetY: 0, brightness: 0, contrast: 1, saturation: 1, hueShift: 0,
+    };
+    backend.handle('monitor_update_adjustments', {
+      wallpaperId: scene,
+      adjustments: [0.25, true, 2.5, 1.5, 'fit_blur', 1.25, 0.5, -0.5, 0.25, 1.5, 0.5, 1],
+    });
+    expect(stored()).toEqual({
+      volume: 0.25, muted: true, audioSensitivity: 2.5, playbackSpeed: 1.5, fitMode: 'fit_blur', zoom: 1.25,
+      offsetX: 0.5, offsetY: -0.5, brightness: 0.25, contrast: 1.5, saturation: 0.5, hueShift: 1,
+    });
+    backend.handle('monitor_update_adjustments', { wallpaperId: scene, adjustments: [0.5] });
+    expect(stored()).toEqual({ ...defaults, volume: 0.5 });
+    backend.handle('monitor_update_adjustments', { wallpaperId: scene, adjustments: [] });
+    expect(stored()).toEqual(defaults);
+    backend.handle('monitor_update_adjustments', { wallpaperId: scene, adjustments: [0.5, false, 1, 1, { fit_blur: null }] });
+    expect(stored()).toEqual({ ...defaults, volume: 0.5, fitMode: 'fit_blur' });
+    const before = structuredClone(stored());
+    expect(() => backend.handle('monitor_update_adjustments', {
+      wallpaperId: scene,
+      adjustments: [0.5, false, 1, 1, 'fill', 1, 0, 0, 0, 1, 1, 0, 'extra'],
+    })).toThrow(/at most 12 fields/);
+    const holey: unknown[] = [0.5];
+    holey.length = 3;
+    expect(() => backend.handle('monitor_update_adjustments', { wallpaperId: scene, adjustments: holey })).toThrow(/Invalid adjustments/);
+    expect(() => backend.handle('monitor_update_adjustments', { wallpaperId: scene, adjustments: ['0.5'] })).toThrow(/volume must be a number/);
+    expect(() => backend.handle('monitor_update_adjustments', { wallpaperId: scene, adjustments: [0.5, 'yes'] })).toThrow(/muted must be a boolean/);
+    expect(() => backend.handle('monitor_update_adjustments', { wallpaperId: scene, adjustments: [0.5, false, 1, 1, 'bogus'] })).toThrow(/unknown fitMode/);
+    expect(stored()).toEqual(before);
+  });
+
+  it('steam_download_workshop_item admission gates: signed-out Steam source (explicit, defaulted and map-form) rejects PRE-register with ZERO events/scheduled steps (a later GGNetwork retry of the same id succeeds, proving nothing registered); duplicate-active beats the sign-in gate and the first record survives (cancel still reports it; zero-padded spelling is the same id)', async () => {
+    const events: Array<[string, unknown]> = [];
+    const pending: Array<() => void> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), (fn) => { pending.push(fn); });
+    const download = (args: Record<string, unknown>) => backend.handle('steam_download_workshop_item', args);
+    // Signed out: every Steam-source spelling refuses before registering.
+    for (const args of [
+      { urlOrId: '3100000001', source: 'steam' },
+      { urlOrId: '3100000001' },
+      { urlOrId: '3100000001', source: { steam: null } },
+    ]) {
+      expect(() => download(args), JSON.stringify(args)).toThrow('Sign in to Steam first (QR code or username/password)');
+    }
+    expect(events).toEqual([]);
+    expect(pending).toEqual([]);
+    // GGNetwork (guest) source is exempt signed-out.
+    expect(download({ urlOrId: '3100000001', source: 'ggnetwork' })).toBe('workshop:3100000001');
+    expect(pending.length).toBeGreaterThan(0);
+    // Duplicate active: same id (either source, canonical or zero-padded
+    // spelling) rejects as already-downloading — the duplicate check
+    // precedes the sign-in gate, so even the Steam source signed-out
+    // reports the duplicate, and the first record is untouched.
+    expect(() => download({ urlOrId: '3100000001', source: 'steam' })).toThrow('This wallpaper is already downloading.');
+    expect(() => download({ urlOrId: '03100000001', source: 'ggnetwork' })).toThrow('This wallpaper is already downloading.');
+    expect(backend.handle('steam_cancel_download', { urlOrId: '3100000001' })).toBe(true);
+    for (const fn of pending.splice(0)) fn();
+    expect(events.some(([, p]) => (p as { state?: string }).state === 'completed')).toBe(false);
+    // Signed in: the Steam source admits normally.
+    const signedIn = createMockBackend((e, p) => events.push([e, p]), (fn) => fn());
+    const login = signedIn.handle('steam_login_credentials', { username: 'ian', password: 'secret' }) as Promise<string>;
+    signedIn.handle('steam_submit_2fa_code', { code: '12345' });
+    await login;
+    expect(signedIn.handle('steam_account')).toBe('ian');
+    expect(signedIn.handle('steam_download_workshop_item', { urlOrId: '3100000002', source: 'steam' })).toBe('workshop:3100000002');
+  });
+
+  it('single-read snapshots: guest ids (per-read-varying length + entries read once, map keyed by FIRST reads), playlist items length (captured once; a later 1001 read cannot trip the cap), caption seq parts (first-read booleans stored, element read count 1), browse tags (first-read tag filters, element read count 1)', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    // Guest ids via a varying proxy array.
+    const guestReads = { length: 0, '0': 0, '1': 0 } as Record<string, number>;
+    const guestTarget = ['3800000001', '3800000002'];
+    const guestIds = new Proxy(guestTarget, {
+      get(t, prop, receiver) {
+        if (prop === 'length') { guestReads.length += 1; return guestReads.length === 1 ? 2 : 99; }
+        if (prop === '0' || prop === '1') {
+          guestReads[prop] += 1;
+          return guestReads[prop] === 1 ? t[prop as '0'] : '999999999';
+        }
+        return Reflect.get(t, prop, receiver);
+      },
+    });
+    const guest = backend.handle('steam_guest_availability', { workshopIds: guestIds }) as Record<string, string>;
+    expect(guest).toEqual({ '3800000001': 'available', '3800000002': 'unavailable' });
+    expect(guestReads).toEqual({ length: 1, '0': 1, '1': 1 });
+    // Playlist items length captured once.
+    const itemReads = { length: 0 };
+    const itemsTarget = [{ kind: 'photo_api_draw' }, { kind: 'workshop', wallpaperId: 'workshop:2841928371' }];
+    const varyingItems = new Proxy(itemsTarget, {
+      get(t, prop, receiver) {
+        if (prop === 'length') { itemReads.length += 1; return itemReads.length === 1 ? 2 : 1001; }
+        return Reflect.get(t, prop, receiver);
+      },
+    });
+    const saved = backend.handle('playlist_save', {
+      playlist: { playlistId: 'pl-sr50', name: 'SR50', mode: 'mixed', intervalSeconds: 60, items: varyingItems },
+    }) as { items: unknown[] };
+    expect(saved.items).toHaveLength(2);
+    expect(itemReads.length).toBe(1);
+    // Caption seq parts: element 0 varies true→false; first read wins.
+    const partsTarget: unknown[] = [true, false, true];
+    let part0Reads = 0;
+    const captionParts = new Proxy(partsTarget, {
+      get(t, prop, receiver) {
+        if (prop === '0') { part0Reads += 1; return part0Reads === 1; }
+        return Reflect.get(t, prop, receiver);
+      },
+    });
+    backend.handle('settings_update', { settings: { photoCaptionByMonitor: { 'DISPLAY-1': captionParts } } });
+    const settings = backend.handle('settings_get') as { photoCaptionByMonitor: Record<string, { time: boolean; album: boolean; exif: boolean }> };
+    expect(settings.photoCaptionByMonitor['DISPLAY-1']).toEqual({ time: true, album: false, exif: true });
+    expect(part0Reads).toBe(1);
+    // Browse tags: element 0 varies Scene→Bogus; first read filters.
+    const tagReads = { '0': 0 };
+    const tagsTarget = ['Scene'];
+    const varyingTags = new Proxy(tagsTarget, {
+      get(t, prop, receiver) {
+        if (prop === '0') { tagReads['0'] += 1; return tagReads['0'] === 1 ? 'Scene' : 'BogusTag50'; }
+        return Reflect.get(t, prop, receiver);
+      },
+    });
+    const browsed = backend.handle('steam_browse_workshop', {
+      query: { search: '', sort: 'trending', page: 1, days: 7, tags: varyingTags },
+    }) as { items: Array<{ title: string }> };
+    expect(browsed.items.map((i) => i.title)).toEqual(['Quiet mountain lake']);
+    expect(tagReads['0']).toBe(1);
+  });
+});

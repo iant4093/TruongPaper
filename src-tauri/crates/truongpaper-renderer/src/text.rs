@@ -726,9 +726,17 @@ pub struct FontMetrics<'a> {
     /// the existing mvar machinery (`charge_mvar_tag`) on first use.
     h_scale_factor_cache: std::cell::Cell<Option<f32>>,
     /// Per-fallback-face horizontal scale factors, same computation
-    /// keyed by (buffer pointer, length) identity, charged once per
-    /// face on first use.
-    fallback_h_scale_cache: std::cell::RefCell<HashMap<(usize, usize), f32>>,
+    /// keyed by (buffer pointer, length, face identity) — faces of one
+    /// `.ttc` collection share the buffer identity, so the face index
+    /// (identity of the `FontRef` in its static faces slice) must be
+    /// part of the key or every face of a collection read the first
+    /// face's factor. Charged once per face on first use.
+    fallback_h_scale_cache: std::cell::RefCell<HashMap<(usize, usize, usize), f32>>,
+    /// Per-fallback-face `text_px_scale` at this instance's base
+    /// pointsize, keyed by (buffer pointer, length, face identity,
+    /// pointsize bits): the mvar-height evaluation inside
+    /// `text_px_scale` re-ran for every fallback glyph otherwise.
+    fallback_px_scale_cache: std::cell::RefCell<HashMap<(usize, usize, usize, u32), f32>>,
 }
 
 impl<'a> FontMetrics<'a> {
@@ -754,6 +762,7 @@ impl<'a> FontMetrics<'a> {
             kern_subtable_cache: std::cell::Cell::new(None),
             h_scale_factor_cache: std::cell::Cell::new(None),
             fallback_h_scale_cache: std::cell::RefCell::new(HashMap::new()),
+            fallback_px_scale_cache: std::cell::RefCell::new(HashMap::new()),
         };
         metrics.charge_height_mvar();
         metrics
@@ -791,6 +800,7 @@ impl<'a> FontMetrics<'a> {
             kern_subtable_cache: std::cell::Cell::new(None),
             h_scale_factor_cache: std::cell::Cell::new(None),
             fallback_h_scale_cache: std::cell::RefCell::new(HashMap::new()),
+            fallback_px_scale_cache: std::cell::RefCell::new(HashMap::new()),
         };
         metrics.charge_height_mvar();
         metrics
@@ -885,7 +895,15 @@ impl<'a> FontMetrics<'a> {
     /// per face (its own hasc+hdsc mvar work) on first use.
     fn fallback_h_scale_factor(&self, fb: &FontRef<'static>, scale_x: f32) -> f32 {
         let data = fb.font_data();
-        let key = (data.as_ptr() as usize, data.len());
+        // Face identity in the key: faces of one `.ttc` share
+        // (ptr, len) over the whole collection buffer but carry
+        // different heights — the static `FontRef`'s own address is
+        // its face index surrogate (ab_glyph exposes no index).
+        let key = (
+            data.as_ptr() as usize,
+            data.len(),
+            fb as *const FontRef<'static> as usize,
+        );
         if let Some(&f) = self.fallback_h_scale_cache.borrow().get(&key) {
             return f;
         }
@@ -904,6 +922,27 @@ impl<'a> FontMetrics<'a> {
         };
         cache_insert_bounded(&mut self.fallback_h_scale_cache.borrow_mut(), key, factor);
         factor
+    }
+
+    /// `text_px_scale` for a fallback face at `pointsize`, cached per
+    /// face (keyed exactly like `fallback_h_scale_factor` plus the
+    /// pointsize): the mvar height evaluation inside `text_px_scale`
+    /// otherwise re-ran for every fallback glyph in both the advance
+    /// and rasterize paths.
+    fn fallback_px_scale(&self, fb: &FontRef<'static>, pointsize: f32) -> f32 {
+        let data = fb.font_data();
+        let key = (
+            data.as_ptr() as usize,
+            data.len(),
+            fb as *const FontRef<'static> as usize,
+            pointsize.to_bits(),
+        );
+        if let Some(&s) = self.fallback_px_scale_cache.borrow().get(&key) {
+            return s;
+        }
+        let s = text_px_scale(fb, pointsize);
+        cache_insert_bounded(&mut self.fallback_px_scale_cache.borrow_mut(), key, s);
+        s
     }
 
     /// Scaled raw-`hhea` metric (no mvar delta) for `kind`
@@ -1990,7 +2029,8 @@ impl TextMetrics for FontMetrics<'_> {
         }
         let (gid, fallback) = self.cached_glyph(c);
         let adv = if let Some((fb, fb_id)) = fallback {
-            let fscale = PxScale::from(text_px_scale(fb, self.base_pointsize) * self.scale_factor);
+            let fscale =
+                PxScale::from(self.fallback_px_scale(fb, self.base_pointsize) * self.scale_factor);
             if self.gvar_over_budget_charged(fb, u32::from(fb_id.0)) {
                 // Fail-soft nominal one-em advance (one `units_per_em`
                 // of advance at this scale is exactly `scale.x` px):
@@ -2310,7 +2350,8 @@ pub fn rasterize(
             };
             if let Some(fb) = fb_cached {
                 // The scene's font lacks this glyph (CJK): draw it from a system font.
-                let fscale = PxScale::from(text_px_scale(fb, base_pointsize) * cap_factor);
+                let fscale =
+                    PxScale::from(metrics.fallback_px_scale(fb, base_pointsize) * cap_factor);
                 let fs = fb.as_scaled(fscale);
                 let fb_key = (fb as *const FontRef<'static> as usize, c);
                 let id = match glyph_id_cache.get(&fb_key) {

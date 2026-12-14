@@ -978,6 +978,13 @@ fn shadow_decl_names(
         // with bare declarator names (no type token of their own).
         if !seg.trim().is_empty() && apply_pending_type && !seg_decl_head {
             for part in split_top_level(seg) {
+                // A resumed typed declarator (`float b)` after a
+                // paren-wrapped `float\n` head) names its declarator,
+                // not its type — shadow_head_name first, bare head else.
+                if let Some(name) = shadow_head_name(part, known_types) {
+                    note(&name, &mut found);
+                    continue;
+                }
                 let part = part.trim().trim_start_matches('*').trim_start();
                 let name: String = part
                     .chars()
@@ -1024,12 +1031,26 @@ fn shadow_decl_names(
         // list); an unclosed group (a `for(…;…)` init segment cut at
         // its `;`) reads to the segment end, as before.
         let mut open_at = 0usize;
+        // Wrapped-parameter carry evidence from UNCLOSED groups (a
+        // parameter list wrapped across lines): a typed head inside
+        // the group arms typeless continuators on the next line, a
+        // trailing comma at the group's own level arms them too, and
+        // a type-only last part arms the declarator list. The
+        // statement-level carry below only saw top-level commas and
+        // statement-head types, so `void f(float a,\n b)` never armed
+        // `b` (and `void f(float\n a)` never armed `a`).
+        let mut paren_typed_head = false;
+        let mut paren_comma_tail = false;
+        let mut paren_type_only_tail = false;
         while let Some(rel) = seg[open_at..].find('(') {
             let open = open_at + rel;
-            let inner_end = matching_close_paren(seg, open).unwrap_or(seg.len());
+            let close = matching_close_paren(seg, open);
+            let inner_end = close.unwrap_or(seg.len());
             let inner = &seg[open + 1..inner_end.min(seg.len())];
             let mut inherited_type = false;
+            let mut last_part = "";
             for part in split_top_level(inner) {
+                last_part = part;
                 if let Some(name) = shadow_head_name(part, known_types) {
                     inherited_type = true;
                     note(&name, &mut found);
@@ -1039,20 +1060,44 @@ fn shadow_decl_names(
                     }
                 }
             }
+            if close.is_none() {
+                if inherited_type {
+                    paren_typed_head = true;
+                }
+                if inner.trim_end().ends_with(',') {
+                    paren_comma_tail = true;
+                }
+                // Type-only tail part (`void f(float` / `void f(float a, float`):
+                // first token a decl type with nothing after it (stars ok).
+                let tail = skip_shadow_quals(strip_braceless_prefix(last_part.trim()));
+                let mut tail_toks = tail.split_whitespace();
+                if let Some(ty) = tail_toks.next() {
+                    let rest = tail[ty.len()..].trim();
+                    if is_shadow_decl_type(ty, known_types)
+                        && (rest.is_empty() || rest.chars().all(|c| c == '*'))
+                    {
+                        paren_type_only_tail = true;
+                    }
+                }
+            }
             open_at = open + 1;
         }
         // Carry a wrapped declaration to the next line only from an
         // unterminated tail segment (`delim == None` runs to EOL): a
         // lone type arms the declarator list, a top-level comma arms
         // continuators; any terminated segment (`;`/`{`/`}`) ends the
-        // declaration and clears both.
+        // declaration and clears both. Wrapped parameter lists inside
+        // parens arm through the group evidence above.
         if !seg.trim().is_empty() {
-            if delim.is_none() && seg_decl_type_only {
+            if delim.is_none() && (seg_decl_type_only || paren_type_only_tail) {
                 state.pending_decl_type = true;
                 state.pending_decl_continuation = false;
             } else if delim.is_none()
-                && (apply_pending_type || apply_pending_continuation || seg_decl_head)
-                && seg_ends_top_level_comma(seg)
+                && (apply_pending_type
+                    || apply_pending_continuation
+                    || seg_decl_head
+                    || paren_typed_head)
+                && (seg_ends_top_level_comma(seg) || (paren_typed_head && paren_comma_tail))
             {
                 state.pending_decl_type = false;
                 state.pending_decl_continuation = true;
@@ -2651,11 +2696,75 @@ pub fn fixup_hlsl_source(body: &str) -> String {
     // lists for a declarator named exactly `main`.
     let main_variable = {
         let is_decl_ty = |t: &str| {
+            // Non-square matrix spellings (`mat2x3`, `float2x2`, …) fold
+            // through the shared matrix-dims parser (the digit-trim
+            // below read `mat2x`/`float2x` as the base and rejected them,
+            // so a `mat2x3 main` local never triggered the entry-point
+            // rename protection).
+            if crate::shader_preprocessor::parse_matrix_dims(t).is_some() {
+                return true;
+            }
             let base = t.trim_end_matches(|c: char| c.is_ascii_digit());
-            matches!(
+            if matches!(
                 base,
                 "vec" | "ivec" | "uvec" | "bvec" | "float" | "int" | "uint" | "bool" | "mat"
             ) && (base.len() == t.len() || t[base.len()..].chars().all(|c| c.is_ascii_digit()))
+            {
+                return true;
+            }
+            // Struct / typedef type names (`S s;`, `myf k;`, `struct S s;`
+            // heads handled by the caller): a plain non-keyword identifier
+            // in type position — a two-identifier statement head is a
+            // declaration in GLSL/HLSL, and expression heads (`return x`,
+            // calls, assignments) are excluded by the keyword list / the
+            // declarator-name check at the call sites.
+            !t.is_empty()
+                && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !t.chars().next().is_some_and(|c| c.is_ascii_digit())
+                && !matches!(
+                    t,
+                    "void"
+                        | "return"
+                        | "if"
+                        | "else"
+                        | "while"
+                        | "for"
+                        | "do"
+                        | "switch"
+                        | "case"
+                        | "default"
+                        | "break"
+                        | "continue"
+                        | "struct"
+                        | "typedef"
+                        | "enum"
+                        | "goto"
+                        | "true"
+                        | "false"
+                        | "const"
+                        | "static"
+                        | "uniform"
+                        | "varying"
+                        | "attribute"
+                        | "in"
+                        | "out"
+                        | "inout"
+                        | "highp"
+                        | "mediump"
+                        | "lowp"
+                        | "flat"
+                        | "smooth"
+                        | "centroid"
+                        | "noperspective"
+                        | "sample"
+                        | "invariant"
+                        | "precision"
+                        | "shared"
+                        | "coherent"
+                        | "volatile"
+                        | "readonly"
+                        | "writeonly"
+                )
         };
         let joined: String = comment_stripped_body.clone();
         let mut found = false;
@@ -5260,7 +5369,7 @@ fn fix_mixed_ternary_for_bool_depth(
             )
         } else if rhs_is_numeric_rvalue(b, bools, decl_types) {
             let converted =
-                convert_bool_rvalue_typed(b, bools, "float", struct_fields, var_structs);
+                convert_bool_rvalue_typed(b, bools, "float", struct_fields, var_structs, None);
             let ct = converted.trim();
             if ct.starts_with("bool(") && call_spans_whole_expression(ct) {
                 BranchKind::Numeric(converted)
@@ -5532,6 +5641,66 @@ fn resolve_member_target_conv(
     Some(None)
 }
 
+/// Raw type spelling of member-access target `seg`'s final field
+/// (`s.inner` -> `inner`'s declared type), when every hop resolves
+/// through the struct tables. Used to type brace-initializer RHS
+/// elements (a bool field's elements stay bool).
+fn member_target_type_name(
+    seg: &str,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
+) -> Option<String> {
+    let bytes = seg.as_bytes();
+    let mut idents: Vec<&str> = Vec::new();
+    let mut is_member: Vec<bool> = Vec::new();
+    let mut depth = 0i32;
+    let mut pending_dot = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                depth = (depth - 1).max(0);
+                i += 1;
+            }
+            b'.' if depth == 0 => {
+                pending_dot = true;
+                i += 1;
+            }
+            b if depth == 0 && (b.is_ascii_alphabetic() || b == b'_') => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                idents.push(&seg[start..i]);
+                is_member.push(pending_dot);
+                pending_dot = false;
+            }
+            _ => i += 1,
+        }
+    }
+    let base = idents.first().copied()?;
+    let members: Vec<&str> = idents
+        .iter()
+        .zip(is_member.iter())
+        .filter(|(_, m)| **m)
+        .map(|(id, _)| *id)
+        .collect();
+    if members.is_empty() {
+        return None;
+    }
+    let mut cur = var_structs.get(base).map(|s| s.as_str())?;
+    let mut raw = None;
+    for member in members {
+        raw = Some(struct_field_raw_type(struct_fields, cur, member)?);
+        cur = raw.unwrap();
+    }
+    raw.map(str::to_string)
+}
+
 fn bool_rvalue_conversion(
     line: &str,
     bools: &HashSet<String>,
@@ -5640,6 +5809,11 @@ fn bool_rvalue_conversion_typed(
         /// field under a compound operator): the RHS must not be
         /// guess-converted by the base name's family.
         skip: bool,
+        /// Declared type spelling of the assignment target (`S` for a
+        /// struct declaration, a member field's raw type, the plain
+        /// variable's struct type, or a builtin decl type): types
+        /// brace-initializer elements per struct field / element type.
+        target_ty: Option<String>,
     }
     let bytes = code.as_bytes();
     let mut assigns: Vec<Assign> = Vec::new();
@@ -5732,11 +5906,12 @@ fn bool_rvalue_conversion_typed(
                 let type_tok = toks.get(type_idx).copied();
                 let declaration =
                     toks.len() - type_idx >= 2 && type_tok.is_some_and(|t| is_decl_type(t));
-                let (bool_target, conv, skip) = if declaration {
+                let (bool_target, conv, skip, target_ty) = if declaration {
                     (
                         type_tok.is_some_and(|t| is_bool_type(t)),
                         type_tok.map_or("float", conv_of_decl_type),
                         false,
+                        type_tok.map(str::to_string),
                     )
                 } else {
                     // Segment after the last top-level comma (grouped
@@ -5765,16 +5940,28 @@ fn bool_rvalue_conversion_typed(
                     // the base name alone (`s.valid = flag` with a bool
                     // field must not become `float(flag)`, and a comparison
                     // RHS likewise); unknown fields skip conversion.
-                    match resolve_member_target_conv(seg, struct_fields, var_structs) {
-                        Some(Some("bool")) => (true, "float", compound),
-                        Some(Some(fam)) => (false, fam, false),
-                        Some(None) => (false, "float", true),
-                        None => (
-                            bools.contains(&base),
-                            decl_types.get(&base).copied().unwrap_or("float"),
-                            false,
-                        ),
-                    }
+                    // Brace-initializer target type: a member target's
+                    // final field type, else a struct declaration head
+                    // (`S s = …`), else the plain variable's struct type.
+                    let target_ty = member_target_type_name(seg, struct_fields, var_structs)
+                        .or_else(|| {
+                            type_tok
+                                .filter(|t| struct_fields.contains_key(*t))
+                                .map(str::to_string)
+                        })
+                        .or_else(|| var_structs.get(&base).cloned());
+                    let (bt, cv, sk) =
+                        match resolve_member_target_conv(seg, struct_fields, var_structs) {
+                            Some(Some("bool")) => (true, "float", compound),
+                            Some(Some(fam)) => (false, fam, false),
+                            Some(None) => (false, "float", true),
+                            None => (
+                                bools.contains(&base),
+                                decl_types.get(&base).copied().unwrap_or("float"),
+                                false,
+                            ),
+                        };
+                    (bt, cv, sk, target_ty)
                 };
                 // RHS ends at the first top-level `;` or `,` (the comma
                 // separates grouped declarators / comma expressions).
@@ -5813,6 +6000,7 @@ fn bool_rvalue_conversion_typed(
                         conv,
                         ret_cast: None,
                         skip,
+                        target_ty,
                     });
                 }
             }
@@ -5891,6 +6079,7 @@ fn bool_rvalue_conversion_typed(
                     )
                     .then_some(ret_conv),
                     skip: false,
+                    target_ty: None,
                 });
             }
             j = rhs_end.max(j + 6);
@@ -5960,7 +6149,14 @@ fn bool_rvalue_conversion_typed(
                 } else {
                     "float"
                 };
-                convert_bool_rvalue_typed(trimmed, bools, conv, struct_fields, var_structs)
+                convert_bool_rvalue_typed(
+                    trimmed,
+                    bools,
+                    conv,
+                    struct_fields,
+                    var_structs,
+                    Some(cast),
+                )
             } else if rhs_is_bool_producing(trimmed, bools) {
                 match fix_mixed_ternary_for_bool(
                     trimmed,
@@ -5998,8 +6194,14 @@ fn bool_rvalue_conversion_typed(
                     ),
                 }
             } else if rhs_is_numeric_rvalue(trimmed, bools, decl_types) {
-                let inner =
-                    convert_bool_rvalue_typed(rhs, bools, "float", struct_fields, var_structs);
+                let inner = convert_bool_rvalue_typed(
+                    rhs,
+                    bools,
+                    "float",
+                    struct_fields,
+                    var_structs,
+                    Some(cast),
+                );
                 let inner_trim = inner.trim();
                 if whole_cast_ctor(inner_trim, cast) {
                     inner
@@ -6041,13 +6243,15 @@ fn bool_rvalue_conversion_typed(
                     // like the verbatim arm below: branch unification
                     // must not leave bare bool arithmetic inside a
                     // branch call (`isEnabled(flag * 2.0)`) unconverted.
-                    Some(fixed) => wrap_bare_bool_operands_typed(
-                        &fixed,
-                        bools,
-                        "float",
-                        struct_fields,
-                        var_structs,
-                    ),
+                    Some(fixed) => {
+                        wrap_bool_producing_bracket_indices(&wrap_bare_bool_operands_typed(
+                            &fixed,
+                            bools,
+                            "float",
+                            struct_fields,
+                            var_structs,
+                        ))
+                    }
                     None => {
                         // Verbatim except for rescanning call/bracket
                         // interiors: `isEnabled(flag * 2.0) && ok` keeps
@@ -6058,13 +6262,18 @@ fn bool_rvalue_conversion_typed(
                         if !(trimmed.contains('(') || trimmed.contains('[')) {
                             continue;
                         }
-                        let rescanned = wrap_bare_bool_operands_typed(
-                            trimmed,
-                            bools,
-                            "float",
-                            struct_fields,
-                            var_structs,
-                        );
+                        // Bracket interiors producing a bool
+                        // (`arr[a < b] && ok`) wrap through `int(…)` in
+                        // this rescan too — a bare-operand rescan alone
+                        // leaves the comparison index bare.
+                        let rescanned =
+                            wrap_bool_producing_bracket_indices(&wrap_bare_bool_operands_typed(
+                                trimmed,
+                                bools,
+                                "float",
+                                struct_fields,
+                                var_structs,
+                            ));
                         if rescanned.trim() == trimmed {
                             continue;
                         }
@@ -6075,20 +6284,27 @@ fn bool_rvalue_conversion_typed(
                 if !(trimmed.contains('(') || trimmed.contains('[')) {
                     continue;
                 }
-                let rescanned = wrap_bare_bool_operands_typed(
-                    trimmed,
-                    bools,
-                    "float",
-                    struct_fields,
-                    var_structs,
-                );
+                let rescanned =
+                    wrap_bool_producing_bracket_indices(&wrap_bare_bool_operands_typed(
+                        trimmed,
+                        bools,
+                        "float",
+                        struct_fields,
+                        var_structs,
+                    ));
                 if rescanned.trim() == trimmed {
                     continue;
                 }
                 rescanned
             } else {
-                let inner =
-                    convert_bool_rvalue_typed(rhs, bools, "float", struct_fields, var_structs);
+                let inner = convert_bool_rvalue_typed(
+                    rhs,
+                    bools,
+                    "float",
+                    struct_fields,
+                    var_structs,
+                    a.target_ty.as_deref(),
+                );
                 let inner_trim = inner.trim();
                 if inner_trim.starts_with("bool(") && call_spans_whole_expression(inner_trim) {
                     inner
@@ -6097,7 +6313,14 @@ fn bool_rvalue_conversion_typed(
                 }
             }
         } else {
-            convert_bool_rvalue_typed(rhs, bools, a.conv, struct_fields, var_structs)
+            convert_bool_rvalue_typed(
+                rhs,
+                bools,
+                a.conv,
+                struct_fields,
+                var_structs,
+                a.target_ty.as_deref(),
+            )
         };
         if converted == rhs.trim() {
             continue;
@@ -6214,7 +6437,7 @@ fn wrap_bool_producing_bracket_indices(s: &str) -> String {
 /// then bare known-bool operands in arithmetic position.
 #[allow(dead_code)] // test/entry compat wrapper
 fn convert_bool_rvalue(rhs: &str, bools: &HashSet<String>, conv: &str) -> String {
-    convert_bool_rvalue_typed(rhs, bools, conv, &HashMap::new(), &HashMap::new())
+    convert_bool_rvalue_typed(rhs, bools, conv, &HashMap::new(), &HashMap::new(), None)
 }
 
 fn convert_bool_rvalue_typed(
@@ -6223,6 +6446,10 @@ fn convert_bool_rvalue_typed(
     conv: &str,
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
+    // Declared type of the assignment target, when known: types
+    // brace-initializer elements per struct field / element type
+    // (bool fields stay bool) in the passes below.
+    target_ty: Option<&str>,
 ) -> String {
     let trimmed = rhs.trim();
     if trimmed.is_empty() {
@@ -6236,9 +6463,9 @@ fn convert_bool_rvalue_typed(
     // (`vec3(a > b, …)`) convert through the constructor family;
     // bare bool arguments are handled by the call-frame logic below.
     out = wrap_numeric_ctor_comparison_args(&out, struct_fields, 0);
-    out = wrap_brace_init_comparison_elements(&out, conv, 0);
+    out = wrap_brace_init_comparison_elements(&out, conv, struct_fields, target_ty, 0);
     out = wrap_bool_producing_bracket_indices(&out);
-    wrap_bare_bool_operands_typed(&out, bools, conv, struct_fields, var_structs)
+    wrap_bare_bool_operands_typed_depth(&out, bools, conv, struct_fields, var_structs, target_ty, 0)
 }
 
 /// Rescans the index brackets inside an already-wrapped bool chain
@@ -6312,13 +6539,19 @@ fn wrap_bool_chain_indices_conv_depth(
                         conv,
                         struct_fields,
                         var_structs,
+                        None,
                         rec_depth + 1,
                     );
                     let inner = wrapped
                         .strip_prefix("__tp_bool_call__(")
                         .and_then(|w| w.strip_suffix(')'))
                         .unwrap_or(&wrapped);
-                    out.push_str(inner);
+                    // Bool-producing bracket indices inside the call
+                    // arguments (`f(arr[a < b])`) wrap through `int(…)`:
+                    // the bare-operand rescan leaves comparison indices
+                    // bare (their operands are comparison-guarded).
+                    let inner = wrap_bool_producing_bracket_indices(inner);
+                    out.push_str(&inner);
                 } else {
                     out.push_str(&wrap_bool_chain_indices_conv_depth(
                         &chain[i + 1..close],
@@ -6353,14 +6586,26 @@ fn wrap_bool_chain_indices_conv_depth(
             }
             if let Some(close) = close {
                 out.push_str(&chain[last..=i]);
-                out.push_str(&wrap_bare_bool_operands_typed_depth(
+                let rescanned = wrap_bare_bool_operands_typed_depth(
                     &chain[i + 1..close - 1],
                     bools,
                     "int",
                     struct_fields,
                     var_structs,
+                    None,
                     rec_depth + 1,
-                ));
+                );
+                // Bool-producing index interiors (`arr[a && b]`) wrap
+                // through `int(…)` after the bare-operand rescan (which
+                // leaves comparison operands bare by design). Run the
+                // bracket pass over the rescanned segment and strip the
+                // brackets back off.
+                let seg = wrap_bool_producing_bracket_indices(&format!("[{rescanned}]"));
+                let interior = seg
+                    .strip_prefix('[')
+                    .and_then(|w| w.strip_suffix(']'))
+                    .unwrap_or(&seg);
+                out.push_str(interior);
                 out.push(']');
                 last = close;
                 i = close;
@@ -6536,20 +6781,42 @@ fn wrap_numeric_ctor_comparison_args(
 }
 
 /// Wraps a comparison/logical ELEMENT of a brace initializer
-/// (`{a > b, 0.0}` -> `{float(a > b), 0.0}`) through the caller's
-/// conversion family `conv`: a brace-init element is typed by the
-/// assignment target like a constructor component, so a bool-producing
-/// element needs the family cast (numeric ctor arguments get this in
-/// [`wrap_numeric_ctor_comparison_args`]; bare bool elements are
-/// handled by the `BraceInit` frame in
-/// `wrap_bare_bool_operands_typed_depth`). A `bool` family keeps the
-/// bool form; an element already wrapped whole in the family cast, or
-/// carrying a top-level ternary (its condition must stay bool), is
-/// left alone. Nested braces process innermost-out (depth-capped).
-fn wrap_brace_init_comparison_elements(s: &str, conv: &str, depth: usize) -> String {
-    if depth >= 64 || conv.is_empty() || conv == "bool" {
+/// (`{a > b, 0.0}` -> `{float(a > b), 0.0}`) through its element's
+/// conversion family: when the assignment target type is known
+/// (`target_ty`), each element converts through its STRUCT FIELD's
+/// family by position (a `bool` field keeps the bool form —
+/// wrapping it `float(a > b)` made the initializer ill-typed),
+/// nested braces recurse with the field's struct type, and an
+/// array/scalar decl type repeats its family for every element.
+/// Without a known target the caller's `conv` types every element
+/// as before. A `bool` family keeps the bool form; an element
+/// already wrapped whole in the family cast, or carrying a
+/// top-level ternary (its condition must stay bool), is left alone.
+/// Nested braces process per-element (depth-capped).
+fn wrap_brace_init_comparison_elements(
+    s: &str,
+    conv: &str,
+    struct_fields: &StructFieldTypes,
+    target_ty: Option<&str>,
+    depth: usize,
+) -> String {
+    if depth >= 64 || conv.is_empty() {
         return s.to_string();
     }
+    // Element type spellings for THIS brace level: a known struct's
+    // fields by position, a scalar/array decl type repeated, or none
+    // (the caller's family types every element).
+    let (elem_raws, repeat): (Vec<String>, bool) = match target_ty {
+        Some(tt) if struct_fields.contains_key(tt) => (
+            struct_fields[tt]
+                .iter()
+                .map(|(_, raw)| raw.clone())
+                .collect(),
+            false,
+        ),
+        Some(tt) => (vec![tt.to_string()], true),
+        None => (Vec::new(), false),
+    };
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len() + 8);
     let mut last = 0usize;
@@ -6579,9 +6846,25 @@ fn wrap_brace_init_comparison_elements(s: &str, conv: &str, depth: usize) -> Str
         let Some(close) = close else {
             break;
         };
-        let inner = wrap_brace_init_comparison_elements(&s[i + 1..close], conv, depth + 1);
+        let inner_raw = &s[i + 1..close];
         let mut elements: Vec<String> = Vec::new();
-        for elem in split_top_level(&inner) {
+        for (elem_idx, elem) in split_top_level(inner_raw).into_iter().enumerate() {
+            // This element's type spelling: by position for a struct
+            // target, repeated for a scalar/array target.
+            let raw: Option<&str> = elem_raws.get(elem_idx).map(|s| s.as_str()).or_else(|| {
+                if repeat {
+                    elem_raws.first().map(|s| s.as_str())
+                } else {
+                    None
+                }
+            });
+            // Nested braces inside the element type by the element's
+            // own (field) type.
+            let elem =
+                wrap_brace_init_comparison_elements(elem, conv, struct_fields, raw, depth + 1);
+            let elem_conv = raw
+                .and_then(|r| numeric_ctor_conv(r).or_else(|| struct_field_conv(r)))
+                .unwrap_or(conv);
             let trimmed = elem.trim();
             let mut core = trimmed;
             loop {
@@ -6601,8 +6884,8 @@ fn wrap_brace_init_comparison_elements(s: &str, conv: &str, depth: usize) -> Str
                     break;
                 }
             }
-            let already =
-                trimmed.starts_with(&format!("{conv}(")) && call_spans_whole_expression(trimmed);
+            let already = trimmed.starts_with(&format!("{elem_conv}("))
+                && call_spans_whole_expression(trimmed);
             // A top-level ternary condition must stay bool: wrapping
             // the whole element would convert the condition too.
             let has_question = {
@@ -6618,16 +6901,16 @@ fn wrap_brace_init_comparison_elements(s: &str, conv: &str, depth: usize) -> Str
                 }
                 found
             };
-            if !already && !has_question && has_top_level_comparison(core) {
+            if !already && elem_conv != "bool" && !has_question && has_top_level_comparison(core) {
                 let lead = elem.len() - elem.trim_start().len();
                 let trail = elem.len() - elem.trim_end().len();
                 elements.push(format!(
-                    "{}{conv}({trimmed}){}",
+                    "{}{elem_conv}({trimmed}){}",
                     &elem[..lead],
                     &elem[elem.len() - trail.min(elem.len() - lead)..]
                 ));
             } else {
-                elements.push(elem.to_string());
+                elements.push(elem);
             }
         }
         out.push_str(&s[last..=i]);
@@ -6661,7 +6944,7 @@ fn wrap_bare_bool_operands_typed(
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
 ) -> String {
-    wrap_bare_bool_operands_typed_depth(s, bools, conv, struct_fields, var_structs, 0)
+    wrap_bare_bool_operands_typed_depth(s, bools, conv, struct_fields, var_structs, None, 0)
 }
 fn wrap_bare_bool_operands_typed_depth(
     s: &str,
@@ -6669,6 +6952,10 @@ fn wrap_bare_bool_operands_typed_depth(
     conv: &str,
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
+    // Assignment-target type for brace-init elements (see
+    // `convert_bool_rvalue_typed`): `None` outside the direct
+    // rvalue conversion (rescans type elements by `conv` as before).
+    brace_target: Option<&str>,
     depth: usize,
 ) -> String {
     // Mutual recursion with `wrap_bool_chain_indices_conv_depth`
@@ -6695,8 +6982,17 @@ fn wrap_bare_bool_operands_typed_depth(
         Group,
         Bracket,
         /// A brace initializer (`{flag, 1.0}` after `=`, `,`, `{`, …):
-        /// its elements convert like a numeric context of their own.
-        BraceInit,
+        /// its elements convert like a numeric context of their own,
+        /// per element type when the target type is known (`raws` =
+        /// the enclosing struct's field type spellings by position,
+        /// or a single repeated scalar/array element type; a `bool`
+        /// element stays bool). The current element index advances
+        /// on commas at this frame.
+        BraceInit {
+            raws: Vec<String>,
+            repeat: bool,
+            elem_index: usize,
+        },
         /// Any other brace (function body, struct definition, …).
         Brace,
     }
@@ -6750,8 +7046,14 @@ fn wrap_bare_bool_operands_typed_depth(
                 continue;
             }
             b',' => {
-                if let Some(Frame::StructCall { arg_index, .. }) = stack.last_mut() {
-                    *arg_index = arg_index.saturating_add(1);
+                match stack.last_mut() {
+                    Some(Frame::StructCall { arg_index, .. }) => {
+                        *arg_index = arg_index.saturating_add(1);
+                    }
+                    Some(Frame::BraceInit { elem_index, .. }) => {
+                        *elem_index = elem_index.saturating_add(1);
+                    }
+                    _ => {}
                 }
                 i += 1;
                 continue;
@@ -6778,11 +7080,43 @@ fn wrap_bare_bool_operands_typed_depth(
                 let is_init = prev_ch.is_none()
                     || matches!(prev_ch, Some('=' | ',' | '{' | '[' | '(' | ':'))
                     || prev_word == "return";
-                stack.push(if is_init {
-                    Frame::BraceInit
+                if is_init {
+                    // Element types for this brace: a nested brace
+                    // takes its enclosing element's field type; the
+                    // outermost brace takes the assignment target type.
+                    let parent_raw = stack.iter().rev().find_map(|f| {
+                        if let Frame::BraceInit {
+                            raws,
+                            repeat,
+                            elem_index,
+                        } = f
+                        {
+                            raws.get(*elem_index)
+                                .or_else(|| repeat.then(|| raws.first()).flatten())
+                                .cloned()
+                        } else {
+                            None
+                        }
+                    });
+                    let (raws, repeat) = match parent_raw.as_deref().or(brace_target) {
+                        Some(tt) if struct_fields.contains_key(tt) => (
+                            struct_fields[tt]
+                                .iter()
+                                .map(|(_, raw)| raw.clone())
+                                .collect::<Vec<String>>(),
+                            false,
+                        ),
+                        Some(tt) => (vec![tt.to_string()], true),
+                        None => (Vec::new(), false),
+                    };
+                    stack.push(Frame::BraceInit {
+                        raws,
+                        repeat,
+                        elem_index: 0,
+                    });
                 } else {
-                    Frame::Brace
-                });
+                    stack.push(Frame::Brace);
+                }
                 i += 1;
                 continue;
             }
@@ -6804,7 +7138,7 @@ fn wrap_bare_bool_operands_typed_depth(
                 continue;
             }
             b'}' => {
-                if matches!(stack.last(), Some(Frame::BraceInit | Frame::Brace)) {
+                if matches!(stack.last(), Some(Frame::BraceInit { .. } | Frame::Brace)) {
                     stack.pop();
                 }
                 i += 1;
@@ -6880,11 +7214,19 @@ fn wrap_bare_bool_operands_typed_depth(
                 // an arithmetic subexpression inside the arguments still
                 // converts (`f(flag * 2.0)` -> `f(float(flag) * 2.0)`),
                 // decided by the neighbour checks below.
-                let (in_call, bracket_index, ctor_info, brace_init, struct_ctor_conv) = {
+                let (
+                    in_call,
+                    bracket_index,
+                    ctor_info,
+                    brace_init,
+                    brace_elem_conv,
+                    struct_ctor_conv,
+                ) = {
                     let mut in_call = false;
                     let mut bracket_index = false;
                     let mut ctor_info: Option<(&'static str, bool)> = None;
                     let mut brace_init = false;
+                    let mut brace_elem_conv: Option<&'static str> = None;
                     let mut struct_ctor_conv: Option<&'static str> = None;
                     for f in stack.iter().rev() {
                         match f {
@@ -6902,8 +7244,20 @@ fn wrap_bare_bool_operands_typed_depth(
                                 struct_ctor_conv = fields.get(*arg_index).copied().flatten();
                                 break;
                             }
-                            Frame::BraceInit => {
+                            Frame::BraceInit {
+                                raws,
+                                repeat,
+                                elem_index,
+                            } => {
                                 brace_init = true;
+                                // Per-element family from the element's
+                                // raw type spelling (bool elements stay).
+                                brace_elem_conv = raws
+                                    .get(*elem_index)
+                                    .or_else(|| repeat.then(|| raws.first()).flatten())
+                                    .and_then(|raw| {
+                                        numeric_ctor_conv(raw).or_else(|| struct_field_conv(raw))
+                                    });
                                 break;
                             }
                             Frame::Group | Frame::Brace => continue,
@@ -6914,6 +7268,7 @@ fn wrap_bare_bool_operands_typed_depth(
                         bracket_index,
                         ctor_info,
                         brace_init,
+                        brace_elem_conv,
                         struct_ctor_conv,
                     )
                 };
@@ -7134,9 +7489,15 @@ fn wrap_bare_bool_operands_typed_depth(
                     && struct_ctor_conv.is_some_and(|f| f != "bool")
                     && matches!(prev_sig_direct, Some('(' | ','))
                     && matches!(next_sig_direct, Some(',' | ')'));
+                // Direct brace element: a bool-typed element (struct
+                // bool field / bool array) keeps its bool form; a
+                // known numeric element family types it even under a
+                // `bool` caller conversion; unknown elements keep the
+                // caller's-family behaviour.
                 let direct_brace_element = brace_init
                     && !bracket_index
-                    && conv != "bool"
+                    && brace_elem_conv != Some("bool")
+                    && (conv != "bool" || brace_elem_conv.is_some())
                     && matches!(prev_sig_direct, Some('{' | ','))
                     && matches!(next_sig_direct, Some(',' | '}'));
                 let next_guarded =
@@ -7206,7 +7567,7 @@ fn wrap_bare_bool_operands_typed_depth(
                 } else if direct_ctor_arg {
                     ctor_info.map(|(c, _)| c).unwrap_or(conv)
                 } else if direct_brace_element {
-                    conv
+                    brace_elem_conv.unwrap_or(conv)
                 } else if let Some(fam) = struct_ctor_conv.filter(|f| *f != "bool") {
                     // Arithmetic bool operand inside a struct-ctor
                     // argument (`S(flag * 2.0)` for an `int` field):
@@ -12233,7 +12594,11 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
                 let Some(close) = matching_close_paren(&frag_masked, open) else {
                     continue;
                 };
-                let args_text = &frag_joined[open + 1..close];
+                // Slice from the masked text the offsets came from: a
+                // comma/paren inside a comment in the raw args split
+                // the argument list wrongly (and a commented-out call
+                // argument could count as the written variable).
+                let args_text = &frag_masked[open + 1..close];
                 if args_text.trim().is_empty() {
                     continue;
                 }
@@ -13875,12 +14240,24 @@ pub fn lax_builtin_overloads(source: &str) -> String {
         ("max", 2),
         ("pow", 2),
     ];
+    // Decide from the comment/string-masked source: a `mix(`/`lerp(`
+    // mention inside a comment or string literal must not emit the
+    // overload set (and the `#define` route that hijacks the name for
+    // the whole stage).
+    let masked_source = {
+        let mut in_block = false;
+        source
+            .split('\n')
+            .map(|l| mask_comments_line_stateful(l, &mut in_block))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     let mut defs = String::new();
     let mut routes = String::new();
     for &(name, arity) in FUNCTIONS {
         let called = |spell: &str| {
             Regex::new(&format!(r"\b{spell}\s*\("))
-                .map(|r| r.is_match(source))
+                .map(|r| r.is_match(&masked_source))
                 .unwrap_or(false)
         };
         // `lerp` is the HLSL spelling of `mix` (the preamble aliases it), so a shader
@@ -15871,6 +16248,37 @@ mod tests {
         assert!(out.contains("vec3(float(a > b), 0.0, 1.0)"), "{out}");
         assert!(out.contains("take(flag)"), "{out}");
         assert!(!out.contains("take(float(flag))"), "{out}");
+    }
+
+    #[test]
+    fn round50_brace_init_per_field_types_bool_field_stays_bool() {
+        // Struct brace-init elements convert per FIELD type: the bool
+        // field's comparison/bare elements stay bool, the float field
+        // wraps through float(...). (Previously every element took the
+        // assignment family's float cast, ill-typing the bool field.)
+        let out = fixup_hlsl_source(
+            "struct S { bool valid; float x; };\nvoid main() { bool flag; float a; float b; float c; float d; S s = {a > b, c > d}; S t = {flag, 1.0}; }\n",
+        );
+        assert!(
+            out.contains("{a > b, float(c > d)}"),
+            "bool-field comparison stays bool, float-field wraps: {out}"
+        );
+        assert!(
+            out.contains("{flag, 1.0}"),
+            "bool-field bare bool stays bare: {out}"
+        );
+        assert!(
+            !out.contains("float(a > b)") && !out.contains("float(flag)"),
+            "no float cast on bool fields: {out}"
+        );
+        // Nested struct field: inner braces type by the inner struct.
+        let out = fixup_hlsl_source(
+            "struct I { bool ok; int n; }; struct O { I inner; float y; };\nvoid main() { float a; float b; int c; int d; float e; float f; O o = {{a > b, c > d}, e > f}; }\n",
+        );
+        assert!(
+            out.contains("{a > b, int(c > d)}") && out.contains("float(e > f)"),
+            "nested per-field conversion: {out}"
+        );
     }
 
     #[test]

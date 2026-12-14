@@ -1058,6 +1058,25 @@ mod imp {
             self.suspended_state_complete(self.requested_suspended.load(Ordering::Acquire))
         }
 
+        /// Whether a deferred apply just completed a resume with a
+        /// reattach still pending (round-50): `was_deferred_pending` is
+        /// [`Self::deferred_suspend_pending`] captured immediately
+        /// BEFORE `apply_deferred_suspended_locked` ran — the transition
+        /// guard the `attach` early-return sites need (they discharge by
+        /// re-running `attach` itself, whose own deferred apply would
+        /// otherwise read the already-complete resumed state as a fresh
+        /// completion and re-discharge forever). The remaining terms
+        /// mirror the fixed completion hooks (`consume_deferred_*` /
+        /// `keep_in_place` suspended leg / `set_suspended`): the latest
+        /// request is a resume, that resume is complete for the current
+        /// snapshot, and a reattach is pending.
+        fn pending_attach_after_deferred_resume(&self, was_deferred_pending: bool) -> bool {
+            was_deferred_pending
+                && !self.requested_suspended.load(Ordering::Acquire)
+                && self.suspended_state_complete(false)
+                && self.reattach_pending.load(Ordering::Acquire)
+        }
+
         /// Owning pid of `hwnd`, or `None` when the owner-pid read
         /// itself failed (round-41): `GetWindowThreadProcessId`
         /// returns a 0 thread id on failure — and a real window's
@@ -1383,7 +1402,10 @@ mod imp {
         /// Puts the wallpaper window behind the desktop icons on its monitor. `false` when there
         /// is no window yet, the desktop layer is not ready, or the process is suspended.
         fn attach(&self) -> bool {
-            let _guard = self.attach_lock.lock();
+            // Named (round-50): the early-return legs below drop it
+            // explicitly before re-running `attach` to discharge a
+            // pending reattach after a deferred resume completes.
+            let guard = self.attach_lock.lock();
             if self.stopped.load(Ordering::Acquire) {
                 return false;
             }
@@ -1418,7 +1440,23 @@ mod imp {
                 // No window to attach, but this pass holds the attach lock:
                 // consume any deferred suspend/resume request now instead of
                 // bypassing the completion hook below via this early return.
+                // Round-50: when that apply completes a deferred resume,
+                // discharge the pending reattach it was waiting for by
+                // re-running `attach` (after releasing this pass's lock,
+                // mirroring the `consume_deferred_suspended_async` /
+                // `keep_in_place` hooks) instead of leaving
+                // `reattach_pending` set for a sync that may never come.
+                // The pre-apply capture is the transition guard: the
+                // retry's own apply sees an already-complete resume and
+                // must not discharge again.
+                let was_deferred_pending = self.deferred_suspend_pending();
                 self.apply_deferred_suspended_locked();
+                if self.pending_attach_after_deferred_resume(was_deferred_pending)
+                    && !self.stopped.load(Ordering::Acquire)
+                {
+                    drop(guard);
+                    let _ = self.attach();
+                }
                 return false;
             };
             // Re-verify ownership immediately before stripping/attaching: the stored
@@ -1437,13 +1475,29 @@ mod imp {
                     drop(slot);
                     self.clear_attached_if(hwnd);
                     self.reattach_pending.store(true, Ordering::Release);
-                    // Consume a deferred suspend/resume before leaving (see above).
+                    // Consume a deferred suspend/resume before leaving (see
+                    // above), discharging the pending reattach if that
+                    // completed a resume (round-50, as at the no-window leg).
+                    let was_deferred_pending = self.deferred_suspend_pending();
                     self.apply_deferred_suspended_locked();
+                    if self.pending_attach_after_deferred_resume(was_deferred_pending)
+                        && !self.stopped.load(Ordering::Acquire)
+                    {
+                        drop(guard);
+                        let _ = self.attach();
+                    }
                     return false;
                 }
                 None => {
                     self.reattach_pending.store(true, Ordering::Release);
+                    let was_deferred_pending = self.deferred_suspend_pending();
                     self.apply_deferred_suspended_locked();
+                    if self.pending_attach_after_deferred_resume(was_deferred_pending)
+                        && !self.stopped.load(Ordering::Acquire)
+                    {
+                        drop(guard);
+                        let _ = self.attach();
+                    }
                     return false;
                 }
             }
@@ -1453,8 +1507,17 @@ mod imp {
             let attached = unsafe {
                 let Some(desktop) = crate::win_desktop::setup_desktop_layer() else {
                     self.reattach_pending.store(true, Ordering::Release);
-                    // Consume a deferred suspend/resume before leaving (see above).
+                    // Consume a deferred suspend/resume before leaving (see
+                    // above), discharging the pending reattach if that
+                    // completed a resume (round-50, as at the no-window leg).
+                    let was_deferred_pending = self.deferred_suspend_pending();
                     self.apply_deferred_suspended_locked();
+                    if self.pending_attach_after_deferred_resume(was_deferred_pending)
+                        && !self.stopped.load(Ordering::Acquire)
+                    {
+                        drop(guard);
+                        let _ = self.attach();
+                    }
                     return false;
                 };
                 // The desktop lookup is slow (message + enumeration): re-verify
@@ -1472,13 +1535,29 @@ mod imp {
                         drop(slot);
                         self.clear_attached_if(hwnd);
                         self.reattach_pending.store(true, Ordering::Release);
-                        // Consume a deferred suspend/resume before leaving.
+                        // Consume a deferred suspend/resume before leaving,
+                        // discharging the pending reattach if that completed
+                        // a resume (round-50, as at the no-window leg).
+                        let was_deferred_pending = self.deferred_suspend_pending();
                         self.apply_deferred_suspended_locked();
+                        if self.pending_attach_after_deferred_resume(was_deferred_pending)
+                            && !self.stopped.load(Ordering::Acquire)
+                        {
+                            drop(guard);
+                            let _ = self.attach();
+                        }
                         return false;
                     }
                     None => {
                         self.reattach_pending.store(true, Ordering::Release);
+                        let was_deferred_pending = self.deferred_suspend_pending();
                         self.apply_deferred_suspended_locked();
+                        if self.pending_attach_after_deferred_resume(was_deferred_pending)
+                            && !self.stopped.load(Ordering::Acquire)
+                        {
+                            drop(guard);
+                            let _ = self.attach();
+                        }
                         return false;
                     }
                 }
@@ -1508,7 +1587,17 @@ mod imp {
                     );
                 if !still_eligible {
                     self.reattach_pending.store(true, Ordering::Release);
+                    // Consume a deferred suspend/resume before leaving,
+                    // discharging the pending reattach if that completed a
+                    // resume (round-50, as at the no-window leg).
+                    let was_deferred_pending = self.deferred_suspend_pending();
                     self.apply_deferred_suspended_locked();
+                    if self.pending_attach_after_deferred_resume(was_deferred_pending)
+                        && !self.stopped.load(Ordering::Acquire)
+                    {
+                        drop(guard);
+                        let _ = self.attach();
+                    }
                     return false;
                 }
                 // Capture the pre-attach visibility/styles BEFORE hiding
@@ -1999,6 +2088,21 @@ mod imp {
                         // consumed before the next `keep_in_place` sync.
                         s.reattach_pending.store(true, Ordering::Release);
                         s.apply_deferred_suspended_locked();
+                        // Mirror the suspended-leg hook above (round-50):
+                        // when the deferred apply completed a resume with
+                        // this pass's pending reattach outstanding, run
+                        // the attach it was waiting for now (after
+                        // releasing this pass's lock) instead of leaving
+                        // `reattach_pending` set for a sync that may
+                        // never come.
+                        let requested_now = s.requested_suspended.load(Ordering::Acquire);
+                        let should_attach = !requested_now
+                            && s.suspended_state_complete(false)
+                            && s.reattach_pending.load(Ordering::Acquire);
+                        if should_attach && !s.stopped.load(Ordering::Acquire) {
+                            drop(guard);
+                            s.attach();
+                        }
                         return;
                     };
                     // The lookup above is slow: re-verify ownership after it,
@@ -2040,6 +2144,25 @@ mod imp {
                     // lock, instead of leaving it for a host sync that may
                     // never come.
                     s.apply_deferred_suspended_locked();
+                    // Mirror `consume_deferred_suspended_async` (round-50,
+                    // beyond that helper's own round-49 discharge): when
+                    // the deferred apply completed a resume with a
+                    // reattach pending (this pass's failed repair just
+                    // pended one), run the attach it was waiting for now
+                    // (after releasing this pass's lock, exactly as
+                    // there) instead of leaving `reattach_pending` set
+                    // for a sync that may never come. `attach` (unlike
+                    // this repair pass) cannot re-enter this leg, so the
+                    // plain post-apply state check — the fixed pattern's
+                    // own terms — is the discharge test here.
+                    let requested_now = s.requested_suspended.load(Ordering::Acquire);
+                    let should_attach = !requested_now
+                        && s.suspended_state_complete(false)
+                        && s.reattach_pending.load(Ordering::Acquire);
+                    if should_attach && !s.stopped.load(Ordering::Acquire) {
+                        drop(guard);
+                        s.attach();
+                    }
                 } else {
                     drop(guard);
                     s.attach();

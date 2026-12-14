@@ -643,6 +643,95 @@ describe('node-env storage globals (no jsdom window)', () => {
     expect(s.length).toBe(0);
   });
 
+  it('round-50 #98: reserved reads are receiver-aware — an inheriting child hits Illegal invocation on `length` (brand-checked getter runs with the CALL-SITE receiver), item reads still inherit, direct stub reads unaffected (BOTH providers)', () => {
+    const s = nodeGlobal.sessionStorage as StorageLike & Record<string, unknown>;
+    const proto = Object.getPrototypeOf(s) as object;
+    s.clear();
+    s.setItem('plain50', 'pv50');
+    s.setItem('length', 'ITEM50');
+    const child = Object.create(s) as Record<string, unknown>;
+    // Item named reads inherit through the child (native legacy object).
+    expect(child.plain50).toBe('pv50');
+    // The interface accessor must run with the child as receiver: the
+    // native brand check rejects it. A stub resolving reserved reads
+    // with the STUB as `this` would wrongly return the item count here.
+    expect(() => child.length).toThrow(TypeError);
+    expect(() => Reflect.get(proto, 'length', child)).toThrow(TypeError);
+    expect(Reflect.get(proto, 'length', s)).toBe(2);
+    expect(s.length).toBe(2);
+    // Methods read through the child, but calling with the child as
+    // `this` is the same Illegal invocation natively.
+    expect(typeof child.getItem).toBe('function');
+    expect(() => (child.getItem as (k: string) => unknown).call(child, 'plain50')).toThrow(TypeError);
+    expect(s.getItem('plain50')).toBe('pv50');
+    s.clear();
+  });
+
+  it('round-50 #98: reserved EXISTENCE probes never invoke getters — in/descriptor/ownKeys/delete against a counting throwing prototype getter keep the count at 0 (BOTH providers)', () => {
+    const s = nodeGlobal.sessionStorage as StorageLike & Record<string, unknown>;
+    s.clear();
+    s.setItem('length', 'ITEMLEN50');
+    s.setItem('plain50', 'pv50');
+    const realProto = Object.getPrototypeOf(s) as object;
+    let getterCalls = 0;
+    const fakeProto: object = Object.create(null);
+    Object.defineProperty(fakeProto, 'length', {
+      configurable: true, enumerable: true,
+      get() { getterCalls += 1; throw new Error('length getter invoked50'); },
+    });
+    try {
+      Object.setPrototypeOf(s, fakeProto);
+      // Presence-only probes: the getter must NOT fire (an existence
+      // walk that resolves the member value would invoke it and throw).
+      expect('length' in s).toBe(true);
+      expect(Object.getOwnPropertyDescriptor(s, 'length')).toBeUndefined();
+      // Exact-equality on keys is impossible on the stub provider: the
+      // round-47 cf:false shadow key is a documented permanent ownKeys
+      // resident there. Pin membership/exclusion instead.
+      expect(Object.keys(s)).toContain('plain50');
+      expect(Object.keys(s)).not.toContain('length');
+      expect(getterCalls).toBe(0);
+      // Deleting a reserved ITEM is likewise existence-only.
+      expect(Reflect.deleteProperty(s, 'length')).toBe(true);
+      expect(getterCalls).toBe(0);
+    } finally {
+      Object.setPrototypeOf(s, realProto);
+    }
+    expect(s.getItem('length')).toBeNull();
+    expect(s.length).toBe(1);
+    expect(s.getItem('plain50')).toBe('pv50');
+    s.clear();
+  });
+
+  it('round-50 #98: set trap is receiver-aware — writes through an inheriting child land OWN on the child, never as storage items; a reserved inherited write refuses without mutating the item (BOTH providers)', () => {
+    const s = nodeGlobal.sessionStorage as StorageLike & Record<string, unknown>;
+    s.clear();
+    s.setItem('length', 'ITEM50c');
+    const child = Object.create(s) as Record<string, unknown>;
+    child.foo50 = 'child-value';
+    expect(child.foo50).toBe('child-value');
+    expect(Object.hasOwn(child, 'foo50')).toBe(true);
+    expect(s.getItem('foo50')).toBeNull();
+    expect(s.foo50).toBeUndefined();
+    expect(Object.getOwnPropertyDescriptor(s, 'foo50')).toBeUndefined();
+    // Explicit foreign receiver via Reflect.set on the storage itself.
+    const child2 = Object.create(s) as Record<string, unknown>;
+    expect(Reflect.set(s, 'bar50', 'bar-value', child2)).toBe(true);
+    expect(s.getItem('bar50')).toBeNull();
+    expect(child2.bar50).toBe('bar-value');
+    expect(Object.hasOwn(child2, 'bar50')).toBe(true);
+    // Reserved name through the child: getter-only interface member
+    // refuses the write; the stored 'length' item is untouched and no
+    // own shadow appears on the child.
+    expect(Reflect.set(child, 'length', '99')).toBe(false);
+    expect(s.getItem('length')).toBe('ITEM50c');
+    expect(Object.hasOwn(child, 'length')).toBe(false);
+    // A direct write ON the storage itself is still a named item write.
+    s.direct50 = 'direct-value';
+    expect(s.getItem('direct50')).toBe('direct-value');
+    s.clear();
+  });
+
   it('round-48 #98: reserved-name defineProperty with explicit configurable:false — define succeeds as item write, interface wins reads (LAST leg: stub shadow backing persists)', () => {
     // Native: the define routes to item creation; 'length' still
     // reads as the numeric count and 'getItem' still reads as the

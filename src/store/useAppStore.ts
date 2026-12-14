@@ -92,7 +92,8 @@ export function currentWallpaperForMonitor(
     let capturedMonitorId: unknown;
     let monitorIdReadOk = true;
     try { capturedMonitorId = monitor?.monitorId; } catch { monitorIdReadOk = false; capturedMonitorId = undefined; }
-    photo = monitor && sourceReadOk && monitorIdReadOk && capturedMonitorId !== undefined
+    photo = monitor && sourceReadOk && monitorIdReadOk
+      && typeof capturedMonitorId === 'string' && capturedMonitorId.length > 0
       && !capturedActiveWallpaperId && sourceKind !== 'workshop' && sourceKind !== 'none'
       && byMonitor && typeof byMonitor === 'object'
       && Object.hasOwn(byMonitor, capturedMonitorId as string)
@@ -1333,33 +1334,11 @@ export const useAppStore = create<AppState>((set, get) => {
   const isValidAlbumList = (value: unknown): value is SavedAlbum[] => {
     try { return Array.isArray(value) && value.every((entry) => isValidAlbumEntry(entry)); } catch { return false; }
   };
-  /** Validated monitor ids read ONCE per entry, in entry order; `null` when
-   *  the value is not an array or ANY entry is malformed (whole-payload
-   *  fail, like the catalog/album lists — a malformed snapshot must never
-   *  bump landed seqs or publish a partial merge). An entry is a plain
-   *  object keyed by a non-empty string `monitorId` (the identity every
-   *  landed-seq bump and merge keys on); sparse rows are accepted (other
-   *  fields are read defensively by the merge/seed helpers). Landing sites
-   *  reuse these captured ids instead of re-reading `monitorId` getters. */
-  const validMonitorIdsOf = (value: unknown): string[] | null => {
-    try {
-      if (!Array.isArray(value)) return null;
-      const ids: string[] = [];
-      for (const entry of value) {
-        if (!isPlainObjectValue(entry)) return null;
-        // Single read: the captured id is the one the landing bumps/keys on.
-        const monitorId: unknown = entry.monitorId;
-        if (typeof monitorId !== 'string' || monitorId.length === 0) return null;
-        ids.push(monitorId);
-      }
-      return ids;
-    } catch { return null; }
-  };
-  /** Validated monitor-list SNAPSHOT for `loadAll`: sanitized plain copies
+  /** Validated monitor-list SNAPSHOT for every monitors landing: sanitized plain copies
    *  of every entry plus the captured ids, or `null` when the value is
    *  malformed (not an array, a non-plain entry, a missing/non-string id,
-   *  or a throwing `monitorId` read — the whole-payload fail rule of
-   *  `validMonitorIdsOf`). `volume`/`userPaused`/`policyState` are read
+   *  or a throwing `monitorId` read — the whole-payload fail rule).
+   *  `volume`/`userPaused`/`policyState` are read
    *  ONCE here during validation and the copies carry those captured
    *  values: a throwing getter on any of them soft-fails the WHOLE
    *  monitors slice (`null` — prior monitors/policy kept, other slices
@@ -3764,8 +3743,10 @@ export const useAppStore = create<AppState>((set, get) => {
         // policy/selection publish. The photo slice below still lands on
         // its own validity rule, exactly like a malformed photo slice
         // soft-fails while the monitors slice lands.
-        const snapshotMonitorIdsList = validMonitorIdsOf(monitors);
+        const monitorsSnap = snapshotValidMonitors(monitors);
+        const snapshotMonitorIdsList = monitorsSnap ? monitorsSnap.ids : null;
         const monitorsValid = snapshotMonitorIdsList !== null;
+        const landedMonitors = monitorsSnap ? monitorsSnap.items : monitors;
         const photoLandedDuringFlight = livePhotoLandedSeq !== startLivePhotoLandedSeq;
         // Shape guard: a malformed photo slice is a NO-OP landing — the
         // live status stands and NEITHER photo seq bumps for it (the
@@ -3799,13 +3780,13 @@ export const useAppStore = create<AppState>((set, get) => {
         set((state) => (monitorsValid ? ({
           photoStatus: photoLandedDuringFlight && state.photoStatus ? state.photoStatus : (photoStatusValid ? photoStatus : state.photoStatus),
           // A volume change still waiting to be sent wins over the value read just before it.
-          monitors: mergeLiveMonitors(state.monitors, monitors, false, pendingVolumes, pendingVolumeSeq),
+          monitors: mergeLiveMonitors(state.monitors, landedMonitors, false, pendingVolumes, pendingVolumeSeq),
           // Same seeding as loadAll: a monitor first seen by a live refresh (plug/resize)
           // must seed its Smart Pause badge, not sit at the default until a transition.
-          policyStateByMonitor: mergePolicySeed(state.policyStateByMonitor, monitors, startPolicySeq),
-          selectedMonitorId: monitors.some((m) => m.monitorId === state.selectedMonitorId)
+          policyStateByMonitor: mergePolicySeed(state.policyStateByMonitor, landedMonitors, startPolicySeq),
+          selectedMonitorId: landedMonitors.some((m) => m.monitorId === state.selectedMonitorId)
             ? state.selectedMonitorId
-            : monitors[0]?.monitorId ?? null,
+            : landedMonitors[0]?.monitorId ?? null,
         }) : ({
           // Malformed monitors snapshot: the photo slice still lands; the
           // monitors/policy/selection slices keep their live values.
@@ -3977,6 +3958,20 @@ export const useAppStore = create<AppState>((set, get) => {
             liveMonitorsLandedSeq += 1;
             bumpMonitorsLanded([monitorId]);
             if (!photoLandedSinceArrival) livePhotoLandedSeq += 1;
+            // Write-schedule state at ARRIVAL consult (mirroring the deferred
+            // re-add flush): a property/adjustment write pending at arrival
+            // (captured above) or scheduled after arrival — even if it has
+            // since settled during a deferred-flush wait behind the initial
+            // load — is fresher than this payload, so the immediate landing
+            // below must not overwrite the local item either.
+            const writeScheduledSinceArrival = (() => {
+              try {
+                if (!eventWallpaperId) return false;
+                if (propKeysPendingAtArrival.length > 0 || adjustmentsPendingAtArrival) return true;
+                if (wallpaperWrites.keysScheduledSince(`prop:${eventWallpaperId}:`, writeScheduleSeqAtArrival).length > 0) return true;
+                return wallpaperWrites.scheduledSince(adjustmentWriteKey(eventWallpaperId), writeScheduleSeqAtArrival);
+              } catch { return false; }
+            })();
             // Tombstone guard for the wallpaper part of this event: tombstoned
             // with the delete already SETTLED → ignore the upsert/spend
             // entirely (a stale/queued event must not resurrect a deleted
@@ -4004,7 +3999,7 @@ export const useAppStore = create<AppState>((set, get) => {
                 adjustmentsPendingAtCapture: adjustmentsPendingAtArrival,
               });
             }
-            if (wallpaper && eventWallpaperId && !wallpaperBlocked && !wallpaperDeferred && !(get().wallpapers.some((w) => w.wallpaperId === eventWallpaperId) && hasPendingWrites(eventWallpaperId))) {
+            if (wallpaper && eventWallpaperId && !wallpaperBlocked && !wallpaperDeferred && !(get().wallpapers.some((w) => w.wallpaperId === eventWallpaperId) && (hasPendingWrites(eventWallpaperId) || writeScheduledSinceArrival))) {
               liveWallpapersLandedSeq += 1;
               // A `wallpaper://changed` event naming this wallpaper is an
               // authoritative re-add (the backend is showing it): spend its
@@ -4034,7 +4029,7 @@ export const useAppStore = create<AppState>((set, get) => {
               // before a deferred flush landed it) keeps its local value over
               // the payload's stale `isFavorite`.
               wallpapers: wallpaper && eventWallpaperId && !wallpaperBlocked && !wallpaperDeferred
-                ? (state.wallpapers.some((w) => w.wallpaperId === eventWallpaperId) && hasPendingWrites(eventWallpaperId)
+                ? (state.wallpapers.some((w) => w.wallpaperId === eventWallpaperId) && (hasPendingWrites(eventWallpaperId) || writeScheduledSinceArrival)
                     ? state.wallpapers
                     : upsertWallpaper(state.wallpapers, preserveLocalFavoriteIfChangedSince(
                         state.wallpapers.find((w) => w.wallpaperId === eventWallpaperId),
@@ -5389,11 +5384,16 @@ export const useAppStore = create<AppState>((set, get) => {
         const startPolicySeq = policyEventSeq;
         const startMonitorsLandedSeq = liveMonitorsLandedSeq;
         const monitors = await invoke<MonitorInfo[]>('monitors_list');
+        // Snapshot-validate like loadAll/refreshLive: a hostile entry
+        // (throwing volume/userPaused/policyState) soft-fails ONLY this
+        // reload landing — the deletion + local repair above stand.
+        const monitorsSnap = snapshotValidMonitors(monitors);
         // Monitor data that landed during this reload (an apply, a changed
         // event, a refresh) is fresher than this snapshot: landing it would
         // revert that display, so skip the reload entirely. Otherwise this
         // landing bumps the epoch so snapshots started before it go stale.
-        if (liveMonitorsLandedSeq === startMonitorsLandedSeq) {
+        if (monitorsSnap && liveMonitorsLandedSeq === startMonitorsLandedSeq) {
+          const monitors = monitorsSnap.items;
           liveMonitorsLandedSeq += 1;
           // Displays this reload removes count as landed too (see `refreshLive`).
           const reloadMonitorIds = new Set(monitors.map((m) => m.monitorId));
@@ -5815,6 +5815,15 @@ export const useAppStore = create<AppState>((set, get) => {
           promoteQueuedUntrustedApplication();
           return;
         }
+        // Snapshot-validate like loadAll/refreshLive: a hostile entry in
+        // the fetched list skips this landing entirely (prior entry +
+        // policy preserved); the backend apply already landed, so the
+        // status catches up on the next refresh/event.
+        const monitorsSnap = snapshotValidMonitors(monitors);
+        if (!monitorsSnap) {
+          promoteQueuedUntrustedApplication();
+          return;
+        }
         // This monitor landing is fresher than any list fetch started before it.
         liveMonitorsLandedSeq += 1;
         bumpMonitorsLanded([monitorId]);
@@ -5825,7 +5834,7 @@ export const useAppStore = create<AppState>((set, get) => {
         const selectedWasKnownBeforeLanding = selectedBeforeLanding !== null
           && get().monitors.some((m) => m.monitorId === selectedBeforeLanding);
         set((state) => {
-          const fresh = monitors.find((m) => m.monitorId === monitorId);
+          const fresh = monitorsSnap.items.find((m) => m.monitorId === monitorId);
           let mergedMonitors: MonitorInfo[];
           if (!fresh) {
             mergedMonitors = state.monitors.filter((m) => m.monitorId !== monitorId);
@@ -5838,7 +5847,7 @@ export const useAppStore = create<AppState>((set, get) => {
               // Target absent locally (e.g. first sighting): merge the single entry
               // into the existing list at its backend position — never replace the
               // whole list with just `[fresh]`.
-              const at = Math.min(monitors.findIndex((m) => m.monitorId === monitorId), state.monitors.length);
+              const at = Math.min(monitorsSnap.items.findIndex((m) => m.monitorId === monitorId), state.monitors.length);
               mergedMonitors = [...state.monitors.slice(0, at), mergedFresh[0], ...state.monitors.slice(at)];
             }
           }

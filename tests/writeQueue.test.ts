@@ -519,6 +519,61 @@ describe('round-44 #96 WriteQueue sibling-prefix boundary + key constructors', (
     expect(q.firstFailureSince('prop:', 0)).toEqual({ error: boom2, seq: 2, writeSeq: 3 });
     await expect(q.drain('prop:')).resolves.toBeUndefined(); // pre-drain boundary: seq == start is excluded
   });
+
+  it('round-50 #96: SUPERSEDED-WHILE-RUNNING visibility — the running write fails AFTER a same-key reschedule: its failure is never recorded (generation stays 0, firstFailureSince undefined throughout the window), a drain STARTED in that window waits for the superseding write instead of resolving early, and the twin (superseding write fails) surfaces only the NEW error', async () => {
+    const q = new WriteQueue(60_000);
+    let rejectFirst!: (e: unknown) => void;
+    const firstGate = new Promise<unknown>((_resolve, reject) => { rejectFirst = reject; });
+    const write1 = vi.fn(() => firstGate);
+    const done1 = q.schedule('prop:w:run50', write1);
+    const done1Outcome = done1.then(() => 'resolved', (e: unknown) => e);
+    q.flush('prop:'); // write1 RUNNING (gated)
+    expect(write1).toHaveBeenCalledTimes(1);
+    // Reschedule the SAME key while write1 is still running.
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => { releaseSecond = resolve; });
+    const write2 = vi.fn(async () => { await secondGate; });
+    const done2 = q.schedule('prop:w:run50', write2);
+    // The running write fails — superseded, so its waiter resolves
+    // quietly and NO failure is recorded at any point in the window.
+    rejectFirst(new Error('superseded running failure50'));
+    await expect(done1Outcome).resolves.toBe('resolved');
+    await actTick();
+    expect(q.failureGeneration()).toBe(0);
+    expect(q.firstFailureSince('prop:', 0)).toBeUndefined();
+    expect(q.hasPending('prop:')).toBe(true); // superseding write still pending/queued
+    // A drain started IN the window waits for the superseding write.
+    let drainSettled: string | null = null;
+    const draining = q.drain('prop:').then(() => { drainSettled = 'resolved'; }, () => { drainSettled = 'rejected'; });
+    await actTick();
+    expect(drainSettled).toBeNull();
+    q.flush('prop:');
+    expect(write2).toHaveBeenCalledTimes(1);
+    releaseSecond();
+    await expect(done2).resolves.toBeUndefined();
+    await draining;
+    expect(drainSettled).toBe('resolved');
+    expect(q.failureGeneration()).toBe(0);
+    expect(q.firstFailureSince('prop:', 0)).toBeUndefined();
+    // Twin: same shape, but the superseding write FAILS — only its
+    // error is ever visible.
+    const q2 = new WriteQueue(60_000);
+    let rejectA!: (e: unknown) => void;
+    const gateA = new Promise<unknown>((_resolve, reject) => { rejectA = reject; });
+    const a1 = q2.schedule('prop:w:run51', vi.fn(() => gateA));
+    const a1Outcome = a1.then(() => 'resolved', (e: unknown) => e);
+    q2.flush('prop:');
+    const boomB = new Error('superseding failure50');
+    const a2 = q2.schedule('prop:w:run51', vi.fn(async () => { throw boomB; }));
+    const a2Outcome = a2.then(() => 'resolved', (e: unknown) => e);
+    rejectA(new Error('superseded first failure50'));
+    await expect(a1Outcome).resolves.toBe('resolved');
+    expect(q2.failureGeneration()).toBe(0); // first failure never recorded
+    q2.flush('prop:');
+    await expect(a2Outcome).resolves.toBe(boomB);
+    expect(q2.failureGeneration()).toBe(1);
+    expect(q2.firstFailureSince('prop:', 0)).toEqual({ error: boomB, seq: 1, writeSeq: 2 });
+  });
 });
 
 // Flush pending microtasks without advancing any timer.

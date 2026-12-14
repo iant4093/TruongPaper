@@ -119,10 +119,22 @@ pub const MAX_PROJECT_JSON_BYTES: u64 = 1024 * 1024;
 struct ProjectFileIdentity {
     len: u64,
     modified: Option<std::time::SystemTime>,
+    /// Whether this identity describes a directory: a directory's
+    /// length/mtime change as entries come and go inside it, so dir
+    /// identity (see [`same_project_file_identity`]) ignores both and
+    /// compares only the stable object identity (dev/inode, or
+    /// volume/file-index + creation time on Windows).
+    is_dir: bool,
     #[cfg(unix)]
     dev_ino: (u64, u64),
     #[cfg(windows)]
     vol_idx: Option<(u32, u64)>,
+    /// Windows creation FILETIME (`MetadataExt::creation_time`, stable):
+    /// a same-size/same-mtime replacement reusing a freed file index
+    /// still carries a different creation time, so the fingerprint
+    /// separates it where the timestamp is stable.
+    #[cfg(windows)]
+    creation: Option<u64>,
 }
 
 /// `(volume serial, file index)` of an opened file on Windows, from its
@@ -144,18 +156,43 @@ fn windows_by_handle(file: &std::fs::File) -> Option<(u32, u64)> {
     Some((info.dwVolumeSerialNumber, index))
 }
 
+/// `(volume serial, file index)` for the object `path` currently names,
+/// read from a freshly opened NO-FOLLOW handle (reparse-point open for
+/// files, plus backup-semantics for directories — the same flags the
+/// real open uses, so a swapped-in link opens as the link itself and
+/// its identity cannot match a regular file/dir side). This is the
+/// path-side counterpart of [`windows_by_handle`]: it exists so the
+/// pre/post/dir comparisons actually compare the Windows pair instead
+/// of passing both sides as `None`. A swap between the real open and
+/// this probe is exactly what the comparison catches (the probe then
+/// names a different object than the opened handle), never what it
+/// blesses.
+#[cfg(windows)]
+fn windows_vol_idx_for_path(path: &Path, is_dir: bool) -> Option<(u32, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).custom_flags(
+        FILE_FLAG_OPEN_REPARSE_POINT
+            | if is_dir {
+                FILE_FLAG_BACKUP_SEMANTICS
+            } else {
+                0
+            },
+    );
+    let file = opts.open(path).ok()?;
+    windows_by_handle(&file)
+}
+
 /// Identity of one side of the open-side checks: from `meta`, refined on
-/// Windows by the handle's `(volume serial, file index)` — derived ONLY
-/// from an open handle (`GetFileInformationByHandle`, see
-/// [`windows_by_handle`]), never by reopening `path` for a probe: a
-/// by-path probe reopens whatever the path names at probe time, so a
-/// swap between the real open and the probe could bless a different
-/// file's identity. Handle-less (pre/post path-stat) sides carry no
-/// volume/index (`None`) and compare on length+mtime only (see
-/// [`same_project_file_identity`]); the opened handle's side carries
-/// the pair from that very handle, and `meta` for a handle side is the
-/// handle's own metadata, so its length/mtime also come from the open
-/// handle. `path`/`is_dir` are retained only for call-site symmetry.
+/// Windows by the `(volume serial, file index)` pair — from the opened
+/// handle itself for the handle side (`GetFileInformationByHandle`, see
+/// [`windows_by_handle`]), and from a no-follow probe handle for the
+/// path-stat (pre/post/dir) sides (see [`windows_vol_idx_for_path`]),
+/// so every Windows side carries a comparable pair. `meta` for a
+/// handle side is the handle's own metadata, so its length/mtime also
+/// come from the open handle.
 fn project_file_identity(
     meta: &std::fs::Metadata,
     handle: Option<&std::fs::File>,
@@ -163,30 +200,47 @@ fn project_file_identity(
     is_dir: bool,
 ) -> ProjectFileIdentity {
     #[cfg(windows)]
-    let vol_idx = handle.and_then(windows_by_handle);
+    let vol_idx = handle
+        .and_then(windows_by_handle)
+        .or_else(|| path.and_then(|p| windows_vol_idx_for_path(p, is_dir)));
+    #[cfg(windows)]
+    let creation = {
+        use std::os::windows::fs::MetadataExt;
+        Some(meta.creation_time())
+    };
     #[cfg(unix)]
     let dev_ino = {
         use std::os::unix::fs::MetadataExt;
         (meta.dev(), meta.ino())
     };
-    let _ = (handle, path, is_dir);
+    #[cfg(not(windows))]
+    let _ = (handle, path);
     ProjectFileIdentity {
         len: meta.len(),
         modified: meta.modified().ok(),
+        is_dir,
         #[cfg(unix)]
         dev_ino,
         #[cfg(windows)]
         vol_idx,
+        #[cfg(windows)]
+        creation,
     }
 }
 
 /// Whether two identities prove the same filesystem object (see
-/// [`ProjectFileIdentity`]). On Windows a missing volume/index on either
-/// side is not a mismatch (handle-less path stats have none — the pair
-/// is never probed by reopening the path); when both sides carry a pair
-/// they must agree exactly.
+/// [`ProjectFileIdentity`]). Directory identities ignore length and
+/// mtime (both move as entries change inside the directory) and
+/// compare only the stable object identity. On Windows, when both
+/// sides carry a volume/index pair (or a creation time) they must
+/// agree exactly; a missing pair on either side is not by itself a
+/// mismatch, but the path-stat sides now probe for one (see
+/// [`windows_vol_idx_for_path`]) so in practice both sides carry it.
 fn same_project_file_identity(a: &ProjectFileIdentity, b: &ProjectFileIdentity) -> bool {
-    if a.len != b.len || a.modified != b.modified {
+    if a.is_dir != b.is_dir {
+        return false;
+    }
+    if !a.is_dir && (a.len != b.len || a.modified != b.modified) {
         return false;
     }
     #[cfg(unix)]
@@ -196,6 +250,12 @@ fn same_project_file_identity(a: &ProjectFileIdentity, b: &ProjectFileIdentity) 
     #[cfg(windows)]
     if let (Some(vol_a), Some(vol_b)) = (a.vol_idx, b.vol_idx) {
         if vol_a != vol_b {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    if let (Some(created_a), Some(created_b)) = (a.creation, b.creation) {
+        if created_a != created_b {
             return false;
         }
     }
@@ -1930,6 +1990,39 @@ mod tests {
     use crate::models::{PlaylistItem, PlaylistMode};
     use crate::state::test_db;
     use serde_json::json;
+
+    #[test]
+    fn dir_identity_ignores_length_and_mtime() {
+        // A directory's len/mtime move as entries change inside it:
+        // dir identity compares only the stable object identity, so
+        // differing len/mtime still match — while a file identity
+        // with the same differences (or a dir/file mix) does not.
+        let now = std::time::SystemTime::now();
+        let later = now + std::time::Duration::from_secs(60);
+        let mut dir_a = ProjectFileIdentity {
+            len: 4096,
+            modified: Some(now),
+            is_dir: true,
+            #[cfg(unix)]
+            dev_ino: (1, 2),
+            #[cfg(windows)]
+            vol_idx: Some((7, 42)),
+            #[cfg(windows)]
+            creation: Some(100),
+        };
+        #[allow(unused_mut)]
+        let mut dir_b = dir_a.clone();
+        dir_b.len = 8192;
+        dir_b.modified = Some(later);
+        assert!(same_project_file_identity(&dir_a, &dir_b));
+        // File sides keep the len/mtime comparison.
+        dir_a.is_dir = false;
+        dir_b.is_dir = false;
+        assert!(!same_project_file_identity(&dir_a, &dir_b));
+        // Dir vs file never proves the same object.
+        dir_b.is_dir = true;
+        assert!(!same_project_file_identity(&dir_a, &dir_b));
+    }
 
     fn discovered(id: &str, dir: &Path) -> DiscoveredWorkshopWallpaper {
         DiscoveredWorkshopWallpaper {

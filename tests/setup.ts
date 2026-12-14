@@ -167,22 +167,30 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
   // chain above the target (never the target's own shadow props)
   // reproduces both shapes; the static set remains the fast path
   // for the unmodified chain.
-  const interfaceMemberOnChain = (target: object, prop: string): { found: boolean; value: unknown } => {
+  // Round-50 #98: existence (isReservedOnChain) walks DESCRIPTORS ONLY —
+  // it must never invoke a getter (the brand-checked `length` getter, or
+  // a replacement prototype's counting/throwing getter, would fire on
+  // `in`/descriptor/ownKeys probes that natively only test presence).
+  // The reserved READ resolves the found descriptor's owner with
+  // Reflect.get(owner, prop, receiver): the accessor runs with the
+  // CALL-SITE receiver as `this` (a child inheriting from the stub
+  // therefore hits the native Illegal-invocation brand failure on
+  // `length`, instead of silently reading the stub's count).
+  const findInterfaceOwner = (target: object, prop: string): object | null => {
     let proto: object | null = Object.getPrototypeOf(target);
     while (proto) {
-      const desc = Object.getOwnPropertyDescriptor(proto, prop);
-      if (desc) {
-        if ('value' in desc) return { found: true, value: desc.value };
-        // Accessor: the brand-checked length getter must run with
-        // the proxy (receiver) as `this`, like the call-site read.
-        return { found: true, value: desc.get ? desc.get.call(sessionStorageStub) : undefined };
-      }
+      if (Object.getOwnPropertyDescriptor(proto, prop)) return proto;
       proto = Object.getPrototypeOf(proto);
     }
-    return { found: false, value: undefined };
+    return null;
+  };
+  const interfaceMemberOnChain = (target: object, prop: string, receiver: unknown): { found: boolean; value: unknown } => {
+    const owner = findInterfaceOwner(target, prop);
+    if (!owner) return { found: false, value: undefined };
+    return { found: true, value: Reflect.get(owner, prop, receiver) };
   };
   const isReservedOnChain = (target: object, prop: string): boolean =>
-    RESERVED_NAMES.has(prop) && interfaceMemberOnChain(target, prop).found;
+    RESERVED_NAMES.has(prop) && findInterfaceOwner(target, prop) !== null;
   // Round-47 #98: symbol-named props live on a SIDE MAP, like the native
   // Storage's ordinary symbol backings: `s[sym] = v` reads back raw
   // (uncoerced — a number/object value round-trips as itself, NOT
@@ -226,7 +234,7 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
         // `setPrototypeOf(s, null)` (or a replacement prototype)
         // the name is un-reserved and falls through to the item /
         // chain read below, exactly like the native object.
-        const member = interfaceMemberOnChain(target, prop);
+        const member = interfaceMemberOnChain(target, prop, receiver);
         if (member.found) return member.value;
       }
       // nc-shadow backing values are suppressed once the item itself is
@@ -246,7 +254,18 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       if (typeof prop === 'string' && !isReservedOnChain(target, prop) && data.has(prop)) return true;
       return Reflect.has(target, prop);
     },
-    set(_target, prop, value) {
+    set(_target, prop, value, receiver) {
+      // Round-50 #98: receiver-aware inherited writes — a write whose
+      // receiver is NOT the stub itself (an object inheriting from it,
+      // or an explicit Reflect.set with a foreign receiver) is an
+      // ordinary inherited write, not a named-item write: delegate to
+      // the target with that receiver so the property lands as an OWN
+      // property on the receiver (and a getter-only reserved name like
+      // `length` simply refuses), exactly like the native Storage.
+      // Only writes ON the stub itself route to the item Map below.
+      if (receiver !== sessionStorageStub) {
+        return Reflect.set(_target, prop, value, receiver);
+      }
       if (typeof prop === 'string') {
         // Named setter (native parity): coerce + store under ANY string
         // prop, reserved names included; the interface member (length,

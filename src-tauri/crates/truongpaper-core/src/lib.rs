@@ -1065,22 +1065,27 @@ fn type_affinity_matches(declared: &str, definition: &str) -> bool {
     }
 }
 
-/// `(name, declared type, pk position, hidden flag)` for every column
-/// of `table` via `PRAGMA table_xinfo` (`pk` is 0 for non-PK columns,
-/// else the column's 1-based position in the primary key; `hidden` is
-/// 0 for a normal column and non-zero for a hidden/generated one —
-/// the stamped schema has none).
+/// `(name, declared type, pk position, hidden flag, notnull flag,
+/// default value)` for every column of `table` via
+/// `PRAGMA table_xinfo` (`pk` is 0 for non-PK columns, else the
+/// column's 1-based position in the primary key; `hidden` is 0 for a
+/// normal column and non-zero for a hidden/generated one — the
+/// stamped schema has none).
 fn table_xinfo(
     conn: &Connection,
     table: &str,
-) -> rusqlite::Result<Vec<(String, String, i64, i64)>> {
-    let mut stmt = conn.prepare("SELECT name, type, pk, hidden FROM pragma_table_xinfo(?1)")?;
+) -> rusqlite::Result<Vec<(String, String, i64, i64, i64, Option<String>)>> {
+    let mut stmt = conn.prepare(
+        "SELECT name, type, pk, hidden, \"notnull\", dflt_value FROM pragma_table_xinfo(?1)",
+    )?;
     let rows = stmt.query_map([table], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, Option<String>>(1)?.unwrap_or_default(),
             r.get::<_, i64>(2)?,
             r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, Option<String>>(5)?,
         ))
     })?;
     rows.collect()
@@ -1179,39 +1184,70 @@ fn index_columns_defect(
     None
 }
 
-/// The declared collation of `column` in `table`'s `CREATE TABLE`
-/// definition (`None` when the column carries no explicit `COLLATE`
-/// clause — the `BINARY` default — or cannot be located). SQLite
-/// exposes no per-column collation pragma (`table_xinfo` has none;
-/// `index_xinfo` covers only indexed columns), so this reads the
-/// stored definition: split the body on top-level commas, match the
-/// column chunk by name, and look for a `COLLATE` token outside
-/// string literals. The stamped schema declares no `COLLATE` anywhere,
-/// so any non-`BINARY` collation on an expected column is a defect.
-fn declared_column_collation(
-    conn: &Connection,
-    table: &str,
-    column: &str,
-) -> rusqlite::Result<Option<String>> {
-    let sql: Option<String> = conn
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
-            [table],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten();
-    let Some(sql) = sql else {
-        return Ok(None);
-    };
-    let (Some(start), Some(end)) = (sql.find('('), sql.rfind(')')) else {
-        return Ok(None);
-    };
-    if end <= start {
-        return Ok(None);
+/// `sql` with `--` line comments and `/* … */` block comments removed
+/// (each replaced by a single space), respecting single-quoted string
+/// literals and quoted identifiers so comment markers inside them are
+/// content, not comments. The definition parsers below (collation,
+/// notnull/default shape, index predicates) must never see comment
+/// text: a comment containing `COLLATE`, commas, or parens otherwise
+/// reads as structure, and a comment between `COLLATE` and its name
+/// broke the token-pair search.
+fn strip_sql_comments(sql: &str) -> String {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' || c == '"' || c == '`' {
+            // Copy the quoted run verbatim (doubled quote = escape).
+            out.push(c);
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                if chars[i] == c {
+                    if chars.get(i + 1) == Some(&c) {
+                        out.push(c);
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c == '-' && chars.get(i + 1) == Some(&'-') {
+            // Line comment: skip to (not including) the newline, which
+            // the main loop then copies as ordinary whitespace.
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i < chars.len() {
+                if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        out.push(c);
+        i += 1;
     }
-    let body = &sql[start + 1..end];
-    // Split on top-level commas, respecting strings and parens.
+    out
+}
+
+/// The top-level comma-separated chunks of a `CREATE TABLE` body
+/// (comments stripped first; string literals and nested parens
+/// respected), in definition order.
+fn sql_body_chunks(body: &str) -> Vec<String> {
     let mut chunks: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut depth = 0i32;
@@ -1251,7 +1287,301 @@ fn declared_column_collation(
     if !current.trim().is_empty() {
         chunks.push(current);
     }
-    for chunk in chunks {
+    chunks
+}
+
+/// The `CREATE TABLE` body chunks of `sql` for one table: comments
+/// stripped, body taken between the first `(` after the table name
+/// and its matching `)`.
+fn create_table_chunks(sql: &str, _table: &str) -> Vec<String> {
+    let stripped = strip_sql_comments(sql);
+    let Some(start) = stripped.find('(') else {
+        return Vec::new();
+    };
+    let Some(end) = stripped.rfind(')') else {
+        return Vec::new();
+    };
+    if end <= start {
+        return Vec::new();
+    }
+    sql_body_chunks(&stripped[start + 1..end])
+}
+
+/// The parenthesized body of the `CREATE TABLE [IF NOT EXISTS] <table>`
+/// statement inside a multi-statement schema text (`TABLES_SQL`),
+/// comments stripped. `None` when the table is not declared there.
+fn stamped_table_body(schema_sql: &str, table: &str) -> Option<String> {
+    let stripped = strip_sql_comments(schema_sql);
+    let lower = stripped.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("create table") {
+        let at = search_from + rel;
+        let after = &stripped[at + "create table".len()..];
+        let mut tokens = after.split_whitespace();
+        let mut first = tokens.next()?.to_string();
+        if first.eq_ignore_ascii_case("if") {
+            // `IF NOT EXISTS <name>`: skip both NOT and EXISTS.
+            let _ = tokens.next();
+            let _ = tokens.next();
+            first = tokens.next()?.to_string();
+        }
+        let name = first.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']' | '('));
+        if name.eq_ignore_ascii_case(table) {
+            let paren = stripped[at..].find('(')?;
+            let open_at = at + paren;
+            // Matching close paren, string-literal aware (`''` inside a
+            // literal is an escaped quote, handled by lookahead).
+            let mut depth = 0i32;
+            let mut in_str = false;
+            let mut iter = stripped[open_at..].char_indices().peekable();
+            while let Some((off, ch)) = iter.next() {
+                if in_str {
+                    if ch == '\'' {
+                        if matches!(iter.peek(), Some((_, '\''))) {
+                            iter.next();
+                        } else {
+                            in_str = false;
+                        }
+                    }
+                    continue;
+                }
+                match ch {
+                    '\'' => in_str = true,
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(stripped[open_at + 1..open_at + off].to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return None;
+        }
+        search_from = at + "create table".len();
+    }
+    None
+}
+
+/// Whether `chunk` declares column `column` (its first token, quote-
+/// trimmed, case-insensitive) — constraint chunks (`PRIMARY KEY …`,
+/// `FOREIGN KEY …`) never match a column name.
+fn chunk_declares_column(chunk: &str, column: &str) -> bool {
+    let Some(first) = chunk.trim_start().split_whitespace().next() else {
+        return false;
+    };
+    let name = first.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'));
+    name.eq_ignore_ascii_case(column)
+}
+
+/// Normalizes a `DEFAULT` expression text for shape comparison:
+/// whitespace-collapsed (the schema's defaults are literals/numbers
+/// without significant internal spacing).
+fn normalize_default_expr(expr: &str) -> String {
+    expr.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The `(notnull, default)` shape a column chunk declares: `NOT NULL`
+/// outside string literals, and the `DEFAULT` expression (cut at the
+/// next top-level constraint keyword or the chunk end). Used for both
+/// the stamped `TABLES_SQL` definitions and the heal-path
+/// `EXPECTED_COLUMNS` definitions, whose shapes are both accepted
+/// (see [`stamped_schema_check`]).
+fn column_shape_from_chunk(chunk: &str) -> (bool, Option<String>) {
+    // Literal-blanked form for the NOT NULL token search.
+    let mut cleaned = String::with_capacity(chunk.len());
+    let mut in_literal = false;
+    let mut lit_chars = chunk.chars().peekable();
+    while let Some(c) = lit_chars.next() {
+        if in_literal {
+            if c == '\'' {
+                if lit_chars.peek() == Some(&'\'') {
+                    lit_chars.next();
+                } else {
+                    in_literal = false;
+                }
+            }
+            cleaned.push(' ');
+            continue;
+        }
+        if c == '\'' {
+            in_literal = true;
+            cleaned.push(' ');
+        } else {
+            cleaned.push(c);
+        }
+    }
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    let notnull = tokens
+        .windows(2)
+        .any(|pair| pair[0].eq_ignore_ascii_case("NOT") && pair[1].eq_ignore_ascii_case("NULL"));
+    // The DEFAULT expression in the original chunk: scan token-wise
+    // (string-literal aware) for the keyword, then take the following
+    // expression up to a top-level constraint keyword.
+    let default = {
+        let chars: Vec<char> = chunk.chars().collect();
+        let mut expr: Option<String> = None;
+        let mut i = 0usize;
+        let mut in_str = false;
+        while i < chars.len() {
+            let c = chars[i];
+            if in_str {
+                if c == '\'' {
+                    if chars.get(i + 1) == Some(&'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if c == '\'' {
+                in_str = true;
+                i += 1;
+                continue;
+            }
+            if c.is_ascii_alphabetic() || c == '_' {
+                let start = i;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let word: String = chars[start..i].iter().collect();
+                if word.eq_ignore_ascii_case("DEFAULT") {
+                    // Expression: from here to a top-level constraint
+                    // keyword (or chunk end), depth/string aware.
+                    let mut depth = 0i32;
+                    let mut in_str2 = false;
+                    let mut j = i;
+                    let mut taken = String::new();
+                    while j < chars.len() {
+                        let cj = chars[j];
+                        if in_str2 {
+                            taken.push(cj);
+                            if cj == '\'' {
+                                if chars.get(j + 1) == Some(&'\'') {
+                                    taken.push('\'');
+                                    j += 2;
+                                    continue;
+                                }
+                                in_str2 = false;
+                            }
+                            j += 1;
+                            continue;
+                        }
+                        if depth == 0 && (cj.is_ascii_alphabetic() || cj == '_') {
+                            let wstart = j;
+                            while j < chars.len()
+                                && (chars[j].is_ascii_alphanumeric() || chars[j] == '_')
+                            {
+                                j += 1;
+                            }
+                            let keyword: String = chars[wstart..j].iter().collect();
+                            if matches!(
+                                keyword.to_ascii_uppercase().as_str(),
+                                "PRIMARY"
+                                    | "REFERENCES"
+                                    | "CHECK"
+                                    | "UNIQUE"
+                                    | "COLLATE"
+                                    | "CONSTRAINT"
+                                    | "GENERATED"
+                            ) {
+                                break;
+                            }
+                            taken.push_str(&keyword);
+                            continue;
+                        }
+                        match cj {
+                            '\'' => {
+                                in_str2 = true;
+                                taken.push(cj);
+                            }
+                            '(' => {
+                                depth += 1;
+                                taken.push(cj);
+                            }
+                            ')' => {
+                                if depth == 0 {
+                                    break;
+                                }
+                                depth -= 1;
+                                taken.push(cj);
+                            }
+                            _ => taken.push(cj),
+                        }
+                        j += 1;
+                    }
+                    let normalized = normalize_default_expr(&taken);
+                    expr = (!normalized.is_empty()).then_some(normalized);
+                    break;
+                }
+                continue;
+            }
+            i += 1;
+        }
+        expr
+    };
+    (notnull, default)
+}
+
+/// The accepted `(notnull, default)` shapes for one stamped column:
+/// the `TABLES_SQL` declaration and the heal-path `EXPECTED_COLUMNS`
+/// definition (identical for most columns; the heal `ADD COLUMN`
+/// forms carry explicit defaults the `CREATE TABLE` forms omit, and
+/// a healed column must verify on the next stamp check).
+fn expected_column_shapes(
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Vec<(bool, Option<String>)> {
+    let mut shapes = Vec::new();
+    if let Some(body) = stamped_table_body(TABLES_SQL, table) {
+        for chunk in sql_body_chunks(&body) {
+            if chunk_declares_column(&chunk, column) {
+                shapes.push(column_shape_from_chunk(&chunk));
+                break;
+            }
+        }
+    }
+    let expected_shape = column_shape_from_chunk(definition);
+    if !shapes.contains(&expected_shape) {
+        shapes.push(expected_shape);
+    }
+    shapes
+}
+
+/// The declared collation of `column` in `table`'s `CREATE TABLE`
+/// definition (`None` when the column carries no explicit `COLLATE`
+/// clause — the `BINARY` default — or cannot be located). SQLite
+/// exposes no per-column collation pragma (`table_xinfo` has none;
+/// `index_xinfo` covers only indexed columns), so this reads the
+/// stored definition: split the body on top-level commas, match the
+/// column chunk by name, and look for a `COLLATE` token outside
+/// string literals. The stamped schema declares no `COLLATE` anywhere,
+/// so any non-`BINARY` collation on an expected column is a defect.
+fn declared_column_collation(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+) -> rusqlite::Result<Option<String>> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
+            [table],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(sql) = sql else {
+        return Ok(None);
+    };
+    // Comments stripped first (`strip_sql_comments` via
+    // `create_table_chunks`): a comment carrying parens/commas/a
+    // `COLLATE` word, or sitting between `COLLATE` and its name, must
+    // never read as definition structure.
+    for chunk in create_table_chunks(&sql, table) {
         let Some(first) = chunk.trim_start().split_whitespace().next() else {
             continue;
         };
@@ -1304,14 +1634,16 @@ fn declared_column_collation(
     Ok(None)
 }
 
-/// `(referenced table, from column, to column, on_delete)` for every
-/// foreign key on `table` via `PRAGMA foreign_key_list`.
+/// `(referenced table, from column, to column, on_delete, on_update,
+/// match)` for every foreign key on `table` via
+/// `PRAGMA foreign_key_list`.
 fn foreign_key_list(
     conn: &Connection,
     table: &str,
-) -> rusqlite::Result<Vec<(String, String, String, String)>> {
+) -> rusqlite::Result<Vec<(String, String, String, String, String, String)>> {
     let mut stmt = conn.prepare(
-        "SELECT \"table\", \"from\", \"to\", on_delete FROM pragma_foreign_key_list(?1)",
+        "SELECT \"table\", \"from\", \"to\", on_delete, on_update, \"match\" \
+         FROM pragma_foreign_key_list(?1)",
     )?;
     let rows = stmt.query_map([table], |r| {
         Ok((
@@ -1319,17 +1651,147 @@ fn foreign_key_list(
             r.get::<_, Option<String>>(1)?.unwrap_or_default(),
             r.get::<_, Option<String>>(2)?.unwrap_or_default(),
             r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            r.get::<_, Option<String>>(5)?.unwrap_or_default(),
         ))
     })?;
     rows.collect()
 }
 
+/// The `WHERE` predicate of a stored index definition, normalized for
+/// comparison (comments stripped, whitespace removed, keywords/
+/// identifiers uppercased outside string literals): `None` for a full
+/// index. The partial flag in `PRAGMA index_list` says only THAT a
+/// predicate exists — dropping or altering its terms (keeping the
+/// flag) changes which rows the index covers just as surely.
+fn index_where_predicate(sql: &str) -> Option<String> {
+    let stripped = strip_sql_comments(sql);
+    // Find a top-level WHERE word (depth 0, outside literals).
+    let chars: Vec<char> = stripped.chars().collect();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_str {
+            if c == '\'' {
+                if chars.get(i + 1) == Some(&'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\'' => in_str = true,
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ if depth == 0 && (c.is_ascii_alphabetic() || c == '_') => {
+                let start = i;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let word: String = chars[start..i].iter().collect();
+                if word.eq_ignore_ascii_case("WHERE") {
+                    let rest: String = chars[i..].iter().collect();
+                    let predicate = rest.trim().trim_end_matches(';').trim();
+                    return Some(normalize_sql_predicate(predicate));
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether `sql` contains `keyword` as a bare word outside string
+/// literals and quoted identifiers (comments stripped first). Used
+/// for the FK `MATCH` verification: SQLite's
+/// `pragma_foreign_key_list` reports `match = NONE` even for a
+/// declared `MATCH FULL` (verified), so the pragma alone cannot
+/// distinguish the stamped shape from that mutation — the stored
+/// definition text can.
+fn contains_sql_keyword(sql: &str, keyword: &str) -> bool {
+    let stripped = strip_sql_comments(sql);
+    let chars: Vec<char> = stripped.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' || c == '"' || c == '`' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == c {
+                    if chars.get(i + 1) == Some(&c) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if word.eq_ignore_ascii_case(keyword) {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Normalizes a predicate fragment for equality comparison: comments
+/// stripped, whitespace removed, and characters outside string
+/// literals uppercased (string contents stay verbatim).
+fn normalize_sql_predicate(predicate: &str) -> String {
+    let stripped = strip_sql_comments(predicate);
+    let mut out = String::with_capacity(stripped.len());
+    let mut in_str = false;
+    let mut chars = stripped.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_str {
+            out.push(c);
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    out.push(chars.next().expect("peeked quote"));
+                } else {
+                    in_str = false;
+                }
+            }
+            continue;
+        }
+        if c == '\'' {
+            in_str = true;
+            out.push(c);
+        } else if !c.is_whitespace() {
+            out.push(c.to_ascii_uppercase());
+        }
+    }
+    out
+}
+
 /// Whether a database stamped at [`SCHEMA_VERSION`] actually carries the
 /// full stamped schema: every expected table, every [`EXPECTED_COLUMNS`]
-/// column with the right type affinity, every primary key (via
+/// column with the right type affinity, NOT NULL/DEFAULT shape and
+/// (comment-stripped) collation, no extra columns, every primary key (via
 /// `PRAGMA table_xinfo`'s `pk` positions *and* its unique `pk`-origin
-/// index in `PRAGMA index_list`), and every expected index with the
-/// right uniqueness, origin and columns (`index_list` + `index_xinfo`).
+/// index in `PRAGMA index_list`), no extra unique indexes or triggers on
+/// stamped tables, every expected index with the right uniqueness,
+/// origin, columns and (normalized) partial-index WHERE predicate
+/// (`index_list` + `index_xinfo`), and the stamped foreign key including
+/// its `ON UPDATE`/`MATCH` actions.
 /// The stamp alone used to be trusted after only a table-presence
 /// check, so a v4 database with a dropped column or index
 /// (corruption, a partial manual edit) passed `migrate` untouched and
@@ -1362,10 +1824,10 @@ fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
             let position = position as i64 + 1;
             match columns
                 .iter()
-                .find(|(name, _, _, _)| name.eq_ignore_ascii_case(expected))
+                .find(|(name, ..)| name.eq_ignore_ascii_case(expected))
             {
-                Some((_, _, pk, _)) if *pk == position => {}
-                Some((name, _, pk, _)) => {
+                Some((_, _, pk, _, _, _)) if *pk == position => {}
+                Some((name, _, pk, _, _, _)) => {
                     return Ok(SchemaIntact::IdentityDefect(format!(
                         "table {table} primary key column {name} is at position {pk}, expected {position}"
                     )));
@@ -1383,7 +1845,19 @@ fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
         // `hidden != 0` — the stamped schema has only normal columns;
         // a generated column alters reads/writes the heal path's
         // `ADD COLUMN` cannot undo).
-        for (name, _, pk, hidden) in &columns {
+        for (name, _, pk, hidden, _, _) in &columns {
+            // No extra columns: the stamped schema's column list for
+            // this table is exactly `EXPECTED_COLUMNS` — an added
+            // column is an altered identity the heal path (which only
+            // ever adds missing expected columns) cannot undo.
+            if !EXPECTED_COLUMNS
+                .iter()
+                .any(|(t, c, _)| t.eq_ignore_ascii_case(table) && c.eq_ignore_ascii_case(name))
+            {
+                return Ok(SchemaIntact::IdentityDefect(format!(
+                    "table {table} has an unexpected extra column {name}"
+                )));
+            }
             if *hidden != 0 {
                 return Ok(SchemaIntact::IdentityDefect(format!(
                     "table {table} column {name} is hidden/generated (hidden={hidden}), \
@@ -1412,6 +1886,26 @@ fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
             return Ok(SchemaIntact::IdentityDefect(format!(
                 "table {table} has an unexpected unique autoindex {extra_name} \
                  (origin 'u'); the stamped schema has no UNIQUE constraints"
+            )));
+        }
+        // No extra unique indexes of any origin: expected indexes are
+        // non-unique `CREATE INDEX`es (verified in the index loop
+        // below) and uniqueness otherwise comes only from the PK
+        // autoindex — a spliced `CREATE UNIQUE INDEX` on a stamped
+        // table is an altered identity the heal path cannot drop.
+        if let Some((extra_name, _, origin, _)) =
+            indexes.iter().find(|(name, unique, origin, _)| {
+                *unique == 1
+                    && !origin.eq_ignore_ascii_case("pk")
+                    && !EXPECTED_INDEXES.iter().any(|(n, t, _)| {
+                        n.eq_ignore_ascii_case(name) && t.eq_ignore_ascii_case(table)
+                    })
+            })
+        {
+            return Ok(SchemaIntact::IdentityDefect(format!(
+                "table {table} has an unexpected unique index {extra_name} \
+                 (origin '{origin}'); the stamped schema has no unique indexes \
+                 beyond primary keys"
             )));
         }
         // The PK's unique autoindex: origin `pk`, unique, non-partial,
@@ -1452,14 +1946,17 @@ fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
         // Case-insensitive column-name match (see
         // `stamped_schema_tables_exist`), with the declared type's
         // affinity verified against the expected definition.
-        let declared: Option<(String, i64)> = conn
+        let declared: Option<(String, i64, i64, Option<String>)> = conn
             .query_row(
-                "SELECT type, hidden FROM pragma_table_xinfo(?1) WHERE name = ?2 COLLATE NOCASE",
+                "SELECT type, hidden, \"notnull\", dflt_value \
+                 FROM pragma_table_xinfo(?1) WHERE name = ?2 COLLATE NOCASE",
                 [table, column],
                 |r| {
                     Ok((
                         r.get::<_, Option<String>>(0)?.unwrap_or_default(),
                         r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<String>>(3)?,
                     ))
                 },
             )
@@ -1468,20 +1965,36 @@ fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
             // Collect and keep scanning (see the full-scan note above):
             // a later column/index defect still wins over this gap.
             None => healable = true,
-            Some((_, hidden)) if hidden != 0 => {
+            Some((_, hidden, _, _)) if hidden != 0 => {
                 return Ok(SchemaIntact::IdentityDefect(format!(
                     "table {table} column {column} is hidden/generated \
                      (hidden={hidden}), expected a normal column"
                 )));
             }
-            Some((declared, _)) if !type_affinity_matches(&declared, definition) => {
+            Some((declared, _, _, _)) if !type_affinity_matches(&declared, definition) => {
                 return Ok(SchemaIntact::IdentityDefect(format!(
                     "table {table} column {column} has type '{declared}', \
                      expected a {}-affinity type",
                     definition.split_whitespace().next().unwrap_or_default()
                 )));
             }
-            Some(_) => {}
+            Some((_, _, notnull, ref dflt)) => {
+                // NOT NULL / DEFAULT shape: must match the stamped
+                // declaration (or the heal-path definition that
+                // `ADD COLUMN` would have written — see
+                // `expected_column_shapes`). A dropped NOT NULL or an
+                // altered default changes insert semantics the heal
+                // path cannot rewrite in place.
+                let actual_shape = (notnull != 0, dflt.as_deref().map(normalize_default_expr));
+                let expected_shapes = expected_column_shapes(table, column, definition);
+                if !expected_shapes.contains(&actual_shape) {
+                    return Ok(SchemaIntact::IdentityDefect(format!(
+                        "table {table} column {column} has notnull={notnull} \
+                         dflt_value={:?}, expected one of {expected_shapes:?}",
+                        dflt
+                    )));
+                }
+            }
         }
         // Column collation: the stamped schema declares none (the
         // BINARY default everywhere), so a declared non-BINARY
@@ -1527,6 +2040,28 @@ fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
                          expected partial={expected_partial}"
                     )));
                 }
+                // The WHERE predicate itself, normalized: the partial
+                // flag alone would pass an index whose predicate was
+                // altered in place (`file_present = 0`, dropped terms)
+                // while keeping partial=1.
+                let expected_predicate = (*index == "idx_photos_unused_fifo")
+                    .then(|| normalize_sql_predicate("file_present = 1 AND last_shown_at IS NULL"));
+                let index_sql: Option<String> = conn
+                    .query_row(
+                        "SELECT sql FROM sqlite_master WHERE type = 'index' \
+                         AND name = ?1 COLLATE NOCASE",
+                        [actual_name.as_str()],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten();
+                let actual_predicate = index_sql.as_deref().and_then(index_where_predicate);
+                if actual_predicate != expected_predicate {
+                    return Ok(SchemaIntact::IdentityDefect(format!(
+                        "index {index} on {table} has WHERE predicate {actual_predicate:?}, \
+                         expected {expected_predicate:?}"
+                    )));
+                }
                 let indexed = index_columns(conn, &actual_name)?;
                 let expected: Vec<String> =
                     expected_columns.iter().map(|c| c.to_string()).collect();
@@ -1546,11 +2081,34 @@ fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
     // add one in place — fail closed like the other identity defects.
     if !missing_tables.contains("wallpaper_presets") {
         let fks = foreign_key_list(conn, "wallpaper_presets")?;
+        // `ON UPDATE`/`MATCH` are part of the FK identity too: the
+        // stamped declaration carries neither, so both must read the
+        // pragma defaults (`NO ACTION` / `NONE`) — an altered
+        // `ON UPDATE CASCADE` changes referential behavior the heal
+        // path cannot rewrite.
         let fk_ok = fks.len() == 1
             && fks[0].0.eq_ignore_ascii_case("wallpaper_configs")
             && fks[0].1.eq_ignore_ascii_case("wallpaper_id")
             && fks[0].2.eq_ignore_ascii_case("wallpaper_id")
-            && fks[0].3.eq_ignore_ascii_case("CASCADE");
+            && fks[0].3.eq_ignore_ascii_case("CASCADE")
+            && fks[0].4.eq_ignore_ascii_case("NO ACTION")
+            && fks[0].5.eq_ignore_ascii_case("NONE");
+        // MATCH is verified against the stored definition text (the
+        // pragma reports NONE even for `MATCH FULL`, see
+        // `contains_sql_keyword`): the stamped FK declares none.
+        let fk_sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' \
+                 AND name = 'wallpaper_presets' COLLATE NOCASE",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        let fk_ok = fk_ok
+            && fk_sql
+                .as_deref()
+                .is_none_or(|sql| !contains_sql_keyword(sql, "MATCH"));
         if !fk_ok {
             return Ok(SchemaIntact::IdentityDefect(format!(
                 "table wallpaper_presets foreign key is missing or altered \
@@ -1558,6 +2116,28 @@ fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
                  wallpaper_configs(wallpaper_id) ON DELETE CASCADE",
                 fks
             )));
+        }
+    }
+    // No triggers on stamped tables: the stamped schema declares
+    // none, and a trigger silently intercepts writes the heal path
+    // cannot observe or undo — an altered identity, fail closed.
+    {
+        let mut stmt =
+            conn.prepare("SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger'")?;
+        let triggers: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        for (trigger_name, tbl_name) in triggers {
+            if EXPECTED_PRIMARY_KEYS
+                .iter()
+                .any(|(table, _)| table.eq_ignore_ascii_case(&tbl_name))
+            {
+                return Ok(SchemaIntact::IdentityDefect(format!(
+                    "table {tbl_name} has an unexpected trigger {trigger_name}; \
+                     the stamped schema has no triggers"
+                )));
+            }
         }
     }
     Ok(if healable {
@@ -2496,6 +3076,139 @@ mod tests {
         );
         drop(conn);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn stamped_identity_mutations_slice97() {
+        // Slice-97 legs: each identity mutation of a stamped v4 schema
+        // must read as a defect (not intact, not merely healable).
+        fn fresh() -> Connection {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(SQLITE_SCHEMA_SQL).unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
+                .unwrap();
+            assert!(
+                stamped_schema_is_intact(&conn).unwrap(),
+                "baseline stamped schema intact"
+            );
+            conn
+        }
+        fn defect(conn: &Connection, what: &str) {
+            assert!(
+                matches!(
+                    stamped_schema_check(conn).unwrap(),
+                    SchemaIntact::IdentityDefect(_)
+                ),
+                "{what} must be an identity defect"
+            );
+            assert!(!stamped_schema_is_intact(conn).unwrap(), "{what}");
+        }
+
+        // Extra column.
+        let conn = fresh();
+        conn.execute_batch("ALTER TABLE photos_cache ADD COLUMN extra_note TEXT")
+            .unwrap();
+        defect(&conn, "extra column");
+
+        // Extra unique index (origin `c`, unique=1) on a stamped table.
+        let conn = fresh();
+        conn.execute_batch("CREATE UNIQUE INDEX ux_file_path ON photos_cache (file_path)")
+            .unwrap();
+        defect(&conn, "extra unique index");
+
+        // Trigger on a stamped table.
+        let conn = fresh();
+        conn.execute_batch(
+            "CREATE TRIGGER trg_touch BEFORE INSERT ON photos_cache \
+             BEGIN SELECT 1; END;",
+        )
+        .unwrap();
+        defect(&conn, "trigger on stamped table");
+
+        // NOT NULL dropped (shape vs both accepted declarations).
+        let conn = fresh();
+        conn.execute_batch(
+            "ALTER TABLE photos_cache DROP COLUMN file_path;
+             ALTER TABLE photos_cache ADD COLUMN file_path TEXT;",
+        )
+        .unwrap();
+        defect(&conn, "notnull dropped");
+
+        // DEFAULT altered on a column stamped without one.
+        let conn = fresh();
+        conn.execute_batch(
+            "ALTER TABLE photos_cache DROP COLUMN shuffle_order;
+             ALTER TABLE photos_cache ADD COLUMN shuffle_order INTEGER DEFAULT 7;",
+        )
+        .unwrap();
+        defect(&conn, "default altered");
+
+        // FK ON UPDATE altered (and MATCH, separately).
+        for fk_tail in ["ON UPDATE CASCADE", "MATCH FULL"] {
+            let conn = fresh();
+            conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+            conn.execute_batch(&format!(
+                "DROP TABLE wallpaper_presets;
+                 CREATE TABLE wallpaper_presets (
+                     preset_id TEXT PRIMARY KEY,
+                     wallpaper_id TEXT NOT NULL,
+                     preset_name TEXT NOT NULL,
+                     user_properties_json TEXT NOT NULL,
+                     adjustments_json TEXT NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     FOREIGN KEY (wallpaper_id) REFERENCES wallpaper_configs(wallpaper_id)
+                         ON DELETE CASCADE {fk_tail}
+                 );"
+            ))
+            .unwrap();
+            defect(&conn, &format!("FK {fk_tail}"));
+        }
+
+        // Partial-index predicate altered (partial flag stays 1).
+        let conn = fresh();
+        conn.execute_batch(
+            "DROP INDEX idx_photos_unused_fifo;
+             CREATE INDEX idx_photos_unused_fifo ON photos_cache (downloaded_at ASC)
+                 WHERE file_present = 0 AND last_shown_at IS NULL;",
+        )
+        .unwrap();
+        defect(&conn, "partial predicate altered");
+
+        // Non-BINARY collation declared after a block comment.
+        let conn = fresh();
+        conn.execute_batch(
+            "ALTER TABLE wallpaper_configs DROP COLUMN title;
+             ALTER TABLE wallpaper_configs \
+                 ADD COLUMN title TEXT NOT NULL COLLATE /*x*/ NOCASE;",
+        )
+        .unwrap();
+        defect(&conn, "collation after comment");
+
+        // Comment-only noise never reads as structure: a collation
+        // word inside a comment is not a clause, and a comment inside
+        // the partial predicate does not alter it.
+        let conn = fresh();
+        conn.execute_batch(
+            "ALTER TABLE wallpaper_configs DROP COLUMN title;
+             ALTER TABLE wallpaper_configs \
+                 ADD COLUMN title TEXT NOT NULL /* , ( COLLATE NOCASE */;",
+        )
+        .unwrap();
+        assert!(
+            stamped_schema_is_intact(&conn).unwrap(),
+            "comment text must not read as a collation clause"
+        );
+        let conn = fresh();
+        conn.execute_batch(
+            "DROP INDEX idx_photos_unused_fifo;
+             CREATE INDEX idx_photos_unused_fifo ON photos_cache (downloaded_at ASC)
+                 WHERE file_present = 1 /* live */ AND last_shown_at IS NULL;",
+        )
+        .unwrap();
+        assert!(
+            stamped_schema_is_intact(&conn).unwrap(),
+            "comment inside the partial predicate must not alter it"
+        );
     }
 
     #[test]

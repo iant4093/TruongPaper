@@ -829,18 +829,55 @@ pub(crate) fn source_still_exists(
     }
 }
 
+/// Error prefix for a compare-at-persist abort: the persisted source
+/// changed since the candidate was read (see
+/// [`persist_monitor_source_checked_expected`]). The photo-fallback
+/// re-apply loop matches on it to re-read the newest source instead
+/// of surfacing a failure.
+pub(crate) const PERSIST_SOURCE_CHANGED: &str =
+    "persisted monitor source changed since it was read";
+
 /// Persists `source` for `monitor_id`, rechecking its backing row exists
 /// under the same DB-lock hold (the single choke point for the
 /// playlist/workshop persist paths: a row deleted while this apply was
 /// being prepared — snapshot-then-show across awaits — must not be
 /// persisted as a dangling source). Fails closed: a DB read error aborts
 /// rather than persisting unverified.
+#[allow(dead_code)] // kept wrapper; the _expected form carries the persist points
 pub(crate) fn persist_monitor_source_checked(
     state: &AppState,
     monitor_id: &str,
     source: &WallpaperSource,
 ) -> Result<(), String> {
+    persist_monitor_source_checked_expected(state, monitor_id, source, None)
+}
+
+/// [`persist_monitor_source_checked`] with a compare-at-persist guard:
+/// when `expected` is `Some`, the persist aborts (nothing written)
+/// unless the DB still holds exactly that source for `monitor_id`
+/// under the same lock hold. This closes the window in the photo
+/// fallback's superseding re-apply: the candidate is read, then a
+/// long startup runs before the persist point (`activate`) — a newer
+/// choice landing in that window must win, not be overwritten by the
+/// stale candidate's persist.
+pub(crate) fn persist_monitor_source_checked_expected(
+    state: &AppState,
+    monitor_id: &str,
+    source: &WallpaperSource,
+    expected: Option<&WallpaperSource>,
+) -> Result<(), String> {
     let conn = state.db.lock();
+    if let Some(expected) = expected {
+        let current = db::monitor_sources(&conn)?
+            .get(monitor_id)
+            .cloned()
+            .unwrap_or_default();
+        if current != *expected {
+            return Err(format!(
+                "{PERSIST_SOURCE_CHANGED}: expected {expected:?}, found {current:?}"
+            ));
+        }
+    }
     match source {
         WallpaperSource::Playlist { playlist_id } => {
             if db::get_playlist(&conn, playlist_id)?.is_none() {
@@ -916,10 +953,25 @@ pub(crate) fn persist_monitor_source_checked_with_photo(
 /// assignment across this persist is the sound order. A missing playlist
 /// fails closed (nothing persisted), matching
 /// [`persist_monitor_source_checked`].
+#[allow(dead_code)] // kept wrapper; the _expected form carries the persist points
 fn persist_playlist_source_preserving_photo(
     state: &AppState,
     monitor_id: &str,
     playlist_id: &str,
+) -> Result<(), String> {
+    persist_playlist_source_preserving_photo_expected(state, monitor_id, playlist_id, None)
+}
+
+/// [`persist_playlist_source_preserving_photo`] with the same
+/// compare-at-persist guard as
+/// [`persist_monitor_source_checked_expected`]: when `expected` is
+/// `Some`, abort (nothing written) unless the DB still holds exactly
+/// that source — checked inside this persist's own transaction.
+fn persist_playlist_source_preserving_photo_expected(
+    state: &AppState,
+    monitor_id: &str,
+    playlist_id: &str,
+    expected: Option<&WallpaperSource>,
 ) -> Result<(), String> {
     use rusqlite::OptionalExtension as _;
     let source = WallpaperSource::Playlist {
@@ -927,6 +979,17 @@ fn persist_playlist_source_preserving_photo(
     };
     let mut conn = state.db.lock();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
+    if let Some(expected) = expected {
+        let current = db::monitor_sources(&tx)?
+            .get(monitor_id)
+            .cloned()
+            .unwrap_or_default();
+        if current != *expected {
+            return Err(format!(
+                "{PERSIST_SOURCE_CHANGED}: expected {expected:?}, found {current:?}"
+            ));
+        }
+    }
     if db::get_playlist(&tx, playlist_id)?.is_none() {
         return Err(format!("Playlist '{playlist_id}' not found"));
     }
@@ -4149,6 +4212,7 @@ async fn start_wallpaper_runtime(
     install_dir: &Path,
     core_assets_dir: PathBuf,
     vfs: WeVirtualFileSystem,
+    expected_source: Option<WallpaperSource>,
 ) -> Result<IpcTransitionType, String> {
     let project_file = item
         .project_json
@@ -4181,7 +4245,15 @@ async fn start_wallpaper_runtime(
         // (or show) a dangling source when it finally activates — bail
         // instead, under the caller's apply lock.
         seed_persisted_pause_volume(state, monitor_id);
-        persist_monitor_source_checked(state, monitor_id, source)?;
+        // Compare-at-persist: a candidate read before this (possibly
+        // long) startup began must not overwrite a newer persisted
+        // choice that landed during it.
+        persist_monitor_source_checked_expected(
+            state,
+            monitor_id,
+            source,
+            expected_source.as_ref(),
+        )?;
         let (transition, secs) = transition_for(state, source);
         if let Ok(mut slot) = activate_captured.lock() {
             *slot = Some(transition);
@@ -4504,12 +4576,27 @@ async fn start_wallpaper_runtime(
 
 /// Mounts a library wallpaper as the active `wpe://` VFS, persists `source` for the monitor,
 /// starts its live runtime and emits `wallpaper://changed`.
+#[allow(dead_code)] // kept wrapper; the _expected form carries the persist points
 pub(crate) async fn show_library_wallpaper(
     app: &AppHandle,
     state: &AppState,
     monitor_id: &str,
     wallpaper_id: &str,
     source: WallpaperSource,
+) -> Result<(), String> {
+    show_library_wallpaper_expected(app, state, monitor_id, wallpaper_id, source, None).await
+}
+
+/// [`show_library_wallpaper`] with a compare-at-persist expected source
+/// (see [`persist_monitor_source_checked_expected`]): the activation
+/// persist aborts if the DB source moved since the candidate was read.
+pub(crate) async fn show_library_wallpaper_expected(
+    app: &AppHandle,
+    state: &AppState,
+    monitor_id: &str,
+    wallpaper_id: &str,
+    source: WallpaperSource,
+    expected_source: Option<WallpaperSource>,
 ) -> Result<(), String> {
     // Counted as an in-flight non-photo apply from entry: a WebView window built by
     // this span is not in the hosts' `WINDOWS` registry until `activate` runs inside
@@ -4591,6 +4678,7 @@ pub(crate) async fn show_library_wallpaper(
         &install_dir,
         core_dir,
         vfs,
+        expected_source,
     )
     .await?;
     crate::accent::wallpaper_applied(app, monitor_id, &item);
@@ -5437,6 +5525,33 @@ pub(crate) async fn show_playlist_item(
     item: &PlaylistItem,
     draw_new_photo: bool,
 ) -> Result<(), String> {
+    show_playlist_item_expected(
+        app,
+        state,
+        photo,
+        monitor_id,
+        playlist_id,
+        item,
+        draw_new_photo,
+        None,
+    )
+    .await
+}
+
+/// [`show_playlist_item`] with a compare-at-persist expected source:
+/// both persist points reachable from here (the workshop `activate`
+/// persist and the PhotoApiDraw preserving persist) abort when the
+/// DB source moved since the candidate was read.
+pub(crate) async fn show_playlist_item_expected(
+    app: &AppHandle,
+    state: &AppState,
+    photo: &PhotoServiceState,
+    monitor_id: &str,
+    playlist_id: &str,
+    item: &PlaylistItem,
+    draw_new_photo: bool,
+    expected_source: Option<WallpaperSource>,
+) -> Result<(), String> {
     // Registered at show start (all item kinds): a playlist delete's
     // second pass must see this in-flight apply even before anything is
     // persisted/installed (see `PENDING_PLAYLIST_APPLIES`).
@@ -5446,7 +5561,15 @@ pub(crate) async fn show_playlist_item(
     };
     match item {
         PlaylistItem::Workshop { wallpaper_id } => {
-            show_library_wallpaper(app, state, monitor_id, wallpaper_id, source).await
+            show_library_wallpaper_expected(
+                app,
+                state,
+                monitor_id,
+                wallpaper_id,
+                source,
+                expected_source,
+            )
+            .await
         }
         PlaylistItem::PhotoApiDraw => {
             // Recheck at the persist point (single choke point, under one
@@ -5460,7 +5583,12 @@ pub(crate) async fn show_playlist_item(
             // re-show the persisted photo and drew fresh instead. The
             // scheduler's PhotoApiDraw path delegates here
             // (`show_playlist_item`), so this one arm covers it too.
-            persist_playlist_source_preserving_photo(state, monitor_id, playlist_id)?;
+            persist_playlist_source_preserving_photo_expected(
+                state,
+                monitor_id,
+                playlist_id,
+                expected_source.as_ref(),
+            )?;
             show_photo(app, state, photo, monitor_id, draw_new_photo).await
         }
     }
@@ -5469,14 +5597,26 @@ pub(crate) async fn show_playlist_item(
 /// Stops whatever `monitor_id` shows and hands the display back to the system wallpaper: the
 /// render thread hides its desktop surface there and Web/Video windows and Application
 /// processes close.
+#[allow(dead_code)] // kept wrapper; the _expected form carries the persist points
 pub(crate) fn show_no_wallpaper(
     app: &AppHandle,
     state: &AppState,
     monitor_id: &str,
 ) -> Result<(), String> {
+    show_no_wallpaper_expected(app, state, monitor_id, None)
+}
+
+/// [`show_no_wallpaper`] with a compare-at-persist expected source
+/// (see [`persist_monitor_source_checked_expected`]).
+pub(crate) fn show_no_wallpaper_expected(
+    app: &AppHandle,
+    state: &AppState,
+    monitor_id: &str,
+    expected_source: Option<&WallpaperSource>,
+) -> Result<(), String> {
     let source = WallpaperSource::None;
     seed_persisted_pause_volume(state, monitor_id);
-    persist_monitor_source_checked(state, monitor_id, &source)?;
+    persist_monitor_source_checked_expected(state, monitor_id, &source, expected_source)?;
     state.host.set_source(
         monitor_id,
         source.clone(),
@@ -5510,19 +5650,50 @@ pub(crate) async fn apply_source(
     monitor_id: &str,
     source: &WallpaperSource,
 ) -> Result<(), String> {
+    apply_source_expected(app, state, photo, monitor_id, source, None).await
+}
+
+/// [`apply_source`] with a compare-at-persist expected source: every
+/// persist point reachable from here (the PhotoApi arm's checked
+/// persist, the workshop `activate` persist, the playlist
+/// PhotoApiDraw preserving persist, and the None arm's persist)
+/// aborts when the DB source moved since `expected_source` was read,
+/// so a stale candidate can never overwrite a newer choice that
+/// landed while this apply was being prepared.
+pub(crate) async fn apply_source_expected(
+    app: &AppHandle,
+    state: &AppState,
+    photo: &PhotoServiceState,
+    monitor_id: &str,
+    source: &WallpaperSource,
+    expected_source: Option<WallpaperSource>,
+) -> Result<(), String> {
     // Seed a fresh host entry from the persisted pause/volume before any install
     // path below creates it with host defaults (runtime-first reconnect).
     seed_persisted_pause_volume(state, monitor_id);
     match source {
         WallpaperSource::PhotoApi => {
-            persist_monitor_source_checked(state, monitor_id, source)?;
+            persist_monitor_source_checked_expected(
+                state,
+                monitor_id,
+                source,
+                expected_source.as_ref(),
+            )?;
             show_photo(app, state, photo, monitor_id, false).await
         }
         WallpaperSource::Workshop { wallpaper_id } => {
-            show_library_wallpaper(app, state, monitor_id, wallpaper_id, source.clone()).await
+            show_library_wallpaper_expected(
+                app,
+                state,
+                monitor_id,
+                wallpaper_id,
+                source.clone(),
+                expected_source,
+            )
+            .await
         }
         WallpaperSource::None => {
-            show_no_wallpaper(app, state, monitor_id)?;
+            show_no_wallpaper_expected(app, state, monitor_id, expected_source.as_ref())?;
             Ok(())
         }
         WallpaperSource::Playlist { playlist_id } => {
@@ -5587,7 +5758,7 @@ pub(crate) async fn apply_source(
                     Some(_) => {}
                 }
             }
-            show_playlist_item(
+            show_playlist_item_expected(
                 app,
                 state,
                 photo,
@@ -5595,6 +5766,7 @@ pub(crate) async fn apply_source(
                 playlist_id,
                 &playlist.items[index],
                 false,
+                expected_source,
             )
             .await
         }
@@ -5752,7 +5924,13 @@ where
     let mut applied_superseding = false;
     for _round in 0..MAX_SUPERSEDING_ROUNDS {
         // Recheck immediately before the apply persist: this read is
-        // the freshest persisted source at `apply_source` entry.
+        // the freshest persisted source at `apply_source` entry, and
+        // it is handed to the apply as the compare-at-persist
+        // expectation — every persist point inside the apply aborts
+        // (`PERSIST_SOURCE_CHANGED`) if the DB source moved between
+        // this read and the persist, and the loop then re-reads the
+        // newest choice instead of overwriting it with the stale
+        // candidate.
         let candidate = read_persisted(state)?;
         if candidate == WallpaperSource::PhotoApi {
             if !applied_superseding {
@@ -5761,15 +5939,45 @@ where
             // The persisted source flipped back to PhotoApi after we
             // showed a superseding source: re-show the fallback so
             // display and DB agree, then recheck for stability.
-            apply_source(app, state, photo, monitor_id, &candidate).await?;
-            applied_superseding = false;
-            continue;
+            match apply_source_expected(
+                app,
+                state,
+                photo,
+                monitor_id,
+                &candidate,
+                Some(candidate.clone()),
+            )
+            .await
+            {
+                Ok(()) => {
+                    applied_superseding = false;
+                    continue;
+                }
+                Err(err) if err.starts_with(PERSIST_SOURCE_CHANGED) => continue,
+                Err(err) => return Err(err),
+            }
         }
         tracing::info!(
             "photo fallback for {monitor_id} was superseded during its show; \
              re-applying the newer persisted source"
         );
-        apply_source(app, state, photo, monitor_id, &candidate).await?;
+        match apply_source_expected(
+            app,
+            state,
+            photo,
+            monitor_id,
+            &candidate,
+            Some(candidate.clone()),
+        )
+        .await
+        {
+            Ok(()) => {}
+            // The persist aborted because a newer choice landed during
+            // the startup: nothing stale was persisted/shown over it.
+            // Loop and re-read the newest persisted source.
+            Err(err) if err.starts_with(PERSIST_SOURCE_CHANGED) => continue,
+            Err(err) => return Err(err),
+        }
         applied_superseding = true;
         // Stable only if the persisted source is still exactly the
         // candidate just applied; otherwise loop and apply the
@@ -6874,6 +7082,125 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(current, "photo-2");
+        }
+    }
+
+    #[test]
+    fn persist_expected_aborts_when_db_source_moved_since_read() {
+        let state = AppState::new(
+            crate::state::test_db(),
+            std::env::temp_dir(),
+            reqwest::Client::new(),
+        );
+        {
+            let conn = state.db.lock();
+            db::save_playlist(
+                &conn,
+                Playlist {
+                    playlist_id: "pl-exp".into(),
+                    name: "P".into(),
+                    mode: crate::models::PlaylistMode::Mixed,
+                    interval_seconds: 900,
+                    transition: None,
+                    items: vec![PlaylistItem::PhotoApiDraw],
+                },
+            )
+            .unwrap();
+        }
+        let playlist = WallpaperSource::Playlist {
+            playlist_id: "pl-exp".into(),
+        };
+        // Seed a current photo assignment under PhotoApi.
+        persist_monitor_source_checked(&state, "MON-1", &WallpaperSource::PhotoApi).unwrap();
+        {
+            let conn = state.db.lock();
+            conn.execute(
+                "UPDATE monitor_assignments SET current_photo_id = 'photo-9' WHERE monitor_id = 'MON-1'",
+                [],
+            )
+            .unwrap();
+        }
+        // Expected matches the DB (PhotoApi): the playlist persist lands
+        // and preserves the photo assignment.
+        persist_playlist_source_preserving_photo_expected(
+            &state,
+            "MON-1",
+            "pl-exp",
+            Some(&WallpaperSource::PhotoApi),
+        )
+        .unwrap();
+        {
+            let conn = state.db.lock();
+            assert_eq!(
+                db::monitor_sources(&conn).unwrap().get("MON-1"),
+                Some(&playlist)
+            );
+            let current: String = conn
+                .query_row(
+                    "SELECT current_photo_id FROM monitor_assignments WHERE monitor_id = 'MON-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(current, "photo-9");
+        }
+        // Expected is stale (PhotoApi was read before the playlist
+        // persist landed): the conditional persist aborts and the
+        // newer persisted choice stands untouched.
+        let err = persist_monitor_source_checked_expected(
+            &state,
+            "MON-1",
+            &WallpaperSource::PhotoApi,
+            Some(&WallpaperSource::PhotoApi),
+        )
+        .unwrap_err();
+        assert!(err.starts_with(PERSIST_SOURCE_CHANGED), "{err}");
+        {
+            let conn = state.db.lock();
+            assert_eq!(
+                db::monitor_sources(&conn).unwrap().get("MON-1"),
+                Some(&playlist),
+                "stale candidate must not overwrite the newer choice"
+            );
+        }
+        // The preserving persist aborts the same way, changing nothing.
+        let err = persist_playlist_source_preserving_photo_expected(
+            &state,
+            "MON-1",
+            "pl-exp",
+            Some(&WallpaperSource::PhotoApi),
+        )
+        .unwrap_err();
+        assert!(err.starts_with(PERSIST_SOURCE_CHANGED), "{err}");
+        {
+            let conn = state.db.lock();
+            assert_eq!(
+                db::monitor_sources(&conn).unwrap().get("MON-1"),
+                Some(&playlist)
+            );
+            let current: String = conn
+                .query_row(
+                    "SELECT current_photo_id FROM monitor_assignments WHERE monitor_id = 'MON-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(current, "photo-9");
+        }
+        // Expected matches again: the conditional persist lands.
+        persist_monitor_source_checked_expected(
+            &state,
+            "MON-1",
+            &WallpaperSource::PhotoApi,
+            Some(&playlist),
+        )
+        .unwrap();
+        {
+            let conn = state.db.lock();
+            assert_eq!(
+                db::monitor_sources(&conn).unwrap().get("MON-1"),
+                Some(&WallpaperSource::PhotoApi)
+            );
         }
     }
 

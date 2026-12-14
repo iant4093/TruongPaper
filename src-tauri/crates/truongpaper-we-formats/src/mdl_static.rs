@@ -6,11 +6,13 @@
 //! ```text
 //! "MDLVnnnn" NUL | u32 flags | u32 skin count | u32 b | skin material
 //! paths (NUL terminated, one per skin; the first is kept as `material`)
-//! u32 0 | [bbox min f32x3, max f32x3  (MDLV0023 only)]
+//! u32 skin-material flags (bit0: indices are u32; bit1: one extra word
+//! follows) | [u32 extra word when bit1] | [bbox min f32x3, max f32x3
+//! (MDLV0023 only)]
 //! u32 vertex format (0xF = pos|normal|tangent|uv) | u32 vertex bytes | vertices (48 B each:
 //!   pos f32x3, normal f32x3, tangent f32x4, uv f32x2)
-//! u32 index bytes | indices (u16, or u32 when the mesh has over 65535
-//! vertices) | trailing zero padding
+//! u32 index bytes | indices (u16, or u32 when the flags bit0 is set /
+//! the mesh has over 65535 vertices) | trailing zero padding
 //! ```
 
 use std::io::{Error, ErrorKind, Result as IoResult};
@@ -51,7 +53,11 @@ fn f32_at(b: &[u8], at: usize) -> f32 {
 }
 
 /// Whether a vertex block header (`format`, `byte length`) at `at` is plausible.
-fn plausible_vertex_header(b: &[u8], at: usize) -> bool {
+/// `force_u32_indices` is the skin-material flags bit0: when set, the
+/// index block stores u32 indices (12 bytes per triangle) at any vertex
+/// count; otherwise only meshes over 65535 vertices store u32 indices
+/// and smaller ones store u16 (6 bytes per triangle).
+fn plausible_vertex_header(b: &[u8], at: usize, force_u32_indices: bool) -> bool {
     let (Some(fmt), Some(len)) = (u32_at(b, at), u32_at(b, at + 4)) else {
         return false;
     };
@@ -59,10 +65,12 @@ fn plausible_vertex_header(b: &[u8], at: usize) -> bool {
         return false;
     }
     let idx_at = at + 8 + len as usize;
-    // Index width follows the vertex count: meshes over 65535 vertices
-    // store u32 indices (12 bytes per triangle), smaller ones u16 (6).
     let vertex_count = len as usize / STATIC_VERTEX_STRIDE;
-    let triangle_bytes = if vertex_count > 65535 { 12 } else { 6 };
+    let triangle_bytes = if force_u32_indices || vertex_count > 65535 {
+        12
+    } else {
+        6
+    };
     match u32_at(b, idx_at) {
         Some(ilen) => {
             ilen > 0
@@ -90,8 +98,9 @@ pub fn parse_static_mdl(bytes: &[u8]) -> IoResult<StaticMdl> {
     // FIRST skin as `material`. The count word's exact slot among the
     // three header words is not relied on: each candidate count is
     // tried and only accepted when the strings land exactly on a
-    // plausible vertex header (after the `u32 0` word, plus the
-    // optional 24-byte bounding box), which unambiguous files satisfy
+    // plausible vertex header (after the skin-material flags word and
+    // its optional extra word, plus the optional 24-byte bounding
+    // box), which unambiguous files satisfy
     // for exactly one count. The historical single-skin count (1) is
     // the final fallback for files whose header words carry no count.
     let name_at = 9 + 12;
@@ -106,7 +115,7 @@ pub fn parse_static_mdl(bytes: &[u8]) -> IoResult<StaticMdl> {
     if !count_candidates.contains(&1) {
         count_candidates.push(1);
     }
-    let mut parsed_skins: Option<(String, usize, Option<usize>)> = None;
+    let mut parsed_skins: Option<(String, usize, Option<usize>, bool)> = None;
     for count in count_candidates {
         if count > 1024 {
             continue;
@@ -137,26 +146,39 @@ pub fn parse_static_mdl(bytes: &[u8]) -> IoResult<StaticMdl> {
         if !ok {
             continue;
         }
-        // The word at `pos` must be the `u32 0` separator before the
-        // vertex header (or the 24-byte bounding box): a candidate
-        // count whose strings land anywhere else is not the real skin
-        // list, however plausible the following header looks.
-        if u32_at(bytes, pos) != Some(0) {
+        // The word at `pos` is the skin-material FLAGS word: bit0 means
+        // the index block stores u32 indices, bit1 means one extra word
+        // follows before the vertex header (or the 24-byte bounding
+        // box). Any other bit set makes this candidate count the wrong
+        // skin list, however plausible the following header looks.
+        let Some(flags) = u32_at(bytes, pos) else {
+            continue;
+        };
+        if flags & !0b11 != 0 {
             continue;
         }
-        // After `u32 0`: either the vertex header directly, or a 24-byte bounding box first.
-        let after = pos + 4;
-        if plausible_vertex_header(bytes, after) {
-            parsed_skins = Some((first.unwrap_or_default(), after, None));
+        // After the flags word (plus the extra word when bit1 is set):
+        // either the vertex header directly, or a 24-byte bounding box first.
+        let after = pos + 4 + if flags & 0b10 != 0 { 4 } else { 0 };
+        let force_u32_indices = flags & 0b01 != 0;
+        if plausible_vertex_header(bytes, after, force_u32_indices) {
+            parsed_skins = Some((first.unwrap_or_default(), after, None, force_u32_indices));
             break;
         }
-        if plausible_vertex_header(bytes, after + 24) {
-            parsed_skins = Some((first.unwrap_or_default(), after + 24, Some(after)));
+        if plausible_vertex_header(bytes, after + 24, force_u32_indices) {
+            parsed_skins = Some((
+                first.unwrap_or_default(),
+                after + 24,
+                Some(after),
+                force_u32_indices,
+            ));
             break;
         }
     }
-    let (material, header, bbox) = match parsed_skins {
-        Some((material, header, bbox)) => (material, header, bbox),
+    let (material, header, bbox, force_u32_indices) = match parsed_skins {
+        Some((material, header, bbox, force_u32_indices)) => {
+            (material, header, bbox, force_u32_indices)
+        }
         None => return Err(bad("unsupported .mdl vertex layout")),
     };
     let vlen = u32_at(bytes, header + 4).unwrap_or(0) as usize;
@@ -186,11 +208,11 @@ pub fn parse_static_mdl(bytes: &[u8]) -> IoResult<StaticMdl> {
         .and_then(|from| Some(from..from.checked_add(ilen)?))
         .and_then(|range| bytes.get(range))
         .ok_or_else(|| bad("index block exceeds file"))?;
-    // Index width mirrors the vertex count (see
-    // `plausible_vertex_header`): over 65535 vertices the block stores
-    // u32 indices — reading them as u16 pairs would scramble every
-    // index's halves into two bogus indices.
-    let indices: Vec<u32> = if count > 65535 {
+    // Index width follows the flags bit0 (see `plausible_vertex_header`),
+    // with the vertex-count rule as the legacy fallback: reading u32
+    // indices as u16 pairs would scramble every index's halves into two
+    // bogus indices.
+    let indices: Vec<u32> = if force_u32_indices || count > 65535 {
         index_bytes
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -291,6 +313,18 @@ mod tests {
         indices: &[u32],
         u32_indices: bool,
     ) -> Vec<u8> {
+        build_flags(words, skins, vertex_count, indices, u32_indices, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_flags(
+        words: [u32; 3],
+        skins: &[&str],
+        vertex_count: usize,
+        indices: &[u32],
+        u32_indices: bool,
+        flags: u32,
+    ) -> Vec<u8> {
         let mut b = b"MDLV0023".to_vec();
         b.push(0);
         for v in words {
@@ -300,7 +334,11 @@ mod tests {
             b.extend(skin.as_bytes());
             b.push(0);
         }
-        b.extend(0u32.to_le_bytes());
+        // Skin-material flags word; bit1 carries one extra word after it.
+        b.extend(flags.to_le_bytes());
+        if flags & 0b10 != 0 {
+            b.extend(0xDEAD_BEEFu32.to_le_bytes());
+        }
         for v in [-1f32, -1.0, -1.0, 1.0, 1.0, 1.0] {
             b.extend(v.to_le_bytes());
         }
@@ -356,6 +394,41 @@ mod tests {
         let parsed = parse_static_mdl(&bytes).unwrap();
         assert_eq!(parsed.vertices.len(), 65_537);
         assert_eq!(parsed.indices, vec![0, 65_536, 1]);
+    }
+
+    #[test]
+    fn parses_skin_material_flags_bit0_u32_and_bit1_extra_word() {
+        // Bit0 alone: a SMALL mesh storing u32 indices (the vertex-count
+        // rule alone would read them as u16 pairs).
+        let bytes = build_flags([15, 1, 1], &["materials/m.json"], 3, &[0, 2, 1], true, 0b01);
+        let parsed = parse_static_mdl(&bytes).unwrap();
+        assert_eq!(parsed.indices, vec![0, 2, 1], "flags bit0");
+        // Bit1 alone: one extra word follows the flags, indices stay u16.
+        let bytes = build_flags(
+            [15, 1, 1],
+            &["materials/m.json"],
+            3,
+            &[0, 1, 2],
+            false,
+            0b10,
+        );
+        let parsed = parse_static_mdl(&bytes).unwrap();
+        assert_eq!(parsed.indices, vec![0, 1, 2], "flags bit1 extra word");
+        assert_eq!(parsed.bbox_min, [-1.0; 3], "flags bit1 bbox after extra");
+        // Both bits: extra word skipped, u32 indices read.
+        let bytes = build_flags([15, 1, 1], &["materials/m.json"], 3, &[2, 1, 0], true, 0b11);
+        let parsed = parse_static_mdl(&bytes).unwrap();
+        assert_eq!(parsed.indices, vec![2, 1, 0], "flags bits 0+1");
+        // Any other bit set is not the flags word of a real skin list.
+        let bytes = build_flags(
+            [15, 1, 1],
+            &["materials/m.json"],
+            3,
+            &[0, 1, 2],
+            false,
+            0b100,
+        );
+        assert!(parse_static_mdl(&bytes).is_err(), "flags bit2 rejected");
     }
 
     #[test]

@@ -798,51 +798,75 @@ pub fn load_rgba_image(
     // (RGBA8 inputs convert in place) plus the shared WebP retained
     // allowance — over the meta-group cap maps to `u64::MAX`, so the
     // peak check rejects outright like the scene path.
-    let mut decoder = make_reader()?.into_decoder()?;
-    // EXIF orientation (rotated phone JPEGs): captured here, under the same
-    // limits, and applied to the decoded image below — decoding without it
-    // left rotated photos sideways.
-    let orientation = decoder
-        .orientation()
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let (w, h) = decoder.dimensions();
-    if w > MAX_PHOTO_DECODE_DIMENSION || h > MAX_PHOTO_DECODE_DIMENSION {
-        anyhow::bail!("photo {w}x{h} exceeds the {MAX_PHOTO_DECODE_DIMENSION}px side cap");
-    }
-    let max = max_dimension.max(1);
-    let needs_resize = w > max || h > max;
-    let native_bpp = (decoder.color_type().bytes_per_pixel() as u64).max(1);
-    let px = u64::from(w).saturating_mul(u64::from(h));
-    let rgba_bytes = px.saturating_mul(4);
-    let native_bytes = px.saturating_mul(native_bpp);
-    // The carrier `bytes` (up to the 512 MiB read cap above) stay alive
-    // for the whole decode below, alongside every buffer charged here:
-    // a crafted large ancillary payload plus a just-under-the-cap
-    // decode otherwise peaks at ~1 GiB while the charge reads ~512 MiB.
-    let mut peak_bytes =
-        (bytes.len() as u64).saturating_add(if decoder.color_type() == image::ColorType::Rgba8 {
-            rgba_bytes
-        } else {
-            native_bytes.saturating_add(rgba_bytes)
-        });
-    if needs_resize {
-        // `resize` allocates its output while the decoded image lives.
-        peak_bytes = peak_bytes.saturating_add(native_bytes);
-    } else if orientation != image::metadata::Orientation::NoTransforms {
-        // `apply_orientation` allocates a second native-format buffer
-        // while the decoded image lives: with no resize copy already
-        // charged, the peak needs the orientation copy too (an RGBA8
-        // input was charged only its single buffer).
-        peak_bytes = peak_bytes.saturating_add(native_bytes);
-    }
-    let webp_retained =
-        truongpaper_we_formats::binary::webp_retained_peak(&bytes, w, h).unwrap_or(u64::MAX);
-    peak_bytes = peak_bytes.saturating_add(webp_retained);
-    if peak_bytes > MAX_PHOTO_DECODE_ALLOC {
+    // Pre-charge the embedded retained-input bound BEFORE constructing
+    // the probe decoder below: `into_decoder()` itself copies the JPEG
+    // input and inflates PNG profiles, so a post-hoc charge arrives too
+    // late (mirrors the scene container path's pre-charge).
+    let retained_bound = truongpaper_we_formats::binary::embedded_retained_bound(&bytes);
+    if retained_bound >= MAX_PHOTO_DECODE_ALLOC {
         anyhow::bail!(
-            "photo {w}x{h} would peak at {peak_bytes} bytes (carrier + native {native_bpp}bpp + RGBA + WebP retained), over the {MAX_PHOTO_DECODE_ALLOC} byte cap"
+            "photo retained-input bound {retained_bound} exceeds the {MAX_PHOTO_DECODE_ALLOC} byte cap"
         );
     }
+    // Probe in a scope: the probe decoder's retained buffers drop at
+    // the end of the block, BEFORE the real decode below, so the two
+    // decoders' native/retained allocations never coexist (the peak
+    // charge accounts one decode's peak) — mirroring the scene path's
+    // probe scope.
+    let (orientation, needs_resize, w, h, native_bpp, peak_bytes) = {
+        let mut decoder = make_reader()?.into_decoder()?;
+        // EXIF orientation (rotated phone JPEGs): captured here, under the same
+        // limits, and applied to the decoded image below — decoding without it
+        // left rotated photos sideways.
+        let orientation = decoder
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        let (w, h) = decoder.dimensions();
+        if w > MAX_PHOTO_DECODE_DIMENSION || h > MAX_PHOTO_DECODE_DIMENSION {
+            anyhow::bail!("photo {w}x{h} exceeds the {MAX_PHOTO_DECODE_DIMENSION}px side cap");
+        }
+        let max = max_dimension.max(1);
+        let needs_resize = w > max || h > max;
+        let native_bpp = (decoder.color_type().bytes_per_pixel() as u64).max(1);
+        let px = u64::from(w).saturating_mul(u64::from(h));
+        let rgba_bytes = px.saturating_mul(4);
+        let native_bytes = px.saturating_mul(native_bpp);
+        // The carrier `bytes` (up to the 512 MiB read cap above) stay alive
+        // for the whole decode below, alongside every buffer charged here:
+        // a crafted large ancillary payload plus a just-under-the-cap
+        // decode otherwise peaks at ~1 GiB while the charge reads ~512 MiB.
+        let mut peak_bytes = (bytes.len() as u64).saturating_add(
+            if decoder.color_type() == image::ColorType::Rgba8 {
+                rgba_bytes
+            } else {
+                native_bytes.saturating_add(rgba_bytes)
+            },
+        );
+        if needs_resize {
+            // `resize` allocates its output while the decoded image lives.
+            peak_bytes = peak_bytes.saturating_add(native_bytes);
+        } else if orientation != image::metadata::Orientation::NoTransforms {
+            // `apply_orientation` allocates a second native-format buffer
+            // while the decoded image lives: with no resize copy already
+            // charged, the peak needs the orientation copy too (an RGBA8
+            // input was charged only its single buffer).
+            peak_bytes = peak_bytes.saturating_add(native_bytes);
+        }
+        let webp_retained =
+            truongpaper_we_formats::binary::webp_retained_peak(&bytes, w, h).unwrap_or(u64::MAX);
+        peak_bytes = peak_bytes.saturating_add(webp_retained);
+        // Embedded retained-input charge (the decoder's whole-input copy /
+        // ancillary buffers alongside the carrier charged above).
+        peak_bytes = peak_bytes.saturating_add(retained_bound.min(MAX_PHOTO_DECODE_ALLOC));
+        (orientation, needs_resize, w, h, native_bpp, peak_bytes)
+        // `decoder` (and the probe reader behind it) drop here.
+    };
+    if peak_bytes > MAX_PHOTO_DECODE_ALLOC {
+        anyhow::bail!(
+            "photo {w}x{h} would peak at {peak_bytes} bytes (carrier + native {native_bpp}bpp + RGBA + WebP retained + embedded retained-input), over the {MAX_PHOTO_DECODE_ALLOC} byte cap"
+        );
+    }
+    let max = max_dimension.max(1);
     let mut img = make_reader()?.decode()?;
     // Shrink first (square box: orientation only swaps the axes), then
     // rotate/flip into display orientation so no second full-size buffer

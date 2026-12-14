@@ -65,21 +65,41 @@ const idsMatchTrimmed = (a: unknown, b: unknown): boolean => {
   try { return a === b || trimmedIdEquals(a, b); } catch { return a === b; }
 };
 
-/** Guarded live-selection snapshot (round-49): a throwing
- *  getState/selection-field read yields null instead of escaping the
- *  delete-success/settle close decisions below (where the throw read
- *  as a failed delete / crashed the settle effect). Callers fall back
- *  to their START-captured selection when this reads null. */
+/** Guarded live-selection snapshot (round-49, per-field partial
+ *  snapshot round-50): a throwing getState yields null instead of
+ *  escaping the delete-success/settle close decisions below (where
+ *  the throw read as a failed delete / crashed the settle effect) —
+ *  callers fall back to their START-captured selection then. When
+ *  the state itself is readable, EACH field is read in its own
+ *  guarded leg: one throwing getter yields `undefined` for THAT
+ *  field only, preserving the readable fields — a mid-flight switch
+ *  to a playlist/photo selection (readable) must still veto the
+ *  close even when another field's getter throws now, instead of
+ *  the whole-null fallback resurrecting the start selection. */
 const captureLiveSelection = (): { wallpaperId: unknown; playlistId: unknown; photo: unknown } | null => {
-  try {
-    const s = useAppStore.getState();
-    return {
-      wallpaperId: s.selectedWallpaperId,
-      playlistId: s.selectedPlaylistId,
-      photo: s.selectedPhotoSource,
-    };
-  } catch { return null; }
+  let s: ReturnType<typeof useAppStore.getState> | null = null;
+  try { s = useAppStore.getState(); } catch { return null; }
+  if (!s) return null;
+  const field = (read: () => unknown): unknown => { try { return read(); } catch { return undefined; } };
+  return {
+    wallpaperId: field(() => s.selectedWallpaperId),
+    playlistId: field(() => s.selectedPlaylistId),
+    photo: field(() => s.selectedPhotoSource),
+  };
 };
+
+/** Per-field fallback merge (round-50): an unreadable live field
+ *  (`undefined` from captureLiveSelection) falls back to that field's
+ *  START-captured value, while every readable live field is judged
+ *  live — the per-field form of the old whole-snapshot fallback. */
+const withStartFallback = (
+  live: { wallpaperId: unknown; playlistId: unknown; photo: unknown },
+  start: { wallpaperId: unknown; playlistId: unknown; photo: unknown },
+): { wallpaperId: unknown; playlistId: unknown; photo: unknown } => ({
+  wallpaperId: live.wallpaperId !== undefined ? live.wallpaperId : start.wallpaperId,
+  playlistId: live.playlistId !== undefined ? live.playlistId : start.playlistId,
+  photo: live.photo !== undefined ? live.photo : start.photo,
+});
 
 /** Shared apply-in-flight registry for THIS drawer, keyed by wallpaper
  *  id (the WallpaperCard favorite/removing registry pattern): a drawer
@@ -270,7 +290,12 @@ export const DetailsDrawer: React.FC<{
    *  lifted draft for that playlist. */
   onPlaylistDeleted?: (playlistId: string) => void;
 }> = ({ closeRef, onClose, onNavigate, active = true, onPlaylistDeleted }) => {
-  const photoSource = useAppStore((s) => s.selectedPhotoSource);
+  // Guarded selector (round-50): a throwing selectedPhotoSource getter
+  // (foreign seeded state) degrades to "not the photo source" instead
+  // of throwing out of the selector and taking the drawer down.
+  const photoSource = useAppStore((s) => {
+    try { return !!(s as { selectedPhotoSource?: unknown } | null)?.selectedPhotoSource; } catch { return false; }
+  });
   // Guarded selectors: foreign seeded slices (non-array lists, null/
   // partial/throwing entries, a missing diagnostics map) must degrade
   // to "no selection" instead of throwing out of the selector and
@@ -335,12 +360,13 @@ export const DetailsDrawer: React.FC<{
       return photoPreviewSrc(drawnPhotoForMonitor(s, m?.monitorId) ?? queued);
     } catch { return undefined; }
   });
-  // Memoized filtered diagnostics (round-49): a mixed array's filtered
-  // copy must keep IDENTITY across selector calls — returning a fresh
-  // array per getSnapshot defeats useSyncExternalStore's cache and
-  // loops the render ("getSnapshot should be cached"). Keyed by the
-  // source array identity + wallpaper id + length.
-  const diagnosticsCacheRef = useRef<{ wid: string; source: unknown; length: number; result: string[] } | null>(null);
+  // Memoized filtered diagnostics (round-49, content fingerprint
+  // round-50): a mixed array's filtered copy must keep IDENTITY across
+  // selector calls — returning a fresh array per getSnapshot defeats
+  // useSyncExternalStore's cache and loops the render ("getSnapshot
+  // should be cached"). Keyed by the source array identity + wallpaper
+  // id + length + an element-wise content fingerprint.
+  const diagnosticsCacheRef = useRef<{ wid: string; source: unknown; length: number; fingerprint: unknown[]; result: string[] } | null>(null);
   const diagnostics = useAppStore((s) => {
     try {
       if (!selected) return undefined;
@@ -363,9 +389,16 @@ export const DetailsDrawer: React.FC<{
       // ONCE per source array and reuses that filtered array.
       if (value.every((el) => typeof el === 'string')) return value as string[];
       const cached = diagnosticsCacheRef.current;
-      if (cached && cached.wid === wid && cached.source === value && cached.length === value.length) return cached.result;
+      // Content fingerprint (round-50): identity + length alone would
+      // serve a stale filtered copy when the SAME array is mutated in
+      // place (an element swapped string<->non-string at the same
+      // length) — require element-wise equality with the snapshot
+      // taken at filter time.
+      if (cached && cached.wid === wid && cached.source === value && cached.length === value.length
+        && Array.isArray(cached.fingerprint) && cached.fingerprint.length === value.length
+        && value.every((el, i) => el === cached.fingerprint[i])) return cached.result;
       const filtered = value.filter((el): el is string => typeof el === 'string');
-      diagnosticsCacheRef.current = { wid, source: value, length: value.length, result: filtered };
+      diagnosticsCacheRef.current = { wid, source: value, length: value.length, fingerprint: [...value], result: filtered };
       return filtered;
     } catch { return undefined; }
   });
@@ -757,12 +790,20 @@ export const DetailsDrawer: React.FC<{
         // START-captured selection carried in the remove context
         // (delete started on the captured wallpaper, nothing else
         // selected → our own scrub).
-        const live = captureLiveSelection();
-        if (!live) {
+        const liveRaw = captureLiveSelection();
+        if (!liveRaw) {
           const startWasOwnScrub = idsMatchTrimmed(successCtx.startWallpaperId ?? null, successCtx.wallpaperId)
             && !successCtx.startPlaylistId && !successCtx.startPhoto;
           if (!startWasOwnScrub) return;
         } else {
+          // Per-field partial snapshot (round-50): readable live
+          // fields judge live; unreadable ones fall back per-field
+          // to the start capture carried in the remove context.
+          const live = withStartFallback(liveRaw, {
+            wallpaperId: successCtx.startWallpaperId ?? null,
+            playlistId: successCtx.startPlaylistId ?? null,
+            photo: successCtx.startPhoto ?? false,
+          });
           const stillCaptured = idsMatchTrimmed(live.wallpaperId, successCtx.wallpaperId) && !live.playlistId && !live.photo;
           const ownScrub = !live.wallpaperId && !live.playlistId && !live.photo;
           if (!stillCaptured && !ownScrub) return;
@@ -1015,13 +1056,16 @@ export const DetailsDrawer: React.FC<{
       // the captured wallpaper, nothing else selected → own scrub).
       // Trim-key close comparisons: captured/start/live ids may carry
       // different padding for the same wallpaper.
-      const liveSel = captureLiveSelection();
+      const liveSelRaw = captureLiveSelection();
       let stillCaptured = false;
       let ownScrub = false;
-      if (!liveSel) {
+      if (!liveSelRaw) {
         ownScrub = trimmedIdEquals(selectionAtStart.wallpaperId, capturedWallpaperId)
           && !selectionAtStart.playlistId && !selectionAtStart.photo;
       } else {
+        // Per-field partial snapshot (round-50): readable live fields
+        // judge live; unreadable ones fall back to the start capture.
+        const liveSel = withStartFallback(liveSelRaw, selectionAtStart);
         stillCaptured = trimmedIdEquals(liveSel.wallpaperId, capturedWallpaperId) && !liveSel.photo && !liveSel.playlistId;
         ownScrub = !liveSel.wallpaperId && !liveSel.photo && !liveSel.playlistId
           && trimmedIdEquals(selectionAtStart.wallpaperId, capturedWallpaperId);
@@ -1046,13 +1090,15 @@ export const DetailsDrawer: React.FC<{
       if (message.startsWith('Removed from library but') || rowGone) {
         removeOutcomeRef.current = 'success';
         toast.info(message);
-        const liveSelCatch = captureLiveSelection();
+        const liveSelCatchRaw = captureLiveSelection();
         let stillCaptured = false;
         let ownScrub = false;
-        if (!liveSelCatch) {
+        if (!liveSelCatchRaw) {
           ownScrub = trimmedIdEquals(selectionAtStart.wallpaperId, capturedWallpaperId)
             && !selectionAtStart.playlistId && !selectionAtStart.photo;
         } else {
+          // Per-field partial snapshot (round-50 parity, see above).
+          const liveSelCatch = withStartFallback(liveSelCatchRaw, selectionAtStart);
           stillCaptured = trimmedIdEquals(liveSelCatch.wallpaperId, capturedWallpaperId) && !liveSelCatch.photo && !liveSelCatch.playlistId;
           ownScrub = !liveSelCatch.wallpaperId && !liveSelCatch.photo && !liveSelCatch.playlistId
             && trimmedIdEquals(selectionAtStart.wallpaperId, capturedWallpaperId);

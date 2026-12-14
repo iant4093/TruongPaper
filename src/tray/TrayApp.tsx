@@ -93,6 +93,17 @@ export const TrayApp: React.FC = () => {
   // already spoke) must neither resurrect a stale failure nor clear a
   // newer attempt's failure.
   const initSeqRef = useRef(0);
+  // Bounds the automatic while-focused init retry (see the failure catch
+  // below): one retry per continuous focused period, re-armed by a
+  // genuine focus gain / focusin so a persistently failing init cannot
+  // spin in a tight retry loop.
+  const initRetryWhileFocusedRef = useRef(false);
+  /** Guarded focus read: a throwing `hasFocus` falls back to visibility. */
+  const isDocumentFocused = (): boolean => {
+    try { return document.hasFocus(); } catch {
+      try { return !document.hidden; } catch { return false; }
+    }
+  };
   useEffect(() => {
     let cancelled = false;
     let cleanup: (() => void) | undefined;
@@ -112,7 +123,22 @@ export const TrayApp: React.FC = () => {
       .catch((error) => {
         // Remember the failure: the focus handler below re-attempts init on
         // the next focus instead of leaving listeners dead until remount.
-        if (initSeq === initSeqRef.current) initFailedRef.current = true;
+        if (initSeq === initSeqRef.current) {
+          initFailedRef.current = true;
+          // While-focused retry (checked ON FAILURE SET): the registration
+          // completion check below only ran once, so a failure settling
+          // after it — while the popover sits open and already focused,
+          // with no further focus transition coming — re-triggers the
+          // listener retry right here, bounded to one automatic retry
+          // per continuous focused period.
+          try {
+            if (isDocumentFocused() && !initRetryWhileFocusedRef.current) {
+              initRetryWhileFocusedRef.current = true;
+              initFailedRef.current = false;
+              setInitAttempt((n) => n + 1);
+            }
+          } catch { /* a hostile focus read never escapes the catch */ }
+        }
         if (!cancelled && seq === refreshSeqRef.current) setActionError(`Could not load TruongPaper status: ${String(error)}`);
       });
     return () => {
@@ -126,7 +152,22 @@ export const TrayApp: React.FC = () => {
     let unlisten: (() => void) | undefined;
     let windowFocusFallback: (() => void) | null = null;
     let cancelled = false;
+    const onFocusIn = (): void => {
+      // focusin recovery: the window may ALREADY be focused (so no
+      // focus/focusChanged transition ever fires) when init failed; the
+      // next element focus inside the popover retries listener init and
+      // re-arms the bounded while-focused retry.
+      try {
+        if (initFailedRef.current) {
+          initFailedRef.current = false;
+          initRetryWhileFocusedRef.current = false;
+          setInitAttempt((n) => n + 1);
+        }
+      } catch { /* a hostile ref read never escapes the listener */ }
+    };
     const onFocused = () => {
+      // A genuine focus gain re-arms the bounded while-focused retry.
+      try { initRetryWhileFocusedRef.current = false; } catch { /* ref write guarded */ }
       // A failed listener init retries on focus (once per failure).
       if (initFailedRef.current) {
         initFailedRef.current = false;
@@ -142,8 +183,11 @@ export const TrayApp: React.FC = () => {
       // Never move focus behind a pending trust prompt: it owns focus while open.
       // The store slot alone isn't enough — the wrapper-held prompt stays mounted
       // (with its backdrop) while a confirm is in flight after the slot cleared.
-      const promptOpen = !!useAppStore.getState().pendingUntrustedApplication
-        || !!document.querySelector('.tray-shell .modal-backdrop');
+      let promptOpen = false;
+      try { promptOpen = !!useAppStore.getState()?.pendingUntrustedApplication; } catch { promptOpen = false; }
+      if (!promptOpen) {
+        try { promptOpen = !!document.querySelector('.tray-shell .modal-backdrop'); } catch { promptOpen = false; }
+      }
       if (!promptOpen) nextRef.current?.focus();
     };
     void getCurrentWebviewWindow()
@@ -178,10 +222,14 @@ export const TrayApp: React.FC = () => {
           setInitAttempt((n) => n + 1);
         }
       });
+    try { window.addEventListener('focusin', onFocusIn); } catch { /* no window events */ }
+    try { document.addEventListener('focusin', onFocusIn); } catch { /* no document events */ }
     return () => {
       cancelled = true;
       unlisten?.();
       if (windowFocusFallback) window.removeEventListener('focus', windowFocusFallback);
+      try { window.removeEventListener('focusin', onFocusIn); } catch { /* already gone */ }
+      try { document.removeEventListener('focusin', onFocusIn); } catch { /* already gone */ }
     };
   }, [refreshLive]);
 
@@ -233,9 +281,13 @@ export const TrayApp: React.FC = () => {
       for (const monitor of monitors) {
         let id: unknown;
         try { id = monitor?.monitorId; } catch { id = undefined; }
+        // Exclude non-usable ids: an entry whose monitorId is not a
+        // non-empty string can never be selected/displayed as the active
+        // display, so it does not belong in the dropdown options.
+        if (typeof id !== 'string' || id.length === 0) continue;
         let name: unknown;
         try { name = monitor?.name; } catch { name = undefined; }
-        out.push([typeof id === 'string' ? id : '', typeof name === 'string' ? name : ''] as const);
+        out.push([id, typeof name === 'string' ? name : ''] as const);
       }
     } catch { /* hostile list iteration: keep the entries read so far */ }
     return out;
@@ -253,7 +305,17 @@ export const TrayApp: React.FC = () => {
   })();
   const isPlaylist = activeSourceKind === 'playlist';
   const canRotate = isPlaylist || activeSourceKind === 'photo_api';
-  const albumTitles = useAppStore((s) => s.photoStatus?.albumTitles);
+  // Derived from the SUBSCRIBED photoStatus snapshot above (no second
+  // selector): guarded per read so a throwing `albumTitles` getter (or a
+  // foreign non-object value) degrades to undefined instead of escaping
+  // render into the tray boundary.
+  const albumTitles = ((): Record<string, string> | undefined => {
+    try {
+      const value: unknown = photoStatus?.albumTitles;
+      return value && typeof value === 'object' && !Array.isArray(value)
+        ? value as Record<string, string> : undefined;
+    } catch { return undefined; }
+  })();
   // Guarded current-item derivations: every field read (`title`,
   // `albumSlug`, `filePath` via the preview helpers, `type`/`bytes`,
   // photo dims/`isFavorite`) is captured under its own guard — a throwing
@@ -472,8 +534,11 @@ export const TrayApp: React.FC = () => {
       // failing: re-read live state once; if this display is now on photos,
       // the apply worked — no error toast over a successful switch.
       try { await refreshLive(); } catch { /* fall through to the live check */ }
-      const fresh = useAppStore.getState();
+      const fresh = ((): ReturnType<typeof useAppStore.getState> | null => {
+        try { return useAppStore.getState(); } catch { return null; }
+      })();
       const freshMonitor = ((): MonitorInfo | undefined => {
+        if (!fresh) return undefined;
         try {
           return Array.isArray(fresh.monitors)
             ? fresh.monitors.find((m) => { try { return m?.monitorId === monitorId; } catch { return false; } })
@@ -725,7 +790,14 @@ export const TrayApp: React.FC = () => {
                 type="button"
                 className="button"
                 style={{ flex: 1 }}
-                onClick={() => run(() => open(safeAlbumUrl(currentPhoto)))}
+                onClick={() => run(async () => {
+                  // Capture guarded inside run's promise try: the URL is
+                  // built (single read) INSIDE the async action, so a
+                  // throwing slug/url getter rejects into run's catch
+                  // (action error) instead of escaping the click.
+                  const url = safeAlbumUrl(currentPhoto);
+                  await open(url);
+                })}
               >
                 Open album
               </button>

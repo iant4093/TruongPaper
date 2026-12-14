@@ -477,6 +477,22 @@ fn validated_import_dest(local_root: &Path, folder: &str) -> Option<PathBuf> {
     if folder.is_empty() {
         return None;
     }
+    // Windows path normalization strips trailing dots/spaces from every
+    // component, so a component like `...`, `.. `, ` `, `foo.` or `foo `
+    // aliases a DIFFERENT component (`..`, `.`, the empty/current
+    // component, `foo`) on Windows while reading as an innocuous single
+    // `Normal` component here. Reject any separator-delimited component
+    // ending in `.`/` ` (or reducing to empty/`.`/`..` once the trailing
+    // dots/spaces are stripped) before the host-component check below.
+    for component in folder.split(['/', '\\']) {
+        if component.ends_with(['.', ' ']) {
+            return None;
+        }
+        let stripped = component.trim_end_matches(['.', ' ']);
+        if stripped.is_empty() || stripped == "." || stripped == ".." {
+            return None;
+        }
+    }
     let mut components = Path::new(folder).components();
     match (components.next(), components.next()) {
         (Some(Component::Normal(name)), None) if name.to_str() == Some(folder) => {}
@@ -2534,5 +2550,28 @@ mod tests {
         assert!(import_local(&link, &root).is_err());
         assert!(scan_local_root(&root).is_empty());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validated_import_dest_rejects_windows_trailing_dot_space_aliases() {
+        let root = Path::new("/tmp/local-root");
+        // Trailing dot/space components alias `.`/`..`/`foo` under Windows
+        // normalization even though they parse as one `Normal` component
+        // on this host.
+        for folder in ["...", ".. ", " ", "foo.", "foo ", "foo. ", ".", ".."] {
+            assert_eq!(
+                validated_import_dest(root, folder),
+                None,
+                "folder {folder:?} must be rejected"
+            );
+        }
+        // Plain names (including internal dots) stay valid.
+        for folder in ["foo", "my.wallpaper", "1234567890"] {
+            assert_eq!(
+                validated_import_dest(root, folder),
+                Some(root.join(folder)),
+                "folder {folder:?} must be accepted"
+            );
+        }
     }
 }

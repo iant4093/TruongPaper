@@ -38,6 +38,13 @@ fn f16_to_f32(bits: u16) -> f32 {
 
 /// Uncompressed RGBA8888 `.tex` (TEXV0005 / TEXB0003, one mip).
 fn tex_file(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    tex_file_format(0, width, height, rgba)
+}
+
+/// Uncompressed single-mip `.tex` in an arbitrary raw `TexFormat`
+/// (0=RGBA8888, 8=RG88, 9=R8): `payload` is the raw mip bytes in that
+/// format (4/2/1 bytes per pixel respectively).
+fn tex_file_format(format: i32, width: u32, height: u32, payload: &[u8]) -> Vec<u8> {
     let mut b = Vec::new();
     let cstr = |b: &mut Vec<u8>, s: &str| {
         b.extend_from_slice(s.as_bytes());
@@ -47,7 +54,7 @@ fn tex_file(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     cstr(&mut b, "TEXV0005");
     cstr(&mut b, "TEXI0001");
     for v in [
-        0,
+        format,
         0,
         width as i32,
         height as i32,
@@ -66,11 +73,11 @@ fn tex_file(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
         height as i32,
         0,
         0,
-        rgba.len() as i32,
+        payload.len() as i32,
     ] {
         i32le(&mut b, v);
     }
-    b.extend_from_slice(rgba);
+    b.extend_from_slice(payload);
     b
 }
 
@@ -80,11 +87,17 @@ fn render(
     pixel: impl Fn(u32, u32) -> [u8; 4],
     effects: &str,
 ) -> Option<(Vec<f32>, Vec<String>)> {
-    let (device, queue) = device()?;
     let rgba: Vec<u8> = (0..SIZE * SIZE)
         .flat_map(|i| pixel(i % SIZE, i / SIZE))
         .collect();
     let tex = tex_file(SIZE, SIZE, &rgba);
+    render_with_tex(t, tex, effects)
+}
+
+/// `render` with a caller-built `.tex` payload (any raw format), so
+/// tex0-format paths (R8/RG88) can be exercised end to end.
+fn render_with_tex(t: &TempDir, tex: Vec<u8>, effects: &str) -> Option<(Vec<f32>, Vec<String>)> {
+    let (device, queue) = device()?;
     std::fs::create_dir_all(t.path().join("materials")).unwrap();
     std::fs::write(t.path().join("materials/img.tex"), &tex).unwrap();
     t.write(
@@ -326,4 +339,42 @@ fn bundled_xray_reveals_a_spot_at_the_pointer_using_size_multiply_and_mask() {
     assert!((at(&none, 32, 32)[0] - at(&plain, 32, 32)[0]).abs() < 0.01);
     let off = run("gpu-bundled-xray-size0", r#"{ "size": 0, "multiply": 1 }"#);
     assert!((at(&off, 32, 32)[0] - at(&plain, 32, 32)[0]).abs() < 0.01);
+}
+
+#[test]
+fn bundled_effect_tex0_r8_and_rg88_formats() {
+    // tex0 in the reduced-precision formats: the pass must compile with
+    // TEX0FORMAT injected (R8=9 / RG88=8), the decoder must expand the
+    // raw payload to RGBA8, and the bundled tint effect must land the
+    // same multiplied-red pixels as the RGBA8888 path.
+    let effects = r#"[ { "file": "effects/tint/effect.json", "passes": [
+        { "constantshadervalues": { "color": "1 0 0", "alpha": 1.0 } } ] } ]"#;
+    // R8 (format 9): value byte 255 -> decoded (255,255,255,255).
+    let t = TempDir::new("gpu-bundled-tex0-r8");
+    let tex = tex_file_format(9, SIZE, SIZE, &vec![255u8; (SIZE * SIZE) as usize]);
+    let Some((px, diag)) = render_with_tex(&t, tex, effects) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    assert_no_skips(&diag);
+    let c = at(&px, 32, 32);
+    assert!(
+        c[0] > 0.9 && c[1] < 0.1 && c[2] < 0.1,
+        "R8 tex0 (255) tinted red must be (1,0,0), got {c:?}"
+    );
+    // RG88 (format 8): bytes (128, 255) -> decoded (128,128,128,255)
+    // under the (r,r,r,g) upload layout.
+    let t = TempDir::new("gpu-bundled-tex0-rg88");
+    let mut payload = Vec::with_capacity((SIZE * SIZE * 2) as usize);
+    for _ in 0..SIZE * SIZE {
+        payload.extend([128u8, 255]);
+    }
+    let tex = tex_file_format(8, SIZE, SIZE, &payload);
+    let (px, diag) = render_with_tex(&t, tex, effects).unwrap();
+    assert_no_skips(&diag);
+    let c = at(&px, 32, 32);
+    assert!(
+        (0.4..0.6).contains(&c[0]) && c[1] < 0.1 && c[2] < 0.1,
+        "RG88 tex0 (128,255) tinted red must be (0.502,0,0), got {c:?}"
+    );
 }

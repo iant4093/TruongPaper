@@ -2091,4 +2091,55 @@ describe('<SteamAuthModal />', () => {
       expect(ctx.rects.length).toBe(2); // background + the single dark cell
     }
   });
+
+  it('round-50 #95: signing-in x corrupt/draw-failure PRIORITY — corrupt matrix and draw failure each outrank Generating while steamSigningIn stands (retry button, no canvas, no Generating); no-matrix control keeps Generating; usable matrix while signing in still paints (tabs disabled)', async () => {
+    // Control: signing in + NO matrix — the legit generating window.
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true, steamSigningIn: true, qrMatrix: null as never });
+      render(<SteamAuthModal />);
+    });
+    expect(screen.getByText('Generating Steam QR session...')).toBeTruthy();
+    expect(document.querySelector('canvas')).toBeNull();
+    cleanup();
+    // Corrupt shapes while signing in: retry outranks Generating.
+    for (const [label, matrix] of [
+      ['all-light', [[false, false], [false, false]]],
+      ['empty-row', [[]]],
+      ['ragged corrupt row', [[true], 'not-a-row']],
+    ] as Array<[string, unknown]>) {
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true, steamSigningIn: true, qrMatrix: matrix as never });
+        render(<SteamAuthModal />);
+      });
+      expect(document.querySelector('canvas'), label).toBeNull();
+      expect(screen.queryByText('Generating Steam QR session...'), label).toBeNull();
+      expect(screen.queryByText('QR code ready'), label).toBeNull();
+      expect(screen.getByRole('button', { name: /Show QR code|New QR code/ }), label).toBeTruthy();
+      cleanup();
+    }
+    // Draw failure (null ctx) on a usable matrix while signing in.
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => null as never);
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true, steamSigningIn: true, qrMatrix: [[true, false], [false, true]] as never });
+      render(<SteamAuthModal />);
+    });
+    expect(document.querySelector('canvas'), 'draw-failure').toBeNull();
+    expect(screen.queryByText('Generating Steam QR session...'), 'draw-failure').toBeNull();
+    expect(screen.getByRole('button', { name: /Show QR code|New QR code/ }), 'draw-failure').toBeTruthy();
+    cleanup();
+    // Usable matrix + healthy ctx while signing in: canvas paints, tabs disabled.
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
+      () => ctx as unknown as CanvasRenderingContext2D,
+    );
+    ctx.rects.length = 0;
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true, steamSigningIn: true, qrMatrix: [[true, false], [false, true]] as never });
+      render(<SteamAuthModal />);
+    });
+    expect(document.querySelector('canvas'), 'usable signing-in').toBeTruthy();
+    expect(screen.getByText('QR code ready'), 'usable signing-in').toBeTruthy();
+    expect(screen.queryByText('Generating Steam QR session...'), 'usable signing-in').toBeNull();
+    expect((screen.getByRole('button', { name: 'Steam app (QR)' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(ctx.rects.length).toBeGreaterThan(0);
+  });
 });

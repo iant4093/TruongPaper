@@ -103,13 +103,64 @@ function fieldIsInert(field: Editable): boolean {
   return false;
 }
 
+/** Selection snapshot for focus() preservation (round-50): focusing a
+ *  field can collapse/move its caret (WKWebView mouse-opened menus
+ *  focus on activation), which would silently change what Copy/Cut/
+ *  Paste act on. Capture value + selection triple BEFORE focus() and
+ *  restore it after — only when the field still holds the SAME value
+ *  (a focus handler that rewrote the value owns the new caret) and
+ *  the range still fits it. Every read is guarded: types without a
+ *  selection API (number inputs throw/null) snapshot nulls and skip
+ *  the restore. */
+interface FieldSelectionSnapshot { value: string; start: number | null; end: number | null; direction: 'forward' | 'backward' | 'none' | null }
+function captureFieldSelection(field: unknown): FieldSelectionSnapshot | null {
+  try {
+    if (!(field instanceof HTMLInputElement) && !(field instanceof HTMLTextAreaElement)) return null;
+    let value: string;
+    try { value = field.value; } catch { return null; }
+    let start: number | null = null;
+    let end: number | null = null;
+    let direction: FieldSelectionSnapshot['direction'] = null;
+    try { start = field.selectionStart; } catch { start = null; }
+    try { end = field.selectionEnd; } catch { end = null; }
+    try {
+      const d: unknown = field.selectionDirection;
+      if (d === 'forward' || d === 'backward' || d === 'none') direction = d;
+    } catch { direction = null; }
+    return { value, start, end, direction };
+  } catch { return null; }
+}
+function restoreFieldSelection(field: unknown, snap: FieldSelectionSnapshot | null): void {
+  if (!snap || snap.start === null || snap.end === null) return;
+  try {
+    if (!(field instanceof HTMLInputElement) && !(field instanceof HTMLTextAreaElement)) return;
+    // Same-value gate: a value changed since capture (focus handler or
+    // the activation itself) owns a fresh caret context — restoring
+    // the stale range would resurrect a superseded selection.
+    if (field.value !== snap.value) return;
+    const start = Math.min(Math.max(0, snap.start), snap.value.length);
+    const end = Math.min(Math.max(0, snap.end), snap.value.length);
+    if (typeof field.setSelectionRange === 'function') {
+      if (snap.direction) field.setSelectionRange(start, end, snap.direction);
+      else field.setSelectionRange(start, end);
+    }
+  } catch { /* selection API unavailable: focus alone stands */ }
+}
+
 /** Focus `field` and report whether focus actually LANDED on it
  *  (activeElement === field): a hidden/inert/disabled field's focus()
  *  no-ops (or throws on foreign mocks), and the execCommand /
  *  setRangeText / native-setter paths below must never run against
- *  whatever unrelated element happens to hold focus instead. */
+ *  whatever unrelated element happens to hold focus instead. The
+ *  pre-focus selection is restored after landing (round-50, see
+ *  captureFieldSelection) so the command acts on the user's range. */
 function focusField(field: Editable): boolean {
+  const beforeFocus = captureFieldSelection(field);
   try { field.focus(); } catch { return false; }
+  let landed = false;
+  try { landed = document.activeElement === field; } catch { landed = false; }
+  if (!landed) return false;
+  restoreFieldSelection(field, beforeFocus);
   try { return document.activeElement === field; } catch { return false; }
 }
 
@@ -597,15 +648,32 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     const opener = rawOpener && rawOpener !== document.body && rawOpener !== document.documentElement ? rawOpener : null;
     const openerDisabled = !!opener && (opener as HTMLButtonElement).disabled === true;
     if (opener?.isConnected && !openerDisabled) {
-      opener.focus();
-      if (document.activeElement === opener) return;
+      // Selection-preserving restore focus (round-50): save the
+      // opener field's selection BEFORE focus() (which can move the
+      // caret, e.g. WKWebView) and restore it after landing — only
+      // when the field still holds the same value (see
+      // captureFieldSelection). Guarded: a throwing focus() on a
+      // foreign opener falls through to the heading fallback below
+      // instead of escaping the close.
+      const openerSelection = captureFieldSelection(opener);
+      let openerFocused = false;
+      try { opener.focus(); } catch { /* throwing focus: landed check below still judges */ }
+      try { openerFocused = document.activeElement === opener; } catch { openerFocused = false; }
+      if (openerFocused) {
+        restoreFieldSelection(opener, openerSelection);
+        return;
+      }
     }
     // Fallback chain: a disabled/stale/hidden opener's focus() no-ops and
     // would strand focus on <body>. When focus is stranded (body, or the
     // unmounting menu list), land on the view heading instead.
-    const active = document.activeElement;
+    let active: Element | null = null;
+    try { active = document.activeElement; } catch { active = null; }
     if (!active || active === document.body || listRef.current?.contains(active as Node)) {
-      document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
+      // Guarded fallback focus (round-50 per-leg): a throwing
+      // querySelector/focus() must not escape the close (the
+      // activation sequence's run() leg still has to execute).
+      try { document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus(); } catch { /* fallback guarded */ }
     }
   }, []);
 
@@ -895,11 +963,13 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     // repeats and its keyup are THE arming press wherever they land, so
     // both are swallowed target-blind while armed (below).
     function cleanup(): void {
-      window.removeEventListener('keydown', onRepeatKeyDown, true);
-      window.removeEventListener('keyup', onRepeatKeyUp, true);
-      window.removeEventListener('blur', cleanup);
-      window.clearTimeout(safetyTimer);
-      if (swallowerCleanupRef.current === cleanup) swallowerCleanupRef.current = null;
+      // Per-leg guarded (round-50): one throwing remove/clear must
+      // not skip the remaining legs or the ref reset.
+      try { window.removeEventListener('keydown', onRepeatKeyDown, true); } catch { /* leg guarded */ }
+      try { window.removeEventListener('keyup', onRepeatKeyUp, true); } catch { /* leg guarded */ }
+      try { window.removeEventListener('blur', cleanup); } catch { /* leg guarded */ }
+      try { window.clearTimeout(safetyTimer); } catch { /* leg guarded */ }
+      try { if (swallowerCleanupRef.current === cleanup) swallowerCleanupRef.current = null; } catch { /* ref guarded */ }
     }
     const onRepeatKeyDown = (event: KeyboardEvent): void => {
       if (!event.repeat || event.key !== activationKey) return;
@@ -912,9 +982,11 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       // past the fixed 5s arm would otherwise expire mid-hold and let a
       // later repeat (or the keyup) through to the opener. The keyup (or
       // blur) still cleans up; the timer only bounds a missed keyup,
-      // measured from the LAST repeat.
-      window.clearTimeout(safetyTimer);
-      safetyTimer = window.setTimeout(cleanup, 5000);
+      // measured from the LAST repeat. Guarded (round-50): a throwing
+      // clear/setTimeout keeps the swallow armed (keyup/blur cleanup
+      // still applies) instead of escaping the keydown handler.
+      try { window.clearTimeout(safetyTimer); } catch { /* re-arm guarded */ }
+      try { safetyTimer = window.setTimeout(cleanup, 5000); } catch { /* keep prior timer id: keyup/blur cleanup stands */ }
     };
     const onRepeatKeyUp = (event: KeyboardEvent): void => {
       if (event.key !== activationKey) return;
@@ -931,12 +1003,17 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     // Safety timeout + blur cleanup: a missed keyup (Alt-Tab away and back)
     // must not leak this listener swallowing the next genuine Space keyup.
     // Re-armed per swallowed repeat above (a held press can outlast 5s).
-    let safetyTimer = window.setTimeout(cleanup, 5000);
-    swallowerCleanupRef.current?.();
-    swallowerCleanupRef.current = cleanup;
-    window.addEventListener('keydown', onRepeatKeyDown, true);
-    window.addEventListener('keyup', onRepeatKeyUp, true);
-    window.addEventListener('blur', cleanup);
+    // Per-leg guarded (round-50): a throwing setTimeout must not skip
+    // the listener registrations — the swallower still arms (keyup/
+    // blur cleanup bounds it) and the activation's run() leg is never
+    // skipped by this arm.
+    let safetyTimer: number | undefined;
+    try { safetyTimer = window.setTimeout(cleanup, 5000); } catch { safetyTimer = undefined; }
+    try { swallowerCleanupRef.current?.(); } catch { /* prior cleanup guarded */ }
+    try { swallowerCleanupRef.current = cleanup; } catch { /* ref guarded */ }
+    try { window.addEventListener('keydown', onRepeatKeyDown, true); } catch { /* leg guarded */ }
+    try { window.addEventListener('keyup', onRepeatKeyUp, true); } catch { /* leg guarded */ }
+    try { window.addEventListener('blur', cleanup); } catch { /* leg guarded */ }
   }, []);
   // Unmount cleanup for an armed swallower (listeners live on window).
   useEffect(() => () => { swallowerCleanupRef.current?.(); }, []);
@@ -1011,9 +1088,15 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     } else if (item.label === 'Cut' || item.label === 'Copy') {
       if (refreshMenuForFieldDrift()) return;
     }
-    closeAndRestore();
-    if (activationKey) armRepeatSwallower(activationKey);
-    void item.run();
+    // Per-leg guarded activation sequence (round-50): a throwing
+    // focus leg (closeAndRestore) or swallower arm (setTimeout /
+    // addEventListener) must never skip the item's run() — the menu
+    // command (and any toast it fires) still executes. A synchronous
+    // run() throw is likewise contained (async runs already report
+    // through their own catches/toasts).
+    try { closeAndRestore(); } catch { /* focus leg failed: run still executes */ }
+    if (activationKey) { try { armRepeatSwallower(activationKey); } catch { /* arm leg failed: run still executes */ } }
+    try { void item.run(); } catch { /* sync run throw contained */ }
   }, [closeAndRestore, refreshMenuForFieldDrift, armRepeatSwallower]);
 
   useEffect(() => {

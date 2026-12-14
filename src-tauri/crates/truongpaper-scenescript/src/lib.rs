@@ -4138,7 +4138,12 @@ globalThis.__WEColor = {
     // [declaratorCount, paramCount]; either past its cap throws
     // RangeError before any native compile.
     const MAX_GENERATED_PARAMS44 = 1024;
-    const __countGeneratedDeclKeywords34 = (src, initial, paramInitial44, paramString44) => {
+    // Round-50: the fifth argument is the module flag (prescan only;
+    // eval/Function are script goal). It gates the Annex-B HTML-like
+    // comments (#2: script-only, a SyntaxError in modules natively)
+    // and the module export-specifier charge (#3: prescan-only, an
+    // export statement is a SyntaxError in eval/Function natively).
+    const __countGeneratedDeclKeywords34 = (src, initial, paramInitial44, paramString44, isModule50) => {
         let count = initial;
         let paramCount44 = paramInitial44 || 0;
         let i = 0;
@@ -4204,6 +4209,12 @@ globalThis.__WEColor = {
         const __braceSnap49 = [];
         let __hashCtx49 = null;
         let __awaitMember49 = false;
+        // Round-50 #1: kind (and parent kind) of the brace closed by
+        // the most recent `}` token, captured into __hashCtx49 at a
+        // following `#` so a `}` predecessor can be told element-start
+        // (static-block / catch-named-method close directly in a class
+        // body) from other closes.
+        let __lastClosedBrace50 = null;
         // Round-43: JS Unicode separators beyond ASCII space: the Zs
         // category (NBSP, OGHAM, EN/EM spaces, NNBSP, MMSP, IDEOGRAPHIC)
         // plus ZWNBSP/BOM and the two non-ASCII LineTerminators. These
@@ -4472,10 +4483,36 @@ globalThis.__WEColor = {
             if (elems < 0) elems = 0;
             return elems + fr.patternExtra;
         };
+        // Round-50 #2: Annex-B HTML-like comments are lexical comments
+        // in script goal only (eval/Function; in modules QuickJS
+        // rejects them natively, so the prescan -- the module scan --
+        // leaves module behavior unchanged). `<!--` opens a
+        // single-line comment anywhere; `-->` opens one only at line
+        // start (nothing but whitespace before it on the line, so a
+        // mid-line decrement/greater-than stays operators). The
+        // backward scan stops at the first non-whitespace char or
+        // LineTerminator, so it stays linear over the capped source.
+        const __isHtmlOpen50 = (pos50) => !isModule50 && src[pos50] === '<' && src[pos50 + 1] === '!' && src[pos50 + 2] === '-' && src[pos50 + 3] === '-';
+        const __isHtmlClose50 = (pos50) => {
+            if (isModule50 || src[pos50] !== '-' || src[pos50 + 1] !== '-' || src[pos50 + 2] !== '>') return false;
+            let k50 = pos50 - 1;
+            while (k50 >= 0) {
+                const c50 = src[k50];
+                if (isLineTerm43(c50)) return true;
+                if (c50 === ' ' || c50 === '\t' || c50 === '\v' || c50 === '\f' || isUnicodeSep43(src.charCodeAt(k50))) { k50--; continue; }
+                return false;
+            }
+            return true;
+        };
         const __paramLookaheadAfter44 = (from44) => {
             let k44 = from44;
             while (k44 < n) {
                 const c44 = src[k44];
+                if (__isHtmlOpen50(k44) || __isHtmlClose50(k44)) {
+                    k44 += src[k44] === '<' ? 4 : 3;
+                    while (k44 < n && !isLineTerm43(src[k44])) k44++;
+                    continue;
+                }
                 if (c44 === '/' && src[k44 + 1] === '/') {
                     k44 += 2;
                     while (k44 < n && !isLineTerm43(src[k44])) k44++;
@@ -4623,6 +4660,59 @@ globalThis.__WEColor = {
             if (pending49 < 0) return;
             if (!__identIs49(__paramLookaheadAfter44(k49), 'from')) return;
             for (let b49 = 0; b49 < pending49; b49++) __bumpDecl35();
+        };
+        // Round-50 #3: a module export-list's specifiers are bindings
+        // for the native compiler, so each charges the declarator cap
+        // in the prescan (the module scan): `export {a0..aN}` with or
+        // without `from`, and `export * as ns` (a bare `export *` has
+        // no binding). Other export forms keep their existing charges
+        // (let/const/var/function/class names, `export default`
+        // expressions), so they never reach this counter. In
+        // eval/Function an export statement is a native SyntaxError
+        // and the counter stays silent (module flag gates it).
+        const __countExport50 = (pos50) => {
+            if (!isModule50) return;
+            let k50 = __paramLookaheadAfter44(pos50);
+            if (k50 >= n) return;
+            if (src[k50] === '*') {
+                const asPos50 = __paramLookaheadAfter44(k50 + 1);
+                if (!__identIs49(asPos50, 'as')) return;
+                const nsStart50 = __paramLookaheadAfter44(asPos50 + 2);
+                const nsEnd50 = __identEnd49(nsStart50);
+                if (nsEnd50 === nsStart50) return;
+                if (!__identIs49(__paramLookaheadAfter44(nsEnd50), 'from')) return;
+                __bumpDecl35();
+                return;
+            }
+            if (src[k50] !== '{') return;
+            let cnt50 = 0;
+            k50++;
+            while (k50 < n) {
+                k50 = __paramLookaheadAfter44(k50);
+                if (k50 >= n) return;
+                if (src[k50] === '}') { for (let b50 = 0; b50 < cnt50; b50++) __bumpDecl35(); return; }
+                if (src[k50] === ',') { k50++; continue; }
+                if (src[k50] === '"' || src[k50] === '\'') k50 = __skipString49(k50);
+                else {
+                    const nameEnd50 = __identEnd49(k50);
+                    if (nameEnd50 === k50) return;
+                    k50 = nameEnd50;
+                }
+                const afterName50 = __paramLookaheadAfter44(k50);
+                if (__identIs49(afterName50, 'as')) {
+                    const localStart50 = __paramLookaheadAfter44(afterName50 + 2);
+                    let localEnd50 = localStart50;
+                    if (src[localStart50] === '"' || src[localStart50] === '\'') localEnd50 = __skipString49(localStart50);
+                    else localEnd50 = __identEnd49(localStart50);
+                    if (localEnd50 === localStart50) return;
+                    k50 = localEnd50;
+                }
+                cnt50++;
+                k50 = __paramLookaheadAfter44(k50);
+                if (src[k50] === ',') { k50++; continue; }
+                if (src[k50] === '}') { for (let b50 = 0; b50 < cnt50; b50++) __bumpDecl35(); return; }
+                return;
+            }
         };
         const __paramOpen44 = (opener) => {
             const parent = __paramTop44();
@@ -4788,6 +4878,12 @@ globalThis.__WEColor = {
             // branches before the next token is reached.
             const ltBeforeThis48 = __sawLTsinceToken48;
             if (!(ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t' || ch === '\v' || ch === '\f' || isUnicodeSep43(cc))) __sawLTsinceToken48 = false;
+            // Round-50 #2: Annex-B HTML-like comments tokenize exactly
+            // like `//` (to the LineTerminator, no prevSig/pending
+            // state change) in non-module scans; in module scans they
+            // are left as operators and native compile rejects them.
+            if (__isHtmlOpen50(i)) { mode = 'lineComment'; i += 4; continue; }
+            if (__isHtmlClose50(i)) { mode = 'lineComment'; i += 3; continue; }
             if (ch === '/' && src[i + 1] === '/') { mode = 'lineComment'; i += 2; continue; }
             if (ch === '/' && src[i + 1] === '*') { mode = 'blockComment'; i += 2; continue; }
             if (ch === '/') {
@@ -4811,6 +4907,7 @@ globalThis.__WEColor = {
                 // like an object close, so the following `/` divides.
                 const braceKind45 = __braceKind45.length ? __braceKind45.pop() : 'object';
                 if (__braceSnap49.length) __braceSnap49.pop();
+                __lastClosedBrace50 = { kind: braceKind45, parentKind: __braceTop45() };
                 if (__bracketDepth45 > 0) __bracketDepth45--;
                 if (__braceDepth46 > 0) __braceDepth46--;
                 __restricted46 = ''; __restrictedLT46 = false;
@@ -4854,6 +4951,10 @@ globalThis.__WEColor = {
                 // Round-49 #3: module import local bindings charge the
                 // declarator cap (see __countImport49).
                 if (word === 'import' && !memberPrefix45 && !bindingSlot35) __countImport49(j);
+                // Round-50 #3: module export specifiers charge the
+                // declarator cap in the prescan (__identIs49 also
+                // catches an escape-written `export` keyword).
+                if (!memberPrefix45 && !bindingSlot35 && __identIs49(i, 'export')) __countExport50(j);
                 // Round-49 #4: a `#name` directly in a class body
                 // (element-start predecessor, class-body depths) is a
                 // private field/method/accessor definition and charges
@@ -4862,7 +4963,21 @@ globalThis.__WEColor = {
                 // checks (expression predecessor, or the `in` tail)
                 // never do.
                 if (prevSigBefore44 === '#' && __hashCtx49 && __hashCtx49.classTop49 && __hashCtx49.prevSig !== '.'
-                    && (__hashCtx49.prevIsValue43 || __hashCtx49.prevSig === '{' || __hashCtx49.prevSig === ';' || __hashCtx49.prevSig === '*')
+                    && (__hashCtx49.prevIsValue43 || __hashCtx49.prevSig === '{' || __hashCtx49.prevSig === ';' || __hashCtx49.prevSig === '*'
+                        // Round-50 #1: a `}` predecessor is element-start
+                        // when it closed a block directly in the class
+                        // body (a static block, whose kind is 'block',
+                        // or a catch-named method body, likewise
+                        // classified 'block' here) or a nested class
+                        // body. Those closes leave prevIsValue43 false,
+                        // so the forms above missed `#name` elements
+                        // after them. A `}` closing an object literal or
+                        // an ordinary method body inside a method never
+                        // reaches here: classTop49 is false inside the
+                        // method (its brace is on top of the snapshot
+                        // stack) and a following `this.#x` use has '.'
+                        // before the '#', both excluded above.
+                        || (__hashCtx49.prevSig === '}' && (__hashCtx49.closedKind50 === 'block' || __hashCtx49.closedKind50 === 'classBlock' || __hashCtx49.closedKind50 === 'classExprBlock') && (__hashCtx49.closedParent50 === 'classBlock' || __hashCtx49.closedParent50 === 'classExprBlock')))
                     && !__identIs49(__paramLookaheadAfter44(j), 'in')) __bumpDecl35();
                 // Round-43: the separator after let/var/const folds ALL
                 // JS separators, not just ASCII whitespace: a comment
@@ -4875,6 +4990,7 @@ globalThis.__WEColor = {
                 if (isDeclKw35 && !memberPrefix45
                     && (after === '' || after === '{' || after === '[' || after === ' ' || after === '\n' || after === '\r' || after === '\t' || after === '\v' || after === '\f'
                         || isUnicodeSep43(after.charCodeAt(0))
+                        || __isHtmlOpen50(j)
                         || (after === '/' && (src[j + 1] === '/' || src[j + 1] === '*')))
                     && !bindingSlot35) {
                     while (__declStack35.length && !__declStack35[__declStack35.length - 1].brackets.length) __declStack35.pop();
@@ -4938,6 +5054,21 @@ globalThis.__WEColor = {
                         const afterCh46 = afterClass46 < n ? src[afterClass46] : '';
                         if (afterCh46 === '{' || (afterCh46 && isIdStart(afterCh46.charCodeAt(0))) || (afterCh46 === '\\' && __isEscIdStart48(afterClass46))) {
                             __classHead46.push({ kind: stmtPos45 ? 'classBlock' : 'classExprBlock', stage: 'head', braceDepth: __braceDepth46, bracketDepth: __bracketDepth45, tplDepth: tplBrace.length });
+                            // Round-50 #5: a class EXPRESSION carries
+                            // hidden bindings the declaration-name path
+                            // never sees (the anonymous default binding,
+                            // plus the class-name binding of a named
+                            // expression, visible only inside the
+                            // class): charge 1 for the expression and
+                            // +1 for a name that is not the `extends`
+                            // keyword. Cumulates per expression.
+                            // Declarations (stmtPos45) keep their single
+                            // name-path charge above and never reach
+                            // this, so nothing double-counts.
+                            if (!stmtPos45) {
+                                __bumpDecl35();
+                                if (((afterCh46 && isIdStart(afterCh46.charCodeAt(0))) || (afterCh46 === '\\' && __isEscIdStart48(afterClass46))) && !__identIs49(afterClass46, 'extends')) __bumpDecl35();
+                            }
                         }
                     }
                 }
@@ -5111,7 +5242,28 @@ globalThis.__WEColor = {
                 }
                 i++; continue;
             }
-            if (ch === '[') { __bracketDepth45++; __pendingDeclName45 = ''; __arrowBody45 = false; __declOpen35('['); __paramOpen44('['); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
+            if (ch === '[') {
+                // Round-50 #4: a computed property name at class-element
+                // position is one element (one declarator-equivalent
+                // for native compile) in eval/Function/prescan alike:
+                // directly in a class body (snapshot depths match, as
+                // for the private-name charge) after an element-start
+                // predecessor -- class `{`, a previous element's `;`
+                // or `}`, a generator `*`, or a static/async/get/set
+                // modifier. A `}` that closed an object literal on the
+                // same line is a member index into that literal (a
+                // field initializer), not an element, unless a
+                // LineTerminator intervened. Computed names inside
+                // object literals (snapshot top is 'object') and
+                // indexes/array literals in initializers (operator or
+                // ordinary-identifier predecessors) never charge.
+                const snap50 = __braceSnap49.length ? __braceSnap49[__braceSnap49.length - 1] : null;
+                const classTop50 = !!snap50 && (snap50.kind === 'classBlock' || snap50.kind === 'classExprBlock')
+                    && snap50.bracketDepth === __bracketDepth45 && snap50.braceDepth === __braceDepth46 && snap50.tplDepth === tplBrace.length;
+                if (classTop50 && (prevSig === '{' || prevSig === ';' || prevSig === '*' || prevSig === 'static' || prevSig === 'async' || prevSig === 'get' || prevSig === 'set'
+                    || (prevSig === '}' && !(__lastClosedBrace50 && __lastClosedBrace50.kind === 'object' && !ltBeforeThis48)))) __bumpDecl35();
+                __bracketDepth45++; __pendingDeclName45 = ''; __arrowBody45 = false; __declOpen35('['); __paramOpen44('['); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue;
+            }
             if (ch === '(') { __parenControl45.push(!__paramLastIdentMember44 && (prevSig === 'if' || prevSig === 'for' || prevSig === 'while' || prevSig === 'with' || prevSig === 'catch' || (prevSig === 'await' && __forAwait45))); __forParen47.push(!__paramLastIdentMember44 && (prevSig === 'for' || (prevSig === 'await' && __forAwait45)) ? { stage: 'lhs', depth: __bracketDepth45 } : null); __bracketDepth45++; __pendingDeclName45 = ''; __arrowBody45 = false; __declOpen35('('); __paramOpen44('('); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
             if (ch === ')' || ch === ']') { __declClose35(ch); __paramPendingFn44 = false; __paramClose44(ch); __pendingDeclName45 = ''; __arrowBody45 = false; if (__bracketDepth45 > 0) __bracketDepth45--; let isControlParen45 = false; if (ch === ')') { isControlParen45 = __parenControl45.length ? __parenControl45.pop() : false; if (__forParen47.length) __forParen47.pop(); } prevSig = ch; regexAllowed = isControlParen45; prevIsValue43 = !isControlParen45; i++; continue; }
             if (ch === ',') { __declComma35(); __paramPendingFn44 = false; __paramComma44(); __pendingDeclName45 = ''; __arrowBody45 = false; prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
@@ -5183,6 +5335,8 @@ globalThis.__WEColor = {
                 const snap49 = __braceSnap49.length ? __braceSnap49[__braceSnap49.length - 1] : null;
                 __hashCtx49 = {
                     prevSig, prevIsValue43,
+                    closedKind50: __lastClosedBrace50 ? __lastClosedBrace50.kind : '',
+                    closedParent50: __lastClosedBrace50 ? __lastClosedBrace50.parentKind : '',
                     classTop49: !!snap49 && (snap49.kind === 'classBlock' || snap49.kind === 'classExprBlock')
                         && snap49.bracketDepth === __bracketDepth45 && snap49.braceDepth === __braceDepth46 && snap49.tplDepth === tplBrace.length,
                 };
@@ -5213,7 +5367,7 @@ globalThis.__WEColor = {
     // can no longer pay quadratic native compile past either cap.
     globalThis.__prescanGeneratedCode44 = function (tk, src44) {
         if (tk !== __tk || typeof src44 !== 'string') return false;
-        __countGeneratedDeclKeywords34(src44, 0, 0, false);
+        __countGeneratedDeclKeywords34(src44, 0, 0, false, true);
         return true;
     };
     const __origEval34 = globalThis.eval;
@@ -5221,7 +5375,7 @@ globalThis.__WEColor = {
         const __evalWrapper34 = function (code) {
             if (typeof code !== 'string') return code;
             if (code.length > MAX_GENERATED_CODE_CHARS34) throw new RangeError('Generated code too large');
-            __countGeneratedDeclKeywords34(code, 0, 0, false);
+            __countGeneratedDeclKeywords34(code, 0, 0, false, false);
             return __reflectApply(__origEval34, undefined, [code]);
         };
         try { __objDefineProperty(__evalWrapper34, 'name', { value: 'eval' }); } catch {}
@@ -5265,7 +5419,7 @@ globalThis.__WEColor = {
             // argument is the body, scanned as code. A lone argument
             // is a body with no parameters, exactly as natively.
             for (let a44 = 0; a44 < measured.length; a44++) {
-                const scanned44 = __countGeneratedDeclKeywords34(measured[a44], decls, params44, a44 < measured.length - 1);
+                const scanned44 = __countGeneratedDeclKeywords34(measured[a44], decls, params44, a44 < measured.length - 1, false);
                 decls = scanned44[0];
                 params44 = scanned44[1];
             }
@@ -21204,6 +21358,224 @@ export function update(v) { return v; }",
             "0",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn round50_scanner_private_after_brace_html_exports_computed_class_exprs() {
+        // Round-50 scanner cap bypasses:
+        // #1 `#name` after a `}` that closed a static block or a
+        // catch-named method body (both classified 'block') directly
+        // in a class body charges like any other private element;
+        // `this.#x` uses inside methods never do.
+        // #2 Annex-B HTML-like comments (`<!--` anywhere, `-->` at
+        // line start) tokenize as line comments in script scans
+        // (eval/Function), so declarators and method parameters
+        // after them count; the module prescan leaves them to
+        // native rejection.
+        // #3 module export specifiers (`export {...}`, `export * as
+        // ns`) charge the declarator cap in the prescan.
+        // #4 computed property names at class-element position
+        // (including static/generator/accessor forms) charge one
+        // declarator each; object-literal computed names do not.
+        // #5 each class expression charges 1 (named: +1 for the
+        // class-name binding); class declarations keep only their
+        // existing name-path charge.
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(30));
+        let out1 = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 parts.push(att(() => String(eval('class C{' + Array.from({ length: 2000 }, (_, i) => 'static{} #f' + i + ';').join('') + '} typeof C'))));
+                 parts.push(att(() => String(eval('class C{' + Array.from({ length: 2000 }, (_, i) => 'catch(){} #f' + i + ';').join('') + '} typeof C'))));
+                 parts.push(att(() => String(eval('let C=class{' + Array.from({ length: 2000 }, (_, i) => 'static{} #f' + i + ';').join('') + '}; typeof C'))));
+                 parts.push(String(eval('class C{#x=1;m(){let o={a:2}; return o.a+' + Array.from({ length: 2000 }, () => 'this.#x').join('+') + '}}; new C().m()')));
+                 parts.push(String(eval('class C{#a={v:3}; m(){return this.#a.v} #b=4; n(){return this.#b}}; new C().m()+new C().n()')));
+                 return parts.join('|');
+               }"#,
+        );
+        let out2 = run(
+            &e,
+            "r",
+            "L2",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 parts.push(att(() => String(eval('let<!--\n' + names(2000) + ';1'))));
+                 parts.push(att(() => String(eval('let o={m(' + names(2000) + ')<!--\n{return a0}}; typeof o.m'))));
+                 parts.push(att(() => String(eval('let o={m(' + names(2000) + ')\n-->c\n{return a0}}; typeof o.m'))));
+                 parts.push(att(() => String(Function('let o={m(' + names(2000) + ')<!--\n{return a0}}; return typeof o.m')())));
+                 parts.push(String(eval('let a=8; let b=a-->0; a+b')));
+                 parts.push(String(eval('let a=2 <!--x\n+3; a')));
+                 parts.push(String(eval('let a=4;\n-->x\na')));
+                 parts.push(String(Function('return 2 <!--x\n+3')()));
+                 return parts.join('|');
+               }"#,
+        );
+        let out3 = run(
+            &e,
+            "r",
+            "L3",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 parts.push(att(() => String(eval('class C{' + Array.from({ length: 2000 }, (_, i) => '[k' + i + ']=0;').join('') + '} typeof C'))));
+                 parts.push(att(() => String(eval('class C{' + Array.from({ length: 2000 }, (_, i) => 'static [k' + i + ']=0;').join('') + '} typeof C'))));
+                 parts.push(att(() => String(eval('class C{' + Array.from({ length: 2000 }, (_, i) => '[k' + i + '](){return 0}').join('') + '} typeof C'))));
+                 parts.push(att(() => String(eval('class C{' + Array.from({ length: 2000 }, (_, i) => '*[k' + i + '](){yield 0}').join(' ') + '} typeof C'))));
+                 parts.push(String(eval('let o={' + Array.from({ length: 2000 }, (_, i) => '["k' + i + '"]:0').join(',') + '}; Object.keys(o).length')));
+                 parts.push(String(eval('class C{[-1]=5; static [\'s\']=6; m(){return this[-1]+C.s}}; new C().m()')));
+                 parts.push(String(eval('class C{#a=[' + Array.from({ length: 2000 }, () => '1').join(',') + ']; m(){return this.#a.length}}; new C().m()')));
+                 return parts.join('|');
+               }"#,
+        );
+        let out4 = run(
+            &e,
+            "r",
+            "L4",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 parts.push(att(() => String(eval('let a=[' + Array.from({ length: 2000 }, () => 'class{}').join(',') + ']; a.length'))));
+                 parts.push(att(() => String(eval('let a=[' + Array.from({ length: 600 }, (_, i) => 'class C' + i + '{}').join(',') + ']; a.length'))));
+                 parts.push(att(() => String(eval('let a=[' + Array.from({ length: 2000 }, () => 'class extends Object{}').join(',') + ']; a.length'))));
+                 parts.push(String(eval('let C=class Inner{m(){return Inner===C?7:0}}; let D=class{}; new C().m()')));
+                 parts.push(String(eval(Array.from({ length: 600 }, (_, i) => 'class D' + i + '{}').join(' ') + '; typeof D599')));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            format!("{out1}|{out2}|{out3}|{out4}"),
+            "XRangeError|XRangeError|XRangeError|2002|7|XRangeError|XRangeError|XRangeError|XRangeError|8|5|4|5|XRangeError|XRangeError|XRangeError|XRangeError|2000|11|2000|XRangeError|XRangeError|XRangeError|7|function"
+        );
+        // #3/#1/#4/#5 through the registration prescan, and #2's
+        // module side: an HTML comment in a module prescan is left
+        // to native rejection (SyntaxError), never scanner-charged
+        // as if it were a script comment.
+        let joined50 = |n: usize, f: &dyn Fn(usize) -> String| -> String {
+            (0..n).map(|i| f(i)).collect::<Vec<_>>().join(",")
+        };
+        let exp_from = joined50(2000, &|i| format!("a{i}"));
+        let err = e
+            .register_property_script(
+                "bigexpfrom50",
+                "L",
+                &format!("export {{{exp_from}}} from 'WEColor'; export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let err = e
+            .register_property_script(
+                "bigexplocal50",
+                "L",
+                &format!("export {{{exp_from}}}; export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let exp_as = joined50(2000, &|i| format!("x{i} as e{i}"));
+        let err = e
+            .register_property_script(
+                "bigexpas50",
+                "L",
+                &format!(
+                    "export {{{exp_as}}} from 'WEColor'; export function update(v) {{ return v; }}"
+                ),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let exp_str = joined50(2000, &|i| format!("\"m{i}\" as e{i}"));
+        let err = e
+            .register_property_script(
+                "bigexpstr50",
+                "L",
+                &format!("export {{{exp_str}}} from 'WEColor'; export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let namespaces50 = (0..2000)
+            .map(|i| format!("export * as ns{i} from 'WEColor';"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let err = e
+            .register_property_script(
+                "bigexpns50",
+                "L",
+                &format!("{namespaces50} export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let priv_after_static50 = (0..2000)
+            .map(|i| format!("static {{}} #f{i};"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let err = e
+            .register_property_script(
+                "bigpriv50",
+                "L",
+                &format!("class C50 {{ {priv_after_static50} }} export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let computed50 = (0..2000)
+            .map(|i| format!("static [k{i}]=0;"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let err = e
+            .register_property_script(
+                "bigcomp50",
+                "L",
+                &format!("class C50 {{ {computed50} }} export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let class_exprs50 = (0..2000)
+            .map(|i| format!("class E{i} {{}}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let err = e
+            .register_property_script(
+                "bigclsexpr50",
+                "L",
+                &format!("let a50=[{class_exprs50}]; export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let decl_names50 = joined50(2000, &|i| format!("a{i}"));
+        let err = e
+            .register_property_script(
+                "modhtml50",
+                "L",
+                &format!("let<!--\n{decl_names50}; export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(!err.to_string().contains("RangeError"), "{err}");
+        // Small exports (list, as-renames, namespace re-export) and a
+        // small computed/private class register cleanly.
+        e.register_property_script(
+            "okexp50",
+            "L",
+            "const a50 = 1, b50 = 2;\n\
+             export { a50, b50 as bee50 };\n\
+             export * as nsMath50 from 'WEMath';\n\
+             class C50 { #x50 = 3; static { this.y50 = 1; } #y50 = 4; [ 'z50' ] = 5; m() { return this.#y50 + this.z50; } }\n\
+             export function update(v){ return v + a50 + b50 + new C50().m(); }",
+            "0",
+        )
+        .unwrap();
+        assert_eq!(step(&e)["okexp50"], "12");
     }
 
     #[test]

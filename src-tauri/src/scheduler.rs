@@ -534,6 +534,47 @@ impl RotationScheduler {
             .unwrap_or_default()
     }
 
+    /// Seqs a fresh emission for `monitor_id` supersedes: every detached
+    /// plan of the monitor, plus the latest stamped seq when no rollback
+    /// base stands and that seq is not already captured detached. The
+    /// latest-seq arm covers a completed-exhausted advance: exhaustion
+    /// removes the rollback base and the failure count, and its deferred
+    /// entry stays queued retagged to the exhausted plan's seq — a tag no
+    /// later success releases once this emission's stamp lands. That arm
+    /// must also fire when an older detached plan is still tracked (the
+    /// detached list being non-empty does not mean the latest seq is
+    /// among them), but only for the exhausted shape — no failure count
+    /// standing and a deferred entry actually retagged to the latest seq
+    /// — so a still-pending retry's seq is not captured here (its own
+    /// retry capture owns it). Takes the maps themselves for the same
+    /// disjoint-field-borrow reason as [`Self::detached_seqs_in`].
+    fn superseded_seqs_in(
+        detached: &HashMap<String, Vec<(u64, Option<usize>)>>,
+        position_prev: &HashMap<String, (String, usize)>,
+        latest_seq: &HashMap<String, u64>,
+        deferred_tags: &HashMap<(String, String, usize), u64>,
+        failures: &HashMap<String, u8>,
+        monitor_id: &str,
+    ) -> Vec<u64> {
+        let mut seqs = Self::detached_seqs_in(detached, monitor_id);
+        if position_prev.contains_key(monitor_id) {
+            return seqs;
+        }
+        let detached_empty = seqs.is_empty();
+        if let Some(&latest) = latest_seq.get(monitor_id) {
+            if seqs.contains(&latest) {
+                return seqs;
+            }
+            let retagged = deferred_tags
+                .iter()
+                .any(|(change, tag)| change.0 == monitor_id && *tag == latest);
+            if detached_empty || (!failures.contains_key(monitor_id) && retagged) {
+                seqs.push(latest);
+            }
+        }
+        seqs
+    }
+
     /// A planned rotation failed or timed out: plan the same rotation again after
     /// [`RETRY_DELAY`] (at most [`MAX_RETRIES`] times in a row).
     pub fn note_failed(&mut self, plan: PlannedRotation, now: Instant) {
@@ -1855,13 +1896,14 @@ impl RotationScheduler {
                 // not the prior one), so it would strand behind the deferred
                 // mark. Capture it like the timer branch and discard it
                 // slot-scoped against the slot actually emitted.
-                let mut superseded_seqs =
-                    Self::detached_seqs_in(&self.detached_in_flight, &m.monitor_id);
-                if superseded_seqs.is_empty() && !self.position_prev.contains_key(&m.monitor_id) {
-                    if let Some(seq) = self.latest_seq.get(&m.monitor_id) {
-                        superseded_seqs.push(*seq);
-                    }
-                }
+                let superseded_seqs = Self::superseded_seqs_in(
+                    &self.detached_in_flight,
+                    &self.position_prev,
+                    &self.latest_seq,
+                    &self.deferred_tags,
+                    &self.failures,
+                    &m.monitor_id,
+                );
                 for seq in &superseded_seqs {
                     self.discard_superseded_deferred_on_fresh_emission(
                         &m.monitor_id,
@@ -1899,15 +1941,14 @@ impl RotationScheduler {
                 // plan's stamp kills — the next timer's latest-capture would
                 // see the forced seq instead. Capture it like the timer
                 // branch and discard it slot-scoped at emission below.
-                let mut superseded_detached_seqs =
-                    Self::detached_seqs_in(&self.detached_in_flight, &m.monitor_id);
-                if superseded_detached_seqs.is_empty()
-                    && !self.position_prev.contains_key(&m.monitor_id)
-                {
-                    if let Some(seq) = self.latest_seq.get(&m.monitor_id) {
-                        superseded_detached_seqs.push(*seq);
-                    }
-                }
+                let superseded_detached_seqs = Self::superseded_seqs_in(
+                    &self.detached_in_flight,
+                    &self.position_prev,
+                    &self.latest_seq,
+                    &self.deferred_tags,
+                    &self.failures,
+                    &m.monitor_id,
+                );
                 // User-requested "next": advance now, even while paused or set to "Never".
                 // Repeated presses within one tick each count: advance that many steps and
                 // show the final item (the Photo API branch draws once per request).
@@ -2020,17 +2061,20 @@ impl RotationScheduler {
             // deferred entry tagged with its seq; this fresh timer/wake
             // plan's stamp kills that seq, so the entry could never be
             // released by the new plan's success and would strand behind
-            // the deferred mark. Capture the superseded seq now (the
-            // detached track first, else the latest stamped seq while no
-            // rollback base stands) and discard its entry slot-scoped at
-            // emission below.
-            let mut superseded_seqs =
-                Self::detached_seqs_in(&self.detached_in_flight, &m.monitor_id);
-            if superseded_seqs.is_empty() && !self.position_prev.contains_key(&m.monitor_id) {
-                if let Some(seq) = self.latest_seq.get(&m.monitor_id) {
-                    superseded_seqs.push(*seq);
-                }
-            }
+            // the deferred mark. Capture the superseded seqs now (the
+            // detached track, plus the latest stamped seq while no
+            // rollback base stands — including a completed-exhausted
+            // latest seq whose retagged entry sits behind a still-tracked
+            // older detached plan) and discard their entries slot-scoped
+            // at emission below.
+            let superseded_seqs = Self::superseded_seqs_in(
+                &self.detached_in_flight,
+                &self.position_prev,
+                &self.latest_seq,
+                &self.deferred_tags,
+                &self.failures,
+                &m.monitor_id,
+            );
             // Decide the action before consuming the wake/timer.
             // `rotation_action` returns `None` for an unchanged sole
             // Workshop item, which is only correct when that item was
@@ -7751,6 +7795,62 @@ mod tests {
         assert_eq!(
             s.position_changes,
             vec![("A".to_string(), "p1".to_string(), 2)]
+        );
+    }
+
+    #[test]
+    fn timer_advance_discards_exhausted_latest_behind_a_detached_prior() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(
+            PlaylistMode::Mixed,
+            vec![ws("a"), ws("b"), ws("c"), ws("d")],
+        );
+        let ticks = [playlist_tick("A", &p)];
+        let mut s = RotationScheduler::new(0);
+        s.restore_positions(HashMap::from([("A".to_string(), ("p1".to_string(), 0))]));
+        let launch = s.plan(t0, &ticks, 0, false); // advance 0 -> 1, detached below
+        assert!(s.take_persistable_position_changes(&launch).is_empty());
+        assert!(!note_outcome(
+            &mut s,
+            launch[0].clone(),
+            PLAN_STILL_RUNNING,
+            t0,
+            true
+        ));
+        // The next timer advance supersedes the detached launch advance;
+        // its entry is discarded at emission and the detached plan stays
+        // tracked (its real outcome has not been drained).
+        let second = s.plan(secs(t0, 60), &ticks, 0, false); // advance 1 -> 2
+        assert_eq!(second.len(), 1);
+        assert!(s.detached_in_flight.contains_key("A"));
+        assert!(s.take_persistable_position_changes(&second).is_empty());
+        assert_eq!(
+            s.deferred_tags.get(&("A".to_string(), "p1".to_string(), 2)),
+            Some(&second[0].seq)
+        );
+        // Exhaust the second advance with no rollback base standing: its
+        // deferred entry stays queued tagged with the exhausted (latest)
+        // seq, behind the still-tracked older detached plan.
+        s.position_prev.remove("A");
+        for _ in 0..=MAX_RETRIES {
+            s.note_failed(second[0].clone(), t0);
+        }
+        assert!(s.retries.is_empty());
+        assert!(s.detached_in_flight.contains_key("A"));
+        assert_eq!(s.latest_seq.get("A"), Some(&second[0].seq));
+        // The next timer advance must capture the exhausted latest seq
+        // too — not only the detached prior — and discard its entry.
+        let plans = s.plan(secs(t0, 120), &ticks, 0, false); // advance 2 -> 3
+        assert_eq!(plans.len(), 1);
+        assert!(
+            !s.deferred_tags
+                .contains_key(&("A".to_string(), "p1".to_string(), 2)),
+            "exhausted latest's retagged entry must be discarded at timer emission"
+        );
+        assert_eq!(
+            s.position_changes,
+            vec![("A".to_string(), "p1".to_string(), 3)]
         );
     }
 

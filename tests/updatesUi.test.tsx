@@ -429,6 +429,34 @@ describe('SettingsView updates (round-37 #14)', () => {
     await vi.waitFor(() => expect(document.activeElement).toBe(installBtn()));
   });
 
+  it('round-50 #96: AWAY-MID-INSTALL focus — focus moved outside the update buttons DURING the install flight is NOT stolen back at settle (install twin of the check away leg); progress/busy still clear', async () => {
+    availableMock.mockReturnValue(FAKE_UPDATE);
+    let releaseInstall!: () => void;
+    const installGate = new Promise<void>((resolve) => { releaseInstall = resolve; });
+    installMock.mockImplementation(() => installGate);
+    await renderSettings();
+    const installBtn = () => screen.getByRole('button', { name: /Install 9\.9\.9/ }) as HTMLButtonElement;
+    await act(async () => { installBtn().focus(); });
+    expect(document.activeElement).toBe(installBtn());
+    await act(async () => { fireEvent.click(installBtn()); });
+    expect(installBtn().disabled).toBe(true); // installing gate drops focus
+    const away = document.createElement('button');
+    away.textContent = 'Away96';
+    document.body.appendChild(away);
+    try {
+      await act(async () => { away.focus(); });
+      expect(document.activeElement).toBe(away);
+      await act(async () => { releaseInstall(); });
+      await vi.waitFor(() => expect(getSettingsBusyState().installing).toBe(false));
+      await vi.waitFor(() => expect(getSettingsBusyState().progress).toBeNull());
+      await act(async () => {});
+      expect(document.activeElement).toBe(away); // settle did not steal focus back to Install
+      expect(installBtn().disabled).toBe(false);
+    } finally {
+      away.remove();
+    }
+  });
+
   it('round-43 #95: version subtitle wiring — the Settings heading subtitle renders the appVersion() value', async () => {
     appVersionMock.mockResolvedValue('2.3.4');
     await renderSettings();

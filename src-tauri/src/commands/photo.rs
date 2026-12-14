@@ -126,6 +126,24 @@ fn remove_cached_photo_files_retry(path: &Path) -> bool {
     }
 }
 
+/// Whether ANY of a cached photo's files (final, preview, preview
+/// fingerprint, kept replacements) still occupies disk — the
+/// side-effect-free counterpart of `remove_cached_photo_files`
+/// returning `false`. Presence is `symlink_metadata`-based so a
+/// dangling final/link still counts. Restore paths that re-mark
+/// `file_present` after a failed eviction must consult this, not the
+/// final's `exists()` alone: a surviving preview/kept sibling is
+/// real bytes the restored row keeps accounted for.
+fn cached_photo_any_file_present(path: &Path) -> bool {
+    let present = |candidate: &Path| std::fs::symlink_metadata(candidate).is_ok();
+    present(path)
+        || present(&truongpaper_core::photo_preview_path(path))
+        || present(&truongpaper_core::photo_preview_fingerprint_path(path))
+        || truongpaper_core::photo_kept_sibling_paths(path)
+            .iter()
+            .any(|sibling| present(sibling))
+}
+
 /// Canonicalizes the longest existing ancestor of `path` and appends
 /// the remaining tail with `.`/`..` resolved *physically* against that
 /// canonical prefix (a `..` after a symlink component pops the link
@@ -2033,8 +2051,19 @@ async fn rotate_photo_targets(
                 continue;
             }
         }
+        // Refresh the carrier's portrait flag at group entry (like the
+        // filter/limit reload above): earlier groups' awaits can span a
+        // monitor rotation/resize, and the entry-time snapshot would
+        // otherwise drive this group's required orientation AND its
+        // refill downloads with the stale flag. (The pick-time refresh
+        // below still re-reads after the refill await.)
+        let group_is_portrait = live_monitor_orientations(app)
+            .iter()
+            .find(|(live_id, _)| live_id == mid)
+            .map(|(_, portrait)| *portrait)
+            .unwrap_or(*is_portrait);
         base_filter.required_orientation =
-            skip_mismatched.then(|| display_orientation(*is_portrait).as_str().into());
+            skip_mismatched.then(|| display_orientation(group_is_portrait).as_str().into());
 
         // Keep the API queue first for manual Next and occasionally mix in a favorite
         // for automatic rotation. A low queue still triggers a background refill.
@@ -2045,7 +2074,7 @@ async fn rotate_photo_targets(
             app,
             state,
             mid.as_str(),
-            *is_portrait,
+            group_is_portrait,
             &base_filter,
             max_cache_bytes,
             &displayed_ids,
@@ -3187,19 +3216,112 @@ fn retry_empty_displays_with_budget(
 }
 
 /// The saved-album row a re-add preserves authoritative fields from (and the
-/// post-upsert re-read returns): the exact canonical row when one exists —
-/// it is the merge survivor the upsert keeps (legacy spellings are renamed
-/// onto it only when no canonical row exists, and deleted otherwise) — else
-/// the first (oldest) canonical-equivalent legacy row, which is the one the
-/// merge renames onto the canonical slug. Picking the first equivalent row
-/// unconditionally let an older legacy duplicate's fields overwrite the
-/// canonical row's on a catalog miss, even though the merge then deleted
-/// the legacy row and kept the canonical one.
-fn preservation_album_row<'a>(rows: &'a [SavedAlbumRow], slug: &str) -> Option<&'a SavedAlbumRow> {
-    rows.iter().find(|row| row.album_slug == slug).or_else(|| {
-        rows.iter()
-            .find(|row| parse_album_slug(&row.album_slug).as_deref() == Some(slug))
-    })
+/// post-upsert re-read returns): a first-valid-per-field MERGE of the exact
+/// canonical row (the merge survivor the upsert keeps — legacy spellings are
+/// renamed onto it only when no canonical row exists, and deleted otherwise)
+/// with every canonical-equivalent legacy row behind it. Picking the first
+/// equivalent row unconditionally let an older legacy duplicate's fields
+/// overwrite the canonical row's on a catalog miss, even though the merge
+/// then deleted the legacy row and kept the canonical one; picking only the
+/// canonical row symmetrically lost fields it left blank but a legacy twin
+/// carried — hence the per-field merge below.
+fn preservation_album_row(rows: &[SavedAlbumRow], slug: &str) -> Option<SavedAlbumRow> {
+    // Candidate rows in merge order: the exact canonical row first
+    // (the merge survivor), then canonical-equivalent legacy rows in
+    // listed (oldest-first) order.
+    let mut ordered: Vec<&SavedAlbumRow> = rows
+        .iter()
+        .filter(|row| {
+            row.album_slug == slug || parse_album_slug(&row.album_slug).as_deref() == Some(slug)
+        })
+        .collect();
+    if ordered.is_empty() {
+        return None;
+    }
+    ordered.sort_by_key(|row| usize::from(row.album_slug != slug));
+    let mut merged = ordered[0].clone();
+    merged.album_slug = slug.to_string();
+    // First-valid-per-field merge across canonical + legacy rows: a
+    // blank/zero field on the canonical row falls through to the
+    // first legacy row carrying a valid value, instead of losing the
+    // field entirely to the survivor pick.
+    let valid_text = |value: &Option<String>| {
+        value
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_string)
+    };
+    if merged.title.trim().is_empty() {
+        for row in &ordered {
+            if !row.title.trim().is_empty() {
+                merged.title = row.title.clone();
+                break;
+            }
+        }
+    }
+    if valid_text(&merged.description).is_none() {
+        for row in &ordered {
+            if let Some(text) = valid_text(&row.description) {
+                merged.description = Some(text);
+                break;
+            }
+        }
+    }
+    if valid_text(&merged.category).is_none() {
+        for row in &ordered {
+            if let Some(text) = valid_text(&row.category) {
+                merged.category = Some(text);
+                break;
+            }
+        }
+    }
+    if merged.album_url.trim().is_empty() {
+        for row in &ordered {
+            if !row.album_url.trim().is_empty() {
+                merged.album_url = row.album_url.clone();
+                break;
+            }
+        }
+    }
+    let valid_cover = |value: &Option<String>| {
+        value
+            .as_deref()
+            .filter(|url| truongpaper_photo_api::is_allowed_image_url(url))
+            .map(str::to_string)
+    };
+    if valid_cover(&merged.cover_thumbnail_url).is_none() {
+        for row in &ordered {
+            if let Some(url) = valid_cover(&row.cover_thumbnail_url) {
+                merged.cover_thumbnail_url = Some(url);
+                break;
+            }
+        }
+    }
+    // The blurhash belongs to its cover: only inherit it from a row
+    // carrying the merged cover (or, when no row carries a valid
+    // cover, the first valid blurhash overall — the catalog-cover
+    // caller path uses it only as a preserved-stored fallback).
+    let merged_blurhash = {
+        let from_cover_row = ordered.iter().find_map(|row| {
+            if merged.cover_thumbnail_url.is_some()
+                && row.cover_thumbnail_url != merged.cover_thumbnail_url
+            {
+                return None;
+            }
+            valid_text(&row.cover_blurhash)
+        });
+        from_cover_row
+    };
+    merged.cover_blurhash = merged_blurhash;
+    if !merged.image_count.is_some_and(|count| count > 0) {
+        for row in &ordered {
+            if row.image_count.is_some_and(|count| count > 0) {
+                merged.image_count = row.image_count;
+                break;
+            }
+        }
+    }
+    Some(merged)
 }
 
 /// 5. `photo_add_album`
@@ -4389,7 +4511,11 @@ pub async fn photo_set_cache_limit(
                 )
                 .ok();
             if let Some(rel) = still_there {
-                if state.app_data_dir.join(&rel).exists() {
+                // The final's `exists()` alone misses a surviving
+                // preview/kept sibling (final removed, sibling locked):
+                // restore `file_present` when ANY sibling survives, so
+                // the bytes stay accounted for and retryable.
+                if cached_photo_any_file_present(&state.app_data_dir.join(&rel)) {
                     match conn.execute(
                         "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
                         rusqlite::params![id],
@@ -4708,6 +4834,102 @@ mod tests {
         let picked = preservation_album_row(&rows, "cape-horn").unwrap();
         assert_eq!(picked.title, "older legacy");
         assert!(preservation_album_row(&rows, "nope").is_none());
+    }
+
+    #[test]
+    fn preservation_row_merges_first_valid_per_field_across_spellings() {
+        fn full_row(
+            slug: &str,
+            title: &str,
+            description: Option<&str>,
+            category: Option<&str>,
+            album_url: &str,
+            cover: Option<&str>,
+            blurhash: Option<&str>,
+            image_count: Option<u32>,
+            added_at: i64,
+        ) -> SavedAlbumRow {
+            SavedAlbumRow {
+                album_slug: slug.to_string(),
+                title: title.to_string(),
+                description: description.map(str::to_string),
+                category: category.map(str::to_string),
+                album_url: album_url.to_string(),
+                cover_thumbnail_url: cover.map(str::to_string),
+                cover_blurhash: blurhash.map(str::to_string),
+                image_count,
+                is_enabled: true,
+                added_at,
+            }
+        }
+        let cover = "https://photos-api.iantruongphotography.com/cover.jpg";
+        let rows = vec![
+            // Canonical survivor: title/description blank, count zero,
+            // cover present with its own blurhash.
+            full_row(
+                "cape-horn",
+                "  ",
+                None,
+                None,
+                "",
+                Some(cover),
+                Some("hash-a"),
+                Some(0),
+                5,
+            ),
+            // Legacy twin: valid title/description/count, but a
+            // different cover+blurhash that must not pair-split.
+            full_row(
+                "Cape-Horn",
+                "Legacy Title",
+                Some("legacy desc"),
+                Some("nature"),
+                "https://photos-api.iantruongphotography.com/album",
+                Some("https://photos-api.iantruongphotography.com/other.jpg"),
+                Some("hash-b"),
+                Some(42),
+                1,
+            ),
+        ];
+        let merged = preservation_album_row(&rows, "cape-horn").unwrap();
+        assert_eq!(merged.album_slug, "cape-horn");
+        assert_eq!(merged.title, "Legacy Title");
+        assert_eq!(merged.description.as_deref(), Some("legacy desc"));
+        assert_eq!(merged.category.as_deref(), Some("nature"));
+        assert_eq!(
+            merged.album_url,
+            "https://photos-api.iantruongphotography.com/album"
+        );
+        assert_eq!(merged.image_count, Some(42));
+        // Cover stays the canonical row's, with ITS blurhash.
+        assert_eq!(merged.cover_thumbnail_url.as_deref(), Some(cover));
+        assert_eq!(merged.cover_blurhash.as_deref(), Some("hash-a"));
+        // added_at is the canonical survivor's.
+        assert_eq!(merged.added_at, 5);
+        // No canonical row: the oldest legacy row leads the merge and
+        // a blank cover there inherits the next twin's cover+blurhash
+        // together.
+        let rows = vec![
+            full_row("CAPE-HORN", "Oldest", None, None, "", None, None, None, 1),
+            full_row(
+                "Cape-Horn",
+                "Newer",
+                Some("newer desc"),
+                None,
+                "",
+                Some(cover),
+                Some("hash-c"),
+                Some(7),
+                2,
+            ),
+        ];
+        let merged = preservation_album_row(&rows, "cape-horn").unwrap();
+        assert_eq!(merged.title, "Oldest");
+        assert_eq!(merged.description.as_deref(), Some("newer desc"));
+        assert_eq!(merged.cover_thumbnail_url.as_deref(), Some(cover));
+        assert_eq!(merged.cover_blurhash.as_deref(), Some("hash-c"));
+        assert_eq!(merged.image_count, Some(7));
+        assert_eq!(merged.added_at, 1);
     }
 
     #[test]

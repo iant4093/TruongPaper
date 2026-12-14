@@ -295,15 +295,6 @@ pub fn tray_reopenable() -> bool {
     TRAY_REOPENABLE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// App handle stashed by the setup closure in [`run`] so a later
-/// `Builder::build` failure can route through [`startup_fail_with_handle`]'s
-/// dialog path (build's `Err` carries no `App` to take a handle from). Note
-/// Tauri 2.12 runs the setup hook inside `App::run`, after `build` succeeds,
-/// so a build failure that happens before setup (plugin/config init) leaves
-/// this empty — no handle and no running event loop exist to present a
-/// dialog through, and that path falls back to log + `exit(1)`.
-static STARTUP_APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
-
 /// A critical startup failure has been handed to the dialog thread, which
 /// owns the process exit (`exit(1)` after the dialog is dismissed/grace
 /// expires). Set synchronously in [`startup_fail_with_handle`] before the
@@ -349,7 +340,7 @@ enum StartupFailKind {
     Storage,
     /// Building the HTTP client (TLS backend init).
     ClientInit,
-    /// Anything else (e.g. building the Tauri application).
+    /// Anything else.
     Other,
 }
 
@@ -372,10 +363,10 @@ fn startup_fail(app: &tauri::App, what: &str, kind: StartupFailKind, err: impl s
     startup_fail_with_handle(app.handle().clone(), what, kind, err);
 }
 
-/// [`startup_fail`] from an [`tauri::AppHandle`] directly: the `Builder::build`
-/// failure path in [`run`] has no `App` (build returned `Err`), so it routes
-/// through this same dialog path with the handle stashed during setup (see
-/// [`STARTUP_APP_HANDLE`]) before exiting.
+/// [`startup_fail`] from an [`tauri::AppHandle`] directly (the setup-hook
+/// failure path in `setup_app`, which runs inside the event loop after a
+/// successful build; a build failure itself has no app or loop to present
+/// through and only logs + exits in [`run`]).
 fn startup_fail_with_handle(
     handle: tauri::AppHandle,
     what: &str,
@@ -1008,12 +999,7 @@ pub fn run() {
                 });
             },
         )
-        .setup(|app| {
-            // Stash the handle for the `Builder::build` failure path below
-            // (see `STARTUP_APP_HANDLE`).
-            let _ = STARTUP_APP_HANDLE.set(app.handle().clone());
-            setup_app(app)
-        })
+        .setup(|app| setup_app(app))
         .invoke_handler(tauri::generate_handler![
             // --- Photo API & Cache ---
             commands::photo::photo_get_status,
@@ -1082,28 +1068,15 @@ pub fn run() {
         ])
         .build(context)
         .unwrap_or_else(|err| {
-            // Route through the startup-fail dialog path (which logs,
-            // shows the error in a GUI build where `eprintln` is
-            // invisible, and exits from its dialog thread after the
-            // presented-signal grace/cap) when a handle was stashed
-            // during setup. `build` returning `Err` carries no `App`, and
-            // Tauri 2.12 build failures happen before setup/event loop,
-            // so with no stashed handle no dialog can be presented —
-            // log, print for console builds, and exit(1) directly.
-            if let Some(handle) = STARTUP_APP_HANDLE.get().cloned() {
-                startup_fail_with_handle(
-                    handle,
-                    "build its application",
-                    StartupFailKind::Other,
-                    err,
-                );
-                // The dialog thread owns the exit (grace/cap above);
-                // park this thread until it exits the process rather
-                // than returning from `run` half-initialized.
-                loop {
-                    std::thread::sleep(std::time::Duration::from_secs(60));
-                }
-            }
+            // No dialog is possible here: `build` returning `Err` carries
+            // no `App`, and Tauri 2.12 runs the setup hook inside
+            // `App::run` only after `build` succeeds — so a build failure
+            // (plugin/config init) happens before setup and before any
+            // event loop exists to present a dialog through, and no app
+            // handle has ever been stashed. (Setup-hook failures after a
+            // successful build take the startup-fail dialog path in
+            // `setup_app` instead.) Log, print for console builds, and
+            // exit(1) directly.
             tracing::error!("error while building TruongPaper Tauri application: {err}");
             {
                 // Ignored-result `writeln!`, not `eprintln!` (see
@@ -1206,36 +1179,6 @@ mod tests {
         );
         super::clear_startup_hotkey_failures();
         assert!(!super::has_startup_hotkey_failures());
-    }
-
-    #[test]
-    fn startup_build_failure_routes_through_the_dialog_path() {
-        // The build-failure branch must go through the startup-fail dialog
-        // path (not eprintln-and-exit alone), and the presented signal must
-        // be the dialog callback only — no queued main-loop marker sender
-        // and no first-signal-wins grace guard (both read from source: the
-        // dialog thread itself only runs inside a GUI process).
-        // Prod-only source (before the test module, like the sibling
-        // marker-split pin below) and needles assembled via `concat!`, so
-        // this test's own literals cannot satisfy (positive pin) or trip
-        // (negative pins) the checks.
-        let src = include_str!("lib.rs");
-        let prod = src.split("#[cfg(test)]").next().unwrap();
-        let build_label = concat!("\"build its ", "application\"");
-        assert!(
-            prod.contains(build_label),
-            "build failure must route through the startup-fail dialog path"
-        );
-        let marker_sender = concat!("marker", "_tx");
-        let first_signal_guard = concat!("if grace_deadline.is_none()", " {");
-        assert!(
-            !prod.contains(marker_sender),
-            "no queued presentation marker: grace starts at the dialog callback"
-        );
-        assert!(
-            !prod.contains(first_signal_guard),
-            "the presented signal sets the grace deadline unconditionally"
-        );
     }
 
     #[test]
@@ -1435,16 +1378,68 @@ mod tests {
         serde_json::from_str(text).unwrap()
     }
 
+    /// Sentinel for a permission entry in a shape this parser does not
+    /// understand (neither a string nor an object with a string
+    /// `identifier`). It starts with `allow-` so it survives the filter
+    /// below and fails the exact/subset comparisons in the capability
+    /// tests — fail closed: an unrecognized entry shape (e.g. a future
+    /// capability entry form in the tray file) must never parse as
+    /// "not granted".
+    const UNEXPECTED_PERMISSION_SHAPE: &str = "allow-\u{0}unexpected-permission-shape";
+
     /// `allow-<command>` permissions granted by a capability file.
+    /// Entries may be plain strings (`"allow-<command>"`) or object-form
+    /// (`{"identifier": "allow-<command>", ...}`); both name the granted
+    /// permission by their string/`identifier`. Any other shape yields
+    /// [`UNEXPECTED_PERMISSION_SHAPE`] (see its doc).
     fn granted_commands(text: &str) -> BTreeSet<String> {
         capability(text)["permissions"]
             .as_array()
             .unwrap()
             .iter()
-            .filter_map(|p| p.as_str())
+            .map(|p| match p {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Object(obj) => obj
+                    .get("identifier")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(UNEXPECTED_PERMISSION_SHAPE)
+                    .to_string(),
+                _ => UNEXPECTED_PERMISSION_SHAPE.to_string(),
+            })
             .filter(|p| p.starts_with("allow-"))
-            .map(str::to_string)
             .collect()
+    }
+
+    #[test]
+    fn granted_commands_reads_object_form_and_fails_closed_on_unknown_shapes() {
+        let text = r#"{"permissions": [
+            "allow-foo",
+            {"identifier": "allow-bar", "allow": [{"path": "/tmp"}]},
+            {"identifier": "core:window:allow-close"},
+            "core:event:allow-listen",
+            42,
+            {"allow": []},
+            ["allow-nested"]
+        ]}"#;
+        let granted = granted_commands(text);
+        // String and object forms both count; `core:` grants are filtered
+        // out by the `allow-` prefix exactly as before.
+        assert!(granted.contains("allow-foo"), "{granted:?}");
+        assert!(granted.contains("allow-bar"), "{granted:?}");
+        assert!(!granted.iter().any(|p| p.contains("core:")), "{granted:?}");
+        // Unexpected shapes fail closed with the sentinel, which no
+        // expected/subset set can contain.
+        assert!(
+            granted.contains(UNEXPECTED_PERMISSION_SHAPE),
+            "unknown shapes must produce the fail-closed sentinel: {granted:?}"
+        );
+        assert!(
+            !granted.is_subset(&BTreeSet::from([
+                "allow-foo".to_string(),
+                "allow-bar".to_string()
+            ])),
+            "the sentinel must break subset tests"
+        );
     }
 
     /// Command names in the `APP_COMMANDS` app ACL manifest of `build.rs`.

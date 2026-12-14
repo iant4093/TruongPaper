@@ -104,6 +104,57 @@ const snapshotWallpapers = (list: unknown): Array<{ wallpaperId: unknown; type: 
   return out;
 };
 
+/** Guarded monitors snapshot: each entry's fields are read ONCE into a
+ *  plain MonitorInfo copy (the `activeSource` object reference is kept —
+ *  its readers are already guarded, e.g. `guardedActiveSource`). Null/
+ *  foreign entries, entries whose field reads throw, and entries without
+ *  a usable string monitorId (they cannot key, select, or be found) are
+ *  skipped per entry; a throwing iterator keeps the collected prefix; a
+ *  non-array list snapshots as empty. Every render derivation (find,
+ *  lengths, maps, isPrimary badges) reads these snapshots, so a hostile
+ *  entry can neither throw render nor change between the count and the
+ *  row that count describes. */
+export const snapshotMonitors = (list: unknown): MonitorInfo[] => {
+  const out: MonitorInfo[] = [];
+  try {
+    if (!Array.isArray(list)) return out;
+    for (const m of list) {
+      try {
+        if (!m || typeof m !== 'object' || Array.isArray(m)) continue;
+        const entry = m as Record<string, unknown>;
+        const readField = (field: string): unknown => entry[field];
+        const monitorId: unknown = readField('monitorId');
+        if (typeof monitorId !== 'string' || !monitorId) continue;
+        out.push({
+          monitorId,
+          name: readField('name'),
+          width: readField('width'),
+          height: readField('height'),
+          scaleFactor: readField('scaleFactor'),
+          refreshRateHz: readField('refreshRateHz'),
+          isPrimary: readField('isPrimary'),
+          isPortrait: readField('isPortrait'),
+          userPaused: readField('userPaused'),
+          policyState: readField('policyState'),
+          activeSource: readField('activeSource'),
+          activeWallpaperId: readField('activeWallpaperId'),
+          volume: readField('volume'),
+          spanSourceId: readField('spanSourceId'),
+        } as MonitorInfo);
+      } catch { /* skip this entry */ }
+    }
+  } catch { /* throwing iteration: keep the collected prefix */ }
+  return out;
+};
+
+/** One guarded string-id read off a monitor/slot-shaped entry. */
+const safeStringIdOf = (entry: unknown, field: string): string | undefined => {
+  try {
+    const value: unknown = (entry as Record<string, unknown> | null | undefined)?.[field];
+    return typeof value === 'string' && value ? value : undefined;
+  } catch { return undefined; }
+};
+
 /** Guarded active-source snapshot for a monitor entry: reads `activeSource`
  *  and its `kind` (plus the workshop/playlist identity) ONCE, whole-body
  *  guarded. A null/foreign monitor, a non-object/array source, a
@@ -264,7 +315,15 @@ export function isSpanEligibleMonitor(
   if (!source) return false;
   if (guardedActiveSource(source)?.kind === 'photo_api') return true;
   const { wallpaper: item, photo: itemPhoto } = currentWallpaperForMonitor(source, wallpapers, photoStatus);
-  if (item) return canonicalMonitorWallpaperType(item.type) === 'scene' || canonicalMonitorWallpaperType(item.type) === 'photo';
+  // Single guarded type read: one read judged against both spellings (a
+  // changing getter must not read 'scene' for the first check and a
+  // different type for the second; a throwing read is its own verdict).
+  if (item) {
+    let itemType: unknown;
+    try { itemType = (item as { type?: unknown }).type; } catch { return false; }
+    const canonical = canonicalMonitorWallpaperType(itemType);
+    return canonical === 'scene' || canonical === 'photo';
+  }
   if (itemPhoto) return true;
   // A scene stretches and a photo stretches (backend Photo|Scene); a playlist photo-draw (no workshop item) is a photo —
   // including one whose photoStatus entry is keyed by the routed target.
@@ -352,15 +411,35 @@ export function spanSourceMonitor(
   photoStatus?: PhotoStatus | null,
   spanMode?: boolean,
 ): MonitorInfo | null {
-  if (!Array.isArray(monitors) || monitors.length === 0) return null;
-  // Entry guard: null/foreign rows are dropped up front so no evidence
+  // Entry guard: null/foreign rows are dropped up front (per-entry
+  // guarded walk — a hostile list/entry reads as no rows) so no evidence
   // path below (backend stamp, geometry, primary, grouping) dereferences
   // them.
-  const list = monitors.filter((m) => !!m && typeof m === 'object' && !Array.isArray(m));
+  const list = ((): MonitorInfo[] => {
+    try {
+      if (!Array.isArray(monitors)) return [];
+      const out: MonitorInfo[] = [];
+      for (const m of monitors) {
+        try { if (!!m && typeof m === 'object' && !Array.isArray(m)) out.push(m); } catch { /* skip this entry */ }
+      }
+      return out;
+    } catch { return []; }
+  })();
   if (list.length === 0) return null;
   // Backend evidence first: monitors_list stamps the routed span source id
   // on every spanned display while spanning.
-  const backendSpanId = list.find((m) => { try { return !!m.spanSourceId; } catch { return false; } })?.spanSourceId;
+  // Single-read capture INSIDE the find callback: the found entry's
+  // spanSourceId is captured from the very read that matched, never
+  // re-read afterward (a changing/throwing getter could otherwise pair
+  // the match with a different — or throwing — second read).
+  let backendSpanId: unknown;
+  list.find((m) => {
+    try {
+      const stamp: unknown = m.spanSourceId;
+      if (stamp) { backendSpanId = stamp; return true; }
+    } catch { /* skip this entry */ }
+    return false;
+  });
   if (backendSpanId) {
     const byId = list.find((m) => { try { return m.monitorId === backendSpanId; } catch { return false; } });
     if (byId) return byId;
@@ -443,7 +522,12 @@ const DIAGRAM_HEIGHT = 170;
 
 /** Per-display volume: updates the store on every tick, debounces the backend write. */
 const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) => void; onSuccess?: () => void }> = ({ monitor, onError, onSuccess }) => {
-  const { monitorId } = monitor;
+  const monitorId = ((): string => {
+    try {
+      const raw: unknown = (monitor as { monitorId?: unknown } | null | undefined)?.monitorId;
+      return typeof raw === 'string' ? raw : '';
+    } catch { return ''; }
+  })();
   const key = `monitor-volume:${monitorId}`;
   // Settlements are tagged to this monitor + tick: a stale tick (or a settlement
   // landing after the user switched displays) must not speak for the current one.
@@ -459,8 +543,20 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
       for (const id of spanWriteIdsRef.current) wallpaperWrites.flush(`monitor-volume:${id}`);
     };
   }, [key]);
-  const value = monitor.volume ?? 1;
+  // Sanitized volume: one guarded read, finite numbers clamp to 0..1,
+  // anything else (NaN/Infinity/string/object/throwing getter) reads as
+  // the omitted-volume default 1 — the slider value and the percent label
+  // can never render NaN%/an out-of-range value.
+  const value = ((): number => {
+    try {
+      const raw: unknown = (monitor as { volume?: unknown } | null | undefined)?.volume;
+      return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 1;
+    } catch { return 1; }
+  })();
+  const sanitizeVolume = (v: unknown): number =>
+    typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : value;
   const change = (volume: number) => {
+    const safeVolume = sanitizeVolume(volume);
     const seq = ++changeSeq.current;
     // Spanned displays share one routed runtime (and its volume): update
     // EVERY spanned partner in the optimistic cache too, or switching to a
@@ -475,26 +571,48 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
     // volume (and a non-eligible span) never rewrites unrelated displays.
     const stateAtChange = useAppStore.getState();
     const partnerIds = new Set<string>();
-    if (stateAtChange.settings?.multiMonitorMode === 'span') {
+    // Guarded monitors snapshot for the span walk: a non-array list or
+    // null/throwing entries read as no partners instead of throwing the
+    // change (the write below still schedules the origin's own volume).
+    const monitorsAtChange = snapshotMonitors((stateAtChange as { monitors?: unknown }).monitors);
+    let spanModeAtChange = false;
+    try { spanModeAtChange = stateAtChange.settings?.multiMonitorMode === 'span'; } catch { spanModeAtChange = false; }
+    if (spanModeAtChange) {
       // Routed span source, not bare primary: the geometry-origin monitor
       // need not be the primary (see spanSourceMonitor).
-      const spanSource = spanSourceMonitor(stateAtChange.monitors, stateAtChange.wallpapers, stateAtChange.photoStatus, stateAtChange.settings?.multiMonitorMode === 'span');
-      const target = stateAtChange.monitors.find((m) => m.monitorId === monitorId) ?? monitor;
+      const spanSource = spanSourceMonitor(stateAtChange.monitors, stateAtChange.wallpapers, stateAtChange.photoStatus, true);
+      const spanSourceId = spanSource ? safeStringIdOf(spanSource, 'monitorId') : undefined;
+      const target = monitorsAtChange.find((m) => m.monitorId === monitorId) ?? monitor;
       const isSpanned = (m: MonitorInfo): boolean => {
-        if (spanSource && m.monitorId === spanSource.monitorId) return true;
-        const item = currentWallpaperForMonitor(m, stateAtChange.wallpapers, stateAtChange.photoStatus).wallpaper;
-        return !(!!item && isPinnedNativeWallpaperType(item.type));
+        try {
+          if (spanSourceId && safeStringIdOf(m, 'monitorId') === spanSourceId) return true;
+          const item = currentWallpaperForMonitor(m, stateAtChange.wallpapers, stateAtChange.photoStatus).wallpaper;
+          let itemType: unknown;
+          try { itemType = item ? (item as { type?: unknown }).type : undefined; } catch { itemType = undefined; }
+          return !(!!item && isPinnedNativeWallpaperType(itemType));
+        } catch { return false; }
       };
       if (spanSource && isSpanEligibleMonitor(spanSource, stateAtChange.monitors, stateAtChange.wallpapers, stateAtChange.photoStatus)
         && isSpanned(target)) {
-        for (const m of stateAtChange.monitors) {
+        for (const m of monitorsAtChange) {
           if (isSpanned(m)) partnerIds.add(m.monitorId);
         }
       }
     }
-    useAppStore.setState((state) => ({
-      monitors: state.monitors.map((m) => (m.monitorId === monitorId || partnerIds.has(m.monitorId) ? { ...m, volume } : m)),
-    }));
+    useAppStore.setState((state) => {
+      try {
+        const list: unknown = (state as { monitors?: unknown }).monitors;
+        if (!Array.isArray(list)) return state;
+        return {
+          monitors: list.map((m) => {
+            try {
+              const mid = safeStringIdOf(m, 'monitorId');
+              return mid !== undefined && (mid === monitorId || partnerIds.has(mid)) ? { ...(m as MonitorInfo), volume: safeVolume } : m;
+            } catch { return m; }
+          }),
+        };
+      } catch { return state; }
+    });
     // Schedule a write for EVERY spanned partner, not only the origin: the
     // reload merge preserves only monitors whose `monitor-volume:<id>` write
     // is pending, so partners without a scheduled write reverted to their
@@ -502,7 +620,7 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
     const writeIds = [monitorId, ...[...partnerIds].filter((id) => id !== monitorId)];
     spanWriteIdsRef.current = writeIds;
     void Promise.allSettled(writeIds.map((id) =>
-      wallpaperWrites.schedule(`monitor-volume:${id}`, () => invoke('monitor_set_volume', { monitorId: id, volume }))))
+      wallpaperWrites.schedule(`monitor-volume:${id}`, () => invoke('monitor_set_volume', { monitorId: id, volume: safeVolume }))))
       .then((results) => {
         if (seq !== changeSeq.current) return;
         const failed = results.find((r) => r.status === 'rejected');
@@ -932,30 +1050,61 @@ export const MonitorsView: React.FC = () => {
     } catch { unsubscribe = null; }
     return () => { try { unsubscribe?.(); } catch { /* guarded */ } };
   }, []);
-  const showsOptions = useMemo(() => [
-    ['photo_api', 'Photos'] as const,
-    ...(Array.isArray(wallpapers) ? wallpapers : [])
-      .filter((w) => { try { return !!w && typeof w === 'object' && canonicalMonitorWallpaperType((w as { type?: unknown }).type) !== 'photo'; } catch { return false; } })
-      .map((w) => {
-        // Title guard fallback: a non-string/throwing title reads as
-        // 'Wallpaper', never a non-string option label.
-        const title = wallpaperTitleOf(w);
-        let wid: unknown;
-        try { wid = (w as { wallpaperId?: unknown }).wallpaperId; } catch { wid = undefined; }
-        let isApp = false;
-        try { isApp = isApplicationWallpaperType((w as { type?: unknown }).type); } catch { isApp = false; }
-        let untrusted = false;
-        try { untrusted = typeof wid === 'string' && untrustedApps.has(wid); } catch { untrusted = false; }
-        return [`w:${typeof wid === 'string' ? wid : ''}`, isApp && untrusted ? `${title} (Application — not trusted)` : title] as const;
-      }),
-    ...(Array.isArray(playlists) ? playlists : []).map((p) => {
-      let pid: unknown; let pname: unknown;
-      try { pid = (p as { playlistId?: unknown } | null)?.playlistId; } catch { pid = undefined; }
-      try { pname = (p as { name?: unknown } | null)?.name; } catch { pname = undefined; }
-      return [`p:${typeof pid === 'string' ? pid : ''}`, `Playlist: ${typeof pname === 'string' && rustTrim(pname) ? pname : 'Playlist'}`] as const;
-    }),
-    ['none', 'No wallpaper (system wallpaper)'] as const,
-  ], [wallpapers, playlists, untrustedApps]);
+  const showsOptions = useMemo(() => {
+    // Entries without a usable string id are SKIPPED (never a bogus
+    // `w:`/`p:` key), and keys are unique: each id snapshot is read once
+    // per entry and deduped, so duplicate rows cannot mint duplicate
+    // option keys for the picker.
+    const seenWallpaper = new Set<string>();
+    const seenPlaylist = new Set<string>();
+    const wallpaperOptions: Array<readonly [string, string]> = (() => {
+      let list: unknown[] = [];
+      try { list = Array.isArray(wallpapers) ? wallpapers : []; } catch { list = []; }
+      const out: Array<readonly [string, string]> = [];
+      for (const w of list) {
+        try {
+          if (!w || typeof w !== 'object') continue;
+          let type: unknown;
+          try { type = (w as { type?: unknown }).type; } catch { continue; }
+          if (canonicalMonitorWallpaperType(type) === 'photo') continue;
+          let wid: unknown;
+          try { wid = (w as { wallpaperId?: unknown }).wallpaperId; } catch { continue; }
+          if (typeof wid !== 'string' || !wid || seenWallpaper.has(wid)) continue;
+          seenWallpaper.add(wid);
+          // Title guard fallback: a non-string/throwing title reads as
+          // 'Wallpaper', never a non-string option label.
+          const title = wallpaperTitleOf(w);
+          let untrusted = false;
+          try { untrusted = untrustedApps.has(wid); } catch { untrusted = false; }
+          const isApp = isApplicationWallpaperType(type);
+          out.push([`w:${wid}`, isApp && untrusted ? `${title} (Application — not trusted)` : title] as const);
+        } catch { /* skip this entry */ }
+      }
+      return out;
+    })();
+    const playlistOptions: Array<readonly [string, string]> = (() => {
+      let list: unknown[] = [];
+      try { list = Array.isArray(playlists) ? playlists : []; } catch { list = []; }
+      const out: Array<readonly [string, string]> = [];
+      for (const p of list) {
+        try {
+          let pid: unknown; let pname: unknown;
+          try { pid = (p as { playlistId?: unknown } | null)?.playlistId; } catch { pid = undefined; }
+          if (typeof pid !== 'string' || !pid || seenPlaylist.has(pid)) continue;
+          seenPlaylist.add(pid);
+          try { pname = (p as { name?: unknown } | null)?.name; } catch { pname = undefined; }
+          out.push([`p:${pid}`, `Playlist: ${typeof pname === 'string' && rustTrim(pname) ? pname : 'Playlist'}`] as const);
+        } catch { /* skip this entry */ }
+      }
+      return out;
+    })();
+    return [
+      ['photo_api', 'Photos'] as const,
+      ...wallpaperOptions,
+      ...playlistOptions,
+      ['none', 'No wallpaper (system wallpaper)'] as const,
+    ];
+  }, [wallpapers, playlists, untrustedApps]);
   // A newer picker change supersedes an older one's toasts: only the latest
   // may speak. The picker sequence is keyed by monitor (a re-pick supersedes
   // that same display's earlier pick), and the shared clone epoch below is
@@ -1060,8 +1209,24 @@ export const MonitorsView: React.FC = () => {
   const [lockScreenPending, setLockScreenPending] = useState(false);
   const [lockScreenStatus, setLockScreenStatus] = useState<string | null>(null);
 
-  const active = monitors.find((m) => m.monitorId === selectedMonitorId) ?? monitors[0] ?? null;
+  // Monitors snapshot (memoized by the store list identity): every
+  // find/length/map/isPrimary derivation below reads these plain copies —
+  // null/throwing entries never reach render (see snapshotMonitors).
+  const safeMonitors = useMemo(() => snapshotMonitors(monitors), [monitors]);
+  const active = safeMonitors.find((m) => m.monitorId === selectedMonitorId) ?? safeMonitors[0] ?? null;
   const { wallpaper, photo } = currentWallpaperForMonitor(active ?? undefined, wallpapers, photoStatus);
+  // Resolved-item field snapshots (id/type read ONCE, guarded): later
+  // derivations and the lock-screen effect deps read these plain values,
+  // never the raw resolved item's fields again.
+  const readResolvedField = (item: unknown, field: string): unknown => {
+    try { return (item as Record<string, unknown> | null | undefined)?.[field]; } catch { return undefined; }
+  };
+  const resolvedStringField = (item: unknown, field: string): string | undefined => {
+    const v: unknown = readResolvedField(item, field);
+    return typeof v === 'string' && v ? v : undefined;
+  };
+  const activeWallpaperIdSnap = resolvedStringField(wallpaper, 'wallpaperId');
+  const activePhotoIdSnap = resolvedStringField(photo, 'id');
   // Lock-screen enablement must derive from the picture the backend will
   // actually capture for the selected display (its `capture_route`): in span
   // mode that is the span source (routed-group derived, not bare primary)
@@ -1073,13 +1238,15 @@ export const MonitorsView: React.FC = () => {
   // picture when the primary is not the span source.
   // No evidence → no span source (null): the lock picture is keyed to this
   // display's OWN source below, never to an invented primary span source.
-  const routedSpanSource = spanSourceMonitor(monitors, wallpapers, photoStatus, settings?.multiMonitorMode === 'span');
+  const routedSpanSource = spanSourceMonitor(safeMonitors, wallpapers, photoStatus, settings?.multiMonitorMode === 'span');
   const isPinnedNative = (m: MonitorInfo | null) => {
-    const item = currentWallpaperForMonitor(m ?? undefined, wallpapers, photoStatus).wallpaper;
-    return !!item && isPinnedNativeWallpaperType(item.type);
+    try {
+      const item = currentWallpaperForMonitor(m ?? undefined, wallpapers, photoStatus).wallpaper;
+      return !!item && isPinnedNativeWallpaperType(readResolvedField(item, 'type'));
+    } catch { return false; }
   };
   const isSpanEligibleSource = (m: MonitorInfo | null) =>
-    isSpanEligibleMonitor(m, monitors, wallpapers, photoStatus);
+    isSpanEligibleMonitor(m, safeMonitors, wallpapers, photoStatus);
   const lockSourceMonitor = settings?.multiMonitorMode === 'span' && active && routedSpanSource
     && routedSpanSource.monitorId !== active.monitorId
     && !isPinnedNative(active) && isSpanEligibleSource(routedSpanSource)
@@ -1093,19 +1260,23 @@ export const MonitorsView: React.FC = () => {
   // routed photo is not the picture on the span source. It applies only
   // when the source's own item is a photo type (or it has no workshop
   // item at all — the playlist/photo_api draw case).
-  const lockSourceItemIsPhoto = !displayWallpaper || canonicalMonitorWallpaperType(displayWallpaper.type) === 'photo';
+  const displayWallpaperTypeSnap: unknown = readResolvedField(displayWallpaper, 'type');
+  const displayWallpaperIdSnap = resolvedStringField(displayWallpaper, 'wallpaperId');
+  const displayWallpaperPreviewPathSnap = resolvedStringField(displayWallpaper, 'previewPath');
+  const lockSourceItemIsPhoto = !displayWallpaper || canonicalMonitorWallpaperType(displayWallpaperTypeSnap) === 'photo';
   const displayPhoto = primaryDisplayPhoto
     ?? (settings?.multiMonitorMode === 'span' && lockSourceMonitor && lockSourceMonitor.monitorId === routedSpanSource?.monitorId && lockSourceItemIsPhoto
-      ? routedSpanPhoto(lockSourceMonitor, monitors, wallpapers, photoStatus) ?? undefined
+      ? routedSpanPhoto(lockSourceMonitor, safeMonitors, wallpapers, photoStatus) ?? undefined
       : undefined);
+  const displayPhotoIdSnap = resolvedStringField(displayPhoto, 'id');
   // A volume/other message belongs to the display it was produced for.
   useEffect(() => { setMsg(null); }, [active?.monitorId]);
   // Span only stretches photos and scenes; the backend runs video/web/application per display
   // and reports it once per load. Derive the warning from every display's source (not just
   // the selected one's) and name the first display that cannot span.
-  const spanOffender = settings?.multiMonitorMode === 'span' && monitors.length > 1
-    ? monitors.map((m) => ({ monitor: m, item: currentWallpaperForMonitor(m, wallpapers, photoStatus).wallpaper }))
-      .find(({ item }) => !!item && isPinnedNativeWallpaperType(item.type))
+  const spanOffender = settings?.multiMonitorMode === 'span' && safeMonitors.length > 1
+    ? safeMonitors.map((m) => ({ monitor: m, item: currentWallpaperForMonitor(m, wallpapers, photoStatus).wallpaper }))
+      .find(({ item }) => !!item && isPinnedNativeWallpaperType(readResolvedField(item, 'type')))
     : undefined;
   const spanUnsupported = !!spanOffender;
   // Single platform read per render: two reads could disagree (a changing
@@ -1154,14 +1325,25 @@ export const MonitorsView: React.FC = () => {
   // the diagram scale with NaN — and the max below skips non-finite heights
   // outright, so one corrupt display cannot collapse every other display.
   const logical = (m: MonitorInfo) => {
-    const scaleFactor = typeof m?.scaleFactor === 'number' && Number.isFinite(m.scaleFactor) && m.scaleFactor > 0 ? m.scaleFactor : 1;
-    const rawW = typeof m?.width === 'number' && Number.isFinite(m.width) && m.width > 0 ? m.width : 0;
-    const rawH = typeof m?.height === 'number' && Number.isFinite(m.height) && m.height > 0 ? m.height : 0;
-    const w = rawW / scaleFactor;
-    const h = rawH / scaleFactor;
+    // Single guarded read per field: each dimension/scale is captured
+    // ONCE (a throwing getter reads as missing for that field alone, and
+    // a changing getter cannot pair one read's verdict with another's
+    // division).
+    const readDim = (field: 'scaleFactor' | 'width' | 'height'): number | undefined => {
+      try {
+        const v: unknown = (m as { [k in typeof field]?: unknown } | null | undefined)?.[field];
+        return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+      } catch { return undefined; }
+    };
+    const sf = readDim('scaleFactor');
+    const scaleFactor = sf !== undefined && sf > 0 ? sf : 1;
+    const rawW = readDim('width');
+    const rawH = readDim('height');
+    const w = (rawW !== undefined && rawW > 0 ? rawW : 0) / scaleFactor;
+    const h = (rawH !== undefined && rawH > 0 ? rawH : 0) / scaleFactor;
     return { w: Number.isFinite(w) ? w : 0, h: Number.isFinite(h) ? h : 0 };
   };
-  const maxLogicalH = Math.max(1, ...monitors.map((m) => logical(m).h).filter((h) => Number.isFinite(h)));
+  const maxLogicalH = Math.max(1, ...safeMonitors.map((m) => logical(m).h).filter((h) => Number.isFinite(h)));
 
   const [cloning, setCloning] = useState(false);
   const cloneToAll = async () => {
@@ -1193,6 +1375,29 @@ export const MonitorsView: React.FC = () => {
       // whatever source is current when the applies actually start.
       const activeId = active.monitorId;
       const originVanishedToast = () => toast.error(new Error(`${monitorLabel(active)} is no longer connected`), 'Could not show it on every display');
+      // Plain source snapshot: kind/id read ONCE into a fresh object, so
+      // every later clone derivation (trust find, sourceKey compare,
+      // applies, slot matching, verify) reads plain fields — a foreign
+      // activeSource (throwing/changing getters, missing/non-string id,
+      // unknown kind) reads as NO usable source instead of throwing or
+      // applying a bogus `w:undefined` source to every display.
+      const snapshotSource = (source: unknown): WallpaperSource | undefined => {
+        try {
+          if (!source || typeof source !== 'object' || Array.isArray(source)) return undefined;
+          const kind: unknown = (source as { kind?: unknown }).kind;
+          if (kind === 'photo_api') return { kind: 'photo_api' };
+          if (kind === 'none') return { kind: 'none' };
+          if (kind === 'workshop') {
+            const id: unknown = (source as { wallpaperId?: unknown }).wallpaperId;
+            return typeof id === 'string' && id ? { kind: 'workshop', wallpaperId: id } : undefined;
+          }
+          if (kind === 'playlist') {
+            const id: unknown = (source as { playlistId?: unknown }).playlistId;
+            return typeof id === 'string' && id ? { kind: 'playlist', playlistId: id } : undefined;
+          }
+          return undefined;
+        } catch { return undefined; }
+      };
       // Clone source via the routed span source when the origin is a spanned
       // secondary (mirror the lock-screen routing above): its own activeSource
       // may be a stale/pinned entry while the picture on screen is the span
@@ -1203,46 +1408,81 @@ export const MonitorsView: React.FC = () => {
       // need not be the primary, and its drawn source is what secondaries
       // report while it is eligible.
       const readActiveSource = (): WallpaperSource | undefined => {
-        const state = useAppStore.getState();
-        const origin = state.monitors.find((m) => m.monitorId === activeId);
-        if (!origin) return undefined;
-        if (state.settings?.multiMonitorMode === 'span') {
-          const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus, state.settings?.multiMonitorMode === 'span');
-          if (spanSource && spanSource.monitorId !== activeId) {
-            const originItem = currentWallpaperForMonitor(origin, state.wallpapers, state.photoStatus).wallpaper;
-            const pinnedNative = !!originItem && isPinnedNativeWallpaperType(originItem.type);
-            if (!pinnedNative && isSpanEligibleMonitor(spanSource, state.monitors, state.wallpapers, state.photoStatus)) return spanSource.activeSource;
+        try {
+          const state = useAppStore.getState();
+          // Guarded snapshot find: a non-array list or null/throwing
+          // entries are skipped (snapshotMonitors) instead of throwing
+          // the clone's source read.
+          const monitorsSnap = snapshotMonitors((state as { monitors?: unknown }).monitors);
+          const origin = monitorsSnap.find((m) => m.monitorId === activeId);
+          if (!origin) return undefined;
+          let spanMode = false;
+          try { spanMode = state.settings?.multiMonitorMode === 'span'; } catch { spanMode = false; }
+          if (spanMode) {
+            const spanSource = spanSourceMonitor(monitorsSnap, state.wallpapers, state.photoStatus, true);
+            const spanSourceId = spanSource ? safeStringIdOf(spanSource, 'monitorId') : undefined;
+            if (spanSource && spanSourceId && spanSourceId !== activeId) {
+              const originItem = currentWallpaperForMonitor(origin, state.wallpapers, state.photoStatus).wallpaper;
+              let originType: unknown;
+              try { originType = originItem ? (originItem as { type?: unknown }).type : undefined; } catch { originType = undefined; }
+              const pinnedNative = !!originItem && isPinnedNativeWallpaperType(originType);
+              if (!pinnedNative && isSpanEligibleMonitor(spanSource, monitorsSnap, state.wallpapers, state.photoStatus)) {
+                return snapshotSource((spanSource as { activeSource?: unknown }).activeSource);
+              }
+            }
           }
-        }
-        return origin.activeSource;
+          return snapshotSource((origin as { activeSource?: unknown }).activeSource);
+        } catch { return undefined; }
       };
       let activeSource = readActiveSource();
       if (!activeSource) { originVanishedToast(); return; }
       for (;;) {
         const sourceNow = activeSource;
         if (sourceNow.kind === 'workshop') {
-          const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === sourceNow.wallpaperId);
-          if (wallpaper && isApplicationWallpaperType(wallpaper.type)) {
+          // Guarded snapshot find: id/type read ONCE per entry from a
+          // guarded walk (a non-array list, null/throwing entries, or a
+          // changing getter read as "no application wallpaper" instead of
+          // throwing the clone — which would skip the trust gate by throw
+          // and toast a generic failure). The plain snapshot source's id
+          // is the single comparison value.
+          const appWallpaper = ((): { item: unknown; wallpaperId: string; type: unknown } | null => {
+            try {
+              const list: unknown = useAppStore.getState().wallpapers;
+              if (!Array.isArray(list)) return null;
+              for (const w of list) {
+                try {
+                  if (!w || typeof w !== 'object') continue;
+                  const wid: unknown = (w as { wallpaperId?: unknown }).wallpaperId;
+                  if (wid !== sourceNow.wallpaperId) continue;
+                  let wtype: unknown;
+                  try { wtype = (w as { type?: unknown }).type; } catch { wtype = undefined; }
+                  return { item: w, wallpaperId: typeof wid === 'string' && wid ? wid : sourceNow.wallpaperId, type: wtype };
+                } catch { /* skip this entry */ }
+              }
+              return null;
+            } catch { return null; }
+          })();
+          if (appWallpaper && isApplicationWallpaperType(appWallpaper.type)) {
             let trusted = false;
             // Title snapshot via wallpaperTitleOf BEFORE the trust await:
             // a throwing/non-string/whitespace title reads as 'Wallpaper'
             // in both toasts, never a late throwing read after the await.
-            const wallpaperTitle = wallpaperTitleOf(wallpaper);
-            beginTrustConfirmFlight(wallpaper.wallpaperId);
-            try { trusted = await ensureApplicationTrusted(wallpaper); }
+            const wallpaperTitle = wallpaperTitleOf(appWallpaper.item);
+            beginTrustConfirmFlight(appWallpaper.wallpaperId);
+            try { trusted = await ensureApplicationTrusted(appWallpaper.item as WallpaperItem); }
             catch (err) {
               // Epoch-guard: a clone superseded while the trust check was in
               // flight (a newer clone, or a picker pick) must not toast.
               if (seq === sharedCloneEpoch) toast.error(err, `Could not check trust for ${wallpaperTitle}`);
               return;
             } finally {
-              endTrustConfirmFlight(wallpaper.wallpaperId);
+              endTrustConfirmFlight(appWallpaper.wallpaperId);
             }
             if (!trusted) {
               if (seq === sharedCloneEpoch) toast.info(`“${wallpaperTitle}” was not run — it needs your trust first.`);
               return;
             }
-            forgetUntrusted(wallpaper.wallpaperId);
+            forgetUntrusted(appWallpaper.wallpaperId);
           }
         }
         if (seq !== sharedCloneEpoch) return;
@@ -1251,14 +1491,17 @@ export const MonitorsView: React.FC = () => {
         if (sourceKey(reread) === sourceKey(activeSource)) break;
         activeSource = reread;
       }
-      const monitorsAtStart = useAppStore.getState().monitors;
-      const targets = monitorsAtStart.map((m) => m.monitorId);
+      // Guarded monitors snapshot at start: null/throwing entries and
+      // entries without a usable string id never become targets (or
+      // duplicate targets); labels read the plain snapshots.
+      const monitorsAtStart = snapshotMonitors((useAppStore.getState() as { monitors?: unknown }).monitors);
+      const targets = [...new Set(monitorsAtStart.map((m) => m.monitorId))];
       if (!targets.includes(activeId)) { originVanishedToast(); return; }
       // Labels captured now, so a display that vanishes mid-clone is still
       // named by its own label (never by the clone origin's).
       const labelByMonitor = new Map(monitorsAtStart.map((m) => [m.monitorId, monitorLabel(m)]));
       const labelFor = (monitorId: string): string => {
-        const landed = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
+        const landed = snapshotMonitors((useAppStore.getState() as { monitors?: unknown }).monitors).find((m) => m.monitorId === monitorId);
         if (landed) {
           // Cache every label seen (hot-plugged displays included), so a
           // display that later vanishes mid-clone is still named by its own
@@ -1292,9 +1535,12 @@ export const MonitorsView: React.FC = () => {
           if (!landed) return false;
           if (state.settings?.multiMonitorMode === 'span') {
             const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus, state.settings?.multiMonitorMode === 'span');
-            if (spanSource && spanSource.monitorId !== monitorId) {
+            const spanSourceId = spanSource ? safeStringIdOf(spanSource, 'monitorId') : undefined;
+            if (spanSource && spanSourceId && spanSourceId !== monitorId) {
               const landedItem = currentWallpaperForMonitor(landed as MonitorInfo, state.wallpapers, state.photoStatus).wallpaper;
-              const pinnedNative = !!landedItem && isPinnedNativeWallpaperType(landedItem.type);
+              let landedType: unknown;
+              try { landedType = landedItem ? (landedItem as { type?: unknown }).type : undefined; } catch { landedType = undefined; }
+              const pinnedNative = !!landedItem && isPinnedNativeWallpaperType(landedType);
               // Eligibility from routed state: a playlist photo that reached
               // the span source via routing is keyed by the secondary target
               // in photoStatus, not by the span source.
@@ -1325,13 +1571,26 @@ export const MonitorsView: React.FC = () => {
       // workshop Application applies park), so it requires the workshop
       // wallpaper match and never counts an unrelated prompt as its park.
       const sourceMatchesSlot = (slot: unknown): boolean => {
-        if (!slot || typeof slot !== 'object') return false;
-        if (activeSource.kind !== 'workshop') return false;
-        const candidate = slot as { source?: unknown; wallpaperId?: unknown };
         try {
-          if (candidate.source && sourceKey(candidate.source as WallpaperSource) === sourceKey(activeSource)) return true;
-        } catch { /* fall through to the wallpaper-id match */ }
-        return candidate.wallpaperId === activeSource.wallpaperId;
+          if (!slot || typeof slot !== 'object') return false;
+          if (activeSource.kind !== 'workshop') return false;
+          const expectedId = activeSource.wallpaperId;
+          let slotSource: unknown;
+          try { slotSource = (slot as { source?: unknown }).source; } catch { slotSource = undefined; }
+          if (slotSource && typeof slotSource === 'object') {
+            // Snapshot-compared: a foreign slot source (throwing getters,
+            // missing id, unknown kind) reads as no source match and
+            // falls through to the id match below, never a
+            // `w:undefined` key match.
+            const slotSourceSnap = snapshotSource(slotSource);
+            if (slotSourceSnap && slotSourceSnap.kind === 'workshop' && slotSourceSnap.wallpaperId === expectedId) return true;
+          }
+          // The id fallback is INSIDE the guard too: a throwing
+          // wallpaperId getter on the slot reads as no match.
+          let slotWallpaperId: unknown;
+          try { slotWallpaperId = (slot as { wallpaperId?: unknown }).wallpaperId; } catch { return false; }
+          return typeof slotWallpaperId === 'string' && slotWallpaperId === expectedId;
+        } catch { return false; }
       };
       // The store's queued-park list, when exposed in state (typed cast; the
       // queue is currently module-local to the store, so this is normally
@@ -1364,10 +1623,12 @@ export const MonitorsView: React.FC = () => {
       let parkPromotionSeq = 0;
       const parkEpochByMonitor = new Map<string, number>();
       const isParkedFor = (monitorId: string): boolean => {
-        const slot = useAppStore.getState().pendingUntrustedApplication;
+        let slot: unknown;
+        try { slot = useAppStore.getState().pendingUntrustedApplication; } catch { return false; }
         if (!slot || typeof slot !== 'object') return false;
         if (!sourceMatchesSlot(slot)) return false;
-        if (slot.monitorId === monitorId) return true;
+        const slotMonitorId = safeStringIdOf(slot, 'monitorId');
+        if (slotMonitorId === monitorId) return true;
         // Queued behind the occupant: read the store's queued list when it
         // is exposed. When it is not, infer only when the occupant matches
         // this source AND this clone sequence is still the latest — a
@@ -1377,7 +1638,7 @@ export const MonitorsView: React.FC = () => {
         // in this loop) means this monitor's apply queued behind it rather
         // than failing. An occupant from outside this clone does not qualify.
         if (queuedParkList() !== null) return hasQueuedEntry(monitorId);
-        if (seq !== sharedCloneEpoch || !parkedIds.has(slot.monitorId)) return false;
+        if (seq !== sharedCloneEpoch || !slotMonitorId || !parkedIds.has(slotMonitorId)) return false;
         // Re-derive the basis per verify from queue ORDER for THIS display,
         // not from a captured occupant identity: the occupant settles
         // mid-loop (dismissed/promoted past), and a captured basis then
@@ -1388,7 +1649,7 @@ export const MonitorsView: React.FC = () => {
         // (captured basis said waiting). FIFO order decides: a display
         // parked AFTER the current occupant is still queued behind it; a
         // display parked BEFORE it was promoted and settled already.
-        const occupantPos = parkedOrder.indexOf(slot.monitorId);
+        const occupantPos = parkedOrder.indexOf(slotMonitorId);
         if (occupantPos === -1) return false;
         const myPos = parkedOrder.indexOf(monitorId);
         // Not yet recorded (apply-time inference — the caller adds this
@@ -1443,8 +1704,9 @@ export const MonitorsView: React.FC = () => {
           // this monitor is once again the slot occupant for the same
           // source, it is a live park, not a settled replay — close
           // unsettled instead of dismissing it.
-          const slotNow = useAppStore.getState().pendingUntrustedApplication;
-          if (slotNow && slotNow.monitorId === id && sourceMatchesSlot(slotNow)) {
+          let slotNow: unknown;
+          try { slotNow = useAppStore.getState().pendingUntrustedApplication; } catch { slotNow = null; }
+          if (slotNow && safeStringIdOf(slotNow, 'monitorId') === id && sourceMatchesSlot(slotNow)) {
             closeConfirmReplayWindow(id, false);
             return;
           }
@@ -1452,11 +1714,19 @@ export const MonitorsView: React.FC = () => {
         }, 3000);
         confirmReplayTimers.set(id, timer);
       };
-      let prevSlotForTracker = useAppStore.getState().pendingUntrustedApplication;
+      let prevSlotForTracker: unknown = null;
+      try { prevSlotForTracker = useAppStore.getState().pendingUntrustedApplication; } catch { prevSlotForTracker = null; }
       stopSlotTracker = useAppStore.subscribe((state) => {
-        const slot = state.pendingUntrustedApplication;
-        const prevSlot = prevSlotForTracker;
+        // Guarded slot snapshots: the slot object and its monitorId are
+        // read ONCE here (a throwing getter reads as no occupant) — every
+        // tracker branch below keys off these plain values, never a raw
+        // `slot.monitorId`/`prevSlot.monitorId` re-read.
+        let slot: unknown = null;
+        try { slot = (state as { pendingUntrustedApplication?: unknown }).pendingUntrustedApplication; } catch { slot = null; }
+        const prevSlot: unknown = prevSlotForTracker;
         prevSlotForTracker = slot;
+        const slotMonitorId = slot ? safeStringIdOf(slot, 'monitorId') : undefined;
+        const prevSlotMonitorId = prevSlot ? safeStringIdOf(prevSlot, 'monitorId') : undefined;
         // Landing closes a window: the replay landed on that monitor.
         for (const id of [...confirmReplayWindows]) {
           if (matchesExpected(id, activeSource)) closeConfirmReplayWindow(id, false);
@@ -1475,14 +1745,14 @@ export const MonitorsView: React.FC = () => {
             // restored occupant as dismissed. The occupant is still
             // pending via the slot identity itself (exactReplayStillPending
             // checks the slot), and a later clear opens a fresh window.
-            if (confirmReplayWindows.has(slot.monitorId)) {
-              closeConfirmReplayWindow(slot.monitorId, false);
+            if (slotMonitorId && confirmReplayWindows.has(slotMonitorId)) {
+              closeConfirmReplayWindow(slotMonitorId, false);
             }
-            const succPos = parkedOrder.indexOf(slot.monitorId);
+            const succPos = slotMonitorId ? parkedOrder.indexOf(slotMonitorId) : -1;
             if (succPos >= 0) {
               const promotionEpoch = ++parkPromotionSeq;
               for (const id of [...confirmReplayWindows]) {
-                if (id === slot.monitorId) continue;
+                if (id === slotMonitorId) continue;
                 // Queued ahead of the successor (pos < succPos): promoted
                 // past, settled. Jump-ahead occupant parked AFTER the
                 // successor in park order (pos > succPos) whose clear to
@@ -1501,8 +1771,9 @@ export const MonitorsView: React.FC = () => {
           return;
         }
         if (!sourceMatchesSlot(prevSlot)) return;
-        const clearedId = prevSlot.monitorId;
-        if (slot && slot.monitorId === clearedId && sourceMatchesSlot(slot)) {
+        if (!prevSlotMonitorId) return;
+        const clearedId = prevSlotMonitorId;
+        if (slot && slotMonitorId === clearedId && sourceMatchesSlot(slot)) {
           closeConfirmReplayWindow(clearedId, false);
           return;
         }
@@ -1515,7 +1786,7 @@ export const MonitorsView: React.FC = () => {
         // dismissed straight to that successor settled exactly like a
         // FIFO occupant dismissed to the next in line — the successor
         // being already in park order is the proof, not pos > clearedPos.
-        if (slot && slot.monitorId !== clearedId && parkedOrder.indexOf(slot.monitorId) >= 0) {
+        if (slot && slotMonitorId && slotMonitorId !== clearedId && parkedOrder.indexOf(slotMonitorId) >= 0) {
           ++parkPromotionSeq;
           closeConfirmReplayWindow(clearedId, true);
           return;
@@ -1533,25 +1804,45 @@ export const MonitorsView: React.FC = () => {
       // not still-parked/waiting on a trust confirmation that will never
       // replay onto a display/wallpaper that no longer exists.
       const replayTargetGone = (monitorId: string): boolean => {
-        const stateNow = useAppStore.getState();
-        const monitorsNow = Array.isArray(stateNow.monitors) ? stateNow.monitors : [];
-        if (!monitorsNow.some((m) => m.monitorId === monitorId)) return true;
-        const wallpapersNow = Array.isArray(stateNow.wallpapers) ? stateNow.wallpapers : [];
-        const sourceWallpaperId = activeSource.kind === 'workshop' ? activeSource.wallpaperId : null;
-        if (sourceWallpaperId && !wallpapersNow.some((w) => w.wallpaperId === sourceWallpaperId)) return true;
-        const slotNow = stateNow.pendingUntrustedApplication;
-        if (slotNow && typeof slotNow === 'object' && slotNow.monitorId === monitorId && sourceMatchesSlot(slotNow)
-          && typeof slotNow.wallpaperId === 'string' && slotNow.wallpaperId !== ''
-          && !wallpapersNow.some((w) => w.wallpaperId === slotNow.wallpaperId)) return true;
-        return false;
+        try {
+          const stateNow = useAppStore.getState();
+          // Guarded snapshot walks: monitors/wallpapers read through the
+          // snapshot helpers (non-array/null/throwing entries skipped per
+          // entry) instead of raw `.some` reads that throw on a hostile
+          // list/entry.
+          const monitorsNow = snapshotMonitors((stateNow as { monitors?: unknown }).monitors);
+          if (!monitorsNow.some((m) => m.monitorId === monitorId)) return true;
+          const wallpaperIdsNow = new Set<string>();
+          try {
+            const list: unknown = (stateNow as { wallpapers?: unknown }).wallpapers;
+            if (Array.isArray(list)) {
+              for (const w of list) {
+                try {
+                  const wid: unknown = (w as { wallpaperId?: unknown } | null)?.wallpaperId;
+                  if (typeof wid === 'string' && wid) wallpaperIdsNow.add(wid);
+                } catch { /* skip this entry */ }
+              }
+            }
+          } catch { /* keep the collected prefix */ }
+          const sourceWallpaperId = activeSource.kind === 'workshop' ? activeSource.wallpaperId : null;
+          if (sourceWallpaperId && !wallpaperIdsNow.has(sourceWallpaperId)) return true;
+          let slotNow: unknown;
+          try { slotNow = (stateNow as { pendingUntrustedApplication?: unknown }).pendingUntrustedApplication; } catch { slotNow = null; }
+          if (slotNow && typeof slotNow === 'object' && safeStringIdOf(slotNow, 'monitorId') === monitorId && sourceMatchesSlot(slotNow)) {
+            const slotWallpaperId = safeStringIdOf(slotNow, 'wallpaperId');
+            if (slotWallpaperId && !wallpaperIdsNow.has(slotWallpaperId)) return true;
+          }
+          return false;
+        } catch { return false; }
       };
       const exactReplayStillPending = (monitorId: string): boolean => {
         if (dismissedExactIds.has(monitorId)) return false;
         if (replayTargetGone(monitorId)) return false;
         if (confirmReplayWindows.has(monitorId)) return true;
         if (!exactParkedIds.has(monitorId)) return false;
-        const slot = useAppStore.getState().pendingUntrustedApplication;
-        if (slot && sourceMatchesSlot(slot) && slot.monitorId === monitorId) return true;
+        let slot: unknown;
+        try { slot = useAppStore.getState().pendingUntrustedApplication; } catch { slot = null; }
+        if (slot && sourceMatchesSlot(slot) && safeStringIdOf(slot, 'monitorId') === monitorId) return true;
         return hasQueuedEntry(monitorId);
       };
       const stillPendingFor = (monitorId: string): boolean => {
@@ -1569,10 +1860,12 @@ export const MonitorsView: React.FC = () => {
         const behindUnresolvedExact = parkedOrder.slice(0, myPos)
           .some((id) => exactParkedIds.has(id) && parkedIds.has(id));
         if (!behindUnresolvedExact) return false;
-        const slot = useAppStore.getState().pendingUntrustedApplication;
+        let slot: unknown;
+        try { slot = useAppStore.getState().pendingUntrustedApplication; } catch { slot = null; }
         if (!slot) return true;
         if (!sourceMatchesSlot(slot)) return false;
-        return parkedOrder.indexOf(slot.monitorId) > myPos;
+        const slotMonitorId = safeStringIdOf(slot, 'monitorId');
+        return !!slotMonitorId && parkedOrder.indexOf(slotMonitorId) > myPos;
       };
       // The real per-display backend errors, kept for the final tally: a
       // display still failing at re-verification must report its original
@@ -1606,7 +1899,9 @@ export const MonitorsView: React.FC = () => {
                 parkedOrder.push(monitorId);
                 parkEpochByMonitor.set(monitorId, ++parkPromotionSeq);
               }
-              if (useAppStore.getState().pendingUntrustedApplication?.monitorId === monitorId) exactParkedIds.add(monitorId);
+              try {
+                if (safeStringIdOf(useAppStore.getState().pendingUntrustedApplication, 'monitorId') === monitorId) exactParkedIds.add(monitorId);
+              } catch { /* guarded slot read */ }
             }
             else {
               failed += 1;
@@ -1626,9 +1921,13 @@ export const MonitorsView: React.FC = () => {
       // of hot-plugs during late passes still gets its final stability pass
       // instead of stopping mid-arrival at an arbitrary small cap).
       for (let pass = 0; pass < 25; pass += 1) {
-        const lateMonitors = useAppStore.getState().monitors.filter((m) => !targets.includes(m.monitorId));
+        // Guarded late filter: snapshot monitors (null/throwing/no-id
+        // entries skipped, ids deduped against targets) instead of a raw
+        // `.filter` over the live list.
+        const lateMonitors = snapshotMonitors((useAppStore.getState() as { monitors?: unknown }).monitors)
+          .filter((m) => !targets.includes(m.monitorId));
         if (lateMonitors.length === 0) break;
-        const lateIds = lateMonitors.map((m) => m.monitorId);
+        const lateIds = [...new Set(lateMonitors.map((m) => m.monitorId))];
         // Capture hot-plugged displays' labels NOW (labelByMonitor only had
         // the at-start set): one that vanishes before its error is reported
         // must still be named, not shown as a raw id.
@@ -1726,7 +2025,7 @@ export const MonitorsView: React.FC = () => {
     lockScreenSeq.current += 1;
     setLockScreenStatus(null);
     setLockScreenPending(false);
-  }, [active?.monitorId, wallpaper?.wallpaperId, photo?.id, displayWallpaper?.wallpaperId, displayPhoto?.id]);
+  }, [active?.monitorId, activeWallpaperIdSnap, activePhotoIdSnap, displayWallpaperIdSnap, displayPhotoIdSnap]);
 
   // Settings writes through the backup-import gate + shared saving counter,
   // like SettingsView/SourceDetails: a backup restore replaces settings
@@ -1779,7 +2078,7 @@ export const MonitorsView: React.FC = () => {
     <div>
       <ViewHeader
         title="Displays"
-        subtitle={msg ?? `${monitors.length} display${monitors.length === 1 ? '' : 's'} connected`}
+        subtitle={msg ?? `${safeMonitors.length} display${safeMonitors.length === 1 ? '' : 's'} connected`}
       />
 
       {/* Interactive visual diagram */}
@@ -1787,7 +2086,7 @@ export const MonitorsView: React.FC = () => {
         className="card"
         style={{ padding: 20, display: 'flex', alignItems: 'flex-end', justifyContent: 'center', gap: 18, minHeight: DIAGRAM_HEIGHT + 40, flexWrap: 'wrap' }}
       >
-        {monitors.map((m) => {
+        {safeMonitors.map((m) => {
           const { w, h } = logical(m);
           const scale = DIAGRAM_HEIGHT / maxLogicalH;
           const selected = m.monitorId === active?.monitorId;
@@ -1816,7 +2115,7 @@ export const MonitorsView: React.FC = () => {
             </button>
           );
         })}
-        {monitors.length === 0 && (
+        {safeMonitors.length === 0 && (
           <div role="status" style={{ color: 'var(--text-muted)', fontSize: 13 }}>
             {loaded ? 'No displays detected.' : loadFailed ? 'Could not load your displays.' : 'Loading…'}
             {loadFailed && (
@@ -1827,22 +2126,27 @@ export const MonitorsView: React.FC = () => {
         )}
       </div>
 
-      {monitors.length > 0 && (
+      {safeMonitors.length > 0 && (
         <>
           <SectionTitle>What each display shows</SectionTitle>
           <div className="card shows-list">
-            {monitors.map((m) => {
+            {safeMonitors.map((m) => {
               // Key the badge off the DISPLAYED wallpaper (activeWallpaperId
               // via currentWallpaperForMonitor), not the source kind: a
               // playlist-drawn Application is displayed with a playlist
               // source and must still badge when untrusted.
               const displayedWallpaper = currentWallpaperForMonitor(m, wallpapers, photoStatus).wallpaper;
+              // Guarded snapshot reads for the badge fields: type/id read
+              // ONCE, so a throwing/changing getter on the resolved item
+              // reads as no badge instead of throwing the row render.
+              const displayedType: unknown = readResolvedField(displayedWallpaper, 'type');
+              const displayedId: unknown = readResolvedField(displayedWallpaper, 'wallpaperId');
               return (
               <div key={m.monitorId} className="shows-row">
                 <div className="shows-name">
                   <strong>{monitorLabel(m)}</strong>
                   <span className="view-subtitle">{[monitorDimsLabel(m), refreshRateLabel(m)].filter(Boolean).join(' · ')}</span>
-                  {displayedWallpaper && isApplicationWallpaperType(displayedWallpaper.type) && untrustedApps.has(displayedWallpaper.wallpaperId) && (
+                  {displayedWallpaper && isApplicationWallpaperType(displayedType) && typeof displayedId === 'string' && untrustedApps.has(displayedId) && (
                     <span><Badge tone="warn">Untrusted application</Badge></span>
                   )}
                 </div>
@@ -1890,7 +2194,7 @@ export const MonitorsView: React.FC = () => {
           Use a still of the selected display’s wallpaper. Workshop items use their preview image.
           {mac && ' Choose the image in System Settings → Wallpaper. The lock screen keeps that still when TruongPaper rotates.'}
         </div>
-        <button type="button" className="button" disabled={lockScreenPending || !(displayPhoto || displayWallpaper?.previewPath)}
+        <button type="button" className="button" disabled={lockScreenPending || !(displayPhoto || displayWallpaperPreviewPathSnap)}
           onClick={() => void setLockScreen()}>
           <Lock size={14} /> {lockScreenPending ? 'Preparing image…' : mac ? 'Prepare Lock Screen Still' : 'Set Lock Screen Still'}
         </button>
@@ -1924,7 +2228,7 @@ export const MonitorsView: React.FC = () => {
         <button
           type="button"
           className="button button-primary"
-          disabled={!active || monitors.length < 2 || cloning}
+          disabled={!active || safeMonitors.length < 2 || cloning}
           aria-busy={cloning}
           onClick={() => void cloneToAll()}
         >

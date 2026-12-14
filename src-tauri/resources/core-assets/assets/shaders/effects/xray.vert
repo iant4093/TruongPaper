@@ -30,8 +30,13 @@ void main() {
 #if OPACITYMASK == 1
 	v_TexCoordOpacity = padded(a_TexCoord, g_Texture3Resolution);
 #endif
-	// Pointer in layer texture space, and the sprite scale; size 0 pushes the sprite off screen.
-	v_Pointer.xy = g_PointerPosition;
+	// Pointer in layer texture space, and the sprite scale. Size at or
+	// below the 0.001 floor truly hides the sprite: the huge scale alone
+	// still left the fragment exactly at the pointer inside the sprite
+	// rect (local == 0 there), so the pointer itself is also pushed far
+	// off the layer, putting spriteUV outside [0, 1] for every fragment.
+	float hidden = 1.0 - step(0.001, g_PointerScale);
+	v_Pointer.xy = g_PointerPosition + vec2(hidden * 1000.0);
 	v_Pointer.z = mix(999.0, 1.0 / max(g_PointerScale, 0.001), step(0.001, g_PointerScale));
 	v_Pointer.w = g_Texture0Resolution.w / max(g_Texture0Resolution.z, 1.0);
 }

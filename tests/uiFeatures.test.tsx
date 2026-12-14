@@ -24,7 +24,8 @@ import { confirmAction, toast, useFeedback } from '../src/store/feedback';
 import { getSettingsBusyState, setSettingsBusy } from '../src/components/settingsBusy';
 import { setPlaylistsBusy } from '../src/components/playlistsBusy';
 import { filterWorkshopItems, isLocalSteamItem } from '../src/components/views/SteamWorkshopView';
-import { isDownloadRetrying } from '../src/components/WallpaperCard';
+import { isDownloadCancelling, isDownloadRetrying } from '../src/components/WallpaperCard';
+import { sharedDownloadDismissHandledGen, sharedDownloadFlightGen, sharedDownloadInFlight, sharedDownloadRetryOwnerGen } from '../src/components/downloadFlightRegistry';
 
 /** Wallpaper tiles (focusable, not clickable: the highlight marks the current wallpaper). */
 const tileEls = () => Array.from(document.querySelectorAll<HTMLElement>('[data-grid-select]'));
@@ -1311,7 +1312,7 @@ describe('Library cards', () => {
       if (listed.find((w) => w.wallpaperId === NEON)?.isFavorite) {
         await act(async () => { await useAppStore.getState().setWallpaperFavorite(NEON, false); });
         const relisted = await invoke<Array<{ wallpaperId: string; isFavorite?: boolean }>>('library_list_wallpapers');
-        expect(relisted.find((w) => w.wallpaperId === NEON)?.isFavorite).toBeFalsy();
+        expect(relisted.find((w) => w.wallpaperId === NEON)?.isFavorite).toBe(false);
       }
     }
   });
@@ -1332,7 +1333,7 @@ describe('Library cards', () => {
       if (listed.find((w) => w.wallpaperId === LOFI)?.isFavorite) {
         await act(async () => { await useAppStore.getState().setWallpaperFavorite(LOFI, false); });
         const relisted = await invoke<Array<{ wallpaperId: string; isFavorite?: boolean }>>('library_list_wallpapers');
-        expect(relisted.find((w) => w.wallpaperId === LOFI)?.isFavorite).toBeFalsy();
+        expect(relisted.find((w) => w.wallpaperId === LOFI)?.isFavorite).toBe(false);
       }
     }
   });
@@ -2167,6 +2168,11 @@ describe('Displays: clone to all displays and lock screen', () => {
       const reviewedFingerprint = await invoke<string>('application_fingerprint', { wallpaperId: APP });
       const trustInternals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
       const invokeSpy = vi.spyOn(trustInternals, 'invoke');
+      // Round-50 #92: the spy install lives INSIDE try/finally — an
+      // arrange failure below (landing stub install, prompt never
+      // appearing, click/waitFor throwing) must still restore the spy
+      // instead of stranding the wrapper into later tests.
+      try {
       const landingApply = vi.fn(async (monitorId: string, source: Parameters<typeof realApply>[1]) => {
         if (monitorId === 'DISPLAY-2' && source.kind === 'workshop' && source.wallpaperId === APP) {
           useAppStore.setState((state) => ({
@@ -2186,7 +2192,6 @@ describe('Displays: clone to all displays and lock screen', () => {
       // Round-28 #10: the trust gate really ran despite the simulated
       // landing — exactly one set_trusted bound to the reviewed
       // fingerprint, and the backend now reports the wallpaper trusted.
-      try {
         const setTrustedCalls = invokeSpy.mock.calls.filter(([cmd]) => cmd === 'application_set_trusted');
         expect(setTrustedCalls).toHaveLength(1);
         expect(setTrustedCalls[0][1]).toEqual({ wallpaperId: APP, expectedFingerprint: reviewedFingerprint });
@@ -2915,6 +2920,7 @@ describe('Settings: backup & restore', () => {
     // Backend-invoke spy (pattern of the playlistsBusy gate leg): a
     // refused Save/Restore must never reach backup_export/backup_import.
     const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const realInvoke = internals.invoke;
     const invokeSpy = vi.spyOn(internals, 'invoke');
     const cmdCalls = (cmd: string) => invokeSpy.mock.calls.filter(([c]) => c === cmd).length;
     let releaseGate!: () => void;
@@ -2932,17 +2938,26 @@ describe('Settings: backup & restore', () => {
         downloadWorkshopItem: async (id: string) => { attempts.push(id); await gate; },
       });
     });
+    // Round-50 #92: restoreReal CAPTURES identity (no expect inside) —
+    // the identity verify runs at the very end of the outer finally,
+    // after the gate release + spy restore, so a failed identity can
+    // never skip the remaining cleanup (spy restore) behind it.
+    let restoreIdentity: { importBackup: boolean; downloadWorkshopItem: boolean } | null = null;
     const restoreReal = async () => {
-      // Round-48 #92: act-wrapped in its OWN try (a throwing restore
-      // must not mask the leg failure), then identity-verified.
       try {
         await act(async () => {
           useAppStore.setState({ importBackup: realImportBackup, downloadWorkshopItem: realDownload });
         });
       } catch { /* keep cleaning up */ }
-      expect(useAppStore.getState().importBackup).toBe(realImportBackup);
-      expect(useAppStore.getState().downloadWorkshopItem).toBe(realDownload);
+      restoreIdentity = {
+        importBackup: useAppStore.getState().importBackup === realImportBackup,
+        downloadWorkshopItem: useAppStore.getState().downloadWorkshopItem === realDownload,
+      };
     };
+    // Round-50 #92: the arrange clicks/dialog below live INSIDE the
+    // outer try — an arrange failure (dialog never appears, button
+    // missing) must still restore the stubs + spy via the finally.
+    try {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
     const confirmDialog = await screen.findByRole('alertdialog', {}, { timeout: 10000 });
     await act(async () => { fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Restore' })); });
@@ -2977,7 +2992,14 @@ describe('Settings: backup & restore', () => {
     } finally {
       releaseGate();
       await restoreReal();
-      invokeSpy.mockRestore();
+    }
+    } finally {
+      try { releaseGate(); } catch { /* keep restoring */ }
+      try { await restoreReal(); } catch { /* keep restoring */ }
+      try { invokeSpy.mockRestore(); } catch { /* keep restoring */ }
+      expect((restoreIdentity as { importBackup: boolean } | null)?.importBackup).toBe(true);
+      expect((restoreIdentity as { downloadWorkshopItem: boolean } | null)?.downloadWorkshopItem).toBe(true);
+      expect(internals.invoke).toBe(realInvoke);
     }
   });
 
@@ -3045,16 +3067,20 @@ describe('Settings: backup & restore', () => {
     const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
     const invokeSpy = vi.spyOn(internals, 'invoke');
     const cmdCalls = (cmd: string) => invokeSpy.mock.calls.filter(([c]) => c === cmd).length;
-    // Open a VALID draft first (name typed), so the Save button's only
-    // block below can be the busy hold — not draft invalidity.
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'New playlist' })); });
-    fireEvent.change(screen.getByRole('textbox', { name: 'Playlist name' }), { target: { value: 'HeldDraft37' } });
-    const playlistsBefore = useAppStore.getState().playlists.map((p) => p.playlistId);
     const saveBtn = () => screen.getByRole('button', { name: 'Save playlist' }) as HTMLButtonElement;
     const deleteBtn = () => screen.getByRole('button', { name: 'Delete Evening Mix' }) as HTMLButtonElement;
     const editBtn = () => screen.getByRole('button', { name: 'Edit Evening Mix' }) as HTMLButtonElement;
     // Under the importing hold the button's label flips to 'Loading…'.
     const loadBtn = () => screen.getByRole('button', { name: /Load playlists from a file|Loading…/ }) as HTMLButtonElement;
+    // Round-50 #92: spy install INSIDE try/finally — arrange failures
+    // below (draft never opens, control missing) must still restore
+    // the spy and clear any busy hold via the outer finally.
+    try {
+    // Open a VALID draft first (name typed), so the Save button's only
+    // block below can be the busy hold — not draft invalidity.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'New playlist' })); });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Playlist name' }), { target: { value: 'HeldDraft37' } });
+    const playlistsBefore = useAppStore.getState().playlists.map((p) => p.playlistId);
     expect(saveBtn().disabled).toBe(false); // control: valid draft, no hold → enabled
     const assertRefused = async (label: string) => {
       const savesBefore = cmdCalls('playlist_save');
@@ -3088,8 +3114,12 @@ describe('Settings: backup & restore', () => {
       await act(async () => { setPlaylistsBusy({ importingPlaylists: false, deletingPlaylist: true }); });
       await assertRefused('deletingPlaylist disjunct');
     } finally {
-      invokeSpy.mockRestore();
-      await act(async () => { setPlaylistsBusy({ importingPlaylists: false, deletingPlaylist: false, savingDraft: false }); });
+      try { invokeSpy.mockRestore(); } catch { /* keep restoring */ }
+      try { await act(async () => { setPlaylistsBusy({ importingPlaylists: false, deletingPlaylist: false, savingDraft: false }); }); } catch { /* keep restoring */ }
+    }
+    } finally {
+      try { invokeSpy.mockRestore(); } catch { /* keep restoring */ }
+      try { await act(async () => { setPlaylistsBusy({ importingPlaylists: false, deletingPlaylist: false, savingDraft: false }); }); } catch { /* keep restoring */ }
     }
     // Holds cleared: the valid draft's Save (and the row actions) live again.
     expect(saveBtn().disabled).toBe(false);
@@ -3906,11 +3936,19 @@ describe('Workshop page', () => {
     let retryMode: 'gated' | 'ok' = 'gated';
     const retryStub = vi.fn(async () => { if (retryMode === 'gated') await retryGate; });
     const cancelStub = vi.fn(async () => true);
-    useAppStore.setState({
-      downloadWorkshopItem: retryStub as never,
-      cancelWorkshopDownload: cancelStub as never,
-      downloadsById: { [ID]: { workshopId: ID, title: 'Shared Peaks49', progressPercent: 30, state: 'error', error: 'Disk full' } },
+    // Round-50 #92: stub install act-wrapped + the whole leg in
+    // try/finally (real actions restored in own-try) so a mid-leg
+    // failure cannot strand the gated stubs into later tests.
+    const realDownloadShared = useAppStore.getState().downloadWorkshopItem;
+    const realCancelShared = useAppStore.getState().cancelWorkshopDownload;
+    await act(async () => {
+      useAppStore.setState({
+        downloadWorkshopItem: retryStub as never,
+        cancelWorkshopDownload: cancelStub as never,
+        downloadsById: { [ID]: { workshopId: ID, title: 'Shared Peaks49', progressPercent: 30, state: 'error', error: 'Disk full' } },
+      });
     });
+    try {
     useFeedback.setState({ toasts: [] });
     const card = (await screen.findByText('Shared Peaks49')).closest('.download-card')! as HTMLElement;
     const withinCard = within(card);
@@ -3950,6 +3988,11 @@ describe('Workshop page', () => {
     await act(async () => {});
     expect(retryStub).toHaveBeenCalledTimes(2);
     expect(isDownloadRetrying(ID)).toBe(false);
+    } finally {
+      try { await act(async () => { useAppStore.setState({ downloadWorkshopItem: realDownloadShared, cancelWorkshopDownload: realCancelShared }); }); } catch { /* keep restoring */ }
+      expect(useAppStore.getState().downloadWorkshopItem).toBe(realDownloadShared);
+      expect(useAppStore.getState().cancelWorkshopDownload).toBe(realCancelShared);
+    }
   });
 
   it('round-49 #96: DISMISS-after-error-flip with cancel PENDING (SteamWorkshopView) — the error flip clears the Cancelling mark while the cancel promise is still pending; Dismiss handles the shared flight (entry gone, flight kept), and the late cancel settle stays silent (no not-running toast, no focus steal) while still ending the flight', async () => {
@@ -3960,10 +4003,16 @@ describe('Workshop page', () => {
     let releaseCancel!: () => void;
     const cancelGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
     const cancelStub = vi.fn(async () => { await cancelGate; return false; });
-    useAppStore.setState({
-      cancelWorkshopDownload: cancelStub as never,
-      downloadsById: { [ID]: { workshopId: ID, title: 'Flip Peaks49', progressPercent: 40, state: 'downloading' } },
+    // Round-50 #92: act-wrapped install + try/finally restore (twin of
+    // the retry shared-flight leg above).
+    const realCancelDismiss = useAppStore.getState().cancelWorkshopDownload;
+    await act(async () => {
+      useAppStore.setState({
+        cancelWorkshopDownload: cancelStub as never,
+        downloadsById: { [ID]: { workshopId: ID, title: 'Flip Peaks49', progressPercent: 40, state: 'downloading' } },
+      });
     });
+    try {
     useFeedback.setState({ toasts: [] });
     const card = (await screen.findByText('Flip Peaks49')).closest('.download-card')! as HTMLElement;
     const withinCard = within(card);
@@ -4006,6 +4055,11 @@ describe('Workshop page', () => {
     const card2 = (await screen.findByText('Flip Peaks49')).closest('.download-card')! as HTMLElement;
     await act(async () => { fireEvent.click(within(card2).getByRole('button', { name: 'Cancel download: Flip Peaks49' })); });
     expect(cancelStub).toHaveBeenCalledTimes(2);
+    } finally {
+      try { releaseCancel(); } catch { /* keep restoring */ }
+      try { await act(async () => { useAppStore.setState({ cancelWorkshopDownload: realCancelDismiss }); }); } catch { /* keep restoring */ }
+      expect(useAppStore.getState().cancelWorkshopDownload).toBe(realCancelDismiss);
+    }
   });
 
   it('retries or dismisses a failed download', async () => {
@@ -4078,7 +4132,11 @@ describe('Workshop page', () => {
       // the cleanup steps — a throwing cancel/settle step below must not
       // skip the restore and strand the wrapper into later tests.
       try { await act(async () => { useAppStore.setState({ downloadWorkshopItem: realDownload }); }); } catch { /* keep cleaning up */ }
-      expect(useAppStore.getState().downloadWorkshopItem).toBe(realDownload);
+      // Round-50 #92: identity captured WITHOUT asserting here — the
+      // cancel/settle/delete/verify cleanup below must run first; a
+      // throwing expect here would strand the retry download's timers
+      // into later tests. The identity verify lives at the very end.
+      const downloadRestoredIdentityOk = useAppStore.getState().downloadWorkshopItem === realDownload;
       // The retry above started a real (mock) download whose progress steps
       // may still be pending on timers: cancel and AWAIT it settled so no
       // progress events land after this test (or into a later test's store).
@@ -4120,6 +4178,9 @@ describe('Workshop page', () => {
         const listed = await invoke<Array<{ workshopId?: string }>>('library_list_wallpapers');
         expect(listed.some((w) => w.workshopId === RETRY_ID)).toBe(false);
       });
+      // Round-50 #92: stub identity verified LAST (after every other
+      // cleanup step above has run), then the captured settle failure.
+      expect(downloadRestoredIdentityOk).toBe(true);
       // Round-46 #92: re-surface the captured settle-wait failure only
       // now that the delete + backend verify above have run.
       if (settleFailure) throw settleFailure;
@@ -4439,10 +4500,17 @@ describe('round-43 #92 drives', () => {
       expect(createdId).toBeTruthy();
       await waitFor(() => expect(useAppStore.getState().playlists.some((p) => p.playlistId === createdId)).toBe(true));
       const saved = useAppStore.getState().playlists.find((p) => p.playlistId === createdId)!;
+      // Round-50 #92: persisted asserts are EXACT — the stored row's id
+      // is the very id the save returned (not just truthy), its name is
+      // the typed name, and its mode is the chip-selected photos_only.
+      expect(saved.playlistId).toBe(createdId);
+      expect(saved.name).toBe('ChipPhotos43');
       expect(saved.mode).toBe('photos_only');
       expect(saved.items).toEqual([{ kind: 'photo_api_draw' }]);
-      // Backend verify: playlist_list carries the same mode.
-      const listed = await invoke<Array<{ playlistId: string; mode: string }>>('playlist_list');
+      // Backend verify: playlist_list carries the same exact id + mode.
+      const listed = await invoke<Array<{ playlistId: string; name: string; mode: string }>>('playlist_list');
+      expect(listed.find((p) => p.playlistId === createdId)?.playlistId).toBe(createdId);
+      expect(listed.find((p) => p.playlistId === createdId)?.name).toBe('ChipPhotos43');
       expect(listed.find((p) => p.playlistId === createdId)?.mode).toBe('photos_only');
       // Wallpapers chip on a fresh draft: pressed flips and the picks return.
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'New playlist' })); });
@@ -5163,8 +5231,17 @@ describe('playlist form', () => {
       expect(saved.length).toBe(before + 1);
       const created = saved.find((p) => p.playlistId === createdId)!;
       expect(created).toBeTruthy();
+      // Round-50 #92: EXACT persisted row — id is the save-returned id,
+      // mode is the Wallpapers-chip workshop_only, transition crossfade.
+      expect(created.playlistId).toBe(createdId);
+      expect(created.mode).toBe('workshop_only');
       expect(created.transition?.type).toBe('crossfade');
       expect(created.items.some((i) => i.kind === 'workshop')).toBe(true);
+      const listedCreated = (await invoke<Array<{ playlistId: string; mode: string; transition?: { type: string } }>>('playlist_list'))
+        .find((p) => p.playlistId === createdId);
+      expect(listedCreated?.playlistId).toBe(createdId);
+      expect(listedCreated?.mode).toBe('workshop_only');
+      expect(listedCreated?.transition?.type).toBe('crossfade');
     } finally {
       // Round-42 #92: own-try cleanup pattern (twin of the rotation
       // playlist leg) — mounted setState wrapped in act, each op guarded.
@@ -5418,10 +5495,152 @@ describe('round-43 #96 FPS/battery controls disabled mid-save', () => {
       gated = false;
       try { await act(async () => { releaseUpdate(); }); } catch { /* keep restoring */ }
       try { invokeSpy.mockRestore(); } catch { /* keep restoring */ }
-      expect(internalsOf().invoke).toBe(realInvoke);
+      // Round-50 #92: invoke identity captured, NOT asserted here — the
+      // settings restore + backend verify below are remaining cleanup
+      // that a throwing expect would skip. Verified at the very end.
+      const invokeRestoredIdentityOk = internalsOf().invoke === realInvoke;
       try { await act(async () => { await useAppStore.getState().updateSettings({ fpsCap: fpsBefore }); }); } catch { /* the verify below judges */ }
       const restored = await invoke<{ fpsCap: unknown }>('settings_get');
       expect(restored.fpsCap).toBe(fpsBefore);
+      expect(invokeRestoredIdentityOk).toBe(true);
+    }
+  });
+});
+
+describe('round-50 #92 flight-record legs', () => {
+  it('RETRY-during-cancel flight RECORDS: retry begin registers inFlight + ownerGen==flightGen; a cancel begun during the retry SHARES the record (no new generation, owner unchanged) and its found-settle clears only the Cancelling mark; the retry settle ends the flight (inFlight removed, ownerGen deleted, generation retained)', async () => {
+    await openApp();
+    await goto('Workshop', /^Workshop$/);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Installed' })); });
+    const ID = '65432150';
+    let rejectRetry!: (error: Error) => void;
+    const retryGate = new Promise<void>((_resolve, reject) => { rejectRetry = reject; });
+    const retryStub = vi.fn(async () => { await retryGate; });
+    const cancelStub = vi.fn(async () => true);
+    const realDownload = useAppStore.getState().downloadWorkshopItem;
+    const realCancel = useAppStore.getState().cancelWorkshopDownload;
+    await act(async () => {
+      useAppStore.setState({
+        downloadWorkshopItem: retryStub as never,
+        cancelWorkshopDownload: cancelStub as never,
+        downloadsById: { [ID]: { workshopId: ID, title: 'Record Peaks50', progressPercent: 30, state: 'error', error: 'Disk full' } },
+      });
+    });
+    try {
+      const card = (await screen.findByText('Record Peaks50')).closest('.download-card')! as HTMLElement;
+      const withinCard = within(card);
+      await act(async () => { fireEvent.click(withinCard.getByRole('button', { name: 'Retry download: Record Peaks50' })); });
+      expect(retryStub).toHaveBeenCalledTimes(1);
+      const retryGen = sharedDownloadFlightGen.get(ID);
+      expect(sharedDownloadInFlight.has(ID)).toBe(true);
+      expect(retryGen).toBeGreaterThan(0);
+      expect(sharedDownloadRetryOwnerGen.get(ID)).toBe(retryGen);
+      expect(sharedDownloadDismissHandledGen.get(ID)).toBeUndefined();
+      expect(isDownloadRetrying(ID)).toBe(true);
+      // Progress swaps the card to downloading; cancel DURING the retry.
+      await act(async () => {
+        useAppStore.setState((s) => ({
+          downloadsById: { ...s.downloadsById, [ID]: { ...s.downloadsById[ID], state: 'downloading', error: undefined } },
+        }));
+      });
+      await act(async () => { fireEvent.click(withinCard.getByRole('button', { name: 'Cancel download: Record Peaks50' })); });
+      await act(async () => {});
+      await act(async () => {});
+      expect(cancelStub).toHaveBeenCalledTimes(1);
+      // Shared record untouched by the cancel begin: same generation
+      // (no fresh begin), same owner, still in flight; the found-settle
+      // cleared only its own Cancelling mark.
+      expect(sharedDownloadFlightGen.get(ID)).toBe(retryGen);
+      expect(sharedDownloadRetryOwnerGen.get(ID)).toBe(retryGen);
+      expect(sharedDownloadInFlight.has(ID)).toBe(true);
+      expect(isDownloadCancelling(ID)).toBe(false);
+      expect(isDownloadRetrying(ID)).toBe(true);
+      // Retry settle ends the shared flight + owner record.
+      rejectRetry(new Error('retry record exploded50'));
+      await act(async () => {});
+      await act(async () => {});
+      expect(isDownloadRetrying(ID)).toBe(false);
+      expect(sharedDownloadInFlight.has(ID)).toBe(false);
+      expect(sharedDownloadRetryOwnerGen.get(ID)).toBeUndefined();
+      expect(sharedDownloadFlightGen.get(ID)).toBe(retryGen);
+    } finally {
+      try { await act(async () => { useAppStore.setState({ downloadWorkshopItem: realDownload, cancelWorkshopDownload: realCancel }); }); } catch { /* keep restoring */ }
+      expect(useAppStore.getState().downloadWorkshopItem).toBe(realDownload);
+      expect(useAppStore.getState().cancelWorkshopDownload).toBe(realCancel);
+    }
+  });
+
+  it('DISMISS late-settle flight-end RECORDS: error flip keeps the in-flight record; dismiss bumps flightGen + dismissHandledGen to the same value WITHOUT ending the flight; the late cancel settle ends it (inFlight removed, generations retained); a fresh cancel after the new download begins a NEW generation (dismissHandled cleared, inFlight re-registered)', async () => {
+    await openApp();
+    await goto('Workshop', /^Workshop$/);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Installed' })); });
+    const ID = '77700150';
+    let releaseCancel!: () => void;
+    const cancelGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+    let releaseSecondCancel!: () => void;
+    const secondCancelGate = new Promise<void>((resolve) => { releaseSecondCancel = resolve; });
+    const cancelStub = vi.fn(async () => {
+      // First cancel gated on gate 1 (released for the late settle);
+      // the FRESH cancel gets its own never-yet-released gate so its
+      // flight record is still live when asserted below.
+      if (cancelStub.mock.calls.length <= 1) await cancelGate; else await secondCancelGate;
+      return false;
+    });
+    const realCancel = useAppStore.getState().cancelWorkshopDownload;
+    await act(async () => {
+      useAppStore.setState({
+        cancelWorkshopDownload: cancelStub as never,
+        downloadsById: { [ID]: { workshopId: ID, title: 'Record Flip50', progressPercent: 40, state: 'downloading' } },
+      });
+    });
+    try {
+      const card = (await screen.findByText('Record Flip50')).closest('.download-card')! as HTMLElement;
+      const withinCard = within(card);
+      await act(async () => { fireEvent.click(withinCard.getByRole('button', { name: 'Cancel download: Record Flip50' })); });
+      expect(cancelStub).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(withinCard.getByRole('button', { name: 'Cancel download: Record Flip50' }).textContent).toContain('Cancelling…'));
+      const genAtCancel = sharedDownloadFlightGen.get(ID);
+      expect(sharedDownloadInFlight.has(ID)).toBe(true);
+      expect(sharedDownloadDismissHandledGen.get(ID)).toBeUndefined();
+      // Error flip: Cancelling mark clears, flight RECORD survives.
+      await act(async () => {
+        useAppStore.setState((s) => ({
+          downloadsById: { ...s.downloadsById, [ID]: { ...s.downloadsById[ID], state: 'error', error: 'Disk full50' } },
+        }));
+      });
+      expect(withinCard.getByRole('button', { name: 'Dismiss download: Record Flip50' })).toBeTruthy();
+      expect(sharedDownloadInFlight.has(ID)).toBe(true);
+      expect(sharedDownloadFlightGen.get(ID)).toBe(genAtCancel);
+      // Dismiss: bumps both generations together, entry gone, flight KEPT.
+      const installedSearch = screen.getByRole('searchbox', { name: 'Search Workshop library' }) as HTMLInputElement;
+      installedSearch.focus();
+      await act(async () => { fireEvent.click(withinCard.getByRole('button', { name: 'Dismiss download: Record Flip50' })); });
+      expect(useAppStore.getState().downloadsById[ID]).toBeUndefined();
+      expect(sharedDownloadFlightGen.get(ID)).toBe((genAtCancel ?? 0) + 1);
+      expect(sharedDownloadDismissHandledGen.get(ID)).toBe(sharedDownloadFlightGen.get(ID));
+      expect(sharedDownloadInFlight.has(ID)).toBe(true);
+      // Late settle: silent (handled) AND ends the flight record.
+      await act(async () => { releaseCancel(); });
+      await act(async () => {});
+      await act(async () => {});
+      expect(useFeedback.getState().toasts.some((t) => t.message.includes('not running yet'))).toBe(false);
+      expect(sharedDownloadInFlight.has(ID)).toBe(false);
+      expect(sharedDownloadFlightGen.get(ID)).toBe((genAtCancel ?? 0) + 1);
+      // Fresh download, fresh cancel: NEW generation, handled-gen cleared.
+      await act(async () => {
+        useAppStore.setState({ downloadsById: { [ID]: { workshopId: ID, title: 'Record Flip50', progressPercent: 10, state: 'downloading' } } });
+      });
+      const card2 = (await screen.findByText('Record Flip50')).closest('.download-card')! as HTMLElement;
+      await act(async () => { fireEvent.click(within(card2).getByRole('button', { name: 'Cancel download: Record Flip50' })); });
+      expect(cancelStub).toHaveBeenCalledTimes(2);
+      expect(sharedDownloadFlightGen.get(ID)).toBe((genAtCancel ?? 0) + 2);
+      expect(sharedDownloadDismissHandledGen.get(ID)).toBeUndefined();
+      expect(sharedDownloadInFlight.has(ID)).toBe(true);
+    } finally {
+      try { releaseCancel(); } catch { /* keep restoring */ }
+      try { releaseSecondCancel(); } catch { /* keep restoring */ }
+      try { await act(async () => { useAppStore.setState({ cancelWorkshopDownload: realCancel }); }); } catch { /* keep restoring */ }
+      expect(useAppStore.getState().cancelWorkshopDownload).toBe(realCancel);
     }
   });
 });

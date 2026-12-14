@@ -1,4 +1,18 @@
 (() => {
+  // Native timer/frame references captured at script load (round-50):
+  // this stage script runs BEFORE the playback preload's init script,
+  // which replaces `window.setTimeout`/`requestAnimationFrame` with
+  // host-freeze-aware wraps. The ready handshake below is host
+  // plumbing, not page animation/timer work, so it must not ride
+  // those wraps (a frozen timer/frame while paused would strand the
+  // handshake) — it arms through these captured natives instead.
+  // Captured as bare globals (the stage tests provide them only
+  // there; in a browser they are the window's own), invoked below
+  // with `window` as receiver, as the natives require.
+  let nativeSetTimeout;
+  try { nativeSetTimeout = typeof setTimeout === 'function' ? setTimeout : undefined; } catch { nativeSetTimeout = undefined; }
+  let nativeRequestAnimationFrame;
+  try { nativeRequestAnimationFrame = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : undefined; } catch { nativeRequestAnimationFrame = undefined; }
   // Top-frame gate (round-39): conceal ONLY the top frame. This init
   // script also runs in subframes, but the host reveals only the top
   // document — a subframe concealed at opacity 0 would never be
@@ -85,7 +99,10 @@
     let armed = false;
     pendingAttempts += 1;
     try {
-      setTimeout(attemptSendReady, 200);
+      // Captured-at-load native (round-50, see the top of this IIFE):
+      // never the preload's later `window.setTimeout` wrap.
+      if (typeof nativeSetTimeout !== 'function') throw new TypeError('setTimeout unavailable');
+      nativeSetTimeout.call(window, attemptSendReady, 200);
       armed = true;
     } catch (err) {
       pendingAttempts = Math.max(0, pendingAttempts - 1);
@@ -93,13 +110,14 @@
     }
     pendingAttempts += 1;
     try {
-      requestAnimationFrame(() => {
+      if (typeof nativeRequestAnimationFrame !== 'function') throw new TypeError('requestAnimationFrame unavailable');
+      nativeRequestAnimationFrame.call(window, () => {
         // The inner request is this leg's send attempt: if it throws,
         // the leg is exhausted unsent (round-40, via
         // `noteAttemptExhausted` in the catch) and the error still
         // propagates to the frame caller.
         try {
-          requestAnimationFrame(attemptSendReady);
+          nativeRequestAnimationFrame.call(window, attemptSendReady);
         } catch (err) {
           noteAttemptExhausted();
           throw err;

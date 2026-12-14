@@ -64,11 +64,11 @@ pub use scene_math::{
     PassMatrices,
 };
 pub use scene_renderer::{
-    blend_bounded_wgsl, bloom_bind_group_layout_entries, composition_capture_matrix,
-    layer_local_projection, layer_quad_vertices, pack_uniform_block,
-    particle_refract_bind_group_layout_entries, predecode_textures, simple_layout_entries,
-    texture_bind_group_layout_entries, FrameUniformInputs, LayerVertex, PredecodedTextures,
-    SceneRenderer, UniformValues,
+    blend_bounded_wgsl, bloom_bind_group_layout_entries, color_blend_backdrop_layout_entries,
+    composition_capture_matrix, layer_local_projection, layer_quad_vertices, layer_vertex_layout,
+    pack_uniform_block, particle_refract_bind_group_layout_entries, predecode_textures,
+    simple_layout_entries, texture_bind_group_layout_entries, FrameUniformInputs, LayerVertex,
+    PredecodedTextures, SceneRenderer, UniformValues, COMPOSITE_ATTRS,
 };
 pub use shader_preprocessor::{
     apply_fragment_texcoord_compatibility, apply_linked_varying_compatibility, builtin_uniform,

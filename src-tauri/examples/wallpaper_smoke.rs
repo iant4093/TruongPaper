@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "scene_particle.wgsl",
             truongpaper_renderer::scene_renderer::SCENE_PARTICLE_WGSL,
         );
-        let overlay = make_module("photo_overlay.wgsl", truongpaper_renderer::OVERLAY_WGSL);
+        let _overlay = make_module("photo_overlay.wgsl", truongpaper_renderer::OVERLAY_WGSL);
         // Model3d shader in its production bounded variant: the
         // half-range (±32752) source clamp `ensure_pipeline` builds via
         // its inline replaces is exactly `blend_bounded_wgsl(..,
@@ -144,24 +144,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             attributes: &truongpaper_renderer::scene_renderer::PARTICLE_ATTRS,
         };
         // LayerVertex layout consumed by scene_composite's vs_main
-        // (@location(0) vec3 position, @location(1) vec2 uv).
-        const COMPOSITE_ATTRS: &[wgpu::VertexAttribute] = &[
-            wgpu::VertexAttribute {
-                offset: 0,
-                shader_location: 0,
-                format: wgpu::VertexFormat::Float32x3,
-            },
-            wgpu::VertexAttribute {
-                offset: 12,
-                shader_location: 1,
-                format: wgpu::VertexFormat::Float32x2,
-            },
-        ];
-        let composite_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<truongpaper_renderer::LayerVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: COMPOSITE_ATTRS,
-        };
+        // (@location(0) vec3 position, @location(1) vec2 uv): the
+        // PRODUCTION attrs + layout builder (not a hand copy), so a
+        // production layout change is validated here.
+        let composite_layout =
+            truongpaper_renderer::layer_vertex_layout(&truongpaper_renderer::COMPOSITE_ATTRS);
 
         // Explicit bind-group/pipeline layouts matching production
         // entries (instead of auto layouts): the scene simple layout
@@ -179,51 +166,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 bind_group_layouts: &[&simple_layout],
                 push_constant_ranges: &[],
             });
+        // Production backdrop entries (exported helper), not a hand copy.
         let backdrop_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene_color_blend_backdrop"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            }],
+            entries: &truongpaper_renderer::color_blend_backdrop_layout_entries(),
         });
         let layer_color_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene_layer_color_layout"),
             bind_group_layouts: &[&simple_layout, &backdrop_layout],
             push_constant_ranges: &[],
         });
-        let overlay_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("photo_overlay"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let overlay_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("photo_overlay"),
-                bind_group_layouts: &[&overlay_bgl],
-                push_constant_ranges: &[],
-            });
+        // Photo overlay: no hand-built layout here — the production
+        // `PhotoOverlay::new` constructions below validate its entries.
         let model_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("model3d_bgl"),
             entries: &[
@@ -271,29 +225,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 bind_group_layouts: &[&model_bgl],
                 push_constant_ranges: &[],
             });
-        // ModelVertex layout consumed by model3d's vs_main (production
-        // `ensure_pipeline` attrs, stride = size_of::<ModelVertex>()).
-        const MODEL_ATTRS: &[wgpu::VertexAttribute] = &[
-            wgpu::VertexAttribute {
-                offset: 0,
-                shader_location: 0,
-                format: wgpu::VertexFormat::Float32x3,
-            },
-            wgpu::VertexAttribute {
-                offset: 12,
-                shader_location: 1,
-                format: wgpu::VertexFormat::Float32x3,
-            },
-            wgpu::VertexAttribute {
-                offset: 24,
-                shader_location: 2,
-                format: wgpu::VertexFormat::Float32x2,
-            },
-        ];
+        // ModelVertex layout consumed by model3d's vs_main: the
+        // PRODUCTION attrs (not a hand copy), with the size/layout
+        // asserted against the struct so a stride/offset drift fails
+        // here even though both sides now share the const.
+        assert_eq!(
+            std::mem::size_of::<truongpaper_renderer::model3d::ModelVertex>(),
+            32
+        );
+        assert_eq!(
+            truongpaper_renderer::model3d::MODEL_VERTEX_ATTRS[0].offset,
+            std::mem::offset_of!(truongpaper_renderer::model3d::ModelVertex, position) as u64
+        );
+        assert_eq!(
+            truongpaper_renderer::model3d::MODEL_VERTEX_ATTRS[1].offset,
+            std::mem::offset_of!(truongpaper_renderer::model3d::ModelVertex, normal) as u64
+        );
+        assert_eq!(
+            truongpaper_renderer::model3d::MODEL_VERTEX_ATTRS[2].offset,
+            std::mem::offset_of!(truongpaper_renderer::model3d::ModelVertex, uv) as u64
+        );
         let model_layout = wgpu::VertexBufferLayout {
-            array_stride: 32,
+            array_stride: std::mem::size_of::<truongpaper_renderer::model3d::ModelVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: MODEL_ATTRS,
+            attributes: &truongpaper_renderer::model3d::MODEL_VERTEX_ATTRS,
         };
 
         // Production layouts/formats for the compositor-family passes
@@ -574,53 +529,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             HDR_FORMAT,
             wgpu::PrimitiveState::default(),
         );
-        // Photo overlay caption strip (production `PhotoOverlay::new`
-        // entries + alpha blending).
-        build(
-            "photo_overlay".into(),
-            &modules[overlay].1,
-            "vs_main",
-            "fs_main",
-            &[],
-            Some(&overlay_pipeline_layout),
-            Some(wgpu::BlendState::ALPHA_BLENDING),
-            None,
-            TARGET,
-            wgpu::PrimitiveState::default(),
-        );
-        // Production draws the overlay into the surface format, which
-        // is Rgba8UnormSrgb on most adapters: validate that pairing
-        // too, not only the linear TARGET above (and BGRA below).
+        // Photo overlay caption strip through the PRODUCTION builder
+        // (`PhotoOverlay::new` builds its shader module, bind-group
+        // layout, pipeline layout and pipeline internally — any
+        // validation error surfaces in the error scope below) at the
+        // linear target and, when offered, the sRGB surface formats
+        // production actually draws into.
+        let _overlay_prod = truongpaper_renderer::PhotoOverlay::new(&device, TARGET);
         let rgba_srgb_offered = adapter
             .get_texture_format_features(wgpu::TextureFormat::Rgba8UnormSrgb)
             .allowed_usages
             .contains(wgpu::TextureUsages::RENDER_ATTACHMENT);
         if rgba_srgb_offered {
-            build(
-                "photo_overlay @ rgba8unormsrgb".into(),
-                &modules[overlay].1,
-                "vs_main",
-                "fs_main",
-                &[],
-                Some(&overlay_pipeline_layout),
-                Some(wgpu::BlendState::ALPHA_BLENDING),
-                None,
+            let _overlay_srgb = truongpaper_renderer::PhotoOverlay::new(
+                &device,
                 wgpu::TextureFormat::Rgba8UnormSrgb,
-                wgpu::PrimitiveState::default(),
             );
         }
         if bgra_srgb_offered {
-            build(
-                "photo_overlay @ bgra8unormsrgb".into(),
-                &modules[overlay].1,
-                "vs_main",
-                "fs_main",
-                &[],
-                Some(&overlay_pipeline_layout),
-                Some(wgpu::BlendState::ALPHA_BLENDING),
-                None,
+            let _overlay_bgra = truongpaper_renderer::PhotoOverlay::new(
+                &device,
                 wgpu::TextureFormat::Bgra8UnormSrgb,
-                wgpu::PrimitiveState::default(),
             );
         }
         // Model3d (production `ensure_pipeline`: bounded variant
@@ -851,6 +780,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "core/models/util/composelayer.json",
                 r#"{ "passthrough": true, "autosize": true }"#,
             )?;
+            // Predecode fixture: an Image layer with a real `.tex`
+            // texture, so the predecode map below must carry its
+            // decoded contents (not just load without warnings).
+            write(
+                "models/pic.json",
+                r#"{ "material": "materials/pic.json", "width": 8, "height": 8 }"#,
+            )?;
+            write(
+                "materials/pic.json",
+                r#"{ "passes": [ { "shader": "genericimage2", "blending": "translucent", "textures": ["pic"] } ] }"#,
+            )?;
+            {
+                // Uncompressed RGBA8888 `.tex` (TEXV0005/TEXB0003, one
+                // mip): first texel distinct, the rest a flat fill.
+                let mut rgba = vec![200u8, 100, 50, 255].repeat(64);
+                rgba[0..4].copy_from_slice(&[10, 20, 30, 255]);
+                let mut b: Vec<u8> = Vec::new();
+                let cstr = |b: &mut Vec<u8>, s: &str| {
+                    b.extend_from_slice(s.as_bytes());
+                    b.push(0);
+                };
+                cstr(&mut b, "TEXV0005");
+                cstr(&mut b, "TEXI0001");
+                for v in [0i32, 0, 8, 8, 8, 8, 0] {
+                    b.extend(v.to_le_bytes());
+                }
+                cstr(&mut b, "TEXB0003");
+                for v in [1i32, -1, 1, 8, 8, 0, 0, rgba.len() as i32] {
+                    b.extend(v.to_le_bytes());
+                }
+                b.extend_from_slice(&rgba);
+                let path = smoke_dir.join("materials/pic.tex");
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                std::fs::write(path, &b)?;
+            }
             write(
                 "scene.json",
                 r#"{ "general": { "orthogonalprojection": { "width": 64, "height": 64 },
@@ -862,7 +826,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "effects": [ { "file": "effects/tint/effect.json", "passes": [
                         { "constantshadervalues": { "color": "1 0 0", "alpha": 1.0 } } ] } ] },
                   { "id": 2, "name": "Child", "image": "models/solid.json", "parent": 1,
-                    "origin": "0 0 0", "size": "8 8", "color": "1 1 1" } ] }"#,
+                    "origin": "0 0 0", "size": "8 8", "color": "1 1 1" },
+                  { "id": 3, "name": "Pic", "image": "models/pic.json",
+                    "origin": "8 8 0", "size": "8 8" } ] }"#,
             )?;
             let bundled = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("resources/core-assets/assets");
@@ -917,6 +883,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // thread, then load_with_decoded (like desktop_host), not
             // the synchronous decode-in-load path.
             let predecoded = truongpaper_renderer::predecode_textures(&vfs, &graph, &|| true);
+            // The predecode map must carry the Pic layer's texture
+            // decoded (dims + first texel), not merely be non-empty.
+            match predecoded.get("materials/pic.tex") {
+                Some(Ok(truongpaper_renderer::scene_renderer::TexDecode::Image(d))) => {
+                    if d.width != 8
+                        || d.height != 8
+                        || d.rgba.len() != 8 * 8 * 4
+                        || d.rgba[..4] != [10, 20, 30, 255]
+                    {
+                        return Err(format!(
+                            "predecoded pic.tex contents mismatch: {}x{} len={} first4={:?}",
+                            d.width,
+                            d.height,
+                            d.rgba.len(),
+                            &d.rgba[..d.rgba.len().min(4)]
+                        )
+                        .into());
+                    }
+                }
+                Some(Ok(truongpaper_renderer::scene_renderer::TexDecode::EmbeddedVideo {
+                    ..
+                })) => {
+                    return Err("predecoded pic.tex unexpectedly an embedded video".into());
+                }
+                Some(Err(e)) => {
+                    return Err(format!("predecoded pic.tex failed to decode: {e}").into());
+                }
+                None => {
+                    return Err("predecoded map missing materials/pic.tex".into());
+                }
+            }
             let warnings = renderer.load_with_decoded(&device, &queue, &vfs, &graph, predecoded);
             if !warnings.is_empty() {
                 return Err(format!("production WE pass load warnings: {warnings:?}").into());
@@ -1022,7 +1019,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     // Bloom halo: red bleed OUTSIDE the child's rect
                     // (child is 8x8 centred near (48, 32): cols
-                    // 44..=51, rows 28..=36), bounded to a halo band
+                    // 44..=51, rows 28..=35), bounded to a halo band
                     // around that rect — within 8px on every side,
                     // above and below included — so red elsewhere in
                     // the frame (a far-away red pixel in the same row
@@ -1039,8 +1036,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     let dy = if y < 28 {
                         28 - y
-                    } else if y > 36 {
-                        y - 36
+                    } else if y > 35 {
+                        y - 35
                     } else {
                         0
                     };
@@ -1067,6 +1064,695 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into());
             }
             // `_smoke_guard` removes the temp dir at block exit.
+        }
+
+        // REFRACT particle drawn: one sprite quad with a +x-tilted
+        // normal must refract the backdrop sample across the
+        // red/blue boundary — the pixel just left of the boundary
+        // comes out blue, proving the refract draw actually ran (a
+        // plain mask/backdrop copy leaves it red).
+        {
+            use wgpu::util::DeviceExt as _;
+            let f16_to_f32 = |bits: u16| -> f32 {
+                let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+                let exp = ((bits >> 10) & 0x1f) as i32;
+                let frac = (bits & 0x3ff) as f32;
+                match exp {
+                    0 => sign * frac * 2f32.powi(-24),
+                    31 => {
+                        if frac == 0.0 {
+                            sign * f32::INFINITY
+                        } else {
+                            f32::NAN
+                        }
+                    }
+                    _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+                }
+            };
+            let mk_tex = |label: &str, fill: &dyn Fn(u32, u32) -> [u8; 4]| {
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: 64,
+                        height: 64,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let data: Vec<u8> = (0..64 * 64).flat_map(|i| fill(i % 64, i / 64)).collect();
+                queue.write_texture(
+                    tex.as_image_copy(),
+                    &data,
+                    wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(64 * 4),
+                        rows_per_image: Some(64),
+                    },
+                    wgpu::Extent3d {
+                        width: 64,
+                        height: 64,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                tex
+            };
+            // Backdrop: left half red, right half blue. Normal: +x tilt
+            // (255, 128) -> n.x ~= 1 -> +6.4px refraction offset at
+            // amount 1. Mask: opaque white.
+            let backdrop = mk_tex("smoke_refract_backdrop", &|x, _| {
+                if x < 32 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                }
+            });
+            let normal = mk_tex("smoke_refract_normal", &|_, _| [255, 128, 255, 255]);
+            let mask = mk_tex("smoke_refract_mask", &|_, _| [255, 255, 255, 255]);
+            let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            });
+            // Group 0: production simple layout (identity mvp, white color).
+            let mut ugb: Vec<u8> = Vec::new();
+            for i in 0..16 {
+                let v = if i % 5 == 0 { 1.0f32 } else { 0.0 };
+                ugb.extend(v.to_le_bytes());
+            }
+            ugb.extend([1.0f32, 1.0, 1.0, 1.0].iter().flat_map(|v| v.to_le_bytes()));
+            let uni = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("smoke_refract_uniforms"),
+                contents: &ugb,
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let group0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("smoke_refract_g0"),
+                layout: &simple_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uni.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(
+                            &mask.create_view(&Default::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                ],
+            });
+            // Group 1: production refract entries (normal, backdrop, params).
+            let mut pgb: Vec<u8> = Vec::new();
+            for v in [1.0f32, 0.0, 0.0, 0.0, 64.0, 64.0, 0.0, 0.0] {
+                pgb.extend(v.to_le_bytes());
+            }
+            let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("smoke_refract_params"),
+                contents: &pgb,
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let group1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("smoke_refract_g1"),
+                layout: &refract_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(
+                            &normal.create_view(&Default::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(
+                            &backdrop.create_view(&Default::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: params.as_entire_binding(),
+                    },
+                ],
+            });
+            let refract_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("smoke_refract_draw"),
+                layout: Some(&refract_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &modules[refract].1,
+                    entry_point: Some("vs_main"),
+                    buffers: &[particle_layout.clone()],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &modules[refract].1,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::SrcAlpha,
+                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::Zero,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
+            // One sprite quad (68-byte SpriteParticleVertex stride):
+            // corners uv (0,0),(1,0),(1,1),(0,1) at half-size 0.5 -> the
+            // centre half of the frame (pixels 16..48).
+            let mut vtx: Vec<u8> = Vec::new();
+            for (u, v) in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                for f in [
+                    0.0f32, 0.0, 0.0, u, v, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, u, v,
+                ] {
+                    vtx.extend(f.to_le_bytes());
+                }
+            }
+            let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("smoke_refract_verts"),
+                contents: &vtx,
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            // Vertex order here is TL,TR,BR,BL (uv corners), so the
+            // shared diagonal is TL-BR: indices [0,1,2, 0,2,3] (the
+            // production QUAD_INDICES assumes its BL,BR,TL,TR order).
+            let mut idx_bytes: Vec<u8> = Vec::new();
+            for i in [0u16, 1, 2, 0, 2, 3] {
+                idx_bytes.extend(i.to_le_bytes());
+            }
+            let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("smoke_refract_indices"),
+                contents: &idx_bytes,
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("smoke_refract_target"),
+                size: wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let tview = target.create_view(&Default::default());
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("smoke_refract_readback"),
+                size: (512 * 64) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("smoke_refract_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &tview,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(&refract_pipe);
+                pass.set_bind_group(0, &group0, &[]);
+                pass.set_bind_group(1, &group1, &[]);
+                pass.set_vertex_buffer(0, vbuf.slice(..));
+                pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..6, 0, 0..1);
+            }
+            encoder.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture {
+                    texture: &target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::ImageCopyBuffer {
+                    buffer: &readback,
+                    layout: wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(512),
+                        rows_per_image: Some(64),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(Some(encoder.finish()));
+            let slice = readback.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::Maintain::Wait);
+            if let Some(err) = device.pop_error_scope().await {
+                return Err(format!("refract draw validation failed: {err}").into());
+            }
+            let data = slice.get_mapped_range();
+            let px = |x: u32, y: u32| -> [f32; 4] {
+                let i = ((y * 64 + x) * 8) as usize;
+                [
+                    f16_to_f32(u16::from_le_bytes([data[i], data[i + 1]])),
+                    f16_to_f32(u16::from_le_bytes([data[i + 2], data[i + 3]])),
+                    f16_to_f32(u16::from_le_bytes([data[i + 4], data[i + 5]])),
+                    f16_to_f32(u16::from_le_bytes([data[i + 6], data[i + 7]])),
+                ]
+            };
+            let shifted = px(28, 32);
+            let unshifted = px(20, 32);
+            let outside = px(4, 4);
+            if !(shifted[2] > 0.5 && shifted[0] < 0.25) {
+                return Err(format!(
+                    "refract pixel left of the boundary must sample blue across it, got {shifted:?}"
+                )
+                .into());
+            }
+            if !(unshifted[0] > 0.5 && unshifted[2] < 0.25) {
+                return Err(format!(
+                    "refract pixel well left of the boundary must stay red, got {unshifted:?}"
+                )
+                .into());
+            }
+            if outside.iter().any(|c| *c > 0.05) {
+                return Err(format!(
+                    "refract corner outside the quad must stay clear, got {outside:?}"
+                )
+                .into());
+            }
+        }
+
+        // Puppet GPU render: a synthetic MDLV puppet (mesh + one-bone
+        // skeleton + one-frame idle) through the production
+        // SceneGraph -> SceneRenderer path must draw skinned pixels at
+        // the layer centre (not fall back to a flat quad diagnostic).
+        {
+            let smoke_dir = std::env::temp_dir()
+                .join(format!("truongpaper-smoke-puppet-{}", std::process::id()));
+            let _smoke_guard = SmokeDirGuard::new(smoke_dir.clone());
+            let mut b: Vec<u8> = b"MDLV0023\0".to_vec();
+            b.extend([0u8; 3]);
+            b.extend(1u32.to_le_bytes());
+            b.extend((3 * 80u32).to_le_bytes());
+            let mut vertex = |pos: [f32; 3]| {
+                for v in pos {
+                    b.extend(v.to_le_bytes());
+                }
+                for _ in 0..4 {
+                    b.extend(0u32.to_le_bytes());
+                }
+                for v in [1.0f32, 0.0, 0.0, 0.0] {
+                    b.extend(v.to_le_bytes());
+                }
+                b.extend([0u8; 28]);
+                for v in [0.5f32, 0.5] {
+                    b.extend(v.to_le_bytes());
+                }
+            };
+            vertex([-16.0, -16.0, 0.0]);
+            vertex([16.0, -16.0, 0.0]);
+            vertex([0.0, 16.0, 0.0]);
+            b.extend(6u32.to_le_bytes());
+            for i in [0u16, 1, 2] {
+                b.extend(i.to_le_bytes());
+            }
+            let cstr = |b: &mut Vec<u8>, s: &str| {
+                b.extend_from_slice(s.as_bytes());
+                b.push(0);
+            };
+            cstr(&mut b, "MDLS0001");
+            b.extend(0u32.to_le_bytes());
+            b.extend(1u16.to_le_bytes());
+            b.extend(0u16.to_le_bytes());
+            cstr(&mut b, "root");
+            b.extend(0i32.to_le_bytes());
+            b.extend(u32::MAX.to_le_bytes());
+            b.extend(64u32.to_le_bytes());
+            for i in 0..16 {
+                b.extend((if i % 5 == 0 { 1.0f32 } else { 0.0 }).to_le_bytes());
+            }
+            cstr(&mut b, "");
+            cstr(&mut b, "MDLA0004");
+            b.extend(0u32.to_le_bytes());
+            b.extend(1u32.to_le_bytes());
+            b.extend(0i32.to_le_bytes());
+            b.extend(7i32.to_le_bytes());
+            b.extend(0i32.to_le_bytes());
+            cstr(&mut b, "");
+            cstr(&mut b, "wave");
+            cstr(&mut b, "loop");
+            b.extend(1.0f32.to_le_bytes());
+            b.extend(1i32.to_le_bytes());
+            b.extend(0i32.to_le_bytes());
+            b.extend(1u32.to_le_bytes());
+            b.extend(0i32.to_le_bytes());
+            b.extend(36u32.to_le_bytes());
+            for v in [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0] {
+                b.extend(v.to_le_bytes());
+            }
+            b.extend(0u32.to_le_bytes());
+            let write = |rel: &str, content: &[u8]| -> Result<(), Box<dyn std::error::Error>> {
+                let path = smoke_dir.join(rel);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(path, content)?;
+                Ok(())
+            };
+            write("models/puppet.mdl", &b)?;
+            write(
+                "models/puppet.json",
+                br#"{ "puppet": "models/puppet.mdl", "width": 64, "height": 64 }"#,
+            )?;
+            write(
+                "scene.json",
+                br#"{ "general": { "orthogonalprojection": { "width": 64, "height": 64 },
+                       "clearcolor": "0 0 0" },
+                "objects": [
+                  { "id": 1, "name": "Puppet", "image": "models/puppet.json",
+                    "origin": "32 32 0", "size": "64 64" } ] }"#,
+            )?;
+            let bundled = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("resources/core-assets/assets");
+            let vfs = truongpaper_we_formats::WeVirtualFileSystem::mount(
+                smoke_dir.clone(),
+                smoke_dir.join("core"),
+            )
+            .with_bundled_assets_dir(Some(bundled));
+            let graph = truongpaper_renderer::SceneGraph::load(
+                &vfs,
+                "scene.json",
+                None,
+                truongpaper_renderer::CameraState::new().pointer,
+            )
+            .map_err(|e| format!("puppet smoke scene load failed: {e}"))?;
+            let mut renderer = truongpaper_renderer::SceneRenderer::new(
+                &device,
+                &queue,
+                truongpaper_renderer::scene_renderer::HDR_FORMAT,
+                graph.scene_size,
+            );
+            let warnings = renderer.load(&device, &queue, &vfs, &graph);
+            if !warnings.is_empty() {
+                return Err(format!("puppet smoke load warnings: {warnings:?}").into());
+            }
+            let diags = renderer.diagnostics();
+            if !diags.is_empty() {
+                return Err(format!("puppet smoke renderer diagnostics: {diags:?}").into());
+            }
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("smoke_puppet_target"),
+                size: wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: truongpaper_renderer::scene_renderer::HDR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = target.create_view(&Default::default());
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.render(
+                &device,
+                &queue,
+                &mut encoder,
+                &view,
+                &graph,
+                &truongpaper_renderer::CameraState::new(),
+                &truongpaper_renderer::FrameUniformInputs::default(),
+            );
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("smoke_puppet_readback"),
+                size: (512 * 64) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture {
+                    texture: &target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::ImageCopyBuffer {
+                    buffer: &buffer,
+                    layout: wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(512),
+                        rows_per_image: Some(64),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(Some(encoder.finish()));
+            let slice = buffer.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::Maintain::Wait);
+            let f16_to_f32 = |bits: u16| -> f32 {
+                let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+                let exp = ((bits >> 10) & 0x1f) as i32;
+                let frac = (bits & 0x3ff) as f32;
+                match exp {
+                    0 => sign * frac * 2f32.powi(-24),
+                    31 => {
+                        if frac == 0.0 {
+                            sign * f32::INFINITY
+                        } else {
+                            f32::NAN
+                        }
+                    }
+                    _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+                }
+            };
+            let data = slice.get_mapped_range();
+            let i = ((32 * 64 + 32) * 8) as usize;
+            let center = f16_to_f32(u16::from_le_bytes([data[i], data[i + 1]]));
+            let mut max_lum = 0.0f32;
+            for px in data.chunks_exact(8) {
+                let r = f16_to_f32(u16::from_le_bytes([px[0], px[1]]));
+                if r.is_finite() && r > max_lum {
+                    max_lum = r;
+                }
+            }
+            if center < 0.3 && max_lum < 0.3 {
+                return Err(format!(
+                    "puppet GPU render drew no pixels (center={center}, max={max_lum})"
+                )
+                .into());
+            }
+        }
+
+        // Embedded-video GPU load/upload/render: an FIF_MP4 `.tex`
+        // behind a plain image layer must decode to the white
+        // placeholder texture, register in `embedded_video_paths`,
+        // and draw white across the layer.
+        {
+            let smoke_dir = std::env::temp_dir()
+                .join(format!("truongpaper-smoke-video-{}", std::process::id()));
+            let _smoke_guard = SmokeDirGuard::new(smoke_dir.clone());
+            let write = |rel: &str, content: &[u8]| -> Result<(), Box<dyn std::error::Error>> {
+                let path = smoke_dir.join(rel);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(path, content)?;
+                Ok(())
+            };
+            write(
+                "models/vid.json",
+                br#"{ "material": "materials/vid.json", "width": 64, "height": 64 }"#,
+            )?;
+            write(
+                "materials/vid.json",
+                br#"{ "passes": [ { "shader": "genericimage2", "blending": "translucent", "textures": ["vid"] } ] }"#,
+            )?;
+            {
+                // TEXV0005/TEXB0003 with FIF_MP4 (35) and a minimal
+                // `ftyp` payload: the loader routes it to the embedded
+                // video placeholder sized from the header (64x64).
+                let payload: [u8; 24] = [
+                    0, 0, 0, 24, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm', 0, 0, 0, 0, b'i',
+                    b's', b'o', b'm', b'i', b's', b'o', b'6',
+                ];
+                let mut b: Vec<u8> = Vec::new();
+                let cstr = |b: &mut Vec<u8>, s: &str| {
+                    b.extend_from_slice(s.as_bytes());
+                    b.push(0);
+                };
+                cstr(&mut b, "TEXV0005");
+                cstr(&mut b, "TEXI0001");
+                for v in [0i32, 0, 64, 64, 64, 64, 0] {
+                    b.extend(v.to_le_bytes());
+                }
+                cstr(&mut b, "TEXB0003");
+                for v in [1i32, 35, 1, 64, 64, 0, 0, payload.len() as i32] {
+                    b.extend(v.to_le_bytes());
+                }
+                b.extend_from_slice(&payload);
+                write("materials/vid.tex", &b)?;
+            }
+            write(
+                "scene.json",
+                br#"{ "general": { "orthogonalprojection": { "width": 64, "height": 64 },
+                       "clearcolor": "0 0 0" },
+                "objects": [
+                  { "id": 1, "name": "Vid", "image": "models/vid.json",
+                    "origin": "32 32 0", "size": "64 64" } ] }"#,
+            )?;
+            let bundled = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("resources/core-assets/assets");
+            let vfs = truongpaper_we_formats::WeVirtualFileSystem::mount(
+                smoke_dir.clone(),
+                smoke_dir.join("core"),
+            )
+            .with_bundled_assets_dir(Some(bundled));
+            let graph = truongpaper_renderer::SceneGraph::load(
+                &vfs,
+                "scene.json",
+                None,
+                truongpaper_renderer::CameraState::new().pointer,
+            )
+            .map_err(|e| format!("embedded-video smoke scene load failed: {e}"))?;
+            let mut renderer = truongpaper_renderer::SceneRenderer::new(
+                &device,
+                &queue,
+                truongpaper_renderer::scene_renderer::HDR_FORMAT,
+                graph.scene_size,
+            );
+            let warnings = renderer.load(&device, &queue, &vfs, &graph);
+            if !warnings.is_empty() {
+                return Err(format!("embedded-video smoke load warnings: {warnings:?}").into());
+            }
+            let video_paths = renderer.embedded_video_paths();
+            if !video_paths.iter().any(|p| p == "materials/vid.tex") {
+                return Err(format!(
+                    "embedded-video tex not registered as a video placeholder: {video_paths:?}"
+                )
+                .into());
+            }
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("smoke_video_target"),
+                size: wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: truongpaper_renderer::scene_renderer::HDR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = target.create_view(&Default::default());
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.render(
+                &device,
+                &queue,
+                &mut encoder,
+                &view,
+                &graph,
+                &truongpaper_renderer::CameraState::new(),
+                &truongpaper_renderer::FrameUniformInputs::default(),
+            );
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("smoke_video_readback"),
+                size: (512 * 64) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture {
+                    texture: &target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::ImageCopyBuffer {
+                    buffer: &buffer,
+                    layout: wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(512),
+                        rows_per_image: Some(64),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(Some(encoder.finish()));
+            let slice = buffer.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::Maintain::Wait);
+            let f16_to_f32 = |bits: u16| -> f32 {
+                let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+                let exp = ((bits >> 10) & 0x1f) as i32;
+                let frac = (bits & 0x3ff) as f32;
+                match exp {
+                    0 => sign * frac * 2f32.powi(-24),
+                    31 => {
+                        if frac == 0.0 {
+                            sign * f32::INFINITY
+                        } else {
+                            f32::NAN
+                        }
+                    }
+                    _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+                }
+            };
+            let data = slice.get_mapped_range();
+            let i = ((32 * 64 + 32) * 8) as usize;
+            let center = [
+                f16_to_f32(u16::from_le_bytes([data[i], data[i + 1]])),
+                f16_to_f32(u16::from_le_bytes([data[i + 2], data[i + 3]])),
+                f16_to_f32(u16::from_le_bytes([data[i + 4], data[i + 5]])),
+            ];
+            if center.iter().any(|c| *c < 0.9) {
+                return Err(format!(
+                    "embedded-video placeholder must draw white at the centre, got {center:?}"
+                )
+                .into());
+            }
         }
         drop(pipelines);
 

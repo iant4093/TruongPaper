@@ -1224,21 +1224,62 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
             // require the same usable length bounds as a reusable final
             // (`0 < len <= MAX_IMAGE_BYTES`), else fall through to the
             // download path, which replaces an unusable final.
-            let already_usable = cand.already_on_disk
-                && std::fs::metadata(photos_dir.join(format!("{}.jpg", cand.entry.id)))
-                    .map(|m| m.is_file() && m.len() > 0 && m.len() <= MAX_IMAGE_BYTES as u64)
-                    .unwrap_or(false);
+            let usable_len = if cand.already_on_disk {
+                std::fs::metadata(photos_dir.join(format!("{}.jpg", cand.entry.id)))
+                    .ok()
+                    .filter(|m| m.is_file() && m.len() > 0 && m.len() <= MAX_IMAGE_BYTES as u64)
+                    .map(|m| m.len())
+            } else {
+                None
+            };
+            let already_usable = usable_len.is_some();
             if already_usable {
-                // No download needed, but the cached row's album/featured metadata must
-                // still follow the freshly synced deck entry.
-                let conn = db.lock();
-                refresh_cached_photo_metadata(
-                    &conn,
-                    &cand.entry.id,
-                    &cand.entry.album_slug,
-                    &cand.entry.album_url,
-                    cand.entry.featured,
-                )?;
+                // No download needed. A usable final with a PRESENT
+                // cache row only needs its album/featured metadata to
+                // follow the freshly synced deck entry (refresh) —
+                // but with NO cache row (or `file_present = 0`, e.g.
+                // evicted after the candidate snapshot) that UPDATE is
+                // a no-op and the photo would count ready while never
+                // entering the queue: adopt the on-disk final through
+                // the insert path instead.
+                let needs_adopt = {
+                    let conn = db.lock();
+                    match get_cached_photo(&conn, &cand.entry.id)? {
+                        Some(row) => !row.file_present,
+                        None => true,
+                    }
+                };
+                if needs_adopt {
+                    let final_path = photos_dir.join(format!("{}.jpg", cand.entry.id));
+                    let (width, height) = match (cand.entry.width, cand.entry.height) {
+                        (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
+                        _ => inspect_display_dimensions(&final_path).unwrap_or((3840, 2160)),
+                    };
+                    insert_cached(
+                        db,
+                        &NewCachedPhoto {
+                            id: cand.entry.id.clone(),
+                            rel_path: format!("wallpapers/photos/{}.jpg", cand.entry.id),
+                            album_slug: cand.entry.album_slug.clone(),
+                            album_url: cand.entry.album_url.clone(),
+                            featured: cand.entry.featured,
+                            fallback_used: cand.entry.fallback_used,
+                            width,
+                            height,
+                            bytes: usable_len.unwrap_or(cand.entry.bytes),
+                            downloaded_at: now_ms(),
+                        },
+                    )?;
+                } else {
+                    let conn = db.lock();
+                    refresh_cached_photo_metadata(
+                        &conn,
+                        &cand.entry.id,
+                        &cand.entry.album_slug,
+                        &cand.entry.album_url,
+                        cand.entry.featured,
+                    )?;
+                }
                 continue;
             }
             // No daily-budget gate here: kept/reusable candidates are

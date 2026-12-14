@@ -37,10 +37,16 @@ export const capTrimmedLength = (raw: string, max: number): string => {
 };
 
 /** Album name for a photo: the real title when known, else the slug made readable. */
-export const photoAlbumTitle = (photo: { albumSlug: string }, titles?: Record<string, string>) =>
+export const photoAlbumTitle = (photo: { albumSlug: string }, titles?: Record<string, string>) => {
   // hasOwn: an absent slug like "toString" must not resolve through Object.prototype.
-  (titles && Object.hasOwn(titles, photo.albumSlug) ? titles[photo.albumSlug] : undefined)
-    ?? photo.albumSlug.replace(/-/g, ' ');
+  // An empty/blank known title reads as absent (readable slug), not "".
+  let title: unknown;
+  try { title = titles && Object.hasOwn(titles, photo.albumSlug) ? titles[photo.albumSlug] : undefined; }
+  catch { title = undefined; }
+  return typeof title === 'string' && rustTrim(title) !== ''
+    ? title
+    : photo.albumSlug.replace(/-/g, ' ');
+};
 
 const SITE = 'iantruongphotography.com';
 
@@ -65,8 +71,11 @@ function sanitizeLoneSurrogates(slug: string): string {
 }
 
 /** Encode an album slug for a URL path segment: never throws (lone surrogates
- *  are replaced first), and a pure dot slug ('.'/'..') has its dots encoded so
- *  URL normalization cannot resolve the link away from the intended album. */
+ *  are replaced first), and a pure dot slug ('.'/'..') has its dots
+ *  DOUBLE-encoded (`%252E`): a single `%2E` segment is itself a dot segment
+ *  to the URL parser (`/album/%2e%2e` normalizes to `/`), collapsing the
+ *  link away from the intended album, while `%252E` survives normalization
+ *  as a literal segment that the server decodes once to `%2E`. */
 function encodeAlbumSlug(slug: string): string {
   let encoded: string;
   try {
@@ -74,7 +83,7 @@ function encodeAlbumSlug(slug: string): string {
   } catch {
     encoded = encodeURIComponent(sanitizeLoneSurrogates(slug));
   }
-  if (slug === '.' || slug === '..') encoded = encoded.replace(/\./g, '%2E');
+  if (slug === '.' || slug === '..') encoded = encoded.replace(/\./g, '%252E');
   return encoded;
 }
 

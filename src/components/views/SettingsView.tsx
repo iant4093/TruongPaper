@@ -1,6 +1,6 @@
 // src/components/views/SettingsView.tsx
 // Settings: performance, power policy, startup, Steam account & signed auto-updates.
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Download, LogIn, LogOut, RefreshCw, Upload } from 'lucide-react';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { isCancelMessage, useAppStore } from '../../store/useAppStore';
@@ -619,10 +619,12 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
   // never enter the shared registry, where every later render would
   // read it. Arrays are snapshotted to plain string lists; a non-object
   // summary stores nothing.
-  const setSummary = (next: BackupImportSummary | null, snapshot?: { settings: unknown; hotkeysSkipped: unknown; autostartSkipped: unknown }) => {
+  const setSummary = (next: BackupImportSummary | null, snapshot?: { settings: unknown; hotkeysSkipped: unknown; autostartSkipped: unknown; refreshFailures?: unknown }) => {
     if (next === null) { setSettingsBusy({ backupSummary: null }); return; }
     try {
-      if (!next || typeof next !== 'object') return;
+      // An array is not a summary: storing its (absent) fields would plant a
+      // bogus all-zero "Restored 0 playlists…" summary over a malformed result.
+      if (!next || typeof next !== 'object' || Array.isArray(next)) return;
       // Per-field guarded reads (no spread): a throwing/changing getter on
       // one field must not lose the whole summary, and the three snapshot
       // fields (when the caller took a single guarded snapshot before this
@@ -640,7 +642,9 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
         favorites: safeSummaryCount(readField('favorites')),
         wallpapers: safeSummaryCount(readField('wallpapers')),
         missingWorkshopIds: safeStringList(readField('missingWorkshopIds')),
-        refreshFailures: safeStringList(readField('refreshFailures')),
+        // From the caller's single-read snapshot when provided (the toast
+        // below uses that same snapshot) — never a second read of `next`.
+        refreshFailures: safeStringList(snapshot && 'refreshFailures' in snapshot ? snapshot.refreshFailures : readField('refreshFailures')),
       } as BackupImportSummary;
       setSettingsBusy({ backupSummary: sanitized });
     } catch { /* malformed summary: store nothing for this restore */ }
@@ -748,7 +752,10 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
       if (!trimmed) return null;
       const bare = trimmed.startsWith('workshop:') ? trimmed.slice('workshop:'.length) : trimmed;
       if (bare && /^[0-9]+$/.test(bare)) return `workshop:${bare.replace(/^0+/, '') || '0'}`;
-      return trimmed;
+      // Non-numeric ids dedupe on the BARE spelling too: "abc" and
+      // "workshop:abc" name the same wallpaper, so they must share one
+      // canonical key or the missing-list dedupe keeps both.
+      return bare || trimmed;
     } catch { return null; }
   };
   // Guarded presence walk: a non-array list, null/foreign entries, or a
@@ -773,16 +780,46 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
     } catch { /* throwing iteration: keep the collected prefix */ }
     return present;
   };
-  const presentWorkshopIds = presentIdsFromWallpapers(wallpapers);
-  // Single-read snapshot: the summary's list field is read ONCE into a
-  // local, then snapshotted to a cleaned plain list — a second read (the
-  // Array.isArray probe + the return) could throw or change underfoot.
-  const summaryMissingIds: string[] = (() => {
+  // Memoized by the wallpapers ARRAY IDENTITY: the presence walk is O(n)
+  // per render otherwise, and the store replaces the array wholesale on
+  // every library change, so identity is the correct cache key.
+  const presentWorkshopIds = useMemo(() => presentIdsFromWallpapers(wallpapers), [wallpapers]);
+  // Single guarded snapshot of the whole summary, taken ONCE before render:
+  // every field is read exactly once through the safe helpers (a throwing/
+  // changing getter can neither throw the render nor make two lines of it
+  // disagree about one field), and every later derivation/render reads only
+  // this plain snapshot — never the raw registry object again.
+  const summarySnapshot = ((): {
+    settings: boolean;
+    playlists: number;
+    favorites: number;
+    wallpapers: number;
+    hotkeysSkipped: boolean;
+    autostartSkipped: boolean;
+    missingWorkshopIds: string[];
+    refreshFailures: string[];
+  } | null => {
     try {
-      const raw: unknown = summary?.missingWorkshopIds;
-      return safeStringList(raw);
-    } catch { return []; }
+      if (!summary || typeof summary !== 'object' || Array.isArray(summary)) return null;
+      const readField = (field: string): unknown => {
+        try { return (summary as unknown as Record<string, unknown>)[field]; } catch { return undefined; }
+      };
+      const settingsRaw: unknown = readField('settings');
+      const hotkeysSkippedRaw: unknown = readField('hotkeysSkipped');
+      const autostartSkippedRaw: unknown = readField('autostartSkipped');
+      return {
+        settings: settingsRaw === true,
+        playlists: safeSummaryCount(readField('playlists')),
+        favorites: safeSummaryCount(readField('favorites')),
+        wallpapers: safeSummaryCount(readField('wallpapers')),
+        hotkeysSkipped: hotkeysSkippedRaw === true,
+        autostartSkipped: autostartSkippedRaw === true,
+        missingWorkshopIds: safeStringList(readField('missingWorkshopIds')),
+        refreshFailures: safeStringList(readField('refreshFailures')),
+      };
+    } catch { return null; }
   })();
+  const summaryMissingIds: string[] = summarySnapshot?.missingWorkshopIds ?? [];
   const missingWorkshopIds: string[] = (() => {
     const out: string[] = [];
     const seenCanonical = new Set<string>();
@@ -800,14 +837,9 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
     }
     return out;
   })();
-  // Refresh-failure names for the summary render below: single-read
-  // snapshot through the same per-field sanitizer as the stored summary.
-  const summaryRefreshFailures: string[] = (() => {
-    try {
-      const raw: unknown = summary?.refreshFailures;
-      return safeStringList(raw);
-    } catch { return []; }
-  })();
+  // Refresh-failure names for the summary render: from the same single
+  // guarded snapshot above (never a second read of the raw summary).
+  const summaryRefreshFailures: string[] = summarySnapshot?.refreshFailures ?? [];
 
   // Download-missing button unmount successor: the button unmounts when
   // the missing list empties EXTERNALLY too (a wallpaper downloaded or
@@ -889,18 +921,17 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
         settings: readRestoredField('settings'),
         hotkeysSkipped: readRestoredField('hotkeysSkipped'),
         autostartSkipped: readRestoredField('autostartSkipped'),
+        // Refresh failures included in the SAME single-read snapshot: the
+        // stored summary (via setSummary's snapshot) and the toast below
+        // both use it — never a second read of `restored.refreshFailures`.
+        refreshFailures: safeStringList(readRestoredField('refreshFailures')),
       };
       setSummary(restored, restoredSnapshot);
       const skipped: string[] = [];
       if (restoredSnapshot.settings !== true) skipped.push('settings were not restored');
       if (restoredSnapshot.hotkeysSkipped === true) skipped.push('keyboard shortcuts were skipped');
       if (restoredSnapshot.autostartSkipped === true) skipped.push('launch at login was skipped');
-      const restoredRefreshFailures: string[] = (() => {
-        try {
-          const raw: unknown = restored?.refreshFailures;
-          return safeStringList(raw);
-        } catch { return []; }
-      })();
+      const restoredRefreshFailures: string[] = restoredSnapshot.refreshFailures;
       if (restoredRefreshFailures.length > 0) {
         skipped.push(`${plural(restoredRefreshFailures.length, 'display')} could not be refreshed (${restoredRefreshFailures.join(', ')})`);
       }
@@ -940,6 +971,42 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
         return presenceKeysFor(id).some((k) => present.has(k));
       } catch { return false; }
     };
+    // An id already downloading elsewhere (Library/Workshop surfaces) must
+    // not be started a second time by this batch: its progress is already
+    // visible there. Guarded per-entry reads (null map/entry, throwing
+    // state/workshopId getters read as "not downloading"); the map key and
+    // the entry's own workshopId are both consulted under the same
+    // presence/canonical keys.
+    const isDownloadingNow = (id: string): boolean => {
+      try {
+        const map: unknown = useAppStore.getState().downloadsById;
+        if (!map || typeof map !== 'object') return false;
+        const keys = presenceKeysFor(id);
+        for (const k of keys) {
+          try {
+            const entry: unknown = (map as Record<string, unknown>)[k];
+            if (entry && typeof entry === 'object') {
+              const state: unknown = (entry as { state?: unknown }).state;
+              if (state === 'downloading') return true;
+            }
+          } catch { /* skip this key */ }
+        }
+        const canon = canonicalPresenceKey(id);
+        if (!canon) return false;
+        let values: unknown[];
+        try { values = Object.values(map as Record<string, unknown>); } catch { return false; }
+        for (const entry of values) {
+          try {
+            if (!entry || typeof entry !== 'object') continue;
+            const entryId: unknown = (entry as { workshopId?: unknown }).workshopId;
+            if (canonicalPresenceKey(entryId) !== canon) continue;
+            const state: unknown = (entry as { state?: unknown }).state;
+            if (state === 'downloading') return true;
+          } catch { /* skip this entry */ }
+        }
+        return false;
+      } catch { return false; }
+    };
     try {
       // Concurrency cap: a restored backup can list up to ~10k missing
       // wallpapers, and starting them all at once (an unbounded
@@ -954,7 +1021,7 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
         while (cursor < ids.length) {
           const id = ids[cursor];
           cursor += 1;
-          if (isPresentNow(id)) { alreadyPresent.add(id); continue; }
+          if (isPresentNow(id) || isDownloadingNow(id)) { alreadyPresent.add(id); continue; }
           try {
             // Clear any stale Cancelling mark on download start (a cancel
             // that settled while no Library/Workshop surface was mounted).
@@ -1008,12 +1075,12 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
             onFocus={() => { backupFocusKindRef.current = 'import'; }} onBlur={backupBtnBlur('import')}
             onClick={() => { backupFocusKindRef.current = 'import'; void doImport(); }}><Upload size={14} /> {busyAction === 'import' ? 'Restoring…' : 'Restore from backup…'}</button>
         </div>
-        {summary && (
+        {summarySnapshot && (
           <div className="backup-summary" role="status">
-            <div>Restored {summary.settings ? 'settings, ' : ''}{plural(safeSummaryCount(summary.playlists), 'playlist')}, {plural(safeSummaryCount(summary.favorites), 'favorite')} and {plural(safeSummaryCount(summary.wallpapers), 'wallpaper')}.</div>
-            {!summary.settings && <div>Settings were not restored from this backup.</div>}
-            {(summary as BackupImportSummary & { hotkeysSkipped?: boolean }).hotkeysSkipped && <div>Keyboard shortcuts could not be registered and were skipped.</div>}
-            {(summary as BackupImportSummary & { autostartSkipped?: boolean }).autostartSkipped && <div>Launch at login could not be registered and was skipped.</div>}
+            <div>Restored {summarySnapshot.settings ? 'settings, ' : ''}{plural(summarySnapshot.playlists, 'playlist')}, {plural(summarySnapshot.favorites, 'favorite')} and {plural(summarySnapshot.wallpapers, 'wallpaper')}.</div>
+            {!summarySnapshot.settings && <div>Settings were not restored from this backup.</div>}
+            {summarySnapshot.hotkeysSkipped && <div>Keyboard shortcuts could not be registered and were skipped.</div>}
+            {summarySnapshot.autostartSkipped && <div>Launch at login could not be registered and was skipped.</div>}
             {summaryRefreshFailures.length > 0 && <div>{plural(summaryRefreshFailures.length, 'display')} could not be refreshed ({summaryRefreshFailures.join(', ')}) and {summaryRefreshFailures.length === 1 ? 'keeps' : 'keep'} showing the previous wallpaper.</div>}
             {missingWorkshopIds.length > 0 && (
               <div className="backup-missing">
@@ -1156,6 +1223,22 @@ export const SettingsView: React.FC = () => {
   // successor in the same slot) when the focused Sign out disappears.
   const signInBtnRef = useRef<HTMLButtonElement>(null);
   const signOutHadFocusRef = useRef(false);
+  // Load-failed Retry focus record: clicking/focusing Retry while settings
+  // are null, then settings ARRIVE, unmounts that button — its successor is
+  // the settings heading. Recorded HERE (above the early return, so the
+  // arrival effect below runs on the settings transition).
+  const loadRetryHadFocusRef = useRef(false);
+  const prevHasSettingsRef = useRef(!!settings);
+  useEffect(() => {
+    const hadSettings = prevHasSettingsRef.current;
+    prevHasSettingsRef.current = !!settings;
+    if (hadSettings || !settings) return;
+    const hadFocus = loadRetryHadFocusRef.current;
+    loadRetryHadFocusRef.current = false;
+    if (!hadFocus) return;
+    if (document.activeElement !== document.body) return;
+    focusSettingsHeadingMain();
+  }, [settings]);
   const prevSteamAccountRef = useRef(steamAccount);
   useEffect(() => {
     const prevAccount = prevSteamAccountRef.current;
@@ -1244,7 +1327,12 @@ export const SettingsView: React.FC = () => {
           <div role="status" style={{ fontSize: 13, color: 'var(--text-muted)' }}>
             Could not load your settings.
             <button type="button" className="button" style={{ marginLeft: 10 }}
-              onClick={() => void refreshAll().catch(() => {})}>Retry</button>
+              onFocus={() => { loadRetryHadFocusRef.current = true; }}
+              onBlur={(event) => {
+                const related = event.relatedTarget;
+                if (!(related instanceof Node && event.currentTarget.contains(related))) loadRetryHadFocusRef.current = false;
+              }}
+              onClick={() => { loadRetryHadFocusRef.current = true; void refreshAll().catch(() => {}); }}>Retry</button>
           </div>
         ) : (
           <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>Loading settings…</div>
@@ -1378,7 +1466,20 @@ export const SettingsView: React.FC = () => {
               signOutHadFocusRef.current = false;
               return;
             }
-            try { await steamLogout(); toast.success('Signed out of Steam'); }
+            try {
+              await steamLogout();
+              // Logout success ends the sign-out episode's focus record: when
+              // the account did NOT change (still signed in — a no-op/
+              // mocked logout), the account-change effect never fires to
+              // consume it, and the stale record would pair with a later
+              // unrelated sign-out. When the account did clear, leave the
+              // record for that effect's transition refocus to consume.
+              try {
+                const liveAccount: unknown = useAppStore.getState().steamAccount;
+                if (liveAccount) signOutHadFocusRef.current = false;
+              } catch { signOutHadFocusRef.current = false; }
+              toast.success('Signed out of Steam');
+            }
             catch (err) {
               // Failed logout settle: the account (and button) never left,
               // so the record ends here instead of pairing later.

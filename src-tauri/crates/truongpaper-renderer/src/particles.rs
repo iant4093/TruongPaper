@@ -432,6 +432,7 @@ impl ParticleEmitterSpec {
         Ok(Self {
             name: v
                 .get("name")
+                .map(crate::scene_assets::scalar_unwrapped)
                 .and_then(Value::as_str)
                 .ok_or(ParticleSpecError::MissingName("emitter"))?
                 .to_string(),
@@ -480,6 +481,7 @@ impl ParticleRendererSpec {
         Ok(Self {
             name: v
                 .get("name")
+                .map(crate::scene_assets::scalar_unwrapped)
                 .and_then(Value::as_str)
                 .ok_or(ParticleSpecError::MissingName("renderer"))?
                 .to_string(),
@@ -498,6 +500,7 @@ impl ParticleControlPointSpec {
             flags: json_u32(v, "flags", 0),
             locktopointer: v
                 .get("locktopointer")
+                .map(crate::scene_assets::scalar_unwrapped)
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             offset_vec3_cache: std::sync::OnceLock::new(),
@@ -596,6 +599,7 @@ impl ParticleFile {
             sequence_multiplier: json_f32(v, "sequencemultiplier", 1.0),
             random_frame: v
                 .get("animationmode")
+                .map(crate::scene_assets::scalar_unwrapped)
                 .and_then(Value::as_str)
                 .is_some_and(|m| m.trim().eq_ignore_ascii_case("randomframe")),
             children: json_array(v, "children")
@@ -744,6 +748,13 @@ pub struct ParticleSystemInstance {
     /// for static ones. Read by `inheritcontrolpointvelocity`
     /// spawns.
     pub(crate) control_point_velocities: [Vec3; 8],
+    /// Control points as of the PREVIOUS step's exit, captured at the
+    /// end of `step_self_with_budget` (and at construction / spec
+    /// swap): the velocity baseline for the next step. Capturing at
+    /// step START instead read any between-step mutation (spec swap,
+    /// external writes to the pub field) as part of this step's
+    /// displacement.
+    pub(crate) prev_control_points: [Vec3; 8],
     /// The parent particle this (child) instance follows or was
     /// spawned by, for `inherit(value|initialvalue)fromevent`
     /// copies. Set by the tree at creation and refreshed per step
@@ -1121,6 +1132,7 @@ impl ParticleSystemInstance {
             particles: Vec::with_capacity(max_count.min(64)),
             control_points,
             control_point_velocities: [Vec3::ZERO; 8],
+            prev_control_points: control_points,
             event_parent: None,
             rng_state,
             elapsed_time: 0.0,
@@ -1309,6 +1321,9 @@ impl ParticleSystemInstance {
             }
         }
         self.control_points = control_points;
+        // Swap frame: baseline resets to the new spec's points so the
+        // swap itself reads as zero displacement, not a velocity spike.
+        self.prev_control_points = control_points;
         self.groups = crate::particle_tree::ChildGroup::reconcile(
             std::mem::take(&mut self.groups),
             &spec,
@@ -1417,7 +1432,12 @@ impl ParticleSystemInstance {
             sub(cursor_layer_pos.y, self.anchor.y),
             sub(cursor_layer_pos.z, self.anchor.z),
         );
-        let prev_control_points = self.control_points;
+        // Velocity baseline is the previous step's EXIT state (field),
+        // not a capture here: points mutated between steps (spec swap
+        // reconcile above already re-baselined the field; external
+        // writes to the pub `control_points`) must not count as this
+        // step's displacement.
+        let prev_control_points = self.prev_control_points;
         for cp in &self.spec.controlpoint {
             if cp.id < 8 && (cp.locktopointer || (cp.flags & 1) != 0) {
                 // Cursor + offset in f64, clamped: the f32 sum overflowed
@@ -2028,6 +2048,9 @@ impl ParticleSystemInstance {
         }
         self.death_events = deaths;
         self.death_event_parents = death_parents;
+        // Previous-step-exit capture: the next step's control-point
+        // velocities measure displacement from here.
+        self.prev_control_points = self.control_points;
     }
 
     fn spawn_one_particle(&mut self, emitter: &ParticleEmitterSpec) -> SingleParticle {
@@ -2152,8 +2175,12 @@ impl ParticleSystemInstance {
                 clamp_f64_to_f32(origin64[2] + rz as f64 * dirs.z as f64),
             )
         } else {
-            let r_min = emitter.distancemin.as_f64().unwrap_or(0.0);
-            let r_max = emitter.distancemax.as_f64().unwrap_or(100.0);
+            let r_min = crate::scene_assets::scalar_unwrapped(&emitter.distancemin)
+                .as_f64()
+                .unwrap_or(0.0);
+            let r_max = crate::scene_assets::scalar_unwrapped(&emitter.distancemax)
+                .as_f64()
+                .unwrap_or(100.0);
             // Distribution dimension from the particle-file flags:
             // bit 2 is `perspective` — set = 3D volume distribution
             // (radius^(1/3), whole sphere), clear (ortho) = planar
@@ -3275,7 +3302,10 @@ fn remap_transform_value(config: &RemapConfig, n: f64, lane: usize, p: &SinglePa
         }
         3 => {
             let x = s * n;
-            x - x.trunc() + if n < 0.0 { 1.0 } else { 0.0 }
+            // Wrap keyed on the SCALED value's sign: `n < 0` disagreed
+            // whenever the input scale was negative (the trunc-based
+            // fraction is negative exactly when `x` is).
+            x - x.trunc() + if x < 0.0 { 1.0 } else { 0.0 }
         }
         4 => {
             let a = (s * n).abs();
@@ -4165,7 +4195,8 @@ impl CompiledInitializer {
                 let (phase_min, phase_max) = range("phasemin", "phasemax", 0.0, 0.1);
                 let num = |key: &str, default: f32| {
                     init.get(key)
-                        .and_then(|v| v.as_f64())
+                        .map(crate::scene_assets::scalar_unwrapped)
+                        .and_then(Value::as_f64)
                         .and_then(|n| (!n.is_nan()).then_some(clamp_f64_to_f32(n)))
                         .unwrap_or(default)
                 };
@@ -4188,7 +4219,8 @@ impl CompiledInitializer {
             "mapsequencearoundcontrolpoint" | "mapsequencebetweencontrolpoints" => {
                 let fnum = |key: &str, default: f64| {
                     init.get(key)
-                        .and_then(|v| v.as_f64())
+                        .map(crate::scene_assets::scalar_unwrapped)
+                        .and_then(Value::as_f64)
                         .filter(|n| n.is_finite())
                         .unwrap_or(default)
                 };
@@ -4197,22 +4229,26 @@ impl CompiledInitializer {
                 // behavior, not a distinct unknown value.
                 let mirror = init
                     .get("limitbehavior")
-                    .and_then(|v| v.as_str())
+                    .map(crate::scene_assets::scalar_unwrapped)
+                    .and_then(Value::as_str)
                     .is_some_and(|s| s.trim().eq_ignore_ascii_case("mirror"))
                     || init
                         .get("flags")
-                        .and_then(|v| v.as_u64())
+                        .map(crate::scene_assets::scalar_unwrapped)
+                        .and_then(Value::as_u64)
                         .is_some_and(|f| f & 2 != 0);
                 let bounds_min = init
                     .get("boundsmin")
                     .or_else(|| init.get("start"))
-                    .and_then(|v| v.as_f64())
+                    .map(crate::scene_assets::scalar_unwrapped)
+                    .and_then(Value::as_f64)
                     .filter(|n| n.is_finite())
                     .unwrap_or(0.0);
                 let bounds_max = init
                     .get("boundsmax")
                     .or_else(|| init.get("end"))
-                    .and_then(|v| v.as_f64())
+                    .map(crate::scene_assets::scalar_unwrapped)
+                    .and_then(Value::as_f64)
                     .filter(|n| n.is_finite())
                     .unwrap_or(1.0);
                 let restart_with_periodic = [
@@ -4222,7 +4258,12 @@ impl CompiledInitializer {
                     "resetwithperiodicemission",
                 ]
                 .iter()
-                .any(|k| init.get(*k).and_then(|v| v.as_bool()) == Some(true));
+                .any(|k| {
+                    init.get(*k)
+                        .map(crate::scene_assets::scalar_unwrapped)
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                });
                 if name_norm == "mapsequencearoundcontrolpoint" {
                     Self::MapSequenceAround {
                         control_point: fnum("controlpoint", 0.0).max(0.0) as usize,
@@ -5412,7 +5453,15 @@ impl Operator {
                         let centre = remap_point_at(cps, control_point, center_offset);
                         n[0] * centre.x as f64 + n[1] * centre.y as f64 + n[2] * centre.z as f64
                     } else {
+                        // Authored distance in the local frame the
+                        // particle positions live in: shift it by the
+                        // frame offset along the normal, or a
+                        // worldspace system collides against a plane
+                        // displaced by exactly the anchor.
                         distance as f64
+                            + n[0] * center_offset.x as f64
+                            + n[1] * center_offset.y as f64
+                            + n[2] * center_offset.z as f64
                     };
                     let pos = vec3_to_arr(p.position);
                     let depth = pos[0] * n[0] + pos[1] * n[1] + pos[2] * n[2] - offset;
@@ -5437,7 +5486,9 @@ impl Operator {
                 let centre = if flags & 1 != 0 {
                     remap_point_at(cps, control_point, center_offset)
                 } else {
-                    origin
+                    // Authored origin in the particles' local frame:
+                    // shift by the frame offset like the plane arm.
+                    remap_point_at(&[origin], 0, center_offset)
                 };
                 let rel = [
                     p.position.x as f64 - centre.x as f64,
@@ -5470,7 +5521,9 @@ impl Operator {
                     let centre = if flags & 1 != 0 {
                         remap_point_at(cps, control_point, center_offset)
                     } else {
-                        origin
+                        // Authored origin in the particles' local
+                        // frame: shift by the frame offset (sphere arm).
+                        remap_point_at(&[origin], 0, center_offset)
                     };
                     let n = vec3_to_arr(normal_v);
                     let f = vec3_to_arr(normalize_vec3_f64(forward));
@@ -5596,6 +5649,10 @@ fn blend_particle_into(p: &mut SingleParticle, before: &SingleParticle, w: f32) 
     p.initial_size = mix(before.initial_size, p.initial_size);
     p.oscillate_base_alpha = mix(before.oscillate_base_alpha, p.oscillate_base_alpha);
     p.oscillate_base_size = mix(before.oscillate_base_size, p.oscillate_base_size);
+    // Lifetime is an identity field like `alive`: a partial-strength
+    // operator must not shorten/lengthen (or kill via) it — restore
+    // the snapshot's lifetime (the doc'd contract above).
+    p.lifetime = before.lifetime;
     p.alive = before.alive;
 }
 

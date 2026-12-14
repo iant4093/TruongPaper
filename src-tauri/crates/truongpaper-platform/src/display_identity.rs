@@ -252,11 +252,20 @@ fn uid_with_adapter_suffix(path: &str) -> Option<String> {
 /// (see [`adapter_device_path_segment`] — the adapter-instance prefix
 /// before any `UID`, minus the child enumerator, the same segment
 /// [`uid_with_adapter_suffix`] uses for `UID` panels) plus the path tail's
-/// stable segments beyond it (see [`stable_tail_segments`]). Target ids
+/// stable segments beyond it (see [`stable_tail_segments`]) plus a hash
+/// of the raw instance tail (round-50, mirroring the raw-tail hash
+/// [`uid_with_adapter_suffix`] appends for `UID` panels). Target ids
 /// are per-adapter, so omitting the adapter made identical no-`UID`
 /// panels on different adapters collide in their primary id; they were
 /// then only separated by the full connector discriminator while both
-/// were connected, and the survivor was renamed on unplug. The full
+/// were connected, and the survivor was renamed on unplug. The raw-tail
+/// hash additionally covers every segment the adapter/stable-tail
+/// decomposition drops (the popped child enumerator and any non-stable
+/// segments), so two panels differing only in dropped segments no
+/// longer collide in their primary id and are told apart only while
+/// both are connected; the tradeoff matches the `UID` branch (an
+/// enumerator flip on driver reinstall renames the panel instead of
+/// silently sharing the sibling's id). The full
 /// connector discriminator is still kept for the collision safety net in
 /// [`suffix_duplicate_stable_ids`].
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -265,12 +274,21 @@ fn no_uid_primary_discriminator(target_id: u32, path: Option<&str>) -> String {
     let adapter = path
         .and_then(adapter_device_path_segment)
         .unwrap_or_default();
+    // Raw instance tail for the hash appended below (same derivation as
+    // `uid_with_adapter_suffix`): hash the whole tail segment string the
+    // decomposition above dropped most of, falling back to the trimmed
+    // whole path when there is no usable tail.
+    let raw_tail = path
+        .and_then(|p| device_path_instance_tail(p).filter(|s| !s.is_empty()))
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| path.map(|p| p.trim().to_string()).unwrap_or_default());
+    let raw_hash = tail_hash(&raw_tail);
     if adapter.is_empty() {
-        format!("{target_id}:{stable}")
+        format!("{target_id}:{stable}:{raw_hash}")
     } else if stable.is_empty() {
-        format!("{target_id}:{adapter}")
+        format!("{target_id}:{adapter}:{raw_hash}")
     } else {
-        format!("{target_id}:{adapter}:{stable}")
+        format!("{target_id}:{adapter}:{stable}:{raw_hash}")
     }
 }
 
@@ -1072,11 +1090,18 @@ mod tests {
         // renamed on unplug (exactly the `UID` case above).
         assert_eq!(
             no_uid_primary_discriminator(7, Some(r"\\?\DISPLAY#DEL41B8#5&AAAA&0#{}")),
-            "7:5&AAAA"
+            format!("7:5&AAAA:{}", tail_hash("5&AAAA&0"))
         );
         assert_ne!(
             no_uid_primary_discriminator(7, Some(r"\\?\DISPLAY#DEL41B8#5&AAAA&0#{}")),
             no_uid_primary_discriminator(7, Some(r"\\?\DISPLAY#DEL41B8#9&BBBB&0#{}"))
+        );
+        // Differing only in the dropped child enumerator (`0` vs `1`): the
+        // adapter/stable-tail decomposition drops it for both panels, so
+        // the raw-tail hash (round-50) is what separates them.
+        assert_ne!(
+            no_uid_primary_discriminator(7, Some(r"\\?\DISPLAY#DEL41B8#5&AAAA&0#{}")),
+            no_uid_primary_discriminator(7, Some(r"\\?\DISPLAY#DEL41B8#5&AAAA&1#{}"))
         );
         // Same adapter, same target, same tail: stable.
         assert_eq!(
@@ -1087,7 +1112,10 @@ mod tests {
             no_uid_primary_discriminator(7, Some(r"\\?\DISPLAY#DEL41B8#5&AAAA&0#{}")),
             no_uid_primary_discriminator(8, Some(r"\\?\DISPLAY#DEL41B8#5&AAAA&0#{}"))
         );
-        assert_eq!(no_uid_primary_discriminator(7, None), "7:");
+        assert_eq!(
+            no_uid_primary_discriminator(7, None),
+            format!("7::{}", tail_hash(""))
+        );
     }
 
     #[test]

@@ -8631,3 +8631,481 @@ describe('round-49 #91 store legs', () => {
     }
   });
 });
+
+describe('round-50 #91 store legs', () => {
+  it('deferred re-add flush: a property/adjustments write SCHEDULED after the changed capture and SETTLED during the delete flight (no longer pending) still wins — the flush must skip the raw upsert (schedule-generation, not pending-only)', async () => {
+    await useAppStore.getState().initAppListeners();
+    const target = 'workshop:flush-settled50';
+    useAppStore.setState({
+      wallpapers: [
+        { wallpaperId: target, title: 'Original50', type: 'scene', userProperties: { rain_speed: 0.1 }, adjustments: { volume: 0.9 } } as never,
+        { wallpaperId: 'workshop:other50', title: 'Other50', userProperties: {}, adjustments: {} } as never,
+      ],
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'workshop', wallpaperId: target }, activeWallpaperId: target } as never],
+      playlists: [],
+    });
+    let rejectDelete!: (error: Error) => void;
+    const deleteGate = new Promise<never>((_resolve, reject) => { rejectDelete = reject; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_delete_wallpaper') return deleteGate;
+      if (cmd === 'library_list_wallpapers') {
+        return [{ wallpaperId: 'workshop:other50', title: 'Other50' }, null];
+      }
+      return responses[cmd] ?? null;
+    });
+    invokeMock.mockClear();
+    const deleting = useAppStore.getState().deleteWallpaper(target);
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_delete_wallpaper')).toBe(true));
+    // Deferred changed capture: pending sets + schedule generation are
+    // captured NOW, before any mock write exists.
+    listeners.get('wallpaper://changed')!({
+      payload: {
+        monitorId: 'M1',
+        source: { kind: 'workshop', wallpaperId: target },
+        currentItem: {
+          wallpaperId: target, title: 'Deferred50', type: 'video',
+          userProperties: { rain_speed: 0 }, adjustments: { volume: 0.1 },
+        },
+        transitionUsed: 'crossfade',
+      } as never,
+    });
+    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === target)?.title).toBe('Original50'); // deferred, not flushed
+    // Schedule BOTH writes after the capture and let them fully SETTLE
+    // (debounce fired, backend writes landed, nothing pending) while the
+    // delete invoke is still gated. A flush keying only on
+    // `hasPendingWrites` would miss them and upsert the stale payload.
+    const localAdjustments = {
+      volume: 0.42, muted: true, audioSensitivity: 1, playbackSpeed: 1, fitMode: 'fill',
+      zoom: 1, offsetX: 0, offsetY: 0, brightness: 0, contrast: 1, saturation: 1, hueShift: 0,
+    };
+    await Promise.all([
+      useAppStore.getState().updateWallpaperProperty(target, 'rain_speed', 9.9),
+      useAppStore.getState().updateWallpaperAdjustments(target, localAdjustments as never),
+    ]);
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'monitor_update_property')).toBe(true);
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'monitor_update_adjustments')).toBe(true);
+    const settledLocal = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === target)!;
+    expect(settledLocal.title).toBe('Original50');
+    expect(settledLocal.userProperties).toEqual({ rain_speed: 9.9 });
+    // Delete fails; the malformed re-list flushes the deferred re-add in
+    // the finally. The settled-during-flight writes must make the flush
+    // skip the raw upsert entirely (title stays local, NOT 'Deferred50').
+    rejectDelete(new Error('delete exploded50'));
+    await expect(deleting).rejects.toThrow('delete exploded50');
+    const landed = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === target)!;
+    expect(landed.title).toBe('Original50');
+    expect(landed.type).toBe('scene');
+    expect(landed.userProperties).toEqual({ rain_speed: 9.9 });
+    expect(landed.adjustments).toEqual(localAdjustments);
+  });
+
+  it('snapshotValidMonitors (full + light): throwing volume/userPaused/policyState each soft-fail ONLY the monitors slice (prior kept BY IDENTITY, policy/selection prior, load resolves, wallpapers land); a throwing SIBLING field is dropped and the sanitized copy lands; per-read-varying critical getters are captured ONCE (first reads land + seed, read counts exactly 1)', async () => {
+    const priorMonitors = [
+      { monitorId: 'M-prior50', volume: 0.5, userPaused: true, policyState: 'prior-policy50', activeSource: { kind: 'photo_api' } },
+    ] as never[];
+    const priorPolicy = { 'M-prior50': 'prior-policy50' };
+    const seedPrior = () => {
+      useAppStore.setState({
+        monitors: priorMonitors as never,
+        policyStateByMonitor: priorPolicy as never,
+        selectedMonitorId: 'M-prior50',
+        wallpapers: [],
+        loaded: false,
+        loadFailed: false,
+      });
+    };
+    const throwingEntry = (field: string) => {
+      const entry: Record<string, unknown> = {
+        monitorId: 'M-host50', volume: 0.4, userPaused: false, policyState: 'live50',
+        activeSource: { kind: 'workshop', wallpaperId: 'workshop:1' },
+      };
+      Object.defineProperty(entry, field, {
+        configurable: true, enumerable: true,
+        get() { throw new Error(`${field} monitor getter exploded50`); },
+      });
+      return entry;
+    };
+    for (const light of [false, true] as const) {
+      for (const field of ['volume', 'userPaused', 'policyState']) {
+        seedPrior();
+        responses.monitors_list = [throwingEntry(field)];
+        responses.library_list_wallpapers = [{ wallpaperId: 'workshop:land50', title: 'Land50', userProperties: {}, adjustments: {} }];
+        await useAppStore.getState().refreshAll(light ? { light: true } : {});
+        const mode = light ? 'light' : 'full';
+        expect(useAppStore.getState().monitors, `${mode} throwing ${field}: prior monitors kept by identity`).toBe(priorMonitors);
+        expect(useAppStore.getState().policyStateByMonitor, `${mode} throwing ${field}: prior policy kept`).toBe(priorPolicy);
+        expect(useAppStore.getState().selectedMonitorId).toBe('M-prior50');
+        expect(useAppStore.getState().loaded).toBe(true);
+        expect(useAppStore.getState().wallpapers.some((w) => w.wallpaperId === 'workshop:land50'), `${mode} throwing ${field}: wallpaper slice still lands`).toBe(true);
+        delete responses.monitors_list;
+        delete responses.library_list_wallpapers;
+      }
+      // Throwing NON-critical sibling: dropped from the sanitized copy,
+      // the rest of the entry (incl. policy seed) lands.
+      seedPrior();
+      responses.monitors_list = [throwingEntry('displayName')];
+      await useAppStore.getState().refreshAll(light ? { light: true } : {});
+      const sibMode = light ? 'light' : 'full';
+      const sibLanded = useAppStore.getState().monitors.find((m) => m.monitorId === 'M-host50') as unknown as Record<string, unknown> | undefined;
+      expect(sibLanded, `${sibMode} throwing sibling: entry lands sanitized`).toBeTruthy();
+      expect(sibLanded!.volume).toBe(0.4);
+      expect('displayName' in sibLanded!).toBe(false);
+      expect(useAppStore.getState().policyStateByMonitor['M-host50']).toBe('live50');
+      delete responses.monitors_list;
+      // Per-read-varying critical fields: ONE captured read each, and
+      // the captures (not later reads) drive monitors + policy seed.
+      seedPrior();
+      const reads: Record<string, number> = { volume: 0, userPaused: 0, policyState: 0 };
+      const varying: Record<string, unknown> = { monitorId: 'M-var50', activeSource: { kind: 'photo_api' } };
+      const varyingValues: Record<string, unknown[]> = {
+        volume: [0.25, 0.99], userPaused: [false, true], policyState: ['first50', 'second50'],
+      };
+      for (const field of ['volume', 'userPaused', 'policyState']) {
+        Object.defineProperty(varying, field, {
+          configurable: true, enumerable: true,
+          get() {
+            const values = varyingValues[field];
+            const value = values[Math.min(reads[field], values.length - 1)];
+            reads[field] += 1;
+            return value;
+          },
+        });
+      }
+      responses.monitors_list = [varying];
+      await useAppStore.getState().refreshAll(light ? { light: true } : {});
+      const varLanded = useAppStore.getState().monitors.find((m) => m.monitorId === 'M-var50') as unknown as Record<string, unknown> | undefined;
+      const varMode = light ? 'light' : 'full';
+      expect(varLanded, `${varMode} varying: entry lands`).toBeTruthy();
+      expect(varLanded!.volume).toBe(0.25);
+      expect(varLanded!.userPaused).toBe(false);
+      expect(useAppStore.getState().policyStateByMonitor['M-var50'], `${varMode} varying: policy seed is the CAPTURED read`).toBe('first50');
+      expect(reads, `${varMode} varying: each critical getter read exactly once`).toEqual({ volume: 1, userPaused: 1, policyState: 1 });
+      delete responses.monitors_list;
+    }
+  });
+
+  it('snapshotValidMonitors RAW SITE refreshLive: a throwing volume soft-fails the WHOLE monitors landing (prior monitors/policy/selection kept BY IDENTITY, photo slice still lands) — the raw site must snapshot like loadAll, never land the hostile raw entry', async () => {
+    const priorMonitors = [
+      { monitorId: 'M1', volume: 0.5, userPaused: true, policyState: 'prior50', activeSource: { kind: 'photo_api' } },
+    ] as never[];
+    const priorPolicy = { M1: 'prior50' };
+    useAppStore.setState({
+      monitors: priorMonitors as never,
+      policyStateByMonitor: priorPolicy as never,
+      selectedMonitorId: 'M1',
+    });
+    const hostile: Record<string, unknown> = {
+      monitorId: 'M1', userPaused: false, policyState: 'new50', activeSource: { kind: 'photo_api' },
+    };
+    Object.defineProperty(hostile, 'volume', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('refreshLive volume exploded50'); },
+    });
+    responses.monitors_list = [hostile];
+    responses.photo_get_status = { ...status, cachedBytes: 777 };
+    await useAppStore.getState().refreshLive();
+    expect(Object.is(useAppStore.getState().monitors, priorMonitors), 'prior monitors kept by identity').toBe(true);
+    expect(useAppStore.getState().policyStateByMonitor).toBe(priorPolicy);
+    expect(useAppStore.getState().selectedMonitorId).toBe('M1');
+    expect(useAppStore.getState().photoStatus!.cachedBytes).toBe(777);
+    delete responses.monitors_list;
+    delete responses.photo_get_status;
+  });
+
+  it('snapshotValidMonitors RAW SITE refreshLive varying: per-read-varying volume/userPaused/policyState are captured ONCE (first reads land + seed, read count 1 each) — never a second read in merge/spread/seed', async () => {
+    useAppStore.setState({
+      monitors: [{ monitorId: 'M1', volume: 0.5, userPaused: true, activeSource: { kind: 'photo_api' } }] as never,
+      policyStateByMonitor: { M1: 'prior50' } as never,
+      selectedMonitorId: 'M1',
+    });
+    const reads: Record<string, number> = { volume: 0, userPaused: 0, policyState: 0 };
+    const varyingValues: Record<string, unknown[]> = {
+      volume: [0.25, 0.99], userPaused: [false, true], policyState: ['first50', 'second50'],
+    };
+    const varying: Record<string, unknown> = { monitorId: 'M-var50r', activeSource: { kind: 'photo_api' } };
+    for (const field of ['volume', 'userPaused', 'policyState']) {
+      Object.defineProperty(varying, field, {
+        configurable: true, enumerable: true,
+        get() {
+          const values = varyingValues[field];
+          const value = values[Math.min(reads[field], values.length - 1)];
+          reads[field] += 1;
+          return value;
+        },
+      });
+    }
+    responses.monitors_list = [varying];
+    await useAppStore.getState().refreshLive();
+    const landed = useAppStore.getState().monitors.find((m) => m.monitorId === 'M-var50r') as unknown as Record<string, unknown> | undefined;
+    expect(landed, 'varying entry lands').toBeTruthy();
+    // Capture read counts + raw identity BEFORE this test reads any
+    // landed field (reading the raw hostile object would itself be
+    // the first getter call and could masquerade as a captured-once
+    // landing).
+    const readsAfterLanding = { ...reads };
+    const landedIsRaw = Object.is(landed, varying);
+    const seededPolicy = useAppStore.getState().policyStateByMonitor['M-var50r'];
+    expect(landedIsRaw).toBe(false);
+    expect(readsAfterLanding).toEqual({ volume: 1, userPaused: 1, policyState: 1 });
+    expect(seededPolicy).toBe('first50');
+    expect(landed!.volume).toBe(0.25);
+    expect(landed!.userPaused).toBe(false);
+    delete responses.monitors_list;
+  });
+
+  it('snapshotValidMonitors RAW SITE delete-reload (deletePlaylist): a throwing volume in the reload list soft-fails the reload landing — playlist deletion + local repair stand, prior volume/policy survive, no hostile raw entry lands', async () => {
+    useAppStore.setState({
+      playlists: [{ playlistId: 'pl-del50', name: 'P50', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] }] as never,
+      selectedPlaylistId: 'pl-del50',
+      monitors: [{
+        monitorId: 'M1', volume: 0.6, userPaused: true,
+        activeSource: { kind: 'playlist', playlistId: 'pl-del50' }, activeWallpaperId: 'w-del50', policyState: 'prior50',
+      }] as never,
+      policyStateByMonitor: { M1: 'prior50' } as never,
+      selectedMonitorId: 'M1',
+    });
+    const hostile: Record<string, unknown> = {
+      monitorId: 'M1', userPaused: false, policyState: 'new50',
+      activeSource: { kind: 'playlist', playlistId: 'pl-del50' }, activeWallpaperId: 'w-del50',
+    };
+    Object.defineProperty(hostile, 'volume', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('delete-reload volume exploded50'); },
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'playlist_delete') return null;
+      if (cmd === 'monitors_list') return [hostile];
+      return responses[cmd] ?? null;
+    });
+    await useAppStore.getState().deletePlaylist('pl-del50');
+    expect(useAppStore.getState().playlists.some((p) => p.playlistId === 'pl-del50')).toBe(false);
+    expect(useAppStore.getState().selectedPlaylistId).toBeNull();
+    const landed = useAppStore.getState().monitors.find((m) => m.monitorId === 'M1') as unknown as Record<string, unknown>;
+    expect(landed, 'repaired monitor survives').toBeTruthy();
+    expect(landed.activeSource).toEqual({ kind: 'photo_api' });
+    expect(() => landed.volume).not.toThrow();
+    expect(landed.volume).toBe(0.6);
+    expect(useAppStore.getState().policyStateByMonitor.M1).toBe('prior50');
+  });
+
+  it('snapshotValidMonitors RAW SITE apply (showList): a throwing volume in the applied display entry does not land the hostile raw entry — prior entry preserved, apply still resolves', async () => {
+    const priorEntry = {
+      monitorId: 'M1', volume: 0.6, userPaused: true,
+      activeSource: { kind: 'photo_api' }, activeWallpaperId: null, policyState: 'prior50',
+    };
+    useAppStore.setState({
+      wallpapers: [{ wallpaperId: 'workshop:applyhost50', title: 'ApplyHost50', type: 'scene', userProperties: {}, adjustments: {} }] as never,
+      monitors: [priorEntry] as never,
+      policyStateByMonitor: { M1: 'prior50' } as never,
+      selectedMonitorId: 'M1',
+    });
+    const hostile: Record<string, unknown> = {
+      monitorId: 'M1', userPaused: false, policyState: 'new50',
+      activeSource: { kind: 'workshop', wallpaperId: 'workshop:applyhost50' }, activeWallpaperId: 'workshop:applyhost50',
+    };
+    Object.defineProperty(hostile, 'volume', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('apply volume exploded50'); },
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'monitor_apply_wallpaper') return null;
+      if (cmd === 'monitors_list') return [hostile];
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().applyMonitorSource('M1', { kind: 'workshop', wallpaperId: 'workshop:applyhost50' } as never)).resolves.toBeUndefined();
+    const landed = useAppStore.getState().monitors.find((m) => m.monitorId === 'M1');
+    // Object.is form: a failed identity diff would serialize the hostile
+    // raw entry and re-throw its volume getter instead of the assertion.
+    expect(Object.is(landed, priorEntry), 'prior entry preserved by identity').toBe(true);
+    expect((landed as unknown as Record<string, unknown>).volume).toBe(0.6);
+    expect(useAppStore.getState().policyStateByMonitor.M1).toBe('prior50');
+  });
+
+  it('snapshotValidMonitors RAW SITE apply (showList): a throwing policyState in the applied entry keeps the prior entry + policy (the policy seed read must not escape the landing or replace the entry)', async () => {
+    const priorEntry = {
+      monitorId: 'M1', volume: 0.6, userPaused: true,
+      activeSource: { kind: 'photo_api' }, activeWallpaperId: null, policyState: 'prior50',
+    };
+    useAppStore.setState({
+      wallpapers: [{ wallpaperId: 'workshop:applyhost51', title: 'ApplyHost51', type: 'scene', userProperties: {}, adjustments: {} }] as never,
+      monitors: [priorEntry] as never,
+      policyStateByMonitor: { M1: 'prior50' } as never,
+      selectedMonitorId: 'M1',
+    });
+    const hostile: Record<string, unknown> = {
+      monitorId: 'M1', volume: 0.3, userPaused: false,
+      activeSource: { kind: 'workshop', wallpaperId: 'workshop:applyhost51' }, activeWallpaperId: 'workshop:applyhost51',
+    };
+    Object.defineProperty(hostile, 'policyState', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('apply policyState exploded50'); },
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'monitor_apply_wallpaper') return null;
+      if (cmd === 'monitors_list') return [hostile];
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().applyMonitorSource('M1', { kind: 'workshop', wallpaperId: 'workshop:applyhost51' } as never)).resolves.toBeUndefined();
+    const landed = useAppStore.getState().monitors.find((m) => m.monitorId === 'M1');
+    expect(Object.is(landed, priorEntry), 'prior entry preserved by identity').toBe(true);
+    expect(useAppStore.getState().policyStateByMonitor.M1).toBe('prior50');
+  });
+
+  it('guardedSettingsSpread synthesis hostile CONFIRMED base: the confirmed object gains a throwing transitionType getter AFTER the write seeds it (before synthesis); the landed write (both verify reads reject) must RESOLVE via synthesis — unreadable base field dropped from the plain copy, patch applied, confirmed rollback target is the safe copy (poison-check write proves it)', async () => {
+    const baseSettings: Record<string, unknown> = { fpsCap: 30, qualityPreset: 'low', transitionType: 'crossfade' };
+    useAppStore.setState({ settings: baseSettings as never });
+    let releaseUpdate!: () => void;
+    const updateGate = new Promise<void>((resolve) => { releaseUpdate = resolve; });
+    let updateCount = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') {
+        updateCount += 1;
+        if (updateCount === 1) await updateGate;
+        if (updateCount === 2) throw new Error('poison-check write refused50');
+        return null;
+      }
+      if (cmd === 'settings_get') throw new Error('verify reads down50');
+      return responses[cmd] ?? null;
+    });
+    const writing = useAppStore.getState().updateSettings({ fpsCap: 60 } as never);
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'settings_update')).toBe(true));
+    // The write entry seeded `confirmedSettings` with THIS object
+    // reference; poison it now (the optimistic copy in state is a
+    // separate spread and stays readable). A synthesis doing a plain
+    // `{...base}` would throw out of the rollback catch and reject
+    // this landed write with the getter error instead of resolving.
+    Object.defineProperty(baseSettings, 'transitionType', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('confirmed transitionType exploded50'); },
+    });
+    releaseUpdate();
+    await expect(writing).resolves.toBeUndefined();
+    const synthesized = useAppStore.getState().settings as unknown as Record<string, unknown>;
+    expect(synthesized.fpsCap).toBe(60);
+    expect(synthesized.qualityPreset).toBe('low');
+    expect('transitionType' in synthesized).toBe(false);
+    expect(() => synthesized.transitionType).not.toThrow();
+    // Poison check: a later REFUSED write with failing reads publishes
+    // the CONFIRMED rollback target — it must be the safe synthesized
+    // copy (fpsCap 60, no throwing field), never the hostile base.
+    await expect(useAppStore.getState().updateSettings({ fpsCap: 99 } as never)).rejects.toThrow('poison-check write refused50');
+    const rolledBack = useAppStore.getState().settings as unknown as Record<string, unknown>;
+    expect(rolledBack.fpsCap).toBe(60);
+    expect('transitionType' in rolledBack).toBe(false);
+  });
+
+  it('feedback answer() stale-snapshot RETRY: the visible entry id getter reentrantly bumps the confirm version and returns a WRONG id on the first read; answer must retry from current state and still settle the real prompt with the caller outcome (not drop it on the stale mismatch)', async () => {
+    useFeedback.setState({ toasts: [], confirm: null, confirmQueue: [] });
+    const asked = useFeedback.getState().ask({ title: 'Retry50?', confirmLabel: 'Yes50' });
+    let settledWith: boolean | null = null;
+    void asked.then((v) => { settledWith = v; });
+    const entry = useFeedback.getState().confirm!;
+    const realId = entry.id;
+    let reads = 0;
+    let busy = false;
+    Object.defineProperty(entry, 'id', {
+      configurable: true, enumerable: true,
+      get() {
+        reads += 1;
+        if (reads === 1 && !busy) {
+          busy = true;
+          try { useFeedback.setState({ confirm: entry }); } finally { busy = false; }
+          return 999999;
+        }
+        return realId;
+      },
+    });
+    try {
+      useFeedback.getState().answer(true, realId);
+      await expect(asked).resolves.toBe(true);
+      expect(settledWith).toBe(true);
+      expect(useFeedback.getState().confirm).toBeNull();
+    } finally {
+      Object.defineProperty(entry, 'id', { configurable: true, enumerable: true, writable: true, value: realId });
+    }
+  });
+
+  it('feedback answer() EXHAUSTION recheck: the visible entry id getter reentrantly bumps the confirm version on EVERY snapshot read (busy-guarded), exhausting all retry attempts; exhaustion must force-settle with the CALLER outcome (true) by captured token identity — never hang, never a hardcoded false', async () => {
+    useFeedback.setState({ toasts: [], confirm: null, confirmQueue: [] });
+    const asked = useFeedback.getState().ask({ title: 'Exhaust50?', confirmLabel: 'Yes50' });
+    let settledWith: boolean | null = null;
+    void asked.then((v) => { settledWith = v; });
+    const entry = useFeedback.getState().confirm!;
+    const realId = entry.id;
+    let busy = false;
+    let bumps = 0;
+    Object.defineProperty(entry, 'id', {
+      configurable: true, enumerable: true,
+      get() {
+        if (!busy) {
+          busy = true;
+          bumps += 1;
+          try { useFeedback.setState({ confirm: entry }); } finally { busy = false; }
+        }
+        return realId;
+      },
+    });
+    try {
+      useFeedback.getState().answer(true, realId);
+      await expect(asked).resolves.toBe(true);
+      expect(settledWith).toBe(true);
+      expect(bumps).toBeGreaterThanOrEqual(10);
+      // The perpetual version motion also defeats every publish recheck,
+      // so the settled entry may still be sitting visible (fail-closed:
+      // no stale publish). Once the getter heals, the NEXT ask's publish
+      // must evict the settled phantom and promote the new prompt, and
+      // the healed prompt answers normally.
+      Object.defineProperty(entry, 'id', { configurable: true, enumerable: true, writable: true, value: realId });
+      const askedNext = useFeedback.getState().ask({ title: 'AfterExhaust50?', confirmLabel: 'Yes50' });
+      // The new ask queues behind the settled phantom; clearing the
+      // settled visible slot (external reset) is the healed
+      // notification that must promote it (cleared-settled promotion).
+      useFeedback.setState({ confirm: null });
+      const nextEntry = useFeedback.getState().confirm!;
+      expect(nextEntry).toBeTruthy();
+      expect(Object.is(nextEntry, entry)).toBe(false);
+      useFeedback.getState().answer(true, nextEntry.id);
+      await expect(askedNext).resolves.toBe(true);
+    } finally {
+      Object.defineProperty(entry, 'id', { configurable: true, enumerable: true, writable: true, value: realId });
+    }
+  });
+
+  it('feedback incomplete-queue PROMOTION: installing a queue whose iterator yields head B then THROWS settles the now-unreachable suffix C false (never hangs) while prefix head B stays pending; answering A then promotes the prefix head B (answer-path promotion from the partial snapshot), and B settles with its caller outcome', async () => {
+    useFeedback.setState({ toasts: [], confirm: null, confirmQueue: [] });
+    const askedA = useFeedback.getState().ask({ title: 'A50?', confirmLabel: 'Yes50' });
+    const askedB = useFeedback.getState().ask({ title: 'B50?', confirmLabel: 'Yes50' });
+    const askedC = useFeedback.getState().ask({ title: 'C50?', confirmLabel: 'Yes50' });
+    let settledB: boolean | null = null;
+    void askedB.then((v) => { settledB = v; });
+    const entryA = useFeedback.getState().confirm!;
+    const [entryB, entryC] = useFeedback.getState().confirmQueue;
+    expect(entryB).toBeTruthy();
+    expect(entryC).toBeTruthy();
+    const hostileQueue: unknown = {
+      [Symbol.iterator]: function* () {
+        yield entryB;
+        throw new Error('queue iterator exploded50');
+      },
+    };
+    useFeedback.setState({ confirmQueue: hostileQueue as never });
+    // The notification that made C unreachable settles it `false` via
+    // the incomplete-snapshot rescue (fresh recheck proves it absent
+    // from the partial prefix); A stays visible, B stays pending.
+    await expect(askedC).resolves.toBe(false);
+    await Promise.resolve();
+    expect(settledB).toBeNull();
+    expect(useFeedback.getState().confirm).toBe(entryA);
+    // Answer A: the answer-path promotion publishes from the partial
+    // snapshot — prefix head B promotes into the visible slot.
+    useFeedback.getState().answer(true, entryA.id);
+    await expect(askedA).resolves.toBe(true);
+    await Promise.resolve();
+    expect(useFeedback.getState().confirm).toBe(entryB);
+    expect(settledB).toBeNull();
+    // B is a live prompt again and settles with the caller outcome.
+    useFeedback.getState().answer(false, entryB.id);
+    await expect(askedB).resolves.toBe(false);
+    expect(useFeedback.getState().confirm).toBeNull();
+  });
+});

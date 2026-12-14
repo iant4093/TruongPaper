@@ -407,11 +407,21 @@ struct PipelineKey {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct ModelVertex {
-    position: [f32; 3],
-    normal: [f32; 3],
-    uv: [f32; 2],
+pub struct ModelVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
 }
+
+/// Production `ModelVertex` vertex attributes (position / normal / uv
+/// at their struct offsets), shared with the smoke example so its
+/// hand-built model pipelines validate the exact layout production
+/// draws with.
+pub const MODEL_VERTEX_ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
+    0 => Float32x3,
+    1 => Float32x3,
+    2 => Float32x2
+];
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -992,23 +1002,7 @@ impl ModelResources {
                 alpha: wgpu::BlendComponent::OVER,
             }),
         };
-        let attrs = [
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x3,
-                offset: 0,
-                shader_location: 0,
-            },
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x3,
-                offset: 12,
-                shader_location: 1,
-            },
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x2,
-                offset: 24,
-                shader_location: 2,
-            },
-        ];
+        let attrs = MODEL_VERTEX_ATTRS;
         // The additive blend (`src*alpha + dst`) saturates nowhere in the
         // blend unit. *Every* model pipeline (opaque/alpha/additive) uses
         // the half-range (±32752) source-clamped variant, so every model

@@ -881,20 +881,30 @@ export const AllWallpapersView: React.FC<{
     // had-focus record is only cleared when it still belongs to this
     // flight (no other card has since claimed focus).
     const clearMinted = () => {
-      downloadSettleHadFocusByIdRef.current.delete(settleKey);
-      if (workshopId === undefined || focusedDownloadIdRef.current === null || focusedDownloadIdRef.current === workshopId) {
-        downloadCardHadFocusRef.current = false;
-      }
+      try { downloadSettleHadFocusByIdRef.current.delete(settleKey); } catch { /* guarded */ }
+      try {
+        if (workshopId === undefined || focusedDownloadIdRef.current === null || focusedDownloadIdRef.current === workshopId) {
+          downloadCardHadFocusRef.current = false;
+        }
+      } catch { /* guarded */ }
     };
     requestAnimationFrame(() => {
+      // Whole frame guarded with clearMinted in finally: a throwing frame
+      // read (getState/downloadsById entry state/activeElement) must not
+      // strand this flight's minted records to pair with a later settle.
+      try {
       // Recheck THIS flight's had-focus snapshot AT FRAME TIME: call sites
       // end the flight right after scheduling, so an away move before this
       // frame no longer lands in the per-id away map — it only clears the
       // settle snapshot — and another flight's settle re-minting its own
       // snapshot must not resurrect this one.
-      if (!downloadSettleHadFocusByIdRef.current.get(settleKey)) { clearMinted(); return; }
-      downloadSettleHadFocusByIdRef.current.delete(settleKey);
-      if (workshopId !== undefined && downloadAwayByIdRef.current.get(workshopId)) { clearMinted(); return; }
+      let settleHad = false;
+      try { settleHad = !!downloadSettleHadFocusByIdRef.current.get(settleKey); } catch { settleHad = false; }
+      if (!settleHad) { clearMinted(); return; }
+      try { downloadSettleHadFocusByIdRef.current.delete(settleKey); } catch { /* guarded */ }
+      let awayNow = false;
+      try { awayNow = workshopId !== undefined && !!downloadAwayByIdRef.current.get(workshopId); } catch { awayNow = false; }
+      if (awayNow) { clearMinted(); return; }
       // Same focused-id / other-in-flight guard as the transition effect
       // above: this flight's settle for card A must not steal focus while
       // the user is mid-flight on card B (B's own settle owns that
@@ -904,24 +914,61 @@ export const AllWallpapersView: React.FC<{
       // initiation capture for THIS flight already accounted for it, and
       // focus is back on <body> for this settle to reclaim.
       if (workshopId !== undefined) {
-        let focusedId = focusedDownloadIdRef.current;
+        let focusedId: string | null = null;
+        try { focusedId = focusedDownloadIdRef.current; } catch { focusedId = null; }
         if (focusedId && focusedId !== workshopId) {
-          const downloadsNow = useAppStore.getState().downloadsById ?? {};
-          const escaped = escapeCssAttributeValue(focusedId);
-          if (!downloadsNow[focusedId] || downloadsNow[focusedId]?.state === 'completed'
-            || !safeQuerySelector(`.wallpaper-card[data-workshop-id="${escaped}"]`)) {
-            focusedDownloadIdRef.current = null;
+          // Guarded frame reads: a throwing getState, a null/foreign
+          // downloads map, or a throwing entry/state getter reads as a
+          // stale (unmounted) focused card instead of throwing the frame.
+          let stale = false;
+          try {
+            let downloadsNow: Record<string, unknown> = {};
+            try {
+              const rawMap: unknown = useAppStore.getState().downloadsById;
+              if (rawMap && typeof rawMap === 'object') downloadsNow = rawMap as Record<string, unknown>;
+            } catch { downloadsNow = {}; }
+            let entryState: unknown;
+            let entryExists = false;
+            try {
+              const entry: unknown = downloadsNow[focusedId];
+              entryExists = !!entry;
+              if (entry && typeof entry === 'object') {
+                try { entryState = (entry as { state?: unknown }).state; } catch { entryState = undefined; }
+              }
+            } catch { entryExists = false; }
+            let escaped = '';
+            try { escaped = escapeCssAttributeValue(focusedId); } catch { escaped = ''; }
+            stale = !entryExists || entryState === 'completed'
+              || !safeQuerySelector(`.wallpaper-card[data-workshop-id="${escaped}"]`);
+          } catch { stale = true; }
+          if (stale) {
+            try { focusedDownloadIdRef.current = null; } catch { /* guarded */ }
             focusedId = null;
           }
         }
-        if (focusedId && focusedId !== workshopId
-          && downloadInFlightRef.current.has(focusedId)
-          && !downloadAwayByIdRef.current.get(focusedId)) { clearMinted(); return; }
-        for (const other of downloadInFlightRef.current) {
-          if (other !== workshopId && !downloadAwayByIdRef.current.get(other)) { clearMinted(); return; }
-        }
+        let focusedBlocks = false;
+        try {
+          focusedBlocks = !!focusedId && focusedId !== workshopId
+            && downloadInFlightRef.current.has(focusedId)
+            && !downloadAwayByIdRef.current.get(focusedId);
+        } catch { focusedBlocks = false; }
+        if (focusedBlocks) { clearMinted(); return; }
+        let otherBlocks = false;
+        try {
+          for (const other of downloadInFlightRef.current) {
+            if (other !== workshopId && !downloadAwayByIdRef.current.get(other)) { otherBlocks = true; break; }
+          }
+        } catch { otherBlocks = false; }
+        if (otherBlocks) { clearMinted(); return; }
       }
-      if (document.activeElement === document.body) searchRef.current?.focus();
+      let activeIsBody = false;
+      try { activeIsBody = document.activeElement === document.body; } catch { activeIsBody = false; }
+      if (activeIsBody) {
+        try { searchRef.current?.focus(); } catch { /* guarded */ }
+      }
+      } finally {
+        clearMinted();
+      }
     });
   }, []);
   // Begin tracking one flight: reset ONLY this id's away record and capture
@@ -1342,46 +1389,89 @@ export const AllWallpapersView: React.FC<{
     // strand the recovery/end-flight below — finally runs them either way.
     try { dismissDownload(workshopId); } catch { /* guarded: cleanup in finally */ } finally {
     if (insideCard) requestAnimationFrame(() => {
-      if (document.activeElement !== document.body) return;
+      // Clear-minted semantics (recoverDownloadFocus twin): a blocked frame
+      // must not leave this dismiss's had-focus mint set to pair with a
+      // later unrelated settle. Only clears when the mint still belongs to
+      // this flight (no other card has claimed the focused id since). It
+      // runs in finally, so a throwing frame read (activeElement, a guarded
+      // getState/downloads entry read below) clears it either way.
+      const clearMinted = () => {
+        try {
+          if (focusedDownloadIdRef.current === null || focusedDownloadIdRef.current === workshopId) {
+            downloadCardHadFocusRef.current = false;
+          }
+        } catch { /* guarded */ }
+      };
+      try {
+      let activeIsBody = false;
+      try { activeIsBody = document.activeElement === document.body; } catch { activeIsBody = false; }
+      if (!activeIsBody) return;
       // Recheck the away/had-focus records AT FRAME TIME, like the sibling
       // recoveries (recoverDownloadFocus above): an away move between the
       // click and this frame (pointer/wheel/touch/scroll/keyboard/focusin
       // outside the cards) cleared the had-focus record and/or set this
       // download's away entry — focusing search now would steal focus
       // back from wherever the user went.
-      // Clear-minted semantics (recoverDownloadFocus twin): a blocked frame
-      // must not leave this dismiss's had-focus mint set to pair with a
-      // later unrelated settle. Only clears when the mint still belongs to
-      // this flight (no other card has claimed the focused id since).
-      const clearMinted = () => {
-        if (focusedDownloadIdRef.current === null || focusedDownloadIdRef.current === workshopId) {
-          downloadCardHadFocusRef.current = false;
-        }
-      };
-      if (!downloadCardHadFocusRef.current) return;
-      if (downloadAwayByIdRef.current.get(workshopId)) { clearMinted(); return; }
+      let hadFocusNow = false;
+      try { hadFocusNow = !!downloadCardHadFocusRef.current; } catch { hadFocusNow = false; }
+      if (!hadFocusNow) return;
+      let awayNow = false;
+      try { awayNow = !!downloadAwayByIdRef.current.get(workshopId); } catch { awayNow = false; }
+      if (awayNow) { clearMinted(); return; }
       // Same focused-id / other-in-flight guard as recoverDownloadFocus:
       // a settle for the dismissed card must not steal focus while the
       // user is mid-flight on another card. A focused id whose card is no
       // longer mounted is stale (the unmount handler normally clears it)
       // and does not block.
-      let focusedId = focusedDownloadIdRef.current;
+      let focusedId: string | null = null;
+      try { focusedId = focusedDownloadIdRef.current; } catch { focusedId = null; }
       if (focusedId && focusedId !== workshopId) {
-        const downloadsNow = useAppStore.getState().downloadsById ?? {};
-        const escaped = escapeCssAttributeValue(focusedId);
-        if (!downloadsNow[focusedId] || downloadsNow[focusedId]?.state === 'completed'
-          || !safeQuerySelector(`.wallpaper-card[data-workshop-id="${escaped}"]`)) {
-          focusedDownloadIdRef.current = null;
+        // Guarded frame reads (recoverDownloadFocus twin): a throwing
+        // getState/map/entry read reads as a stale focused card.
+        let stale = false;
+        try {
+          let downloadsNow: Record<string, unknown> = {};
+          try {
+            const rawMap: unknown = useAppStore.getState().downloadsById;
+            if (rawMap && typeof rawMap === 'object') downloadsNow = rawMap as Record<string, unknown>;
+          } catch { downloadsNow = {}; }
+          let entryState: unknown;
+          let entryExists = false;
+          try {
+            const entry: unknown = downloadsNow[focusedId];
+            entryExists = !!entry;
+            if (entry && typeof entry === 'object') {
+              try { entryState = (entry as { state?: unknown }).state; } catch { entryState = undefined; }
+            }
+          } catch { entryExists = false; }
+          let escaped = '';
+          try { escaped = escapeCssAttributeValue(focusedId); } catch { escaped = ''; }
+          stale = !entryExists || entryState === 'completed'
+            || !safeQuerySelector(`.wallpaper-card[data-workshop-id="${escaped}"]`);
+        } catch { stale = true; }
+        if (stale) {
+          try { focusedDownloadIdRef.current = null; } catch { /* guarded */ }
           focusedId = null;
         }
       }
-      if (focusedId && focusedId !== workshopId
-        && downloadInFlightRef.current.has(focusedId)
-        && !downloadAwayByIdRef.current.get(focusedId)) { clearMinted(); return; }
-      for (const other of downloadInFlightRef.current) {
-        if (other !== workshopId && !downloadAwayByIdRef.current.get(other)) { clearMinted(); return; }
+      let focusedBlocks = false;
+      try {
+        focusedBlocks = !!focusedId && focusedId !== workshopId
+          && downloadInFlightRef.current.has(focusedId)
+          && !downloadAwayByIdRef.current.get(focusedId);
+      } catch { focusedBlocks = false; }
+      if (focusedBlocks) { clearMinted(); return; }
+      let otherBlocks = false;
+      try {
+        for (const other of downloadInFlightRef.current) {
+          if (other !== workshopId && !downloadAwayByIdRef.current.get(other)) { otherBlocks = true; break; }
+        }
+      } catch { otherBlocks = false; }
+      if (otherBlocks) { clearMinted(); return; }
+      try { searchRef.current?.focus(); } catch { /* guarded */ }
+      } finally {
+        clearMinted();
       }
-      searchRef.current?.focus();
     });
     if (!sharedFlight) endDownloadFlight(workshopId);
     }
@@ -1812,10 +1902,20 @@ export const AllWallpapersView: React.FC<{
               // superseded flight's finally must not clear a newer flight's.
               // A photo refill in flight counts too (the mount-local flag
               // alone would re-enable Retry during a store-level refill).
-              if (offlineRetryInFlightRef.current || useAppStore.getState().photoStatus?.isRefilling) return;
+              // Guarded pre-flight reads BEFORE the flight claim: a throwing
+              // getState/photoStatus/isRefilling or activeElement/currentTarget
+              // read must neither escape the click nor strand
+              // offlineRetryInFlightRef=true with no flight following it.
+              let refillingNow = false;
+              try { refillingNow = useAppStore.getState().photoStatus?.isRefilling === true; } catch { refillingNow = false; }
+              if (offlineRetryInFlightRef.current || refillingNow) return;
+              const retryButton: HTMLButtonElement | null = (() => {
+                try { return event.currentTarget ?? null; } catch { return null; }
+              })();
+              let hadFocus = false;
+              try { hadFocus = document.activeElement === retryButton; } catch { hadFocus = false; }
+              try { hadFocus = hadFocus || !!offlineRetryHadFocusRef.current; } catch { /* keep the activeElement verdict */ }
               const flight = ++offlineRetryFlightRef.current;
-              const retryButton = event.currentTarget;
-              const hadFocus = document.activeElement === event.currentTarget || offlineRetryHadFocusRef.current;
               offlineRetryInFlightRef.current = true;
               setOfflineRetrying(true);
               offlineRetryAwayRef.current = false;
@@ -1850,7 +1950,7 @@ export const AllWallpapersView: React.FC<{
                     const stillOffline = ((): boolean => {
                       try { return useAppStore.getState().photoStatus?.offline === true; } catch { return false; }
                     })();
-                    if ((rejected || stillOffline) && retryButton.isConnected && !retryButton.disabled) retryButton.focus();
+                    if ((rejected || stillOffline) && retryButton?.isConnected && !retryButton.disabled) retryButton.focus();
                     else searchRef.current?.focus();
                   });
                 });

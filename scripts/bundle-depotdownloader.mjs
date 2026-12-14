@@ -429,9 +429,17 @@ if (windows) {
     } else if (existedBeforeAttempt && extractedMatchesPin()) {
       // The attempt overwrote the (locked) stale leftover in place:
       // credit it — the final digest matches the pin regardless of
-      // the file having existed before the attempt.
-      producedSize = statSync(extractedPath).size;
-      lockedStalePath = null;
+      // the file having existed before the attempt. Guarded like the
+      // branch above: the file can vanish between the pin match and
+      // the stat (AV quarantine, another cleanup), and that race must
+      // record this extractor as failed and continue the loop, never
+      // abort the whole bundle with an uncaught ENOENT.
+      try {
+        producedSize = statSync(extractedPath).size;
+        lockedStalePath = null;
+      } catch {
+        producedSize = 0;
+      }
     }
     if (producedSize > 0) { extracted = true; break; }
     failures.push(`${extractor.label}: ran but did not produce ${extractedPath}`);

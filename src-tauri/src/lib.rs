@@ -540,6 +540,9 @@ fn spawn_workshop_watcher(
                 }
             }
             if let Some(state) = app.try_state::<AppState>() {
+                if state.watcher_consumer_cancelled() {
+                    break;
+                }
                 if let Err(err) = commands::steam::sync_library(&app, &state).await {
                     tracing::warn!("workshop watcher sync failed: {err}");
                 }

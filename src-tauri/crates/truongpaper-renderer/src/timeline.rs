@@ -792,12 +792,23 @@ impl Timeline {
                 if state.playing {
                     // A playing sample consumed the held frame: clear
                     // the exact-held flag (refreshing the stored index
-                    // from the frame actually shown when integral).
+                    // from the frame actually shown when integral) —
+                    // but only once playback has actually ADVANCED
+                    // beyond the frozen seconds. A sample at the same
+                    // seconds as the freeze (the first playing sample
+                    // after `play()` baselines at the frozen frame)
+                    // still shows the exact held frame: clearing here
+                    // forced the next same-seconds sample through the
+                    // seconds roundtrip and drifted off large integral
+                    // frames.
                     let mut s = self.play_state.get();
                     if s.playing {
-                        s.frozen_frame_held_exact = false;
-                        if let Some(fi) = exact_frame_index(f, f64::INFINITY) {
-                            s.frozen_frame = Some(fi);
+                        let advanced = s.frozen.is_none_or(|fz| effective != fz);
+                        if advanced {
+                            s.frozen_frame_held_exact = false;
+                            if let Some(fi) = exact_frame_index(f, f64::INFINITY) {
+                                s.frozen_frame = Some(fi);
+                            }
                         }
                         self.play_state.set(s);
                     }

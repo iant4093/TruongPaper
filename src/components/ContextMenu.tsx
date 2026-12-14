@@ -39,6 +39,17 @@ function fieldStillEditable(field: Editable): boolean {
   } catch { return false; }
 }
 
+/** Computed-style hidden test for one element: display:none or
+ *  visibility:hidden/collapse. A throwing getComputedStyle (foreign
+ *  element) reads as "not hidden by this leg" and falls through. */
+function elementComputedHidden(el: Element): boolean {
+  try {
+    if (typeof getComputedStyle !== 'function') return false;
+    const style = getComputedStyle(el);
+    return style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse';
+  } catch { return false; }
+}
+
 /** Inert fields are treated exactly like disabled ones: an inert subtree
  *  behind the menu must not allow Copy/Cut/Paste/Select-all (focus() no-ops
  *  there, but the setRangeText/native-setter fallbacks would still mutate
@@ -46,7 +57,64 @@ function fieldStillEditable(field: Editable): boolean {
  *  any inert ancestor (closest covers self) all count. */
 function fieldIsInert(field: Editable): boolean {
   try { if ((field as HTMLElement).inert) return true; } catch { /* fall through */ }
-  try { return !!field.closest?.('[inert]'); } catch { return false; }
+  try { if (field.closest?.('[inert]')) return true; } catch { /* fall through to the hidden legs */ }
+  // Hidden fields are inert-equivalent too: a display:none (self or
+  // ancestor) or visibility:hidden field behind the open menu must not
+  // allow Copy/Cut/Paste/Select-all (its computed visibility already
+  // accounts for a visible override; display:none has no override, so
+  // ancestors count for it — and for visibility unless the field itself
+  // computes to an explicit `visible` override).
+  if (elementComputedHidden(field)) return true;
+  let fieldVisibility = '';
+  try { fieldVisibility = typeof getComputedStyle === 'function' ? getComputedStyle(field).visibility : ''; } catch { fieldVisibility = ''; }
+  let ancestor: Element | null = null;
+  try { ancestor = field.parentElement; } catch { ancestor = null; }
+  for (let hops = 0; ancestor && hops < 100; hops += 1) {
+    try {
+      if (typeof getComputedStyle === 'function') {
+        const ancestorStyle = getComputedStyle(ancestor);
+        if (ancestorStyle.display === 'none') return true;
+        if (fieldVisibility !== 'visible'
+          && (ancestorStyle.visibility === 'hidden' || ancestorStyle.visibility === 'collapse')) return true;
+      }
+    } catch { /* unreadable ancestor: keep walking */ }
+    try { ancestor = ancestor.parentElement; } catch { break; }
+  }
+  // offsetParent null-ish leg, corroborated by computed style: in a real
+  // layout a non-fixed element with no offsetParent is not rendered. A
+  // fixed-position element legitimately nulls offsetParent while visible,
+  // and a no-layout environment (offsetParent always null, body rects
+  // empty) must not inert every field — so this leg requires a
+  // layout-capable document (or an explicitly own null offsetParent, as
+  // layout mocks install) AND a non-fixed computed position.
+  try {
+    const offsetParent: unknown = (field as HTMLElement).offsetParent;
+    if (offsetParent === null) {
+      let position = '';
+      try { position = typeof getComputedStyle === 'function' ? getComputedStyle(field).position : ''; } catch { position = ''; }
+      if (position === 'fixed') return false;
+      let layoutCapable = false;
+      try { layoutCapable = !!document.body?.getClientRects?.().length; } catch { layoutCapable = false; }
+      let ownNullOffsetParent = false;
+      try { ownNullOffsetParent = Object.hasOwn(field, 'offsetParent'); } catch { ownNullOffsetParent = false; }
+      if (layoutCapable || ownNullOffsetParent) return true;
+    }
+  } catch { /* offsetParent unreadable: the computed-style legs above stand */ }
+  return false;
+}
+
+/** Focus `field` and report whether focus actually LANDED on it
+ *  (activeElement === field): a hidden/inert/disabled field's focus()
+ *  no-ops (or throws on foreign mocks), and the execCommand /
+ *  setRangeText / native-setter paths below must never run against
+ *  whatever unrelated element happens to hold focus instead. */
+function focusField(field: Editable): boolean {
+  try { field.focus(); } catch { return false; }
+  try { return document.activeElement === field; } catch { return false; }
+}
+
+function focusLanded(field: Editable): boolean {
+  try { return document.activeElement === field; } catch { return false; }
 }
 
 function hasSelection(field: Editable): boolean {
@@ -166,11 +234,18 @@ function insertText(field: Editable, text: string) {
   // The execCommand path truncates too (raw clipboard text used to bypass
   // maxLength entirely on the primary path).
   const execText = truncateToMaxLength(text, selectedUnits());
-  field.focus();
+  // Verify focus LANDED before execCommand: a field whose focus() no-op'd
+  // (hidden/inert) would otherwise let insertText replace the selection
+  // of whatever element actually holds focus.
+  if (!focusField(field)) return;
   let inserted = false;
   try { inserted = document.execCommand('insertText', false, execText); } catch { inserted = false; }
   if (inserted) return;
   if (!fieldStillEditable(field)) return;
+  // Re-verify before the setRangeText / native-setter fallbacks: the
+  // execCommand attempt above may have moved focus (or failed because
+  // focus never landed) — neither fallback may write then.
+  if (!focusLanded(field)) return;
   // Number/email (and similar) inputs have no usable selection/setRangeText API:
   // reading selectionStart or calling setRangeText throws InvalidStateError
   // (or yields null) there, which used to surface as a spurious "Could not
@@ -202,6 +277,10 @@ function insertText(field: Editable, text: string) {
         return;
       }
     } catch { /* type unreadable: fall through to the write */ }
+    // Final focus-landed check before the native setter itself: a
+    // setRangeText failure path (or a focus yank during it) must not
+    // convert into a direct value write on an unfocused field.
+    if (!focusLanded(field)) return;
     if (descriptor?.set) descriptor.set.call(field, truncated);
     else field.value = truncated;
   }
@@ -261,7 +340,10 @@ export function contextMenuItems(
       // non-text type (checkbox/range/…) blocks every field command via
       // the editableTarget allowlist recheck.
       if (!fieldStillEditable(field) || field.disabled || fieldIsInert(field) || field.type === 'password' || (command === 'cut' && field.readOnly)) return;
-      field.focus();
+      // Verify focus LANDED before any execCommand/clipboard command: a
+      // hidden/inert field's focus() no-ops, and execCommand('cut'|'copy')
+      // would then act on whatever element actually holds focus.
+      if (!focusField(field)) return;
       // Intent snapshot at start (same pattern as Paste below): after the
       // clipboard await, a detached field, a focus the user has since
       // moved, a CHANGED selection/value, or a field that stopped being
@@ -298,6 +380,10 @@ export function contextMenuItems(
         return now !== focusAtStart;
       };
       let ok = false;
+      // Re-verify focus landed immediately before execCommand (the
+      // snapshot reads above are synchronous, but a focus-event handler
+      // fired by focus() may have moved focus again).
+      if (!focusLanded(field)) return;
       try { ok = typeof document.execCommand === 'function' && document.execCommand(command); }
       catch { ok = false; }
       if (ok) return;
@@ -373,7 +459,7 @@ export function contextMenuItems(
           }
         },
       },
-      { label: 'Select all', icon: <TextSelect size={14} />, disabled: field.disabled || inert || !fieldSupportsSelection(field), run: () => { if (!field.isConnected || field.disabled || fieldIsInert(field) || !fieldStillEditable(field) || !fieldSupportsSelection(field)) return; field.focus(); field.select(); } },
+      { label: 'Select all', icon: <TextSelect size={14} />, disabled: field.disabled || inert || !fieldSupportsSelection(field), run: () => { if (!field.isConnected || field.disabled || fieldIsInert(field) || !fieldStillEditable(field) || !fieldSupportsSelection(field)) return; if (!focusField(field)) return; try { field.select(); } catch { /* selection API unavailable */ } } },
     );
   } else if (selected) {
     // Build-time selection snapshot (string + range): revalidated at
@@ -1208,7 +1294,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
             className={`${i === highlight ? 'is-highlighted' : ''}${item.disabled ? ' is-disabled' : ''}`}
             onMouseEnter={() => { if (!keyboardActive) setHighlight(item.disabled ? -1 : i); }}
             onMouseDown={(event) => event.preventDefault()}
-            onClick={() => run(item)}>
+            onClick={(event) => { if (event.button !== 0) return; run(item); }}>
             <span className="context-menu-label">{item.icon}{item.label}</span>
           </li>
         </React.Fragment>

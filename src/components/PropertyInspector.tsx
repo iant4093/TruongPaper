@@ -1682,6 +1682,36 @@ export function markdownPlainText(text: string): string {
       }
       return destMatchCache.get(openIdx) ?? -1;
     };
+    // Label-close memoization: the unescaped `]` positions of THIS label
+    // string, computed once (escape-aware sequential walk, so the array
+    // is bounded by the string length — itself capped at 4096 above) and
+    // reused for every `[` by binary search on the offset. A window miss
+    // is then memoized per label string + offset instead of rescanning
+    // up to MARKDOWN_SCAN_WINDOW chars at every `[` in a flood (the
+    // per-`[` window rescan was quadratic on `[` * 4096 with the `]`
+    // past the window). Positions from a sequential walk from 0 agree
+    // with a scan from labelStart at every `[`: labelStart always sits
+    // on a walk boundary (the `[` before it is never a backslash).
+    let labelClosePositions: number[] | null = null;
+    const labelCloseFrom = (from: number, limit: number): number => {
+      if (!labelClosePositions) {
+        labelClosePositions = [];
+        for (let p = 0; p < s.length;) {
+          if (s[p] === '\\' && p + 1 < s.length && escapable.includes(s[p + 1])) { p += 2; continue; }
+          if (s[p] === ']') labelClosePositions.push(p);
+          p += 1;
+        }
+      }
+      let lo = 0;
+      let hi = labelClosePositions.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (labelClosePositions[mid] < from) lo = mid + 1;
+        else hi = mid;
+      }
+      const at = labelClosePositions[lo];
+      return at !== undefined && at < limit ? at : -1;
+    };
     let out = '';
     let i = 0;
     let failedLinkClose = -1;
@@ -1696,21 +1726,19 @@ export function markdownPlainText(text: string): string {
         const labelStart = i + 1;
         let j = failedLinkClose >= labelStart ? failedLinkClose : -1;
         if (j < 0) {
-          let k = labelStart;
           const labelLimit = Math.min(s.length, labelStart + MARKDOWN_SCAN_WINDOW);
-          while (k < labelLimit) {
-            if (s[k] === '\\' && k + 1 < s.length && escapable.includes(s[k + 1])) { k += 2; continue; }
-            if (s[k] === ']') { j = k; break; }
-            k += 1;
-          }
+          // Memoized label-close lookup (labelCloseFrom above): the same
+          // first-unescaped-']' answer the old per-'[' window scan found,
+          // without rescanning the window at every '['.
+          j = labelCloseFrom(labelStart, labelLimit);
           // Unmatched '[': emit it literally and CONTINUE parsing the
           // remainder (mirroring the renderer's recovery) instead of
           // aborting to the literal rest — later emphasis/links after
           // the '[' still strip. A ']' past the scan window is NOT a
           // global failure (a later '[' has a later window that may
           // reach it), so only the no-']'-at-all case records
-          // failedLinkClose=∞ to keep a '[' flood O(n); a window miss
-          // rescans per '[' within its 1024 window instead.
+          // failedLinkClose=∞ to keep a '[' flood O(n); a window miss is
+          // answered from the memoized positions instead of a rescan.
           if (j < 0) {
             if (labelLimit >= s.length) failedLinkClose = Number.POSITIVE_INFINITY;
             out += '['; i += 1; continue;
@@ -1844,6 +1872,34 @@ function renderMarkdownLite(text: string, depth = 0): React.ReactNode {
     }
     return -1;
   };
+  // Label-close memoization (markdownPlainText parity): the unescaped
+  // `]` positions of THIS text, computed once (bounded by the capped
+  // text length above) and reused for every `[` by binary search on the
+  // offset, so a `[` flood with its `]` past the scan window pays one
+  // walk total instead of a 1024-char rescan per `[` (window-miss
+  // memoized per label string + offset; the sorted positions array is
+  // the bounded cache). The label search was `findClose`'s only `]` use.
+  let labelClosePositions: number[] | null = null;
+  const labelCloseFrom = (from: number): number => {
+    if (!labelClosePositions) {
+      labelClosePositions = [];
+      for (let p = 0; p < text.length;) {
+        if (text[p] === '\\' && p + 1 < text.length && '*~[]()\\'.includes(text[p + 1])) { p += 2; continue; }
+        if (text[p] === ']') labelClosePositions.push(p);
+        p += 1;
+      }
+    }
+    const limit = Math.min(text.length, from + MARKDOWN_SCAN_WINDOW);
+    let lo = 0;
+    let hi = labelClosePositions.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (labelClosePositions[mid] < from) lo = mid + 1;
+      else hi = mid;
+    }
+    const at = labelClosePositions[lo];
+    return at !== undefined && at < limit ? at : -1;
+  };
   const nodes: React.ReactNode[] = [];
   let buffer = '';
   let key = 0;
@@ -1876,7 +1932,7 @@ function renderMarkdownLite(text: string, depth = 0): React.ReactNode {
       if (close > i + 1) { flush(); nodes.push(<em key={key++}>{renderMarkdownLite(text.slice(i + 1, close), depth + 1)}</em>); i = close + 1; continue; }
     }
     if (ch === '[') {
-      const labelEnd = findClose(']', i + 1);
+      const labelEnd = labelCloseFrom(i + 1);
       if (labelEnd > i && text[labelEnd + 1] === '(') {
         const urlEnd = findLinkDestEnd(labelEnd + 2);
         if (urlEnd > labelEnd) {
@@ -2227,6 +2283,27 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
   // controls; hiding them would strand the section off with no way back on).
   let activeGroupVisible = true;
   let activeGroupRefs = new Set<string>();
+  // Group members built ONCE per render in a single pass over
+  // sortedProperties (key -> property lookup), then each group resolves
+  // its condition refs by lookup in that map — the old per-group
+  // `sortedProperties.filter(...)` rescanned every property per group
+  // (O(groups × properties) on crafted project.json files).
+  const propertyByKey = new Map<string, (typeof sortedProperties)[number]>();
+  const groupRefsByKey = new Map<string, Set<string>>();
+  for (const prop of sortedProperties) {
+    if (!propertyByKey.has(prop.key)) propertyByKey.set(prop.key, prop);
+    if ((prop.type as string) === 'group') {
+      groupRefsByKey.set(prop.key, conditionPropNames(typeof prop.condition === 'string' ? prop.condition : undefined));
+    }
+  }
+  const groupMembersByKey = new Map<string, Set<string>>();
+  for (const [groupKey, groupRefs] of groupRefsByKey) {
+    const members = new Set<string>();
+    for (const ref of groupRefs) {
+      if (propertyByKey.has(ref)) members.add(ref);
+    }
+    groupMembersByKey.set(groupKey, members);
+  }
 
   return (
     <div className="property-inspector">
@@ -2293,10 +2370,10 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           }
           if (propType === 'group') {
             activeGroupVisible = isVisible;
-            // Token-based: a key named inside a string literal in the group
-            // condition is a value token, not a reference to that property.
-            const groupRefs = conditionPropNames(typeof prop.condition === 'string' ? prop.condition : undefined);
-            activeGroupRefs = new Set(sortedProperties.filter((p) => groupRefs.has(p.key)).map((p) => p.key));
+            // Token-based members from the once-per-render map above: a
+            // key named inside a string literal in the group condition is
+            // a value token, not a reference to that property.
+            activeGroupRefs = groupMembersByKey.get(prop.key) ?? new Set<string>();
             if (!isVisible) return null;
             const groupLabel = resolveLocalizedText(prop.text, project) || prop.key;
             return (

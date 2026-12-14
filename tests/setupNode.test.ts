@@ -203,6 +203,115 @@ describe('node-env storage globals (no jsdom window)', () => {
     expect(Object.keys(s)).toEqual([]);
   });
 
+  it('round-44 #98: reserved names — interface members win over items (named get/has/keys/descriptor exclude reserved; items reachable via Map only) on BOTH providers', () => {
+    // Native Storage is a legacy platform object: `length`, the Storage
+    // methods and Object.prototype members shadow same-named items for
+    // named reads, own-key enumeration and ownership — the items exist
+    // only through getItem. A stub that routes named reads to the Map
+    // first would serve the item value for `s.length`/`s.toString`.
+    const s = nodeGlobal.sessionStorage as StorageLike & Record<string, unknown>;
+    s.clear();
+    const reserved = ['length', 'getItem', 'setItem', 'removeItem', 'clear', 'key', 'toString', 'constructor', '__proto__', 'hasOwnProperty', 'valueOf'];
+    for (const name of reserved) s.setItem(name, `item:${name}`);
+    s.setItem('probe-normal', 'normal-value');
+    // Interface reads still win.
+    expect(s.length).toBe(reserved.length + 1);
+    for (const method of ['getItem', 'setItem', 'removeItem', 'clear', 'key']) {
+      expect(typeof s[method], method).toBe('function');
+    }
+    expect(typeof s.toString).toBe('function');
+    expect(typeof s.constructor).toBe('function');
+    expect(typeof s.hasOwnProperty).toBe('function');
+    // __proto__ named read is the prototype, untouched by the item.
+    expect(s.__proto__).toBe(Object.getPrototypeOf(s));
+    // Items are reachable via getItem only.
+    for (const name of reserved) expect(s.getItem(name), name).toBe(`item:${name}`);
+    // Own-key views exclude every reserved item, include the normal one.
+    expect(Object.keys(s)).toEqual(['probe-normal']);
+    expect(Object.prototype.hasOwnProperty.call(s, 'probe-normal')).toBe(true);
+    for (const name of reserved) {
+      expect(Object.prototype.hasOwnProperty.call(s, name), name).toBe(false);
+      expect(Object.getOwnPropertyDescriptor(s, name), name).toBeUndefined();
+    }
+    expect(Object.getOwnPropertyDescriptor(s, 'probe-normal')).toMatchObject({ value: 'normal-value', enumerable: true, configurable: true, writable: true });
+    // `in` still sees the interface members (and the normal item).
+    expect('length' in s).toBe(true);
+    expect('probe-normal' in s).toBe(true);
+    s.clear();
+    expect(s.length).toBe(0);
+  });
+
+  it('round-44 #98: named SET coerces every string prop into an item (reserved names included) without disturbing the interface, on BOTH providers', () => {
+    const s = nodeGlobal.sessionStorage as StorageLike & Record<string, unknown>;
+    // Computed-key writes avoid the intersection's readonly/method
+    // member types (the runtime behavior is what's under test).
+    const setNamed = (key: string | symbol, value: unknown) => {
+      (s as unknown as Record<string | symbol, unknown>)[key] = value;
+    };
+    s.clear();
+    const protoBefore = Object.getPrototypeOf(s);
+    // `length` assignment is an item write, not a resize.
+    setNamed('length', '99');
+    expect(s.getItem('length')).toBe('99');
+    expect(s.length).toBe(1);
+    // Method/Object.prototype names: item stored, member keeps winning.
+    setNamed('toString', 'item-toString');
+    expect(s.getItem('toString')).toBe('item-toString');
+    expect(typeof s.toString).toBe('function');
+    setNamed('constructor', 'item-constructor');
+    expect(s.getItem('constructor')).toBe('item-constructor');
+    expect(typeof s.constructor).toBe('function');
+    setNamed('__proto__', 'item-proto');
+    expect(s.getItem('__proto__')).toBe('item-proto');
+    expect(Object.getPrototypeOf(s)).toBe(protoBefore);
+    expect(s.__proto__).toBe(protoBefore);
+    setNamed('getItem', 'item-getItem');
+    expect(s.getItem('getItem')).toBe('item-getItem');
+    expect(typeof s.getItem).toBe('function');
+    // Numeric named write coerces key and value; symbol VALUE throws.
+    setNamed('123', 456);
+    expect(s.getItem('123')).toBe('456');
+    expect(s['123']).toBe('456');
+    expect(() => { setNamed('sym-value', Symbol('v')); }).toThrow(TypeError);
+    // Symbol-NAMED write is silently ignored (no item, no throw).
+    const lengthBefore = s.length;
+    setNamed(Symbol('ignored'), 'v');
+    expect(s.length).toBe(lengthBefore);
+    expect(Object.keys(s)).not.toContain('Symbol(ignored)');
+    // Reserved items stay out of the own-key views throughout.
+    expect(Object.keys(s)).toEqual(['123']);
+    s.clear();
+    expect(s.length).toBe(0);
+  });
+
+  it('round-44 #98: defineProperty routes to item creation (reserved + normal, value coercion) on BOTH providers', () => {
+    const s = nodeGlobal.sessionStorage as StorageLike & Record<string, unknown>;
+    s.clear();
+    Object.defineProperty(s, 'length', { value: 'def-length', enumerable: true, configurable: true, writable: true });
+    expect(s.getItem('length')).toBe('def-length');
+    expect(s.length).toBe(1); // interface length still the item count
+    Object.defineProperty(s, 'toString', { value: 'def-toString', enumerable: true, configurable: true, writable: true });
+    expect(s.getItem('toString')).toBe('def-toString');
+    expect(typeof s.toString).toBe('function');
+    expect(Object.getOwnPropertyDescriptor(s, 'toString')).toBeUndefined();
+    // Bare value descriptor (configurable/enumerable default false) also
+    // just creates the item natively.
+    Object.defineProperty(s, 'bare-reserved', { value: 'bare' });
+    expect(s.getItem('bare-reserved')).toBe('bare');
+    // Normal name: item + named read + own-key views all see it, coerced.
+    Object.defineProperty(s, 'def-normal', { value: 123, enumerable: true, configurable: true, writable: true });
+    expect(s.getItem('def-normal')).toBe('123');
+    expect(s['def-normal']).toBe('123');
+    expect(Object.keys(s)).toContain('def-normal');
+    expect(Object.getOwnPropertyDescriptor(s, 'def-normal')).toMatchObject({ value: '123', enumerable: true });
+    // Deleting a reserved item removes the item only (interface stays).
+    expect(delete (s as unknown as Record<string, unknown>)['length']).toBe(true);
+    expect(s.getItem('length')).toBeNull();
+    expect(typeof s.length).toBe('number');
+    s.clear();
+    expect(s.length).toBe(0);
+  });
+
   it('round-43 #98: destructured Storage methods throw Illegal invocation (brand check) on BOTH providers', () => {
     // Native Storage methods require the Storage receiver: a
     // destructured call must throw TypeError, not silently operate on

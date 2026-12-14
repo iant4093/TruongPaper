@@ -1,4 +1,25 @@
 // src-tauri/examples/wallpaper_smoke.rs
+
+/// RAII cleanup for the smoke temp directory: pre-cleans any stale
+/// directory left by a crashed run with a reused pid, and removes the
+/// directory on every exit path (success, `?` early returns, panics)
+/// instead of only the two hand-placed removals the success/warnings
+/// paths had.
+struct SmokeDirGuard(std::path::PathBuf);
+
+impl SmokeDirGuard {
+    fn new(path: std::path::PathBuf) -> Self {
+        let _ = std::fs::remove_dir_all(&path);
+        Self(path)
+    }
+}
+
+impl Drop for SmokeDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let probe_mode = std::env::var("TRUONGPAPER_SMOKE_PROBE").as_deref() == Ok("1");
     println!("[wallpaper_smoke] Starting smoke check (probe_mode = {probe_mode})...");
@@ -592,6 +613,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             TARGET,
             wgpu::PrimitiveState::default(),
         );
+        // Production draws the overlay into the surface format, which
+        // is Rgba8UnormSrgb on most adapters: validate that pairing
+        // too, not only the linear TARGET above (and BGRA below).
+        let rgba_srgb_offered = adapter
+            .get_texture_format_features(wgpu::TextureFormat::Rgba8UnormSrgb)
+            .allowed_usages
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT);
+        if rgba_srgb_offered {
+            build(
+                "photo_overlay @ rgba8unormsrgb".into(),
+                &modules[overlay].1,
+                "vs_main",
+                "fs_main",
+                &[],
+                Some(&overlay_pipeline_layout),
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+                None,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                wgpu::PrimitiveState::default(),
+            );
+        }
         if bgra_srgb_offered {
             build(
                 "photo_overlay @ bgra8unormsrgb".into(),
@@ -754,6 +796,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        // Full cross-product of the remaining production pipeline-key
+        // dimensions the loops above only sampled diagonally:
+        // depth-test × depth-write are INDEPENDENT keys (only the
+        // test+write and no-test+no-write pairings were built), and
+        // the mirrored CCW front face was only built with Back cull
+        // (Front/None cull pairings missing). One representative
+        // blend (opaque) over every depth pair × front face × cull.
+        for (depth_label, depth_compare, depth_write) in [
+            ("test-write", wgpu::CompareFunction::LessEqual, true),
+            ("test-nowrap", wgpu::CompareFunction::LessEqual, false),
+            ("notest-write", wgpu::CompareFunction::Always, true),
+            ("notest-nowrap", wgpu::CompareFunction::Always, false),
+        ] {
+            for (front_label, front_face) in
+                [("cw", wgpu::FrontFace::Cw), ("ccw", wgpu::FrontFace::Ccw)]
+            {
+                for (cull_label, cull_mode) in [
+                    ("none", None),
+                    ("back", Some(wgpu::Face::Back)),
+                    ("front", Some(wgpu::Face::Front)),
+                ] {
+                    build(
+                        format!(
+                            "model3d cross {front_label} opaque cull_{cull_label} {depth_label}"
+                        ),
+                        &modules[model3d].1,
+                        "vs_main",
+                        "fs_main",
+                        &[model_layout.clone()],
+                        Some(&model_pipeline_layout),
+                        None,
+                        Some(wgpu::DepthStencilState {
+                            format: truongpaper_renderer::model3d::DEPTH_FORMAT,
+                            depth_write_enabled: depth_write,
+                            depth_compare,
+                            stencil: wgpu::StencilState::default(),
+                            bias: Default::default(),
+                        }),
+                        HDR_FORMAT,
+                        wgpu::PrimitiveState {
+                            topology: wgpu::PrimitiveTopology::TriangleList,
+                            front_face,
+                            cull_mode,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+
         // Production WE-pass pipeline through the real load path: a
         // bundled stock effect (tint) on a composition group, loaded
         // via `SceneGraph::load` + `SceneRenderer::load` from the
@@ -764,6 +856,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             let smoke_dir =
                 std::env::temp_dir().join(format!("truongpaper-smoke-we-{}", std::process::id()));
+            // Pre-clean a stale dir from a crashed run with a reused
+            // pid; the guard removes it on every exit path below
+            // (write/load `?` returns included), not just on success.
+            let _smoke_guard = SmokeDirGuard::new(smoke_dir.clone());
             let write = |rel: &str, content: &str| -> Result<(), Box<dyn std::error::Error>> {
                 let path = smoke_dir.join(rel);
                 if let Some(parent) = path.parent() {
@@ -815,7 +911,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             let warnings = renderer.load(&device, &queue, &vfs, &graph);
             if !warnings.is_empty() {
-                let _ = std::fs::remove_dir_all(&smoke_dir);
                 return Err(format!("production WE pass load warnings: {warnings:?}").into());
             }
             let target = device.create_texture(&wgpu::TextureDescriptor {
@@ -845,7 +940,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             queue.submit(Some(encoder.finish()));
             device.poll(wgpu::Maintain::Wait);
-            let _ = std::fs::remove_dir_all(&smoke_dir);
+            // `_smoke_guard` removes the temp dir at block exit.
         }
         drop(pipelines);
 

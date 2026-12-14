@@ -218,6 +218,68 @@ it('reports import errors', async () => {
   expect(onImported).not.toHaveBeenCalled();
 });
 
+it('round-44 #95: hostile safeErrorText legs — throwing message getter / throwing toString degrade to Unknown error (report still lands); custom toString and empty-message Errors surface their text', async () => {
+  const runLeg = async (rejection: unknown, expected: string) => {
+    const status = vi.fn();
+    const onError = vi.fn();
+    openMock.mockResolvedValue('/bad/hostile');
+    invokeMock.mockRejectedValueOnce(rejection);
+    render(<LocalImport onStatus={status} onError={onError} />);
+    fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
+    await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+    // The report ALWAYS lands (never swallowed by the hostile throw)
+    // on the error channel with the safe text.
+    expect(onError, expected).toHaveBeenCalledTimes(1);
+    expect(onError, expected).toHaveBeenCalledWith(expected);
+    // The error went to onError only (status sees progress text, never
+    // the error report).
+    expect(status.mock.calls.map((c: unknown[]) => c[0]), expected).not.toContain(expected);
+    // Busy released: the trigger is usable again.
+    await vi.waitFor(() => expect((screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement).disabled).toBe(false));
+    cleanup();
+  };
+  const throwingMessage = new Error('hidden');
+  Object.defineProperty(throwingMessage, 'message', {
+    configurable: true,
+    get: () => { throw new Error('message getter exploded44'); },
+  });
+  await runLeg(throwingMessage, 'Unknown error');
+  await runLeg({ toString: () => { throw new Error('toString exploded44'); } }, 'Unknown error');
+  await runLeg({ toString: () => 'hostile custom text44' }, 'hostile custom text44');
+  await runLeg(new Error(''), 'Error');
+  await runLeg(new Error('   '), 'Error:    ');
+});
+
+it('round-44 #95: hostile reportError legs — a THROWING onError (or onStatus) callback is swallowed: busy released, no fallback to the other channel, retry import succeeds', async () => {
+  const status = vi.fn();
+  const throwingOnError = vi.fn(() => { throw new Error('onError exploded44'); });
+  openMock.mockResolvedValue('/bad/boom');
+  invokeMock.mockRejectedValueOnce(new Error('import exploded44'));
+  render(<LocalImport onStatus={status} onError={throwingOnError} />);
+  const trigger = () => screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
+  fireEvent.click(trigger());
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+  expect(throwingOnError).toHaveBeenCalledWith('import exploded44');
+  expect(status.mock.calls.map((c: unknown[]) => c[0]), 'no fallback to onStatus when onError throws').not.toContain('import exploded44');
+  await vi.waitFor(() => expect(trigger().disabled).toBe(false));
+  // The flow survived the throwing callback: a retry import lands.
+  invokeMock.mockResolvedValue(item);
+  fireEvent.click(trigger());
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+  expect(status).toHaveBeenLastCalledWith('Imported “clip”.');
+  cleanup();
+
+  // onStatus-only twin: throwing onStatus is swallowed the same way.
+  const throwingOnStatus = vi.fn(() => { throw new Error('onStatus exploded44'); });
+  openMock.mockResolvedValue('/bad/boom2');
+  invokeMock.mockRejectedValueOnce(new Error('second exploded44'));
+  render(<LocalImport onStatus={throwingOnStatus} />);
+  fireEvent.click(trigger());
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+  expect(throwingOnStatus).toHaveBeenCalledWith('second exploded44');
+  await vi.waitFor(() => expect(trigger().disabled).toBe(false));
+});
+
 it('disables every instance while an import is pending, then re-enables them', async () => {
   openMock.mockResolvedValue('/Users/me/clip.mp4');
   let releaseImport!: (v: typeof item) => void;

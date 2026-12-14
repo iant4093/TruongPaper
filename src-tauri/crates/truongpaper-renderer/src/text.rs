@@ -339,6 +339,11 @@ where
 /// miss, past the cap-thrashing caches, with nothing charged).
 const MAX_METRICS_SCAN_WORK: u64 = 64_000_000;
 
+/// Most `mvar` delta-evaluation work (regions × axes over the metric
+/// records) one height/metric path may pay before falling back to
+/// the raw `hhea` metrics (mirrors `MAX_GVAR_WORK`).
+const MAX_MVAR_WORK: u64 = 4_194_304;
+
 /// Weighted cost of one cmap scan of `data`: a flat base plus a
 /// per-subtable term from the cmap header's subtable count (the
 /// linear walk `glyph_id` pays, worst case on a miss).
@@ -380,7 +385,7 @@ fn cmap_scan_cost(data: &[u8]) -> u64 {
 /// a crafted face with tens of thousands of `gvar` records paid the
 /// full walk per glyph against a flat charge).
 fn glyph_delta_set_work(data: &[u8], glyph_id: u32) -> (u64, Option<(usize, usize)>, u64) {
-    let ranges = gvar_table_ranges(data);
+    let (ranges, dir_work) = gvar_table_ranges_with_work(data);
     let mut result: (u64, Option<(usize, usize)>) = (0, None);
     for &(off, len) in ranges.iter() {
         let Some(gvar) = data.get(off..off + len) else {
@@ -408,7 +413,191 @@ fn glyph_delta_set_work(data: &[u8], glyph_id: u32) -> (u64, Option<(usize, usiz
         let axes = (info.axis_count.min(64)).max(1) as u64;
         result = (tuples.saturating_mul(axes), Some((off, ds)));
     }
-    (result.0, result.1, ranges.len() as u64)
+    // Directory-hash bytes hashed to key the ranges lookup are charged
+    // with the delta-set work on every recompute.
+    (
+        result.0.saturating_add(dir_work),
+        result.1,
+        ranges.len() as u64,
+    )
+}
+
+/// Raw `hhea` metric (ascender/descender/line-gap by `kind` 0/1/2) as
+/// an unscaled f32, WITHOUT any `mvar` variation delta: the fail-soft
+/// value when the mvar delta evaluation is gated over budget. `None`
+/// when the table is absent/malformed.
+fn raw_hhea_metric(data: &[u8], kind: usize) -> Option<f32> {
+    let base = *font_face_bases(data).first()?;
+    let num_tables = sfnt_be_u16(data, base + 4)? as usize;
+    let mut hhea_off = None;
+    for rec in 0..num_tables {
+        let at = base + 12 + rec * 16;
+        if data.get(at..at + 4) == Some(b"hhea".as_slice()) {
+            hhea_off = sfnt_be_u32(data, at + 8).map(|o| o as usize);
+        }
+    }
+    let off = hhea_off?;
+    let raw = sfnt_be_u16(data, off + 4 + kind * 2)?;
+    Some(raw as i16 as f32)
+}
+
+/// Unscaled height (`ascender - descender`) from the raw `hhea`
+/// table, no `mvar` delta (see [`raw_hhea_metric`]).
+fn raw_hhea_height(data: &[u8]) -> Option<f32> {
+    Some(raw_hhea_metric(data, 0)? - raw_hhea_metric(data, 1)?)
+}
+
+/// Estimated `mvar` delta-evaluation work for the `[hasc, hdsc, hlgp]`
+/// metric records of the primary face, from the raw tables alone
+/// (mirroring ttf-parser's `mvar` + item-variation-store parse):
+/// the records binary search plus, per record, the delta-set header
+/// and region-index walk priced at regions × axes (axes capped at
+/// the crate's 64-coordinate cap, like `glyph_delta_set_work`) plus
+/// a per-region delta read. A face with no (parseable) `mvar` table
+/// charges only the flat search cost — `as_scaled` metrics then pay
+/// no delta evaluation. All offsets are bounds-checked through
+/// `sfnt_be_u16/u32`.
+fn mvar_tag_works(data: &[u8]) -> [u64; 3] {
+    const FLAT: u64 = 64;
+    let Some(&base) = font_face_bases(data).first() else {
+        return [FLAT; 3];
+    };
+    let Some(num_tables) = sfnt_be_u16(data, base + 4).map(|v| v as usize) else {
+        return [FLAT; 3];
+    };
+    // Last `MVAR` record wins (ttf-parser table lookup), validated.
+    let mut mvar_range: Option<(usize, usize)> = None;
+    for rec in 0..num_tables {
+        let at = base + 12 + rec * 16;
+        if data.get(at..at + 4) == Some(b"MVAR".as_slice()) {
+            mvar_range = match (sfnt_be_u32(data, at + 8), sfnt_be_u32(data, at + 12)) {
+                (Some(off), Some(len)) => {
+                    let (off, len) = (off as usize, len as usize);
+                    off.checked_add(len)
+                        .is_some_and(|e| e <= data.len())
+                        .then_some((off, len))
+                }
+                _ => None,
+            };
+        }
+    }
+    let Some((off, len)) = mvar_range else {
+        return [FLAT; 3];
+    };
+    let end = off + len;
+    if sfnt_be_u32(data, off) != Some(0x0001_0000)
+        || sfnt_be_u16(data, off + 6).is_none_or(|v| v != 8)
+    {
+        return [FLAT; 3];
+    }
+    let Some(count) = sfnt_be_u16(data, off + 8).map(|v| v as usize) else {
+        return [FLAT; 3];
+    };
+    if count == 0 {
+        return [FLAT; 3];
+    }
+    let records_start = off + 12;
+    if records_start
+        .checked_add(count.saturating_mul(8))
+        .is_none_or(|e| e > end)
+    {
+        return [FLAT; 3];
+    }
+    // Binary-search charge: ~log2(count) record reads at the
+    // kern-subtable unit (16) over a flat base.
+    let mut search_steps: u64 = 0;
+    let mut c = count as u64;
+    while c > 1 {
+        search_steps += 1;
+        c >>= 1;
+    }
+    let search = FLAT.saturating_add(search_steps.saturating_mul(16));
+    let Some(var_store_rel) = sfnt_be_u16(data, off + 10).map(|v| v as usize) else {
+        return [search; 3];
+    };
+    if var_store_rel == 0 {
+        return [search; 3];
+    }
+    let Some(store) = off.checked_add(var_store_rel).filter(|s| *s + 8 <= end) else {
+        return [search; 3];
+    };
+    if sfnt_be_u16(data, store) != Some(1) {
+        return [search; 3];
+    }
+    let Some(region_list_rel) = sfnt_be_u32(data, store + 2).map(|v| v as usize) else {
+        return [search; 3];
+    };
+    let Some(subtable_count) = sfnt_be_u16(data, store + 6).map(|v| v as usize) else {
+        return [search; 3];
+    };
+    let offsets_start = store + 8;
+    if offsets_start
+        .checked_add(subtable_count.saturating_mul(4))
+        .is_none_or(|e| e > end)
+    {
+        return [search; 3];
+    }
+    // Region axis count (capped like the delta-set charge).
+    let axes = store
+        .checked_add(region_list_rel)
+        .and_then(|at| sfnt_be_u16(data, at))
+        .map(|v| (v as u64).min(64))
+        .unwrap_or(0);
+    let mut works = [search; 3];
+    for (idx, tag) in [b"hasc".as_slice(), b"hdsc".as_slice(), b"hlgp".as_slice()]
+        .into_iter()
+        .enumerate()
+    {
+        // Binary search the records by value tag (records are sorted
+        // by tag in a valid table; ttf-parser binary-searches too).
+        let (mut lo, mut hi) = (0usize, count);
+        let mut found = None;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let at = records_start + mid * 8;
+            match data.get(at..at + 4) {
+                Some(rec_tag) if rec_tag == tag => {
+                    found = Some(mid);
+                    break;
+                }
+                Some(rec_tag) if rec_tag < tag => lo = mid + 1,
+                Some(_) => hi = mid,
+                None => break,
+            }
+        }
+        let Some(rec_idx) = found else {
+            continue;
+        };
+        let rec_at = records_start + rec_idx * 8;
+        let Some(outer) = sfnt_be_u16(data, rec_at + 4).map(|v| v as usize) else {
+            continue;
+        };
+        if outer >= subtable_count {
+            continue;
+        }
+        let Some(sub_rel) = sfnt_be_u32(data, offsets_start + outer * 4).map(|v| v as usize) else {
+            continue;
+        };
+        let Some(sub) = store.checked_add(sub_rel).filter(|s| *s + 6 <= end) else {
+            continue;
+        };
+        let Some(region_index_count) = sfnt_be_u16(data, sub + 4).map(|v| v as u64) else {
+            continue;
+        };
+        // The delta-set walk reads the region-index array and then
+        // evaluates every region-indexed delta (regions × axes).
+        if (sub + 6)
+            .checked_add((region_index_count as usize).saturating_mul(2))
+            .is_none_or(|e| e > end)
+        {
+            works[idx] = search.saturating_add(FLAT);
+            continue;
+        }
+        works[idx] = search
+            .saturating_add(FLAT)
+            .saturating_add(region_index_count.saturating_mul(16u64.saturating_add(axes)));
+    }
+    works
 }
 
 /// Number of legacy `kern` subtables in the primary face: the
@@ -476,6 +665,13 @@ pub struct FontMetrics<'a> {
     ascent_cache: std::cell::Cell<Option<f32>>,
     descent_cache: std::cell::Cell<Option<f32>>,
     line_gap_cache: std::cell::Cell<Option<f32>>,
+    /// Per-instance `mvar` delta-work estimates `[hasc, hdsc, hlgp]`,
+    /// computed once from the raw table (see `mvar_tag_works`) and
+    /// charged once per tag (`mvar_charged_mask`):
+    /// `as_scaled().ascent()` etc. otherwise re-evaluate the
+    /// variation-store delta sets uncharged on every fresh instance.
+    mvar_work_cache: std::cell::Cell<Option<[u64; 3]>>,
+    mvar_charged_mask: std::cell::Cell<u8>,
     /// Weighted scan work performed by this instance (see
     /// [`MAX_METRICS_SCAN_WORK`]): charged on every cache-miss cmap /
     /// fallback / kern / advance scan, drained into the raster budget
@@ -512,7 +708,7 @@ pub struct FontMetrics<'a> {
 
 impl<'a> FontMetrics<'a> {
     pub fn new(font: &'a FontVec, pointsize: f32) -> Self {
-        Self {
+        let metrics = Self {
             font,
             scale: PxScale::from(text_px_scale(font, pointsize)),
             base_pointsize: pointsize,
@@ -523,13 +719,17 @@ impl<'a> FontMetrics<'a> {
             ascent_cache: std::cell::Cell::new(None),
             descent_cache: std::cell::Cell::new(None),
             line_gap_cache: std::cell::Cell::new(None),
+            mvar_work_cache: std::cell::Cell::new(None),
+            mvar_charged_mask: std::cell::Cell::new(0),
             scan_work: std::cell::Cell::new(0),
             scan_cost: cmap_scan_cost(font.font_data()),
             gvar_contents_hashes: std::cell::RefCell::new(HashMap::new()),
             delta_set_charged: std::cell::RefCell::new(std::collections::HashSet::new()),
             cff_memo: std::cell::RefCell::new(CffIndexMemo::default()),
             kern_subtable_cache: std::cell::Cell::new(None),
-        }
+        };
+        metrics.charge_height_mvar();
+        metrics
     }
 
     /// Measurements at `pointsize` shrunk by `cap_scale`, applied outside the
@@ -543,7 +743,7 @@ impl<'a> FontMetrics<'a> {
         } else {
             1.0
         };
-        Self {
+        let metrics = Self {
             font,
             scale: PxScale::from(text_px_scale(font, pointsize) * factor),
             base_pointsize: pointsize,
@@ -554,13 +754,17 @@ impl<'a> FontMetrics<'a> {
             ascent_cache: std::cell::Cell::new(None),
             descent_cache: std::cell::Cell::new(None),
             line_gap_cache: std::cell::Cell::new(None),
+            mvar_work_cache: std::cell::Cell::new(None),
+            mvar_charged_mask: std::cell::Cell::new(0),
             scan_work: std::cell::Cell::new(0),
             scan_cost: cmap_scan_cost(font.font_data()),
             gvar_contents_hashes: std::cell::RefCell::new(HashMap::new()),
             delta_set_charged: std::cell::RefCell::new(std::collections::HashSet::new()),
             cff_memo: std::cell::RefCell::new(CffIndexMemo::default()),
             kern_subtable_cache: std::cell::Cell::new(None),
-        }
+        };
+        metrics.charge_height_mvar();
+        metrics
     }
 
     fn scan_exhausted(&self) -> bool {
@@ -576,6 +780,56 @@ impl<'a> FontMetrics<'a> {
     /// (the rasterize path charges it against its pixel budget).
     fn take_scan_work(&self) -> u64 {
         self.scan_work.take()
+    }
+
+    /// Cached per-instance `mvar` work estimate for tag `idx`
+    /// (0=hasc, 1=hdsc, 2=hlgp): computed once from the raw table,
+    /// reused by every vertical-metric path of this instance.
+    fn mvar_work(&self, idx: usize) -> u64 {
+        if let Some(works) = self.mvar_work_cache.get() {
+            return works[idx];
+        }
+        let works = mvar_tag_works(self.font.font_data());
+        self.mvar_work_cache.set(Some(works));
+        works[idx]
+    }
+
+    /// Charges tag `idx`'s mvar work to `scan_work` ONCE per instance
+    /// (later tags/height calls reuse the cached estimate and the
+    /// charged-once mask) and returns the estimate.
+    fn charge_mvar_tag(&self, idx: usize) -> u64 {
+        let work = self.mvar_work(idx);
+        let bit = 1u8 << idx;
+        if self.mvar_charged_mask.get() & bit == 0 {
+            self.mvar_charged_mask
+                .set(self.mvar_charged_mask.get() | bit);
+            self.charge_scan(work);
+        }
+        work
+    }
+
+    /// Charges the height-path (`hasc`+`hdsc`) mvar evaluations the
+    /// constructor's `text_px_scale` call already paid via
+    /// `height_unscaled` — only when that call actually ran them
+    /// (in-budget: the gate in `text_px_scale` used the raw `hhea`
+    /// height instead, so nothing was evaluated to charge).
+    fn charge_height_mvar(&self) {
+        let height_work = self.mvar_work(0).saturating_add(self.mvar_work(1));
+        if height_work <= MAX_MVAR_WORK {
+            self.charge_mvar_tag(0);
+            self.charge_mvar_tag(1);
+        }
+    }
+
+    /// Scaled raw-`hhea` metric (no mvar delta) for `kind`
+    /// (0=ascender, 1=descender, 2=line-gap): the fail-soft value
+    /// when the mvar evaluation is gated over budget.
+    fn raw_hhea_scaled(&self, kind: usize) -> f32 {
+        let upem = self.font.units_per_em().filter(|u| *u > 0.0);
+        match (raw_hhea_metric(self.font.font_data(), kind), upem) {
+            (Some(v), Some(u)) => v * self.scale.y / u,
+            _ => 0.0,
+        }
     }
 
     /// [`glyph_gvar_work_over_budget`] with the face's one-time
@@ -594,7 +848,12 @@ impl<'a> FontMetrics<'a> {
         // equal (sample-hash compare is O(1)); a miss — first sight of
         // this identity, or a changed directory at a reused address —
         // pays the full contents hash once and is charged for it.
-        let sample = font_dir_sample_hash(data);
+        let (sample, sample_work) = font_dir_sample_hash_with_work(data);
+        // The verification sample is recomputed on every call (hit or
+        // miss): charge the bytes hashed for it every time instead of
+        // only charging the miss path below — a hit previously
+        // verified this face's identity for free per glyph.
+        self.charge_scan(sample_work);
         let contents_hash = {
             let seen = self.gvar_contents_hashes.borrow();
             seen.get(&id)
@@ -736,10 +995,26 @@ pub fn text_px_scale<F: Font>(font: &F, pointsize: f32) -> f32 {
         DEFAULT_POINT_SIZE
     };
     let em = pointsize * TEXT_UNITS_PER_POINT;
+    // `height_unscaled` evaluates the hasc+hdsc mvar delta sets; over
+    // the mvar work cap, fail soft to the raw `hhea` height (no delta)
+    // instead of paying an unbounded regions×axes walk per call.
+    // `FontMetrics` charges the in-budget evaluation once per
+    // instance (see `charge_height_mvar`).
+    let height_work = {
+        let works = mvar_tag_works(font.font_data());
+        works[0].saturating_add(works[1])
+    };
     let ratio = font
         .units_per_em()
         .filter(|u| *u > 0.0)
-        .map(|u| font.height_unscaled() / u)
+        .map(|u| {
+            let height = if height_work > MAX_MVAR_WORK {
+                raw_hhea_height(font.font_data()).unwrap_or(0.0)
+            } else {
+                font.height_unscaled()
+            };
+            height / u
+        })
         .filter(|r| r.is_finite() && *r > 0.0)
         .unwrap_or(1.0);
     (em * ratio).clamp(1.0, 4096.0)
@@ -918,12 +1193,20 @@ fn font_contents_hash_memoized(data: &[u8]) -> u64 {
 /// computation, memo hit or miss, so it is charged on hits too instead
 /// of passing free.
 fn font_contents_hash_memoized_with_work(data: &[u8]) -> (u64, u64, bool, u64) {
-    let (gvar_hash, fingerprint_bytes) = font_gvar_bytes_hash(data);
+    let (gvar_hash, fingerprint_bytes, gvar_dir_work) = font_gvar_bytes_hash(data);
     let (key_tables_hash, key_work) = font_key_tables_hash_with_work(data);
+    // Directory-hash work for THIS key computation (sample recomputed
+    // every call, full directory on a memo miss) plus the gvar-hash
+    // key computation's own directory work: folded into the returned
+    // key work so the caller charges it on hits too.
+    let (dir_hash, dir_work) = font_dir_hash_memoized_with_work(data);
+    let key_work = key_work
+        .saturating_add(dir_work)
+        .saturating_add(gvar_dir_work);
     let key = (
         data.as_ptr() as usize,
         data.len(),
-        font_dir_hash_memoized(data),
+        dir_hash,
         gvar_hash,
         key_tables_hash,
     );
@@ -957,8 +1240,10 @@ thread_local! {
 /// sample covers each range, like [`font_key_tables_hash`]), and the
 /// result is memoised per directory hash.
 /// Returns the hash plus the fingerprint bytes read to key it
-/// (charged once per instance by the caller).
-fn font_gvar_bytes_hash(data: &[u8]) -> (u64, u64) {
+/// (charged once per instance by the caller) plus the directory-hash
+/// bytes the ranges/key lookups hashed this call (kept separate so
+/// the fingerprint total stays within its 1 MiB budget).
+fn font_gvar_bytes_hash(data: &[u8]) -> (u64, u64, u64) {
     const MAX_GVAR_HASH_BYTES: usize = 8 << 20;
     const FULL_HASH_RANGE_BYTES: usize = 1 << 18;
     const HEAD_SAMPLE_BYTES: usize = 4096;
@@ -973,7 +1258,8 @@ fn font_gvar_bytes_hash(data: &[u8]) -> (u64, u64) {
     const FINGERPRINT_BUDGET_BYTES: usize = 1 << 20;
     // Dedup identical ranges before hashing (sort + dedup keeps the
     // result order-stable regardless of directory record order).
-    let mut ranges: Vec<(usize, usize)> = gvar_table_ranges(data).iter().copied().collect();
+    let (gvar_ranges, ranges_dir_work) = gvar_table_ranges_with_work(data);
+    let mut ranges: Vec<(usize, usize)> = gvar_ranges.iter().copied().collect();
     ranges.sort_unstable();
     ranges.dedup();
     // The memo key must incorporate the gvar CONTENTS, not just the
@@ -988,6 +1274,9 @@ fn font_gvar_bytes_hash(data: &[u8]) -> (u64, u64) {
     let per_range = (FINGERPRINT_BUDGET_BYTES / ranges.len().max(1)).max(1);
     let mut fingerprint_budget = FINGERPRINT_BUDGET_BYTES;
     let mut fingerprint_bytes: u64 = 0;
+    // Directory-hash bytes hashed by this call's ranges + key lookups,
+    // returned separately for the caller's scan-work charge.
+    let mut dir_work_total: u64 = ranges_dir_work;
     for &(off, len) in &ranges {
         fnv1a_update(&mut fingerprint, &(off as u64).to_le_bytes());
         fnv1a_update(&mut fingerprint, &(len as u64).to_le_bytes());
@@ -1016,14 +1305,11 @@ fn font_gvar_bytes_hash(data: &[u8]) -> (u64, u64) {
             }
         }
     }
-    let key = (
-        data.as_ptr() as usize,
-        data.len(),
-        font_dir_hash_memoized(data),
-        fingerprint,
-    );
+    let (dir_hash, dir_work) = font_dir_hash_memoized_with_work(data);
+    dir_work_total = dir_work_total.saturating_add(dir_work);
+    let key = (data.as_ptr() as usize, data.len(), dir_hash, fingerprint);
     if let Some(hit) = FACE_GVAR_BYTES_HASH_CACHE.with(|c| c.borrow().get(&key).copied()) {
-        return (hit, fingerprint_bytes);
+        return (hit, fingerprint_bytes, dir_work_total);
     }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut budget = MAX_GVAR_HASH_BYTES;
@@ -1069,7 +1355,7 @@ fn font_gvar_bytes_hash(data: &[u8]) -> (u64, u64) {
     FACE_GVAR_BYTES_HASH_CACHE.with(|c| {
         cache_insert_bounded(&mut c.borrow_mut(), key, h);
     });
-    (h, fingerprint_bytes)
+    (h, fingerprint_bytes, dir_work_total)
 }
 
 /// Table tags whose contents participate in the contents-hash memo
@@ -1083,12 +1369,17 @@ const FONT_KEY_TABLE_TAGS: [[u8; 4]; 8] = [
 /// `(tag, offset, len)` ranges of the key tables in `data`
 /// (directory-declared, validated inside `data`), memoised per face
 /// buffer identity like [`gvar_table_ranges`].
+#[allow(dead_code)] // wrapper for tests / uncharged callers
 fn font_key_table_ranges(data: &[u8]) -> Rc<Vec<([u8; 4], usize, usize)>> {
-    let key = (
-        data.as_ptr() as usize,
-        data.len(),
-        font_dir_hash_memoized(data),
-    );
+    let (dir_hash, _) = font_dir_hash_memoized_with_work(data);
+    font_key_table_ranges_with_dir_hash(data, dir_hash)
+}
+
+fn font_key_table_ranges_with_dir_hash(
+    data: &[u8],
+    dir_hash: u64,
+) -> Rc<Vec<([u8; 4], usize, usize)>> {
+    let key = (data.as_ptr() as usize, data.len(), dir_hash);
     if let Some(hit) = FACE_KEY_TABLES_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return hit;
     }
@@ -1147,13 +1438,19 @@ fn font_key_tables_hash_with_work(data: &[u8]) -> (u64, u64) {
     const HEAD_SAMPLE_BYTES: usize = 4096;
     const BLOCK_SAMPLE_BYTES: usize = 1024;
     const STRIDE_BLOCKS: usize = 256;
+    // Directory-hash work for the ranges lookup (sample recomputed
+    // every call) is part of the bytes this key computation read.
+    let (dir_hash, dir_work) = font_dir_hash_memoized_with_work(data);
     let mut ranges: Vec<([u8; 4], usize, usize)> =
-        font_key_table_ranges(data).iter().copied().collect();
+        font_key_table_ranges_with_dir_hash(data, dir_hash)
+            .iter()
+            .copied()
+            .collect();
     ranges.sort_unstable();
     ranges.dedup();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut budget = MAX_KEY_TABLE_HASH_BYTES;
-    let mut bytes_read: u64 = 0;
+    let mut bytes_read: u64 = dir_work;
     for (tag, off, len) in ranges.iter() {
         fnv1a_update(&mut h, tag);
         fnv1a_update(&mut h, &(*off as u64).to_le_bytes());
@@ -1221,7 +1518,17 @@ fn font_key_tables_hash_with_work(data: &[u8]) -> (u64, u64) {
 /// defeating the memo it keyed). A stored entry is trusted only while
 /// its sample is unchanged; the full fingerprint + dir hash computed
 /// on a miss are stored under the sample key.
+#[allow(dead_code)] // wrapper for tests / uncharged callers
 fn font_dir_sample_hash(data: &[u8]) -> u64 {
+    font_dir_sample_hash_with_work(data).0
+}
+
+/// [`font_dir_sample_hash`] plus the directory bytes actually hashed
+/// (the per-face sampled spans): the sample is recomputed on EVERY
+/// memo verification (hit or miss), so its read cost must be charged
+/// to the caller's scan-work budget on hits too — previously only the
+/// miss path charged anything and hits verified free.
+fn font_dir_sample_hash_with_work(data: &[u8]) -> (u64, u64) {
     const SAMPLE_BUDGET: usize = 4096;
     const HEAD_SAMPLE_BYTES: usize = 1024;
     const TAIL_SAMPLE_BYTES: usize = 1024;
@@ -1237,6 +1544,7 @@ fn font_dir_sample_hash(data: &[u8]) -> u64 {
     // floored at the per-face minimum (face count is capped at 64
     // for TTCs, so the total sampled stays ≤ ~16 KiB worst case).
     let per_face_budget = (SAMPLE_BUDGET / bases.len().max(1)).max(MIN_PER_FACE_BYTES);
+    let mut sampled_work: u64 = 0;
     for &base in &bases {
         let mut budget = per_face_budget;
         fnv1a_update(&mut h, &(base as u64).to_le_bytes());
@@ -1300,11 +1608,13 @@ fn font_dir_sample_hash(data: &[u8]) -> u64 {
                         }
                     }
                 }
+                sampled_work = sampled_work
+                    .saturating_add((per_face_budget - budget.min(per_face_budget)) as u64);
             }
             None => fnv1a_update(&mut h, &[0xfe]),
         }
     }
-    h
+    (h, sampled_work)
 }
 
 /// Total directory-record bytes across faces (the work the full
@@ -1320,13 +1630,23 @@ fn font_dir_records_bytes(data: &[u8]) -> u64 {
     total
 }
 
+#[allow(dead_code)] // wrapper for tests / uncharged callers
 fn font_dir_hash_memoized(data: &[u8]) -> u64 {
+    font_dir_hash_memoized_with_work(data).0
+}
+
+/// [`font_dir_hash_memoized`] plus the directory bytes hashed this
+/// call: the bounded sample is recomputed on every call (hit or
+/// miss), and a miss additionally reads the full directory twice
+/// (fingerprint + dir hash). Charged contexts add this to their
+/// scan-work budget on EVERY recompute instead of only on misses.
+fn font_dir_hash_memoized_with_work(data: &[u8]) -> (u64, u64) {
     // Cheap sample first: a hit verified by the bounded sample never
     // rehashes all directory records.
-    let sample = font_dir_sample_hash(data);
+    let (sample, mut work) = font_dir_sample_hash_with_work(data);
     let key = (data.as_ptr() as usize, data.len(), sample);
     if let Some((_, h)) = FACE_DIR_HASH_CACHE.with(|c| c.borrow().get(&key).copied()) {
-        return h;
+        return (h, work);
     }
     // Miss: compute the full fingerprint + dir hash once and store
     // them under the sample key.
@@ -1343,16 +1663,18 @@ fn font_dir_hash_memoized(data: &[u8]) -> u64 {
                     .min(data.len());
                 if start < end {
                     fnv1a_update(&mut fp, &data[start..end]);
+                    work = work.saturating_add((end - start) as u64);
                 }
             }
             None => fnv1a_update(&mut fp, &[0xfe]),
         }
     }
     let h = font_dir_hash(data);
+    work = work.saturating_add(font_dir_records_bytes(data));
     FACE_DIR_HASH_CACHE.with(|c| {
         cache_insert_bounded(&mut c.borrow_mut(), key, (fp, h));
     });
-    h
+    (h, work)
 }
 
 /// Face base offsets in `data` (TTC containers contribute each face).
@@ -1409,12 +1731,21 @@ fn font_dir_hash(data: &[u8]) -> u64 {
 /// `gvar` table ranges `(offset, len)` of every face in `data`
 /// (TTC containers contribute each face), directory-scan memoised
 /// per face-buffer identity.
+#[allow(dead_code)] // wrapper for tests / uncharged callers
 fn gvar_table_ranges(data: &[u8]) -> Rc<Vec<(usize, usize)>> {
-    let key = (
-        data.as_ptr() as usize,
-        data.len(),
-        font_dir_hash_memoized(data),
-    );
+    gvar_table_ranges_with_work(data).0
+}
+
+/// [`gvar_table_ranges`] plus the directory-hash bytes hashed to key
+/// the lookup this call (sample recomputed every call, full directory
+/// on a memo miss), for scan-work charging.
+fn gvar_table_ranges_with_work(data: &[u8]) -> (Rc<Vec<(usize, usize)>>, u64) {
+    let (dir_hash, work) = font_dir_hash_memoized_with_work(data);
+    (gvar_table_ranges_with_dir_hash(data, dir_hash), work)
+}
+
+fn gvar_table_ranges_with_dir_hash(data: &[u8], dir_hash: u64) -> Rc<Vec<(usize, usize)>> {
+    let key = (data.as_ptr() as usize, data.len(), dir_hash);
     if let Some(hit) = FACE_GVAR_TABLES_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return hit;
     }
@@ -1450,7 +1781,10 @@ fn gvar_table_ranges(data: &[u8]) -> Rc<Vec<(usize, usize)>> {
 /// the `gvar` header, read the glyph's variation-data range and its
 /// tuple count — no INDEX/charset materialisation, no simulation.
 fn data_has_gvar_tuples_for_glyph(data: &[u8], glyph_id: u32) -> (bool, u64) {
-    let ranges = gvar_table_ranges(data);
+    // Second element is chargeable work (ranges walked ×16 plus the
+    // directory-hash bytes hashed to key the ranges lookup this call),
+    // charged by the estimate caller on every recompute.
+    let (ranges, dir_work) = gvar_table_ranges_with_work(data);
     for (idx, &(off, len)) in ranges.iter().enumerate() {
         let gvar = &data[off..off + len];
         let Some(info) = gvar_parse(gvar) else {
@@ -1460,10 +1794,16 @@ fn data_has_gvar_tuples_for_glyph(data: &[u8], glyph_id: u32) -> (bool, u64) {
             continue;
         };
         if ds < de && sfnt_be_u16(gvar, ds).is_some_and(|raw| raw & 0x0fff > 0) {
-            return (true, idx as u64 + 1);
+            return (
+                true,
+                dir_work.saturating_add((idx as u64 + 1).saturating_mul(16)),
+            );
         }
     }
-    (false, ranges.len() as u64)
+    (
+        false,
+        dir_work.saturating_add((ranges.len() as u64).saturating_mul(16)),
+    )
 }
 
 /// Memoised, gate-first form of the `gvar` work precheck described
@@ -1523,19 +1863,18 @@ fn glyph_gvar_work_estimate_with_hash_memo<F: Font>(
     // Gate first: no `gvar` tuples for this glyph means `h_advance`
     // cannot pay the phantom work, so the charged expansion (CFF
     // INDEX parse, charset map, charstring simulation) never runs.
-    let (has_tuples, ranges_scanned) = data_has_gvar_tuples_for_glyph(data, glyph_id);
+    let (has_tuples, gate_work) = data_has_gvar_tuples_for_glyph(data, glyph_id);
     let (verdict, work) = if !has_tuples {
         // Gate decline still walked every `gvar` range (header parse
-        // per record): charge the walk (16/record, the kern-subtable
-        // unit) instead of returning free — a many-record crafted
-        // face otherwise declined per glyph at zero charge and never
-        // exhausted the scan budget. (The ranges vec itself is
-        // memoised per face and its one-time directory scan is
-        // charged once per instance via `font_dir_records_bytes` in
-        // `gvar_over_budget_charged`.)
-        (false, ranges_scanned.saturating_mul(16))
+        // per record) and hashed the directory sample to key the
+        // ranges lookup: charge both (16/record, the kern-subtable
+        // unit, plus the hashed bytes) instead of returning free — a
+        // many-record crafted face otherwise declined per glyph at
+        // zero charge and never exhausted the scan budget.
+        (false, gate_work)
     } else {
         let (exceeds, work) = glyph_expansion_exceeds_cap_charged_memo(data, glyph_id, memo);
+        let work = work.saturating_add(gate_work);
         (exceeds && work > MAX_GVAR_WORK, work)
     };
     FACE_GVAR_PRECHECK_CACHE.with(|c| {
@@ -1599,7 +1938,17 @@ impl TextMetrics for FontMetrics<'_> {
         if let Some(v) = self.ascent_cache.get() {
             return v;
         }
-        let v = self.font.as_scaled(self.scale).ascent();
+        // Gate + charge the mvar delta evaluation `as_scaled` is
+        // about to pay for hasc (once per instance; see
+        // `charge_mvar_tag`): over the mvar cap or past the scan-work
+        // cap, fail soft to the raw `hhea` ascender (no delta) rather
+        // than paying an unbounded regions×axes walk.
+        let work = self.charge_mvar_tag(0);
+        let v = if work > MAX_MVAR_WORK || self.scan_exhausted() {
+            self.raw_hhea_scaled(0)
+        } else {
+            self.font.as_scaled(self.scale).ascent()
+        };
         self.ascent_cache.set(Some(v));
         v
     }
@@ -1607,7 +1956,12 @@ impl TextMetrics for FontMetrics<'_> {
         if let Some(v) = self.descent_cache.get() {
             return v;
         }
-        let v = self.font.as_scaled(self.scale).descent();
+        let work = self.charge_mvar_tag(1);
+        let v = if work > MAX_MVAR_WORK || self.scan_exhausted() {
+            self.raw_hhea_scaled(1)
+        } else {
+            self.font.as_scaled(self.scale).descent()
+        };
         self.descent_cache.set(Some(v));
         v
     }
@@ -1615,7 +1969,12 @@ impl TextMetrics for FontMetrics<'_> {
         if let Some(v) = self.line_gap_cache.get() {
             return v;
         }
-        let v = self.font.as_scaled(self.scale).line_gap();
+        let work = self.charge_mvar_tag(2);
+        let v = if work > MAX_MVAR_WORK || self.scan_exhausted() {
+            self.raw_hhea_scaled(2)
+        } else {
+            self.font.as_scaled(self.scale).line_gap()
+        };
         self.line_gap_cache.set(Some(v));
         v
     }
@@ -7328,7 +7687,7 @@ mod tests {
             data[at + 8..at + 12].copy_from_slice(&(rec as u32 * 512).to_be_bytes());
             data[at + 12..at + 16].copy_from_slice(&512u32.to_be_bytes());
         }
-        let (_, fingerprint_bytes) = font_gvar_bytes_hash(&data);
+        let (_, fingerprint_bytes, _) = font_gvar_bytes_hash(&data);
         assert!(
             fingerprint_bytes <= (1 << 20),
             "fingerprint bytes {fingerprint_bytes} exceed the 1 MiB budget"

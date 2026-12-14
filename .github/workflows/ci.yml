@@ -293,6 +293,16 @@ jobs:
           # most recent 60 non-merge commits — README's "since the
           # previous release" is qualified by this cap (noted in the
           # release body when the cap actually truncates).
+          # Round-44 #100: the truncation disclosure below must be
+          # REACHABLE — deriving it from the capped log's own line count
+          # (`wc -l` of a `-n 60` capture can never exceed 60) made the
+          # disclosure dead code. Count the FULL range instead:
+          # `git rev-list --count` over the same range/--no-merges
+          # filter, so a range with >60 non-merge commits discloses.
+          if ! total_commits=$(git rev-list --count "$range" --no-merges); then
+            echo "::error::git rev-list failed for range $range"
+            exit 1
+          fi
           if ! git log "$range" --no-merges --pretty='- %s' -n 60 > release-notes.raw.txt; then
             echo "::error::git log failed for range $range"
             exit 1
@@ -309,12 +319,12 @@ jobs:
             echo
             cat release-notes.txt
             echo
-            # Round-43 #100: disclose only on a STRICT overrun (>60 lines,
-            # not >=60 — exactly 60 may be the complete range, not a
-            # truncation), and word the pointer conditionally: the
-            # full-changelog compare link exists only on the previous-tag
-            # branch below.
-            if [ "$(wc -l < release-notes.raw.txt)" -gt 60 ]; then
+            # Round-44 #100: disclose only on a STRICT overrun of the
+            # FULL range count (>60 total non-merge commits, not >=60 —
+            # exactly 60 may be the complete range, not a truncation),
+            # and word the pointer conditionally: the full-changelog
+            # compare link exists only on the previous-tag branch below.
+            if [ "$total_commits" -gt 60 ]; then
               if [ -n "$prev" ]; then
                 echo "_Release notes are capped at the most recent 60 commits; see the full changelog below._"
               else

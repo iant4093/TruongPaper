@@ -39,6 +39,13 @@ pub(crate) const MAX_PARTICLE_EMITTERS: usize = 256;
 /// list is iterated per step (cursor-bound points) and per instance
 /// creation, so it gets the same parse-time cap as emitters.
 pub(crate) const MAX_PARTICLE_CONTROL_POINTS: usize = 256;
+/// Most periodic-emission phase transitions ONE tree step may walk,
+/// shared across every emitter of every instance in the tree (the
+/// counter is threaded through `step` → `step_self`/`step_children`).
+/// The old per-emitter 8192 cap multiplied by emitters × instances a
+/// crafted tree could carry, so a zero-length-period forest still
+/// burned seconds per frame inside the transition walk.
+pub(crate) const MAX_PERIODIC_TRANSITIONS_PER_STEP: usize = 8192;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -1196,6 +1203,21 @@ impl ParticleSystemInstance {
 
     /// Steps this system, then its child systems.
     pub fn step(&mut self, dt: f32, cursor_layer_pos: Vec3) {
+        // One shared periodic-transition budget for the whole tree
+        // step (see `MAX_PERIODIC_TRANSITIONS_PER_STEP`).
+        let mut transition_budget = MAX_PERIODIC_TRANSITIONS_PER_STEP;
+        self.step_inner(dt, cursor_layer_pos, &mut transition_budget);
+    }
+
+    /// [`Self::step`] with a caller-shared transition budget: child
+    /// instances step through this so the per-step cap covers the
+    /// whole tree, not each instance/emitter separately.
+    pub(crate) fn step_inner(
+        &mut self,
+        dt: f32,
+        cursor_layer_pos: Vec3,
+        transition_budget: &mut usize,
+    ) {
         // A NaN dt slips past `dt <= 0` and would poison the clock, the emit
         // accumulators and every control point permanently.
         if !dt.is_finite() || dt <= 0.0 {
@@ -1211,11 +1233,23 @@ impl ParticleSystemInstance {
             self.elapsed_time = 0.0;
         }
         self.reconcile_spec();
-        self.step_self(dt, cursor_layer_pos);
-        self.step_children(dt, cursor_layer_pos);
+        self.step_self_with_budget(dt, cursor_layer_pos, transition_budget);
+        self.step_children_with_budget(dt, cursor_layer_pos, transition_budget);
     }
 
+    #[allow(dead_code)] // direct single-system step used by in-file tests
     fn step_self(&mut self, dt: f32, cursor_layer_pos: Vec3) {
+        // Direct single-system step (tests): fresh shared budget.
+        let mut transition_budget = MAX_PERIODIC_TRANSITIONS_PER_STEP;
+        self.step_self_with_budget(dt, cursor_layer_pos, &mut transition_budget);
+    }
+
+    fn step_self_with_budget(
+        &mut self,
+        dt: f32,
+        cursor_layer_pos: Vec3,
+        transition_budget: &mut usize,
+    ) {
         let elapsed_before = self.elapsed_time_f64;
         self.elapsed_time_f64 += dt as f64;
         self.elapsed_time = self
@@ -1389,7 +1423,12 @@ impl ParticleSystemInstance {
                     // Zero-length phases ping-pong without consuming
                     // time; cap the transitions (crediting any remainder
                     // to the current phase) instead of looping forever.
-                    if transitions > 8192 {
+                    // Tree/step-wide budget: the shared counter covers
+                    // every emitter/instance stepped this frame, so
+                    // the walk is capped in total iterations (each
+                    // iteration either consumes time or spends one
+                    // transition from the shared budget).
+                    if transitions > MAX_PERIODIC_TRANSITIONS_PER_STEP || *transition_budget == 0 {
                         if st.emitting {
                             on_time += remaining;
                         }
@@ -1408,6 +1447,7 @@ impl ParticleSystemInstance {
                         st.emitting = true;
                         st.timer = 0.0;
                         transitions += 1;
+                        *transition_budget = transition_budget.saturating_sub(1);
                         period_transitions += 1;
                         st.duration = self
                             .rand_range(emitter.minperiodicduration, emitter.maxperiodicduration)
@@ -1491,6 +1531,7 @@ impl ParticleSystemInstance {
                         st.emitting = false;
                         st.timer = 0.0;
                         transitions += 1;
+                        *transition_budget = transition_budget.saturating_sub(1);
                         // No banking at the off-transition itself: the
                         // still-unspent remainder stays in
                         // `instantaneous_remaining` and is banked by

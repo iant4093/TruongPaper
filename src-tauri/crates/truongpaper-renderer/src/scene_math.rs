@@ -65,10 +65,19 @@ pub fn mat4_mul_sane(a: Mat4, b: Mat4) -> Mat4 {
 pub fn alignment_offset(alignment: &str, size: Vec2) -> Vec2 {
     let hw = size.x * 0.5;
     let hh = size.y * 0.5;
+    // Length check BEFORE any scan: an over-long input rejects on its
+    // byte length alone (O(1), no trim scan over a crafted multi-MB
+    // string). The cap keeps generous whitespace padding working
+    // (the round-32 padded form) while bounding the trim below to a
+    // 4 KiB slice.
+    if alignment.len() > 4096 {
+        return Vec2::ZERO;
+    }
     // Case-insensitive anchor match on the trimmed slice, no
     // whole-string lowercase copy: the longest anchor is 12 bytes
     // ("bottom-right"), so anything longer cannot match and falls to
-    // the center default without scanning the input per anchor.
+    // the center default without scanning the input per anchor. The
+    // trim runs only on the bounded slice above.
     let a = alignment.trim();
     if a.len() > "bottom-right".len() {
         return Vec2::ZERO;

@@ -679,7 +679,7 @@ const DownloadCardBase: React.FC<DownloadCardProps> = ({
   const workshopIdRef = useRef(workshopId);
   workshopIdRef.current = workshopId;
   useEffect(() => () => { onCardUnmountRef.current?.(workshopIdRef.current); }, []);
-  const pct = Math.max(0, Math.min(100, Math.round(percent)));
+  const pct = Number.isFinite(percent) ? Math.max(0, Math.min(100, Math.round(percent))) : 0;
   return (
     <article className={`wallpaper-card is-downloading${failed ? ' is-failed' : ''}`} aria-busy={!failed} data-workshop-id={workshopId}>
       <div className="wallpaper-media">

@@ -19,6 +19,64 @@ const safeJsonStringify = (value: unknown): string | null => {
   try { return JSON.stringify(value) ?? null; } catch { return null; }
 };
 
+type MonitorEntry = PlaybackState['monitors'][number];
+
+/** Guarded field read: a throwing getter / hostile entry yields the
+ *  fallback instead of escaping the caller. */
+const safeRead = <T,>(read: () => T, fallback: T): T => {
+  try { return read(); } catch { return fallback; }
+};
+
+/** A monitor entry's id, per-entry guarded: null/foreign entries and
+ *  throwing `monitorId` getters read as undefined (a non-match), so one
+ *  bad entry never aborts a find/some/filter over the rest of the list. */
+const monitorIdOf = (entry: unknown): string | undefined =>
+  safeRead(() => (entry as { monitorId?: string } | null | undefined)?.monitorId, undefined);
+
+/** Per-entry guarded `monitors.find(by id)`: a non-array list reads as
+ *  no match; bad entries are skipped, never thrown through. */
+const findMonitorById = (monitors: unknown, monitorId: string | null | undefined): MonitorEntry | undefined => {
+  if (!monitorId) return undefined;
+  try {
+    return Array.isArray(monitors)
+      ? monitors.find((m) => monitorIdOf(m) === monitorId) as MonitorEntry | undefined
+      : undefined;
+  } catch { return undefined; }
+};
+
+/** Per-entry guarded `monitors.some(...)`: a non-array list or a throwing
+ *  predicate entry reads as false for that entry, never a throw. */
+const safeSomeMonitor = (monitors: unknown, pred: (m: MonitorEntry) => boolean): boolean => {
+  try {
+    return Array.isArray(monitors) && monitors.some((m) => safeRead(() => pred(m as MonitorEntry), false));
+  } catch { return false; }
+};
+
+/** Per-entry guarded `monitors.filter(...)`: a non-array list reads as
+ *  empty; bad entries are excluded, never thrown through. */
+const safeFilterMonitors = (monitors: unknown, pred: (m: MonitorEntry) => boolean): MonitorEntry[] => {
+  try {
+    return Array.isArray(monitors)
+      ? monitors.filter((m) => safeRead(() => pred(m as MonitorEntry), false)) as MonitorEntry[]
+      : [];
+  } catch { return []; }
+};
+
+/** A monitor entry's `activeSource.kind`, guarded: a null/foreign source
+ *  (or a throwing getter) reads as undefined, never a throw. */
+const activeSourceKindOf = (entry: unknown): string | undefined =>
+  safeRead(() => (entry as { activeSource?: { kind?: string } } | null | undefined)?.activeSource?.kind, undefined);
+
+/** The wallpaper error recorded for a monitor, guarded against a
+ *  null/foreign `wallpaperErrors` map or a throwing entry read. */
+const wallpaperErrorFor = (state: PlaybackState, monitorId: string): PlaybackState['wallpaperErrors'][string] | undefined => {
+  try {
+    const map: unknown = state.wallpaperErrors;
+    if (!map || typeof map !== 'object') return undefined;
+    return safeRead(() => (map as Record<string, PlaybackState['wallpaperErrors'][string] | undefined>)[monitorId], undefined);
+  } catch { return undefined; }
+};
+
 /** Canonical pinned-native test (video/web/application, Rust-trimmed and
  *  case-folded; application via the store's trust classifier): a padded/
  *  cased stored type still pins its display to its own runtime. */
@@ -40,12 +98,14 @@ const isPinnedNativePlaybackType = (type: unknown): boolean => {
  *  routed carrier entry. With no span evidence each display draws its
  *  own entry. */
 function drawnPlaybackFor(state: PlaybackState, monitorId: string | undefined) {
-  const monitor = monitorId ? state.monitors.find((m) => m.monitorId === monitorId) : undefined;
+  const monitor = findMonitorById(state.monitors, monitorId);
   if (!monitor) return { monitor: undefined, wallpaper: undefined, photo: null as ReturnType<typeof currentWallpaperForMonitor>['photo'], drawsSpan: false };
   let drawn = monitor;
   let drawsSpan = false;
-  if (state.settings?.multiMonitorMode === 'span') {
-    const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus, state.settings?.multiMonitorMode === 'span');
+  if (safeRead(() => state.settings?.multiMonitorMode, undefined) === 'span') {
+    const spanSource = safeRead<MonitorEntry | null | undefined>(
+      () => spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus, true), undefined);
+    const spanSourceId = spanSource ? monitorIdOf(spanSource) : undefined;
     // Evidence-tier gate: spanSourceMonitor's primary return is a
     // last-resort fallback (no backend/geometry/group evidence landed
     // yet). Switching the drawn entry on that fallback alone would
@@ -62,26 +122,32 @@ function drawnPlaybackFor(state: PlaybackState, monitorId: string | undefined) {
     // proves no routing — photo_api spans need backend/geometry evidence).
     let hasStrongSpanEvidence = false;
     if (spanSource) {
-      const backendStampMatches = state.monitors.some((m) => !!m.spanSourceId && m.spanSourceId === spanSource.monitorId);
-      const routedGroupSize = spanSource.activeSource.kind !== 'none' && spanSource.activeSource.kind !== 'photo_api'
-        ? state.monitors.filter((m) => {
-            if (sourceKey(m.activeSource) !== sourceKey(spanSource.activeSource)) return false;
+      const backendStampMatches = safeSomeMonitor(state.monitors, (m) => {
+        const stamp = safeRead(() => m.spanSourceId, undefined);
+        return !!stamp && stamp === spanSourceId;
+      });
+      const spanKind = activeSourceKindOf(spanSource);
+      const spanKey = safeRead<string | null>(() => sourceKey(spanSource.activeSource), null);
+      const routedGroupSize = spanKind && spanKind !== 'none' && spanKind !== 'photo_api' && spanKey !== null
+        ? safeFilterMonitors(state.monitors, (m) => {
+            if (safeRead(() => sourceKey(m.activeSource), null) !== spanKey) return false;
             const memberItem = currentWallpaperForMonitor(m, state.wallpapers, state.photoStatus).wallpaper;
             return !(memberItem && isPinnedNativePlaybackType(memberItem.type));
           }).length
         : 0;
       hasStrongSpanEvidence = backendStampMatches
-        || geometryOriginMonitor(state.monitors)?.monitorId === spanSource.monitorId
+        || (spanSourceId !== undefined
+          && safeRead(() => monitorIdOf(geometryOriginMonitor(state.monitors)), undefined) === spanSourceId)
         || routedGroupSize >= 2;
     }
     if (spanSource && hasStrongSpanEvidence) {
-      if (spanSource.monitorId === monitor.monitorId) {
+      if (spanSourceId !== undefined && spanSourceId === monitorIdOf(monitor)) {
         drawn = spanSource;
         drawsSpan = true;
       } else {
-        const ownItem = currentWallpaperForMonitor(monitor, state.wallpapers, state.photoStatus).wallpaper;
+        const ownItem = safeRead(() => currentWallpaperForMonitor(monitor, state.wallpapers, state.photoStatus).wallpaper, undefined);
         const pinnedNative = !!ownItem && isPinnedNativePlaybackType(ownItem.type);
-        if (!pinnedNative && isSpanEligibleMonitor(spanSource, state.monitors, state.wallpapers, state.photoStatus)) {
+        if (!pinnedNative && safeRead(() => isSpanEligibleMonitor(spanSource, state.monitors, state.wallpapers, state.photoStatus), false)) {
           drawn = spanSource;
           drawsSpan = true;
         }
@@ -123,7 +189,7 @@ function capturedDrawnItemId(state: PlaybackState, snap: NextSnapshot): string |
   // clearance checks — on any throw, report the captured identity
   // unchanged (no false clear of a pending Next).
   try {
-    const entry = snap.drawnMonitorId ? state.monitors.find((m) => m.monitorId === snap.drawnMonitorId) : undefined;
+    const entry = findMonitorById(state.monitors, snap.drawnMonitorId);
     if (!entry) return null;
     if (entry.activeWallpaperId) return entry.activeWallpaperId;
     const resolved = currentWallpaperForMonitor(entry, state.wallpapers, state.photoStatus);
@@ -142,7 +208,8 @@ function capturedDrawnItemId(state: PlaybackState, snap: NextSnapshot): string |
 function usePlaybackInfo() {
   return useAppStore(useShallow((s) => {
     try {
-      const monitor = s.monitors.find((m) => m.monitorId === s.selectedMonitorId) ?? s.monitors[0];
+      const monitor = findMonitorById(s.monitors, safeRead(() => s.selectedMonitorId, undefined))
+        ?? safeRead(() => (Array.isArray(s.monitors) ? s.monitors[0] : undefined), undefined);
       // Now-playing follows the DRAWN entry (span-routed when spanning), not
       // only this display's own assignment: a spanned secondary draws the
       // span source, and a routed photo may be keyed by its carrier.
@@ -183,9 +250,8 @@ function usePlaybackInfo() {
       // fallback itself cannot throw.
       let monitor: PlaybackState['monitors'][number] | undefined;
       try {
-        monitor = Array.isArray(s.monitors)
-          ? s.monitors.find((m) => m?.monitorId === s.selectedMonitorId) ?? s.monitors[0]
-          : undefined;
+        monitor = findMonitorById(s.monitors, safeRead(() => s.selectedMonitorId, undefined))
+          ?? (Array.isArray(s.monitors) ? s.monitors[0] : undefined);
       } catch { monitor = undefined; }
       let wallpaper: ReturnType<typeof currentWallpaperForMonitor>['wallpaper'];
       let photo: ReturnType<typeof currentWallpaperForMonitor>['photo'] = null;
@@ -219,15 +285,22 @@ function usePlaybackInfo() {
       } catch { title = 'No wallpaper selected'; }
       let preview: string | undefined;
       try { preview = wallpaperPreviewSrc(wallpaper) ?? photoPreviewSrc(photo); } catch { preview = undefined; }
+      // Remaining field reads guarded INDIVIDUALLY: a throwing `name` /
+      // `userPaused` / `photo.id` getter must degrade only that field,
+      // never escape the fallback selector (its whole purpose).
+      const fallbackMonitorId = safeRead(() => monitor?.monitorId, undefined);
+      const fallbackMonitorName = safeRead(() => monitor?.name, undefined);
+      const fallbackPaused = safeRead(() => monitor?.userPaused ?? false, false);
+      const fallbackPhotoId = safeRead(() => photo?.id ?? null, null);
       return {
-        monitorId: monitor?.monitorId,
-        drawnMonitorId: monitor?.monitorId,
-        monitorName: monitor?.name,
-        paused: monitor?.userPaused ?? false,
+        monitorId: fallbackMonitorId,
+        drawnMonitorId: fallbackMonitorId,
+        monitorName: fallbackMonitorName,
+        paused: fallbackPaused,
         autoPaused: powerPaused || (!!monitor && !!policy && policy !== 'playing'),
         kind,
         activeWallpaperId,
-        itemId: activeWallpaperId ?? photo?.id ?? null,
+        itemId: activeWallpaperId ?? fallbackPhotoId,
         canRotate: kind === 'photo_api' || kind === 'playlist',
         playlistName,
         title,
@@ -247,20 +320,29 @@ function usePlaybackInfo() {
  *  callers treat landed+missing as suppress-the-toast. A rejection is
  *  inconclusive (false), never landed. */
 const refreshLiveLanded = async (monitorId: string): Promise<boolean> => {
-  const before = useAppStore.getState();
-  const beforeMonitor = before.monitors.find((m) => m.monitorId === monitorId);
-  const beforeTuple = beforeMonitor ? safeJsonStringify(beforeMonitor) : null;
-  try { await before.refreshLive(); } catch { return false; }
-  const after = useAppStore.getState();
-  const afterMonitor = after.monitors.find((m) => m.monitorId === monitorId);
-  if (!afterMonitor) return true; // disconnect: conclusive gone
-  const afterTuple = safeJsonStringify(afterMonitor);
-  // Unguardable entries (stringify threw): fall back to identity — a
-  // replaced entry object counts as landed, the same object does not.
-  if (beforeTuple === null || afterTuple === null) {
-    return beforeMonitor !== afterMonitor;
-  }
-  return afterTuple !== beforeTuple;
+  // Whole-body guarded: any throw (foreign monitors shape, throwing
+  // getter, missing refreshLive) is INCONCLUSIVE (false), never an
+  // escape into the caller's verdict loops.
+  try {
+    const before = useAppStore.getState();
+    const beforeMonitor = findMonitorById(before.monitors, monitorId);
+    const beforeTuple = beforeMonitor ? safeJsonStringify(beforeMonitor) : null;
+    try { await before.refreshLive(); } catch { return false; }
+    const after = useAppStore.getState();
+    // Post-await recheck guarded: a non-array monitors shape here is
+    // inconclusive (false), NOT a conclusive disconnect (true).
+    if (!Array.isArray(after.monitors)) return false;
+    let afterMonitor: MonitorEntry | undefined;
+    try { afterMonitor = findMonitorById(after.monitors, monitorId); } catch { return false; }
+    if (!afterMonitor) return true; // disconnect: conclusive gone
+    const afterTuple = safeJsonStringify(afterMonitor);
+    // Unguardable entries (stringify threw): fall back to identity — a
+    // replaced entry object counts as landed, the same object does not.
+    if (beforeTuple === null || afterTuple === null) {
+      return beforeMonitor !== afterMonitor;
+    }
+    return afterTuple !== beforeTuple;
+  } catch { return false; }
 };
 
 const LoadErrorEntry: React.FC<{
@@ -283,7 +365,7 @@ const LoadErrorEntry: React.FC<{
   const targetNextPending = usePlaybackNextPending(drawnMonitorId ?? monitorId);
   return <LoadErrorCard
     title={title}
-    message={failure.message}
+    message={safeRead(() => failure.message, 'Wallpaper failed to load')}
     monitorName={monitorName}
     retrying={retrying}
     actionsDisabled={actionsDisabled || targetNextPending}
@@ -298,16 +380,30 @@ const LoadErrors: React.FC<{
   const wallpaperErrors = useAppStore((s) => s.wallpaperErrors);
   const monitors = useAppStore((s) => s.monitors);
   const wallpapers = useAppStore((s) => s.wallpapers);
-  const liveIds = new Set(monitors.map((m) => m.monitorId));
+  // Shape guards: a foreign monitors list / wallpaperErrors map /
+  // wallpapers list (or a null failure entry) must degrade to "no cards
+  // for that slice", never throw the render.
+  const monitorList = Array.isArray(monitors) ? monitors : [];
+  const liveIds = new Set(monitorList.map((m) => monitorIdOf(m)).filter((id): id is string => typeof id === 'string'));
+  const errorEntries = wallpaperErrors && typeof wallpaperErrors === 'object' && !Array.isArray(wallpaperErrors)
+    ? Object.entries(wallpaperErrors)
+    : [];
+  const wallpaperList = Array.isArray(wallpapers) ? wallpapers : [];
   return <>
-    {Object.entries(wallpaperErrors).filter(([monitorId]) => liveIds.has(monitorId)).map(([monitorId, failure]) => (
-      <LoadErrorEntry key={monitorId} monitorId={monitorId} failure={failure}
-        title={wallpapers.find((w) => w.wallpaperId === failure.wallpaperId)?.title ?? 'Wallpaper'}
-        monitorName={monitors.length > 1 ? monitors.find((m) => m.monitorId === monitorId)?.name : undefined}
-        retrying={retryingIds.has(monitorId)}
-        actionsDisabled={actionsDisabled}
-        onRetry={onRetry} />
-    ))}
+    {errorEntries
+      .filter(([monitorId, failure]) => liveIds.has(monitorId) && !!failure && typeof failure === 'object')
+      .map(([monitorId, failure]) => {
+        const failureWallpaperId = safeRead(() => (failure as { wallpaperId?: string }).wallpaperId, undefined);
+        const matched = wallpaperList.find((w) => safeRead(() => w?.wallpaperId, undefined) === failureWallpaperId);
+        return (
+          <LoadErrorEntry key={monitorId} monitorId={monitorId} failure={failure}
+            title={safeRead(() => matched?.title, undefined) ?? 'Wallpaper'}
+            monitorName={monitorList.length > 1 ? safeRead(() => findMonitorById(monitorList, monitorId)?.name, undefined) : undefined}
+            retrying={retryingIds.has(monitorId)}
+            actionsDisabled={actionsDisabled}
+            onRetry={onRetry} />
+        );
+      })}
   </>;
 };
 
@@ -391,8 +487,8 @@ export const PlaybackBar: React.FC = () => {
       } catch { drawnMonitorIdForRetry = monitorId; }
     }
     if (isPlaybackNextPending(drawnMonitorIdForRetry)) return;
-    const failure = stateNow.wallpaperErrors[monitorId];
-    const monitor = stateNow.monitors.find((m) => m.monitorId === monitorId);
+    const failure = wallpaperErrorFor(stateNow, monitorId);
+    const monitor = findMonitorById(stateNow.monitors, monitorId);
     if (!failure || !monitor) return; // missing monitor: no-op (its card is hidden)
     const source = monitor.activeSource;
     const removalSeq = removalSeqRef.current;
@@ -405,7 +501,7 @@ export const PlaybackBar: React.FC = () => {
         // Dismiss only the error instance captured at retry start, and only if no
         // removal superseded this retry meanwhile.
         if (removalSeqRef.current !== removalSeq) return;
-        if (useAppStore.getState().wallpaperErrors[monitorId] === failure) dismissWallpaperError(monitorId);
+        if (wallpaperErrorFor(useAppStore.getState(), monitorId) === failure) dismissWallpaperError(monitorId);
       })
       .catch(async (err) => {
         // The apply may have landed with only its follow-up refresh failing:
@@ -419,8 +515,8 @@ export const PlaybackBar: React.FC = () => {
           landed = await refreshLiveLanded(monitorId);
           if (removalSeqRef.current !== removalSeq) return;
           const now = useAppStore.getState();
-          if (now.wallpaperErrors[monitorId] === undefined) return;
-          if (landed && !now.monitors.some((m) => m.monitorId === monitorId)) return;
+          if (wallpaperErrorFor(now, monitorId) === undefined) return;
+          if (landed && !safeSomeMonitor(now.monitors, (m) => monitorIdOf(m) === monitorId)) return;
           if (landed) break;
         }
         void landed;
@@ -476,7 +572,12 @@ export const PlaybackBar: React.FC = () => {
   useEffect(() => useAppStore.subscribe((state) => {
     const snap = nextSnapshotRef.current;
     if (!nextPendingRef.current || !snap?.monitorId) return;
-    const m = state.monitors.find((x) => x.monitorId === snap.monitorId);
+    // Guarded find: a non-array monitors shape is INCONCLUSIVE here (keep
+    // the pending Next for the item-change effect / failsafe), never a
+    // conclusive disconnect clear.
+    const monitorsNow = safeRead(() => state.monitors, undefined);
+    if (!Array.isArray(monitorsNow)) return;
+    const m = findMonitorById(monitorsNow, snap.monitorId);
     // Missing monitor in a landed subscription snapshot is CONCLUSIVE
     // (a disconnect — mirroring the catch path's landed+missing handling):
     // clear the pending Next now instead of stranding the footer disabled
@@ -562,7 +663,7 @@ export const PlaybackBar: React.FC = () => {
           const landed = await refreshLiveLanded(flightSnap.monitorId!);
           if (attempt !== nextAttemptRef.current) return;
           const fresh = useAppStore.getState();
-          const freshMonitor = fresh.monitors.find((m) => m.monitorId === flightSnap.monitorId);
+          const freshMonitor = findMonitorById(fresh.monitors, flightSnap.monitorId);
           if (!freshMonitor) {
             if (landed) { clearIfSnap(); return; }
             continue;
@@ -638,11 +739,18 @@ export const PlaybackBar: React.FC = () => {
     const changedNoneSeqAtRemoval = changedNoneSeqByMonitorRef.current.get(monitorId) ?? 0;
     const changedNoneDuringRemoval = (): boolean =>
       (changedNoneSeqByMonitorRef.current.get(monitorId) ?? 0) > changedNoneSeqAtRemoval;
-    // Route through runOnce's returned chain: a synchronous throw from
-    // applyMonitorSource (invoked inside runOnce's `.then`) now rejects
-    // that chain and lands in the error handler below (toast) instead of
-    // escaping as an unhandled rejection with the marks already bumped.
-    void runOnce(() => applyMonitorSource(monitorId, { kind: 'none' }))?.then(
+    // Guarded settle reads: a null/foreign activeSource on the fresh entry
+    // reads as a non-'none' kind (never a throw out of the verdict loops).
+    const kindOfEntry = (entry: typeof ownEntryAtRemoval): string | undefined => activeSourceKindOf(entry);
+    // Route through runOnce's chain INSIDE its action promise: a
+    // synchronous throw from applyMonitorSource (invoked inside `.then`)
+    // rejects that inner chain and lands in the error handler below
+    // (toast) instead of escaping as an unhandled rejection with the
+    // marks already bumped. Chaining the verdict handlers INSIDE the
+    // action (not `.then` after runOnce) also keeps `pending` set — it
+    // is cleared by runOnce's finally — until the verification loops
+    // below have settled, instead of re-enabling the footer mid-verdict.
+    void runOnce(() => Promise.resolve().then(() => applyMonitorSource(monitorId, { kind: 'none' })).then(
       async () => {
         // Only claim the system wallpaper once this display has actually
         // landed on 'none': re-read live state (like the catch below) and
@@ -659,11 +767,11 @@ export const PlaybackBar: React.FC = () => {
         // monitor disconnects (suppress — there is no display to contradict),
         // or attempts run out inconclusively (suppress: the apply resolved).
         let refreshOk = false;
-        let freshMonitor = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
-        for (let attempt = 0; attempt < 3 && freshMonitor?.activeSource.kind !== 'none'; attempt += 1) {
+        let freshMonitor = findMonitorById(useAppStore.getState().monitors, monitorId);
+        for (let attempt = 0; attempt < 3 && kindOfEntry(freshMonitor) !== 'none'; attempt += 1) {
           if (!freshMonitor) break;
           refreshOk = await refreshLiveLanded(monitorId);
-          freshMonitor = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
+          freshMonitor = findMonitorById(useAppStore.getState().monitors, monitorId);
           if (refreshOk) break;
         }
         // Verify via the TARGET entry's own activeSource (the raw
@@ -674,7 +782,7 @@ export const PlaybackBar: React.FC = () => {
         // own-entry tuple change (refreshOk from refreshLiveLanded against
         // the own-entry tuple, or a tuple change since click time) is the
         // conclusive landing evidence there instead of the kind check.
-        if (freshMonitor?.activeSource.kind === 'none'
+        if (kindOfEntry(freshMonitor) === 'none'
           || (spannedSecondaryAtRemoval && freshMonitor && (refreshOk || ownTupleChangedFromRemoval(freshMonitor) || changedNoneDuringRemoval()))) {
           toast.success(`${info.monitorName ?? 'This display'} now shows the system wallpaper`);
         } else if (freshMonitor && refreshOk) {
@@ -689,8 +797,8 @@ export const PlaybackBar: React.FC = () => {
         // real failure) or attempts run out on dropped refreshes.
         for (let attempt = 0; attempt < 3; attempt += 1) {
           const landed = await refreshLiveLanded(monitorId);
-          const freshMonitor = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
-          if (freshMonitor?.activeSource.kind === 'none') return;
+          const freshMonitor = findMonitorById(useAppStore.getState().monitors, monitorId);
+          if (kindOfEntry(freshMonitor) === 'none') return;
           // Spanned secondary: the drawn/reported kind stays the span
           // source's while the backend records 'none' on the target entry —
           // a landed own-entry tuple change proves the removal landed.
@@ -700,7 +808,7 @@ export const PlaybackBar: React.FC = () => {
         }
         toast.error(err, 'Could not remove the wallpaper');
       },
-    );
+    ));
   };
   const nextLabel = info.kind === 'playlist' ? 'Next in playlist' : 'Next photo';
   // Disabling the footer while pending drops the focused action's focus to

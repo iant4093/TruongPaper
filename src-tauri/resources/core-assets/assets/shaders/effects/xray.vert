@@ -33,5 +33,5 @@ void main() {
 	// Pointer in layer texture space, and the sprite scale; size 0 pushes the sprite off screen.
 	v_Pointer.xy = g_PointerPosition;
 	v_Pointer.z = mix(999.0, 1.0 / max(g_PointerScale, 0.001), step(0.001, g_PointerScale));
-	v_Pointer.w = g_Texture0Resolution.y / max(g_Texture0Resolution.x, 1.0);
+	v_Pointer.w = g_Texture0Resolution.w / max(g_Texture0Resolution.z, 1.0);
 }

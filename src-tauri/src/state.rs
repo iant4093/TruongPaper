@@ -7,6 +7,7 @@ use parking_lot::Mutex;
 use rusqlite::Connection;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use truongpaper_core::{get_setting, set_setting, AppSettings, CoreResult};
 
@@ -49,6 +50,17 @@ pub struct AppState {
     /// WAL checkpoint instead of leaving the watcher syncing (and
     /// writing) DB rows across the checkpoint.
     pub workshop_watcher_token: Mutex<Option<truongpaper_steam::WorkshopWatcherToken>>,
+    /// Shared cancellation flag for the workshop-watcher *consumer*
+    /// task (the `sync_library` drain loop in `lib.rs`): dropping the
+    /// watcher token stops the watcher thread, but a notification the
+    /// consumer already received can still be in its coalesce window
+    /// when shutdown begins, and its `sync_library` would then write
+    /// DB rows across the shutdown WAL checkpoint. `stop_workshop_watcher`
+    /// sets this before dropping the token; the consumer checks
+    /// [`Self::watcher_consumer_cancelled`] before each sync and
+    /// abandons it. Shared (`Arc`) so the consumer can hold a clone
+    /// captured at spawn if it prefers it over the managed state.
+    pub workshop_watcher_cancelled: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -71,6 +83,7 @@ impl AppState {
             steam,
             library: Arc::default(),
             workshop_watcher_token: Mutex::new(None),
+            workshop_watcher_cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -114,8 +127,26 @@ impl AppState {
     /// shutdown paths. Dropping immediately (not at scope end) is what
     /// makes the join happen *before* that checkpoint.
     fn stop_workshop_watcher(&self) {
+        // Cancel the consumer first: a notification already in its
+        // coalesce window must not start a `sync_library` after this
+        // point (the checkpoint below follows immediately). The
+        // consumer-side check-call lives in `lib.rs` (hosts-owned):
+        // `if state.watcher_consumer_cancelled() { break; }` before
+        // its `sync_library` call — see [`Self::watcher_consumer_cancelled`].
+        self.workshop_watcher_cancelled
+            .store(true, Ordering::SeqCst);
         let token = self.workshop_watcher_token.lock().take();
         drop(token);
+    }
+
+    /// Whether workshop-watcher shutdown has begun: the consumer loop
+    /// (`lib.rs`, hosts-owned) must check this before each
+    /// `sync_library` and abandon the sync instead of writing DB rows
+    /// across the shutdown checkpoint. Set once by
+    /// `stop_workshop_watcher`, never cleared (a stopped watcher is
+    /// not restarted within this state's lifetime).
+    pub fn watcher_consumer_cancelled(&self) -> bool {
+        self.workshop_watcher_cancelled.load(Ordering::SeqCst)
     }
 
     /// Folds the WAL into the main database file so a clean exit (or an updater restart)
@@ -220,13 +251,45 @@ pub fn sanitize_settings(mut s: AppSettings) -> AppSettings {
             }
         }
     }
-    let fps_ok = s.fps_cap.as_str() == Some("display_native")
-        || matches!(s.fps_cap.as_u64(), Some(30 | 60 | 120));
-    if !fps_ok {
+    // Accept an integral f64 spelling (`60.0`, from a hand-edited or
+    // migrated blob) of an allowed cap and normalize it to the integer
+    // form downstream (`fps_for_cap`) matches on — leaving `60.0`
+    // standing reads as an unknown cap there.
+    let fps_int = s
+        .fps_cap
+        .as_u64()
+        .filter(|v| matches!(v, 30 | 60 | 120))
+        .or_else(|| {
+            s.fps_cap.as_f64().and_then(|v| {
+                if v.is_finite() && v.fract() == 0.0 && (0.0..=120.0).contains(&v) {
+                    let u = v as u64;
+                    matches!(u, 30 | 60 | 120).then_some(u)
+                } else {
+                    None
+                }
+            })
+        });
+    if s.fps_cap.as_str() == Some("display_native") {
+        // Native-rate sentinel stands.
+    } else if let Some(fps) = fps_int {
+        s.fps_cap = serde_json::json!(fps);
+    } else {
         s.fps_cap = serde_json::json!(60);
     }
-    s.next_hotkey = s.next_hotkey.trim().chars().take(MAX_HOTKEY_LEN).collect();
-    s.pause_hotkey = s.pause_hotkey.trim().chars().take(MAX_HOTKEY_LEN).collect();
+    // An overlong hotkey on load is cleared (empty disables it), never
+    // truncated: a truncated prefix can collide with a real binding
+    // (or read as a plausible-but-wrong shortcut) instead of failing
+    // visibly off.
+    let sanitize_hotkey = |hotkey: &str| -> String {
+        let trimmed = hotkey.trim();
+        if trimmed.chars().count() > MAX_HOTKEY_LEN {
+            String::new()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    s.next_hotkey = sanitize_hotkey(&s.next_hotkey);
+    s.pause_hotkey = sanitize_hotkey(&s.pause_hotkey);
     if !matches!(
         s.quality_preset.as_str(),
         "low" | "medium" | "high" | "ultra"
@@ -667,6 +730,33 @@ mod tests {
             ..AppSettings::default()
         });
         assert_eq!(native.fps_cap, json!("display_native"));
+        // Integral f64 caps are accepted and normalized to integers;
+        // fractional or out-of-set values fall back to 60.
+        for (raw, expected) in [
+            (json!(30.0), json!(30)),
+            (json!(60.0), json!(60)),
+            (json!(120.0), json!(120)),
+            (json!(59.5), json!(60)),
+            (json!(61.0), json!(60)),
+        ] {
+            let s = sanitize_settings(AppSettings {
+                fps_cap: raw.clone(),
+                ..AppSettings::default()
+            });
+            assert_eq!(s.fps_cap, expected, "{raw}");
+        }
+        // Overlong hotkeys clear outright instead of truncating.
+        let s = sanitize_settings(AppSettings {
+            next_hotkey: "x".repeat(MAX_HOTKEY_LEN + 1),
+            pause_hotkey: format!(" {} ", "y".repeat(MAX_HOTKEY_LEN)),
+            ..AppSettings::default()
+        });
+        assert_eq!(s.next_hotkey, "", "overlong next hotkey cleared");
+        assert_eq!(
+            s.pause_hotkey.len(),
+            MAX_HOTKEY_LEN,
+            "at-limit hotkey kept (trimmed)"
+        );
         // Legacy battery policy "continue" canonicalizes to "continue_playing"
         // (core's sanitize leaves it untouched); unknown values still default.
         let legacy = sanitize_settings(AppSettings {

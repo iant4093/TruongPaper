@@ -36,8 +36,9 @@ use ab_glyph::FontVec;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use truongpaper_we_formats::{
-    decode_tex_mipmap_to_rgba8, fold_case, parse_mdl, parse_tex, resolve_bound_bool,
-    resolve_bound_value, MdlPuppetVertex, TexFormat, WeVirtualFileSystem, FIF_UNKNOWN,
+    decode_tex_mipmap_to_rgba8, decode_tex_mipmap_to_rgba8_with_dims, fold_case, parse_mdl,
+    parse_tex, resolve_bound_bool, resolve_bound_value, MdlPuppetVertex, TexFormat,
+    WeVirtualFileSystem, FIF_UNKNOWN,
 };
 use wgpu::util::DeviceExt;
 
@@ -471,12 +472,22 @@ impl Default for UniformValues {
 }
 
 /// Averages groups of `64 / bands` bins (`bands` 16 or 32; 64 returns the input).
+/// Non-divisor band counts distribute the remainder over the first
+/// groups (sizes differ by at most one), so every one of the 64 bins
+/// is covered — the old fixed `64 / bands` group silently dropped
+/// the tail bins (`bands = 48` covered only bins 0..48).
 pub fn downsample_spectrum(src: &[f32; 64], bands: usize) -> Vec<f32> {
     let bands = bands.clamp(1, 64);
-    let group = 64 / bands;
-    (0..bands)
-        .map(|i| src[i * group..(i + 1) * group].iter().sum::<f32>() / group as f32)
-        .collect()
+    let base = 64 / bands;
+    let rem = 64 % bands;
+    let mut out = Vec::with_capacity(bands);
+    let mut start = 0usize;
+    for i in 0..bands {
+        let group = base + usize::from(i < rem);
+        out.push(src[start..start + group].iter().sum::<f32>() / group as f32);
+        start += group;
+    }
+    out
 }
 
 fn texture_index(name: &str, suffix: &str) -> Option<usize> {
@@ -1610,6 +1621,13 @@ struct GpuEffectLayer {
     /// `transform.size` so a size change rebuilds them instead of being
     /// ignored until reload.
     baked_size: (u32, u32),
+    /// Whether this layer's output was REFERENCED at load (so a layer
+    /// output target was desired): tracked because a load-time budget
+    /// failure leaves no `layer_outputs` entry to key the refresh
+    /// rebuild off — the desire must survive so a later shrink that
+    /// frees budget can retry the allocation (see
+    /// `refresh_effect_layer_size`).
+    output_desired: bool,
 }
 
 /// Render group of a composition layer (Wallpaper Engine composition layers render their
@@ -1677,7 +1695,11 @@ struct GpuSolid {
 }
 
 /// Index pattern `[0,1,2,0,2,3] + 4i` of `quads` sprite quads (`quads * 4` must fit in `u16`).
+/// Counts past 16384 quads (65536 vertices) clamp instead of wrapping
+/// the u16 base index (`(q * 4) as u16` at quad 16384 wraps to 0 and
+/// draws garbage triangles from vertex 0).
 fn sprite_quad_indices(quads: usize) -> Vec<u16> {
+    let quads = quads.min(16384);
     let mut out = Vec::with_capacity(quads * 6);
     for q in 0..quads {
         let b = (q * 4) as u16;
@@ -3917,17 +3939,19 @@ fn decode_tex_file(bytes: &[u8]) -> Result<TexDecode, String> {
             // explicit we-formats decode with the declared format
             // (which also charges its embedded retained-input bound
             // internally) instead of `decode_container_image`.
-            let rgba = decode_tex_mipmap_to_rgba8(tex.header.format, tex.free_image_format, mip)
-                .map_err(|e| e.to_string())?;
-            Ok((rgba, mip.width.max(1) as u32, mip.height.max(1) as u32))
+            let (rgba, dw, dh) =
+                decode_tex_mipmap_to_rgba8_with_dims(tex.header.format, tex.free_image_format, mip)
+                    .map_err(|e| e.to_string())?;
+            Ok((rgba, dw.max(1), dh.max(1)))
         } else if tex.free_image_format != FIF_UNKNOWN {
             let img = decode_container_image(&mip.raw_bytes)?;
             let (w, h) = img.dimensions();
             Ok((img.into_raw(), w, h))
         } else {
-            let rgba = decode_tex_mipmap_to_rgba8(tex.header.format, tex.free_image_format, mip)
-                .map_err(|e| e.to_string())?;
-            Ok((rgba, mip.width.max(1) as u32, mip.height.max(1) as u32))
+            let (rgba, dw, dh) =
+                decode_tex_mipmap_to_rgba8_with_dims(tex.header.format, tex.free_image_format, mip)
+                    .map_err(|e| e.to_string())?;
+            Ok((rgba, dw.max(1), dh.max(1)))
         }
     };
     let (mut rgba, mut w, mut h) = decode_image(0)?;
@@ -5029,6 +5053,12 @@ impl SceneRenderer {
             new_h: u32,
             new_format: wgpu::TextureFormat,
             refunded: bool,
+            /// True when the old allocation was missing (load-time
+            /// budget failure): the allocation is retried on this
+            /// shrink, but only inserted when the budget now fits —
+            /// a still-exhausted budget keeps it missing for the next
+            /// shrink instead of inserting a 1px stand-in.
+            retry: bool,
         }
         let alloc_bytes = |w: u32, h: u32, format: wgpu::TextureFormat| -> u64 {
             let bpp = u64::from(format.block_copy_size(None).unwrap_or(8)).max(1);
@@ -5046,6 +5076,22 @@ impl SceneRenderer {
                 new_h: fx.plan.height,
                 new_format: FBO_FORMAT,
                 refunded: false,
+                retry: false,
+            });
+        } else if fx.output_desired && layer.id.is_some() {
+            // Load-time budget failure left no output entry: retry
+            // the desired allocation now that shrinking jobs refund
+            // first (pass 1) — it may fit this time.
+            jobs.push(RebuildJob {
+                kind: RebuildKind::Output,
+                old_w: 0,
+                old_h: 0,
+                old_format: FBO_FORMAT,
+                new_w: fx.plan.width,
+                new_h: fx.plan.height,
+                new_format: FBO_FORMAT,
+                refunded: false,
+                retry: true,
             });
         }
         let old_targets = std::mem::take(&mut fx.targets);
@@ -5055,11 +5101,19 @@ impl SceneRenderer {
                 self.refund_fbo_bytes(old.width, old.height, old.format);
             }
         }
-        // Plan FBOs recreate exactly the targets allocated at load, in
-        // plan order.
+        // Plan FBOs recreate the targets allocated at load, in plan
+        // order — plus DESIRED targets whose load allocation failed
+        // the budget (absent from `old_targets`): the desire is the
+        // load-time predicate recomputed on the resized plan
+        // (`direct` layers allocate no FBOs; unused FBOs never did),
+        // and the retry joins pass 2 in plan order after shrinkers
+        // refunded in pass 1.
         for desc in fx.plan.all_fbos() {
-            if let Some(old) = old_targets.get(&desc.id) {
-                jobs.push(RebuildJob {
+            if fx.direct.is_some() || !plan_uses_target(&fx.plan, &desc.id) {
+                continue;
+            }
+            match old_targets.get(&desc.id) {
+                Some(old) => jobs.push(RebuildJob {
                     kind: RebuildKind::Target(desc.id.clone()),
                     old_w: old.width,
                     old_h: old.height,
@@ -5068,7 +5122,19 @@ impl SceneRenderer {
                     new_h: desc.height,
                     new_format: desc.format,
                     refunded: false,
-                });
+                    retry: false,
+                }),
+                None => jobs.push(RebuildJob {
+                    kind: RebuildKind::Target(desc.id.clone()),
+                    old_w: 0,
+                    old_h: 0,
+                    old_format: desc.format,
+                    new_w: desc.width,
+                    new_h: desc.height,
+                    new_format: desc.format,
+                    refunded: false,
+                    retry: true,
+                }),
             }
         }
         // Composition group target (+ its base draw, which binds it).
@@ -5082,6 +5148,7 @@ impl SceneRenderer {
                 new_h: fx.plan.height,
                 new_format: HDR_FORMAT,
                 refunded: false,
+                retry: false,
             });
         }
         // Pass 1: refund shrinkers first.
@@ -5098,9 +5165,14 @@ impl SceneRenderer {
             if !job.refunded {
                 self.refund_fbo_bytes(job.old_w, job.old_h, job.old_format);
             }
-            let (w, h) = self
-                .budget_fbo(device, job.new_w, job.new_h, job.new_format)
-                .unwrap_or((1, 1));
+            let allocated = self.budget_fbo(device, job.new_w, job.new_h, job.new_format);
+            if job.retry && allocated.is_none() {
+                // Budget still exhausted: keep the retry missing for
+                // the next shrink instead of inserting a 1px stand-in
+                // that budget-failed entries never had at load.
+                continue;
+            }
+            let (w, h) = allocated.unwrap_or((1, 1));
             match job.kind {
                 RebuildKind::Output => {
                     if let Some(id) = layer.id {
@@ -6000,7 +6072,14 @@ impl SceneRenderer {
                                 || graph.layer_tint_may_change(layer_index),
                             &mut warnings,
                         )
-                        .map(|l| GpuLayer::Effects(Box::new(l))),
+                        .map(|mut l| {
+                            // Remember the load-time referenced desire
+                            // even when the output allocation itself
+                            // failed the budget at load (no entry):
+                            // a later shrink retries it in refresh.
+                            l.output_desired = layer.id.is_some_and(|id| referenced.contains(&id));
+                            GpuLayer::Effects(Box::new(l))
+                        }),
                     // A missing plan for an image/composition layer is a programming
                     // error upstream, but never a panic on the render thread.
                     None => {
@@ -6218,7 +6297,11 @@ impl SceneRenderer {
                             (4 * std::mem::size_of::<SpriteParticleVertex>() + 6 * 2) as u64;
                         let affordable =
                             (self.particle_buffer_bytes_left / bytes_per_quad.max(1)) as usize;
-                        let capacity = entry.capacity.max(1).min(affordable);
+                        // Clamp to the u16 indexable quad count before
+                        // `sprite_quad_indices` (and before the buffer
+                        // sizes / budget charge below): an entry
+                        // capacity past 16384 wrapped the index base.
+                        let capacity = entry.capacity.max(1).min(affordable).min(16384);
                         if capacity == 0 {
                             continue;
                         }
@@ -7193,9 +7276,16 @@ impl SceneRenderer {
                             current_pp = into.clone();
                         }
                         EffectStep::Pass(p) => {
-                            pre_effect
-                                .entry(p.effect_index)
-                                .or_insert_with(|| current_pp.clone());
+                            // Resync the simulated current from the
+                            // pass's slot-0 binding BEFORE recording
+                            // the pre-effect buffer: for a failed
+                            // effect's first step the input buffer is
+                            // `planner_before` (the planner's current
+                            // when the pass was built), not the stale
+                            // simulated `current_pp` — recording first
+                            // picked the wrong ping-pong buffer
+                            // whenever the slot-0 binding disagreed
+                            // with the simulation.
                             let planner_before = match p.textures.get(&0) {
                                 Some(TextureBinding::Target(t))
                                     if matches!(t, RenderTargetId::FboA | RenderTargetId::FboB) =>
@@ -7204,6 +7294,9 @@ impl SceneRenderer {
                                 }
                                 _ => current_pp.clone(),
                             };
+                            pre_effect
+                                .entry(p.effect_index)
+                                .or_insert_with(|| planner_before.clone());
                             current_pp = if p.swaps {
                                 p.target.clone()
                             } else {
@@ -7348,6 +7441,7 @@ impl SceneRenderer {
             direct,
             group: None,
             members_need_full_frame: false,
+            output_desired: false,
         })
     }
 

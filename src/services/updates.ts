@@ -158,11 +158,13 @@ const swallowAsyncResult = (result: unknown): void => {
   } catch { /* thenable normalization never escapes */ }
 };
 
-/** Notify a snapshot of the listeners with the one summary object the check returned. */
+/** Notify a snapshot of the listeners, each with its OWN clone of the
+ *  summary: a listener mutating the object it received must not poison
+ *  the object the next listener (or the check caller) receives. */
 function notify(info: AvailableUpdate | null): void {
   for (const fn of [...listeners]) {
     try {
-      swallowAsyncResult(fn(info));
+      swallowAsyncResult(fn(info ? { ...info } : null));
     } catch {
       // One broken listener must not break the check or the other listeners.
     }
@@ -220,6 +222,15 @@ async function checkForUpdateSnapshot(): Promise<AvailableUpdate | null> {
   // pending is replaced/closed and listeners are notified `null`) instead
   // of poisoning `pending` with an unusable object.
   const resolved = checked && hasUsableUpdateMethods(checked) ? checked : null;
+  // Release a dropped method-less result instead of leaking its plugin
+  // resources — but only when it is DISTINCT from the previous pending
+  // update: the same object is closed (or deferred while installing) by
+  // the replaced-pending handling below, and closing it here too would
+  // double-close it.
+  if (checked && !resolved && checked !== previous) {
+    if (installingUpdate === checked) deferredClose.add(checked);
+    else closeUpdate(checked);
+  }
   // A check that was in flight while an install's `finally` (or an
   // immediate replace) closed this very object must not resurrect it:
   // skip the offer entirely — keep the previous pending update (or
@@ -254,7 +265,9 @@ async function checkForUpdateSnapshot(): Promise<AvailableUpdate | null> {
   // close the now-pending update out from under the next install.
   if (pending) deferredClose.delete(pending);
   notify(info);
-  return info;
+  // Return a fresh clone: the caller mutating its result must not reach
+  // the summary the listeners were notified with (or a later caller).
+  return info ? { ...info } : null;
 }
 
 /** Single in-flight: overlapping calls await the same check rather than racing `pending`. */

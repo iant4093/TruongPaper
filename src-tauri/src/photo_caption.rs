@@ -147,6 +147,36 @@ fn canonical_album_slug(slug: &str) -> String {
 /// canonical keys, first entries within both caps kept) instead of
 /// flowing unbounded into every read path.
 fn cap_album_titles(titles: HashMap<String, String>) -> HashMap<String, String> {
+    // Canonicalize + dedupe FIRST, with exactly `known_album_title`'s
+    // winner rule (exact canonical key, then smallest stored key,
+    // first valid title): raw stored keys that canonicalize to one
+    // slug are one entry, so they must neither consume two cap slots
+    // nor let a padded twin outrank the title a lookup would return.
+    let mut entries: Vec<(String, String, String)> = titles
+        .into_iter()
+        .map(|(stored_slug, title)| {
+            let slug = canonical_album_slug(&stored_slug);
+            (stored_slug, slug, title)
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| {
+                let a_exact = a.0 == a.1;
+                let b_exact = b.0 == b.1;
+                b_exact.cmp(&a_exact)
+            })
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let mut titles: HashMap<String, String> = HashMap::new();
+    for (_stored_slug, slug, title) in entries {
+        if slug.is_empty() || titles.contains_key(&slug) {
+            continue;
+        }
+        if let Some(clean) = clean_title(title) {
+            titles.insert(slug, clean);
+        }
+    }
     if titles.len() <= MAX_ALBUM_TITLE_ENTRIES
         && titles
             .iter()
@@ -158,7 +188,6 @@ fn cap_album_titles(titles: HashMap<String, String>) -> HashMap<String, String> 
     }
     let mut keys: Vec<String> = titles.keys().cloned().collect();
     keys.sort();
-    let mut titles = titles;
     let mut kept: HashMap<String, String> = HashMap::new();
     let mut kept_bytes = 0usize;
     for key in keys {
@@ -238,9 +267,14 @@ pub fn known_album_title(conn: &Connection, slug: &str) -> Option<String> {
                 .find_map(|(_, title)| clean_title(title))
         });
     saved.or_else(|| {
+        // Capped load: canonicalize + dedupe under the catalog caps
+        // before the lookup, so an oversized crafted stored map is
+        // bounded to the same kept set `all_album_titles` enforces
+        // instead of scanning every stored key per caption.
         get_setting::<HashMap<String, String>>(conn, SETTING_ALBUM_TITLES)
             .ok()
             .flatten()
+            .map(cap_album_titles)
             .and_then(|titles| catalog_title_for_slug(&titles, &slug))
     })
 }
@@ -425,27 +459,23 @@ pub fn all_album_titles(conn: &Connection) -> HashMap<String, String> {
         }
     }
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT album_slug, title, added_at FROM saved_albums WHERE title <> '' \
+        "SELECT album_slug, title FROM saved_albums WHERE title <> '' \
          ORDER BY added_at ASC, album_slug ASC",
     ) {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        }) {
-            let mut saved_rows: Vec<(String, String, i64)> = rows.flatten().collect();
+        if let Ok(rows) =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            let mut saved_rows: Vec<(String, String)> = rows.flatten().collect();
             // Exact-spelling rows outrank legacy equivalents (stable
             // sort keeps the SQL oldest-first order within each rank),
             // then the first valid saved title per canonical slug wins
             // over catalog titles and later twins.
-            saved_rows.sort_by_key(|(stored_slug, _, _)| {
+            saved_rows.sort_by_key(|(stored_slug, _)| {
                 usize::from(*stored_slug != canonical_album_slug(stored_slug))
             });
             let mut saved_seen: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
-            for (stored_slug, title, _added_at) in saved_rows {
+            for (stored_slug, title) in saved_rows {
                 let slug = canonical_album_slug(&stored_slug);
                 if slug.is_empty() || saved_seen.contains(&slug) {
                     continue;
@@ -1172,6 +1202,28 @@ pub(crate) mod tests {
             settings.line().as_deref(),
             Some("Canon EOS R7 · 12mm · f/6.3 · 1/125s · ISO 100")
         );
+    }
+
+    #[test]
+    fn cap_album_titles_canonicalizes_and_dedupes_like_known_lookup() {
+        // Exact canonical spelling wins over a padded/upper twin.
+        let mut titles = HashMap::new();
+        titles.insert("Foo-Bar".to_string(), "Upper".to_string());
+        titles.insert("foo-bar".to_string(), "Exact".to_string());
+        titles.insert(
+            " https://example.com/album/baz-qux?x=1 ".to_string(),
+            "Baz".to_string(),
+        );
+        let capped = cap_album_titles(titles);
+        assert_eq!(capped.len(), 2);
+        assert_eq!(capped["foo-bar"], "Exact");
+        assert_eq!(capped["baz-qux"], "Baz");
+        // A blank exact title does not shadow a valid twin.
+        let mut titles = HashMap::new();
+        titles.insert("foo-bar".to_string(), "   ".to_string());
+        titles.insert("FOO-BAR".to_string(), "Real".to_string());
+        let capped = cap_album_titles(titles);
+        assert_eq!(capped["foo-bar"], "Real");
     }
 
     #[test]

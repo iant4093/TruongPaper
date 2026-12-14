@@ -27,6 +27,14 @@ fn split_directives(raw: &str) -> Vec<&str> {
     // bracket type and expose an inner comma to the splitter. Mismatched
     // closers are ignored (regex content), matched ones pop their opener.
     let mut stack: Vec<char> = Vec::new();
+    // Parallel per-frame class stage (only meaningful for `c` frames):
+    // 0 = just opened, 1 = after a leading `^`, 2 = content started.
+    // A `]` at stage < 2 is the literal first class char (`[]...]` /
+    // `[^]...]`), never the class close.
+    let mut class_stage: Vec<u8> = Vec::new();
+    // Brace-frame count, maintained on push/pop so the class-in-brace
+    // test below is O(1) instead of a whole-stack `contains` scan.
+    let mut brace_depth = 0usize;
     let mut in_quote = false;
     let mut escaped = false;
     let mut prev_significant: Option<char> = None;
@@ -49,6 +57,11 @@ fn split_directives(raw: &str) -> Vec<&str> {
             // `prev_significant` either: the escaped char is not the last
             // significant char for the next quote check — the pre-escape
             // char remains prev (e.g. `=\a"` still has prev `=`).
+            if matches!(stack.last(), Some(&'c')) {
+                if let Some(stage) = class_stage.last_mut() {
+                    *stage = 2;
+                }
+            }
             escaped = false;
             continue;
         }
@@ -62,29 +75,57 @@ fn split_directives(raw: &str) -> Vec<&str> {
         // a brace frame (it corrupted the stack: the class `]` then
         // mismatched and the fields `}` popped the in-class brace).
         let in_class = stack.last() == Some(&'c');
+        // `]`-first literal rule for class frames (see `class_stage`).
+        let class_first_close =
+            ch == ']' && in_class && class_stage.last().copied().unwrap_or(2) < 2;
+        if in_class {
+            if let Some(stage) = class_stage.last_mut() {
+                if ch == '^' && *stage == 0 {
+                    *stage = 1;
+                } else if *stage < 2 {
+                    *stage = 2;
+                }
+            }
+        }
         match ch {
             '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
                 in_quote = true;
             }
             '[' => {
-                let frame = if in_class || stack.contains(&'{') {
+                let frame = if in_class || brace_depth > 0 {
                     'c'
                 } else {
                     '['
                 };
                 stack.push(frame);
+                class_stage.push(if frame == 'c' { 0 } else { 2 });
+                prev_significant = Some(ch);
+            }
+            '(' if !in_class => {
+                stack.push(ch);
+                class_stage.push(2);
                 prev_significant = Some(ch);
             }
             '{' if !in_class => {
                 stack.push(ch);
+                class_stage.push(2);
+                brace_depth += 1;
                 prev_significant = Some(ch);
             }
-            ']' if stack.last().is_some_and(|f| *f == '[' || *f == 'c') => {
+            ']' if stack.last().is_some_and(|f| *f == '[' || *f == 'c') && !class_first_close => {
                 stack.pop();
+                class_stage.pop();
+                prev_significant = Some(ch);
+            }
+            ')' if stack.last() == Some(&'(') => {
+                stack.pop();
+                class_stage.pop();
                 prev_significant = Some(ch);
             }
             '}' if stack.last() == Some(&'{') => {
                 stack.pop();
+                class_stage.pop();
+                brace_depth -= 1;
                 prev_significant = Some(ch);
             }
             ',' if stack.is_empty() => {
@@ -131,6 +172,7 @@ fn trim_punctuation_padding(directive: &str) -> String {
     enum Frame {
         Bracket,
         Brace,
+        Paren,
         /// A regex character class opened inside a field value: a `{`
         /// here is class content, never a brace frame (its in-value
         /// state would corrupt the field tracking above).
@@ -165,6 +207,12 @@ fn trim_punctuation_padding(directive: &str) -> String {
     // order): the last entry is the nearest in-value brace in O(1),
     // instead of rescanning the whole stack per whitespace run.
     let mut in_value_brace_indices: Vec<usize> = Vec::new();
+    // Brace-frame count for the O(1) class-in-brace test below (kept in
+    // sync on Brace push/pop, like `brace_in_values`), plus the parallel
+    // per-frame class stage (`[]...]`/`[^]...]` first-`]` literal rule:
+    // 0 = just opened, 1 = after leading `^`, 2 = content started).
+    let mut brace_depth = 0usize;
+    let mut class_stage: Vec<u8> = Vec::new();
     // Previous significant char for the quote check, tracked explicitly:
     // an escaped char (`\a`, `\{`) is pushed verbatim to `out` but must
     // NOT become prev — deriving prev by scanning `out` backwards found
@@ -191,10 +239,31 @@ fn trim_punctuation_padding(directive: &str) -> String {
             // `\{`/`\}` (or any escaped char) outside a quote is content:
             // keep it verbatim without touching the frame stack, and
             // without updating `prev_significant` (see its declaration).
+            // It does start class content, though: a later `]` closes.
+            if matches!(stack.last(), Some(Frame::Class)) {
+                if let Some(stage) = class_stage.last_mut() {
+                    *stage = 2;
+                }
+            }
             escaped = false;
             out.push(ch);
             i += 1;
             continue;
+        }
+        // `]`-first literal rule for class frames (see `class_stage`):
+        // applied to every char reaching here (including the first char
+        // of a whitespace run and quote/backslash chars) exactly once.
+        let class_first_close = ch == ']'
+            && matches!(stack.last(), Some(Frame::Class))
+            && class_stage.last().copied().unwrap_or(2) < 2;
+        if matches!(stack.last(), Some(Frame::Class)) {
+            if let Some(stage) = class_stage.last_mut() {
+                if ch == '^' && *stage == 0 {
+                    *stage = 1;
+                } else if *stage < 2 {
+                    *stage = 2;
+                }
+            }
         }
         if ch == '\\' {
             escaped = true;
@@ -302,27 +371,47 @@ fn trim_punctuation_padding(directive: &str) -> String {
         match ch {
             '[' => {
                 let in_class = matches!(stack.last(), Some(Frame::Class));
-                let has_brace = stack.iter().any(|f| matches!(f, Frame::Brace));
-                stack.push(if in_class || has_brace {
+                let frame = if in_class || brace_depth > 0 {
                     Frame::Class
                 } else {
                     Frame::Bracket
-                });
+                };
+                let is_class_frame = matches!(frame, Frame::Class);
+                stack.push(frame);
+                class_stage.push(if is_class_frame { 0 } else { 2 });
+            }
+            '(' => {
+                if !matches!(stack.last(), Some(Frame::Class)) {
+                    stack.push(Frame::Paren);
+                    class_stage.push(2);
+                }
             }
             '{' => {
                 if !matches!(stack.last(), Some(Frame::Class)) {
                     stack.push(Frame::Brace);
+                    class_stage.push(2);
+                    brace_depth += 1;
                     brace_in_values.push((false, stack.len()));
                 }
             }
             ']' => {
-                if matches!(stack.last(), Some(Frame::Bracket | Frame::Class)) {
+                if matches!(stack.last(), Some(Frame::Bracket | Frame::Class)) && !class_first_close
+                {
                     stack.pop();
+                    class_stage.pop();
+                }
+            }
+            ')' => {
+                if matches!(stack.last(), Some(Frame::Paren)) {
+                    stack.pop();
+                    class_stage.pop();
                 }
             }
             '}' => {
                 if matches!(stack.last(), Some(Frame::Brace)) {
                     stack.pop();
+                    class_stage.pop();
+                    brace_depth -= 1;
                     // The popped frame is the largest brace index, so when
                     // it was in a value it is the last in-value index.
                     if brace_in_values.last().is_some_and(|(v, _)| *v) {
@@ -375,6 +464,8 @@ fn level_separator_index(directive: &str) -> Option<usize> {
     // regex value must not expose the span's inner `=` as the level
     // separator by popping the wrong opener.
     let mut stack: Vec<char> = Vec::new();
+    let mut class_stage: Vec<u8> = Vec::new();
+    let mut brace_depth = 0usize;
     let mut in_quote = false;
     let mut escaped = false;
     let mut prev_significant: Option<char> = None;
@@ -393,6 +484,11 @@ fn level_separator_index(directive: &str) -> Option<usize> {
         if escaped {
             // Escaped char is content, never structure/significant: prev
             // remains the pre-escape char for the next quote check.
+            if matches!(stack.last(), Some(&'c')) {
+                if let Some(stage) = class_stage.last_mut() {
+                    *stage = 2;
+                }
+            }
             escaped = false;
             continue;
         }
@@ -401,29 +497,56 @@ fn level_separator_index(directive: &str) -> Option<usize> {
             continue;
         }
         let in_class = stack.last() == Some(&'c');
+        let class_first_close =
+            ch == ']' && in_class && class_stage.last().copied().unwrap_or(2) < 2;
+        if in_class {
+            if let Some(stage) = class_stage.last_mut() {
+                if ch == '^' && *stage == 0 {
+                    *stage = 1;
+                } else if *stage < 2 {
+                    *stage = 2;
+                }
+            }
+        }
         match ch {
             '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
                 in_quote = true;
             }
             '[' => {
-                let frame = if in_class || stack.contains(&'{') {
+                let frame = if in_class || brace_depth > 0 {
                     'c'
                 } else {
                     '['
                 };
                 stack.push(frame);
+                class_stage.push(if frame == 'c' { 0 } else { 2 });
+                prev_significant = Some(ch);
+            }
+            '(' if !in_class => {
+                stack.push(ch);
+                class_stage.push(2);
                 prev_significant = Some(ch);
             }
             '{' if !in_class => {
                 stack.push(ch);
+                class_stage.push(2);
+                brace_depth += 1;
                 prev_significant = Some(ch);
             }
-            ']' if stack.last().is_some_and(|f| *f == '[' || *f == 'c') => {
+            ']' if stack.last().is_some_and(|f| *f == '[' || *f == 'c') && !class_first_close => {
                 stack.pop();
+                class_stage.pop();
+                prev_significant = Some(ch);
+            }
+            ')' if stack.last() == Some(&'(') => {
+                stack.pop();
+                class_stage.pop();
                 prev_significant = Some(ch);
             }
             '}' if stack.last() == Some(&'{') => {
                 stack.pop();
+                class_stage.pop();
+                brace_depth -= 1;
                 prev_significant = Some(ch);
             }
             '=' if stack.is_empty() => return Some(i),
@@ -471,6 +594,8 @@ fn directive_has_unbalanced(segment: &str) -> bool {
     // quote) mean absorbed siblings; a mismatched closer is regex
     // content and does not unbalance the segment.
     let mut stack: Vec<char> = Vec::new();
+    let mut class_stage: Vec<u8> = Vec::new();
+    let mut brace_depth = 0usize;
     let mut in_quote = false;
     let mut escaped = false;
     let mut prev_significant: Option<char> = None;
@@ -489,6 +614,11 @@ fn directive_has_unbalanced(segment: &str) -> bool {
         if escaped {
             // Escaped char is content, never structure/significant: prev
             // remains the pre-escape char for the next quote check.
+            if matches!(stack.last(), Some(&'c')) {
+                if let Some(stage) = class_stage.last_mut() {
+                    *stage = 2;
+                }
+            }
             escaped = false;
             continue;
         }
@@ -497,29 +627,56 @@ fn directive_has_unbalanced(segment: &str) -> bool {
             continue;
         }
         let in_class = stack.last() == Some(&'c');
+        let class_first_close =
+            ch == ']' && in_class && class_stage.last().copied().unwrap_or(2) < 2;
+        if in_class {
+            if let Some(stage) = class_stage.last_mut() {
+                if ch == '^' && *stage == 0 {
+                    *stage = 1;
+                } else if *stage < 2 {
+                    *stage = 2;
+                }
+            }
+        }
         match ch {
             '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
                 in_quote = true;
             }
             '[' => {
-                let frame = if in_class || stack.contains(&'{') {
+                let frame = if in_class || brace_depth > 0 {
                     'c'
                 } else {
                     '['
                 };
                 stack.push(frame);
+                class_stage.push(if frame == 'c' { 0 } else { 2 });
+                prev_significant = Some(ch);
+            }
+            '(' if !in_class => {
+                stack.push(ch);
+                class_stage.push(2);
                 prev_significant = Some(ch);
             }
             '{' if !in_class => {
                 stack.push(ch);
+                class_stage.push(2);
+                brace_depth += 1;
                 prev_significant = Some(ch);
             }
-            ']' if stack.last().is_some_and(|f| *f == '[' || *f == 'c') => {
+            ']' if stack.last().is_some_and(|f| *f == '[' || *f == 'c') && !class_first_close => {
                 stack.pop();
+                class_stage.pop();
+                prev_significant = Some(ch);
+            }
+            ')' if stack.last() == Some(&'(') => {
+                stack.pop();
+                class_stage.pop();
                 prev_significant = Some(ch);
             }
             '}' if stack.last() == Some(&'{') => {
                 stack.pop();
+                class_stage.pop();
+                brace_depth -= 1;
                 prev_significant = Some(ch);
             }
             _ => {
@@ -540,6 +697,8 @@ fn directive_has_unbalanced(segment: &str) -> bool {
 fn split_salvage_pieces(segment: &str) -> Vec<&str> {
     let mut pieces = Vec::new();
     let mut stack: Vec<char> = Vec::new();
+    let mut class_stage: Vec<u8> = Vec::new();
+    let mut brace_depth = 0usize;
     let mut in_quote = false;
     let mut escaped = false;
     let mut prev_significant: Option<char> = None;
@@ -559,34 +718,66 @@ fn split_salvage_pieces(segment: &str) -> Vec<&str> {
         if escaped {
             // Escaped char is content, never structure/significant: prev
             // remains the pre-escape char for the next quote check.
+            if matches!(stack.last(), Some(&'c')) {
+                if let Some(stage) = class_stage.last_mut() {
+                    *stage = 2;
+                }
+            }
             escaped = false;
             continue;
         }
         let in_class = stack.last() == Some(&'c');
+        let class_first_close =
+            ch == ']' && in_class && class_stage.last().copied().unwrap_or(2) < 2;
+        if in_class {
+            if let Some(stage) = class_stage.last_mut() {
+                if ch == '^' && *stage == 0 {
+                    *stage = 1;
+                } else if *stage < 2 {
+                    *stage = 2;
+                }
+            }
+        }
         match ch {
             '\\' => escaped = true,
             '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
                 in_quote = true;
             }
             '[' => {
-                let frame = if in_class || stack.contains(&'{') {
+                let frame = if in_class || brace_depth > 0 {
                     'c'
                 } else {
                     '['
                 };
                 stack.push(frame);
+                class_stage.push(if frame == 'c' { 0 } else { 2 });
+                prev_significant = Some(ch);
+            }
+            '(' if !in_class => {
+                stack.push(ch);
+                class_stage.push(2);
                 prev_significant = Some(ch);
             }
             '{' if !in_class => {
                 stack.push(ch);
+                class_stage.push(2);
+                brace_depth += 1;
                 prev_significant = Some(ch);
             }
-            ']' if stack.last().is_some_and(|f| *f == '[' || *f == 'c') => {
+            ']' if stack.last().is_some_and(|f| *f == '[' || *f == 'c') && !class_first_close => {
                 stack.pop();
+                class_stage.pop();
+                prev_significant = Some(ch);
+            }
+            ')' if stack.last() == Some(&'(') => {
+                stack.pop();
+                class_stage.pop();
                 prev_significant = Some(ch);
             }
             '}' if stack.last() == Some(&'{') => {
                 stack.pop();
+                class_stage.pop();
+                brace_depth -= 1;
                 prev_significant = Some(ch);
             }
             ',' => {
@@ -887,6 +1078,8 @@ struct SegmentField {
 /// typed-stack/quote discipline as [`split_directives`].
 fn find_span_close(s: &str, open: usize) -> Option<usize> {
     let mut stack: Vec<char> = vec!['['];
+    let mut class_stage: Vec<u8> = vec![2];
+    let mut brace_depth = 0usize;
     let mut in_quote = false;
     let mut escaped = false;
     let mut prev_significant: Option<char> = None;
@@ -907,6 +1100,11 @@ fn find_span_close(s: &str, open: usize) -> Option<usize> {
             continue;
         }
         if escaped {
+            if matches!(stack.last(), Some(&'c')) {
+                if let Some(stage) = class_stage.last_mut() {
+                    *stage = 2;
+                }
+            }
             escaped = false;
             continue;
         }
@@ -915,32 +1113,59 @@ fn find_span_close(s: &str, open: usize) -> Option<usize> {
             continue;
         }
         let in_class = stack.last() == Some(&'c');
+        let class_first_close =
+            ch == ']' && in_class && class_stage.last().copied().unwrap_or(2) < 2;
+        if in_class {
+            if let Some(stage) = class_stage.last_mut() {
+                if ch == '^' && *stage == 0 {
+                    *stage = 1;
+                } else if *stage < 2 {
+                    *stage = 2;
+                }
+            }
+        }
         match ch {
             '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
                 in_quote = true;
             }
             '[' => {
-                let frame = if in_class || stack.contains(&'{') {
+                let frame = if in_class || brace_depth > 0 {
                     'c'
                 } else {
                     '['
                 };
                 stack.push(frame);
+                class_stage.push(if frame == 'c' { 0 } else { 2 });
+                prev_significant = Some(ch);
+            }
+            '(' if !in_class => {
+                stack.push(ch);
+                class_stage.push(2);
                 prev_significant = Some(ch);
             }
             '{' if !in_class => {
                 stack.push(ch);
+                class_stage.push(2);
+                brace_depth += 1;
                 prev_significant = Some(ch);
             }
-            ']' if stack.last().is_some_and(|f| *f == '[' || *f == 'c') => {
+            ']' if stack.last().is_some_and(|f| *f == '[' || *f == 'c') && !class_first_close => {
                 stack.pop();
+                class_stage.pop();
                 if stack.is_empty() {
                     return Some(i);
                 }
                 prev_significant = Some(ch);
             }
+            ')' if stack.last() == Some(&'(') => {
+                stack.pop();
+                class_stage.pop();
+                prev_significant = Some(ch);
+            }
             '}' if stack.last() == Some(&'{') => {
                 stack.pop();
+                class_stage.pop();
+                brace_depth -= 1;
                 prev_significant = Some(ch);
             }
             _ => {
@@ -960,6 +1185,7 @@ fn find_span_close(s: &str, open: usize) -> Option<usize> {
 fn split_field_pieces(body: &str) -> Vec<&str> {
     let mut pieces = Vec::new();
     let mut stack: Vec<char> = Vec::new();
+    let mut class_stage: Vec<u8> = Vec::new();
     let mut in_quote = false;
     let mut escaped = false;
     let mut prev_significant: Option<char> = None;
@@ -977,8 +1203,26 @@ fn split_field_pieces(body: &str) -> Vec<&str> {
             continue;
         }
         if escaped {
+            if matches!(stack.last(), Some(&'[')) {
+                if let Some(stage) = class_stage.last_mut() {
+                    *stage = 2;
+                }
+            }
             escaped = false;
             continue;
+        }
+        // `]`-first literal rule for the `[` class frames.
+        let class_first_close = ch == ']'
+            && matches!(stack.last(), Some(&'['))
+            && class_stage.last().copied().unwrap_or(2) < 2;
+        if matches!(stack.last(), Some(&'[')) {
+            if let Some(stage) = class_stage.last_mut() {
+                if ch == '^' && *stage == 0 {
+                    *stage = 1;
+                } else if *stage < 2 {
+                    *stage = 2;
+                }
+            }
         }
         match ch {
             '\\' => escaped = true,
@@ -992,26 +1236,32 @@ fn split_field_pieces(body: &str) -> Vec<&str> {
             // `{` opens a frame — both are class content.
             '[' => {
                 stack.push(ch);
+                class_stage.push(0);
                 prev_significant = Some(ch);
             }
             '(' if stack.last() != Some(&'[') => {
                 stack.push(ch);
+                class_stage.push(2);
                 prev_significant = Some(ch);
             }
             '{' if stack.last() != Some(&'[') => {
                 stack.push(ch);
+                class_stage.push(2);
                 prev_significant = Some(ch);
             }
-            ']' if stack.last() == Some(&'[') => {
+            ']' if stack.last() == Some(&'[') && !class_first_close => {
                 stack.pop();
+                class_stage.pop();
                 prev_significant = Some(ch);
             }
             ')' if stack.last() == Some(&'(') => {
                 stack.pop();
+                class_stage.pop();
                 prev_significant = Some(ch);
             }
             '}' if stack.last() == Some(&'{') => {
                 stack.pop();
+                class_stage.pop();
                 prev_significant = Some(ch);
             }
             ',' if stack.is_empty() => {
@@ -1486,6 +1736,7 @@ fn rewrite_problematic_directive(candidate: &str) -> Option<String> {
         let fields_body_with_brace = &inside[brace..];
         // Find its matching `}` (typed scan over the substring).
         let mut stack: Vec<char> = Vec::new();
+        let mut class_stage: Vec<u8> = Vec::new();
         let mut close_brace: Option<usize> = None;
         let mut escaped = false;
         // Quote-aware (mirroring `find_span_close`/`split_field_pieces`):
@@ -1507,8 +1758,26 @@ fn rewrite_problematic_directive(candidate: &str) -> Option<String> {
                 continue;
             }
             if escaped {
+                if matches!(stack.last(), Some(&'[')) {
+                    if let Some(stage) = class_stage.last_mut() {
+                        *stage = 2;
+                    }
+                }
                 escaped = false;
                 continue;
+            }
+            // `]`-first literal rule for the `[` class frames.
+            let class_first_close = ch == ']'
+                && matches!(stack.last(), Some(&'['))
+                && class_stage.last().copied().unwrap_or(2) < 2;
+            if matches!(stack.last(), Some(&'[')) {
+                if let Some(stage) = class_stage.last_mut() {
+                    if ch == '^' && *stage == 0 {
+                        *stage = 1;
+                    } else if *stage < 2 {
+                        *stage = 2;
+                    }
+                }
             }
             match ch {
                 '\\' => escaped = true,
@@ -1522,27 +1791,33 @@ fn rewrite_problematic_directive(candidate: &str) -> Option<String> {
                 // frame.
                 '[' => {
                     stack.push(ch);
+                    class_stage.push(0);
                     prev_significant = Some(ch);
                 }
                 '(' if stack.last() != Some(&'[') => {
                     stack.push(ch);
+                    class_stage.push(2);
                     prev_significant = Some(ch);
                 }
                 '{' if stack.last() != Some(&'[') => {
                     stack.push(ch);
+                    class_stage.push(2);
                     prev_significant = Some(ch);
                 }
-                ']' if stack.last() == Some(&'[') => {
+                ']' if stack.last() == Some(&'[') && !class_first_close => {
                     stack.pop();
+                    class_stage.pop();
                     prev_significant = Some(ch);
                 }
                 ')' if stack.last() == Some(&'(') => {
                     stack.pop();
+                    class_stage.pop();
                     prev_significant = Some(ch);
                 }
                 '}' => {
                     if stack.last() == Some(&'{') {
                         stack.pop();
+                        class_stage.pop();
                         prev_significant = Some(ch);
                         if stack.is_empty() {
                             close_brace = Some(off);
@@ -2228,6 +2503,33 @@ mod tests {
         let text = filter.to_string();
         assert!(text.contains("]=info"), "{text}");
         assert!(!text.contains("dflt"), "{text}");
+    }
+
+    #[test]
+    fn paren_frames_and_class_first_close_in_all_scanners() {
+        // A `]` as the first class char (after `[` or `[^`) is literal
+        // class content: the class closes at the *second* `]`, so the
+        // inner field `=` never surfaces as the level separator.
+        let raw = r"t[{msg=[}],x=1}]=info";
+        assert_eq!(level_separator_index(raw), Some(raw.rfind('=').unwrap()));
+        assert!(!directive_has_unbalanced(raw));
+        let raw = r"t[{msg=[^}]],x=1}]=info";
+        assert_eq!(level_separator_index(raw), Some(raw.rfind('=').unwrap()));
+        // Whitespace hugging a comma inside a `(...)` group is regex
+        // content (the paren frame is deeper than the field frame), so
+        // the trim scanner preserves it instead of dropping it as
+        // field-separator padding.
+        assert_eq!(
+            normalize_directive("t[{msg=(a , b)}] = debug"),
+            "t[{msg=(a , b)}]=debug"
+        );
+        // A `)`-group's `}` is content in the directive splitter too:
+        // the segment stays one directive and balances.
+        assert_eq!(
+            split_directives(r"t[{msg=(a}b),x=1}]=info, valid=debug"),
+            vec![r"t[{msg=(a}b),x=1}]=info", " valid=debug"]
+        );
+        assert!(!directive_has_unbalanced(r"t[{msg=(a}b),x=1}]=info"));
     }
 
     #[test]

@@ -463,10 +463,14 @@ fn stdout_line_is_file_progress(line: &str) -> bool {
     // Numeric-percent progress: the token before `%` parses as a number
     // (mirrors the `ProgressPercent` shape in `StdoutParser::feed_line`).
     if let Some(pct_idx) = trimmed.find('%') {
+        // Non-finite spellings (`NaN%`/`inf%` from a zero-total depot:
+        // 0/0) parse as f32 but emit no `ProgressPercent` event; the
+        // line is still progress-SHAPED, so its untrusted path stays
+        // exempt from the failure scan below.
         if trimmed[..pct_idx]
             .split_whitespace()
             .last()
-            .is_some_and(|num| num.parse::<f32>().is_ok_and(f32::is_finite))
+            .is_some_and(|num| num.parse::<f32>().is_ok())
         {
             return true;
         }
@@ -491,13 +495,16 @@ fn stdout_line_is_file_progress(line: &str) -> bool {
 }
 
 /// Percent-token parse shared with [`stdout_line_is_file_progress`]:
-/// the token before the first `%` parses as a finite f32.
+/// the token before the first `%` parses as an f32 (non-finite
+/// `NaN`/`inf` spellings included: zero-total progress lines are
+/// still progress-shaped for failure/prompt-scan exemption, even
+/// though the parser emits no percent event for them).
 fn percent_token_is_numeric(trimmed: &str) -> bool {
     trimmed.find('%').is_some_and(|pct_idx| {
         trimmed[..pct_idx]
             .split_whitespace()
             .last()
-            .is_some_and(|num| num.parse::<f32>().is_ok_and(f32::is_finite))
+            .is_some_and(|num| num.parse::<f32>().is_ok())
     })
 }
 
@@ -3899,7 +3906,10 @@ mod tests {
         let (_code_tx, code_rx) = mpsc::channel::<String>(1); // sender kept alive, never used
         let stdin = Mutex::new(Some(Vec::<u8>::new()));
         pump_stderr(EMAIL.as_bytes(), &stdin, code_rx, &event_tx, true).await;
-        assert!(stdin.lock().await.as_ref().is_none_or(|v| v.is_empty()));
+        // Strictly after EOF the pump has shut stdin down (the handle
+        // is taken and dropped), not merely left it empty-but-open:
+        // a Some(empty) here would leave the child blocked on read.
+        assert!(stdin.lock().await.is_none());
     }
 
     #[tokio::test]

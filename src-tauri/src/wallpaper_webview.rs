@@ -1023,14 +1023,18 @@ fn eval_with_retry(window: &tauri::WebviewWindow, js: &str) -> bool {
     eval_window(window, js) || eval_window(window, js)
 }
 
-/// Removes the macOS stage cover (`wallpaper-stage.js` conceals the root
-/// until reveal) for a loaded page, checking the dispatch result with one
-/// retry (like [`eval_with_retry`]): an unchecked failure left the desktop
-/// permanently concealed because no later path dispatched reveal again.
-/// Returns whether the reveal was dispatched.
+/// The reveal script removing the macOS stage cover (`wallpaper-stage.js`
+/// conceals the root until reveal).
+#[cfg(target_os = "macos")]
+const REVEAL_JS: &str = "window.__truongpaper_reveal?.();";
+
+/// Removes the macOS stage cover for a loaded page, checking the dispatch
+/// result with one retry (like [`eval_with_retry`]): an unchecked failure
+/// left the desktop permanently concealed because no later path dispatched
+/// reveal again. Returns whether the reveal was dispatched.
 #[cfg(target_os = "macos")]
 fn reveal_window(window: &tauri::WebviewWindow) -> bool {
-    let delivered = eval_with_retry(window, "window.__truongpaper_reveal?.();");
+    let delivered = eval_with_retry(window, REVEAL_JS);
     if !delivered {
         tracing::warn!(
             "reveal eval on {} failed repeatedly; the page may stay concealed until it reloads",
@@ -2275,31 +2279,57 @@ fn invalidate_recorded_geometry(label: &str) {
     }
 }
 
-pub fn can_show_preview(label: &str) -> bool {
-    WINDOWS
-        .lock()
-        .values()
-        .any(|window| window.label == label && Instant::now() >= window.preview_ready_at)
+/// One consistent read of `label`'s preview state (see
+/// [`preview_label_state`]): showable now, reveal still pending, and
+/// registered at all. For a registered label exactly one of
+/// `can_show` / `reveal_pending` holds; for an unregistered one neither
+/// does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PreviewLabelState {
+    pub can_show: bool,
+    pub reveal_pending: bool,
+    pub registered: bool,
 }
 
-/// Whether `label`'s reveal window is still closed (the window exists but its
-/// `preview_ready_at` is in the future) — as opposed to no such window at
-/// all, where waiting cannot help. The desktop renderer retries a deferred
-/// preview only while this holds, so a vanished label cannot spin its loop.
-pub fn preview_reveal_pending(label: &str) -> bool {
-    WINDOWS
-        .lock()
-        .values()
-        .any(|window| window.label == label && Instant::now() < window.preview_ready_at)
+/// [`PreviewLabelState`] over an iterator of `(label, preview_ready_at)`
+/// pairs, judged at the single instant `now`. Pure; unit tested.
+fn preview_label_state_from<'a>(
+    now: Instant,
+    label: &str,
+    windows: impl Iterator<Item = (&'a str, Instant)>,
+) -> PreviewLabelState {
+    let mut state = PreviewLabelState::default();
+    for (window_label, ready_at) in windows {
+        if window_label == label {
+            state.registered = true;
+            if now >= ready_at {
+                state.can_show = true;
+            } else {
+                state.reveal_pending = true;
+            }
+        }
+    }
+    state
 }
 
-/// Whether any registered window carries `label` at all. The build inserts
-/// its `WINDOWS` entry only after the load gate, so between `set_runtime`
-/// and that insert a lookup finds nothing: the desktop renderer reads that
-/// as "insert pending" (bounded, see `PREVIEW_INSERT_GRACE` there), not as
-/// a vanished label.
-pub fn preview_label_registered(label: &str) -> bool {
-    WINDOWS.lock().values().any(|window| window.label == label)
+/// Snapshots `label`'s preview state under one lock and one instant.
+/// The desktop renderer must not read showable / reveal-pending /
+/// registered as three separate lookups: a build's `WINDOWS` insert
+/// landing between them pairs a pre-insert answer with a post-insert
+/// one and can take the vanished return for a window that just
+/// appeared. (`registered` is false between `set_runtime` and the
+/// build's insert after the load gate; the renderer reads that as
+/// "insert pending", bounded there, not as a vanished label.)
+pub fn preview_label_state(label: &str) -> PreviewLabelState {
+    let now = Instant::now();
+    let windows = WINDOWS.lock();
+    preview_label_state_from(
+        now,
+        label,
+        windows
+            .values()
+            .map(|window| (window.label.as_str(), window.preview_ready_at)),
+    )
 }
 
 /// Moves the window behind the desktop icons (main thread). Returns whether the
@@ -3385,8 +3415,14 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
 
             // 1d. Re-dispatch reveal for loaded windows whose stage cover
             // never came down (a one-shot reveal eval failed at build /
-            // recovery / reuse time): checked eval with retry, recorded
-            // generation-tagged; a failure dirties the next pass.
+            // recovery / reuse time): checked eval with one immediate
+            // retry through `eval`, so every attempt records into the
+            // window's generation-tagged failure streak — recording is
+            // what lets the 1c crash probe engage home recovery at the
+            // threshold when these failures are a dead content process,
+            // instead of retrying reveal into the void forever (the
+            // `reveal_label`/`reveal_window` bypass recorded nothing).
+            // A failure dirties the next pass.
             #[cfg(target_os = "macos")]
             {
                 let unrevealed: Vec<(String, u64)> = WINDOWS
@@ -3396,7 +3432,8 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                     .map(|(_, w)| (w.label.clone(), w.load_generation))
                     .collect();
                 for (label, generation) in unrevealed {
-                    if reveal_label(&app, &label) {
+                    let delivered = eval(&app, &label, REVEAL_JS) || eval(&app, &label, REVEAL_JS);
+                    if delivered {
                         if let Some(w) = WINDOWS
                             .lock()
                             .values_mut()
@@ -3405,6 +3442,10 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                             w.revealed = true;
                         }
                     } else {
+                        tracing::warn!(
+                            "reveal eval on {label} failed repeatedly; the page may \
+                             stay concealed until it reloads"
+                        );
                         dispatch_dirty = true;
                     }
                 }
@@ -3731,6 +3772,39 @@ mod tests {
         assert_eq!(
             next_eval_failure_streak(5, u32::MAX, 5, false),
             (5, u32::MAX)
+        );
+    }
+
+    #[test]
+    fn preview_label_state_is_one_consistent_snapshot() {
+        let now = Instant::now();
+        // No window carries the label: nothing showable, pending or registered.
+        assert_eq!(
+            preview_label_state_from(now, "A", [("B", now)].into_iter()),
+            PreviewLabelState::default()
+        );
+        // Reveal window in the future: registered + pending, not showable.
+        assert_eq!(
+            preview_label_state_from(now, "A", [("A", now + Duration::from_secs(1))].into_iter()),
+            PreviewLabelState {
+                can_show: false,
+                reveal_pending: true,
+                registered: true,
+            }
+        );
+        // Reveal window elapsed: registered + showable, not pending. Other
+        // labels never leak into the snapshot.
+        assert_eq!(
+            preview_label_state_from(
+                now,
+                "A",
+                [("A", now), ("B", now + Duration::from_secs(1))].into_iter()
+            ),
+            PreviewLabelState {
+                can_show: true,
+                reveal_pending: false,
+                registered: true,
+            }
         );
     }
 

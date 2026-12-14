@@ -365,18 +365,19 @@ pub fn poll_desktop_cursor_macos(
     Some((norm_x, norm_y, left_pressed))
 }
 
-/// The collected bounds are `Some` (known) only when no on-screen,
-/// layer-0, opaque window was skipped for missing bounds
-/// (round-39): such a window could cover the cursor point, so an
-/// incomplete list is UNKNOWN (`None`) — consumers hold their
-/// previous decision/sample (Smart Pause holds) instead of reporting
-/// "nothing covers" from a partial list.
+/// The collected bounds are `Some` (known) only when no window was
+/// skipped for a missing/unreadable `kCGWindowLayer` or missing
+/// bounds (round-39; layer, round-44): such a window could be an
+/// on-screen layer-0 cover, so an incomplete list is UNKNOWN
+/// (`None`) — consumers hold their previous decision/sample (Smart
+/// Pause holds) instead of reporting "nothing covers" from a
+/// partial list.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn macos_window_list_or_unknown(
     rects: Vec<ScreenRect>,
-    skipped_missing_bounds: usize,
+    skipped_incomplete: usize,
 ) -> Option<Vec<ScreenRect>> {
-    if skipped_missing_bounds > 0 {
+    if skipped_incomplete > 0 {
         None
     } else {
         Some(rects)
@@ -391,7 +392,9 @@ pub(crate) fn macos_window_list_or_unknown(
 /// consumers hold their previous decision/sample instead of flapping
 /// to "nothing covers" (Playing / unpressed). Likewise (round-39) a
 /// list that skipped an on-screen layer-0 opaque window for missing
-/// bounds is incomplete and returns `None`.
+/// bounds is incomplete and returns `None`, as is (round-44) a list
+/// that skipped a window whose `kCGWindowLayer` was missing or
+/// unreadable — its layer is unknown, so it may be a layer-0 cover.
 #[cfg(target_os = "macos")]
 pub fn query_normal_window_bounds_macos() -> Option<Vec<ScreenRect>> {
     use core_foundation::array::CFArray;
@@ -406,10 +409,11 @@ pub fn query_normal_window_bounds_macos() -> Option<Vec<ScreenRect>> {
     };
 
     let mut rects = Vec::new();
-    // On-screen layer-0 opaque windows skipped because their bounds were
-    // missing/unreadable (round-39): any such window makes the whole
-    // list incomplete (unknown), never "known, nothing covers".
-    let mut skipped_missing_bounds = 0usize;
+    // Windows skipped because their layer was missing/unreadable
+    // (round-44) or their bounds were missing/unreadable (round-39):
+    // any such window makes the whole list incomplete (unknown),
+    // never "known, nothing covers".
+    let mut skipped_incomplete = 0usize;
     let arr_ptr = unsafe {
         CGWindowListCopyWindowInfo(
             kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
@@ -431,10 +435,16 @@ pub fn query_normal_window_bounds_macos() -> Option<Vec<ScreenRect>> {
     let k_h = CFString::from_static_string("Height");
 
     for dict in arr.iter() {
+        // Missing/unreadable layer (round-44): the window's layer is
+        // UNKNOWN, so it may be an on-screen layer-0 cover — count it
+        // incomplete (the list reads `None`) instead of silently
+        // skipping it as if known to be a non-normal window.
         let Some(layer_ref) = dict.find(&k_layer) else {
+            skipped_incomplete += 1;
             continue;
         };
         let Some(layer_num) = layer_ref.downcast::<CFNumber>() else {
+            skipped_incomplete += 1;
             continue;
         };
         if layer_num.to_i32() != Some(0) {
@@ -475,9 +485,20 @@ pub fn query_normal_window_bounds_macos() -> Option<Vec<ScreenRect>> {
             // Reached only for an on-screen, layer-0, opaque window (the
             // filters above already passed): skipping it silently would
             // report a known list that may miss the covering window.
-            skipped_missing_bounds += 1;
+            skipped_incomplete += 1;
             continue;
         };
+        // Type-check before treating the value as a dictionary
+        // (round-44): a non-dictionary bounds value (string/number/
+        // array) blindly cast to `CFDictionary` would be UB. A
+        // non-dict bounds is the missing-bounds case: incomplete.
+        // (`instance_of` type-id check — `CFDictionary<_, _>` has no
+        // `ConcreteCFType` impl outside the untyped instantiation, so
+        // `downcast` cannot name the typed dictionary directly.)
+        if !bounds_ref.instance_of::<CFDictionary<CFString, CFType>>() {
+            skipped_incomplete += 1;
+            continue;
+        }
         let bounds_dict: CFDictionary<CFString, CFType> =
             unsafe { CFDictionary::wrap_under_get_rule(bounds_ref.as_CFTypeRef() as _) };
         let get_f64 = |key: &CFString| -> Option<f64> {
@@ -500,15 +521,15 @@ pub fn query_normal_window_bounds_macos() -> Option<Vec<ScreenRect>> {
             {
                 rects.push(ScreenRect::new(x, y, w, h));
             } else {
-                skipped_missing_bounds += 1;
+                skipped_incomplete += 1;
             }
         } else {
             // Bounds present but a component is missing/non-numeric:
             // the same incomplete-list case as a missing bounds entry.
-            skipped_missing_bounds += 1;
+            skipped_incomplete += 1;
         }
     }
-    macos_window_list_or_unknown(rects, skipped_missing_bounds)
+    macos_window_list_or_unknown(rects, skipped_incomplete)
 }
 
 /// `Some(covered)` when the window list is known, `None` when it is

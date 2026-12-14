@@ -3,7 +3,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Download, LogIn, LogOut, RefreshCw, Upload } from 'lucide-react';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
-import { errorMessage, isCancelMessage, useAppStore } from '../../store/useAppStore';
+import { isCancelMessage, useAppStore } from '../../store/useAppStore';
 import { confirmAction, toast } from '../../store/feedback';
 import { plural } from '../../lib/format';
 import {
@@ -279,7 +279,11 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
     event.preventDefault();
     // Live recheck at entry (sync claim below): the rendered `saving` can
     // lag a same-tick claim from a remounted/other instance of this form.
-    if (saving || disabled || getSettingsBusyState().hotkeySaving) return;
+    // Full busy set (every field, not just hotkeySaving): an ordinary save,
+    // install, backup action or download-missing batch in flight gates
+    // this save exactly as it gates the rendered controls.
+    const liveBusySave = getSettingsBusyState();
+    if (saving || disabled || liveBusySave.hotkeySaving || liveBusySave.savingCount > 0 || liveBusySave.installing || liveBusySave.backupAction !== null || liveBusySave.downloadingMissing) return;
     setSettingsBusy({ hotkeyStatus: null, hotkeySaving: true });
     // Route through the parent's ordinary-save counter too: while a hotkey save
     // is in flight every other settings control (backup included) stays gated,
@@ -305,7 +309,7 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
       setSettingsBusy({
         hotkeyDraft: { next: attempted.nextHotkey, pause: attempted.pauseHotkey },
         hotkeyProtection: { kind: 'failed', ...preEdit },
-        hotkeyStatus: { error: true, text: errorMessage(err) },
+        hotkeyStatus: { error: true, text: safeErrorText(err) },
       });
     } finally {
       onSavingChange?.(-1);
@@ -719,7 +723,15 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
           // settled while no Library/Workshop surface was mounted).
           clearDownloadCancelling(id);
           try { await downloadWorkshopItem(id); done += 1; downloaded.add(id); }
-          catch (err) { if (!isCancelMessage(err)) failure = err; }
+          catch (err) {
+            // Guarded cancel check: isCancelMessage reads the error's
+            // message/toString, which can throw on a hostile error value —
+            // a throwing check must count as NOT cancelled (record the
+            // failure), never escape the worker and strand the batch.
+            let cancelled = false;
+            try { cancelled = isCancelMessage(err); } catch { cancelled = false; }
+            if (!cancelled) failure = err;
+          }
         }
       });
       await Promise.all(workers);
@@ -797,6 +809,15 @@ export const SettingsView: React.FC = () => {
     // too (not just via disabled controls) so no write can race the restore.
     if (isBackupImporting()) {
       toast.error(new Error('A backup is being restored — wait for it to finish before changing settings'), 'Could not save');
+      return Promise.resolve();
+    }
+    // Live recheck of the FULL controlsDisabled busy set (savingCount /
+    // installing / backupAction / downloadingMissing): the rendered flags
+    // can lag a same-tick claim, and a stale-render handler must not slip
+    // a second write past the first (mirrors the rendered disabled state).
+    const liveBusyUpdate = getSettingsBusyState();
+    if (liveBusyUpdate.savingCount > 0 || liveBusyUpdate.installing || liveBusyUpdate.backupAction !== null || liveBusyUpdate.downloadingMissing) {
+      toast.error(new Error('Another settings change is in progress — wait for it to finish before changing settings'), 'Could not save');
       return Promise.resolve();
     }
     bumpSavingCount(1);
@@ -920,7 +941,7 @@ export const SettingsView: React.FC = () => {
     // running, or an install/download in flight, owns the update state —
     // a stale-render activation must not start a competing check.
     const liveBusyCheck = getSettingsBusyState();
-    if (liveBusyCheck.checking || liveBusyCheck.installing) return;
+    if (liveBusyCheck.checking || liveBusyCheck.installing || liveBusyCheck.backupAction !== null || liveBusyCheck.downloadingMissing) return;
     const seq = ++sharedUpdateCheckSeq;
     setSettingsBusy({ checking: true, updateMsg: null });
     try {
@@ -1051,7 +1072,13 @@ export const SettingsView: React.FC = () => {
         <div style={{ flex: '1 1 100%', fontSize: 13, color: 'var(--text-secondary)' }}>
           {steamAccount ? `Signed in as ${steamAccount}.` : 'Not signed in.'}
         </div>
-        <button type="button" ref={signInBtnRef} className="button" disabled={backupBusy || installing} onClick={openSteamAuthModal}>
+        <button type="button" ref={signInBtnRef} className="button" disabled={backupBusy || installing} onClick={() => {
+          // Live recheck: the rendered disabled flags can lag a same-tick
+          // backup/install claim from another surface.
+          const liveBusySteam = getSettingsBusyState();
+          if (liveBusySteam.backupAction !== null || liveBusySteam.downloadingMissing || liveBusySteam.installing) return;
+          openSteamAuthModal();
+        }}>
           <LogIn size={14} /> {steamAccount ? 'Switch account' : 'Sign in to Steam'}
         </button>
         {steamAccount && (
@@ -1065,10 +1092,21 @@ export const SettingsView: React.FC = () => {
               if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) signOutHadFocusRef.current = false;
             }}
             onClick={async () => {
+            // Live recheck (backup/installing) before anything starts: a
+            // stale-render click must not sign out mid-restore/install.
+            const liveBusySignOut = getSettingsBusyState();
+            if (liveBusySignOut.backupAction !== null || liveBusySignOut.downloadingMissing || liveBusySignOut.installing) return;
             signOutHadFocusRef.current = true;
             if (!await confirmAction('Sign out of Steam?', 'Sign out', 'You will need to sign in again to download Workshop wallpapers.')) {
               // Declined settle: the click-time record must not pair with a
               // later sign-out episode.
+              signOutHadFocusRef.current = false;
+              return;
+            }
+            // Re-recheck live after the confirm await: a backup/install
+            // claimed while the dialog was up gates the sign-out too.
+            const liveBusyAfterConfirm = getSettingsBusyState();
+            if (liveBusyAfterConfirm.backupAction !== null || liveBusyAfterConfirm.downloadingMissing || liveBusyAfterConfirm.installing) {
               signOutHadFocusRef.current = false;
               return;
             }

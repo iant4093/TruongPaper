@@ -188,10 +188,17 @@ const INDEXES_SQL: &str = indexes_sql!();
 /// 4 adds `photo_deck`, `photo_deck_meta` and `photos_cache.shuffle_order`.
 pub const SCHEMA_VERSION: i64 = 4;
 
-/// Every non-primary-key column of every table, with a definition valid for
-/// `ALTER TABLE ... ADD COLUMN` (NOT NULL columns carry a default). Used to upgrade databases
-/// created by builds that predate a column.
+/// Every column of every table, primary keys included, with a definition
+/// valid for `ALTER TABLE ... ADD COLUMN` (NOT NULL columns carry a
+/// default). Primary-key columns deliberately carry only their plain
+/// type/default here — `ADD COLUMN` cannot add a `PRIMARY KEY` column,
+/// and a table created by `TABLES_SQL` already has its real key; this
+/// list's job for them is presence verification in
+/// `stamped_schema_is_intact`, with the heal path best-effort adding a
+/// plain column only for a corrupt table that lost one. Used to upgrade
+/// databases created by builds that predate a column.
 const EXPECTED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("photos_cache", "id", "TEXT NOT NULL DEFAULT ''"),
     ("photos_cache", "file_path", "TEXT NOT NULL DEFAULT ''"),
     ("photos_cache", "file_present", "INTEGER NOT NULL DEFAULT 1"),
     ("photos_cache", "album_slug", "TEXT NOT NULL DEFAULT ''"),
@@ -219,6 +226,8 @@ const EXPECTED_COLUMNS: &[(&str, &str, &str)] = &[
     ("photos_cache", "last_shown_at", "INTEGER"),
     ("photos_cache", "shown_count", "INTEGER NOT NULL DEFAULT 0"),
     ("photos_cache", "shuffle_order", "INTEGER"),
+    ("photo_deck", "filter_key", "TEXT NOT NULL DEFAULT ''"),
+    ("photo_deck", "photo_id", "TEXT NOT NULL DEFAULT ''"),
     ("photo_deck", "album_slug", "TEXT NOT NULL DEFAULT ''"),
     ("photo_deck", "album_url", "TEXT NOT NULL DEFAULT ''"),
     ("photo_deck", "image_url", "TEXT NOT NULL DEFAULT ''"),
@@ -228,11 +237,13 @@ const EXPECTED_COLUMNS: &[(&str, &str, &str)] = &[
     ("photo_deck", "featured", "INTEGER NOT NULL DEFAULT 0"),
     ("photo_deck", "fallback_used", "INTEGER NOT NULL DEFAULT 0"),
     ("photo_deck", "sort_order", "INTEGER NOT NULL DEFAULT 0"),
+    ("photo_deck_meta", "filter_key", "TEXT NOT NULL DEFAULT ''"),
     (
         "photo_deck_meta",
         "refreshed_at",
         "INTEGER NOT NULL DEFAULT 0",
     ),
+    ("photos_history", "photo_id", "TEXT NOT NULL DEFAULT ''"),
     ("photos_history", "album_slug", "TEXT NOT NULL DEFAULT ''"),
     ("photos_history", "featured", "INTEGER NOT NULL DEFAULT 0"),
     (
@@ -250,12 +261,14 @@ const EXPECTED_COLUMNS: &[(&str, &str, &str)] = &[
         "last_shown_at",
         "INTEGER NOT NULL DEFAULT 0",
     ),
+    ("photos_blacklist", "photo_id", "TEXT NOT NULL DEFAULT ''"),
     ("photos_blacklist", "album_slug", "TEXT"),
     (
         "photos_blacklist",
         "hidden_at",
         "INTEGER NOT NULL DEFAULT 0",
     ),
+    ("saved_albums", "album_slug", "TEXT NOT NULL DEFAULT ''"),
     ("saved_albums", "title", "TEXT NOT NULL DEFAULT ''"),
     ("saved_albums", "description", "TEXT"),
     ("saved_albums", "category", "TEXT"),
@@ -265,6 +278,11 @@ const EXPECTED_COLUMNS: &[(&str, &str, &str)] = &[
     ("saved_albums", "image_count", "INTEGER"),
     ("saved_albums", "is_enabled", "INTEGER NOT NULL DEFAULT 1"),
     ("saved_albums", "added_at", "INTEGER NOT NULL DEFAULT 0"),
+    (
+        "wallpaper_configs",
+        "wallpaper_id",
+        "TEXT NOT NULL DEFAULT ''",
+    ),
     ("wallpaper_configs", "workshop_id", "TEXT"),
     ("wallpaper_configs", "title", "TEXT NOT NULL DEFAULT ''"),
     (
@@ -299,6 +317,7 @@ const EXPECTED_COLUMNS: &[(&str, &str, &str)] = &[
         "updated_at",
         "INTEGER NOT NULL DEFAULT 0",
     ),
+    ("wallpaper_presets", "preset_id", "TEXT NOT NULL DEFAULT ''"),
     (
         "wallpaper_presets",
         "wallpaper_id",
@@ -324,6 +343,7 @@ const EXPECTED_COLUMNS: &[(&str, &str, &str)] = &[
         "created_at",
         "INTEGER NOT NULL DEFAULT 0",
     ),
+    ("playlists", "playlist_id", "TEXT NOT NULL DEFAULT ''"),
     ("playlists", "name", "TEXT NOT NULL DEFAULT ''"),
     ("playlists", "mode", "TEXT NOT NULL DEFAULT ''"),
     (
@@ -336,6 +356,11 @@ const EXPECTED_COLUMNS: &[(&str, &str, &str)] = &[
     ("playlists", "transition_json", "TEXT NOT NULL DEFAULT ''"),
     (
         "monitor_assignments",
+        "monitor_id",
+        "TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "monitor_assignments",
         "source_json",
         "TEXT NOT NULL DEFAULT '{}'",
     ),
@@ -345,11 +370,22 @@ const EXPECTED_COLUMNS: &[(&str, &str, &str)] = &[
         "updated_at",
         "INTEGER NOT NULL DEFAULT 0",
     ),
+    ("settings", "key", "TEXT NOT NULL DEFAULT ''"),
     ("settings", "value_json", "TEXT NOT NULL DEFAULT 'null'"),
+    (
+        "wallpaper_favorites",
+        "wallpaper_id",
+        "TEXT NOT NULL DEFAULT ''",
+    ),
     (
         "wallpaper_favorites",
         "added_at",
         "INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "playlist_positions",
+        "monitor_id",
+        "TEXT NOT NULL DEFAULT ''",
     ),
     (
         "playlist_positions",
@@ -530,6 +566,36 @@ fn sweep_stale_backup_temps(db_path: &Path) {
     }
 }
 
+/// Whether `backup` is a *distinct file* from the live database at
+/// `db_path`: a backup path that is a symlink/junction onto the live
+/// file (or a hard link to it) is not a snapshot at all — keeping it
+/// as the "oldest valid backup" would let the migration overwrite
+/// the very file the snapshot resolves to. Distinctness is canonical
+/// path inequality, plus (where the platform exposes it) differing
+/// device/inode identity, which also catches the hard-link spelling
+/// canonical paths cannot. When either path cannot be canonicalized
+/// or statted, distinctness cannot be disproven and the paths are
+/// treated as distinct (the pre-existing behavior for odd layouts).
+fn backup_is_distinct_from_live(backup: &Path, db_path: &Path) -> bool {
+    if let (Ok(canon_backup), Ok(canon_db)) = (backup.canonicalize(), db_path.canonicalize()) {
+        if canon_backup == canon_db {
+            return false;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(backup_meta), Ok(db_meta)) =
+            (std::fs::metadata(backup), std::fs::metadata(db_path))
+        {
+            if backup_meta.dev() == db_meta.dev() && backup_meta.ino() == db_meta.ino() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Snapshot of the pre-migration database, published as `<db>.bak-v<old_version>`.
 ///
 /// Errs (leaving no published backup, so the caller can retry on the next open)
@@ -550,7 +616,14 @@ fn backup_before_migration(
     let mut backup_name = name.to_os_string();
     backup_name.push(format!(".bak-v{old_version}"));
     let backup = db_path.with_file_name(backup_name);
-    if backup.exists() && backup_is_valid(&backup, old_version) {
+    // Distinct-file gate: a backup path resolving to the live DB
+    // itself (symlink/hard link planted at the backup name) is never
+    // a kept snapshot — it is replaced with a distinct copy by the
+    // publication below instead of being kept and migrated over.
+    if backup.exists()
+        && backup_is_distinct_from_live(&backup, db_path)
+        && backup_is_valid(&backup, old_version)
+    {
         return Ok(()); // Keep the first (oldest) valid snapshot.
     }
     // No complete snapshot yet: fold the WAL into the main file so a plain
@@ -614,7 +687,10 @@ fn backup_before_migration(
             Some("copied migration backup failed quick_check".to_string()),
         ));
     }
-    if backup.exists() && backup_is_valid(&backup, old_version) {
+    if backup.exists()
+        && backup_is_distinct_from_live(&backup, db_path)
+        && backup_is_valid(&backup, old_version)
+    {
         let _ = std::fs::remove_file(&tmp);
         return Ok(());
     }
@@ -674,8 +750,11 @@ const EXPECTED_TABLES: &[&str] = &[
 /// not the schema it claims to be).
 fn stamped_schema_tables_exist(conn: &Connection) -> rusqlite::Result<bool> {
     for table in EXPECTED_TABLES {
+        // Case-insensitive: SQLite identifiers are case-insensitive, so
+        // a table created/named `PHOTOS_CACHE` satisfies every query
+        // against `photos_cache` and must not fail the stamp check.
         let present: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
             [*table],
             |r| r.get(0),
         )?;
@@ -709,8 +788,10 @@ fn stamped_schema_is_intact(conn: &Connection) -> rusqlite::Result<bool> {
         return Ok(false);
     }
     for (table, column, _) in EXPECTED_COLUMNS {
+        // Case-insensitive column-name match (see
+        // `stamped_schema_tables_exist`).
         let present: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2 COLLATE NOCASE",
             [table, column],
             |r| r.get(0),
         )?;
@@ -725,7 +806,7 @@ fn stamped_schema_is_intact(conn: &Connection) -> rusqlite::Result<bool> {
         let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
         let mut found = false;
         for name in names {
-            if name? == *index {
+            if name?.eq_ignore_ascii_case(index) {
                 found = true;
             }
         }
@@ -766,8 +847,11 @@ pub fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     tx.execute_batch(TABLES_SQL)?;
     for (table, column, definition) in EXPECTED_COLUMNS {
+        // Case-insensitive presence (matching `stamped_schema_is_intact`):
+        // a case-variant column must not be re-added under a second
+        // spelling, which SQLite rejects as a duplicate.
         let present: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2 COLLATE NOCASE",
             [table, column],
             |r| r.get(0),
         )?;
@@ -1425,6 +1509,65 @@ mod tests {
             std::fs::read(&backup).unwrap(),
             kept_bytes,
             "valid backup kept"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_backup_to_live_db_is_replaced_with_a_distinct_copy() {
+        let path = temp_db_path("linkbak");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE playlists (
+                    playlist_id TEXT PRIMARY KEY, name TEXT NOT NULL, mode TEXT NOT NULL,
+                    interval_seconds INTEGER NOT NULL DEFAULT 900,
+                    items_json TEXT NOT NULL DEFAULT '[]', updated_at INTEGER NOT NULL);
+                 INSERT INTO playlists (playlist_id, name, mode, updated_at) VALUES ('p', 'P', 'mixed', 1);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let backup = path.with_file_name("truongpaper.db.bak-v1");
+        std::os::unix::fs::symlink(&path, &backup).unwrap();
+        assert!(
+            backup_is_valid(&backup, 1),
+            "the symlink resolves to the valid live v1 file"
+        );
+        assert!(
+            !backup_is_distinct_from_live(&backup, &path),
+            "a backup resolving to the live DB is not a snapshot"
+        );
+        let conn = open_and_initialize_db(&path).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), SCHEMA_VERSION);
+        // The backup path is now a distinct regular file holding the
+        // pre-migration snapshot, not a link onto the migrated live DB.
+        assert!(!backup.is_symlink());
+        assert!(backup_is_distinct_from_live(&backup, &path));
+        assert!(backup_is_valid(&backup, 1));
+        let old = Connection::open(&backup).unwrap();
+        assert_eq!(user_version(&old).unwrap(), 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn stamped_schema_intact_is_case_insensitive() {
+        let path = temp_db_path("caseinsensitive");
+        let conn = open_and_initialize_db(&path).unwrap();
+        assert!(stamped_schema_is_intact(&conn).unwrap());
+        // (A case-only *table* rename is rejected by SQLite itself, so
+        // the table-name COLLATE check is exercised by the column and
+        // index renames here plus the query form in the checker.)
+        conn.execute_batch(
+            "ALTER TABLE photos_cache RENAME COLUMN shuffle_order TO SHUFFLE_ORDER;
+             DROP INDEX idx_photo_deck_order;
+             CREATE INDEX IDX_PHOTO_DECK_ORDER ON photo_deck (filter_key, sort_order);",
+        )
+        .unwrap();
+        assert!(
+            stamped_schema_is_intact(&conn).unwrap(),
+            "case-variant table/column/index names still satisfy the stamp"
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

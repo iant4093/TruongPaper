@@ -10,7 +10,7 @@ import { confirmAction, toast } from '../store/feedback';
 import { WALLPAPER_TYPE_LABEL, formatBytes, photoPreviewSrc, plural, rustTrim, sourceKey, wallpaperPreviewSrc } from '../lib/format';
 import { PhotoSourceSettings, PlaylistDetails } from './SourceDetails';
 import { ensureApplicationTrusted } from './applicationTrust';
-import { anyModalOpenInDom, beginWallpaperFavorite, beginWallpaperRemoving, endWallpaperFavorite, endWallpaperRemoving, useAnyModalOpen, useWallpaperFavoritePending } from './WallpaperCard';
+import { anyModalOpenInDom, beginWallpaperFavorite, beginWallpaperRemoving, endWallpaperFavorite, endWallpaperRemoving, isWallpaperRemoving, useAnyModalOpen, useWallpaperFavoritePending } from './WallpaperCard';
 import type { PhotoItem, WallpaperSource } from '../types/ipc';
 import type { StudioTab } from '../App';
 import { geometryOriginMonitor, isSpanEligibleMonitor, routedSpanPhoto, spanSourceMonitor } from './views/MonitorsView';
@@ -729,7 +729,12 @@ export const DetailsDrawer: React.FC<{
   const source: WallpaperSource = photoSource ? { kind: 'photo_api' }
     : playlist ? { kind: 'playlist', playlistId: playlist.playlistId } : { kind: 'workshop', wallpaperId: selected!.wallpaperId };
   const apply = async () => {
-    if (!monitor.id || current || applying || removingRef.current) return;
+    // Shared removing registry (WallpaperCard parity): a removal in
+    // flight from ANY surface (card, another drawer instance) refuses
+    // this apply at entry, not only this instance's local removing flag.
+    const entryWallpaperId = selected?.wallpaperId;
+    if (!monitor.id || current || applying || removingRef.current
+      || (entryWallpaperId !== undefined && isWallpaperRemoving(entryWallpaperId))) return;
     applyContextRef.current = { key: selectionKey, monitorId: monitor.id };
     // Shared registry (see isApplyInFlightForWallpaper): a Remove started
     // from a remounted drawer instance must see this flight even after
@@ -752,7 +757,9 @@ export const DetailsDrawer: React.FC<{
       }
       // A removal may have started while the trust prompt was up: never
       // apply a wallpaper that is being removed (contradictory toasts).
-      if (removingRef.current) return;
+      // Consult the shared registry too — a removal started from another
+      // surface/instance leaves this instance's removingRef false.
+      if (removingRef.current || (applyingWallpaperId !== undefined && isWallpaperRemoving(applyingWallpaperId))) return;
       await applyMonitorSource(monitor.id, source);
       toast.success(`Now showing ${title}`);
     } catch (err) { toast.error(err, `Could not set ${title}`); }
@@ -898,7 +905,10 @@ export const DetailsDrawer: React.FC<{
                 if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) favHadFocusRef.current = false;
               }}
               onClick={async () => {
-                if (removingRef.current) return;
+                // Shared removing registry (card-star parity): a removal
+                // in flight from any surface refuses this favorite at
+                // entry, not only this instance's local removing flag.
+                if (removingRef.current || isWallpaperRemoving(selected.wallpaperId)) return;
                 const wallpaperId = selected.wallpaperId;
                 if (!beginWallpaperFavorite(wallpaperId)) return;
                 try { await setWallpaperFavorite(wallpaperId, !selected.isFavorite); }

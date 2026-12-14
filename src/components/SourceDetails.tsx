@@ -646,7 +646,9 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
   // Settings not loaded yet: show loading placeholders (values absent from
   // the options) and disable, instead of posing as the defaults — like
   // PhotoTransitionControls above. Fake defaults (1800s, Fill + hint,
-  // orientation checked) must not be editable while settings are null.
+  // orientation checked) must not be editable — or posed as values —
+  // while settings are null; likewise "Photos from" poses no mode while
+  // photoStatus is null (loading placeholder below).
   const loading = settings === null;
   // "Photos from" settle refocus: the dropdown's own saving bump (and the
   // backup-import / refilling gates) disable its trigger, dropping a
@@ -731,7 +733,8 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
         }}>
         <span>Photos from</span>
         {/* A dropdown: three long labels wrap unevenly as buttons in the narrow drawer. */}
-        <Dropdown<FilterMode> label="Photos from" value={mode} options={PHOTO_POOL_OPTIONS} disabled={photosFromDisabled}
+        <Dropdown<FilterMode> label="Photos from" value={hasPhotoStatus ? mode : '__loading_photo_status__' as FilterMode}
+          placeholder={hasPhotoStatus ? undefined : 'Loading…'} options={PHOTO_POOL_OPTIONS} disabled={photosFromDisabled}
           onChange={(next) => {
             if (backupImporting || photoRefilling || isAlbumsFeaturedWritePending()) return;
             // Re-read the featured preference at SEND time (never a
@@ -760,7 +763,7 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
       </div>
       <PhotoTransitionControls />
       <ToggleRow label="Match photo orientation to display"
-        checked={settings?.skipMismatchedOrientation ?? true}
+        checked={!loading && (settings?.skipMismatchedOrientation ?? true)}
         disabled={loading}
         onChange={(skipMismatchedOrientation) => { if (!loading) void saved(saveSettings({ skipMismatchedOrientation })); }} />
       <button type="button" className="button" onClick={onMore}>Albums, storage and history…</button>
@@ -889,9 +892,120 @@ const nextPlaylistParkTick = (): number => ++playlistParkTickSeq;
  *  (including a legitimate elsewhere change) moves it past the park. */
 const playlistLatestBaseTickById = new Map<string, number>();
 const latestPlaylistBaseTick = (playlistId: string): number => playlistLatestBaseTickById.get(playlistId) ?? 0;
-const clonePlaylistDraft = (p: Playlist): Playlist => JSON.parse(JSON.stringify(p)) as Playlist;
-const clonePlaylistStash = (s: PlaylistModeStash | null | undefined): PlaylistModeStash | null =>
-  s ? (JSON.parse(JSON.stringify(s)) as PlaylistModeStash) : null;
+/** Guarded playlist-item list: a non-array reads as empty (or the
+ *  fallback's list), and only plain valid picks survive (photo draws and
+ *  workshop picks with a string id) — a malformed item (null, a throwing
+ *  `kind`, a non-string wallpaperId) is dropped instead of crashing the
+ *  editor's `.filter`/`.some` passes over the seeded draft. Valid items
+ *  are shallow-copied so field order/JSON equality with a well-formed
+ *  source is preserved. */
+const sanitizePlaylistItems = (raw: unknown): Playlist['items'] => {
+  const out: Playlist['items'] = [];
+  try {
+    if (!Array.isArray(raw)) return out;
+    for (const item of raw) {
+      try {
+        if (!item || typeof item !== 'object') continue;
+        const kind = (item as { kind?: unknown }).kind;
+        if (kind === 'photo_api_draw') out.push({ ...(item as object) } as Playlist['items'][number]);
+        else if (kind === 'workshop' && typeof (item as { wallpaperId?: unknown }).wallpaperId === 'string') {
+          out.push({ ...(item as object) } as Playlist['items'][number]);
+        }
+      } catch { /* skip the malformed item */ }
+    }
+  } catch { /* unreadable list reads as empty */ }
+  return out;
+};
+
+/** Draft seed sanitize (items array / string name guards): a foreign or
+ *  malformed playlist (non-string name, non-array items, invalid mode,
+ *  throwing getters) seeds a draft the editor can render, falling back
+ *  to the stored playlist's own fields where they are valid. Well-formed
+ *  input passes through JSON-equal (seeded clean stays clean). */
+const sanitizePlaylistDraft = (value: unknown, fallback?: Playlist): Playlist => {
+  const read = (rec: Record<string, unknown>, key: string): unknown => {
+    try { return rec[key]; } catch { return undefined; }
+  };
+  const asRec = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' ? v as Record<string, unknown> : {};
+  const rec = asRec(value);
+  const fb = asRec(fallback);
+  let out: Record<string, unknown>;
+  try { out = { ...rec }; } catch {
+    try { out = { ...fb }; } catch { out = {}; }
+  }
+  const idRaw = read(rec, 'playlistId');
+  const fbId = read(fb, 'playlistId');
+  if (typeof idRaw !== 'string') out.playlistId = typeof fbId === 'string' ? fbId : '';
+  const nameRaw = read(rec, 'name');
+  const fbName = read(fb, 'name');
+  if (typeof nameRaw !== 'string') out.name = typeof fbName === 'string' ? fbName : 'Playlist';
+  const validMode = (m: unknown): m is Playlist['mode'] => m === 'photos_only' || m === 'workshop_only' || m === 'mixed';
+  const modeRaw = read(rec, 'mode');
+  if (!validMode(modeRaw)) {
+    const fbMode = read(fb, 'mode');
+    out.mode = validMode(fbMode) ? fbMode : 'mixed';
+  }
+  const intervalRaw = read(rec, 'intervalSeconds');
+  if (intervalRaw !== undefined && !(typeof intervalRaw === 'number' && Number.isFinite(intervalRaw))) {
+    const fbInterval = read(fb, 'intervalSeconds');
+    out.intervalSeconds = typeof fbInterval === 'number' && Number.isFinite(fbInterval) ? fbInterval : 0;
+  }
+  const itemsRaw = read(rec, 'items');
+  out.items = sanitizePlaylistItems(Array.isArray(itemsRaw) ? itemsRaw : read(fb, 'items'));
+  return out as unknown as Playlist;
+};
+
+/** Stash seed sanitize (PlaylistEditor parity): non-array workshop/photos
+ *  lists fall back to the fallback stash's lists (else empty), malformed
+ *  items drop, and a non-string playlistId reads as ''. */
+const sanitizePlaylistStash = (value: unknown, fallback?: PlaylistModeStash | null): PlaylistModeStash | null => {
+  if (!value || typeof value !== 'object') return null;
+  const read = (rec: Record<string, unknown>, key: string): unknown => {
+    try { return rec[key]; } catch { return undefined; }
+  };
+  const rec = value as Record<string, unknown>;
+  const fb = fallback && typeof fallback === 'object' ? fallback as unknown as Record<string, unknown> : {};
+  let out: Record<string, unknown>;
+  try { out = { ...rec }; } catch {
+    try { out = { ...fb }; } catch { out = {}; }
+  }
+  if (typeof read(rec, 'playlistId') !== 'string') {
+    const fbId = read(fb, 'playlistId');
+    out.playlistId = typeof fbId === 'string' ? fbId : '';
+  }
+  const workshopRaw = read(rec, 'workshop');
+  out.workshop = sanitizePlaylistItems(Array.isArray(workshopRaw) ? workshopRaw : read(fb, 'workshop'));
+  const photosRaw = read(rec, 'photos');
+  out.photos = sanitizePlaylistItems(Array.isArray(photosRaw) ? photosRaw : read(fb, 'photos'));
+  return out as unknown as PlaylistModeStash;
+};
+
+const clonePlaylistDraft = (p: Playlist, fallback?: Playlist): Playlist => {
+  // Deep clone a well-formed draft; a circular/throwing one falls back
+  // to the field-by-field sanitize instead of throwing out of the park.
+  const json = safeJsonStringify(p);
+  if (json !== undefined) {
+    try { return sanitizePlaylistDraft(JSON.parse(json) as Playlist, fallback); } catch { /* fall through */ }
+  }
+  return sanitizePlaylistDraft(p, fallback);
+};
+const clonePlaylistStash = (s: PlaylistModeStash | null | undefined): PlaylistModeStash | null => {
+  if (!s) return null;
+  const json = safeJsonStringify(s);
+  if (json !== undefined) {
+    try { return sanitizePlaylistStash(JSON.parse(json) as PlaylistModeStash); } catch { /* fall through */ }
+  }
+  return sanitizePlaylistStash(s);
+};
+const sanitizeStashForPlaylist = (stash: PlaylistModeStash | null | undefined, playlistId: string): PlaylistModeStash | null => {
+  const clean = clonePlaylistStash(stash);
+  try { return clean && clean.playlistId === playlistId ? clean : null; } catch { return null; }
+};
+/** String form for base/draft comparisons: safeJsonStringify with an ''
+ *  sentinel for unstringifiable values (both sides unstringifiable
+ *  compare equal-clean; either side alone differs). */
+const playlistJson = (value: unknown): string => safeJsonStringify(value) ?? '';
 
 /** Whether a mode stash diverges from the stash derived from a base
  *  playlist (the editor's seed: kind-filtered item lists, photosExplicit =
@@ -900,6 +1014,13 @@ const clonePlaylistStash = (s: PlaylistModeStash | null | undefined): PlaylistMo
  *  diverged stash carries other-mode picks the draft alone does not show. */
 const stashDiffersFromDerived = (stash: PlaylistModeStash | null | undefined, base: Playlist): boolean => {
   if (!stash || stash.playlistId !== base.playlistId) return false;
+  // Malformed sides DIFFER, never read clean: a non-object/array-less
+  // base (or a stash whose pick lists are not arrays) cannot prove the
+  // stash equals the derived seed, so the park must reseed as dirty
+  // rather than being consumed as a clean stored copy.
+  if (!base || typeof base !== 'object' || !Array.isArray(base.items)) return true;
+  if ((stash.workshop !== undefined && stash.workshop !== null && !Array.isArray(stash.workshop))
+    || (stash.photos !== undefined && stash.photos !== null && !Array.isArray(stash.photos))) return true;
   const derivedPhotosExplicit = base.items.some((i) => i.kind === 'photo_api_draw') || base.mode === 'mixed';
   // Normalize a lone synthetic fallback draw out of BOTH sides (the
   // PlaylistsView draftDirty mirror): workshop_only -> mixed inserts a
@@ -926,13 +1047,18 @@ const stashDiffersFromDerivedJson = (stash: PlaylistModeStash | null | undefined
   if (!stash) return false;
   try {
     return stashDiffersFromDerived(stash, JSON.parse(baseJson) as Playlist);
-  } catch { return false; }
+  } catch {
+    // Malformed base (unparseable JSON / throwing getters): the stash
+    // cannot be proven equal to the derived seed, so it DIFFERS — a
+    // clean verdict here would silently consume a dirty park.
+    return true;
+  }
 };
 /** Park dirtiness is draft-vs-base OR stash-vs-derived-from-base: a stash-only
  *  divergence (other-mode picks with an untouched draft) is genuinely dirty
  *  and must reseed (with its stash) instead of being consumed as clean. */
 const parkIsDirty = (park: { draft: Playlist; baseJson: string; stash?: PlaylistModeStash | null }): boolean =>
-  JSON.stringify(park.draft) !== park.baseJson || stashDiffersFromDerivedJson(park.stash ?? null, park.baseJson);
+  safeJsonStringify(park.draft) !== park.baseJson || stashDiffersFromDerivedJson(park.stash ?? null, park.baseJson);
 
 export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void; onMore: () => void; onPlaylistDeleted?: (playlistId: string) => void; active?: boolean }> = ({ playlist, onClose, onMore, onPlaylistDeleted, active = true }) => {
   const savePlaylist = useAppStore((s) => s.savePlaylist);
@@ -993,6 +1119,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // just the old stored copy; either divergence reseeds draft+stash.
   const parkedAtMount = parkedPlaylistDrafts.get(playlist.playlistId) ?? null;
   const parkSeed: { draft: Playlist; baseJson: string; stash: PlaylistModeStash | null; baseTick?: number; writeTick?: number; isSavePark?: boolean } | null = (() => {
+    try {
     if (!parkedAtMount || parkedAtMount.draft.playlistId !== playlist.playlistId) return null;
     // Incarnation continuity: a park from a deleted incarnation (the
     // playlist was deleted — e.g. from the Playlists tab — and recreated
@@ -1002,6 +1129,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     if (parkIncarnationStale(parkedAtMount, playlist.playlistId)) return null;
     if (!parkIsDirty(parkedAtMount)) return null;
     return { draft: parkedAtMount.draft, baseJson: parkedAtMount.baseJson, stash: parkedAtMount.stash ?? null, baseTick: parkedAtMount.baseTick, writeTick: parkedAtMount.writeTick, isSavePark: parkedAtMount.isSavePark };
+    } catch { return null; }
   })();
   // Consume the park once this mount commits (not during render, so a
   // discarded/StrictMode-doubled render can never eat a seed it did not
@@ -1009,13 +1137,13 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   useEffect(() => {
     parkedPlaylistDrafts.delete(playlist.playlistId);
   }, []);
-  const [draft, setDraft] = useState<Playlist>(() => (parkSeed ? clonePlaylistDraft(parkSeed.draft) : playlist));
+  const [draft, setDraft] = useState<Playlist>(() => (parkSeed ? clonePlaylistDraft(parkSeed.draft, playlist) : sanitizePlaylistDraft(playlist)));
   // Editor mode stash (other-mode picks + explicit-zero flag), parked with
   // the draft above: the draft alone is only the current mode's view, so
   // without the stash a selection switch would lose the other mode's
   // picks (reseeded on remount from the park, keyed by playlistId).
   const [editorStash, setEditorStash] = useState<PlaylistModeStash | null>(() =>
-    parkSeed?.stash && parkSeed.stash.playlistId === playlist.playlistId ? parkSeed.stash : null);
+    sanitizeStashForPlaylist(parkSeed?.stash ?? null, playlist.playlistId));
   const editorStashRef = useRef<PlaylistModeStash | null>(editorStash);
   const setEditorStashBoth = (next: PlaylistModeStash | null): void => {
     editorStashRef.current = next;
@@ -1252,12 +1380,12 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // The playlist id the deferred reset belongs to: a bare boolean would pair
   // a reset captured for one playlist with settling for another.
   const pendingResetRef = useRef<string | null>(null);
-  const lastPlaylistJsonRef = useRef(JSON.stringify(playlist));
+  const lastPlaylistJsonRef = useRef(playlistJson(playlist));
   const lastPlaylistRef = useRef(playlist);
   // Edit-base token: the store JSON this draft was seeded/synced from.
   // save() rechecks it against the live store copy so a playlist changed
   // elsewhere since editing began is never silently overwritten.
-  const baseJsonRef = useRef(parkSeed?.baseJson ?? JSON.stringify(playlist));
+  const baseJsonRef = useRef(parkSeed?.baseJson ?? playlistJson(playlist));
   // Base-advance tick for THIS instance's baseJsonRef, in the shared
   // module tick space. Seeded from the park seed's base tick (or the
   // latest tick recorded for this playlist at mount).
@@ -1344,7 +1472,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // playlist object must not discard a dirty draft. A genuine same-playlist change
   // while dirty preserves the draft and warns instead of silently discarding it.
   useEffect(() => {
-    const json = JSON.stringify(playlist);
+    const json = playlistJson(playlist);
     if (json === lastPlaylistJsonRef.current) return;
     const prevPlaylist = lastPlaylistRef.current;
     const prevJson = lastPlaylistJsonRef.current;
@@ -1354,7 +1482,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // reset the form (the delete's own completion owns what happens next).
     if (savingRef.current || deletingRef.current) { pendingResetRef.current = playlist.playlistId; return; }
     const currentDraft = draftRef.current;
-    const draftJson = JSON.stringify(currentDraft);
+    const draftJson = playlistJson(currentDraft);
     // Own normalized publish counts as a reset: the landing EQUALS the draft
     // (e.g. the backend-normalized copy of our own save arriving after the
     // save settled), so syncing to it loses nothing and must not warn.
@@ -1364,7 +1492,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // consumed here so it can never replay as own-save proof later.
       expireSaveParkOnRecognition(playlist.playlistId, json);
       advanceBaseJson(json);
-      setDraft(playlist);
+      setDraft(sanitizePlaylistDraft(playlist));
       return;
     }
     // Mid-save instance replacement (item 10): this instance reseeded from a
@@ -1376,14 +1504,19 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // copy as its base. Adopt the incoming base (keeping any edits made
     // after the remount) instead of the false changed-elsewhere warning.
     if (prevPlaylist.playlistId === playlist.playlistId && currentDraft.playlistId === playlist.playlistId) {
-      const trimmedDraftJson = JSON.stringify({ ...currentDraft, name: rustTrim(currentDraft.name) });
+      // Guarded trimmed-draft JSON: a non-string/throwing name (foreign
+      // draft) reads as '' instead of throwing out of the effect.
+      let trimmedDraftJson = '';
+      try {
+        trimmedDraftJson = playlistJson({ ...currentDraft, name: typeof currentDraft.name === 'string' ? rustTrim(currentDraft.name) : currentDraft.name });
+      } catch { trimmedDraftJson = ''; }
       if (trimmedDraftJson === json) {
         pendingResetRef.current = null;
         // Own-save landing recognized by trimmed-draft equality: spend the
         // save park for this base on first recognition (never replayable).
         expireSaveParkOnRecognition(playlist.playlistId, json);
         advanceBaseJson(json);
-        setDraft(playlist);
+        setDraft(sanitizePlaylistDraft(playlist));
         return;
       }
       // Repaired-park proof: only a save park whose baseTick is STILL the
@@ -1430,9 +1563,8 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         parkedPlaylistDrafts.delete(playlist.playlistId);
         pendingResetRef.current = null;
         advanceBaseJson(incomingPark.baseJson);
-        setEditorStashBoth(incomingPark.stash && incomingPark.stash.playlistId === playlist.playlistId
-          ? clonePlaylistStash(incomingPark.stash) : null);
-        setDraft(clonePlaylistDraft(incomingPark.draft));
+        setEditorStashBoth(sanitizeStashForPlaylist(incomingPark.stash ?? null, playlist.playlistId));
+        setDraft(clonePlaylistDraft(incomingPark.draft, playlist));
         return;
       }
     }
@@ -1452,7 +1584,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // clean draft refreshed from a changed-elsewhere copy): the editor
     // stash must reseed from THAT copy, not resurrect the old picks.
     setEditorStashBoth(null);
-    setDraft(playlist);
+    setDraft(sanitizePlaylistDraft(playlist));
   }, [playlist]);
   // Edit-base resync when the draft REACHES the store copy: editing back to
   // exactly the store copy (after a changed-elsewhere publish left the base
@@ -1461,17 +1593,18 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // resync in save() alone only fires when the draft still equals the store
   // copy at save time, not when it passed through it and edited on.
   useEffect(() => {
-    if (draft.playlistId === playlist.playlistId && JSON.stringify(draft) === JSON.stringify(playlist)) {
+    const playlistJsonStr = playlistJson(playlist);
+    if (draft.playlistId === playlist.playlistId && playlistJson(draft) === playlistJsonStr) {
       // The draft reaching the store copy is also a recognition of that
       // base: spend any save park for it so it cannot replay later.
-      expireSaveParkOnRecognition(playlist.playlistId, JSON.stringify(playlist));
-      advanceBaseJson(JSON.stringify(playlist));
+      expireSaveParkOnRecognition(playlist.playlistId, playlistJsonStr);
+      advanceBaseJson(playlistJsonStr);
     }
   }, [draft, playlist]);
   // Dirty includes a diverged mode stash (other-mode picks not yet in the
   // draft), judged against the stash derived from this draft's edit base —
   // a stash-only divergence must enable Save/Undo exactly like a draft edit.
-  const dirty = JSON.stringify(draft) !== JSON.stringify(playlist)
+  const dirty = playlistJson(draft) !== playlistJson(playlist)
     || stashDiffersFromDerivedJson(editorStash, baseJsonRef.current);
 
   const save = async () => {
@@ -1539,7 +1672,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // the incoming publish) includes the backend-normalized form instead
       // of warning "changed elsewhere" over our own save; an untouched
       // draft adopts it outright (trimmed name, normalized items).
-      advanceBaseJson(JSON.stringify(returned), returned.playlistId);
+      advanceBaseJson(playlistJson(returned), returned.playlistId);
       // Mid-save unmount park (see the unmount effect): it still holds the
       // PRE-save draft, and the setDraft below only reaches this (possibly
       // unmounted) instance's refs — a remount would reseed the submitted
@@ -1557,13 +1690,13 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       const existingPark = parkedPlaylistDrafts.get(savingFor) ?? null;
       {
         const currentForSaving = draftRef.current && draftRef.current.playlistId === savingFor ? draftRef.current : null;
-        const untouched = !currentForSaving || JSON.stringify(currentForSaving) === JSON.stringify(submittedDraft);
+        const untouched = !currentForSaving || playlistJson(currentForSaving) === playlistJson(submittedDraft);
         const stashForSaving = editorStashRef.current && editorStashRef.current.playlistId === savingFor
           ? clonePlaylistStash(editorStashRef.current)
           : (existingPark?.stash ? clonePlaylistStash(existingPark.stash) : null);
         parkedPlaylistDrafts.set(savingFor, {
           draft: untouched || !currentForSaving ? clonePlaylistDraft(returned) : clonePlaylistDraft(currentForSaving),
-          baseJson: JSON.stringify(returned),
+          baseJson: playlistJson(returned),
           // Save-landing park: stamped with the tick of the base advance
           // to `returned` just above (baseTick) and its own write tick, so
           // freshness (own-save proof / unmount preference) is decidable
@@ -1575,7 +1708,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
           stash: stashForSaving,
         });
       }
-      if (JSON.stringify(draftRef.current) === JSON.stringify(submittedDraft)) setDraft(returned);
+      if (playlistJson(draftRef.current) === playlistJson(submittedDraft)) setDraft(sanitizePlaylistDraft(returned));
       toast.success(`Saved “${returned.name}”`);
     }
     catch (err) { toast.error(err, 'Could not save the playlist'); }
@@ -1597,13 +1730,13 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         && (succeeded || pendingFor !== savingFor)) {
         // Failed save after a mid-flight switch: applying the reset throws
         // the failed save's edits away, so warn instead of discarding silently.
-        if (!succeeded && JSON.stringify(draftRef.current) !== JSON.stringify(playlistRef.current)) {
+        if (!succeeded && playlistJson(draftRef.current) !== playlistJson(playlistRef.current)) {
           toast.error(new Error(`Your unsaved edits to “${draftRef.current.name}” were discarded because a different playlist is now shown.`), 'Playlist changed');
         }
         pendingResetRef.current = null;
-        advanceBaseJson(JSON.stringify(playlistRef.current), playlistRef.current.playlistId);
+        advanceBaseJson(playlistJson(playlistRef.current), playlistRef.current.playlistId);
         if (pendingFor !== savingFor) setEditorStashBoth(null);
-        setDraft(playlistRef.current);
+        setDraft(sanitizePlaylistDraft(playlistRef.current));
       }
     }
   };
@@ -1743,17 +1876,17 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // A diverged stash is DIRTY even when the draft matches the base:
       // the reset below clears the stash, so a failed same-playlist delete
       // with a deferred publish must not resync over stash-only edits.
-      const draftClean = JSON.stringify(draftRef.current) === baseJsonRef.current
+      const draftClean = playlistJson(draftRef.current) === baseJsonRef.current
         && !stashDiffersFromDerivedJson(editorStashRef.current, baseJsonRef.current);
       if (pendingFor !== null && pendingFor === playlistRef.current.playlistId
         && (deletedOk || pendingFor !== deletingFor || draftClean)) {
-        if (!deletedOk && pendingFor !== deletingFor && JSON.stringify(draftRef.current) !== JSON.stringify(deletingSnapshot)) {
+        if (!deletedOk && pendingFor !== deletingFor && playlistJson(draftRef.current) !== playlistJson(deletingSnapshot)) {
           toast.error(new Error(`Your unsaved edits to “${draftRef.current.name}” were discarded because a different playlist is now shown.`), 'Playlist changed');
         }
         pendingResetRef.current = null;
-        advanceBaseJson(JSON.stringify(playlistRef.current), playlistRef.current.playlistId);
+        advanceBaseJson(playlistJson(playlistRef.current), playlistRef.current.playlistId);
         if (pendingFor !== deletingFor || draftClean) setEditorStashBoth(null);
-        setDraft(playlistRef.current);
+        setDraft(sanitizePlaylistDraft(playlistRef.current));
       }
     }
   };
@@ -1911,9 +2044,9 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
           onClick={(event) => {
             const hadUndoFocus = undoHadFocusRef.current || document.activeElement === event.currentTarget;
             undoHadFocusRef.current = false;
-            advanceBaseJson(JSON.stringify(playlist));
+            advanceBaseJson(playlistJson(playlist));
             setEditorStashBoth(null);
-            setDraft(playlist);
+            setDraft(sanitizePlaylistDraft(playlist));
             // Undo unmounts itself (no longer dirty): land focus on the
             // editor's name field instead of <body>.
             if (hadUndoFocus) requestAnimationFrame(() => {

@@ -40,9 +40,8 @@ enum DisableContext {
     /// Frame step (`update`): engine separates throwers (`failed_slots`) from
     /// frame-budget slow slots here.
     Frame,
-    /// Cursor dispatch with no registered cursor handler (the engine's probe).
-    Probe,
-    /// A registered cursor handler.
+    /// Cursor dispatch (the engine's internal handler probe rides
+    /// along with the dispatch itself).
     Cursor,
     /// `scriptProperties` update handler.
     ScriptProps,
@@ -414,7 +413,10 @@ pub struct SceneRuntime {
     pending_cursor_events: std::collections::VecDeque<(CursorEventKind, [f32; 2])>,
     /// `render_epoch` seen at the last apply.
     applied_epoch: u64,
-    elapsed: f32,
+    /// Scene-clock accumulator in f64 (cast to f32 at each use): an
+    /// f32 seconds-since-load counter loses sub-frame resolution
+    /// after a few hours of continuous play.
+    elapsed: f64,
     paused: bool,
     time_of_day: Option<f32>,
     /// Notes merged in by the host (e.g. [`truongpaper_renderer::SceneRenderer::diagnostics`]).
@@ -753,7 +755,7 @@ impl SceneRuntime {
 
     /// Seconds stepped while not paused (`engine.runtime`).
     pub fn elapsed(&self) -> f32 {
-        self.elapsed
+        self.elapsed as f32
     }
 
     pub fn is_paused(&self) -> bool {
@@ -843,7 +845,7 @@ impl SceneRuntime {
             return false;
         }
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
-        self.elapsed += dt;
+        self.elapsed += f64::from(dt);
         self.last_inputs = Some(LastInputs {
             cursor_norm,
             left_down,
@@ -851,7 +853,7 @@ impl SceneRuntime {
             right_64: *right_64,
         });
         let world = cursor_world_position(cursor_norm, self.scene_size());
-        self.graph.step_animations(self.elapsed);
+        self.graph.step_animations(self.elapsed as f32);
         if self.wants_script_frames() {
             let started = std::time::Instant::now();
             if let Err(err) =
@@ -901,7 +903,7 @@ impl SceneRuntime {
         let step_started = std::time::Instant::now();
         let stepped = self.engine.step_frame_diff(&FrameInput {
             dt,
-            runtime: self.elapsed,
+            runtime: self.elapsed as f32,
             cursor_world: world,
             input: Some(InputState {
                 cursor_screen: screen,
@@ -1034,9 +1036,6 @@ impl SceneRuntime {
             } else {
                 match context {
                     DisableContext::Frame => "repeatedly exceeded its time budget",
-                    DisableContext::Probe => {
-                        "disabled while probing cursor handlers (time budget or error)"
-                    }
                     DisableContext::Cursor => {
                         "its cursor handler repeatedly exceeded its time budget or threw"
                     }
@@ -1198,14 +1197,12 @@ impl SceneRuntime {
             }
         }
         let world = cursor_world_position(cursor_norm, self.scene_size());
-        if !self.engine.has_cursor_handler(kind) {
-            // No script listens: only the cursor input changes, no layer traffic.
-            // Slots the cursor probe/handler disabled keep their timers when they
-            // threw, so record them timer-active (the idle cap drops slow ones).
-            let result = self.engine.dispatch_cursor_event(kind, world[0], world[1]);
-            self.drop_disabled_slots(DisableContext::Probe);
-            return result;
-        }
+        // Single probe: `dispatch_cursor_event` probes for a handler
+        // internally, so no outer `has_cursor_handler` probe here (it
+        // probed twice per event and its answer could go stale between
+        // the probe and the dispatch). The push/dispatch/pull below is
+        // the one path for handler and handler-less events alike; the
+        // engine's dispatch updates the cursor input either way.
         // A push failure (sync trap, already struck inside `push_layers`)
         // must not silently drop this discrete event: buffer it for
         // redelivery after the sync recovers and propagate the error.

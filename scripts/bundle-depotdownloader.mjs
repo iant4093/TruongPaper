@@ -208,7 +208,9 @@ async function downloadFile(url, destPath, expectedSha256) {
     clearTimeout(deadlineTimer);
     try { controller.abort(); } catch { /* already aborted */ }
     try { bodyIterator.return?.(); } catch { /* best effort */ }
-    try { response.body.cancel?.(); } catch { /* best effort */ }
+    // `cancel()` returns a promise: swallow its rejection too (the
+    // sync catch alone left an unhandled rejection on cancel failure).
+    try { response.body.cancel?.()?.catch(() => {}); } catch { /* best effort */ }
     out.destroy();
     try { unlinkSync(tmpPath); } catch { /* temp may not exist yet */ }
     if (streamError && !(/** @type {any} */ (err)?.message?.startsWith('Failed writing download'))) {

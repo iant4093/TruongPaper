@@ -702,7 +702,8 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
                 "value" | "user" | "script" | "scriptproperties"
             )));
         let mut only_value_fallback: Option<Vec<EffectCondition>> = None;
-        for raw in candidates {
+        for (cand_idx, raw) in candidates.iter().enumerate() {
+            let raw = *raw;
             let mut tmp: Vec<EffectCondition> = Vec::new();
             match raw {
                 Value::Array(items) => {
@@ -780,7 +781,16 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
             }
             if !tmp.is_empty() {
                 let only_value = sole_value_wrapper && tmp.iter().all(|c| c.name == "value");
-                if !only_value {
+                // The unwrapped candidate's `value`-named condition is
+                // LEGITIMATE (an entry literally named `value` in the
+                // inner map/list the wrapper stripped to): when the
+                // unwrapped parse is non-empty with a `value` condition
+                // from that inner form, it is usable and must win over
+                // the raw wrapper's spurious `value` entry held as the
+                // fallback — the fallback demotion applies only to the
+                // raw (wrapper) candidate.
+                let is_unwrapped_candidate = cand_idx > 0;
+                if !only_value || is_unwrapped_candidate {
                     return tmp;
                 }
                 if only_value_fallback.is_none() {

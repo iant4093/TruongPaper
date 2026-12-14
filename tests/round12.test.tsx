@@ -203,6 +203,43 @@ describe('load', () => {
     expect(useAppStore.getState().steamAccount).toBe('keep-user');
   });
 
+  it('round-44 #94 (round12): light load REPAIRS an invalid selection to the first monitor — unknown id, known-but-removed id, and null all land on monitors[0]', async () => {
+    const monitors = [
+      { monitorId: 'M-first', name: 'First Monitor', userPaused: false },
+      { monitorId: 'M-second', name: 'Second Monitor', userPaused: false },
+    ];
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'photo_get_status') return { filterMode: 'all', cachedBytes: 1 };
+      if (cmd === 'monitors_list') return monitors;
+      if (cmd === 'library_list_wallpapers') return [];
+      if (cmd === 'settings_get') return { fpsCap: 60 };
+      return {};
+    });
+    const runLeg = async (seed: Record<string, unknown>, expected: string, label: string) => {
+      invokeMock.mockClear();
+      useAppStore.setState(seed as never);
+      await useAppStore.getState().refreshAll({ light: true });
+      const cmds = invokeMock.mock.calls.map((c) => c[0]);
+      expect([...cmds].sort(), label).toEqual(['library_list_wallpapers', 'monitors_list', 'photo_get_status', 'settings_get']);
+      expect(useAppStore.getState().selectedMonitorId, label).toBe(expected);
+      expect(useAppStore.getState().monitors.map((m) => m.monitorId), label).toEqual(['M-first', 'M-second']);
+    };
+    // Unknown selection (never in the store's list): repaired to first
+    // (the valid non-first selection preservation leg above covers the
+    // keep-branch; an always-first mutant fails THAT leg, an
+    // always-keep mutant fails THIS one).
+    await runLeg({ selectedMonitorId: 'M-gone', monitors: [] }, 'M-first', 'unknown selection repaired');
+    // Known-but-removed: the selected display was in the store list
+    // before the landing and is gone from the snapshot.
+    await runLeg(
+      { selectedMonitorId: 'M-gone', monitors: [{ monitorId: 'M-gone', name: 'Gone', userPaused: false }] },
+      'M-first',
+      'known-but-removed selection repaired',
+    );
+    // Null selection: seeded to the first monitor.
+    await runLeg({ selectedMonitorId: null, monitors: [] }, 'M-first', 'null selection seeded to first');
+  });
+
   it('flags a failed load and clears it on the next success', async () => {
     invokeMock.mockImplementation(async (cmd) => { if (cmd === 'settings_get') throw new Error('boom'); return []; });
     await expect(useAppStore.getState().refreshAll()).rejects.toThrow('boom');
@@ -431,7 +468,16 @@ describe('Escape layering', () => {
     await waitFor(() => expect(useAppStore.getState().authModalOpen).toBe(false));
     expect(screen.queryByRole('dialog', { name: 'Sign in to Steam' })).toBeNull();
     expect(document.querySelector('.inspector-scrim')).not.toBeNull();
-    // A second Escape, with no modal open, reaches the App inspector and closes it.
+    // Round-44 #94 (round12): HELD-Escape auto-repeat — repeats of the
+    // SAME physical press that just closed the modal must not cascade
+    // into the App inspector now that it is top again (the drawer
+    // handler stands down on event.repeat). Two repeats: still open.
+    fireEvent.keyDown(document.body, { key: 'Escape', repeat: true });
+    expect(document.querySelector('.inspector-scrim'), 'repeat Escape must not cascade-close the inspector').not.toBeNull();
+    fireEvent.keyDown(document.body, { key: 'Escape', repeat: true });
+    expect(document.querySelector('.inspector-scrim'), 'second repeat still held').not.toBeNull();
+    // A second FRESH Escape, with no modal open, releases the repeat
+    // suppression and reaches the App inspector, closing it.
     fireEvent.keyDown(document.body, { key: 'Escape' });
     await waitFor(() => expect(document.querySelector('.inspector-scrim')).toBeNull());
   });

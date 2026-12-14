@@ -17,6 +17,15 @@ import type { GuestAvailability, WorkshopDownloadSource } from '../types/ipc';
 /** Hosts the backend accepts preview images from (`trusted_image_url` in truongpaper-steam). */
 const TRUSTED_PREVIEW_HOSTS = ['steamusercontent.com', 'steamstatic.com', 'akamaihd.net'];
 
+/** Download percent clamped to finite 0..100 (mirrors the SteamWorkshopView
+ *  sibling clamp, plus non-finite/garbage -> 0): text, aria-valuenow and
+ *  bar width all read through this so a NaN/Infinity/>100 progress event
+ *  can never render "NaN%", an out-of-range aria value, or an over-wide bar. */
+const clampDownloadPercent = (value: unknown): number => {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : 0;
+};
+
 /**
  * Linear single-pass BBCode tag strip: removes `[tag]...[/tag]`-style
  * bracket tokens (`[x]` where x is non-empty and contains no `]`), exactly
@@ -990,7 +999,11 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     applyBtn?.focus();
   }, [installed, preview?.workshopId]);
 
-  const downloadedBytes = preview && progress ? (preview.fileSizeBytes * progress.progressPercent) / 100 : 0;
+  const previewPercent = progress ? clampDownloadPercent(progress.progressPercent) : 0;
+  const previewTotalBytes = preview && Number.isFinite(preview.fileSizeBytes) && preview.fileSizeBytes > 0 ? preview.fileSizeBytes : 0;
+  const downloadedBytes = preview && progress
+    ? Math.min(previewTotalBytes, Math.max(0, (previewTotalBytes * previewPercent) / 100))
+    : 0;
   // BBCode-stripped description: a BBCode-only description strips to
   // empty — rendered focusable with an empty title it was a meaningless
   // tab stop, so the empty case renders neither tabIndex nor title.
@@ -1091,7 +1104,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
               {!installed && progress?.state === 'downloading' && (
                 <>
                   <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 6 }}>
-                    Downloading chunks... {Math.round(progress.progressPercent)}% ({formatBytes(downloadedBytes)} /{' '}
+                    Downloading chunks... {Math.round(previewPercent)}% ({formatBytes(downloadedBytes)} /{' '}
                     {formatBytes(preview.fileSizeBytes)})
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 6 }}>
@@ -1101,11 +1114,11 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
                       onClick={(event) => requestCancel(event.currentTarget)}>{cancelling ? 'Cancelling…' : 'Cancel download'}</button>
                   </div>
                   <div role="progressbar" aria-label={`Downloading ${preview.title}`} aria-valuemin={0} aria-valuemax={100}
-                    aria-valuenow={Math.max(0, Math.min(100, Math.round(progress.progressPercent)))}
+                    aria-valuenow={Math.round(previewPercent)}
                     style={{ height: 6, borderRadius: 999, background: 'rgba(255,255,255,0.12)' }}>
                     <div
                       style={{
-                        width: `${Math.min(100, progress.progressPercent)}%`,
+                        width: `${previewPercent}%`,
                         height: '100%',
                         borderRadius: 999,
                         background: 'linear-gradient(90deg, var(--accent-blue), var(--accent-cyan))',

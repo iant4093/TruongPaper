@@ -64,8 +64,42 @@ impl PartialEq for MarkerRead {
     }
 }
 
+/// Largest marker read accepted: the marker is one absolute path line
+/// we wrote ourselves, so anything past this is present-but-corrupt
+/// (or a planted huge file whose unbounded `read_to_string` would
+/// allocate the whole blob at startup).
+const MAX_MARKER_BYTES: u64 = 16 * 1024 * 1024;
+
 fn read_marker(new_dir: &Path) -> MarkerRead {
-    match std::fs::read_to_string(marker_path(new_dir)) {
+    // Regular-file, no-follow, size-capped read (see `MAX_MARKER_BYTES`):
+    // a symlink at the marker path fails the no-follow open (or opens as
+    // the reparse point on Windows, rejected by the metadata check) and
+    // a directory substitute `is_file`-fails — both read as unreadable
+    // (pending move retained), never silently absent. The cap bounds
+    // the first-line parse to at most 16 MiB + 1 read bytes.
+    use std::io::Read as _;
+    let read_result: std::io::Result<String> = (|| {
+        let mut file = open_no_follow(&marker_path(new_dir))?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "migration marker is not a regular file",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.by_ref()
+            .take(MAX_MARKER_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_MARKER_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "migration marker exceeds the size cap",
+            ));
+        }
+        String::from_utf8(bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    })();
+    match read_result {
         Ok(text) => {
             let Some(line) = text.lines().next().map(str::trim) else {
                 return MarkerRead::Unreadable(std::io::Error::new(
@@ -2328,6 +2362,103 @@ struct MovedEntry {
     link_text_only: bool,
 }
 
+/// Lexically normalizes `path` component-wise (`.` dropped, `..` pops
+/// the preceding component, clamped at the root) without touching the
+/// filesystem — no symlink resolution, so a `link\..` tail collapses
+/// lexically here (callers use this only for escape/inside decisions
+/// and relative-target rewriting, never for prefix rewriting of a
+/// stored spelling).
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// The relative spelling that reaches `to` from `from_dir` (both already
+/// lexically normalized), or `None` when they share no root/prefix
+/// component (e.g. different Windows drives), where no relative
+/// spelling can cross.
+fn make_relative_path(from_dir: &Path, to: &Path) -> Option<PathBuf> {
+    let from: Vec<std::ffi::OsString> = from_dir
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let to_components: Vec<std::ffi::OsString> = to
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let mut common = 0usize;
+    while common < from.len()
+        && common < to_components.len()
+        && from[common] == to_components[common]
+    {
+        common += 1;
+    }
+    if common == 0 {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for _ in common..from.len() {
+        out.push("..");
+    }
+    for component in &to_components[common..] {
+        out.push(component);
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    Some(out)
+}
+
+/// The rewritten target for a *relative* link that escapes the old
+/// root's interior, or `None` to keep the link text verbatim. The
+/// target is resolved lexically against the link's OLD directory: a
+/// resolution still inside `old_root` (or at it) moves with the tree,
+/// so the same relative text resolves to the new-root counterpart and
+/// is kept. A resolution outside the interior (the relative text
+/// climbs out of the old root) would resolve to a different place
+/// from the link's NEW directory whenever the new root sits at a
+/// different depth/location, so it is rewritten as the relative path
+/// from the new link directory to the original resolved target (an
+/// absolute original target when no relative spelling crosses, e.g.
+/// different drives).
+fn relative_escaping_link_target(
+    old_link_dir: &Path,
+    new_link_dir: &Path,
+    target: &Path,
+    old_root: &Path,
+) -> Option<PathBuf> {
+    if target.is_absolute() {
+        return None;
+    }
+    let resolved = lexical_normalize_path(&old_link_dir.join(target));
+    let roots = [
+        lexical_normalize_path(old_root),
+        lexical_normalize_path(&PathBuf::from(canonical_dir_string(old_root))),
+    ];
+    if roots
+        .iter()
+        .any(|root| resolved == *root || resolved.starts_with(root))
+    {
+        return None;
+    }
+    let new_dir = lexical_normalize_path(new_link_dir);
+    match make_relative_path(&new_dir, &resolved) {
+        Some(relative) if relative != target => Some(relative),
+        Some(_) => None,
+        None => Some(resolved),
+    }
+}
+
 /// The new-root counterpart of an absolute link `target` pointing into
 /// `old_root`, across every spelling of the old root: the supplied and
 /// canonical spellings (`expanded_dir_variants`, incl. junction-physical
@@ -2335,15 +2466,38 @@ struct MovedEntry {
 /// an alias component of their own — the canonicalized target matched
 /// against the canonical old root. `None` when the target is not under
 /// the old root in any spelling (external links stay untouched).
+///
+/// Lexical-escape guard: a target whose `..` segments lexically escape
+/// the old root (`<old>/../outside`, `<old>/link/../../outside`) does
+/// not point into the interior even though its text starts with an
+/// old-root prefix — prefix rewriting it would fabricate a new-root
+/// path for a target that was never inside. Only targets whose
+/// lexically normalized form is still inside (in any spelling) are
+/// rewritten, and the rewrite itself still splices the *original*
+/// text (preserving `link\..` tails verbatim, whose physical meaning
+/// the stored-path rewrite accounts for separately).
 fn mapped_link_target(target: &Path, old_root: &Path, new_root: &Path) -> Option<PathBuf> {
     let target_text = target.to_string_lossy();
     let new_text = new_root.display().to_string();
     let variants = expanded_dir_variants(&[old_root.display().to_string()]);
-    for variant in &variants {
-        let rewritten = path_with_new_prefix(&target_text, variant, &new_text);
-        if rewritten != target_text {
-            return Some(PathBuf::from(rewritten));
+    let map_inside = |text: &str| -> Option<PathBuf> {
+        let normalized = lexical_normalize_dir(text);
+        let inside = variants
+            .iter()
+            .any(|variant| path_with_new_prefix(&normalized, variant, &new_text) != normalized);
+        if !inside {
+            return None;
         }
+        for variant in &variants {
+            let rewritten = path_with_new_prefix(text, variant, &new_text);
+            if rewritten != text {
+                return Some(PathBuf::from(rewritten));
+            }
+        }
+        None
+    };
+    if let Some(mapped) = map_inside(&target_text) {
+        return Some(mapped);
     }
     // Canonicalized target vs old-root canonical: resolves alias
     // components inside the target text itself (a symlinked/junctioned
@@ -2351,11 +2505,8 @@ fn mapped_link_target(target: &Path, old_root: &Path, new_root: &Path) -> Option
     // lexically.
     let canon_target = canonical_dir_string(target);
     if canon_target != target_text {
-        for variant in &variants {
-            let rewritten = path_with_new_prefix(&canon_target, variant, &new_text);
-            if rewritten != canon_target {
-                return Some(PathBuf::from(rewritten));
-            }
+        if let Some(mapped) = map_inside(&canon_target) {
+            return Some(mapped);
         }
     }
     None
@@ -2472,16 +2623,32 @@ fn remap_descendant_links(
                 let Some(target) = std::fs::read_link(&path_new).ok() else {
                     continue;
                 };
-                if !target.is_absolute() {
-                    continue;
-                }
-                let Some(mapped) = mapped_link_target(&target, old_root, new_root) else {
-                    continue;
+                // Absolute interior links remap onto the new root;
+                // relative links keep their text unless they escape the
+                // old root's interior (see
+                // `relative_escaping_link_target`), in which case they
+                // are rewritten from the new link directory. The
+                // dir-ness probe follows the *mapped* spelling on
+                // non-Windows (the raw relative text would resolve
+                // against the process directory, not the link's).
+                let (mapped, dir_probe) = if target.is_absolute() {
+                    let Some(mapped) = mapped_link_target(&target, old_root, new_root) else {
+                        continue;
+                    };
+                    (mapped, target.clone())
+                } else {
+                    let Some(mapped) =
+                        relative_escaping_link_target(&dir_old, &dir_new, &target, old_root)
+                    else {
+                        continue;
+                    };
+                    let probe = dir_new.join(&mapped);
+                    (mapped, probe)
                 };
                 if mapped == target {
                     continue;
                 }
-                let target_is_dir = link_is_dir_own(&meta, &target);
+                let target_is_dir = link_is_dir_own(&meta, &dir_probe);
                 done.push(MovedEntry {
                     from: path_old,
                     to: path_new.clone(),
@@ -2510,9 +2677,11 @@ fn remap_descendant_links(
 /// that pointed into `old_root` onto its `new_root` counterpart: a plain
 /// rename preserves the link's target text verbatim, so an absolute
 /// interior link would keep dangling at the old root after the move.
-/// Relative targets resolve identically under the new root and are left
-/// untouched. The link is recreated with the mapped target when (and only
-/// when) the mapping changes it.
+/// Relative targets resolving inside the old root likewise resolve
+/// identically under the new root and are left untouched; a relative
+/// target escaping the interior is rewritten from the new location
+/// (see `relative_escaping_link_target`). The link is recreated with
+/// the mapped target when (and only when) the mapping changes it.
 fn rename_entry_maybe_remap_link(
     from: &Path,
     to: &Path,
@@ -2548,17 +2717,25 @@ fn rename_entry_maybe_remap_link(
         original_link_is_dir: link_target.as_ref().is_some_and(|(_, is_dir)| *is_dir),
         link_text_only: false,
     });
-    // Self-link remap (relative targets resolve identically under the
-    // new root and stay untouched), then — for a wholesale-renamed real
-    // directory — the descendant walk. A self-remap failure skips the
-    // walk: the caller rolls back `done` (parent rename + any recorded
-    // descendant remaps) instead.
+    // Self-link remap (relative interior targets resolve identically
+    // under the new root and stay untouched; relative targets escaping
+    // the interior are rewritten from the new location), then — for a
+    // wholesale-renamed real directory — the descendant walk. A
+    // self-remap failure skips the walk: the caller rolls back `done`
+    // (parent rename + any recorded descendant remaps) instead.
     let mut result: std::io::Result<()> = Ok(());
     if let Some((target, target_is_dir)) = &link_target {
         if target.is_absolute() {
             if let Some(mapped) = mapped_link_target(target, old_root, new_root) {
                 result = remap_one_link(to, target, *target_is_dir, &mapped);
             }
+        } else if let Some(mapped) = relative_escaping_link_target(
+            from.parent().unwrap_or_else(|| Path::new("")),
+            to.parent().unwrap_or_else(|| Path::new("")),
+            target,
+            old_root,
+        ) {
+            result = remap_one_link(to, target, *target_is_dir, &mapped);
         }
     }
     if result.is_ok() && was_real_dir {
@@ -4470,6 +4647,79 @@ mod tests {
             target.to_string_lossy().replace('\\', "/"),
             new.join("wallpaper").to_string_lossy().replace('\\', "/"),
             "absolute interior link must point at the new-root counterpart after the move"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_escaping_and_interior_links_remap_on_move() {
+        let root = temp("relative-link-remap");
+        let old = root.join("old");
+        let new = root.join("deep").join("new");
+        std::fs::create_dir_all(old.join("wallpaper")).unwrap();
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::write(root.join("shared.txt"), "outside").unwrap();
+        // Interior relative link: resolves inside the old root, so its
+        // text is kept and resolves to the new-root counterpart.
+        std::os::unix::fs::symlink("wallpaper", old.join("inside-link")).unwrap();
+        // Escaping relative link: `../..` from `old/wallpaper` reaches
+        // the root beside the old folder. Kept verbatim under the
+        // deeper new root it would resolve to the wrong folder, so it
+        // is rewritten from its new location to the original target.
+        std::os::unix::fs::symlink(
+            "../../shared.txt",
+            old.join("wallpaper").join("escape-link"),
+        )
+        .unwrap();
+        move_contents(&old, &new, "truongpaper.db").unwrap();
+        assert_eq!(
+            std::fs::read_link(new.join("inside-link")).unwrap(),
+            PathBuf::from("wallpaper"),
+            "interior relative link text is kept"
+        );
+        let rewritten = std::fs::read_link(new.join("wallpaper").join("escape-link")).unwrap();
+        let resolved = lexical_normalize_path(&new.join("wallpaper").join(&rewritten));
+        assert_eq!(
+            resolved,
+            lexical_normalize_path(&root.join("shared.txt")),
+            "escaping relative link rewritten to reach the original target: {rewritten:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mapped_link_target_rejects_lexical_escapes() {
+        let root = temp("mapped-link-escape");
+        let old = root.join("old");
+        let new = root.join("new");
+        std::fs::create_dir_all(&old).unwrap();
+        let interior = old.join("wallpaper");
+        let mapped = mapped_link_target(&interior, &old, &new).unwrap();
+        assert_eq!(
+            mapped.to_string_lossy().replace('\\', "/"),
+            new.join("wallpaper").to_string_lossy().replace('\\', "/")
+        );
+        // Starts with the old prefix but lexically escapes it: not an
+        // interior target, so no new-root counterpart is fabricated.
+        let escaping = PathBuf::from(format!("{}\\..\\outside", old.display()));
+        assert_eq!(mapped_link_target(&escaping, &old, &new), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oversized_marker_is_unreadable_not_absent() {
+        let root = temp("oversized-marker");
+        let new = root.join("Local");
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(
+            marker_path(&new),
+            vec![b'x'; (MAX_MARKER_BYTES + 1) as usize],
+        )
+        .unwrap();
+        assert!(
+            matches!(read_marker(&new), MarkerRead::Unreadable(_)),
+            "an over-cap marker is present-but-corrupt, not absent"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

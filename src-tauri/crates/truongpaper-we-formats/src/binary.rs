@@ -754,13 +754,28 @@ fn parse_tex_with_budget(bytes: &[u8], total_budget: usize) -> IoResult<ParsedTe
 /// (`ParsedTex::is_mp4`: TEXB0003 + video flag + `ftyp` payload) that the bare
 /// format-based entry point cannot see.
 pub fn decode_parsed_tex_mipmap_to_rgba8(tex: &ParsedTex, mipmap: &TexMipmap) -> IoResult<Vec<u8>> {
+    Ok(decode_parsed_tex_mipmap_to_rgba8_with_dims(tex, mipmap)?.0)
+}
+
+/// [`decode_parsed_tex_mipmap_to_rgba8`] plus the decoded dimensions:
+/// for an embedded container the buffer is `decoded_width *
+/// decoded_height * 4`, which may differ from `mipmap.width/height`
+/// (callers creating a texture must use these returned dims, not the
+/// mipmap's). INTEGRATION NOTE (renderer-owned, not changed here):
+/// `scene_renderer`'s callers of `decode_tex_mipmap_to_rgba8` still
+/// size textures from the mipmap dims and should switch to the
+/// `_with_dims` entry points.
+pub fn decode_parsed_tex_mipmap_to_rgba8_with_dims(
+    tex: &ParsedTex,
+    mipmap: &TexMipmap,
+) -> IoResult<(Vec<u8>, u32, u32)> {
     if tex.is_mp4() {
         return Err(Error::new(
             ErrorKind::Unsupported,
             "MP4 textures carry video and cannot be decoded to RGBA8",
         ));
     }
-    decode_tex_mipmap_to_rgba8(tex.header.format, tex.free_image_format, mipmap)
+    decode_tex_mipmap_to_rgba8_with_dims(tex.header.format, tex.free_image_format, mipmap)
 }
 
 /// Retained-buffer features of a WebP container, for the decode peak probe.
@@ -3312,11 +3327,28 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
     bound.min(CAP)
 }
 
+/// Backwards-compatible wrapper over
+/// [`decode_tex_mipmap_to_rgba8_with_dims`]: drops the decoded
+/// dimensions. For an embedded container those may differ from
+/// `mipmap.width/height`; texture-creating callers should use the
+/// `_with_dims` entry point and size from the returned dims.
 pub fn decode_tex_mipmap_to_rgba8(
     format: TexFormat,
     free_image_format: i32,
     mipmap: &TexMipmap,
 ) -> IoResult<Vec<u8>> {
+    Ok(decode_tex_mipmap_to_rgba8_with_dims(format, free_image_format, mipmap)?.0)
+}
+
+/// Decodes a mipmap to RGBA8888 and returns the buffer together with
+/// the decoded `(width, height)` the buffer actually holds: the
+/// mipmap dims for native formats, the embedded image's own dims
+/// for FreeImage containers.
+pub fn decode_tex_mipmap_to_rgba8_with_dims(
+    format: TexFormat,
+    free_image_format: i32,
+    mipmap: &TexMipmap,
+) -> IoResult<(Vec<u8>, u32, u32)> {
     if free_image_format == FIF_MP4 {
         return Err(Error::new(
             ErrorKind::Unsupported,
@@ -3402,6 +3434,32 @@ pub fn decode_tex_mipmap_to_rgba8(
                 let index_bpp =
                     u64::from(mipmap.raw_bytes.get(16).copied().unwrap_or(0)).div_ceil(8);
                 peak_bytes = peak_bytes.saturating_add(px.saturating_mul(index_bpp));
+                // Colour-map Vec retained while indices expand: the
+                // TGA decoder reads `map_length` entries (header
+                // offset 5, LE u16) at `map_entry_size` bits (offset
+                // 7) into a Vec when a colour map is present (offset
+                // 1 == 1), kept for the whole decode. Charge its
+                // capacity bound (`entries * entry_bytes`):
+                // 15/16-bit entries expand to 3-byte RGB entries and
+                // the pre-expansion Vec coexists with the expanded
+                // one during that conversion, so charge both then.
+                if mipmap.raw_bytes.get(1).copied() == Some(1) {
+                    let entries = u64::from(u16::from_le_bytes([
+                        mipmap.raw_bytes.get(5).copied().unwrap_or(0),
+                        mipmap.raw_bytes.get(6).copied().unwrap_or(0),
+                    ]));
+                    let entry_bits = u64::from(mipmap.raw_bytes.get(7).copied().unwrap_or(0));
+                    let stored_entry_bytes = if matches!(entry_bits, 15 | 16) {
+                        3
+                    } else {
+                        entry_bits.div_ceil(8)
+                    };
+                    let map_len = entries.saturating_mul(stored_entry_bytes);
+                    peak_bytes = peak_bytes.saturating_add(png_capacity_bound(map_len));
+                    if matches!(entry_bits, 15 | 16) {
+                        peak_bytes = peak_bytes.saturating_add(entries.saturating_mul(2));
+                    }
+                }
             }
             // Retained-buffer peak, mirroring image-webp 0.2.4 internals
             // (per-pixel, summed conservatively as simultaneous maxima):
@@ -3446,10 +3504,15 @@ pub fn decode_tex_mipmap_to_rgba8(
                 "Decoded image too large to convert to RGBA8 within the size cap",
             ));
         }
-        return Ok(match img {
-            image::DynamicImage::ImageRgba8(buf) => buf.into_raw(),
-            other => other.into_rgba8().into_raw(),
-        });
+        let (decoded_w, decoded_h) = (img.width(), img.height());
+        return Ok((
+            match img {
+                image::DynamicImage::ImageRgba8(buf) => buf.into_raw(),
+                other => other.into_rgba8().into_raw(),
+            },
+            decoded_w,
+            decoded_h,
+        ));
     }
 
     // 2. Native Wallpaper Engine pixel & block-compressed formats.
@@ -3533,7 +3596,7 @@ pub fn decode_tex_mipmap_to_rgba8(
         }
     }
 
-    Ok(out)
+    Ok((out, w as u32, h as u32))
 }
 
 fn decode_bc_blocks<F>(

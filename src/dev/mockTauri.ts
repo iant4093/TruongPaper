@@ -1806,8 +1806,20 @@ export function createMockBackend(
     };
   };
 
+  /** Trim-resolve a wallpaper id (Rust db `resolve_stored_wallpaper_id`):
+   *  Rust-trim the input, prefer the exact stored spelling of the trimmed
+   *  id, else the first stored row whose trimmed id matches. Non-string
+   *  input resolves nothing. Returns the stored row (callers use its
+   *  canonical `wallpaperId` for every secondary lookup/write). */
+  const resolveWallpaperByTrimmedId = (wallpaperId: unknown): WallpaperItem | undefined => {
+    if (typeof wallpaperId !== 'string') return undefined;
+    const trimmed = rustTrim(wallpaperId);
+    return wallpapers.find((x) => x.wallpaperId === trimmed)
+      ?? wallpapers.find((x) => rustTrim(x.wallpaperId) === trimmed);
+  };
+
   const findWallpaper = (wallpaperId: unknown) => {
-    const w = wallpapers.find((x) => x.wallpaperId === wallpaperId);
+    const w = resolveWallpaperByTrimmedId(wallpaperId);
     if (!w) throw new Error(`Wallpaper '${String(wallpaperId)}' is not in the library`);
     return w;
   };
@@ -1849,7 +1861,7 @@ export function createMockBackend(
   /** The Rust `application_exe_for_db` gate: fingerprint/trust commands only work for
    *  a library wallpaper whose type is `application`. */
   const applicationWallpaperFor = (id: string): WallpaperItem => {
-    const w = wallpapers.find((x) => x.wallpaperId === id);
+    const w = resolveWallpaperByTrimmedId(id);
     if (!w) throw new Error(`Wallpaper '${id}' is not in the library`);
     if (w.type !== 'application') throw new Error(`Wallpaper '${id}' is not an Application wallpaper`);
     return w;
@@ -1986,7 +1998,7 @@ export function createMockBackend(
     const item = playlist.items[index];
     const source: WallpaperSource = { kind: 'playlist', playlistId: playlist.playlistId };
     const incomingGpu = item.kind === 'photo_api_draw'
-      || (item.kind === 'workshop' && wallpapers.find((w) => w.wallpaperId === item.wallpaperId)?.type === 'scene');
+      || (item.kind === 'workshop' && resolveWallpaperByTrimmedId(item.wallpaperId)?.type === 'scene');
     const landedId = routedApplyId(monitorId, incomingGpu);
     // The playlist position before this show: an advancing show whose
     // draw fails over a previous non-Photo runtime never persists its
@@ -2015,23 +2027,32 @@ export function createMockBackend(
     playlistIndexByMonitor.set(monitorId, { playlistId: playlist.playlistId, index });
     if (item.kind === 'workshop') {
       const wallpaper = findWallpaper(item.wallpaperId);
+      const canonicalWallpaperId = wallpaper.wallpaperId;
       // A Workshop item replaces the photo runtime: no photo is on screen any more.
       // The assignment retired/cleared is the REQUESTED monitor's carrier
       // row (Rust clears the logical monitor's assignment), never the
       // routed span-source entry's — the source keeps its own assignment.
       retireDisplayPhoto(monitorId);
       currentByMonitor = { ...currentByMonitor, [monitorId]: null };
-      stashClobberedSpanSource(landedId, monitorId, { activeSource: source, activeWallpaperId: item.wallpaperId });
-      monitors = monitors.map((m) => (m.monitorId === monitorId || m.monitorId === landedId
-        ? { ...m, activeSource: source, activeWallpaperId: item.wallpaperId } : m));
+      // Span routing to a pinned target: a Scene install routes to the span
+      // source ONLY — the pinned target's own entry (its Web/Video/
+      // Application runtime) stays intact, and it presents nothing new, so
+      // it receives no spurious `wallpaper://loaded` for this install
+      // (`emitLoadedForPresenting` excludes pinned displays once their
+      // entry was not rewritten over).
+      const requestedEntry = monitors.find((m) => m.monitorId === monitorId);
+      const requestedPinned = landedId !== monitorId && !!requestedEntry && isNativePinnedMonitor(requestedEntry);
+      stashClobberedSpanSource(landedId, monitorId, { activeSource: source, activeWallpaperId: canonicalWallpaperId });
+      monitors = monitors.map((m) => (m.monitorId === landedId || (m.monitorId === monitorId && !requestedPinned)
+        ? { ...m, activeSource: source, activeWallpaperId: canonicalWallpaperId } : m));
       clearEmptyPhotoRuntimes(landedId, monitorId);
       // Rust `show_library_wallpaper` uses `transition_for`, which prefers the
       // playlist's OWN transition when it has one over the global setting.
       // The changed payload carries the LOGICAL monitor id (the apply
       // target), never the routed source entry it installed on.
       emitEvent('wallpaper://changed', { monitorId, source: safeClone(source), currentItem: safeClone(resolveWallpaperForRead(wallpaper)), transitionUsed: playlist.transition?.type ?? settings.transitionType });
-      emitLoadedForPresenting(landedId, item.wallpaperId);
-      noteSpanUnsupportedInstall(monitorId, item.wallpaperId);
+      emitLoadedForPresenting(landedId, canonicalWallpaperId);
+      noteSpanUnsupportedInstall(monitorId, canonicalWallpaperId);
       return wallpaper;
     }
     // Capture the previous non-Photo runtime and BOTH entries about to be
@@ -2694,7 +2715,10 @@ export function createMockBackend(
       // typed argument before the command body, gate included, runs).
       if (typeof args.photoId !== 'string') throw new Error('photo_blacklist_and_skip: photoId must be a string');
       ensureNotUpdaterShutdown();
-      const id = args.photoId;
+      // Trimmed once, canonical everywhere below (Rust `blacklist_photo`):
+      // the blacklist set, pool lookups/removals and holder matching must
+      // all name the same trimmed id.
+      const id = rustTrim(args.photoId);
       // The backend deletes the cached file (`file_present = 0`), so its bytes leave
       // `cached_bytes` (SUM over present rows, distinct photos). Capture the photo
       // from whichever pool holds it BEFORE removal so a repeat blacklist — after
@@ -3027,31 +3051,12 @@ export function createMockBackend(
       }
       const workshopId = parseWorkshopId(args.urlOrId);
       // Steam admission gate: no new download may register once the session
-      // is shutting down (Rust sidecar admission refusal text). A SIGNED-IN
-      // (Steam-source) download mirrors the Rust progress shape: the Rust
-      // download emits 0% `downloading` before admission, then its outer
-      // handler reports the admission failure as 0% `error` carrying the
-      // same text — emit both here before throwing.
+      // is shutting down. This refusal is PRE-track (`track_download` in
+      // Rust refuses before any registration and before any progress emit),
+      // so it is deterministic: the exact Rust track refusal text and NO
+      // progress events at all.
       if (updaterShutdownRequested) {
-        const earlySource = downloadSource === undefined || downloadSource === null
-          ? 'steam' : unitEnumVariant(downloadSource, ['steam', 'ggnetwork']);
-        if (earlySource === 'steam' && steamAccount) {
-          const refusedTitle = previewFor(workshopId).title;
-          emitEvent('steam-download://progress', {
-            workshopId,
-            title: refusedTitle,
-            progressPercent: 0,
-            state: 'downloading',
-          });
-          emitEvent('steam-download://progress', {
-            workshopId,
-            title: refusedTitle,
-            progressPercent: 0,
-            state: 'error',
-            error: 'Steam session is shutting down',
-          });
-        }
-        throw new Error('Steam session is shutting down');
+        throw new Error('Downloads are unavailable while TruongPaper is shutting down');
       }
       // Backend `track_download`: a second download of the same id is rejected and the
       // first download's record/steps stay exactly as they were.
@@ -3431,10 +3436,15 @@ export function createMockBackend(
     },
     library_delete_wallpaper: (args) => {
       if (typeof args.wallpaperId !== 'string') throw new Error('library_delete_wallpaper: wallpaperId must be a string');
-      const wallpaperId = args.wallpaperId;
-      if (!wallpapers.some((w) => w.wallpaperId === wallpaperId)) {
-        throw new Error(`Wallpaper '${wallpaperId}' is not in the library`);
+      // Trim-resolve once to the stored row (Rust `delete_wallpaper`):
+      // every scrub below (row, presets, playlist items, monitors) names
+      // the canonical stored id, so a padded delete id removes the row
+      // and everything attached to it instead of stranding them.
+      const resolvedDelete = resolveWallpaperByTrimmedId(args.wallpaperId);
+      if (!resolvedDelete) {
+        throw new Error(`Wallpaper '${args.wallpaperId}' is not in the library`);
       }
+      const wallpaperId = resolvedDelete.wallpaperId;
       // Register in the deleting set first: a download of this id completing
       // after this delete must not re-add the row it just removed.
       deletingWallpaperIds.add(wallpaperId);
@@ -3638,21 +3648,31 @@ export function createMockBackend(
         // payload emits the REQUESTED id (Rust emits the apply target,
         // never the routed source).
         const effectiveMonitorId = routedApplyId(monitorId, target.type === 'scene');
+        // Canonicalize the recorded source to the resolved stored row: a
+        // padded apply id trim-resolves for the lookup, and the persisted
+        // source/active id name the stored spelling (never the padded one).
+        source = { kind: 'workshop', wallpaperId: target.wallpaperId };
         // A direct Workshop apply replaces the photo runtime on this display.
         // Retire/clear the REQUESTED monitor's photo assignment (Rust
         // clears the logical monitor's row), not the routed span-source
         // entry's — span routing moves the INSTALL, not the assignment.
         retireDisplayPhoto(monitorId);
         currentByMonitor = { ...currentByMonitor, [monitorId]: null };
-        stashClobberedSpanSource(effectiveMonitorId, monitorId, { activeSource: source, activeWallpaperId: source.wallpaperId });
-        monitors = monitors.map((m) => m.monitorId === monitorId || m.monitorId === effectiveMonitorId
-          ? { ...m, activeSource: source, activeWallpaperId: source.wallpaperId } : m);
+        // Span routing to a pinned target: a Scene install routes to the
+        // span source ONLY — the pinned target's own entry stays intact
+        // (its Web/Video/Application runtime is what it keeps presenting),
+        // so it gets no spurious `wallpaper://loaded` for this install.
+        const requestedEntry = monitors.find((m) => m.monitorId === monitorId);
+        const requestedPinned = effectiveMonitorId !== monitorId && !!requestedEntry && isNativePinnedMonitor(requestedEntry);
+        stashClobberedSpanSource(effectiveMonitorId, monitorId, { activeSource: source, activeWallpaperId: target.wallpaperId });
+        monitors = monitors.map((m) => m.monitorId === effectiveMonitorId || (m.monitorId === monitorId && !requestedPinned)
+          ? { ...m, activeSource: source, activeWallpaperId: target.wallpaperId } : m);
         clearEmptyPhotoRuntimes(effectiveMonitorId, monitorId);
         playlistIndexByMonitor.delete(effectiveMonitorId);
         playlistIndexByMonitor.delete(monitorId);
         emitEvent('wallpaper://changed', { monitorId, source: safeClone(source), currentItem: safeClone(resolveWallpaperForRead(target)), transitionUsed: settings.transitionType });
-        emitLoadedForPresenting(effectiveMonitorId, source.wallpaperId);
-        noteSpanUnsupportedInstall(monitorId, source.wallpaperId);
+        emitLoadedForPresenting(effectiveMonitorId, target.wallpaperId);
+        noteSpanUnsupportedInstall(monitorId, target.wallpaperId);
         return null;
       }
       if (source.kind === 'playlist') {
@@ -3899,8 +3919,8 @@ export function createMockBackend(
       // wallpaper row before the preset): an unknown wallpaper surfaces
       // the library error, not a preset-not-found error for a wallpaper
       // that does not exist.
-      findWallpaper(args.wallpaperId);
-      const preset = presets.find((p) => p.presetId === args.presetId && p.wallpaperId === args.wallpaperId);
+      const resolvedWallpaper = findWallpaper(args.wallpaperId);
+      const preset = presets.find((p) => p.presetId === args.presetId && p.wallpaperId === resolvedWallpaper.wallpaperId);
       if (!preset) throw new Error(`Preset '${String(args.presetId)}' not found for '${String(args.wallpaperId)}'`);
       wallpapers = wallpapers.map((x) =>
         x.wallpaperId === preset.wallpaperId ? { ...x, userProperties: { ...preset.properties }, adjustments: { ...preset.adjustments } } : x
@@ -4418,16 +4438,15 @@ export function createMockBackend(
     tray_is_reopenable: () => true,
     application_is_trusted: (args) => {
       if (typeof args.wallpaperId !== 'string') throw new Error('Invalid wallpaper id');
-      // Rust trim (NEL trims, FEFF doesn't), not JS trim — blank-check ONLY.
-      // The lookup/trust store use the RAW id: Rust trims solely for the blank
-      // check, so a padded id misses the library (false, not an error here).
+      // Rust trim (NEL trims, FEFF doesn't), not JS trim — blank-check, then
+      // trim-resolve the lookup to the stored row.
       const rawId = args.wallpaperId;
       if (!rustTrim(rawId)) throw new Error('Invalid wallpaper id');
       // Backend `application_trust_current_for_db`: recompute the current
       // fingerprint and compare with the stored one — an unknown, non-
       // Application, or since-changed executable reads false, never an
       // error and never a stale bare-boolean trust.
-      const wallpaper = wallpapers.find((x) => x.wallpaperId === rawId);
+      const wallpaper = resolveWallpaperByTrimmedId(rawId);
       if (!wallpaper || wallpaper.type !== 'application') return false;
       return isApplicationTrustedNow(wallpaper);
     },
@@ -4435,7 +4454,7 @@ export function createMockBackend(
       if (typeof args.wallpaperId !== 'string') throw new Error('Invalid wallpaper id');
       // An explicitly blank id is invalid; otherwise the Rust library/type gate
       // applies (scene and unknown wallpapers error instead of fingerprinting).
-      // Blank-check by Rust trim, lookup by the RAW id (padded ids miss).
+      // Blank-check by Rust trim, lookup trim-resolves to the stored row.
       if (!rustTrim(args.wallpaperId)) {
         throw new Error('Invalid wallpaper id');
       }
@@ -4450,7 +4469,7 @@ export function createMockBackend(
       // Serde parity: `wallpaper_id: String` — a missing/non-string id rejects
       // instead of String()-coercing (one-element arrays must not slip through).
       if (typeof args.wallpaperId !== 'string') throw new Error('Invalid wallpaper id');
-      // Blank-check by Rust trim, lookup/store by the RAW id (padded ids miss).
+      // Blank-check by Rust trim, lookup trim-resolves to the stored row.
       const rawId = args.wallpaperId;
       if (!rustTrim(rawId)) throw new Error('Invalid wallpaper id');
       // Trust is recorded only bound to the reviewed fingerprint (backend verifies
@@ -4471,7 +4490,9 @@ export function createMockBackend(
       if (expected !== fullForm) {
         throw new Error('The Application executable changed since it was reviewed; refusing to trust it');
       }
-      trustedApplications.set(rawId, fullForm);
+      // Store under the resolved stored id, so a padded set-trusted reads
+      // back trusted under the canonical spelling (and vice versa).
+      trustedApplications.set(wallpaper.wallpaperId, fullForm);
       return null;
     },
   };
@@ -4487,8 +4508,11 @@ export function createMockBackend(
       if (typeof args.wallpaperId !== 'string') throw new Error('library_set_favorite: wallpaperId must be a string');
       // Backend db::set_wallpaper_favorite: unfavoriting an unknown id deletes zero
       // rows and succeeds; favoriting one requires the wallpaper to exist.
+      // Both directions trim-resolve: a padded favorite id marks the stored
+      // row, and a padded unfavorite id CLEARS it (never a silent no-op
+      // miss that leaves the star set).
       const favorite = args.favorite;
-      const w = wallpapers.find((x) => x.wallpaperId === args.wallpaperId);
+      const w = resolveWallpaperByTrimmedId(args.wallpaperId);
       if (!w) {
         if (favorite) throw new Error(`Wallpaper '${String(args.wallpaperId)}' is not in the library`);
         return null;
@@ -4708,12 +4732,32 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
   let installedWindowLabel: string | null = null;
   let windowsPresent = false;
   let convertPresent = false;
+  let callbacksPresent = false;
   try {
     const internals = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown; convertFileSrc?: unknown; metadata?: unknown } })
       .__TAURI_INTERNALS__;
     invokePresent = !!internals && typeof internals.invoke === 'function';
     if (internals && typeof internals === 'object') {
       try { convertPresent = typeof internals.convertFileSrc === 'function'; } catch { convertPresent = false; }
+      // Callback-field partial install: a live invoke whose
+      // transformCallback/runCallback/callbacks/unregisterCallback field
+      // was deleted (or replaced with a non-usable value) cannot deliver
+      // events — dispatch and `listen()` both go through those fields.
+      // Each field is read under its own guard (a throwing getter reads
+      // as missing) and ANY missing field forces the full reinstall
+      // below instead of the live-singleton return.
+      try {
+        const callbackInternals = internals as unknown as Record<string, unknown>;
+        const readField = (key: string): unknown => {
+          try { return callbackInternals[key]; } catch { return undefined; }
+        };
+        const callbacksField = readField('callbacks');
+        callbacksPresent = typeof readField('transformCallback') === 'function'
+          && typeof readField('runCallback') === 'function'
+          && typeof readField('unregisterCallback') === 'function'
+          && callbacksField !== undefined && callbacksField !== null
+          && (typeof callbacksField === 'object' || typeof callbacksField === 'function');
+      } catch { callbacksPresent = false; }
       try {
         const metadata = (internals as {
           metadata?: { currentWindow?: { label?: unknown }; currentWebview?: { label?: unknown; windowLabel?: unknown } };
@@ -4725,11 +4769,12 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
         windowsPresent = installedWindowLabel !== null;
       } catch { installedWindowLabel = null; windowsPresent = false; }
     }
-  } catch { invokePresent = false; installedWindowLabel = null; windowsPresent = false; convertPresent = false; }
-  if (invokePresent) {
-    // Already live: never reinstall the IPC singleton (that would reset
-    // the backend state, the event bus, and the callback registry under
-    // live listeners) — but repair a PARTIAL install and honor a label
+  } catch { invokePresent = false; installedWindowLabel = null; windowsPresent = false; convertPresent = false; callbacksPresent = false; }
+  if (invokePresent && callbacksPresent) {
+    // Already live with a complete callback registry: never reinstall the
+    // IPC singleton (that would reset the backend state, the event bus,
+    // and the callback registry under live listeners) — but repair a
+    // PARTIAL install (windows/convertible fields only) and honor a label
     // switch. A missing windows metadata or a stale current label gets a
     // fresh `mockWindows(currentLabel, …)`; a missing/non-function
     // `convertFileSrc` gets a fresh `mockConvertFileSrc`. With the real
@@ -4748,6 +4793,23 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
   }
 
   const otherLabel = currentLabel === 'tray-popover' ? 'main' : 'tray-popover';
+  // Replace any pre-existing internals object wholesale: a field defined
+  // getter-only (hostile/partial tampering) would otherwise make
+  // mockWindows/mockIPC throw when assigning onto it, aborting reinstall.
+  try {
+    const internalsWindow = window as unknown as Record<string, unknown>;
+    const existing = internalsWindow.__TAURI_INTERNALS__;
+    if (existing && typeof existing === 'object') {
+      try { internalsWindow.__TAURI_INTERNALS__ = {}; } catch { /* defineProperty below */ }
+      if (internalsWindow.__TAURI_INTERNALS__ === existing) {
+        try {
+          Object.defineProperty(window, '__TAURI_INTERNALS__', {
+            value: {}, writable: true, configurable: true, enumerable: true,
+          });
+        } catch { /* best effort: the assigns below may still work */ }
+      }
+    }
+  } catch { /* best effort */ }
   mockWindows(currentLabel, otherLabel);
   mockConvertFileSrc('macos');
 

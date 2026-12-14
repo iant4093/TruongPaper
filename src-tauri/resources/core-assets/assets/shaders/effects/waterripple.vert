@@ -19,7 +19,7 @@ varying vec4 v_RippleCoord;
 void main() {
 	gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
 	v_TexCoord = a_TexCoord;
-	float aspect = g_Texture0Resolution.x / max(g_Texture0Resolution.y, 1.0);
+	float aspect = g_Texture0Resolution.z / max(g_Texture0Resolution.w, 1.0);
 	float anim = g_Time * g_AnimationSpeed * g_AnimationSpeed;
 	vec2 scroll = rotateVec2(vec2(0.0, -1.0), g_Direction) * (g_ScrollSpeed * g_ScrollSpeed * g_Time);
 	vec2 stretch = vec2(aspect, g_Ratio) * g_Scale;

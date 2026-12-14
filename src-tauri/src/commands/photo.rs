@@ -3770,6 +3770,11 @@ pub async fn photo_blacklist_and_skip(
     photo_id: String,
 ) -> Result<(), String> {
     crate::commands::updater::ensure_not_updater_shutdown()?;
+    // Trim once at entry: every use below (blacklist write, showing
+    // lookup, file-stem fallback, assignment clear, cache-row restore)
+    // keys off this one canonical spelling, so a padded caller id
+    // cannot split the operations across spellings.
+    let photo_id = photo_id.trim().to_string();
     // Photo paths shown *at entry*, before the blacklist write and every removal /
     // rotation await below. The no-replacement clear guard compares against these
     // (see there): an entry-time *generation* cannot be reused, because this call's
@@ -3908,19 +3913,17 @@ pub async fn photo_blacklist_and_skip(
     for mid in affected_carriers {
         // Drawn-entry protection (mirroring the clear path's
         // `routed_entryless` guard below): when the display actually
-        // draws through a span-routed *Scene* entry, the blacklisted
-        // photo is not on screen there — its own entry/assignment is
-        // stale — and rotating would land a photo onto the span source,
-        // overwriting the displayed Scene. Skip the rotate (and its
-        // quiet-filter consume) entirely for this carrier.
+        // draws through ANY routed entry on the span source (drawn
+        // entry != this target's own entry — Scene, Photo, or any
+        // other installed runtime), the blacklisted photo is not on
+        // screen via this target — its own entry/assignment is stale
+        // — and rotating would land a photo onto the span source,
+        // overwriting whatever it displays. Skip the rotate (and its
+        // quiet-filter consume) entirely for this carrier; the span
+        // source's own carrier owns that drawn entry.
         if let Some(app_state) = app.try_state::<AppState>() {
             let drawn = app_state.host.routed_entry_id(&mid);
-            if drawn != mid
-                && app_state
-                    .host
-                    .monitor(&drawn)
-                    .is_some_and(|rt| matches!(rt.active, crate::host::ActiveRuntime::Scene(_)))
-            {
+            if drawn != mid {
                 continue;
             }
         }

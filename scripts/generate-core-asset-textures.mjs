@@ -572,7 +572,7 @@ for (let n = 1; n <= 3; n++) {
     const cx = curve * (1 - t * t);
     const half = wid * Math.sqrt(Math.max(0, 1 - t * t)) * (1 - 0.2 * smooth(-0.8, 0.8, t));
     const dx = Math.abs(u - cx);
-    const barbs = 0.8 + 0.2 * Math.sin((dx / (half || 1)) * 0 + t * 60);
+    const barbs = 0.8 + 0.2 * Math.sin(t * 60);
     const quill = Math.exp(-((dx / 0.03) ** 2));
     return Math.max((1 - smooth(half * 0.8, half, dx)) * barbs * (1 - 0.4 * smooth(0, 1, dx / (half || 1))), quill * 0.9 * (Math.abs(t) < 0.97 ? 1 : 0));
   });

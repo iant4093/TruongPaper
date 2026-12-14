@@ -32,7 +32,10 @@ fn f16_to_f32(bits: u16) -> f32 {
 }
 
 /// Renders `scene` once into a `size`x`size` Rgba16Float target and returns RGBA f32 pixels.
-fn render_hdr(t: &TempDir, scene: &str, size: u32) -> Option<(Vec<f32>, Vec<String>)> {
+/// The second element is the renderer's diagnostics; the third is the
+/// `SceneRenderer::load` warnings return (threaded through instead of
+/// discarded, so tests assert on load health explicitly).
+fn render_hdr(t: &TempDir, scene: &str, size: u32) -> Option<(Vec<f32>, Vec<String>, Vec<String>)> {
     render_hdr_with(t, scene, size, false)
 }
 
@@ -42,7 +45,7 @@ fn render_hdr_with(
     scene: &str,
     size: u32,
     bundled: bool,
-) -> Option<(Vec<f32>, Vec<String>)> {
+) -> Option<(Vec<f32>, Vec<String>, Vec<String>)> {
     let (device, queue) = device()?;
     t.write("scene.json", scene);
     let mut vfs = WeVirtualFileSystem::mount(t.path().to_path_buf(), t.path().join("core"));
@@ -54,7 +57,7 @@ fn render_hdr_with(
     }
     let graph = SceneGraph::load(&vfs, "scene.json", None, Vec2::splat(size as f32)).unwrap();
     let mut renderer = SceneRenderer::new(&device, &queue, HDR_FORMAT, graph.scene_size);
-    renderer.load(&device, &queue, &vfs, &graph);
+    let load_warnings = renderer.load(&device, &queue, &vfs, &graph);
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
@@ -118,7 +121,7 @@ fn render_hdr_with(
         .chunks_exact(2)
         .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
         .collect();
-    Some((px, renderer.diagnostics()))
+    Some((px, renderer.diagnostics(), load_warnings))
 }
 
 #[test]
@@ -131,7 +134,7 @@ fn scene_target_keeps_values_above_one() {
     let scene = r#"{ "general": { "orthogonalprojection": { "width": 64, "height": 64 } },
         "objects": [ { "name": "Bright", "image": "models/solid.json", "origin": "32 32 0",
                        "size": "64 64", "color": "1 1 1", "brightness": 3.0 } ] }"#;
-    let Some((px, _)) = render_hdr(&t, scene, 64) else {
+    let Some((px, _, _)) = render_hdr(&t, scene, 64) else {
         eprintln!("no GPU adapter; skipping");
         return;
     };
@@ -146,7 +149,7 @@ fn text_layer_draws_glyph_pixels_when_a_font_exists() {
                        "clearcolor": "0 0 0" },
         "objects": [ { "name": "Label", "text": "MMMM", "size": "64 64", "origin": "32 32 0",
                        "pointsize": 40, "color": "1 1 1" } ] }"#;
-    let Some((px, diag)) = render_hdr(&t, scene, 64) else {
+    let Some((px, diag, warnings)) = render_hdr(&t, scene, 64) else {
         eprintln!("no GPU adapter; skipping");
         return;
     };
@@ -154,6 +157,7 @@ fn text_layer_draws_glyph_pixels_when_a_font_exists() {
         return;
     }
     assert!(diag.is_empty(), "{diag:?}");
+    assert!(warnings.is_empty(), "load warnings: {warnings:?}");
     let lit = px.chunks_exact(4).filter(|p| p[0] > 0.5).count();
     assert!(lit > 40, "text should light some pixels, got {lit}");
 }
@@ -180,7 +184,7 @@ fn effectless_composition_layer_leaves_the_scene_unchanged() {
             "color": "0 0 1" },
           { "name": "Glass", "image": "models/util/composelayer.json", "origin": "48 32 0",
             "size": "32 64", "copybackground": true } ] }"#;
-    let Some((px, _)) = render_hdr(&t, scene, 64) else {
+    let Some((px, _, _)) = render_hdr(&t, scene, 64) else {
         eprintln!("no GPU adapter; skipping");
         return;
     };
@@ -212,7 +216,7 @@ fn composition_layer_renders_its_children_through_its_effects() {
                 { "constantshadervalues": { "color": "1 0 0", "alpha": 1.0 } } ] } ] },
           { "id": 2, "name": "Child", "image": "models/solid.json", "parent": 1,
             "origin": "0 0 0", "size": "8 8", "color": "1 1 1" } ] }"#;
-    let Some((px, _)) = render_hdr_with(&t, scene, 64, true) else {
+    let Some((px, _, _)) = render_hdr_with(&t, scene, 64, true) else {
         eprintln!("no GPU adapter; skipping");
         return;
     };
@@ -249,7 +253,7 @@ fn missing_texture_falls_back_to_transparent() {
                        "clearcolor": "0 0 0" },
         "objects": [ { "name": "Img", "image": "models/img.json", "origin": "32 32 0",
                        "size": "64 64" } ] }"#;
-    let Some((px, diag)) = render_hdr_with(&t, scene, 64, true) else {
+    let Some((px, diag, warnings)) = render_hdr_with(&t, scene, 64, true) else {
         eprintln!("no GPU adapter; skipping");
         return;
     };
@@ -262,6 +266,16 @@ fn missing_texture_falls_back_to_transparent() {
         diag.iter()
             .all(|d| d.contains("unreadable") || d.contains("placeholder")),
         "missing-texture pass was not cleanly compiled: {diag:?}"
+    );
+    // The load warnings are threaded through (not discarded): any
+    // warning present must be the missing texture itself (the
+    // unreadable note may instead ride in diagnostics, as here), and
+    // nothing else may warn.
+    assert!(
+        warnings.iter().all(|w| w.contains("does_not_exist")
+            || w.contains("unreadable")
+            || w.contains("fallback")),
+        "unexpected load warnings for missing texture: {warnings:?}"
     );
     let mid = ((32 * 64 + 32) * 4) as usize;
     assert!(
@@ -289,7 +303,7 @@ fn color_blend_mode_linear_dodge_adds() {
             "color": "0.25 0 0", "colorBlendMode": 9,
             "effects": [ { "file": "effects/tint/effect.json", "passes": [
                 { "constantshadervalues": { "color": "0.25 0 0", "alpha": 0.0 } } ] } ] } ] }"#;
-    let Some((px, _)) = render_hdr_with(&t, scene, 64, true) else {
+    let Some((px, _, _)) = render_hdr_with(&t, scene, 64, true) else {
         eprintln!("no GPU adapter; skipping");
         return;
     };
@@ -323,7 +337,7 @@ fn passthrough_composition_with_zero_alpha_output_keeps_the_scene() {
                 { "constantshadervalues": { "color": "1 0 0", "alpha": 1.0 } } ] },
               { "file": "effects/opacity/effect.json", "passes": [
                 { "constantshadervalues": { "opacity": 0.0 } } ] } ] } ] }"#;
-    let Some((px, _)) = render_hdr_with(&t, scene, 64, true) else {
+    let Some((px, _, _)) = render_hdr_with(&t, scene, 64, true) else {
         eprintln!("no GPU adapter; skipping");
         return;
     };

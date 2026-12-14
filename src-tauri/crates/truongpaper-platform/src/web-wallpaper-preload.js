@@ -213,12 +213,18 @@
   const assignOwnKeys = (target, source) => {
     if (!source || typeof source !== 'object') return target;
     for (const key of payloadOwnKeys(source)) {
-      Object.defineProperty(target, key, {
-        value: payloadOwnValue(source, key),
-        enumerable: true,
-        configurable: true,
-        writable: true,
-      });
+      // Per-key guard (round-44, mirroring the object-clone path below):
+      // a throwing accessor (`payloadOwnValue` read) or a refused
+      // `defineProperty` for one key skips only that key instead of
+      // aborting assignment of the remaining keys.
+      try {
+        Object.defineProperty(target, key, {
+          value: payloadOwnValue(source, key),
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      } catch (err) { continue; }
     }
     return target;
   };
@@ -278,8 +284,18 @@
       if (Array.isArray(value)) {
         const copy = [];
         seen.set(value, copy);
-        for (let i = 0; i < value.length; i++) {
-          if (i in value) copy[i] = cloneValue(value[i], depth + 1);
+        // Per-element guard (round-44, mirroring the object-clone path
+        // below): a throwing element getter (or a throwing `in` trap on
+        // a Proxy array) skips only that element — leaving a hole in
+        // the copy — instead of aborting the clone of the rest. The
+        // length read is captured first; an unreadable length falls
+        // back to sharing the original array rather than throwing.
+        let length;
+        try { length = value.length; } catch (err) { return value; }
+        for (let i = 0; i < length; i++) {
+          try {
+            if (i in value) copy[i] = cloneValue(value[i], depth + 1);
+          } catch (err) { continue; }
         }
         return copy;
       }
@@ -876,14 +892,41 @@
         // (per-fn and fn-agnostic records, exact payload passed) instead of
         // duplicate-applying. On throw the catch below keeps/adds the
         // attempt records per the round-13 semantics there.
-        recordDelivery(listener, name, effectiveFn, invocationPayload);
-        // Also record the watcher-replay marker (shared dedupe): a getter
-        // returning a fresh bound function per access defeats fn-identity
-        // `deliveredMatches` in the watcher, and without this marker the
-        // watcher would replay the same payload again on its next tick.
-        // Recorded with the exact payload passed, like the per-fn record.
-        recordWatcherReplay(listener, name, invocationPayload);
-        fn.call(listener, copyPayloadForDelivery(invocationPayload));
+        // Generation recheck AFTER record/copy (round-44): recording
+        // (fallback-wrapper identity reads) and `copyPayloadForDelivery`
+        // (accessor payload reads) can run page getters that dispatch a
+        // newer generation — after the round-43 recheck above. Recheck
+        // before invoking, in a bounded loop: if the generation moved
+        // during record/copy, recapture the fresh buffered payload and
+        // record/copy that instead; skip entirely when the fresh
+        // payload already reached this fn through the nested dispatch.
+        let deliveryCopy;
+        let skipDelivery = false;
+        for (let attempt = 0; attempt < 8; attempt++) {
+          const generationAtRecord = payloadGeneration(name);
+          recordDelivery(listener, name, effectiveFn, invocationPayload);
+          // Also record the watcher-replay marker (shared dedupe): a getter
+          // returning a fresh bound function per access defeats fn-identity
+          // `deliveredMatches` in the watcher, and without this marker the
+          // watcher would replay the same payload again on its next tick.
+          // Recorded with the exact payload passed, like the per-fn record.
+          recordWatcherReplay(listener, name, invocationPayload);
+          deliveryCopy = copyPayloadForDelivery(invocationPayload);
+          if (payloadGeneration(name) === generationAtRecord) break;
+          const freshPayload =
+            name === 'applyUserProperties' ? cachedProps : cachedGeneral;
+          if (!freshPayload
+              || deliveredMatches(listener, name, effectiveFn, freshPayload)) {
+            skipDelivery = true;
+            break;
+          }
+          invocationPayload = freshPayload;
+          deliveredPayload = freshPayload;
+          capturedGeneration = payloadGeneration(name);
+          if (attempt === 7) skipDelivery = true;
+        }
+        if (skipDelivery) continue;
+        fn.call(listener, deliveryCopy);
       } catch (err) {
         // Mark the attempt per-fn (like accessor replay) as well as
         // fn-agnostically (per method name): a stable throwing fn must not
@@ -1150,10 +1193,26 @@
       const boxes = listenerMethodOwn.get(listener);
       const own = boxes && boxes.setPaused;
       if (own) {
-        try {
-          const resolved = resolveListenerMethod(listener, 'setPaused', own);
-          return typeof resolved === 'function' ? resolved : undefined;
-        } catch (err) { return undefined; }
+        // Descriptor-unreadable fallback (round-44): when the own
+        // descriptor cannot be read at all, `resolveListenerMethod`
+        // reports unresolvable (its UNKNOWN leg) even though a plain
+        // read may still reach the real method (e.g. a Proxy whose
+        // `getOwnPropertyDescriptor` trap throws but whose `get` trap
+        // serves `setPaused`). Probe readability first: unreadable
+        // skips the box resolve and falls through to the plain read
+        // below instead of returning `undefined` outright. A readable
+        // descriptor keeps the exact prior semantics (no second getter
+        // invocation via the plain read when the resolve legitimately
+        // found no function).
+        let descriptorUnreadable = false;
+        try { Object.getOwnPropertyDescriptor(listener, 'setPaused'); }
+        catch (err) { descriptorUnreadable = true; }
+        if (!descriptorUnreadable) {
+          try {
+            const resolved = resolveListenerMethod(listener, 'setPaused', own);
+            return typeof resolved === 'function' ? resolved : undefined;
+          } catch (err) { /* fall through to the plain read */ }
+        }
       }
     } catch (err) { /* fall through to the plain read */ }
     try {
@@ -1285,9 +1344,13 @@
   // receive the full snapshot), while the same fn returning after an
   // interlude reconciles differentially against its retained set.
   // `directoryAddedFnUnknown` is the sentinel stored as the recorded fn
-  // after a throwing identity read (round-43): the next successful read
-  // adopts that fn WITHOUT clearing the delivered set (see the identity
-  // check in `deliverDirectorySnapshotToListener`).
+  // after a throwing identity read (round-43): that record also keeps
+  // the last known fn (`lastKnownFn`, round-44), and the next successful
+  // read adopts WITHOUT clearing the delivered set only when it is
+  // that same last-known fn — a stable replacement fn appearing while
+  // the identity was unreadable clears the set, so the new fn receives
+  // the full snapshot instead of having the old fn's deliveries
+  // suppress them.
   const directoryAddedFnUnknown = {};
   const directoryAddedFnByListener = new WeakMap();
   // A throwing read anywhere in this conversion is an UNKNOWN snapshot
@@ -1377,11 +1440,13 @@
       // look like a handler replacement, clearing the delivered set and
       // re-delivering the full snapshot the same fn already received.
       // Round-43: store the unknown sentinel (`directoryAddedFnUnknown`)
-      // for a throwing read; the next successful read then adopts the fn
-      // WITHOUT clearing the delivered set (below), so files this
-      // listener was already told about are never re-delivered just
-      // because the handler was transiently unreadable. Only a genuine
-      // non-function read records `undefined` below.
+      // for a throwing read, keeping the last known fn alongside it
+      // (round-44); the next successful read then adopts WITHOUT
+      // clearing the delivered set only when it is that same fn
+      // (below), so files this listener was already told about are
+      // never re-delivered just because the handler was transiently
+      // unreadable — while a stable replacement clears the set. Only a
+      // genuine non-function read records `undefined` below.
       let addedFnKnown = false;
       try {
         const fn = listener.userDirectoryFilesAddedOrChanged;
@@ -1390,7 +1455,19 @@
       } catch (err) {
         addedFnKnown = false;
         try {
-          directoryAddedFnByListener.set(listener, { fn: directoryAddedFnUnknown });
+          // Preserve the last known fn alongside the sentinel
+          // (round-44): overwriting the record with the sentinel alone
+          // forgot which fn the delivered set belongs to, so a stable
+          // replacement appearing during the unreadable window was
+          // adopted without clearing and never received the snapshot.
+          // An already-sentinel record keeps its earlier `lastKnownFn`.
+          const prior = directoryAddedFnByListener.get(listener);
+          const lastKnownFn = prior
+            ? (prior.fn === directoryAddedFnUnknown ? prior.lastKnownFn : prior.fn)
+            : undefined;
+          directoryAddedFnByListener.set(listener, {
+            fn: directoryAddedFnUnknown, lastKnownFn,
+          });
         } catch (e) { /* best-effort */ }
       }
       if (addedFnKnown && typeof addedFnNow === 'function') {
@@ -1404,7 +1481,16 @@
           const recorded = directoryAddedFnByListener.get(listener);
           const adoptedFromUnknown =
             !!recorded && recorded.fn === directoryAddedFnUnknown;
-          if (!adoptedFromUnknown && (!recorded || recorded.fn !== addedFnNow)) delivered.clear();
+          // Adopted-from-unknown clears unless the fn is the very one
+          // recorded before the throw (round-44): same fn returning
+          // keeps its delivered set (no re-delivery); a different
+          // stable fn clears it so the replacement receives the full
+          // snapshot. With no last-known fn at all, any fn differs
+          // from `undefined` and clears, as a first appearance would.
+          const clearDelivered = adoptedFromUnknown
+            ? recorded.lastKnownFn !== addedFnNow
+            : (!recorded || recorded.fn !== addedFnNow);
+          if (clearDelivered) delivered.clear();
           directoryAddedFnByListener.set(listener, { fn: addedFnNow });
         }
       } else if (addedFnKnown) {
@@ -1437,6 +1523,37 @@
         for (const file of files) set.add(file);
       } else {
         for (const file of files) set.delete(file);
+      }
+      const undoRecord = () => {
+        if (name === 'userDirectoryFilesAddedOrChanged') {
+          for (const file of files) set.delete(file);
+        } else {
+          for (const file of files) set.add(file);
+        }
+      };
+      // Stale-handler recheck before invoking (round-44): re-read the
+      // handler after recording — record-time page code (a replaced
+      // `Set` primitive, a hostile `files` array) may have swapped the
+      // handler since `fn` was captured above, and invoking the stale
+      // fn would deliver this diff to a handler that is no longer
+      // installed. A stable replacement (two further reads agree on a
+      // different fn) aborts this delivery: the record is undone and
+      // `null` (unknown/abort, caller retries the reconcile) or
+      // `false` (handler now genuinely gone) is returned. A
+      // fresh-per-access getter (every read a new bound identity)
+      // is NOT a replacement — any bound instance is the same method
+      // slot — so delivery proceeds with the captured fn.
+      let currentFn;
+      try { currentFn = listener[name]; } catch (err) { undoRecord(); return null; }
+      if (currentFn !== fn) {
+        let checkFn;
+        let checkKnown = true;
+        try { checkFn = listener[name]; } catch (err) { checkKnown = false; }
+        if (!checkKnown) { undoRecord(); return null; }
+        if (checkFn === currentFn) {
+          undoRecord();
+          return typeof currentFn === 'function' ? null : false;
+        }
       }
       try {
         fn.call(listener, propertyName, files.slice());
@@ -1846,9 +1963,35 @@
             // Record the attempt before invoking (see `deliverProperties`):
             // a reentrant reassignment during the callback must not
             // duplicate-apply via the inner accessor replay.
-            recordDelivery(listener, name, current, payload);
-            recordWatcherReplay(listener, name, payload);
-            current.call(listener, copyPayloadForDelivery(payload));
+            // Generation recheck AFTER record/copy (round-44): those
+            // steps can run payload getters that dispatch a newer
+            // generation. Recheck before invoking in a bounded loop —
+            // recapture/record/copy the fresh payload if the generation
+            // moved during record/copy, and skip this tick entirely
+            // when the fresh payload already reached this fn.
+            let deliveryCopy;
+            let skipDelivery = false;
+            for (let attempt = 0; attempt < 8; attempt++) {
+              const generationAtRecord = payloadGeneration(name);
+              recordDelivery(listener, name, current, payload);
+              recordWatcherReplay(listener, name, payload);
+              deliveryCopy = copyPayloadForDelivery(payload);
+              if (payloadGeneration(name) === generationAtRecord) break;
+              const freshPayload = name === 'applyUserProperties' ? cachedProps
+                : name === 'setPaused' ? (hostPaused ? true : null)
+                : cachedGeneral;
+              if (!freshPayload
+                  || deliveredMatches(listener, name, current, freshPayload)) {
+                skipDelivery = true;
+                break;
+              }
+              payload = freshPayload;
+              lastSeenGeneration = payloadGeneration(name);
+              payloadGenerationAtCapture = lastSeenGeneration;
+              if (attempt === 7) skipDelivery = true;
+            }
+            if (skipDelivery) return;
+            current.call(listener, deliveryCopy);
           } catch (err) {
             // Mark the attempt per-fn (like accessor replay) as well as
             // fn-agnostically (per method name + payload): a throwing
@@ -2174,9 +2317,34 @@
           // Record the attempt before invoking (see `deliverProperties`):
           // a reentrant reassignment of this method during the callback
           // must not duplicate-apply via the inner replay.
-          recordDelivery(listener, name, effectiveFn, payload);
-          recordWatcherReplay(listener, name, payload);
-          targetFn.call(listener, copyPayloadForDelivery(payload));
+          // Generation recheck AFTER record/copy (round-44): those
+          // steps can run payload getters that dispatch a newer
+          // generation. Recheck before invoking in a bounded loop —
+          // recapture/record/copy the fresh payload if the generation
+          // moved during record/copy, and skip this replay entirely
+          // when the fresh payload already reached this fn.
+          let deliveryCopy;
+          let skipDelivery = false;
+          for (let attempt = 0; attempt < 8; attempt++) {
+            const generationAtRecord = payloadGeneration(name);
+            recordDelivery(listener, name, effectiveFn, payload);
+            recordWatcherReplay(listener, name, payload);
+            deliveryCopy = copyPayloadForDelivery(payload);
+            if (payloadGeneration(name) === generationAtRecord) break;
+            const freshPayload = name === 'setPaused'
+              ? (hostPaused ? true : null)
+              : name === 'applyUserProperties' ? cachedProps : cachedGeneral;
+            if (!freshPayload
+                || deliveredMatches(listener, name, effectiveFn, freshPayload)) {
+              skipDelivery = true;
+              break;
+            }
+            payload = freshPayload;
+            payloadGenerationAtCapture = payloadGeneration(name);
+            if (attempt === 7) skipDelivery = true;
+          }
+          if (skipDelivery) return;
+          targetFn.call(listener, deliveryCopy);
         } catch (err) {
           // Record the attempt per-fn as well as fn-agnostically: a stable
           // throwing fn resolved by the watcher on its next tick must not be
@@ -2643,9 +2811,20 @@
         hasDirectorySource = true;
       } catch (err) { /* baseline tracking is best-effort */ }
       const list = byProp.get(propertyName);
-      if (list && list.length > 0) {
-        const items = [];
-        for (let i = 0; i < list.length; i++) items.push(list[i]);
+      // Sparse holes (round-44): a hole reads back as `undefined`, and
+      // pushing it put `undefined` into the pick bag — the callback
+      // could then be answered `undefined` instead of a file or ''.
+      // Skip holes (and explicit `undefined` elements) entirely; a
+      // list of only holes therefore answers '' below, like a miss.
+      const items = [];
+      if (list) {
+        for (let i = 0; i < list.length; i++) {
+          if (!(i in list)) continue;
+          const item = list[i];
+          if (item !== undefined) items.push(item);
+        }
+      }
+      if (items.length > 0) {
         answer(pickFromBag(propertyName, items));
       } else {
         safeConsoleWarn('[TruongPaper WebBridge] No files known for property:', propertyName);

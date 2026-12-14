@@ -831,6 +831,80 @@ describe('services/updates', () => {
     expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'restart_app_after_update')).toHaveLength(1);
   });
 
+  it('round-44 #95: restore-failure LATCH retry leg — a second installUpdate is blocked BEFORE any download/install/shutdown (wedged process never retries against the missing bundle)', async () => {
+    const m = await freshModule();
+    const update = fakeUpdate();
+    checkMock.mockResolvedValue(update);
+    await m.checkForUpdate();
+    invokeMock.mockResolvedValue(undefined);
+    update.install.mockRejectedValueOnce(new Error('failed to install the update and to restore the previous app, which was left at /tmp/latch44'));
+    await expect(m.installUpdate(() => {})).rejects.toThrow('restore the previous app');
+    expect(update.install).toHaveBeenCalledTimes(1);
+    expect(update.download).toHaveBeenCalledTimes(1);
+    // Retry: the latch (set BEFORE the dialog/restart in the first
+    // failure) blocks at installSnapshot entry — exact blocked text,
+    // and NOTHING re-runs: no download, no install, no shutdown or
+    // restart invoke, no dialog.
+    update.install.mockClear();
+    update.download.mockClear();
+    invokeMock.mockClear();
+    messageMock.mockClear();
+    await expect(m.installUpdate(() => {})).rejects.toThrow(
+      'Update install is blocked after a failed restore: quit TruongPaper and move the kept app back to its original location, then relaunch it and try again.',
+    );
+    expect(update.download).not.toHaveBeenCalled();
+    expect(update.install).not.toHaveBeenCalled();
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(messageMock).not.toHaveBeenCalled();
+    // A third attempt is blocked the same way (the latch never clears).
+    await expect(m.installUpdate(() => {})).rejects.toThrow(/blocked after a failed restore/);
+    expect(update.install).not.toHaveBeenCalled();
+  });
+
+  it('round-44 #95: method-pair usability — check results missing/non-function/throwing download or install resolve as NO update (null + listener null, dropped result closed, install refuses)', async () => {
+    // hasUsableUpdateMethods guards BOTH callables (the install path
+    // drives download THEN install): each broken shape below must be
+    // treated as no-update — never offered as pending, and a distinct
+    // dropped result is released via close().
+    const base = () => ({
+      version: '1.1.0', currentVersion: '1.0.0', date: '2025-01-02T00:00:00Z', body: 'notes44',
+      download: vi.fn(async () => {}), install: vi.fn(async () => {}), close: vi.fn(async () => {}),
+    });
+    const throwingGetter = (key: string) => {
+      const u = base() as Record<string, unknown>;
+      Object.defineProperty(u, key, { configurable: true, get: () => { throw new Error(`${key} getter exploded44`); } });
+      return u;
+    };
+    const legs: Array<{ label: string; make: () => Record<string, unknown> }> = [
+      { label: 'missing download', make: () => { const u = base() as Record<string, unknown>; delete u.download; return u; } },
+      { label: 'missing install', make: () => { const u = base() as Record<string, unknown>; delete u.install; return u; } },
+      { label: 'non-function download', make: () => ({ ...base(), download: 'not-a-function' }) },
+      { label: 'non-function install', make: () => ({ ...base(), install: 42 }) },
+      { label: 'throwing download getter', make: () => throwingGetter('download') },
+      { label: 'throwing install getter', make: () => throwingGetter('install') },
+    ];
+    for (const { label, make } of legs) {
+      const m = await freshModule();
+      const bad = make();
+      checkMock.mockResolvedValue(bad);
+      const seen: unknown[] = [];
+      m.onUpdateChange((u) => seen.push(u));
+      await expect(m.checkForUpdate(), label).resolves.toBeNull();
+      expect(seen, label).toEqual([null]);
+      expect(m.availableUpdate(), label).toBeNull();
+      await expect(m.installUpdate(() => {}), label).rejects.toThrow('No update available');
+      // The distinct dropped result is released (close called once).
+      expect(bad.close, label).toHaveBeenCalledTimes(1);
+    }
+    // Control: the intact pair is offered normally.
+    const m = await freshModule();
+    const good = base();
+    checkMock.mockResolvedValue(good);
+    await expect(m.checkForUpdate()).resolves.toMatchObject({ version: '1.1.0' });
+    expect(m.availableUpdate()).toMatchObject({ version: '1.1.0' });
+    expect(good.close).not.toHaveBeenCalled();
+  });
+
   it('a failing recheck after a successful check retains the pending update (not cleared, not notified-null)', async () => {
     vi.useFakeTimers();
     const m = await freshModule();

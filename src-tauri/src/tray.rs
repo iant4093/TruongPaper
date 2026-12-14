@@ -139,22 +139,23 @@ fn macos_cg_rect_to_top_left(rect: IRect, primary_height: f64) -> IRect {
 }
 
 /// Converts a macOS CG-space *work-area* rect to top-left space, accounting
-/// for the wry top inset: tauri-runtime-wry reports the work area's CG
-/// `position.y` as the monitor's CG y plus the top inset (the screen-frame
-/// top minus the visible-frame top — the menu-bar height), not as the true
-/// visible frame's CG bottom. A plain flip by the primary height would
-/// therefore place the work top at the monitor's top-left top minus the
-/// bottom inset instead of below the menu bar, so the inset
-/// (`work.y - monitor_cg.y`, both as reported) is added back after the
-/// flip. Pure; unit tested.
+/// for the wry insets: tauri-runtime-wry reports the work area's CG
+/// `position.y` as the monitor's CG y plus the *top* inset (the screen-
+/// frame top minus the visible-frame top — the menu-bar height), not as
+/// the true visible frame's CG bottom, and the reported height excludes
+/// *both* insets (`monitor_h - top_inset - bottom_inset`). In top-left
+/// space the work top is therefore exactly the monitor's top-left top
+/// plus the top inset — equivalently its bottom lands at the monitor's
+/// top-left bottom minus the bottom inset. (Adding the top inset to a
+/// plain flip of the reported y instead overshoots by the bottom inset
+/// whenever a bottom Dock is present: the plain flip already lands the
+/// top at monitor_top + bottom_inset, because the reported height
+/// excludes the bottom inset the reported y never accounted for.)
+/// Pure; unit tested.
 fn macos_cg_work_rect_to_top_left(work: IRect, monitor_cg: IRect, primary_height: f64) -> IRect {
     let top_inset = work.y - monitor_cg.y;
-    IRect::new(
-        work.x,
-        macos_flip_tray_y(work.y, work.h, primary_height) + top_inset,
-        work.w,
-        work.h,
-    )
+    let monitor_top = macos_flip_tray_y(monitor_cg.y, monitor_cg.h, primary_height);
+    IRect::new(work.x, monitor_top + top_inset, work.w, work.h)
 }
 
 /// The tray rect as raw numbers (physical or logical, whichever the platform reported).
@@ -1256,6 +1257,32 @@ mod placement_tests {
         let work = macos_cg_work_rect_to_top_left(work_cg, monitor_cg, 1440.0);
         assert_eq!(monitor, IRect::new(0.0, 0.0, 2560.0, 1440.0));
         assert_eq!(work, IRect::new(0.0, 48.0, 2560.0, 1392.0));
+        let icon = IRect::new(2300.0, 0.0, 24.0, 24.0);
+        assert_eq!(place_popover(icon, SIZE, monitor, work, 6.0).1, 48 + 6);
+    }
+
+    #[test]
+    fn macos_work_area_with_bottom_inset_lands_bottom_above_the_dock() {
+        // 2560x1440 primary CG monitor, 48 menu bar (top inset) and a 48
+        // bottom Dock (bottom inset): wry reports the work area at CG
+        // y = monitor y + top inset with height 1440 - 48 - 48. Converted,
+        // the top must sit below the menu bar (48) AND the bottom must
+        // stop above the Dock (1440 - 48 = 1392) — adding the top inset
+        // to a plain flip of the reported y overshot both by the bottom
+        // inset (top 96, bottom flush with the monitor bottom).
+        let monitor_cg = IRect::new(0.0, 0.0, 2560.0, 1440.0);
+        let work_cg = IRect::new(0.0, 48.0, 2560.0, 1440.0 - 48.0 - 48.0);
+        let monitor = macos_cg_rect_to_top_left(monitor_cg, 1440.0);
+        let work = macos_cg_work_rect_to_top_left(work_cg, monitor_cg, 1440.0);
+        assert_eq!(monitor, IRect::new(0.0, 0.0, 2560.0, 1440.0));
+        assert_eq!(work, IRect::new(0.0, 48.0, 2560.0, 1344.0));
+        assert_eq!(
+            work.bottom(),
+            monitor.bottom() - 48.0,
+            "converted bottom is the monitor bottom minus the bottom inset"
+        );
+        // A menu-bar icon still opens below the menu bar, not below the
+        // (overshot) work top the old flip produced.
         let icon = IRect::new(2300.0, 0.0, 24.0, 24.0);
         assert_eq!(place_popover(icon, SIZE, monitor, work, 6.0).1, 48 + 6);
     }

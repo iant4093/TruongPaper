@@ -1662,6 +1662,25 @@ where
     // A struct section that merely ignores the unknown wrapper keys
     // (no `value` in its serialization) falls through to the unwrapped
     // parse, preserving the binding unwrap for scalar/section fields.
+    //
+    // Exception (sole-value masking): when EVERY raw key is a binding
+    // meta key (`user`/`script`/`value`/`scriptproperties`) and the
+    // unwrapped inner value is an object that itself parses as `T`,
+    // the value is a binding/sole wrapper around a `T` — the
+    // serialized-original `value` check below would mask the unwrap
+    // (a Map `T` trivially re-serializes its `value` entry) and keep
+    // the meta wrapper as data. Prefer the unwrapped parse there. A
+    // sole-`"value"` data map with a non-object inner value (the
+    // shader-constant case) never reaches this: its unwrapped form
+    // is not an object.
+    let all_meta_keys = matches!(&v, serde_json::Value::Object(obj)
+        if obj.contains_key("value")
+            && obj.keys().all(|k| matches!(k.as_str(), "user" | "script" | "value" | "scriptproperties")));
+    if all_meta_keys && unwrapped.is_object() {
+        if let Ok(converted) = serde_json::from_value::<T>(unwrapped.clone()) {
+            return Ok(converted);
+        }
+    }
     if let Ok(orig) = serde_json::from_value::<T>(v.clone()) {
         if let Ok(j) = serde_json::to_value(&orig) {
             if matches!(j, serde_json::Value::Object(ref obj) if obj.contains_key("value")) {
@@ -1741,24 +1760,40 @@ where
 {
     let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
     Ok(match v {
-        serde_json::Value::Array(arr) => arr
-            .iter()
-            .map(|e| {
-                // Sole-element array entries unwrap like the renderer's raw
-                // parser (binding-shaped cameras/objects), instead of
-                // deserializing to a default placeholder.
-                let mut e = unwrap_authored_value(e.clone());
-                loop {
-                    match &e {
-                        serde_json::Value::Array(inner) if inner.len() == 1 => {
-                            e = unwrap_authored_value(inner[0].clone());
-                        }
-                        _ => break,
+        serde_json::Value::Array(arr) => {
+            // Field-level sole nested array flatten (`[[…]]` → inner
+            // list, repeatedly, like `tolerant_list`): without it the
+            // inner array became one placeholder entry and every real
+            // effect was lost.
+            let mut arr = arr;
+            loop {
+                if arr.len() == 1 {
+                    let inner = unwrap_authored_value(arr[0].clone());
+                    if let serde_json::Value::Array(inner_arr) = inner {
+                        arr = inner_arr;
+                        continue;
                     }
                 }
-                serde_json::from_value(e).unwrap_or_default()
-            })
-            .collect(),
+                break;
+            }
+            arr.iter()
+                .map(|e| {
+                    // Sole-element array entries unwrap like the renderer's raw
+                    // parser (binding-shaped cameras/objects), instead of
+                    // deserializing to a default placeholder.
+                    let mut e = unwrap_authored_value(e.clone());
+                    loop {
+                        match &e {
+                            serde_json::Value::Array(inner) if inner.len() == 1 => {
+                                e = unwrap_authored_value(inner[0].clone());
+                            }
+                            _ => break,
+                        }
+                    }
+                    serde_json::from_value(e).unwrap_or_default()
+                })
+                .collect()
+        }
         _ => Vec::new(),
     })
 }
@@ -1821,24 +1856,50 @@ where
 {
     let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
     Ok(match v {
-        serde_json::Value::Array(arr) => arr
-            .iter()
-            .filter_map(|e| {
-                let e = unwrap_authored_value(e.clone());
-                // Judge the RAW index first: the struct's tolerant field would
-                // default an out-of-range index (e.g. 1e30) to 0, which reads as
-                // a valid first slot. A present-but-unusable or ≥ 8 index skips
-                // the whole bind entry; a missing index keeps the tolerant 0.
-                if let Some(raw_index) = e.get("index") {
-                    match tolerant_int_value::<usize>(raw_index) {
-                        Some(i) if i < 8 => {}
-                        _ => return None,
+        serde_json::Value::Array(arr) => {
+            // Field-level sole nested array flatten (`[[…]]` → inner
+            // list, repeatedly, like `tolerant_list`/`effects_or_empty`).
+            let mut arr = arr;
+            loop {
+                if arr.len() == 1 {
+                    let inner = unwrap_authored_value(arr[0].clone());
+                    if let serde_json::Value::Array(inner_arr) = inner {
+                        arr = inner_arr;
+                        continue;
                     }
                 }
-                serde_json::from_value::<EffectBindSlot>(e).ok()
-            })
-            .filter(|b| b.index < 8)
-            .collect(),
+                break;
+            }
+            arr.iter()
+                .filter_map(|e| {
+                    // Entry unwrap: sole-`value` layers and sole-element
+                    // arrays repeatedly (like `tolerant_list` entries), so
+                    // a wrapped bind entry's raw `index` is judged on the
+                    // real entry object.
+                    let mut e = unwrap_authored_value(e.clone());
+                    loop {
+                        match &e {
+                            serde_json::Value::Array(inner) if inner.len() == 1 => {
+                                e = unwrap_authored_value(inner[0].clone());
+                            }
+                            _ => break,
+                        }
+                    }
+                    // Judge the RAW index first: the struct's tolerant field would
+                    // default an out-of-range index (e.g. 1e30) to 0, which reads as
+                    // a valid first slot. A present-but-unusable or ≥ 8 index skips
+                    // the whole bind entry; a missing index keeps the tolerant 0.
+                    if let Some(raw_index) = e.get("index") {
+                        match tolerant_int_value::<usize>(raw_index) {
+                            Some(i) if i < 8 => {}
+                            _ => return None,
+                        }
+                    }
+                    serde_json::from_value::<EffectBindSlot>(e).ok()
+                })
+                .filter(|b| b.index < 8)
+                .collect()
+        }
         _ => Vec::new(),
     })
 }
@@ -1999,13 +2060,18 @@ fn combos_map<'de, D>(deserializer: D) -> Result<HashMap<String, i32>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    // The whole combos map is NOT unwrapped (a sole-`"value"` combo is
-    // data, not a binding wrapper — unwrapping collapsed it away);
-    // only the scalar entry values unwrap below.
+    // The whole combos map is NOT unwrapped first (a sole-`"value"`
+    // combo is data, not a binding wrapper — unwrapping collapsed it
+    // away); only the scalar entry values unwrap below. But when the
+    // raw map parses EMPTY, fall back to the unwrapped map: a wrapped
+    // combos map (`{"value": {...}}` / binding-shaped) parses to
+    // nothing as a raw map (its `value`/`user` entries are not ints)
+    // while its unwrapped inner object is the real combos map. A
+    // sole-`"value"` data combo with an integer value parses
+    // non-empty above and never reaches the fallback.
     let v = serde_json::Value::deserialize(deserializer)?;
-    Ok(match v {
-        serde_json::Value::Object(obj) => obj
-            .into_iter()
+    let parse_obj = |obj: serde_json::Map<String, serde_json::Value>| -> HashMap<String, i32> {
+        obj.into_iter()
             .filter_map(|(k, val)| {
                 // Authored binding/wrapper objects contribute their
                 // innermost `value` (like `unbound`).
@@ -2019,9 +2085,19 @@ where
                 };
                 n.map(|n| (k, n))
             })
-            .collect(),
+            .collect()
+    };
+    let mut parsed = match &v {
+        serde_json::Value::Object(obj) => parse_obj(obj.clone()),
         _ => HashMap::new(),
-    })
+    };
+    if parsed.is_empty() {
+        let unwrapped = unwrap_authored_value(v);
+        if let serde_json::Value::Object(obj) = unwrapped {
+            parsed = parse_obj(obj);
+        }
+    }
+    Ok(parsed)
 }
 
 /// Sound path list: null/wrong-typed → `None`; a non-string entry is skipped
@@ -2052,6 +2128,21 @@ where
 {
     let v = serde_json::Value::deserialize(deserializer)?;
     Ok(if v.is_null() { None } else { Some(v) })
+}
+
+/// Typed `playbackmode` derived from the raw authored form captured
+/// by `de_playbackmode_raw`: exactly `unbound`'s resolution for a
+/// `String` target (binding/wrapper layers unwrap to the authored
+/// default string; null and non-strings become `None`).
+fn playbackmode_typed_from_raw(raw: &Option<serde_json::Value>) -> Option<String> {
+    let v = unwrap_authored_value(raw.clone()?);
+    if v.is_null() {
+        return None;
+    }
+    serde_json::from_value::<String>(v.clone())
+        .ok()
+        .or_else(|| int_float_fallback::<String>(&v))
+        .or_else(|| string_scalar_fallback::<String>(&v))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2170,7 +2261,7 @@ impl Default for SceneGeneral {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SceneObject {
     #[serde(default, deserialize_with = "de_unbound_i32")]
     pub id: Option<i32>,
@@ -2226,7 +2317,12 @@ pub struct SceneObject {
     /// bound forms are preserved verbatim for live resolution by
     /// planning; not re-serialized (the typed field above carries the
     /// authored default).
-    #[serde(default, deserialize_with = "de_playbackmode_raw", skip_serializing)]
+    #[serde(
+        default,
+        alias = "playbackmode",
+        deserialize_with = "de_playbackmode_raw",
+        skip_serializing
+    )]
     pub playbackmode_raw: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "bound_option")]
     pub volume: Option<UserBoundValue<f32>>,
@@ -2307,6 +2403,141 @@ impl Default for SceneObject {
             effects: Vec::new(),
             instanceoverride: None,
         }
+    }
+}
+
+/// Deserialization helper for [`SceneObject`]: identical field set
+/// and tolerant per-field deserializers, except the single authored
+/// `playbackmode` key feeds `playbackmode_raw` (alias) and the typed
+/// `playbackmode` is derived from that raw form in the conversion
+/// below. A derived struct cannot do this with two fields on one key
+/// (serde assigns the key to the first matching field only), which is
+/// why `SceneObject`'s `Deserialize` is implemented manually through
+/// this helper.
+#[derive(Deserialize)]
+struct SceneObjectHelper {
+    #[serde(default, deserialize_with = "de_unbound_i32")]
+    id: Option<i32>,
+    #[serde(default, deserialize_with = "de_unbound_i32")]
+    parent: Option<i32>,
+    #[serde(default, deserialize_with = "de_empty_string")]
+    name: String,
+    #[serde(default = "default_visible", deserialize_with = "de_bound_visible")]
+    visible: UserBoundValue<bool>,
+    #[serde(default = "default_origin", deserialize_with = "de_bound_zero_vec")]
+    origin: UserBoundValue<String>,
+    #[serde(default = "default_scale", deserialize_with = "de_bound_one_vec")]
+    scale: UserBoundValue<String>,
+    #[serde(default = "default_angles", deserialize_with = "de_bound_zero_vec")]
+    angles: UserBoundValue<String>,
+    #[serde(default, deserialize_with = "bound_option")]
+    size: Option<UserBoundValue<String>>,
+    #[serde(default, deserialize_with = "unbound")]
+    alignment: Option<String>,
+    #[serde(default, deserialize_with = "unbound")]
+    copybackground: Option<bool>,
+    #[serde(default = "default_alpha", deserialize_with = "de_bound_alpha")]
+    alpha: UserBoundValue<f32>,
+    #[serde(default = "default_brightness", deserialize_with = "de_bound_alpha")]
+    brightness: UserBoundValue<f32>,
+    #[serde(default = "default_color", deserialize_with = "de_bound_one_vec")]
+    color: UserBoundValue<String>,
+    #[serde(
+        default,
+        rename = "colorBlendMode",
+        deserialize_with = "de_unbound_i32"
+    )]
+    color_blend_mode: Option<i32>,
+    #[serde(default, rename = "parallaxDepth", deserialize_with = "unbound")]
+    parallax_depth: Option<String>,
+    #[serde(default, deserialize_with = "unbound")]
+    image: Option<String>,
+    #[serde(default, deserialize_with = "unbound")]
+    model: Option<String>,
+    #[serde(default, deserialize_with = "unbound")]
+    particle: Option<String>,
+    #[serde(default, deserialize_with = "de_sound_list")]
+    sound: Option<Vec<String>>,
+    #[serde(
+        default,
+        alias = "playbackmode",
+        deserialize_with = "de_playbackmode_raw"
+    )]
+    playbackmode_raw: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "bound_option")]
+    volume: Option<UserBoundValue<f32>>,
+    #[serde(default, deserialize_with = "unbound")]
+    mintime: Option<f32>,
+    #[serde(default, deserialize_with = "unbound")]
+    maxtime: Option<f32>,
+    #[serde(default, deserialize_with = "bound_option")]
+    text: Option<UserBoundValue<String>>,
+    #[serde(default, deserialize_with = "bound_option")]
+    pointsize: Option<UserBoundValue<f32>>,
+    #[serde(default, deserialize_with = "unbound")]
+    font: Option<String>,
+    #[serde(default, deserialize_with = "unbound")]
+    horizontalalign: Option<String>,
+    #[serde(default, deserialize_with = "unbound")]
+    verticalalign: Option<String>,
+    #[serde(default, deserialize_with = "unbound")]
+    anchor: Option<String>,
+    #[serde(default, deserialize_with = "bound_option")]
+    padding: Option<UserBoundValue<FlexibleVecString>>,
+    #[serde(
+        default,
+        rename = "animationlayers",
+        deserialize_with = "tolerant_list"
+    )]
+    animation_layers: Vec<ScenePuppetAnimation>,
+    #[serde(default, deserialize_with = "effects_or_empty")]
+    effects: Vec<SceneEffectRef>,
+    #[serde(default, deserialize_with = "opt_value_map")]
+    instanceoverride: Option<HashMap<String, serde_json::Value>>,
+}
+
+impl<'de> Deserialize<'de> for SceneObject {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let helper = SceneObjectHelper::deserialize(deserializer)?;
+        Ok(Self {
+            id: helper.id,
+            parent: helper.parent,
+            name: helper.name,
+            visible: helper.visible,
+            origin: helper.origin,
+            scale: helper.scale,
+            angles: helper.angles,
+            size: helper.size,
+            alignment: helper.alignment,
+            copybackground: helper.copybackground,
+            alpha: helper.alpha,
+            brightness: helper.brightness,
+            color: helper.color,
+            color_blend_mode: helper.color_blend_mode,
+            parallax_depth: helper.parallax_depth,
+            image: helper.image,
+            model: helper.model,
+            particle: helper.particle,
+            sound: helper.sound,
+            playbackmode: playbackmode_typed_from_raw(&helper.playbackmode_raw),
+            playbackmode_raw: helper.playbackmode_raw,
+            volume: helper.volume,
+            mintime: helper.mintime,
+            maxtime: helper.maxtime,
+            text: helper.text,
+            pointsize: helper.pointsize,
+            font: helper.font,
+            horizontalalign: helper.horizontalalign,
+            verticalalign: helper.verticalalign,
+            anchor: helper.anchor,
+            padding: helper.padding,
+            animation_layers: helper.animation_layers,
+            effects: helper.effects,
+            instanceoverride: helper.instanceoverride,
+        })
     }
 }
 

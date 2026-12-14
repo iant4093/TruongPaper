@@ -71,7 +71,11 @@ pub struct SceneDescriptor {
 /// plus each root's own link metadata, so root-level changes still bump it coarsely
 /// instead of the walk hanging or growing memory without bound. *File* symlinks
 /// still contribute their resolved target's size/mtime (one stat per link, no walk
-/// amplification), wherever they point.
+/// amplification), wherever they point. A symlink whose target is inside
+/// the roots (or already visited) additionally contributes its own
+/// link-path -> target entry, so retargeting/renaming the link itself is
+/// revision-visible even when the walk reaches the target through another
+/// route first.
 pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> {
     use std::hash::{Hash, Hasher};
     const REVISION_MAX_DEPTH: u32 = 32;
@@ -189,6 +193,32 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
                                 link_metadata.modified().ok()
                             );
                             continue;
+                        }
+                        // An in-tree (or already-visited) symlink also
+                        // contributes its OWN path + target: without it a
+                        // directory link whose target was already visited
+                        // contributed nothing at all (the visited skip
+                        // below), and a file link contributed only the
+                        // resolved target tuple — retargeting either link
+                        // to another in-tree target with the same
+                        // size/mtime (or renaming it) then left the
+                        // revision unchanged even though the tree the
+                        // scene loads through changed. Hashing link ->
+                        // target alongside the resolved entry makes both
+                        // retargets revision-visible whichever route the
+                        // walk reaches the target through first.
+                        if within_roots(&canon)
+                            || (metadata.is_dir() && visited_dirs.contains(&canon))
+                        {
+                            push_revision_entry!(
+                                PathBuf::from(format!(
+                                    "<revision-symlink>:{}->{}",
+                                    path.display(),
+                                    canon.display()
+                                )),
+                                link_metadata.len(),
+                                link_metadata.modified().ok()
+                            );
                         }
                         (canon, metadata)
                     }
@@ -1135,23 +1165,34 @@ impl WallpaperHost {
                                 user_paused: global_paused,
                                 ..MonitorRuntime::default()
                             });
-                    rt.source = written.source.clone();
-                    rt.wallpaper_id = written.wallpaper_id.clone();
-                    // The landed-runtime stamp never moves here: this carry
-                    // installs fields only — the new source keeps its own
-                    // generation/active, whose stamp is its own. (The
-                    // previous generation/active-equality guard still copied
-                    // the old source's stamp whenever both entries happened
-                    // to compare equal on generation+active — e.g. a
-                    // never-installed pair at generation 0, or value-equal
-                    // runtimes landed by different installs — pairing the
-                    // new source's runtime with a third id that is neither
-                    // its active runtime nor its `wallpaper_id`, failing
-                    // stamp verification until its next install. Equality
-                    // of the runtime *values* does not make the snapshot's
-                    // stamp this entry's landed pairing; only an install
-                    // that replaces generation/active may restamp.)
-                    rt.uniforms = written.uniforms;
+                    // A transition-only entry (`paired_uniforms: None`)
+                    // carries ONLY its transition forward: its snapshot's
+                    // source/wallpaper/uniforms describe the *old* span
+                    // source, not the target's apply (see
+                    // `materialize_written_inner`'s guard), so installing
+                    // the full snapshot here would overwrite the new
+                    // source's own direct fields with the old source's.
+                    if paired_uniforms.is_some() {
+                        rt.source = written.source.clone();
+                        rt.wallpaper_id = written.wallpaper_id.clone();
+                        // The landed-runtime stamp never moves here: this
+                        // carry installs fields only — the new source keeps
+                        // its own generation/active, whose stamp is its
+                        // own. (The previous generation/active-equality
+                        // guard still copied the old source's stamp
+                        // whenever both entries happened to compare equal
+                        // on generation+active — e.g. a never-installed
+                        // pair at generation 0, or value-equal runtimes
+                        // landed by different installs — pairing the new
+                        // source's runtime with a third id that is neither
+                        // its active runtime nor its `wallpaper_id`,
+                        // failing stamp verification until its next
+                        // install. Equality of the runtime *values* does
+                        // not make the snapshot's stamp this entry's
+                        // landed pairing; only an install that replaces
+                        // generation/active may restamp.)
+                        rt.uniforms = written.uniforms;
+                    }
                     rt.transition_secs = written.transition_secs;
                 }
                 let new_written = SpanSourceSnapshot::of(&monitors[new_source]);
@@ -4471,6 +4512,41 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn scene_revision_hashes_in_tree_symlink_own_path_and_target() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "truongpaper-revision-intree-link-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let real1 = root.join("real1");
+        let real2 = root.join("real2");
+        std::fs::create_dir_all(&real1).unwrap();
+        std::fs::create_dir_all(&real2).unwrap();
+        // Identical contents: both targets are hashed directly either way,
+        // so only the link's own path -> target entry can move the revision
+        // when the alias is retargeted (the already-visited target route
+        // contributed nothing for the link before that entry existed).
+        std::fs::write(real1.join("file.txt"), b"same").unwrap();
+        std::fs::write(real2.join("file.txt"), b"same").unwrap();
+        symlink(&real1, root.join("alias")).unwrap();
+        let revision = || scene_content_revision(std::slice::from_ref(&root)).unwrap();
+        let initial = revision();
+        assert_eq!(initial, revision(), "stable while the link is unchanged");
+        std::fs::remove_file(root.join("alias")).unwrap();
+        symlink(&real2, root.join("alias")).unwrap();
+        assert_ne!(
+            initial,
+            revision(),
+            "retargeting an in-tree dir link changes the revision even though \
+             the new target's contents were already hashed directly"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn scene_revision_depth_bound_terminates() {
         let base =
@@ -5212,6 +5288,44 @@ mod tests {
         assert_eq!(a.wallpaper_id.as_deref(), Some("orig"));
         assert_eq!(a.uniforms.zoom, 1.25);
         assert_eq!(a.transition_secs, None, "the span source is restored");
+    }
+
+    #[test]
+    fn span_move_carry_forward_transition_only_carries_only_the_transition() {
+        let host = host_with_transition_only_entry_and_direct_b();
+        // The new span source C carries its own direct fields, installed
+        // under the lock (a routed `set_source` here would land on A).
+        {
+            let mut monitors = host.monitors.lock();
+            let rt = monitors
+                .entry("C".to_string())
+                .or_insert_with(MonitorRuntime::default);
+            rt.source = WallpaperSource::Workshop {
+                wallpaper_id: "c-orig".into(),
+            };
+            rt.wallpaper_id = Some("c-orig".into());
+            rt.uniforms = CompositorUniforms {
+                zoom: 7.0,
+                ..Default::default()
+            };
+        }
+        // The span source moves A -> C: B's still-pending transition-only
+        // entry carries forward onto C.
+        host.set_span_source(Some("C".into()));
+        let c = host.monitor("C").unwrap();
+        assert_eq!(
+            c.source,
+            WallpaperSource::Workshop {
+                wallpaper_id: "c-orig".into()
+            },
+            "a transition-only carry must not overwrite the new source's \
+             own source with the old source's snapshot"
+        );
+        assert_eq!(c.wallpaper_id.as_deref(), Some("c-orig"));
+        assert_eq!(c.uniforms.zoom, 7.0, "the new source's uniforms survive");
+        // The entry's actual payload — the routed transition — does carry.
+        assert_eq!(c.transition_secs, Some(2.5));
+        assert_b_kept_direct_fields(&host);
     }
 
     #[test]

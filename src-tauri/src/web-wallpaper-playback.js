@@ -377,33 +377,44 @@
   const sourceResetProcessedRecords = new WeakSet();
   function processSourceResetRecords(records, detectionGens) {
     if (typeof HTMLSourceElement === 'undefined') return;
-    for (const record of records ?? []) {
-      const trackable = record && (typeof record === 'object' || typeof record === 'function');
-      if (trackable && sourceResetProcessedRecords.has(record)) continue;
-      if (record.target instanceof HTMLMediaElement) {
-        // Added-node legs may take the pure-append stale budget
-        // (round-32, item 2); removal legs never do — a removal
-        // discards the intent keyed at detection, as before.
-        for (const node of record.addedNodes ?? []) {
-          if (node instanceof HTMLSourceElement) {
-            scheduleAsyncResetClear(record.target, true, detectionGens?.get(record.target), true, node);
-            // Map-form resets on this (possibly newly inserted) source
-            // child must clear its parent media too (see wrapSourceAttrMap).
-            wrapSourceAttrMap(node, record.target);
+    try {
+      for (const record of records ?? []) {
+        // Per-record guard (round-44): a throwing record (hostile
+        // `target`/`addedNodes`/`removedNodes` getter, a leg that
+        // throws midway) skips only THIS record instead of aborting
+        // the whole batch — the caller's batch-wide catch would
+        // otherwise lose every later record's `<source>`-reset legs.
+        // The record stays unmarked (marking is after the legs, inside
+        // the try), so a drain retry reprocesses it, as before.
+        try {
+          const trackable = record && (typeof record === 'object' || typeof record === 'function');
+          if (trackable && sourceResetProcessedRecords.has(record)) continue;
+          if (record.target instanceof HTMLMediaElement) {
+            // Added-node legs may take the pure-append stale budget
+            // (round-32, item 2); removal legs never do — a removal
+            // discards the intent keyed at detection, as before.
+            for (const node of record.addedNodes ?? []) {
+              if (node instanceof HTMLSourceElement) {
+                scheduleAsyncResetClear(record.target, true, detectionGens?.get(record.target), true, node);
+                // Map-form resets on this (possibly newly inserted) source
+                // child must clear its parent media too (see wrapSourceAttrMap).
+                wrapSourceAttrMap(node, record.target);
+              }
+            }
+            for (const node of record.removedNodes ?? []) {
+              if (node instanceof HTMLSourceElement) {
+                scheduleAsyncResetClear(record.target, true, detectionGens?.get(record.target), false);
+                wrapSourceAttrMap(node, record.target);
+              }
+            }
           }
-        }
-        for (const node of record.removedNodes ?? []) {
-          if (node instanceof HTMLSourceElement) {
-            scheduleAsyncResetClear(record.target, true, detectionGens?.get(record.target), false);
-            wrapSourceAttrMap(node, record.target);
-          }
-        }
+          // Mark AFTER the legs complete (round-33, item 7): a leg that
+          // throws midway leaves the record unmarked, so a drain retry
+          // reprocesses it instead of skipping a half-run reset forever.
+          if (trackable) sourceResetProcessedRecords.add(record);
+        } catch { continue; }
       }
-      // Mark AFTER the legs complete (round-33, item 7): a leg that
-      // throws midway leaves the record unmarked, so a drain retry
-      // reprocesses it instead of skipping a half-run reset forever.
-      if (trackable) sourceResetProcessedRecords.add(record);
-    }
+    } catch {}
   }
   function scheduleAsyncResetClear(element, observerDetected, detectionGen, staleBudgetSpare, appendedSourceNode) {
     if (!element) return;
@@ -724,8 +735,15 @@
   let hostSuspending = false;
   function callHostSuspend(context) {
     if (!context || typeof context.suspend !== 'function') return Promise.resolve();
+    // Save/restore the previous token (round-44, mirroring the SMIL
+    // `callHostPauseAnimations` twin): a nested host suspend (a page
+    // `suspend()` implementation that reentrantly suspends another
+    // context through the host path) must not clear the outer call's
+    // token on its way out — the outer suspend's remaining page-visible
+    // leg would then be misclassified as a page suspend.
+    const previous = hostSuspending;
     hostSuspending = true;
-    try { return context.suspend(); } finally { hostSuspending = false; }
+    try { return context.suspend(); } finally { hostSuspending = previous; }
   }
   // Every AudioContext ever constructed (or observed through a node's
   // `context`), WeakRef'd like masterContexts: the pause sweep suspends
@@ -1635,15 +1653,26 @@
           connect.call(master, destination);
           masterNodes.set(context, master);
           masterContexts.add(masterContextRef(context));
-          context.addEventListener('statechange', () => {
-            if (context.state === 'closed') {
-              masterNodes.delete(context);
-              for (const ref of [...masterContexts]) {
-                const target = derefMasterContext(ref);
-                if (!target || target === context) masterContexts.delete(ref);
-              }
-            }
-          });
+          // Guarded registration (round-44): a context without a
+          // callable `addEventListener` (or one that throws on
+          // registration) must not escape `connect` to the page — the
+          // master is already built and registered above, and the
+          // node->master connection below must still run. The
+          // callback body is guarded too (a throwing `state` getter at
+          // event time must not escape into the dispatcher).
+          try {
+            context.addEventListener('statechange', () => {
+              try {
+                if (context.state === 'closed') {
+                  masterNodes.delete(context);
+                  for (const ref of [...masterContexts]) {
+                    const target = derefMasterContext(ref);
+                    if (!target || target === context) masterContexts.delete(ref);
+                  }
+                }
+              } catch {}
+            });
+          } catch {}
         }
         // A context created or resumed while paused must not sound: suspend it now (the
         // pause-time sweep over masterNodes only sees contexts that existed back then).
@@ -3163,12 +3192,17 @@
         // `batchSeen`.
         try { scanForShadowRoots(record.target, batchQueued); } catch {}
         try { syncInsertedSubframes(record.target, batchSeen); } catch {}
-        for (const node of record.addedNodes ?? []) {
-          // Scan first (wires shadow roots in the subtree), then subframe
-          // sync over the flat tree so shadow-tree iframes are found too.
-          scanForShadowRoots(node, batchQueued);
-          syncInsertedSubframes(node, batchSeen);
-        }
+        // Per-record guard (round-44): a throwing `addedNodes` read (or
+        // a scan/sync leg that escapes its own guards) skips only this
+        // record instead of aborting the rest of the callback batch.
+        try {
+          for (const node of record.addedNodes ?? []) {
+            // Scan first (wires shadow roots in the subtree), then subframe
+            // sync over the flat tree so shadow-tree iframes are found too.
+            scanForShadowRoots(node, batchQueued);
+            syncInsertedSubframes(node, batchSeen);
+          }
+        } catch {}
       }
       // SMIL has no `animationstart` event: a newly inserted `<svg>` while
       // paused must be paused here, and one inserted at a host rate != 1

@@ -564,7 +564,7 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   // A finished or cancelled card forgets its "Cancelling…" mark, so a new download starts clean.
   useEffect(() => {
     for (const id of getCancellingDownloadsSnapshot()) {
-      if (downloadsById[id]?.state !== 'downloading') clearDownloadCancelling(id);
+      if ((downloadsById ?? {})[id]?.state !== 'downloading') clearDownloadCancelling(id);
     }
   }, [downloadsById]);
   // A download card unmounting (dismissed, completed and pruned, or
@@ -656,33 +656,41 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   // owns the coming recovery. The captured element is refreshed from
   // THIS card's live element either way.
   const hadFocusInDownloadCardAtActivation = (workshopId: string): boolean => {
-    const activeEl = document.activeElement;
-    const activeCard = activeEl instanceof Element ? activeEl.closest?.('.download-card') : null;
-    const activeCardId = activeCard?.getAttribute('data-workshop-id') ?? activeCard?.getAttribute('data-download-id') ?? null;
-    const insideThisCard = !!activeCard && (activeCardId === workshopId || activeCardId === null);
-    const recordedForThisCard = downloadHadFocusRef.current && focusedDownloadIdRef.current === workshopId;
-    const refreshThisCardEl = () => {
-      if (insideThisCard && activeCard) {
-        downloadCardElRef.current.set(workshopId, activeCard);
-        return;
+    // Guarded whole-body: a hostile DOM / throwing closest/getAttribute /
+    // selector escape must read as "no focus proof" (false) instead of
+    // escaping the caller before beginDownloadFlight can register the
+    // flight (stranding cancel/retry/dismiss with no mark and no action).
+    try {
+      const activeEl = document.activeElement;
+      const activeCard = activeEl instanceof Element ? activeEl.closest?.('.download-card') : null;
+      const activeCardId = activeCard?.getAttribute('data-workshop-id') ?? activeCard?.getAttribute('data-download-id') ?? null;
+      const insideThisCard = !!activeCard && (activeCardId === workshopId || activeCardId === null);
+      const recordedForThisCard = downloadHadFocusRef.current && focusedDownloadIdRef.current === workshopId;
+      const refreshThisCardEl = () => {
+        if (insideThisCard && activeCard) {
+          downloadCardElRef.current.set(workshopId, activeCard);
+          return;
+        }
+        const escaped = escapeCssAttributeValue(workshopId);
+        const live = safeQuerySelector(`.download-card[data-workshop-id="${escaped}"], .download-card[data-download-id="${escaped}"]`);
+        if (live) downloadCardElRef.current.set(workshopId, live);
+      };
+      if (insideThisCard || recordedForThisCard) {
+        downloadHadFocusRef.current = true;
+        focusedDownloadIdRef.current = workshopId;
+        refreshThisCardEl();
+        return true;
       }
-      const escaped = escapeCssAttributeValue(workshopId);
-      const live = safeQuerySelector(`.download-card[data-workshop-id="${escaped}"], .download-card[data-download-id="${escaped}"]`);
-      if (live) downloadCardElRef.current.set(workshopId, live);
-    };
-    if (insideThisCard || recordedForThisCard) {
-      downloadHadFocusRef.current = true;
-      focusedDownloadIdRef.current = workshopId;
-      refreshThisCardEl();
-      return true;
+      if (activeCard) {
+        refreshThisCardEl();
+        if (activeCardId && downloadInFlightRef.current.has(activeCardId) && !downloadAwayByIdRef.current.get(activeCardId)) return false;
+        downloadHadFocusRef.current = true;
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
     }
-    if (activeCard) {
-      refreshThisCardEl();
-      if (activeCardId && downloadInFlightRef.current.has(activeCardId) && !downloadAwayByIdRef.current.get(activeCardId)) return false;
-      downloadHadFocusRef.current = true;
-      return true;
-    }
-    return false;
   };
   const cancel = (workshopId: string) => {
     if (isDownloadCancelling(workshopId)) return;
@@ -1033,29 +1041,38 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     // Installed. The newest click supersedes via the store's per-monitor
     // apply seq; only this card's own applying state disables it (below).
     if (!activeMonitorId) return;
-    const seq = ++applySeqRef.current;
-    const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === id);
-    const title = wallpaper?.title ?? 'Wallpaper';
-    applyingSeqByIdRef.current.set(id, seq);
-    setApplyingId(id);
+    // Seq + wallpaper lookup INSIDE the try (Library twin pattern): a
+    // throwing lookup (foreign store shape — null list, throwing getter)
+    // must land in the catch (toast) and the finally (clear this flight's
+    // applying state) instead of escaping before any handler attaches and
+    // stranding the Apply button on its applying state forever.
     void (async () => {
-      if (wallpaper && isApplicationWallpaperType(wallpaper.type) && !await ensureApplicationTrusted(wallpaper)) {
-        if (seq === applySeqRef.current) toast.info(`“${title}” was not run — it needs your trust first.`);
-        return;
-      }
-      if (seq !== applySeqRef.current) return;
-      await applyMonitorSource(activeMonitorId, { kind: 'workshop', wallpaperId: id });
-      if (seq === applySeqRef.current) toast.success(`Now showing ${title}`);
-    })()
-      .catch((err) => { if (seq === applySeqRef.current) toast.error(err, `Could not set ${title}`); })
-      .finally(() => {
+      let seq = 0;
+      let title = 'Wallpaper';
+      try {
+        seq = ++applySeqRef.current;
+        const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === id);
+        title = wallpaper?.title ?? 'Wallpaper';
+        applyingSeqByIdRef.current.set(id, seq);
+        setApplyingId(id);
+        if (wallpaper && isApplicationWallpaperType(wallpaper.type) && !await ensureApplicationTrusted(wallpaper)) {
+          if (seq === applySeqRef.current) toast.info(`“${title}” was not run — it needs your trust first.`);
+          return;
+        }
+        if (seq !== applySeqRef.current) return;
+        await applyMonitorSource(activeMonitorId, { kind: 'workshop', wallpaperId: id });
+        if (seq === applySeqRef.current) toast.success(`Now showing ${title}`);
+      } catch (err) {
+        if (seq === applySeqRef.current) toast.error(err, `Could not set ${title}`);
+      } finally {
         // Clear only the flight that owns this id's applying state: a
         // superseded flight for the same id (A→B→A) must not clear the
         // newer flight's state on its way out.
         if (applyingSeqByIdRef.current.get(id) !== seq) return;
         applyingSeqByIdRef.current.delete(id);
         setApplyingId((current) => (current === id ? null : current));
-      });
+      }
+    })();
   }, [activeMonitorId, applyMonitorSource]);
   const details = useCallback((id: string) => { selectWallpaper(id); onOpenDetails(); }, [selectWallpaper, onOpenDetails]);
   const favorite = useCallback((id: string, next: boolean) => {

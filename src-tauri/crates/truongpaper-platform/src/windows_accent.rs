@@ -15,7 +15,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_BINARY, REG_DWORD,
-    REG_VALUE_TYPE, RRF_RT_ANY,
+    REG_VALUE_TYPE, RRF_NOEXPAND, RRF_RT_ANY,
 };
 
 /// Serializes the whole snapshot/write/rollback sequence: concurrent callers
@@ -92,12 +92,17 @@ fn snapshot_value(key: PCWSTR, name: PCWSTR) -> PrevValue {
     let mut len = buf.len() as u32;
     let mut value_type = REG_VALUE_TYPE(0);
     // SAFETY: `buf`/`len`/`value_type` outlive the call; sizes are passed alongside.
+    // `RRF_NOEXPAND` (round-44): read the RAW stored bytes — without it a
+    // `REG_EXPAND_SZ` value is returned environment-expanded, and rollback
+    // would write the expanded text back under the original expand type,
+    // corrupting the value. The raw type from this query is stored in
+    // `PrevValue::Bytes` and rollback writes that exact type/bytes.
     let status = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             key,
             name,
-            RRF_RT_ANY,
+            RRF_RT_ANY | RRF_NOEXPAND,
             Some(&mut value_type),
             Some(buf.as_mut_ptr().cast()),
             Some(&mut len),

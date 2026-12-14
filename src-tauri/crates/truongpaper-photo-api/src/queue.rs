@@ -790,7 +790,22 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
         )
         .await?
         {
-            DeckFetch::Unsupported => {
+            DeckFetch::Unsupported(partial_entries) => {
+                // Partial-sync the pages fetched before the endpoint
+                // turned out unsupported (merge without deleting the
+                // un-fetched tail or stamping freshness, like the
+                // throttle/offline arms below) before the legacy
+                // fallback, so fetched pages are never discarded.
+                if !partial_entries.is_empty() {
+                    let mut conn = db.lock();
+                    if let Err(sync_err) =
+                        sync_photo_deck_partial(&mut conn, &deck_key, &partial_entries)
+                    {
+                        tracing::warn!(
+                            "could not partial-sync deck pages after an unsupported fetch: {sync_err}"
+                        );
+                    }
+                }
                 return refill_queue_limited(
                     client,
                     limiter,
@@ -1415,7 +1430,13 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
 
 enum DeckFetch {
     Entries(Vec<DeckPhotoEntry>),
-    Unsupported,
+    /// The list endpoint reported unsupported (`EndpointNotFound`)
+    /// mid-fetch, carrying the pages accumulated before it: the
+    /// caller partial-syncs them like the other arms (merge without
+    /// deleting the un-fetched tail or stamping freshness) before
+    /// falling back to the legacy limited refill, instead of
+    /// discarding pages already fetched.
+    Unsupported(Vec<DeckPhotoEntry>),
     /// Limiter trip (or a throttled page) mid-fetch, carrying the pages
     /// accumulated before the trip: the caller merge-syncs them as a
     /// partial deck (no tail deletion, no freshness stamp) so a pool
@@ -1532,7 +1553,9 @@ async fn fetch_deck_entries<T: PhotoTransport>(
                         }
                     }
                 }
-                Err(PhotoApiError::EndpointNotFound) => return Ok(DeckFetch::Unsupported),
+                Err(PhotoApiError::EndpointNotFound) => {
+                    return Ok(DeckFetch::Unsupported(entries));
+                }
                 Err(PhotoApiError::NoPhotos) => {
                     // NoPhotos is only a legitimate finish on the first page (empty pool).
                     // On a later page the sync is incomplete: carry the accumulated

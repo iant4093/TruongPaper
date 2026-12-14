@@ -650,6 +650,12 @@ export const PlaylistsView: React.FC<{
     const out: string[] = [];
     try {
       if (!Array.isArray(monitors)) return out;
+      // Trim-match (rustTrim BOTH sides): a padded stored playlistId
+      // still counts as playing this playlist, like every other
+      // playlist-id comparison in this file.
+      let wantId: string | null = null;
+      try { wantId = typeof playlistId === 'string' ? rustTrim(playlistId) : null; } catch { wantId = null; }
+      if (wantId === null) return out;
       let examined = 0;
       for (const m of monitors) {
         examined += 1;
@@ -659,7 +665,8 @@ export const PlaylistsView: React.FC<{
           const source = (m as { activeSource?: unknown }).activeSource;
           if (!source || typeof source !== 'object') continue;
           const src = source as { kind?: unknown; playlistId?: unknown };
-          if (src.kind !== 'playlist' || src.playlistId !== playlistId) continue;
+          const srcId = typeof src.playlistId === 'string' ? rustTrim(src.playlistId) : null;
+          if (src.kind !== 'playlist' || srcId !== wantId) continue;
           const name = (m as { name?: unknown }).name;
           out.push(typeof name === 'string' && name !== '' ? name : 'Display');
         } catch { /* skip the malformed monitor */ }
@@ -1394,8 +1401,13 @@ export const PlaylistsView: React.FC<{
       }
     }
     if (duplicatePlaylistLabels.length > 0) {
-      const shown = duplicatePlaylistLabels.slice(0, 5).join(', ');
-      const extra = duplicatePlaylistCount > 5 ? ` +${duplicatePlaylistCount - 5} more` : '';
+      const shownLabels = duplicatePlaylistLabels.slice(0, 5);
+      const shown = shownLabels.join(', ');
+      // Tail over the DEDUPED labels actually shown (unique labels minus
+      // shown labels), never over raw occurrences: three same-label
+      // duplicates show ONE label and no "+N more" tail at all.
+      const hiddenCount = Math.max(0, duplicatePlaylistLabels.length - shownLabels.length);
+      const extra = hiddenCount > 0 ? ` +${hiddenCount} more` : '';
       toast.error(new Error(`Duplicate playlist ids could not be saved to a file that can be loaded back (${shown}${extra}): playlists with the same id would be deduped on load, losing one. Remove or rename ${duplicatePlaylistCount === 1 ? 'it' : 'them'} first.`), 'Could not save the playlists');
       return;
     }
@@ -1415,8 +1427,12 @@ export const PlaylistsView: React.FC<{
       }
     }
     if (duplicatePresetLabels.length > 0) {
-      const shown = duplicatePresetLabels.slice(0, 5).join(', ');
-      const extra = duplicatePresetCount > 5 ? ` +${duplicatePresetCount - 5} more` : '';
+      const shownLabels = duplicatePresetLabels.slice(0, 5);
+      const shown = shownLabels.join(', ');
+      // Tail over the DEDUPED labels actually shown (playlist parity):
+      // unique labels minus shown labels, never raw occurrences.
+      const hiddenCount = Math.max(0, duplicatePresetLabels.length - shownLabels.length);
+      const extra = hiddenCount > 0 ? ` +${hiddenCount} more` : '';
       toast.error(new Error(`Duplicate preset names could not be saved to a file that can be loaded back (${shown}${extra}): presets with the same name for the same wallpaper would be deduped on load, losing one. Rename ${duplicatePresetCount === 1 ? 'it' : 'them'} first.`), 'Could not save the playlists');
       return;
     }
@@ -1995,7 +2011,18 @@ export const PlaylistsView: React.FC<{
       if (fileRef.current) fileRef.current.value = '';
       return;
     }
-    const draftIdAtImport = (draft ? rustTrim(draft.playlistId) : undefined);
+    // Safe trim for the draft id, guarded inside this catch-able flow: a
+    // foreign draft whose playlistId is non-string (or whose getter
+    // throws) must toast + abort the import here instead of escaping the
+    // handler as a silent unhandled rejection with no summary at all.
+    let draftIdAtImport: string | undefined;
+    try {
+      draftIdAtImport = draft ? rustTrim(draft.playlistId) : undefined;
+    } catch (err) {
+      toast.error(err, 'Could not load the playlist file');
+      if (fileRef.current) fileRef.current.value = '';
+      return;
+    }
     const draftAtImport = draft;
     const draftDirtyAtImport = draftDirty;
     let parsed: PlaylistExportFile;
@@ -2248,9 +2275,13 @@ export const PlaylistsView: React.FC<{
         // toast.error and would hide later REAL failures: surface the
         // first non-cancelled failure instead (an all-cancelled import
         // stays silent, as before).
-        const firstRealFailure = failures.find((f) => !(f instanceof CancelledError));
+        const realFailures = failures.filter((f) => !(f instanceof CancelledError));
+        const firstRealFailure = realFailures[0];
         if (firstRealFailure !== undefined) {
-          toast.error(firstRealFailure, `Could not load ${plural(failures.length, 'entry')} from the file`);
+          // Title counts NON-CANCELLED failures only: cancelled entries
+          // suppressed above must not inflate the "Could not load N
+          // entries" count.
+          toast.error(firstRealFailure, `Could not load ${plural(realFailures.length, 'entry')} from the file`);
         }
       }
       const savedPresets = restoredPresets + partialPresets + rollbackFailedPresets;

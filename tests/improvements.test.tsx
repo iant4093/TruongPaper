@@ -402,6 +402,109 @@ describe('wallpaper load errors', () => {
   });
 });
 
+describe('tray settle witnesses (round-44)', () => {
+  it('round-44 #96: Tray retry — the landed verdict AWAITS refreshLive (gated witness: no error while the re-read is pending, dismissal inside it suppresses)', async () => {
+    await act(async () => { render(<TrayApp />); });
+    await screen.findByRole('button', { name: 'Next photo' });
+    await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-2'); });
+    const realApply = useAppStore.getState().applyMonitorSource;
+    const realRefreshLive = useAppStore.getState().refreshLive;
+    try {
+      await emit('wallpaper://error', { monitorId: 'DISPLAY-2', wallpaperId: NEON, message: 'Tray settle W44' });
+      expect(await screen.findByText(/couldn.t be set as wallpaper/)).toBeTruthy();
+      const failingApply = vi.fn(async () => { throw new Error('follow-up failed W44'); });
+      let releaseRefresh!: () => void;
+      const refreshGate = new Promise<void>((resolve) => { releaseRefresh = resolve; });
+      const gatedRefreshLive = vi.fn(async () => {
+        await refreshGate;
+        // The dismissal lands ONLY inside the awaited re-read.
+        useAppStore.getState().dismissWallpaperError('DISPLAY-2');
+      });
+      await act(async () => { useAppStore.setState({ applyMonitorSource: failingApply, refreshLive: gatedRefreshLive }); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+      await vi.waitFor(() => expect(gatedRefreshLive).toHaveBeenCalledTimes(1));
+      // Mid-gate witness: the catch is suspended awaiting refreshLive —
+      // no error may surface yet, and the captured card is still there
+      // (the landed check has not run). A catch that forgot to await
+      // would run the check now, find the error present, and surface
+      // 'follow-up failed W44' — caught by these two asserts.
+      expect(document.querySelector('.tray-wallpaper-error')).toBeNull();
+      expect(screen.getByText(/couldn.t be set as wallpaper/)).toBeTruthy();
+      await act(async () => { releaseRefresh(); });
+      await vi.waitFor(() => expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull());
+      expect(document.querySelector('.tray-wallpaper-error')?.textContent ?? '').not.toContain('follow-up failed W44');
+      expect(gatedRefreshLive).toHaveBeenCalledTimes(1);
+      await act(async () => { useAppStore.setState({ applyMonitorSource: realApply, refreshLive: realRefreshLive }); });
+    } finally {
+      await act(async () => { useAppStore.setState({ applyMonitorSource: realApply, refreshLive: realRefreshLive }); });
+    }
+  });
+
+  it('round-44 #96: Tray seq switch-back ERASURE-PROOF — a superseded retry rejection settled while switched away never resurfaces after switching back', async () => {
+    await act(async () => { render(<TrayApp />); });
+    await screen.findByRole('button', { name: 'Next photo' });
+    await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-2'); });
+    const realApply = useAppStore.getState().applyMonitorSource;
+    try {
+      await emit('wallpaper://error', { monitorId: 'DISPLAY-2', wallpaperId: NEON, message: 'Tray switchback W44' });
+      expect(await screen.findByText(/couldn.t be set as wallpaper/)).toBeTruthy();
+      let rejectGated!: (e: unknown) => void;
+      const gated = new Promise<unknown>((_resolve, reject) => { rejectGated = reject; });
+      const gatedApply = vi.fn(async (): Promise<void> => { await gated; });
+      await act(async () => { useAppStore.setState({ applyMonitorSource: gatedApply }); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+      await vi.waitFor(() => expect(gatedApply).toHaveBeenCalledTimes(1));
+      // Switch AWAY mid-flight (seq bump via the tray's switch effect):
+      // the late rejection is superseded and must publish nothing.
+      await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-1'); });
+      await act(async () => { rejectGated(new Error('late switchback failure W44')); });
+      await act(async () => {});
+      expect(document.querySelector('.tray-wallpaper-error')?.textContent ?? '').not.toContain('late switchback failure W44');
+      // Switch BACK: the stale rejection must not resurface on the
+      // original display either (erasure-proof — no per-display
+      // deferred error store, no late publish).
+      await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-2'); });
+      await act(async () => {});
+      expect(document.querySelector('.tray-wallpaper-error')?.textContent ?? '').not.toContain('late switchback failure W44');
+      expect(document.querySelector('.tray-wallpaper-error')).toBeNull();
+    } finally {
+      await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
+    }
+  });
+
+  it('round-44 #96: Tray run() CancelledError witness — a CancelledError rejection from Favorite publishes NO action error (pending cleared); a generic rejection surfaces (landed check awaited)', async () => {
+    const { CancelledError } = await import('../src/store/feedback');
+    await act(async () => { render(<TrayApp />); });
+    await screen.findByRole('button', { name: 'Next photo' });
+    await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-1'); });
+    const realFavorite = useAppStore.getState().setPhotoFavorite;
+    const realRefreshLive = useAppStore.getState().refreshLive;
+    try {
+      const favBtn = () => screen.getByRole('button', { name: /Favorite/ }) as HTMLButtonElement;
+      await screen.findByRole('button', { name: /Favorite/ });
+      // CancelledError through run(): suppressed (seq-current but
+      // CancelledError), favourite pending mark cleared in finally.
+      const cancelledFav = vi.fn(async () => { throw new CancelledError(); });
+      await act(async () => { useAppStore.setState({ setPhotoFavorite: cancelledFav }); });
+      await act(async () => { fireEvent.click(favBtn()); });
+      await vi.waitFor(() => expect(cancelledFav).toHaveBeenCalledTimes(1));
+      await act(async () => {});
+      expect(document.querySelector('.tray-wallpaper-error'), 'CancelledError must not publish').toBeNull();
+      await vi.waitFor(() => expect(favBtn().disabled).toBe(false));
+      // Control: a generic rejection DOES surface after the awaited
+      // landed re-read (refreshLive noop → not landed → error shown).
+      const failingFav = vi.fn(async () => { throw new Error('fav backend down44'); });
+      const noopRefresh = vi.fn(async () => {});
+      await act(async () => { useAppStore.setState({ setPhotoFavorite: failingFav, refreshLive: noopRefresh }); });
+      await act(async () => { fireEvent.click(favBtn()); });
+      await vi.waitFor(() => expect(document.querySelector('.tray-wallpaper-error')?.textContent).toContain('fav backend down44'));
+      expect(noopRefresh).toHaveBeenCalled();
+    } finally {
+      await act(async () => { useAppStore.setState({ setPhotoFavorite: realFavorite, refreshLive: realRefreshLive }); });
+    }
+  });
+});
+
 describe('scene report', () => {
   it('lists diagnostics in a collapsed section of the details drawer', async () => {
     await act(async () => { render(<App />); });

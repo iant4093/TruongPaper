@@ -104,17 +104,21 @@ pub async fn playlist_delete(
         playlist_id: playlist_id.clone(),
     };
     let mut first_error: Option<String> = None;
-    // Two passes over the same per-monitor fallback below: the first visits
-    // the DB snapshot `delete_playlist` returned; the second re-derives
-    // candidates at delete completion (persisted sources, host runtimes,
-    // in-flight pending applies) so a concurrent first-time apply that
-    // landed after the snapshot — persisting + installing
-    // `Playlist{deleted}` while this delete worked through the first
-    // list — is visited too instead of resurrecting after `Ok`.
+    // Repeated passes over the same per-monitor fallback below: the
+    // first visits the DB snapshot `delete_playlist` returned; every
+    // later pass re-derives candidates (persisted sources, host
+    // runtimes, in-flight pending applies) so a concurrent first-time
+    // apply that landed after the snapshot — persisting + installing
+    // `Playlist{deleted}` while this delete worked through an earlier
+    // list, i.e. inside the install window — is visited too instead
+    // of resurrecting after `Ok`. Three passes bound the re-scan
+    // while still re-checking pending/live after the first fallback
+    // pass; the final persisted claim-check after the loop is the
+    // backstop for anything landing during the last pass.
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut pass_monitors: Vec<String> = affected;
-    for pass in 0..2 {
-        if pass == 1 {
+    for pass in 0..3 {
+        if pass >= 1 {
             let mut candidates: BTreeSet<String> = BTreeSet::new();
             // A sources-read failure must fail closed like the per-monitor
             // reads below: swallowing it here would miss a resurrected
@@ -374,9 +378,71 @@ pub async fn playlist_delete(
                         Ok(())
                     }
                 } else {
-                    let res =
-                        apply_source(&app, &state, &photo, monitor_id, &WallpaperSource::PhotoApi)
-                            .await;
+                    // Final single-hold recheck + persist (mirroring
+                    // the disconnected branch above): under ONE DB-lock
+                    // hold, verify the persisted source is still the
+                    // deleted playlist (or already the PhotoApi
+                    // fallback) and — for the resurrect case — persist
+                    // PhotoApi in that same hold, so no newer persisted
+                    // choice (e.g. a DB-only backup import) can slip
+                    // between the check and the write and then be
+                    // overwritten by the live apply below. A persisted
+                    // source that is neither now is a newer user
+                    // choice: skip the fallback draw entirely instead
+                    // of clobbering it.
+                    let precheck: Result<bool, String> = {
+                        let conn = state.db.lock();
+                        let verified = db::monitor_sources(&conn).and_then(|sources| {
+                            let cur = sources.get(monitor_id);
+                            let is_fallback = crate::scheduler::planned_source_is_current(
+                                cur,
+                                &WallpaperSource::PhotoApi,
+                            );
+                            let is_deleted =
+                                cur.is_some_and(|s| source_is_deleted_playlist(s, &deleted_source));
+                            db::get_playlist(&conn, &playlist_id)
+                                .map(|p| (is_fallback, is_deleted, p.is_none()))
+                        });
+                        match verified {
+                            Err(err) => Err(format!(
+                                "could not verify the persisted source before the photo fallback for {monitor_id}: {err}"
+                            )),
+                            Ok((is_fallback, is_deleted, playlist_gone)) => {
+                                if is_deleted && playlist_gone {
+                                    match db::set_monitor_source(
+                                        &conn,
+                                        monitor_id,
+                                        &WallpaperSource::PhotoApi,
+                                    ) {
+                                        Ok(()) => Ok(true),
+                                        Err(err) => Err(format!(
+                                            "could not persist the photo fallback for {monitor_id}: {err}"
+                                        )),
+                                    }
+                                } else if is_fallback {
+                                    Ok(true)
+                                } else {
+                                    Ok(false)
+                                }
+                            }
+                        }
+                    };
+                    let mut applied = false;
+                    let res = match precheck {
+                        Ok(true) => {
+                            applied = true;
+                            apply_source(
+                                &app,
+                                &state,
+                                &photo,
+                                monitor_id,
+                                &WallpaperSource::PhotoApi,
+                            )
+                            .await
+                        }
+                        Ok(false) => Ok(()),
+                        Err(msg) => Err(msg),
+                    };
                     if res.is_err() {
                         // The failed fallback must not leave the deleted
                         // playlist persisted: `show_photo`'s rollback can
@@ -434,7 +500,7 @@ pub async fn playlist_delete(
                     // contract requires the generation bump to land before the apply
                     // lock is released, or a waiting scheduled draw could recheck the
                     // pre-bump generation and overwrite this refresh.
-                    if res.is_ok() {
+                    if applied && res.is_ok() {
                         crate::scheduler::note_manual_rotation(Some(monitor_id), true);
                     }
                     res
@@ -448,6 +514,36 @@ pub async fn playlist_delete(
                         format!("a display could not switch to photos: {err}")
                     });
                 }
+            }
+        }
+    }
+    // Final claim-check (the backstop for applies landing during the
+    // last pass's install window, after its candidate scan): under one
+    // DB-lock hold, no persisted source may still name the deleted
+    // playlist (while the playlist stays gone — a recreated playlist
+    // reusing the id is legitimate). Anything dangling surfaces as a
+    // failure instead of a false `Ok` over a resurrected source.
+    if first_error.is_none() {
+        let conn = state.db.lock();
+        let dangling = db::monitor_sources(&conn).and_then(|sources| {
+            let dangling = sources
+                .values()
+                .any(|s| source_is_deleted_playlist(s, &deleted_source));
+            db::get_playlist(&conn, &playlist_id).map(|p| dangling && p.is_none())
+        });
+        match dangling {
+            Ok(true) => {
+                first_error.get_or_insert_with(|| {
+                    "a display source still names the deleted playlist".to_string()
+                });
+            }
+            Ok(false) => {}
+            Err(err) => {
+                let msg = format!(
+                    "could not verify no display source still names the deleted playlist: {err}"
+                );
+                first_error.get_or_insert_with(|| msg.clone());
+                tracing::warn!("playlist_delete: {msg}");
             }
         }
     }

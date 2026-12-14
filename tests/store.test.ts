@@ -5891,6 +5891,14 @@ describe('round-9 landing/tombstone race pins', () => {
     await runLeg(3.4028234663852886e38, 3); // exactly f32::MAX → clamp
     await runLeg(3.4028234663852886e38 + 2 ** 102, 3); // inside the window → clamp
     await runLeg(3.4028234663852886e38 + 2 ** 103, 1.2); // at boundary → fallback
+    // Round-44 #91: negative RTN window — inside clamps to the 0.3
+    // floor (wire 0.3); at/beyond -boundary the canonical intended is
+    // the 1.2 fallback (wire 1.2). A sign-blind canonicalizer would
+    // clamp -Infinity to the floor at/beyond and falsely reject.
+    await runLeg(-3.4028234663852886e38, 0.3); // exactly -f32::MAX → clamp floor
+    await runLeg(-(3.4028234663852886e38 + 2 ** 102), 0.3); // negative inside → clamp floor
+    await runLeg(-(3.4028234663852886e38 + 2 ** 103), 1.2); // negative at boundary → fallback
+    await runLeg(-2 * (3.4028234663852886e38 + 2 ** 103), 1.2); // negative beyond → fallback
   });
 
   it('round-36 #9b: rollback canonical CLAMPED/LEGACY fields — landed update + failing verify read showing canonical backend values for every field resolves (not rejects)', async () => {

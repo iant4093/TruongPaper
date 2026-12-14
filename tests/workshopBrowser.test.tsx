@@ -50,6 +50,27 @@ it('browses, filters, and pages without a login or download', async () => {
   expect(invokeMock.mock.calls.every(([cmd]) => cmd === 'steam_browse_workshop' || cmd === 'steam_guest_availability')).toBe(true);
   expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_login_credentials' || cmd === 'steam_login_qr' || cmd === 'steam_download_workshop_item')).toBe(false);
 });
+it('round-44 #95: SYNCHRONOUSLY throwing browse invoke — error banner lands, loading released (aria-busy false), Retry heals and browses', async () => {
+  // Non-async invoke implementation: the throw escapes invoke() itself
+  // (not a rejected promise). The browse effect promise-normalizes it
+  // into the error handler — a missing normalization would strand
+  // `loading` true with no banner.
+  invokeMock.mockImplementation((cmd: string, _args?: {query?: {page:number}}) => {
+    if (cmd === 'steam_browse_workshop') throw new Error('sync browse exploded44');
+    return Promise.resolve({residentBytes: 32 * 1024 * 1024}) as never;
+  });
+  render(<WorkshopBrowser />);
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toContain('sync browse exploded44');
+  const grid = document.querySelector('.workshop-browse-grid')!;
+  expect(grid.getAttribute('aria-busy')).toBe('false');
+  expect(screen.queryByRole('button', {name:'Preview Test mountain'})).toBeNull();
+  // Heal the invoke and Retry from the banner: the same query refetches.
+  invokeMock.mockImplementation(async (cmd: string, args?: {query?: {page:number}; urlOrId?: string}) => cmd === 'steam_browse_workshop' ? { ...page, page: args?.query?.page ?? 1 } : cmd === 'steam_inspect_url' ? { ...item, workshopId: args?.urlOrId ?? item.workshopId } : {residentBytes: 32 * 1024 * 1024});
+  await act(async () => { fireEvent.click(screen.getByRole('button', {name:'Retry'})); });
+  expect(await screen.findByRole('button', {name:'Preview Test mountain'})).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
+});
 it('previews a result and downloads only after the explicit button', async () => {
   render(<><WorkshopBrowser /><WorkshopPreviewModal /></>);
   const result = await screen.findByRole('button', {name:'Preview Test mountain'});

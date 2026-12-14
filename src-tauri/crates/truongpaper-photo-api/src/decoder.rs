@@ -337,6 +337,18 @@ fn png_growth_peak(len: u64) -> u64 {
     cap.saturating_add(cap / 2)
 }
 
+/// Peak element slots while a push-grown Vec of entry structs reaches
+/// `count` entries: at the final doubling growth the old
+/// (half-capacity) buffer coexists with the new `next_pow2(count)`
+/// buffer, so the peak is `final_cap + final_cap / 2` slots — the
+/// element-count twin of [`png_growth_peak`]. Charged for the png
+/// iTXt Vec, whose push-reallocation transient the retained-capacity
+/// charge in `finish_bound!` alone undercounts.
+fn png_vec_growth_peak_elems(count: u64) -> u64 {
+    let cap = png_capacity_bound(count);
+    cap.saturating_add(cap / 2)
+}
+
 /// Peak bytes while the JPEG decoder's whole-input `read_to_end` buffer
 /// grows to `len`: std Vec growth doubles capacity at the final reserve,
 /// so the old (half-capacity) and new (full-capacity) buffers coexist —
@@ -712,7 +724,8 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                     png_capacity_bound(ztxt_entries).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES),
                 )
                 .saturating_add(
-                    png_capacity_bound(itxt_entries).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES),
+                    png_vec_growth_peak_elems(itxt_entries)
+                        .saturating_mul(PNG_ENTRY_OVERHEAD_BYTES),
                 )
                 .saturating_add(
                     png_capacity_bound(text_entries).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES),
@@ -837,13 +850,15 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                 // buffer growth delta only. Otherwise: raw growth delta
                 // + the retained compressed copy at its exact length
                 // (`to_vec` of the text slice; the keyword is part of
-                // that exact chunk copy). The entry overhead is NOT
+                // that exact chunk copy) + the keyword String's UTF-8
+                // expansion bound (below). The entry overhead is NOT
                 // charged flat here: it is charged for the whole Vec at
                 // its pow2 capacity in `finish_bound!`. No growth-peak
                 // or next-pow2 capacity charge on the whole chunk: the
-                // keyword slice (<=79 B) and the text copy are exact-
-                // length allocations in png — a whole-chunk growth or
-                // capacity term was a phantom double-charge.
+                // text copy is an exact-length allocation in png — a
+                // whole-chunk growth or capacity term was a phantom
+                // double-charge (the keyword expansion bound below is
+                // a separate allocation png really retains).
                 // CRC gate first (mirroring the iCCP/eXIf arms): png
                 // validates the chunk CRC while reading and skips the
                 // ancillary parse entirely on a mismatch, so a bad-CRC
@@ -875,7 +890,18 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                     } else {
                         itxt_entries = itxt_entries.saturating_add(1);
                     }
-                    raw_delta.saturating_add(chunk_len)
+                    // Retained text copy (whole-chunk proxy above) PLUS
+                    // the keyword `String` png builds by Latin-1 ->
+                    // UTF-8 decoding (`decode_iso_8859_1` collect):
+                    // every keyword byte >= 0x80 becomes a 2-byte UTF-8
+                    // char, so the expanded keyword is at most
+                    // `keyword_len + count_high` bytes. Bounded without
+                    // parsing the keyword by 2 * chunk_len (keyword_len
+                    // and the >= 0x80 count are both <= chunk_len), so
+                    // charge that full expanded bound per entry.
+                    raw_delta
+                        .saturating_add(chunk_len)
+                        .saturating_add(chunk_len.saturating_mul(2))
                 };
                 if charge(&mut bound, extra) {
                     return MAX_DECODE_BYTES;
@@ -958,16 +984,42 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                 }
             }
             _ => {
-                // Uncounted ancillary (and any other) chunk: the png
-                // reader still buffers the whole chunk through the ONE
-                // reused raw chunk buffer, so charge its growth delta
-                // (updating the running maximum) exactly like the
-                // counted arms — an uncharged large ancillary chunk
-                // (e.g. a huge `gAMA`/`pHYs`/unknown chunk) otherwise
-                // grew the real buffer for free.
-                let raw_delta = raw_growth_delta(&mut max_raw_chunk_len, chunk_len);
-                if charge(&mut bound, raw_delta) {
-                    return MAX_DECODE_BYTES;
+                // Uncounted ancillary (and any other) chunk. Per
+                // vendored png's `start_chunk`, only chunks it marks
+                // Process are buffered through the ONE reused raw
+                // chunk buffer (`ReadChunkData` extends `raw_bytes`
+                // only for Process; the counted arms above own the
+                // unbounded Process kinds): the known fixed-size kinds
+                // below, in their in-range lengths. Everything else
+                // here is slice-skipped with no raw-buffer growth —
+                // unknown ancillary chunks (`ChunkAction::Skip`),
+                // known kinds at out-of-range lengths
+                // (`ChunkAction::Reject`, e.g. a huge `gAMA` whose
+                // length is not 4), and unrecognized critical chunks
+                // (rejected before any data is read) — so they charge
+                // 0 and must not update the running raw maximum.
+                let buffered = match ty {
+                    b"IHDR" => chunk_len == 13,
+                    b"PLTE" => (3..=768).contains(&chunk_len),
+                    b"sBIT" => (1..=4).contains(&chunk_len),
+                    b"tRNS" => (1..=256).contains(&chunk_len),
+                    b"pHYs" => chunk_len == 9,
+                    b"gAMA" => chunk_len == 4,
+                    b"acTL" => chunk_len == 8,
+                    b"fcTL" => chunk_len == 26,
+                    b"cHRM" => chunk_len == 32,
+                    b"sRGB" => chunk_len == 1,
+                    b"cICP" => chunk_len == 4,
+                    b"mDCV" => chunk_len == 24,
+                    b"cLLI" => chunk_len == 8,
+                    b"bKGD" => (1..=6).contains(&chunk_len),
+                    _ => false,
+                };
+                if buffered {
+                    let raw_delta = raw_growth_delta(&mut max_raw_chunk_len, chunk_len);
+                    if charge(&mut bound, raw_delta) {
+                        return MAX_DECODE_BYTES;
+                    }
                 }
             }
         }
@@ -3894,6 +3946,8 @@ mod tests {
             .saturating_add(png_growth_peak(700_000))
             .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
             .saturating_add(ztxt_len as u64)
+            // Keyword UTF-8 expansion bound: 2 * chunk_len.
+            .saturating_add(2 * ztxt_len as u64)
             .saturating_add(png_growth_peak(2000))
             .saturating_add(2000)
             .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
@@ -3901,7 +3955,7 @@ mod tests {
             .saturating_add(png_capacity_bound(1).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES));
         assert_eq!(
             bound, expected,
-            "raw growth once at the largest chunk; retained charges per entry (iCCP profile peak, zTXt exact copy only, tEXt expanded peak pre-IDAT only, eXIf copy; post-final-IDAT tEXt peek-only 0; 112B/entry overhead)"
+            "raw growth once at the largest chunk; retained charges per entry (iCCP profile peak, zTXt exact copy + keyword expansion bound, tEXt expanded peak pre-IDAT only, eXIf copy; post-final-IDAT tEXt peek-only 0; 112B/entry overhead)"
         );
     }
 

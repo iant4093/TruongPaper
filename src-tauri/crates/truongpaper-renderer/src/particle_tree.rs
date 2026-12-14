@@ -321,7 +321,20 @@ impl ParticleSystemInstance {
     }
 
     /// Spawns, moves and steps the child systems after this system's own step.
+    #[allow(dead_code)] // standalone entry kept; tree steps use the budget form
     pub(crate) fn step_children(&mut self, dt: f32, cursor: Vec3) {
+        let mut transition_budget = crate::particles::MAX_PERIODIC_TRANSITIONS_PER_STEP;
+        self.step_children_with_budget(dt, cursor, &mut transition_budget);
+    }
+
+    /// [`Self::step_children`] with the tree step's shared
+    /// periodic-transition budget threaded to every child instance.
+    pub(crate) fn step_children_with_budget(
+        &mut self,
+        dt: f32,
+        cursor: Vec3,
+        transition_budget: &mut usize,
+    ) {
         if self.groups.is_empty() {
             // Nobody consumes the events; keep them from accumulating.
             self.spawn_events.clear();
@@ -331,6 +344,12 @@ impl ParticleSystemInstance {
         let spawns = std::mem::take(&mut self.spawn_events);
         let deaths = std::mem::take(&mut self.death_events);
         let mut groups = std::mem::take(&mut self.groups);
+        // Scratch live-parent map shared across EventFollow groups
+        // (cleared per group that needs it): building a fresh
+        // `HashMap::with_capacity(particles.len())` per group per step
+        // reallocated and rehashed the whole particle list for every
+        // group, even groups with nothing to follow or spawn.
+        let mut live_parents_scratch: HashMap<u64, Vec3> = HashMap::new();
         for g in &mut groups {
             let Some(file) = g.file.clone() else {
                 continue;
@@ -396,13 +415,31 @@ impl ParticleSystemInstance {
                     // particles) per step. A dead parent is now a single
                     // map miss (first occurrence wins, matching the old
                     // linear find on an externally reordered list).
-                    let live_parents: HashMap<u64, Vec3> = {
-                        let mut live = HashMap::with_capacity(self.particles.len());
-                        for p in &self.particles {
-                            live.entry(p.id).or_insert(p.position);
+                    // Built LAZILY, only when this group has work for
+                    // it: existing instances to anchor/orphan-check, or
+                    // a free instance slot (and a particle to follow)
+                    // for spawning. A group with no instances and no
+                    // available slot previously paid a full
+                    // O(particles) hash build per group per step for a
+                    // map nothing read.
+                    let needs_live_parents = !g.instances.is_empty()
+                        || (g.instances.len() < cap
+                            && !self.particles.is_empty()
+                            && self.budget.load(Ordering::Acquire) > 0);
+                    if needs_live_parents {
+                        live_parents_scratch.clear();
+                        let missing = self
+                            .particles
+                            .len()
+                            .saturating_sub(live_parents_scratch.capacity());
+                        if missing > 0 {
+                            live_parents_scratch.reserve(missing);
                         }
-                        live
-                    };
+                        for p in &self.particles {
+                            live_parents_scratch.entry(p.id).or_insert(p.position);
+                        }
+                    }
+                    let live_parents = &live_parents_scratch;
                     for ci in &mut g.instances {
                         match live_parents.get(&ci.parent_id) {
                             Some(&parent_pos) => {
@@ -508,10 +545,10 @@ impl ParticleSystemInstance {
                         continue;
                     }
                     ci.inst.prewarm_driven = true;
-                    ci.inst.step(dt, cursor);
+                    ci.inst.step_inner(dt, cursor, transition_budget);
                     ci.inst.prewarm_driven = false;
                 } else {
-                    ci.inst.step(dt, cursor);
+                    ci.inst.step_inner(dt, cursor, transition_budget);
                 }
             }
             g.instances

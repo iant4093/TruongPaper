@@ -138,12 +138,11 @@ async fn wait_for_host_quiesce(host: &crate::host::WallpaperHost, caller: &str) 
 /// `{{current_version}}`, `{{bundle_type}}`, plus their percent-encoded
 /// `%7B%7B…%7D%7D` spellings): probing the literal template 404s (or
 /// errors in the URL parser) even when the real feed is healthy.
-fn substitute_updater_endpoint(template: &str, app: &tauri::AppHandle) -> Option<String> {
-    use tauri::utils::config::BundleType;
-    // Plugin `current_target`/`updater_os`: linux/darwin/windows ONLY.
-    // Any other OS is unsupported by the plugin (it has no target
-    // spelling for it): return `None` so the caller reports a diagnostic
-    // verdict instead of probing the feed with a guessed env-consts OS.
+/// Plugin `updater_os`/`updater_arch` spellings: linux/darwin/windows
+/// and the supported architectures only. `None` on any other OS/arch —
+/// the plugin has no target spelling for it, so callers report a
+/// diagnostic instead of guessing.
+fn updater_os_arch() -> Option<(&'static str, &'static str)> {
     let target = if cfg!(target_os = "linux") {
         "linux"
     } else if cfg!(target_os = "macos") {
@@ -153,8 +152,6 @@ fn substitute_updater_endpoint(template: &str, app: &tauri::AppHandle) -> Option
     } else {
         return None;
     };
-    // Plugin `updater_arch` spellings, supported architectures only;
-    // anything else is likewise an unsupported-target diagnostic.
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x86_64",
         "aarch64" => "aarch64",
@@ -165,6 +162,44 @@ fn substitute_updater_endpoint(template: &str, app: &tauri::AppHandle) -> Option
         "riscv64gc" | "riscv64" => "riscv64",
         _ => return None,
     };
+    Some((target, arch))
+}
+
+/// Plugin `installer_for_bundle_type(bundle_type()).name()`: `None`
+/// when the bundle type is not an installer the plugin knows (the
+/// plugin then tries only the bare `{os}-{arch}` target).
+fn updater_installer_name() -> Option<&'static str> {
+    use tauri::utils::config::BundleType;
+    match tauri::utils::platform::bundle_type() {
+        Some(BundleType::Deb) => Some("deb"),
+        Some(BundleType::Rpm) => Some("rpm"),
+        Some(BundleType::AppImage) => Some("appimage"),
+        Some(BundleType::Msi) => Some("msi"),
+        Some(BundleType::Nsis) => Some("nsis"),
+        Some(BundleType::App) => Some("app"),
+        _ => None,
+    }
+}
+
+/// The static-manifest target keys the plugin would look up for this
+/// install, in its `get_urls` order: `{os}-{arch}-{installer}` (when
+/// the bundle type names a known installer), then `{os}-{arch}`.
+/// Empty on an unsupported OS/arch.
+fn current_platform_target_keys() -> Vec<String> {
+    let Some((os, arch)) = updater_os_arch() else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    if let Some(installer) = updater_installer_name() {
+        keys.push(format!("{os}-{arch}-{installer}"));
+    }
+    keys.push(format!("{os}-{arch}"));
+    keys
+}
+
+fn substitute_updater_endpoint(template: &str, app: &tauri::AppHandle) -> Option<String> {
+    use tauri::utils::config::BundleType;
+    let (target, arch) = updater_os_arch()?;
     let encoded_version = app.package_info().version.to_string().replace('+', "%2B");
     // Plugin `installer_for_bundle_type(bundle_type())`, `"unknown"` when
     // the bundle type is not an installer the plugin knows.
@@ -190,15 +225,35 @@ fn substitute_updater_endpoint(template: &str, app: &tauri::AppHandle) -> Option
     )
 }
 
-/// Whether `value` is shaped like the updater plugin's `RemoteRelease`:
-/// the exact deserialization the plugin itself performs on a 200 response
+/// Whether `value` is shaped like the updater plugin's `RemoteRelease`
+/// *and* usable by this install: the exact deserialization the plugin
+/// itself performs on a 200 response
 /// (`serde_json::from_value::<RemoteRelease>`), requiring a parseable
 /// `version` (or its `name` alias) plus either a `platforms` map of
 /// `{url, signature}` entries or a dynamic `url` + `signature` pair. A
 /// bare JSON object (a captive portal's or wrong endpoint's health
 /// payload) is not a healthy feed, however valid its JSON is.
+///
+/// The `ok` verdict additionally requires a current-platform entry,
+/// mirroring the plugin's `TargetsNotFound`: a static release whose
+/// `platforms` map holds neither `{os}-{arch}-{installer}` nor
+/// `{os}-{arch}` for this install can never produce an update here,
+/// so the feed is not healthy *for this client* even though it
+/// parses. A dynamic (server-resolved) release carries its url/
+/// signature at top level and applies to every platform.
 fn manifest_is_remote_release(value: &serde_json::Value) -> bool {
-    serde_json::from_value::<tauri_plugin_updater::RemoteRelease>(value.clone()).is_ok()
+    let Ok(release) = serde_json::from_value::<tauri_plugin_updater::RemoteRelease>(value.clone())
+    else {
+        return false;
+    };
+    match &release.data {
+        tauri_plugin_updater::RemoteReleaseInner::Dynamic(_) => true,
+        tauri_plugin_updater::RemoteReleaseInner::Static { platforms } => {
+            current_platform_target_keys()
+                .iter()
+                .any(|key| platforms.contains_key(key))
+        }
+    }
 }
 
 #[tauri::command]
@@ -813,11 +868,30 @@ mod tests {
 
     #[test]
     fn remote_release_shape_requires_version_and_platforms_or_url() {
-        // Static form: version + platforms map with url/signature.
+        // Static form: version + platforms map with url/signature,
+        // keyed for THIS install's platform (the bare `{os}-{arch}`).
+        let platform_key = super::current_platform_target_keys()
+            .into_iter()
+            .next_back()
+            .unwrap_or_else(|| "darwin-aarch64".to_string());
+        let mut platforms = serde_json::Map::new();
+        platforms.insert(
+            platform_key.clone(),
+            serde_json::json!({
+                "url": "https://example.com/app.tar.gz",
+                "signature": "sig"
+            }),
+        );
         assert!(manifest_is_remote_release(&serde_json::json!({
             "version": "1.2.3",
+            "platforms": platforms,
+        })));
+        // A static manifest with no entry for this platform is not a
+        // healthy feed for this client (the plugin's TargetsNotFound).
+        assert!(!manifest_is_remote_release(&serde_json::json!({
+            "version": "1.2.3",
             "platforms": {
-                "darwin-aarch64": {
+                "other-target": {
                     "url": "https://example.com/app.tar.gz",
                     "signature": "sig"
                 }

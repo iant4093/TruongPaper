@@ -53,11 +53,13 @@ fn unwrap_camera_value(v: &Value) -> &Value {
 /// exponent pair keeps every factor exact enough to re-apply at the
 /// final clamp/inverse.
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)] // exercised directly by the exponent-split unit test
 struct CumScale {
     mantissa: f64,
     exp: i32,
 }
 
+#[allow(dead_code)]
 impl CumScale {
     fn unit() -> Self {
         Self {
@@ -198,6 +200,47 @@ fn div_pow2_exp(v: f64, e: i32) -> f64 {
     let mut out = [v];
     divide_by_pow2_exp(&mut out, e);
     out[0]
+}
+
+/// Normalizes a single value to `(mantissa, exp)` with the mantissa in
+/// `[1, 2)` (or zero), so `v = mantissa × 2^exp` exactly (pow2 scaling
+/// is exact barring final under/overflow of the mantissa itself).
+fn normalize_pow2(v: f64) -> (f64, i32) {
+    if v == 0.0 || !v.is_finite() {
+        return (v, 0);
+    }
+    let e = pow2_floor_exp(v.abs());
+    (div_pow2_exp(v, e), e)
+}
+
+/// `a × 2^ea + b × 2^eb`, normalized the same way. Each term is first
+/// normalized on its own, then the smaller-exponent term is divided
+/// down (in ≤256-exponent chunks) to the larger exponent before the
+/// sum — a tiny term therefore keeps its OWN exponent instead of
+/// underflowing against a sibling term or a shared cumulative scale
+/// (the old CumScale-carried rebalance divided every rotated-eye
+/// component by the same 10^shift, flushing tiny components to zero
+/// even when a later opposite-huge ancestor would have restored
+/// them). Terms more than ~1074 binary orders below the larger are
+/// still flushed — they are below f64 resolution relative to the sum
+/// in that component either way.
+fn add_pow2_scaled(a: f64, ea: i32, b: f64, eb: i32) -> (f64, i32) {
+    let (a, na) = normalize_pow2(a);
+    let (b, nb) = normalize_pow2(b);
+    let (ea, eb) = (ea.saturating_add(na), eb.saturating_add(nb));
+    if a == 0.0 {
+        return (b, eb);
+    }
+    if b == 0.0 {
+        return (a, ea);
+    }
+    let e = ea.max(eb);
+    let sum = div_pow2_exp(a, e - ea) + div_pow2_exp(b, e - eb);
+    if sum == 0.0 {
+        return (0.0, e);
+    }
+    let (m, ns) = normalize_pow2(sum);
+    (m, e.saturating_add(ns))
 }
 
 /// Collects every object with a `camera` key from the raw scene JSON, in scene order.
@@ -847,91 +890,92 @@ fn active_camera_inner(
             }
             (out, emax)
         };
+        // `A * v` for the eye, whose components carry PER-COMPONENT
+        // pow2 exponents (`true_v[i] = v[i] × 2^v_exp[i]`): the factored
+        // exponent is `emax = max_i(v_exp[i] + a_exp[i])` over nonzero
+        // components, each term divided by its own
+        // `2^(emax - (v_exp[i] + a_exp[i]))` in chunks. A tiny eye
+        // component therefore keeps its own exponent through the apply
+        // (and the origin addition below) instead of being flushed by
+        // a shared cumulative-scale division.
+        let apply_scaled_exp = |a_scaled: &Mat3x3,
+                                a_exp: &[i32; 3],
+                                v: [f64; 3],
+                                v_exp: &[i32; 3]|
+         -> ([f64; 3], i32) {
+            let emax = (0..3)
+                .filter(|&i| v[i] != 0.0)
+                .map(|i| v_exp[i].saturating_add(a_exp[i]))
+                .max()
+                .unwrap_or(0);
+            let mut out = [0.0f64; 3];
+            for row in 0..3 {
+                let mut sum = 0.0f64;
+                for i in 0..3 {
+                    sum += a_scaled[i][row]
+                        * div_pow2_exp(v[i], emax - v_exp[i].saturating_add(a_exp[i]));
+                }
+                out[row] = sum;
+            }
+            (out, emax)
+        };
         let attachment_of =
             |idx: usize| -> Vec3 { sane(attachments.get(idx).copied().unwrap_or(Vec3::ZERO)) };
         let (origin0, local_quat, local_scale) = local_trs(r.object_index);
         let att0 = attachment_of(r.object_index);
-        let mut eye64 = [
-            origin0.x as f64 + att0.x as f64,
-            origin0.y as f64 + att0.y as f64,
-            origin0.z as f64 + att0.z as f64,
-        ];
+        // True eye = eye64[i] × 2^eye_exp[i] per component (each
+        // mantissa normalized to [1, 2) or zero): per-component pow2
+        // exponents keep repeated extreme factors from overflowing or
+        // underflowing before opposite-huge factors cancel them, and
+        // a tiny component keeps its own exponent instead of being
+        // divided away by a shared cumulative scale. (The orientation
+        // carries per-column pow2 exponents instead — see
+        // `normalize_columns`.)
+        let mut eye64 = [0.0f64; 3];
+        let mut eye_exp = [0i32; 3];
+        for i in 0..3 {
+            let origin_i = [
+                origin0.x as f64 + att0.x as f64,
+                origin0.y as f64 + att0.y as f64,
+                origin0.z as f64 + att0.z as f64,
+            ][i];
+            let (m, e) = normalize_pow2(origin_i);
+            eye64[i] = m;
+            eye_exp[i] = e;
+        }
         let (mut orient, mut orient_col_exp) =
             normalize_columns(&rot_scale(local_quat, local_scale));
-        // Cumulative eye rescale factor (true eye = eye64 × eye_cum),
-        // tracked as a mantissa×10^exp pair so repeated extreme
-        // factors neither overflow nor underflow before opposite-huge
-        // factors cancel them. (The orientation carries per-column
-        // pow2 exponents instead — see `normalize_columns`.)
-        let mut eye_cum = CumScale::unit();
         for &anc in &chain[1..] {
             let (a_origin, a_quat, a_scale) = local_trs(anc);
             let a_att = attachment_of(anc);
             let a_mat = rot_scale(a_quat, a_scale);
             let (a_scaled, a_exp) = normalize_columns(&a_mat);
             // `a_mat` is already R*S: apply it ONCE to the eye (scaling
-            // first and multiplying again applied S twice). `eye64` is
-            // in scaled units (true = eye64 × eye_cum); the linear map
-            // applies unchanged in scaled units — via the per-column
-            // scaled matrix, with the factored-out `2^emax` folded
-            // into `eye_cum` below, so the product cannot overflow to
-            // inf before a later opposite-huge ancestor cancels it.
-            let (mut rotated, rotated_exp) = apply_scaled(&a_scaled, &a_exp, eye64);
+            // first and multiplying again applied S twice), via the
+            // per-column scaled matrix with per-component eye
+            // exponents, so the product cannot overflow to inf before
+            // a later opposite-huge ancestor cancels it. The ancestor
+            // origin is then added PER COMPONENT in exponent-split
+            // form (`add_pow2_scaled`): the CumScale-carried division
+            // this replaces divided every rotated component by the
+            // same 10^shift when the cumulative exponent went below
+            // -100, flushing tiny rotated components to zero even
+            // when the origin component they sat in was zero and a
+            // later ancestor would have restored them.
+            let (rotated, rotated_exp) = apply_scaled_exp(&a_scaled, &a_exp, eye64, &eye_exp);
             let origin_true = [
                 a_origin.x as f64 + a_att.x as f64,
                 a_origin.y as f64 + a_att.y as f64,
                 a_origin.z as f64 + a_att.z as f64,
             ];
-            if rotated == [0.0, 0.0, 0.0] {
-                // A zero ancestor matrix erases the scaled eye entirely:
-                // the new true eye is exactly this ancestor's origin, so
-                // reset the representation instead of dividing the
-                // origin by a cumulative factor it no longer carries.
-                eye64 = origin_true;
-                eye_cum = CumScale::unit();
-            } else {
-                // Fold the scaled apply's factored-out `2^emax` into
-                // the eye representation (rotated is in the new scaled
-                // units from here on).
-                eye_cum.mul_pow2_exp(rotated_exp);
-                // Bring a very negative eye exponent back into range
-                // before dividing the origin by it (the scaled rotated
-                // eye is divided by the same power of ten, preserving
-                // the representation): `origin / eye_cum` otherwise
-                // overflows to inf for eye_cum < ~1e-300.
-                if eye_cum.exp < -100 {
-                    let mut shift = -100 - eye_cum.exp;
-                    eye_cum.exp += shift;
-                    while shift > 0 {
-                        let step = shift.min(100);
-                        let d = 10f64.powi(step);
-                        for v in &mut rotated {
-                            *v /= d;
-                        }
-                        shift -= step;
-                    }
-                }
-                eye64 = [
-                    eye_cum.divide_value(origin_true[0]) + rotated[0],
-                    eye_cum.divide_value(origin_true[1]) + rotated[1],
-                    eye_cum.divide_value(origin_true[2]) + rotated[2],
-                ];
-            }
-            // Rescale the eye per ancestor when extreme (>1e150 or
-            // <1e-150 in magnitude — the unscaled composition overflowed
-            // f64 to inf/NaN, or underflowed to zero, mid-chain before a
-            // later opposite-huge ancestor could cancel it back): scale
-            // down/up preserving ratios and fold the factor into
-            // `eye_cum`, re-applied only at the final clamp below.
-            let eye_mag = eye64.iter().fold(0.0f64, |a, v| a.max(v.abs()));
-            if eye_mag > 0.0 && eye_mag.is_finite() && (eye_mag > 1e150 || eye_mag < 1e-150) {
-                // Exponent-split: divide by `2^k` stepwise with `k`
-                // folded into `eye_cum`, preserving small components'
-                // ratios (a single division by the magnitude rounded
-                // every component through one non-power-of-two quotient).
-                let e = pow2_floor_exp(eye_mag);
-                divide_by_pow2_exp(&mut eye64, e);
-                eye_cum.mul_pow2_exp(e);
+            // A zero ancestor matrix erases the rotated eye entirely:
+            // the addition below then yields exactly this ancestor's
+            // origin per component (rotated term is zero), with the
+            // per-component exponents reset by the normalization.
+            for i in 0..3 {
+                let (m, e) = add_pow2_scaled(rotated[i], rotated_exp, origin_true[i], 0);
+                eye64[i] = m;
+                eye_exp[i] = e;
             }
             // Unclamped through the composition: clamping each ancestor
             // step to the f32 range destroys opposite-huge cancellation
@@ -958,10 +1002,15 @@ fn active_camera_inner(
                 orient_col_exp[col] += emax + ne;
             }
         }
+        // Materialize per component in ≤256-exponent chunks
+        // (`mantissa × 2^exp`): a component whose true value exceeds
+        // the f64 range saturates to ±inf here and clamp64 bounds it
+        // to the f32 range; a tiny component underflows only when its
+        // true value itself is below the f64 range.
         let eye = Vec3::new(
-            clamp64(eye_cum.scale_value(eye64[0])) as f32,
-            clamp64(eye_cum.scale_value(eye64[1])) as f32,
-            clamp64(eye_cum.scale_value(eye64[2])) as f32,
+            clamp64(div_pow2_exp(eye64[0], -eye_exp[0])) as f32,
+            clamp64(div_pow2_exp(eye64[1], -eye_exp[1])) as f32,
+            clamp64(div_pow2_exp(eye64[2], -eye_exp[2])) as f32,
         );
         // Basis axes and determinant from the f64 composed orientation:
         // casting each entry to f32 first clamps opposite-huge columns

@@ -154,6 +154,17 @@ function flatElements(root: Element): Element[] {
   return out;
 }
 
+/** Guarded compareDocumentPosition predicate: a throwing comparison
+ *  (foreign/disconnected mock element) reads as "no match" for that
+ *  item, so .find() predicates fall through to the edge wrap instead of
+ *  aborting the whole Tab/boundary handler. */
+function docPositionMatches(el: Element, other: Element, preceding: boolean): boolean {
+  try {
+    const mask = preceding ? Node.DOCUMENT_POSITION_PRECEDING : Node.DOCUMENT_POSITION_FOLLOWING;
+    return !!(el.compareDocumentPosition(other) & mask);
+  } catch { return false; }
+}
+
 /** The topmost composed ancestor of `el` (its flat-tree root element). */
 function topmostComposedAncestor(el: Element): Element {
   let node: Element = el;
@@ -3338,8 +3349,8 @@ export function useModalFocus(
                 : innerItems.find((item) => (innerFlatPos.get(item) ?? -1) > innerActivePos);
             } else {
               target = event.shiftKey
-                ? [...innerItems].reverse().find((item) => !!(activeInFrame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING))
-                : innerItems.find((item) => !!(activeInFrame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING));
+                ? [...innerItems].reverse().find((item) => docPositionMatches(activeInFrame, item, true))
+                : innerItems.find((item) => docPositionMatches(activeInFrame, item, false));
             }
           }
           safeFocus(target ?? (event.shiftKey ? innerItems[innerItems.length - 1] : innerItems[0]));
@@ -3379,8 +3390,8 @@ export function useModalFocus(
             // item, Shift+Tab REVERSE-searches for the nearest preceding one
             // (not the first preceding in tab order).
             target = event.shiftKey
-              ? [...items].reverse().find((item) => !!(iframeElement.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING))
-              : items.find((item) => !!(iframeElement.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING));
+              ? [...items].reverse().find((item) => docPositionMatches(iframeElement, item, true))
+              : items.find((item) => docPositionMatches(iframeElement, item, false));
             target ??= event.shiftKey ? items[items.length - 1] : items[0];
           }
         }
@@ -3455,7 +3466,11 @@ export function useModalFocus(
             // (`compareDocumentPosition` does not order across shadow
             // boundaries, so positions come from the flat tree).
             const flatPos = new Map<Element, number>();
-            flatElements(dialog).forEach((el, i) => flatPos.set(el, i));
+            // Guarded flatElements: a throwing flat-tree walk leaves an
+            // empty map, so activePos stays undefined and the search
+            // falls through to the (guarded) document-position branch
+            // and then the edge wrap below.
+            try { flatElements(dialog).forEach((el, i) => flatPos.set(el, i)); } catch { /* fall through */ }
             const activePos = flatPos.get(active);
             if (activePos !== undefined) {
               target = event.shiftKey
@@ -3463,8 +3478,8 @@ export function useModalFocus(
                 : items.find((item) => item !== active && (flatPos.get(item) ?? -1) > activePos);
             } else {
               target = event.shiftKey
-                ? [...items].reverse().find((item) => item !== active && !!(active.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING))
-                : items.find((item) => item !== active && !!(active.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING));
+                ? [...items].reverse().find((item) => item !== active && docPositionMatches(active, item, true))
+                : items.find((item) => item !== active && docPositionMatches(active, item, false));
             }
             target ??= event.shiftKey ? items[items.length - 1] : items[0];
           }
@@ -3521,9 +3536,13 @@ export function useModalFocus(
     };
     const watchFrameLoad = (frame: HTMLIFrameElement) => {
       if (loadWatchedFrames.has(frame)) return;
-      loadWatchedFrames.add(frame);
       const onLoad = () => attachIframeListeners(frame);
-      frame.addEventListener('load', onLoad);
+      // Latch ONLY after addEventListener succeeds: a throwing
+      // registration (foreign frame mock) must leave the frame
+      // unwatched so a later scan can retry, instead of latching
+      // loadWatchedFrames forever with no listener actually attached.
+      try { frame.addEventListener('load', onLoad); } catch { return; }
+      loadWatchedFrames.add(frame);
       frameLoadHandlers.set(frame, onLoad);
       iframeCleanups.push(() => frame.removeEventListener('load', onLoad));
     };
@@ -3542,11 +3561,15 @@ export function useModalFocus(
             const shadow = (el as HTMLElement).shadowRoot ?? null;
             if (shadow) observeFrameShadowRoot(doc, shadow);
           } catch { /* shadow unreadable: keep scanning */ }
-          if (!isIframeElement(el as HTMLElement)) continue;
-          const sub = el as HTMLIFrameElement;
-          frameParentDocs.set(sub, doc);
-          watchFrameLoad(sub);
-          attachIframeListeners(sub);
+          // Per-frame try: one subframe whose watch/attach throws must
+          // not abort discovery of the remaining subframes.
+          try {
+            if (!isIframeElement(el as HTMLElement)) continue;
+            const sub = el as HTMLIFrameElement;
+            frameParentDocs.set(sub, doc);
+            watchFrameLoad(sub);
+            attachIframeListeners(sub);
+          } catch { /* this frame failed: keep scanning */ }
         }
       } catch { /* cross-origin subframe tree: boundary guard covers it */ }
     };
@@ -3650,10 +3673,14 @@ export function useModalFocus(
       for (const oldDoc of previousDocs) {
         if (oldDoc !== doc) detachIframeDoc(iframe, oldDoc);
       }
+      const handler = (event: KeyboardEvent) => onKey(event, iframe);
+      // Latch ONLY after addEventListener succeeds (watchFrameLoad
+      // parity): a throwing registration must leave the doc unattached
+      // so a later scan/load can retry, instead of latching
+      // attachedIframeDocs/docFrameOwner with no listener attached.
+      try { doc.addEventListener('keydown', handler, true); } catch { return; }
       attachedIframeDocs.add(doc);
       docFrameOwner.set(doc, iframe);
-      const handler = (event: KeyboardEvent) => onKey(event, iframe);
-      doc.addEventListener('keydown', handler, true);
       const keyHandlers = frameKeyHandlers.get(iframe) ?? [];
       keyHandlers.push({ doc, handler });
       frameKeyHandlers.set(iframe, keyHandlers);
@@ -3861,8 +3888,12 @@ export function useModalFocus(
       scannedFrames.clear();
       frames.forEach((frame) => scannedFrames.add(frame));
       for (const frame of frames) {
-        watchFrameLoad(frame);
-        attachIframeListeners(frame);
+        // Per-frame try: one frame whose watch/attach throws must not
+        // abort attaching the remaining frames in this scan.
+        try {
+          watchFrameLoad(frame);
+          attachIframeListeners(frame);
+        } catch { /* this frame failed: keep scanning */ }
       }
     };
     // Initial scan guarded: token/scope/listeners are already
@@ -4104,10 +4135,10 @@ export function useModalFocus(
           if (!rescue) {
             rescue = backward
               ? [...items].reverse().find(
-                (item) => !!(frame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING),
+                (item) => docPositionMatches(frame, item, true),
               ) ?? items[items.length - 1]
               : items.find(
-                (item) => !!(frame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING),
+                (item) => docPositionMatches(frame, item, false),
               ) ?? items[0];
           }
         }

@@ -9,7 +9,7 @@
 //! The point lives in the puppet's mesh space: centred on the layer, y up, the same space as the
 //! layer's local coordinates.
 
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 
 use crate::puppet::PuppetBone;
 
@@ -212,16 +212,43 @@ pub fn attachment_point(
     attachment_point_from_worlds(&world, attachments, name)
 }
 
+/// Whether the AFFINE part of `m` (the xyz of the first three axes
+/// plus the w-axis xyz translation) is finite. The bottom row
+/// (`x/y/z_axis.w`) and `w_axis.w` are projective terms the animators'
+/// `safe_inverse` never reads — a projective or non-finite bottom row
+/// must not condemn an otherwise well-conditioned affine bind.
+fn affine_is_finite(m: &Mat4) -> bool {
+    m.x_axis.truncate().is_finite()
+        && m.y_axis.truncate().is_finite()
+        && m.z_axis.truncate().is_finite()
+        && m.w_axis.truncate().is_finite()
+}
+
+/// `m` with its bottom row replaced by `(0, 0, 0, 1)`: the affine
+/// matrix `safe_inverse` inverts and the animators' skinning products
+/// are built from. Recovery multiplies affine parts only, so a
+/// projective/non-finite bottom row on either factor cannot poison
+/// the recovered posed world (or its perspective divide downstream).
+fn affine_part(m: &Mat4) -> Mat4 {
+    Mat4::from_cols(
+        Vec4::new(m.x_axis.x, m.x_axis.y, m.x_axis.z, 0.0),
+        Vec4::new(m.y_axis.x, m.y_axis.y, m.y_axis.z, 0.0),
+        Vec4::new(m.z_axis.x, m.z_axis.y, m.z_axis.z, 0.0),
+        Vec4::new(m.w_axis.x, m.w_axis.y, m.w_axis.z, 1.0),
+    )
+}
+
 /// Whether a bind world matrix is degenerate in the same sense the
 /// puppet animators' `safe_inverse` falls back to identity: singular
 /// (determinant tiny relative to the Hadamard bound, computed in f64),
-/// non-finite, or with a non-finite inverse. Skinning matrices built
-/// against such a bind are `posed * I` (the identity fallback), so
-/// recovering `skinning * bind` would collapse the pose through the
-/// degenerate bind (`posed * bind * local`) instead of preserving the
-/// finite posed world.
+/// non-finite (affine part — see `affine_is_finite`), or with a
+/// non-finite inverse. Skinning matrices built against such a bind
+/// are `posed * I` (the identity fallback), so recovering
+/// `skinning * bind` would collapse the pose through the degenerate
+/// bind (`posed * bind * local`) instead of preserving the finite
+/// posed world.
 fn bind_is_degenerate(m: &Mat4) -> bool {
-    if !m.is_finite() {
+    if !affine_is_finite(m) {
         return true;
     }
     let col = |c: glam::Vec4| (c.x as f64, c.y as f64, c.z as f64);
@@ -292,11 +319,16 @@ pub fn attachment_point_posed(
         .iter()
         .enumerate()
         .map(|(i, b)| match skinning.get(i) {
-            Some(s) if s.is_finite() => {
+            // Affine finiteness only (like the degenerate gate): a
+            // projective/non-finite bottom row on the skinning or
+            // bind matrix is ignored by `safe_inverse`-built
+            // skinning, and recovery multiplies the affine parts so
+            // the bottom row cannot poison the posed world.
+            Some(s) if affine_is_finite(s) => {
                 if bind_is_degenerate(b) {
-                    *s
+                    affine_part(s)
                 } else {
-                    *s * *b
+                    affine_part(s) * affine_part(b)
                 }
             }
             _ => *b,

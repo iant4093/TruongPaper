@@ -430,11 +430,15 @@ describe('createMockBackend (browser preview)', () => {
       ['playlist_delete', { playlistId: 'demo-playlist-1' }],
     ];
     for (const [cmd, args] of gated) {
-      // Steam admission refuses with the sidecar text; every other gated
-      // command refuses with the updater-shutdown text (Rust parity).
-      const pattern = cmd.startsWith('steam_')
-        ? /Steam session is shutting down/
-        : /shutting down to install an update/;
+      // Steam sign-in admission refuses with the sidecar text; the
+      // download command refuses PRE-track with the track_download
+      // text (Rust parity, round-44); every other gated command
+      // refuses with the updater-shutdown text.
+      const pattern = cmd === 'steam_download_workshop_item'
+        ? /Downloads are unavailable while TruongPaper is shutting down/
+        : cmd.startsWith('steam_')
+          ? /Steam session is shutting down/
+          : /shutting down to install an update/;
       expect(() => backend.handle(cmd, args), cmd).toThrow(pattern);
     }
     // Ungated reads on the same instance still work (the latch gates
@@ -1942,6 +1946,33 @@ describe('createMockBackend (browser preview)', () => {
     expect(withoutInterval.intervalSeconds).toBe(900);
   });
 
+  it('round-44 #91: playlist transition duration RTN window — inside clamps, at/beyond (incl. negative) falls back to 1.2 (drop-check mutant sensitive)', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const base = { playlistId: 'tr-rtn44', name: 'RTN', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] };
+    const durationOf = (durationSeconds: number) =>
+      (backend.handle('playlist_save', { playlist: { ...base, transition: { type: 'crossfade', durationSeconds } } }) as {
+        transition?: { durationSeconds: number };
+      }).transition?.durationSeconds;
+    const F32_MAX = 3.4028234663852886e38;
+    const BOUNDARY = F32_MAX + 2 ** 103;
+    // Exactly f32::MAX → finite → clamp to the 3.0 ceiling.
+    expect(durationOf(F32_MAX), 'f32::MAX clamps').toBe(3);
+    // Inside the RTN window → still finite f32::MAX → clamp, not fallback.
+    expect(durationOf(F32_MAX + 2 ** 102), 'inside window clamps').toBe(3);
+    // At the boundary → non-finite f32 → 1.2 default. Dropping the
+    // boundary check would fround to +Infinity and clamp to 3 — the
+    // 1.2 expectation kills that mutant.
+    expect(durationOf(BOUNDARY), 'at boundary falls back').toBe(Math.fround(1.2));
+    expect(durationOf(BOUNDARY * 2), 'beyond boundary falls back').toBe(Math.fround(1.2));
+    // Negative mirror: inside the window clamps to the 0.3 floor…
+    expect(durationOf(-F32_MAX), 'negative f32::MAX clamps to floor').toBe(Math.fround(0.3));
+    expect(durationOf(-(F32_MAX + 2 ** 102)), 'negative inside window clamps to floor').toBe(Math.fround(0.3));
+    // …at/beyond -boundary falls back to 1.2 (a dropped check would
+    // clamp -Infinity to the 0.3 floor).
+    expect(durationOf(-BOUNDARY), 'negative at boundary falls back').toBe(Math.fround(1.2));
+    expect(durationOf(-BOUNDARY * 2), 'negative beyond boundary falls back').toBe(Math.fround(1.2));
+  });
+
   it('parses steam_cancel_download ids and reports whether a download was running', () => {
     const backend = createMockBackend(() => {}, () => {});
     // Valid id, nothing running: Rust returns false (no download registered).
@@ -3394,35 +3425,37 @@ describe('createMockBackend (browser preview)', () => {
       .toThrow(/is not in the library/);
   });
 
-  it('padded VALID application ids are looked up RAW (Rust trims only for the blank check): rejected as not-in-library', () => {
-    // Rust `application_is_trusted`/`application_fingerprint`/
-    // `application_set_trusted` trim ONLY to test emptiness
-    // (`wallpaper_id.trim().is_empty()`), then pass the RAW id to the library
-    // lookup — a padded valid id is therefore NOT the library row: fingerprint
-    // and set_trusted fail "is not in the library" and is_trusted answers
-    // false. Trimming before lookup (the round-9 mock bug) would accept the
-    // padded forms and record trust under the trimmed key.
+  it('padded VALID application ids TRIM-RESOLVE to the stored row (round-44): fingerprint + set_trusted succeed under padded spellings', () => {
+    // CORRECTED (round-44): Rust `db::get_wallpaper` now trim-resolves
+    // (`resolve_stored_wallpaper_id`: exact-trimmed probe, then the
+    // first stored row whose trimmed id matches), and
+    // `application_fingerprint_for_db` reaches the row through it — a
+    // padded valid id fingerprints IDENTICALLY to the bare id, and
+    // set_trusted accepts it. (The pre-round-44 RAW-lookup premise of
+    // this leg is superseded; the blank-check still rejects
+    // whitespace-only ids, pinned elsewhere.) Same-spelling trust
+    // cells only: the cross-spelling trust-key cell (bare read after
+    // a padded write) differs between Rust's raw trust key and the
+    // mock's canonical store and is deliberately not pinned here.
     const backend = createMockBackend();
     const id = 'workshop:1100550912';
     const hex = backend.handle('application_fingerprint', { wallpaperId: id }) as string;
     for (const padded of [`  ${id}  `, `\t${id}`, `${id}\n`, ` ${id}`]) {
-      expect(() => backend.handle('application_fingerprint', { wallpaperId: padded }), JSON.stringify(padded))
-        .toThrow(/is not in the library/);
-      expect(() => backend.handle('application_set_trusted', { wallpaperId: padded, expectedFingerprint: hex }), JSON.stringify(padded))
-        .toThrow(/is not in the library/);
+      expect(backend.handle('application_fingerprint', { wallpaperId: padded }), JSON.stringify(padded)).toBe(hex);
       expect(backend.handle('application_is_trusted', { wallpaperId: padded }), JSON.stringify(padded)).toBe(false);
     }
-    // Nothing was trusted under the padded key by the rejected calls above…
-    expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(false);
-    // …and even after the REAL id is trusted, the padded form still does not
-    // resolve to that row (raw lookup misses; no trimmed-key aliasing).
-    expect(backend.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint: hex })).toBeNull();
-    expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(true);
-    for (const padded of [`  ${id}  `, `${id} `]) {
-      expect(backend.handle('application_is_trusted', { wallpaperId: padded }), JSON.stringify(padded)).toBe(false);
-      expect(() => backend.handle('application_fingerprint', { wallpaperId: padded }), JSON.stringify(padded))
-        .toThrow(/is not in the library/);
-    }
+    // A padded set_trusted lands (fingerprint verified against the
+    // resolved row) and the SAME padded spelling then reads trusted.
+    const padded = `  ${id}  `;
+    expect(backend.handle('application_set_trusted', { wallpaperId: padded, expectedFingerprint: hex })).toBeNull();
+    expect(backend.handle('application_is_trusted', { wallpaperId: padded })).toBe(true);
+    // Bare-id path still works on a fresh backend: set bare, read bare.
+    const fresh = createMockBackend();
+    const freshHex = fresh.handle('application_fingerprint', { wallpaperId: id }) as string;
+    expect(freshHex).toBe(hex);
+    expect(fresh.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint: freshHex })).toBeNull();
+    expect(fresh.handle('application_is_trusted', { wallpaperId: id })).toBe(true);
+    expect(fresh.handle('application_fingerprint', { wallpaperId: ` ${id}` })).toBe(hex);
   });
 
   it('only the FULL "<exe>|lib:|sha256:<hex>" fingerprint trusts (Rust): bare hex and lib-less forms reject', () => {
@@ -3875,6 +3908,32 @@ describe('round-42 mockTauri legs (slice 91)', () => {
     expect(keys).not.toContain('MON-64');
     expect(get().photoCaptionByMonitor['MON-00']).toEqual({ time: true, album: false, exif: false });
     expect(get().photoCaptionByMonitor['MON-63']).toEqual({ time: false, album: true, exif: false });
+    // Round-44 #91 bogus-FIRST twin: when the bogus duplicate sorts
+    // FIRST in raw-key order (a leading tab/space sorts before 'D'),
+    // IT is the first valid occurrence — validated, not skipped — so
+    // the whole update REJECTS on it and the stored captions are
+    // untouched. (The legs above pin the opposite order: valid first,
+    // bogus second skipped unvalidated.)
+    update({ 'DISPLAY-9': { exif: true } });
+    const beforeBogusFirst = structuredClone(get().photoCaptionByMonitor);
+    expect(() => update({
+      '\tDISPLAY-1': { time: 'bogus' } as never,
+      'DISPLAY-1': { time: true },
+    })).toThrow(/photoCaptionByMonitor values need boolean/);
+    expect(get().photoCaptionByMonitor, 'rejected on first: stored captions unchanged').toEqual(beforeBogusFirst);
+    // Non-object bogus first (leading space sorts before 'D'): same
+    // reject-on-first, stored captions unchanged.
+    expect(() => update({
+      ' DISPLAY-9': 'not-an-object' as never,
+      'DISPLAY-9': { time: true },
+    })).toThrow(/photoCaptionByMonitor values must be objects/);
+    expect(get().photoCaptionByMonitor).toEqual(beforeBogusFirst);
+    // Seq-form bogus first (leading newline sorts first): rejects too.
+    expect(() => update({
+      '\nDISPLAY-9': ['yes'] as never,
+      'DISPLAY-9': { album: true },
+    })).toThrow(/photoCaptionByMonitor values need boolean/);
+    expect(get().photoCaptionByMonitor).toEqual(beforeBogusFirst);
   });
 
   it('spanSourceId mock legs: stamped unconditionally in span mode (>1 display) even for none/pinned-web sources; absent in independent mode', () => {
@@ -4034,6 +4093,58 @@ describe('round-42 mockTauri legs (slice 91)', () => {
     // Negative mirror: -f32::MAX is finite → clamps to the 0.3 floor.
     update(-F32_MAX);
     expect(get(), 'negative f32::MAX clamps to floor').toBe(Math.fround(0.3));
+    // Round-44 #91: negative RTN window legs (each re-seeded to a
+    // distinct 1.5 prior so the landing is observable). Inside the
+    // window the magnitude still rounds to finite f32::MAX → floor;
+    // AT/beyond -boundary it rounds to -Infinity f32 → the 1.2
+    // fallback. A drop-the-boundary-check mutant (bare Math.fround +
+    // clamp) lands -Infinity clamped to the 0.3 floor at/beyond the
+    // boundary — distinct from the 1.2 fallback, so these legs kill it.
+    update(1.5);
+    update(-(F32_MAX + 2 ** 102));
+    expect(get(), 'negative inside RTN window clamps to floor').toBe(Math.fround(0.3));
+    update(1.5);
+    update(-BOUNDARY);
+    expect(get(), 'negative at boundary falls back to 1.2').toBe(Math.fround(1.2));
+    update(1.5);
+    update(-BOUNDARY * 2);
+    expect(get(), 'negative beyond boundary falls back to 1.2').toBe(Math.fround(1.2));
+  });
+
+  it('round-44 #91: adjustments RTN boundary — inside the f32 rounding window clamps to the bound, at/beyond it (incl. negative) falls back to the per-field default (drop-check mutant sensitive)', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const scene = 'workshop:2841928371';
+    const adjustments = () => backend.state().wallpapers.find((w) => w.wallpaperId === scene)!.adjustments as unknown as Record<string, unknown>;
+    const set = (value: unknown) => backend.handle('monitor_update_adjustments', { wallpaperId: scene, adjustments: value });
+    const F32_MAX = 3.4028234663852886e38;
+    const BOUNDARY = F32_MAX + 2 ** 103;
+    // Fields chosen so default ≠ either bound (brightness default 0 in
+    // [-0.5, 0.5]; zoom default 1 in [0.5, 2]): dropping the boundary
+    // check in numericField would fround to ±Infinity and CLAMP to the
+    // bound instead of falling back to the default — every at/beyond
+    // leg below distinguishes the two.
+    // Exactly f32::MAX (finite f32) → clamps to the bound.
+    set({ brightness: F32_MAX, zoom: -F32_MAX });
+    expect(adjustments().brightness, 'brightness at f32::MAX').toBe(0.5);
+    expect(adjustments().zoom, 'zoom at -f32::MAX').toBe(0.5);
+    // Strictly inside the RTN window → still finite f32::MAX → clamp.
+    set({ brightness: F32_MAX + 2 ** 102, zoom: -(F32_MAX + 2 ** 102) });
+    expect(adjustments().brightness, 'brightness inside window').toBe(0.5);
+    expect(adjustments().zoom, 'zoom negative inside window').toBe(0.5);
+    // At the boundary → non-finite f32 → per-field DEFAULT (0 / 1), not
+    // the clamp a dropped boundary check would produce (0.5 / 0.5).
+    set({ brightness: BOUNDARY, zoom: -BOUNDARY });
+    expect(adjustments().brightness, 'brightness at boundary falls back to default 0').toBe(0);
+    expect(adjustments().zoom, 'zoom at negative boundary falls back to default 1').toBe(1);
+    // Beyond the boundary (both signs) → default as well.
+    set({ brightness: BOUNDARY * 2, zoom: -(BOUNDARY * 2) });
+    expect(adjustments().brightness, 'brightness beyond boundary').toBe(0);
+    expect(adjustments().zoom, 'zoom beyond negative boundary').toBe(1);
+    // A boundary-magnitude write on one field does not disturb siblings:
+    // in-range fields in the same payload land normally.
+    set({ brightness: BOUNDARY, volume: 0.25 });
+    expect(adjustments().brightness).toBe(0);
+    expect(adjustments().volume).toBe(0.25);
   });
 
   it('round-43 #91: caption cap astral-vs-BMP ordering — code-point order keeps U+FFFD as the 64th key and drops the astral key (UTF-16 order would invert them)', () => {
@@ -4060,7 +4171,17 @@ describe('round-42 mockTauri legs (slice 91)', () => {
     expect(get()[bmp]).toEqual({ time: true, album: false, exif: false });
   });
 
-  it('round-43 #91: signed-in shutdown download — a post-shutdown Steam-source attempt emits 0% downloading then 0% error (and nothing for guest/signed-out)', async () => {
+  it('round-43 #91 + round-44 #91: signed-in shutdown download — Rust track_download refuses PRE-emit (exact refusal text, ZERO progress events for every source/sign-in state)', async () => {
+    // CORRECTED (round-44): the round-43 mock emitted a
+    // downloading→error pair before throwing 'Steam session is
+    // shutting down'. Rust (commands/steam.rs) calls
+    // `track_download` BEFORE the first emit_progress and propagates
+    // its refusal with `?` — the exact text is 'Downloads are
+    // unavailable while TruongPaper is shutting down' and NO progress
+    // event ever fires, for any source or sign-in state. The mock now
+    // mirrors Rust; these legs pin that (the round-44 explicit-source
+    // legs assert the same refusal, not a pair).
+    const REFUSAL = 'Downloads are unavailable while TruongPaper is shutting down';
     const events: Array<[string, unknown]> = [];
     const backend = createMockBackend((e, p) => events.push([e, p]), (fn) => fn());
     // Sign in for real (credentials + immediate 2FA finish).
@@ -4070,28 +4191,50 @@ describe('round-42 mockTauri legs (slice 91)', () => {
     expect(backend.handle('steam_account')).toBe('ian');
     backend.handle('runtime_shutdown_for_update');
     events.length = 0;
-    // The Rust download emits 0% downloading before admission, then
-    // its outer handler reports the admission failure as 0% error —
-    // BOTH emits land before the command throws.
+    // Default (Steam) source, signed in: pre-track refusal, no emits.
     expect(() => backend.handle('steam_download_workshop_item', { urlOrId: '3000000001' }))
-      .toThrow('Steam session is shutting down');
-    expect(events).toEqual([
-      ['steam-download://progress', { workshopId: '3000000001', title: 'Workshop Wallpaper #3000000001', progressPercent: 0, state: 'downloading' }],
-      ['steam-download://progress', { workshopId: '3000000001', title: 'Workshop Wallpaper #3000000001', progressPercent: 0, state: 'error', error: 'Steam session is shutting down' }],
-    ]);
-    // Guest (GGNetwork) source after shutdown: refuses, emits NOTHING
-    // (the downloading→error pair is Steam-source only).
+      .toThrow(REFUSAL);
+    expect(events).toEqual([]);
+    // Guest (GGNetwork) source: same pre-track refusal (track_download
+    // gates every source), still no emits.
     events.length = 0;
     expect(() => backend.handle('steam_download_workshop_item', { urlOrId: '3000000002', source: 'ggnetwork' }))
-      .toThrow('Steam session is shutting down');
+      .toThrow(REFUSAL);
     expect(events).toEqual([]);
-    // Signed-OUT Steam source after shutdown: also no emits (the pair
-    // is gated on a live signed-in account, not just the source).
+    // Signed-OUT Steam source: same refusal (the gate precedes the
+    // sign-in check), no emits.
     const signedOut = createMockBackend((e, p) => events.push([e, p]), (fn) => fn());
     signedOut.handle('runtime_shutdown_for_update');
     events.length = 0;
     expect(() => signedOut.handle('steam_download_workshop_item', { urlOrId: '3000000003' }))
-      .toThrow('Steam session is shutting down');
+      .toThrow(REFUSAL);
+    expect(events).toEqual([]);
+    // Round-44 #91: EXPLICIT source:'steam' and its externally-tagged
+    // map form while signed in take the SAME pre-track refusal with
+    // zero emits (resolved-source parity with the omitted source).
+    events.length = 0;
+    expect(() => backend.handle('steam_download_workshop_item', { urlOrId: '3000000004', source: 'steam' }))
+      .toThrow(REFUSAL);
+    expect(events).toEqual([]);
+    events.length = 0;
+    expect(() => backend.handle('steam_download_workshop_item', { urlOrId: '3000000005', source: { steam: null } }))
+      .toThrow(REFUSAL);
+    expect(events).toEqual([]);
+    // Round-44 #91 invalid-id PRECEDENCE: url parsing precedes the
+    // shutdown admission gate, so an unparseable id (even with the
+    // explicit Steam source, signed in, after shutdown) rejects with
+    // the INVALID error and emits NOTHING — never the shutdown refusal.
+    events.length = 0;
+    expect(() => backend.handle('steam_download_workshop_item', { urlOrId: 'not-an-id', source: 'steam' }))
+      .toThrow(/Invalid Steam Workshop URL or ID: not-an-id/);
+    expect(events).toEqual([]);
+    expect(() => backend.handle('steam_download_workshop_item', { urlOrId: '' }))
+      .toThrow(/Invalid Steam Workshop URL or ID/);
+    expect(events).toEqual([]);
+    // And the source-enum check precedes even the id parse: a bogus
+    // source + bogus id rejects as a SOURCE error, still with no emits.
+    expect(() => backend.handle('steam_download_workshop_item', { urlOrId: 'not-an-id', source: 'bogus-source' }))
+      .toThrow(/Unknown download source/);
     expect(events).toEqual([]);
   });
 
@@ -4145,6 +4288,82 @@ describe('round-42 mockTauri legs (slice 91)', () => {
     }) as { title: string; tags: string[] };
     expect(preview2.tags).toEqual(tagsSnapshot);
     expect(preview2.title).toBe(titleSnapshot);
+  });
+
+  it('round-44 #91: clone isolation extra returns — monitors_list nested source, settings_get nested captions, library_list nested blobs, photo_get_status currentPhotoByMonitor direct, backend.state()', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const scene = 'workshop:2841928371';
+    // --- monitors_list: mutating a returned monitor's NESTED
+    // activeSource / volume must not poison the stored monitor.
+    const monitorsOf = () => backend.handle('monitors_list') as Array<{
+      monitorId: string; volume: number; activeSource: { kind: string; wallpaperId?: string };
+    }>;
+    const monitorsSnapshot = structuredClone(monitorsOf());
+    const m0 = monitorsOf()[0];
+    m0.activeSource.kind = 'MUTATED-KIND';
+    m0.activeSource.wallpaperId = 'workshop:mutated';
+    m0.volume = 0.4242;
+    monitorsOf().push({ monitorId: 'DISPLAY-INJECTED', volume: 1, activeSource: { kind: 'none' } });
+    expect(monitorsOf(), 'monitors_list nested clone').toEqual(monitorsSnapshot);
+    // --- settings_get: mutating the NESTED photoCaptionByMonitor map
+    // (and a top-level field) must not poison stored settings.
+    backend.handle('settings_update', { settings: { photoCaptionByMonitor: { 'DISPLAY-1': { time: true } } } });
+    const settingsOf = () => backend.handle('settings_get') as {
+      fpsCap: number; photoCaptionByMonitor: Record<string, { time: boolean; album: boolean; exif: boolean }>;
+    };
+    const settingsSnapshot = structuredClone(settingsOf());
+    const settingsFirst = settingsOf();
+    settingsFirst.fpsCap = 999;
+    settingsFirst.photoCaptionByMonitor['DISPLAY-1'].time = false;
+    settingsFirst.photoCaptionByMonitor['DISPLAY-1'].album = true;
+    settingsFirst.photoCaptionByMonitor['DISPLAY-INJECTED'] = { time: true, album: true, exif: true };
+    expect(settingsOf(), 'settings_get nested caption clone').toEqual(settingsSnapshot);
+    // --- library_list_wallpapers: mutating NESTED userProperties /
+    // adjustments blobs must not poison the stored wallpaper.
+    const libraryOf = () =>
+      (backend.handle('library_list_wallpapers') as Array<{
+        wallpaperId: string; userProperties: Record<string, unknown>; adjustments: Record<string, unknown>;
+      }>).find((w) => w.wallpaperId === scene)!;
+    const librarySnapshot = structuredClone(libraryOf());
+    const libFirst = libraryOf();
+    libFirst.userProperties.injected_key = 'MUTATED';
+    libFirst.adjustments.volume = 0.31337;
+    libFirst.adjustments.fitMode = 'MUTATED-FIT';
+    expect(libraryOf(), 'library_list nested clone').toEqual(librarySnapshot);
+    // --- photo_get_status currentPhotoByMonitor DIRECT: mutating the
+    // returned current photo (and injecting a bogus monitor entry)
+    // must not poison the live assignment.
+    const statusOf = () => backend.handle('photo_get_status') as {
+      currentPhotoByMonitor: Record<string, Record<string, unknown> | null>;
+    };
+    const statusSnapshot = structuredClone(statusOf());
+    const statusFirst = statusOf();
+    const current = statusFirst.currentPhotoByMonitor['DISPLAY-1']!;
+    expect(current, 'precondition: DISPLAY-1 has a current photo').toBeTruthy();
+    current.id = 'MUTATED-CURRENT-ID';
+    current.albumSlug = 'mutated-album';
+    current.filePath = '/mutated.jpg';
+    statusFirst.currentPhotoByMonitor['DISPLAY-INJECTED'] = { id: 'injected-photo' };
+    expect(statusOf(), 'photo_get_status.currentPhotoByMonitor clone').toEqual(statusSnapshot);
+    // --- backend.state(): mutating EVERY nested slice of the returned
+    // snapshot must not poison the backend (re-read via state() AND
+    // via the handle() reads the slices mirror).
+    const stateFirst = backend.state();
+    const stateSnapshot = structuredClone(backend.state());
+    expect(stateSnapshot.settings.photoCaptionByMonitor!['DISPLAY-1']).toBeTruthy();
+    (stateFirst.settings as unknown as { fpsCap: number }).fpsCap = 999;
+    stateFirst.settings.photoCaptionByMonitor!['DISPLAY-1']!.time = false;
+    stateFirst.monitors[0].volume = 0.777;
+    (stateFirst.monitors[0].activeSource as { kind: string }).kind = 'MUTATED-STATE-KIND';
+    const stateScene = stateFirst.wallpapers.find((w) => w.wallpaperId === scene)!;
+    stateScene.userProperties.injected_state_key = 'MUTATED';
+    (stateScene.adjustments as unknown as Record<string, unknown>).volume = 0.111;
+    const stateCurrent = stateFirst.photoStatus.currentPhotoByMonitor['DISPLAY-1'];
+    if (stateCurrent) stateCurrent.id = 'MUTATED-STATE-PHOTO-ID';
+    stateFirst.savedAlbums.push({ albumSlug: 'injected-album' } as never);
+    expect(backend.state(), 'backend.state() deep clone').toEqual(stateSnapshot);
+    expect(settingsOf().fpsCap, 'state() mutation did not reach settings').toBe(settingsSnapshot.fpsCap);
+    expect(monitorsOf(), 'state() mutation did not reach monitors').toEqual(monitorsSnapshot);
   });
 
   it('round-43 #91: photo_remove_album — list deletion, enabled refill vs disabled no-refill, invalid rejects', () => {
@@ -4217,6 +4436,100 @@ describe('round-42 mockTauri legs (slice 91)', () => {
     }
   });
 
+  it('round-44 #91: photo_remove_album emit payloads — name/order/counter progression (post-delete status, refill-start, refill-end) and the disabled single-emit shape', () => {
+    type StatusPayload = {
+      isRefilling: boolean; downloadsToday: number; rateLimitRemaining: number; cachedBytes: number;
+      unusedQueue: Array<{ width: number | null; height: number | null }>; albumTitles: Record<string, string>;
+    };
+    const orientationOf = (p: { width: number | null; height: number | null }) =>
+      (p.width !== null && p.height !== null && p.height > p.width ? 'portrait' : 'landscape');
+    const count = (q: StatusPayload['unusedQueue'], o: string) => q.filter((p) => orientationOf(p) === o).length;
+    // ENABLED removal: exactly three photo-queue://updated emits, in
+    // order — (1) post-delete status BEFORE the refill moves any
+    // counter, (2) refill-start (isRefilling true, counters still
+    // pre-refill), (3) refill-end (counters landed, queue topped).
+    {
+      const events: Array<[string, unknown]> = [];
+      const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+      const status = () => backend.handle('photo_get_status') as StatusPayload;
+      const before = status();
+      const expectedDownloads = (5 - count(before.unusedQueue, 'landscape')) + (5 - count(before.unusedQueue, 'portrait'));
+      expect(expectedDownloads).toBeGreaterThan(0);
+      const eventsBefore = events.length;
+      backend.handle('photo_remove_album', { albumSlug: 'bald-mountain-11-1' });
+      const emitted = events.slice(eventsBefore);
+      expect(emitted.map(([name]) => name), 'emit names+order').toEqual([
+        'photo-queue://updated', 'photo-queue://updated', 'photo-queue://updated',
+      ]);
+      const [postDelete, refillStart, refillEnd] = emitted.map(([, p]) => p as StatusPayload);
+      // (1) post-delete: counters untouched, not refilling yet.
+      expect(postDelete.isRefilling).toBe(false);
+      expect(postDelete.downloadsToday).toBe(before.downloadsToday);
+      expect(postDelete.rateLimitRemaining).toBe(before.rateLimitRemaining);
+      expect(postDelete.cachedBytes).toBe(before.cachedBytes);
+      // (2) refill-start: same counters, isRefilling flipped on.
+      expect(refillStart.isRefilling).toBe(true);
+      expect(refillStart.downloadsToday).toBe(before.downloadsToday);
+      expect(refillStart.rateLimitRemaining).toBe(before.rateLimitRemaining);
+      expect(refillStart.cachedBytes).toBe(before.cachedBytes);
+      // (3) refill-end: counters landed exactly the topped-up downloads,
+      // queue at 5+5, isRefilling off — and equal to a fresh status read.
+      expect(refillEnd.isRefilling).toBe(false);
+      expect(refillEnd.downloadsToday).toBe(before.downloadsToday + expectedDownloads);
+      expect(refillEnd.rateLimitRemaining).toBe(before.rateLimitRemaining - expectedDownloads);
+      expect(refillEnd.cachedBytes).toBeGreaterThan(before.cachedBytes);
+      expect(count(refillEnd.unusedQueue, 'landscape')).toBe(5);
+      expect(count(refillEnd.unusedQueue, 'portrait')).toBe(5);
+      expect(refillEnd).toEqual(status());
+    }
+    // DISABLED removal: exactly ONE emit (the post-delete status), with
+    // counters/queue identical to before and the album title gone.
+    {
+      const events: Array<[string, unknown]> = [];
+      const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+      backend.handle('photo_toggle_album', { albumSlug: 'bald-mountain-11-1', enabled: false });
+      const status = () => backend.handle('photo_get_status') as StatusPayload;
+      const before = structuredClone(status());
+      const eventsBefore = events.length;
+      backend.handle('photo_remove_album', { albumSlug: 'bald-mountain-11-1' });
+      const emitted = events.slice(eventsBefore);
+      expect(emitted.map(([name]) => name)).toEqual(['photo-queue://updated']);
+      const only = emitted[0][1] as StatusPayload;
+      expect(only.isRefilling).toBe(false);
+      expect(only.downloadsToday).toBe(before.downloadsToday);
+      expect(only.rateLimitRemaining).toBe(before.rateLimitRemaining);
+      expect(only.cachedBytes).toBe(before.cachedBytes);
+      expect(only.unusedQueue.map((p) => [p.width, p.height])).toEqual(before.unusedQueue.map((p) => [p.width, p.height]));
+    }
+  });
+
+  it('round-44 #91: photo_remove_album/photo_toggle_album URL-form positives — canonical slug resolution for URL/padded/uppercase spellings, canonical slug in the not-saved error', () => {
+    const albumsOf = (backend: ReturnType<typeof createMockBackend>) =>
+      backend.handle('photo_list_albums') as Array<{ albumSlug: string; isEnabled: boolean }>;
+    const urlForms = [
+      'https://iantruongphotography.com/album/bald-mountain-11-1',
+      '  https://IANTRUONGPHOTOGRAPHY.COM/ALBUM/Bald-Mountain-11-1/  ',
+      'https://iantruongphotography.com/album/bald-mountain-11-1/?ref=test',
+      'BALD-MOUNTAIN-11-1',
+    ];
+    for (const form of urlForms) {
+      const backend = createMockBackend(() => {}, () => {});
+      expect(albumsOf(backend).find((a) => a.albumSlug === 'bald-mountain-11-1')?.isEnabled, form).toBe(true);
+      expect(backend.handle('photo_toggle_album', { albumSlug: form, enabled: false }), form).toBeNull();
+      expect(albumsOf(backend).find((a) => a.albumSlug === 'bald-mountain-11-1')?.isEnabled, form).toBe(false);
+      expect(backend.handle('photo_toggle_album', { albumSlug: form, enabled: true }), form).toBeNull();
+      expect(albumsOf(backend).find((a) => a.albumSlug === 'bald-mountain-11-1')?.isEnabled, form).toBe(true);
+      expect(backend.handle('photo_remove_album', { albumSlug: form }), form).toBeNull();
+      expect(albumsOf(backend).map((a) => a.albumSlug), form).not.toContain('bald-mountain-11-1');
+    }
+    // Not-saved errors name the CANONICAL slug, whatever the spelling.
+    const backend = createMockBackend(() => {}, () => {});
+    expect(() => backend.handle('photo_remove_album', { albumSlug: 'HTTPS://IANTRUONGPHOTOGRAPHY.COM/album/Cape-Horn-11-7/' }))
+      .toThrow(`Album 'cape-horn-11-7' is not saved`);
+    expect(() => backend.handle('photo_toggle_album', { albumSlug: 'https://iantruongphotography.com/album/Cape-Horn-11-7', enabled: true }))
+      .toThrow(`Album 'cape-horn-11-7' is not saved`);
+  });
+
   it('round-43 #91: monitor_update_property validation — key bounds/types, value bounds/types, unknown wallpaper, precedence', () => {
     const backend = createMockBackend(() => {}, () => {});
     const scene = 'workshop:2841928371';
@@ -4268,6 +4581,43 @@ describe('round-42 mockTauri legs (slice 91)', () => {
     expect(props().wx_max).toBe(3.4028234663852886e38);
     update({ wallpaperId: scene, propKey: 'wx_bool', propValue: false });
     expect(props().wx_bool).toBe(false);
+    // Round-44 #91: Rust-trim legs for THIS handler — U+0085 (NEL) IS
+    // Rust whitespace (trimmed), U+FEFF is NOT (kept verbatim); JS
+    // trim() does the exact opposite on both, so a JS-trim mirror
+    // fails every leg below.
+    update({ wallpaperId: scene, propKey: '\u0085nel_key\u0085', propValue: 'nel-value' });
+    expect(props().nel_key, 'NEL-padded key stored trimmed').toBe('nel-value');
+    expect(Object.hasOwn(props(), '\u0085nel_key\u0085')).toBe(false);
+    update({ wallpaperId: scene, propKey: '\ufefffeff_key', propValue: 'feff-value' });
+    expect(props()['\ufefffeff_key'], 'FEFF-padded key stored verbatim').toBe('feff-value');
+    expect(props().feff_key, 'FEFF must not be trimmed into the bare key').toBeUndefined();
+    // FEFF-only key is one Rust character (valid, stored verbatim);
+    // a NEL-only key trims to blank and rejects.
+    update({ wallpaperId: scene, propKey: '\ufeff', propValue: 'feff-only' });
+    expect(props()['\ufeff']).toBe('feff-only');
+    expect(() => update({ wallpaperId: scene, propKey: '\u0085', propValue: 1 }))
+      .toThrow(/Property key must be 1-128/);
+    // Mixed edges: NEL trims at both ends, the FEFF inside survives.
+    update({ wallpaperId: scene, propKey: '\u0085\ufeffmix\u0085', propValue: 'mix-value' });
+    expect(props()['\ufeffmix'], 'NEL trimmed, FEFF retained').toBe('mix-value');
+    // Round-44 #91: astral EXACT-bound valid legs — 128 code points is
+    // a valid key and 4096 code points a valid string value even
+    // though their UTF-16 lengths are 256/8192 (a `.length`-based
+    // mirror would wrongly reject both). The over-bound astral twins
+    // (129/4097) already reject above.
+    const astralKey = '\u{1F600}'.repeat(128);
+    expect([...astralKey].length).toBe(128);
+    expect(astralKey.length).toBe(256);
+    update({ wallpaperId: scene, propKey: astralKey, propValue: 'astral-key-value' });
+    expect(props()[astralKey]).toBe('astral-key-value');
+    const astralValue = '\u{1F600}'.repeat(4096);
+    expect([...astralValue].length).toBe(4096);
+    expect(astralValue.length).toBe(8192);
+    update({ wallpaperId: scene, propKey: 'astral_value_key', propValue: astralValue });
+    expect(props().astral_value_key).toBe(astralValue);
+    // Astral key at the exact bound, NEL-padded: trims to 128cp, valid.
+    update({ wallpaperId: scene, propKey: `\u0085${astralKey}\u0085`, propValue: 'padded-astral' });
+    expect(props()[astralKey]).toBe('padded-astral');
   });
 
   it('round-43 #91: playlist_export >5MiB cap — exactly 5MiB passes, one byte over (and multibyte overruns) reject with the byte count', () => {

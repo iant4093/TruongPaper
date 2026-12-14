@@ -160,6 +160,36 @@ pub fn sensitivity_gain(sensitivity: f32) -> f32 {
     }
 }
 
+/// Drops a superseded duplicate bridge off the caller's thread: its
+/// worker handle stops and *joins* the capture thread on drop, and
+/// the demand-path retry in [`latest_frame`] runs inside the render
+/// frame — joining there stalls the frame on a slow device teardown.
+/// A detached thread performs the join instead (never awaited here).
+/// If spawning it fails (resource exhaustion), the duplicate —
+/// held in a shared slot the failed closure's drop cannot reach —
+/// is leaked without a join rather than blocking the caller: a
+/// leaked duplicate worker is recoverable, a wedged frame loop is
+/// not.
+fn drop_loser_offloaded(loser: Option<AudioBridge>) {
+    let Some(loser) = loser else {
+        return;
+    };
+    let shared = Arc::new(Mutex::new(Some(loser)));
+    let thread_shared = Arc::clone(&shared);
+    let spawned = std::thread::Builder::new()
+        .name("truongpaper-audio-loser".into())
+        .spawn(move || {
+            let bridge = { thread_shared.lock().take() };
+            drop(bridge);
+        });
+    if let Err(err) = spawned {
+        tracing::warn!(
+            "audio bridge loser drop thread spawn failed ({err}); leaking the duplicate worker"
+        );
+        std::mem::forget(shared);
+    }
+}
+
 /// `Some(sensitivity)` = an audio-reactive wallpaper is playing (starts / resumes the worker);
 /// `None` suspends it: the worker stops, joins and releases the capture device.
 ///
@@ -284,8 +314,10 @@ fn set_demand_gated(demand: Option<f32>, expected_seq: Option<u64>) {
                 }
             };
             // A concurrent caller won the race (or demand moved on): stop our duplicate
-            // outside the lock.
-            drop(loser);
+            // outside the lock — offloaded, because the drop joins the
+            // duplicate worker thread and this call may be the
+            // `latest_frame` demand-path retry on the render thread.
+            drop_loser_offloaded(loser);
             if BRIDGE.lock().is_some() {
                 clear_spawn_retry_if_current(seq);
             }

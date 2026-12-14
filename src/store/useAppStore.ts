@@ -1852,12 +1852,26 @@ export const useAppStore = create<AppState>((set, get) => {
    *  album / toggling off a user's toggle). Falls back to a start-of-run
    *  capture only for a caller with no snapshot read to pair with. */
   const migrateLegacyLists = (backendAlbums: SavedAlbum[], mutationSeqBaseline?: Map<string, number>, committedSeqBaseline?: Map<string, number>): Promise<void> => {
+    // Shape guard: a non-array backend snapshot is a failed read, not an
+    // empty backend — never migrate (and never write the migrated flag or
+    // delete the legacy keys) on its strength.
+    let isList = false;
+    try { isList = Array.isArray(backendAlbums); } catch { isList = false; }
+    if (!isList) return Promise.resolve();
     if (migrating) return migrating;
     migrating = runMigration(backendAlbums, mutationSeqBaseline, committedSeqBaseline).finally(() => { migrating = null; });
     return migrating;
   };
   const runMigration = async (backendAlbums: SavedAlbum[], mutationSeqBaseline?: Map<string, number>, committedSeqBaseline?: Map<string, number>) => {
-    if (readJson<boolean>(MIGRATED_KEY, false)) return;
+    // Strict migrated check: only the boolean `true` written by a completed
+    // migration counts — a truthy non-boolean leftover is not completion.
+    if (readJson<unknown>(MIGRATED_KEY, false) === true) return;
+    // Array-only iteration (defense in depth for direct runMigration-sized
+    // shapes): a non-array snapshot returns here, before the try whose
+    // catch would write the migrated flag and delete the legacy keys.
+    let backendIsArray = false;
+    try { backendIsArray = Array.isArray(backendAlbums); } catch { backendIsArray = false; }
+    if (!backendIsArray) return;
     try {
       // Validate the stored payload: `readJson` returns whatever JSON was
       // stored (an older/corrupt build may have written a non-array), and a
@@ -1906,7 +1920,7 @@ export const useAppStore = create<AppState>((set, get) => {
         for (const k of stampKeysForSlug(legacyAlbum.albumSlug)) legacyAlbumBySlugKey.set(k, legacyAlbum);
       }
       const backendAlbumBySlugKey = new Map<string, SavedAlbum>();
-      for (const backendAlbum of backendAlbums) {
+      for (const backendAlbum of (Array.isArray(backendAlbums) ? backendAlbums : [])) {
         if (!backendAlbum || typeof backendAlbum.albumSlug !== 'string') continue;
         for (const k of stampKeysForSlug(backendAlbum.albumSlug)) backendAlbumBySlugKey.set(k, backendAlbum);
       }
@@ -1957,7 +1971,7 @@ export const useAppStore = create<AppState>((set, get) => {
       // add/toggle leaves the slug PRESENT in the snapshot and is covered
       // by the `> baseline` check / the legacy filter instead.
       const backendAlbumSlugKeys = new Set<string>();
-      for (const backendAlbum of backendAlbums) {
+      for (const backendAlbum of (Array.isArray(backendAlbums) ? backendAlbums : [])) {
         if (!backendAlbum || typeof backendAlbum.albumSlug !== 'string') continue;
         backendAlbumSlugKeys.add(backendAlbum.albumSlug);
         const canonicalBackendSlug = parseCanonicalAlbumSlug(backendAlbum.albumSlug);
@@ -2456,7 +2470,7 @@ export const useAppStore = create<AppState>((set, get) => {
         return;
       }
       // Optional slices fail soft: one command's error must not wipe the state it already has.
-      const [photoStatus, monitors, wallpapers, settings, playlists, steamAccount, savedAlbums, presets] = await Promise.all([
+      const [photoStatus, monitors, wallpapers, settings, playlists, steamAccount, savedAlbumsRaw, presets] = await Promise.all([
         invoke<PhotoStatus>('photo_get_status'),
         invoke<MonitorInfo[]>('monitors_list'),
         invoke<WallpaperItem[]>('library_list_wallpapers'),
@@ -2466,6 +2480,18 @@ export const useAppStore = create<AppState>((set, get) => {
         invoke<SavedAlbum[]>('photo_list_albums').catch(() => null),
         invoke<Record<string, WallpaperPreset[]>>('wallpaper_list_presets').catch(() => null),
       ]);
+      // Shape guard: a non-array resolution is a soft FAILURE (like the
+      // caught-null path), never a landed list — normalize it to null so
+      // the previous albums survive, `albumsLoadFailed` settles true, the
+      // slice does not claim loaded, and migration is not called below
+      // (no migrated flag / legacy-key deletion on a malformed read). The
+      // caught-null throw path keeps its settled-loaded semantics above.
+      let savedAlbums: SavedAlbum[] | null = null;
+      let albumsShapeFailed = false;
+      try {
+        if (Array.isArray(savedAlbumsRaw)) savedAlbums = savedAlbumsRaw;
+        else if (savedAlbumsRaw !== null) albumsShapeFailed = true;
+      } catch { albumsShapeFailed = true; }
       // A newer load started meanwhile; its snapshot is fresher than this one.
       if (seq !== loadAllSeq) return;
       // Live data that landed during the flight owns its slices; settings/playlists/
@@ -2513,8 +2539,8 @@ export const useAppStore = create<AppState>((set, get) => {
           // succeeded or soft-failed (caught null), with `*LoadFailed`
           // marking the soft-failure. A stale (discarded) snapshot keeps
           // the prior flags, like `playlistsLoaded` below.
-          savedAlbumsLoaded: albumsStale ? state.savedAlbumsLoaded : true,
-          albumsLoadFailed: albumsStale ? state.albumsLoadFailed : savedAlbums === null,
+          savedAlbumsLoaded: albumsStale ? state.savedAlbumsLoaded : !albumsShapeFailed,
+          albumsLoadFailed: albumsStale ? state.albumsLoadFailed : albumsShapeFailed || savedAlbums === null,
           presetsLoaded: presetsStale ? state.presetsLoaded : true,
           presetsLoadFailed: presetsStale ? state.presetsLoadFailed : presets === null,
           presetsByWallpaper: effectivePresets,
@@ -2573,7 +2599,7 @@ export const useAppStore = create<AppState>((set, get) => {
       // Monitor-removal / supersede landing (same rule as the light path):
       // evict a trust occupant this landing orphaned and promote the queue.
       promoteQueuedUntrustedApplication();
-      if (savedAlbums) void migrateLegacyLists(savedAlbums, albumMutationSeqBySlugAtLoadStart, albumCommittedSeqBySlugAtLoadStart);
+      if (Array.isArray(savedAlbums)) void migrateLegacyLists(savedAlbums, albumMutationSeqBySlugAtLoadStart, albumCommittedSeqBySlugAtLoadStart);
   };
 
   /**
@@ -3557,6 +3583,14 @@ export const useAppStore = create<AppState>((set, get) => {
       const seq = ++catalogSeq;
       try {
         const publicCatalog = await invoke<PublicCatalogAlbum[]>('photo_fetch_public_catalog');
+        // Shape guard: a non-array resolution is a fetch FAILURE, never a
+        // success — do not record it as the last successful catalog and do
+        // not publish it over `publicCatalog` (the catch below restores the
+        // last successful catalog for the newest fetch and rethrows, so a
+        // caller waiting on ready/error sees the failure, not a bogus ready).
+        let catalogIsArray = false;
+        try { catalogIsArray = Array.isArray(publicCatalog); } catch { catalogIsArray = false; }
+        if (!catalogIsArray) throw new Error('photo_fetch_public_catalog returned a non-array catalog');
         // Record the newest success: a newer fetch failing later falls back to
         // it, and an older success resolving after that failure still lands
         // (its seq is then the newest success). A stale success resolving after
@@ -3953,7 +3987,94 @@ export const useAppStore = create<AppState>((set, get) => {
       // checked against these at landing below.
       const favoriteSeqAtFlightStart = new Map(favoriteSeqByWallpaper);
       const favoriteSettledSeqAtFlightStart = new Map(favoriteSettledSeqByWallpaper);
-      const item = await invoke<WallpaperItem>('library_import_local', { path });
+      const rawItem = await invoke<WallpaperItem>('library_import_local', { path });
+      // Shape guard (post-commit): the backend has ALREADY imported the row
+      // when this resolves, so a malformed payload (null/non-object, a
+      // missing/non-string `wallpaperId`, wrong-typed core fields, or a
+      // throwing getter) must never throw here — that would report a
+      // landed import as failed and skip the upsert/selection. Snapshot
+      // the readable fields ONCE (the spread is the single guarded read;
+      // a throwing getter degrades the whole snapshot to null), resolve
+      // the id from the returned id fields, and synthesize a usable item
+      // from the request path for anything missing/invalid. The
+      // tombstone-suppressed path below still throws CancelledError.
+      let itemBase: Record<string, unknown> | null = null;
+      try {
+        if (rawItem && typeof rawItem === 'object' && !Array.isArray(rawItem)) {
+          itemBase = { ...(rawItem as unknown as Record<string, unknown>) };
+        }
+      } catch { itemBase = null; }
+      const pathSegments = (() => {
+        try { return String(path ?? '').split(/[\\/]+/).filter(Boolean); } catch { return [] as string[]; }
+      })();
+      const lastSegment = pathSegments[pathSegments.length - 1] ?? 'wallpaper';
+      const stemFromPath = lastSegment.replace(/\.[^.]*$/, '') || lastSegment;
+      const slugFromPath = stemFromPath.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'item';
+      const resolvedItemId = ((): string | null => {
+        if (!itemBase) return null;
+        for (const field of ['wallpaperId', 'id', 'wallpaper_id'] as const) {
+          try {
+            const value: unknown = itemBase[field];
+            if (typeof value === 'string' && value) return value;
+          } catch { /* try the next id field */ }
+        }
+        return null;
+      })();
+      const usableTitle = typeof itemBase?.title === 'string' && itemBase.title ? itemBase.title : (stemFromPath || 'Untitled');
+      const usableType: WallpaperItem['type'] = (
+        itemBase?.type === 'scene' || itemBase?.type === 'web' || itemBase?.type === 'video'
+        || itemBase?.type === 'application' || itemBase?.type === 'photo'
+          ? itemBase.type
+          : (/\.(mp4|mov|webm|mkv|avi|m4v)$/i.test(lastSegment) ? 'video' : 'scene')
+      );
+      // Usable-id fast path: land the snapshotted returned item as-is
+      // (mirroring addAlbum's resolved-slug path) — later reads use this
+      // plain snapshot, never the returned object's getters again. Fields
+      // PRESENT but wrong-typed are normalized to the synthesized values
+      // (a numeric title would throw in the sorted upsert); fields absent
+      // stay absent, preserving sparse returned items exactly.
+      let fastPathItem: WallpaperItem | null = null;
+      if (resolvedItemId !== null && itemBase) {
+        const snap: Record<string, unknown> = { ...itemBase, wallpaperId: resolvedItemId };
+        if (Object.hasOwn(snap, 'title') && !(typeof snap.title === 'string' && snap.title)) snap.title = usableTitle;
+        if (Object.hasOwn(snap, 'type') && snap.type !== 'scene' && snap.type !== 'web' && snap.type !== 'video' && snap.type !== 'application' && snap.type !== 'photo') snap.type = usableType;
+        if (Object.hasOwn(snap, 'previewPath') && typeof snap.previewPath !== 'string') snap.previewPath = '';
+        if (Object.hasOwn(snap, 'installDir') && !(typeof snap.installDir === 'string' && snap.installDir)) snap.installDir = String(path ?? '');
+        if (Object.hasOwn(snap, 'bytes') && !(typeof snap.bytes === 'number' && Number.isFinite(snap.bytes) && snap.bytes >= 0)) snap.bytes = 0;
+        if (Object.hasOwn(snap, 'audioReactive') && typeof snap.audioReactive !== 'boolean') snap.audioReactive = false;
+        if (Object.hasOwn(snap, 'windowsOnly') && typeof snap.windowsOnly !== 'boolean') snap.windowsOnly = false;
+        if (Object.hasOwn(snap, 'projectJson') && !(snap.projectJson && typeof snap.projectJson === 'object' && !Array.isArray(snap.projectJson))) {
+          snap.projectJson = { title: usableTitle, type: usableType, file: usableType === 'video' ? `${slugFromPath}.mp4` : 'scene.json', general: { properties: {} } };
+        }
+        if (Object.hasOwn(snap, 'userProperties') && !(snap.userProperties && typeof snap.userProperties === 'object' && !Array.isArray(snap.userProperties))) snap.userProperties = {};
+        if (Object.hasOwn(snap, 'adjustments') && !(snap.adjustments && typeof snap.adjustments === 'object' && !Array.isArray(snap.adjustments))) {
+          snap.adjustments = { volume: 1, muted: false, audioSensitivity: 1, playbackSpeed: 1, fitMode: 'fill', zoom: 1, offsetX: 0, offsetY: 0, brightness: 0, contrast: 1, saturation: 1, hueShift: 0 };
+        }
+        if (Object.hasOwn(snap, 'isFavorite') && typeof snap.isFavorite !== 'boolean') delete snap.isFavorite;
+        if (Object.hasOwn(snap, 'workshopId') && !(typeof snap.workshopId === 'string' && snap.workshopId)) delete snap.workshopId;
+        fastPathItem = snap as unknown as WallpaperItem;
+      }
+      const item: WallpaperItem = fastPathItem ?? {
+        wallpaperId: `local:${slugFromPath}`,
+        ...(typeof itemBase?.workshopId === 'string' && itemBase.workshopId ? { workshopId: itemBase.workshopId } : {}),
+        title: usableTitle,
+        type: usableType,
+        previewPath: typeof itemBase?.previewPath === 'string' ? itemBase.previewPath : '',
+        installDir: typeof itemBase?.installDir === 'string' && itemBase.installDir ? itemBase.installDir : String(path ?? ''),
+        bytes: typeof itemBase?.bytes === 'number' && Number.isFinite(itemBase.bytes) && itemBase.bytes >= 0 ? itemBase.bytes : 0,
+        audioReactive: typeof itemBase?.audioReactive === 'boolean' ? itemBase.audioReactive : false,
+        windowsOnly: typeof itemBase?.windowsOnly === 'boolean' ? itemBase.windowsOnly : false,
+        projectJson: itemBase?.projectJson && typeof itemBase.projectJson === 'object' && !Array.isArray(itemBase.projectJson)
+          ? itemBase.projectJson as WallpaperItem['projectJson']
+          : { title: usableTitle, type: usableType, file: usableType === 'video' ? `${slugFromPath}.mp4` : 'scene.json', general: { properties: {} } },
+        userProperties: itemBase?.userProperties && typeof itemBase.userProperties === 'object' && !Array.isArray(itemBase.userProperties)
+          ? itemBase.userProperties as WallpaperItem['userProperties']
+          : {},
+        adjustments: itemBase?.adjustments && typeof itemBase.adjustments === 'object' && !Array.isArray(itemBase.adjustments)
+          ? itemBase.adjustments as WallpaperItem['adjustments']
+          : { volume: 1, muted: false, audioSensitivity: 1, playbackSpeed: 1, fitMode: 'fill', zoom: 1, offsetX: 0, offsetY: 0, brightness: 0, contrast: 1, saturation: 1, hueShift: 0 },
+        ...(typeof itemBase?.isFavorite === 'boolean' ? { isFavorite: itemBase.isFavorite } : {}),
+      };
       if (wasDeletedDuringFlight(item.wallpaperId, deleteGenerationsAtCapture, deleteInFlightAtStart)) {
         // Tombstone-suppressed is NOT a success: the row was deleted while
         // this import flew, so reporting the import as landed would be

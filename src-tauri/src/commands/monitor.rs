@@ -1816,6 +1816,11 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".pif")
         || lower.ends_with(".application")
         || lower.ends_with(".appref-ms")
+        // Remote Desktop connection files (`.rdp`): an `mstsc` host
+        // loads one by path and it names the target/credentials/
+        // gateways to connect with — bound like the launch artefacts
+        // above.
+        || lower.ends_with(".rdp")
         // ClickOnce / XBAP deployment manifests a shell/host launches by
         // path (`.xbap` browser applications, `.vsto` Office/VSTO
         // deployment manifests, `.appinstaller` ClickOnce installer
@@ -1905,6 +1910,11 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".pck")
         || lower.ends_with(".pak")
         || lower.ends_with(".win")
+        // Doom/Heretic/Hexen WAD containers (`.wad`, `IWAD`/`PWAD`
+        // magics — also probed in `bytes_have_loadable_magic`, along
+        // with the Quake `WAD2`/`WAD3` forms): an engine loads the
+        // packaged levels/lumps beside the executable by path.
+        || lower.ends_with(".wad")
         || lower.ends_with(".pm")
         || lower.ends_with(".luac")
         // CPython startup companions: `.pth` files in a site-packages
@@ -1957,6 +1967,14 @@ fn is_executable_companion_name(name: &str) -> bool {
         // in `bytes_have_loadable_magic`): packaged extension code a
         // browser host installs/loads by path.
         || lower.ends_with(".crx")
+        // Unix archive (`ar`) formats a toolchain/link host loads by
+        // path: static libraries (`.a`), Debian packages (`.deb`,
+        // themselves `ar` containers) and Windows import/static
+        // libraries (`.lib`) — the `!<arch>`/`!<thin>` magics are
+        // also probed in `bytes_have_loadable_magic`.
+        || lower.ends_with(".a")
+        || lower.ends_with(".deb")
+        || lower.ends_with(".lib")
         // Other archive containers a host/tool can extract and load code
         // from by path (their magics are probed in
         // `bytes_have_loadable_magic`; `.tgz` is also subsumed by `.gz`
@@ -2227,6 +2245,12 @@ fn bytes_have_loadable_magic(bytes: &[u8]) -> bool {
     if bytes.starts_with(&[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]) || bytes.starts_with(b"MSCF") {
         return true;
     }
+    // Unix `ar` archives (`!<arch>\n`; thin archives `!<thin>\n`:
+    // `.a` static libraries, `.deb` packages, `.lib` libraries) are
+    // linkable/loadable by path regardless of name.
+    if bytes.starts_with(b"!<arch>\n") || bytes.starts_with(b"!<thin>\n") {
+        return true;
+    }
     // Archive containers extractable/loadable by path regardless of
     // name: RAR (`Rar!\x1a\x07`, v4/v5), gzip (`\x1f\x8b`, also `.tgz`),
     // xz (`\xfd7zXZ\0`), bzip2 (`BZh[1-9]`), zstd, LZ4 frame, and
@@ -2256,6 +2280,16 @@ fn bytes_have_loadable_magic(bytes: &[u8]) -> bool {
         || bytes.starts_with(b"BSA")
         || bytes.starts_with(b"BTDX")
         || bytes.starts_with(b"TES4")
+    {
+        return true;
+    }
+    // Doom-engine WAD containers (`IWAD`/`PWAD`) and Quake texture
+    // WADs (`WAD2`/`WAD3`): packaged game data an engine loads by
+    // path regardless of name, like the Quake Pak above.
+    if bytes.starts_with(b"IWAD")
+        || bytes.starts_with(b"PWAD")
+        || bytes.starts_with(b"WAD2")
+        || bytes.starts_with(b"WAD3")
     {
         return true;
     }
@@ -2570,12 +2604,15 @@ fn skipped_dir_contains_loadable(dir: &Path, probe_total: &mut usize) -> Result<
             if kind.is_symlink() {
                 // A symlinked directory inside the skipped subtree is
                 // descended (bounded): its loadables are just as skipped
-                // from the fingerprint as real-subdir ones.
+                // from the fingerprint as real-subdir ones. An
+                // already-visited target continues the walk outright:
+                // falling through would classify the *directory* link
+                // as a file candidate (its exec bits read loadable).
                 if let Ok(resolved) = entry.path().canonicalize() {
-                    if std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir())
-                        && visited.insert(resolved)
-                    {
-                        stack.push(entry.path());
+                    if std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
+                        if visited.insert(resolved) {
+                            stack.push(entry.path());
+                        }
                         continue;
                     }
                 }
@@ -6101,6 +6138,29 @@ mod tests {
         assert!(!is_executable_companion_name("x.htaccess"));
         assert!(!is_executable_companion_name("myphp.ini"));
         assert!(!is_executable_companion_name("user.ini"));
+    }
+
+    #[test]
+    fn round44_ar_wad_and_rdp_bindings() {
+        for ext in ["rdp", "a", "deb", "lib", "wad"] {
+            assert!(
+                is_executable_companion_name(&format!("payload.{ext}")),
+                ".{ext} must bind"
+            );
+            assert!(
+                is_executable_companion_name(&format!("PAYLOAD.{}", ext.to_uppercase())),
+                ".{} must bind case-insensitively",
+                ext.to_uppercase()
+            );
+        }
+        assert!(bytes_have_loadable_magic(b"!<arch>\nrest"));
+        assert!(bytes_have_loadable_magic(b"!<thin>\nrest"));
+        assert!(!bytes_have_loadable_magic(b"!<arch>rest"));
+        for magic in [b"IWAD" as &[u8], b"PWAD", b"WAD2", b"WAD3"] {
+            assert!(bytes_have_loadable_magic(magic), "{magic:?} must bind");
+        }
+        assert!(!bytes_have_loadable_magic(b"IWAXrest"));
+        assert!(!bytes_have_loadable_magic(b"WAD9rest"));
     }
 
     #[test]

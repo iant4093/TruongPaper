@@ -806,7 +806,8 @@ mod platform {
     /// the GUID_CONSOLE_DISPLAY_STATE power-setting registration only
     /// delivers power-*setting* changes, never suspend/resume. Returns the
     /// registration handle (unregistered at teardown), or `None` on failure
-    /// (logged; the registration retries below re-attempt it).
+    /// (logged; the independent retry loop in `start` re-attempts it until
+    /// it succeeds, even when every other registration succeeded first try).
     fn register_suspend_resume(hwnd: HWND) -> Option<HPOWERNOTIFY> {
         // SAFETY: `hwnd` is the live watcher window created in `start`.
         match unsafe {
@@ -1019,8 +1020,37 @@ mod platform {
                             }
                         }
                     }
-                    if suspend_handle.is_none() {
+                    // Independent suspend/resume retry: the loops above only
+                    // re-attempt this registration incidentally while *they*
+                    // wait, so when the session and display-power
+                    // registrations both succeed first try a failed
+                    // suspend/resume registration previously got one final
+                    // attempt here and then stranded sleep pause/resume
+                    // (`PBT_APMSUSPEND` / `PBT_APMRESUMEAUTOMATIC` in
+                    // `wndproc`) for the whole session. Retry it on its
+                    // own backoff (500 ms doubling to 8 s, pumping
+                    // messages meanwhile like the loops above) until it
+                    // registers; the watcher thread's lifetime bounds the
+                    // loop, and teardown unregisters the handle below.
+                    let mut suspend_delay = std::time::Duration::from_millis(500);
+                    while suspend_handle.is_none() {
                         suspend_handle = register_suspend_resume(hwnd);
+                        if suspend_handle.is_some() {
+                            break;
+                        }
+                        tracing::warn!(
+                            "suspend/resume notification registration still \
+                             unavailable; retrying in {suspend_delay:?}"
+                        );
+                        let deadline = std::time::Instant::now() + suspend_delay;
+                        let mut msg = MSG::default();
+                        while std::time::Instant::now() < deadline {
+                            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                                let _ = DispatchMessageW(&msg);
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        suspend_delay = (suspend_delay * 2).min(std::time::Duration::from_secs(8));
                     }
                 }
                 seed_all_states();

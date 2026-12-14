@@ -101,6 +101,51 @@ describe('Main studio window', () => {
     }
   }, 15000);
 
+  it('round-44 #96: throwing navigator.platform — Settings/Monitors/Photography DEGRADE to the per-view boundary (shell + nav survive, Library unaffected, heal recovers)', async () => {
+    await act(async () => { render(<App />); });
+    await screen.findByRole('combobox', { name: 'Active display' });
+    const nav = screen.getByRole('navigation', { name: 'Studio views' });
+    const installThrowingPlatform = () => {
+      Object.defineProperty(navigator, 'platform', {
+        configurable: true,
+        get() { throw new Error('platform getter exploded44'); },
+      });
+    };
+    const healPlatform = () => {
+      delete (navigator as unknown as Record<string, unknown>).platform;
+    };
+    try {
+      for (const [label, heading] of [
+        ['Settings', /^Settings$/],
+        ['Displays', /^Displays$/],
+        ['Photography', /^Ian Truong Photography$/],
+      ] as const) {
+        installThrowingPlatform();
+        expect(() => { void navigator.platform; }, label).toThrow('platform getter exploded44');
+        await act(async () => { fireEvent.click(within(nav).getByRole('button', { name: label })); });
+        // The lazy view's render-time platform read throws INSIDE its
+        // per-view ErrorBoundary: the alert fallback shows the guarded
+        // message and the Studio shell (nav) survives around it.
+        const alert = await screen.findByRole('alert');
+        expect(alert.textContent, label).toContain('platform getter exploded44');
+        expect(screen.getByRole('navigation', { name: 'Studio views' }), `${label}: shell survives`).toBeTruthy();
+        // The healthy Library view is unaffected by the throwing
+        // getter (it never reads platform at render).
+        await act(async () => { fireEvent.click(within(nav).getByRole('button', { name: 'Library' })); });
+        expect(await screen.findByRole('textbox', { name: 'Search library' }), `${label}: Library unaffected`).toBeTruthy();
+        healPlatform();
+        // After healing, the same tab renders for real again (fresh
+        // boundary per tab key).
+        await act(async () => { fireEvent.click(within(nav).getByRole('button', { name: label })); });
+        expect(await screen.findByRole('heading', { level: 2, name: heading }), `${label}: recovered after heal`).toBeTruthy();
+        await act(async () => { fireEvent.click(within(nav).getByRole('button', { name: 'Library' })); });
+        await screen.findByRole('textbox', { name: 'Search library' });
+      }
+    } finally {
+      healPlatform();
+    }
+  });
+
   it('shows the Property Inspector for a selected Wallpaper Engine item', async () => {
     await act(async () => {
       render(<App />);
@@ -222,6 +267,16 @@ describe('Main studio window', () => {
         async () => { await useAppStore.getState().updateWallpaperAdjustments(scene.wallpaperId, scene.adjustments); },
         async () => { await useAppStore.getState().updateSettings({ defaultFitMode: photoFit }); },
       ]);
+      // Round-44 #92: VERIFIED restore — the swallowing restoreEach
+      // above must have actually landed BOTH writes backend-side
+      // (settings default + scene adjustments), or fail loudly here
+      // instead of leaking the test's fit_black into later tests.
+      await vi.waitFor(async () => {
+        const savedSettings = await invoke<{ defaultFitMode: string }>('settings_get');
+        expect(savedSettings.defaultFitMode).toBe(photoFit);
+        const saved = await invoke<Array<{ wallpaperId: string; adjustments: { fitMode?: string } }>>('library_list_wallpapers');
+        expect(saved.find((w) => w.wallpaperId === scene.wallpaperId)?.adjustments.fitMode).toBe(scene.adjustments.fitMode);
+      });
     }
   });
 
@@ -777,6 +832,15 @@ describe('Main studio window', () => {
       // resetting only the display the (correct) code paused.
       await cleanupOp(async () => { await useAppStore.getState().setPlaybackPaused(false, 'DISPLAY-2'); });
       await cleanupOp(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', current); });
+      // Round-44 #92: VERIFIED restore — backend paused flags AND the
+      // DISPLAY-1 source are back to their pre-test state, or fail
+      // loudly instead of leaking paused/applied state onward.
+      await vi.waitFor(async () => {
+        const restored = await invoke<Array<{ monitorId: string; userPaused: boolean; activeSource: unknown }>>('monitors_list');
+        expect(restored.find((m) => m.monitorId === 'DISPLAY-1')?.userPaused).toBe(false);
+        expect(restored.find((m) => m.monitorId === 'DISPLAY-2')?.userPaused).toBe(false);
+        expect(restored.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(current);
+      });
     }
   });
 
@@ -870,6 +934,24 @@ describe('Main studio window', () => {
           await cleanupOp(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-2', display2SourceBeforeCopy).catch(() => {}); });
         }
       }
+      // Round-44 #92: VERIFIED restore — the backend must show the
+      // original photo back on DISPLAY-1 (and its original favorite
+      // flag), with DISPLAY-2's source/photo restored too, or fail
+      // loudly instead of leaking the rotated state onward.
+      await vi.waitFor(async () => {
+        const restoredStatus = await invoke<{
+          currentPhotoByMonitor: Record<string, { id: string } | null>;
+          favoritePhotos: Array<{ id: string }>;
+        }>('photo_get_status');
+        expect(restoredStatus.currentPhotoByMonitor['DISPLAY-1']?.id).toBe(beforePhoto.id);
+        expect(restoredStatus.favoritePhotos.some((p) => p.id === beforePhoto.id)).toBe(wasFavorite);
+        if (display2SourceBeforeCopy?.kind === 'photo_api') {
+          expect(restoredStatus.currentPhotoByMonitor['DISPLAY-2']?.id).toBe(beforeDisplay2?.id);
+        } else if (display2SourceBeforeCopy) {
+          const restoredMonitors = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
+          expect(restoredMonitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource).toEqual(display2SourceBeforeCopy);
+        }
+      });
     }
   });
 
@@ -1118,6 +1200,89 @@ describe('Tray popover', () => {
     }
   });
 
+  it('Tray Next photo (canRotate) click leg: playbackNext fires for the selected display, the photo advances backend-side, and the busy mark clears when the item changes', async () => {
+    const tray = await act(async () => render(<TrayApp />));
+    const trayUi = within(tray.container);
+    await trayUi.findByRole('button', { name: 'Next photo' });
+    const realNext = useAppStore.getState().playbackNext;
+    const nextSpy = vi.fn(async (monitorId: string) => realNext(monitorId));
+    await act(async () => { useAppStore.setState({ playbackNext: nextSpy }); });
+    await vi.waitFor(() => expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']).toBeTruthy());
+    const beforePhoto = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']!;
+    const wasFavorite = (useAppStore.getState().photoStatus!.favoritePhotos ?? []).some((p) => p.id === beforePhoto.id);
+    try {
+      await act(async () => { fireEvent.click(trayUi.getByRole('button', { name: 'Next photo' })); });
+      await vi.waitFor(() => expect(nextSpy).toHaveBeenCalledTimes(1));
+      expect(nextSpy).toHaveBeenCalledWith('DISPLAY-1');
+      // The advance landed: a DIFFERENT photo is on screen, in the
+      // store AND the backend, and the switching mark cleared (the
+      // button is enabled 'Next photo' again, not stuck on 'Loading…').
+      await vi.waitFor(() => {
+        const moved = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1'];
+        expect(moved).toBeTruthy();
+        expect(moved!.id).not.toBe(beforePhoto.id);
+      });
+      const backendStatus = await invoke<{ currentPhotoByMonitor: Record<string, { id: string } | null> }>('photo_get_status');
+      expect(backendStatus.currentPhotoByMonitor['DISPLAY-1']?.id)
+        .toBe(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']!.id);
+      await vi.waitFor(() => {
+        const btn = trayUi.getByRole('button', { name: 'Next photo' }) as HTMLButtonElement;
+        expect(btn.disabled).toBe(false);
+      });
+    } finally {
+      await restoreEachInOwnTry([
+        async () => { useAppStore.setState({ playbackNext: realNext }); },
+        async () => { await invoke('photo_set_favorite', { photoId: beforePhoto.id, favorite: true }); },
+        async () => { await invoke('photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId: beforePhoto.id }); },
+        async () => { await invoke('photo_set_favorite', { photoId: beforePhoto.id, favorite: wasFavorite }); },
+      ]);
+      // Round-44 #92: VERIFIED restore — backend shows the original
+      // photo on DISPLAY-1 again.
+      await vi.waitFor(async () => {
+        const restored = await invoke<{ currentPhotoByMonitor: Record<string, { id: string } | null> }>('photo_get_status');
+        expect(restored.currentPhotoByMonitor['DISPLAY-1']?.id).toBe(beforePhoto.id);
+      });
+    }
+  });
+
+  it('Tray Pause-this-display click leg: pauses the selected display backend-side (only that display), flips to Resume, restore verified', async () => {
+    const tray = await act(async () => render(<TrayApp />));
+    const trayUi = within(tray.container);
+    await trayUi.findByRole('button', { name: 'Pause this display' });
+    try {
+      // Verified unpaused baselines for BOTH displays first (shared
+      // backend) — the post-click pins are only meaningful against
+      // them.
+      await act(async () => { await useAppStore.getState().setPlaybackPaused(false, 'DISPLAY-1'); });
+      await act(async () => { await useAppStore.getState().setPlaybackPaused(false, 'DISPLAY-2'); });
+      await vi.waitFor(async () => {
+        const seeded = await invoke<Array<{ monitorId: string; userPaused: boolean }>>('monitors_list');
+        expect(seeded.find((m) => m.monitorId === 'DISPLAY-1')?.userPaused).toBe(false);
+        expect(seeded.find((m) => m.monitorId === 'DISPLAY-2')?.userPaused).toBe(false);
+      });
+      await act(async () => { fireEvent.click(trayUi.getByRole('button', { name: 'Pause this display' })); });
+      await vi.waitFor(() => expect(trayUi.getByRole('button', { name: 'Resume this display' })).toBeTruthy());
+      await vi.waitFor(async () => {
+        const backendMonitors = await invoke<Array<{ monitorId: string; userPaused: boolean }>>('monitors_list');
+        expect(backendMonitors.find((m) => m.monitorId === 'DISPLAY-1')?.userPaused).toBe(true);
+        // DISPLAY-1 ONLY: a pause-all regression flips DISPLAY-2 too.
+        expect(backendMonitors.find((m) => m.monitorId === 'DISPLAY-2')?.userPaused).toBe(false);
+      });
+    } finally {
+      await restoreEachInOwnTry([
+        async () => { await useAppStore.getState().setPlaybackPaused(false, 'DISPLAY-1'); },
+        async () => { await useAppStore.getState().setPlaybackPaused(false, 'DISPLAY-2'); },
+      ]);
+      // Round-44 #92: VERIFIED restore — both displays unpaused in
+      // the backend again.
+      await vi.waitFor(async () => {
+        const restored = await invoke<Array<{ monitorId: string; userPaused: boolean }>>('monitors_list');
+        expect(restored.find((m) => m.monitorId === 'DISPLAY-1')?.userPaused).toBe(false);
+        expect(restored.find((m) => m.monitorId === 'DISPLAY-2')?.userPaused).toBe(false);
+      });
+    }
+  });
+
   it('updates an open popover when Studio applies a video and can switch back to photos', async () => {
     // The store is a module singleton with no factory export, so Studio and
     // the popover cannot get separate stores in this realm — driving the
@@ -1163,6 +1328,13 @@ describe('Tray popover', () => {
       await restoreEachInOwnTry([
         async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); },
       ]);
+      // Round-44 #92: VERIFIED restore — the backend DISPLAY-1 source
+      // is back to its pre-test value (the 'Use photos' switch above
+      // must not leak), or fail loudly here.
+      await vi.waitFor(async () => {
+        const restored = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
+        expect(restored.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(before);
+      });
     }
   });
 
@@ -1261,6 +1433,12 @@ describe('Tray popover', () => {
         async () => { useAppStore.setState({ applyMonitorSource: realApply }); },
         async () => { await realApply('DISPLAY-1', before); },
       ]);
+      // Round-44 #92: VERIFIED restore — stub gone AND the backend
+      // DISPLAY-1 source back to its pre-test value, or fail loudly.
+      await vi.waitFor(async () => {
+        const restored = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
+        expect(restored.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(before);
+      });
     }
   });
 });

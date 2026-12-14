@@ -280,23 +280,47 @@ pub async fn guest_availability(ids: &[String]) -> Result<HashMap<String, GuestA
     let client = guest_client(Duration::from_secs(8))?;
     let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(PROBE_CONCURRENCY));
     let mut set = tokio::task::JoinSet::new();
+    // Task id -> canonical id, so a panicked/cancelled probe can be
+    // attributed to its id (`JoinError::id`) and reported `Unknown`
+    // for every caller spelling of it instead of silently vanishing
+    // from the result map.
+    let mut canonical_by_task: HashMap<tokio::task::Id, String> = HashMap::new();
     for id in todo {
         let (client, gate) = (client.clone(), gate.clone());
-        set.spawn(async move {
+        let task_canonical = id.clone();
+        let handle = set.spawn(async move {
             let _permit = gate.acquire_owned().await;
             let value = probe(&client, &id).await;
             (id, value)
         });
+        canonical_by_task.insert(handle.id(), task_canonical);
     }
     // A panicked probe task (`JoinError`) must not end the loop: the old
     // `while let Some(Ok(..))` pattern stopped collecting entirely (and
     // dropping the JoinSet aborted the rest), losing every remaining
-    // result. Log and keep collecting the rest.
+    // result. Log, record the failed id as `Unknown` (every spelling,
+    // cached like any other verdict), and keep collecting the rest.
     while let Some(joined) = set.join_next().await {
         let (id, value) = match joined {
             Ok(pair) => pair,
             Err(err) => {
                 tracing::warn!("guest availability probe task failed: {err}");
+                let Some(failed_id) = canonical_by_task.get(&err.id()).cloned() else {
+                    continue;
+                };
+                let value = GuestAvailability::Unknown;
+                {
+                    let mut cache = availability_cache().lock();
+                    evict_expired_availability(&mut cache);
+                    cache.insert(failed_id.clone(), (Instant::now(), value));
+                }
+                if let Some(originals) = originals_by_canonical.get(&failed_id) {
+                    for original in originals {
+                        out.insert(original.clone(), value);
+                    }
+                } else {
+                    out.insert(failed_id, value);
+                }
                 continue;
             }
         };
@@ -655,19 +679,102 @@ fn read_span(file: &mut File, offset: u64, n: usize) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// A handle for [`read_span_at`] clones: on Windows a SEPARATE file
+/// object opened (by final path) with `FILE_FLAG_OVERLAPPED`, because
+/// `try_clone`/`DuplicateHandle` of a plain `File` shares the kernel
+/// file object — and a plain handle was not opened overlapped, so an
+/// `OVERLAPPED` offset handed to `ReadFile` on it is ignored (the
+/// read would use and move the shared cursor, corrupting the scan).
+/// On other platforms a plain clone suffices (`read_at` there is
+/// position-independent on Unix; the fallback branch seeks+reads its
+/// own clone).
+#[cfg(windows)]
+fn read_span_clone(file: &File) -> Option<File> {
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            h_file: *mut c_void,
+            lpsz_file_path: *mut u16,
+            cch_file_path: u32,
+            dw_flags: u32,
+        ) -> u32;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+    }
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const FILE_FLAG_RANDOM_ACCESS: u32 = 0x0800_0000;
+    let handle = file.as_raw_handle();
+    let mut buf = vec![0u16; 512];
+    let path_len = loop {
+        // SAFETY: `handle` is the caller's live file handle; the
+        // buffer is writable for `buf.len()` u16s.
+        let len =
+            unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
+        if len == 0 {
+            return None;
+        }
+        if (len as usize) < buf.len() {
+            break len as usize;
+        }
+        if len as usize > 32_760 {
+            return None;
+        }
+        buf.resize(len as usize + 1, 0);
+    };
+    buf.truncate(path_len);
+    buf.push(0);
+    // SAFETY: `buf` is a NUL-terminated wide path naming the same
+    // file; the returned handle owns a fresh (overlapped) file
+    // object for it, wrapped below for the call's lifetime.
+    let raw = unsafe {
+        CreateFileW(
+            buf.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
+            std::ptr::null_mut(),
+        )
+    };
+    if raw.is_null() || raw as isize == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: `raw` is a valid handle just created above, owned here.
+    Some(unsafe { File::from_raw_handle(raw) })
+}
+
+#[cfg(not(windows))]
+fn read_span_clone(file: &File) -> Option<File> {
+    file.try_clone().ok()
+}
+
 /// One position-independent read on Windows via overlapped I/O: a fresh
 /// auto-reset event plus an `OVERLAPPED` carrying the EXPLICIT byte
-/// offset are created per call and handed to `ReadFile` on a cloned
-/// handle, so the read starts at `offset` without ever moving the
-/// (shared) file position — `try_clone`/`DuplicateHandle` handles share
-/// the kernel file object and its cursor exactly like the original, so
-/// a seek+read on the clone would corrupt a sequential scan running on
-/// the same file, and only the per-call overlapped offset makes the
-/// read position-independent. The cloned handle is closed when it
-/// drops. `ERROR_IO_PENDING` (only possible when the handle carries
-/// `FILE_FLAG_OVERLAPPED`, which a plain `File` does not, but handled
-/// anyway) is completed through `GetOverlappedResult`. Returns the
-/// number of bytes read (0 at EOF); `None` on any failure.
+/// offset are created per call and handed to `ReadFile` on an
+/// overlapped-opened handle (see [`read_span_clone`]: the separate
+/// `FILE_FLAG_OVERLAPPED` clone `read_span_at` callers pass in), so
+/// the read starts at `offset` without ever moving the (shared) file
+/// position of the scanning handle — only the per-call overlapped
+/// offset makes the read position-independent on a handle opened
+/// overlapped (passing `OVERLAPPED` to a synchronous handle ignores
+/// the offset). `ERROR_IO_PENDING` is completed through
+/// `GetOverlappedResult`. Returns the number of bytes read (0 at
+/// EOF); `None` on any failure.
 #[cfg(windows)]
 fn seek_read_at_overlapped(file: &File, buf: &mut [u8], offset: u64) -> Option<usize> {
     use std::ffi::c_void;
@@ -707,8 +814,11 @@ fn seek_read_at_overlapped(file: &File, buf: &mut [u8], offset: u64) -> Option<u
     if buf.len() > u32::MAX as usize {
         return None;
     }
-    let clone = file.try_clone().ok()?;
-    let handle = clone.as_raw_handle();
+    // The caller passes an overlapped-opened clone (see
+    // `read_span_clone`); use its handle directly — this call is
+    // synchronous (pending I/O is waited out below) and the offset is
+    // explicit, so no clone is needed here.
+    let handle = file.as_raw_handle();
     let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
     if event.is_null() || event as isize == INVALID_HANDLE_VALUE {
         return None;
@@ -721,9 +831,9 @@ fn seek_read_at_overlapped(file: &File, buf: &mut [u8], offset: u64) -> Option<u
         h_event: event,
     };
     let mut bytes_read: u32 = 0;
-    // SAFETY: the clone owns its duplicated handle until this call
-    // returns; `ReadFile` writes at most `buf.len()` bytes into `buf`
-    // and reports the count through `bytes_read`.
+    // SAFETY: the caller's overlapped handle stays alive until this
+    // call returns; `ReadFile` writes at most `buf.len()` bytes into
+    // `buf` and reports the count through `bytes_read`.
     let ok = unsafe {
         ReadFile(
             handle,
@@ -758,7 +868,9 @@ fn seek_read_at_overlapped(file: &File, buf: &mut [u8], offset: u64) -> Option<u
 /// candidate ZIP64 record reads run INSIDE a sig scan over the same file,
 /// and a cloned handle shares the file offset on Unix/Windows, so a
 /// seek+read on the clone would corrupt the scan's sequential position.
-/// `None` on any short read.
+/// Callers pass a [`read_span_clone`] handle (on Windows a separate
+/// `FILE_FLAG_OVERLAPPED` file object; a plain clone's overlapped
+/// offset would be ignored). `None` on any short read.
 fn read_span_at(file: &File, offset: u64, n: usize) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; n];
     #[cfg(unix)]
@@ -1318,7 +1430,11 @@ fn zip_entry_count_eocd(
                 // reads (`pread`, via `read_span_at`) on a cloned handle: a
                 // seek+read would share the file offset with the scan and
                 // corrupt its sequential position.
-                let Ok(cand_file) = file.try_clone() else {
+                // On Windows this is a separate FILE_FLAG_OVERLAPPED
+                // handle (see `read_span_clone`), not a plain clone:
+                // offset reads on a synchronous clone would move the
+                // shared cursor the scan below depends on.
+                let Some(cand_file) = read_span_clone(file) else {
                     return None;
                 };
                 let mut selected: Option<(u64, u64)> = None;
@@ -1856,7 +1972,11 @@ fn validate_archive(archive_path: &Path, cancelled: &std::sync::atomic::AtomicBo
         // offset) instead of requiring PK at the derived offset itself.
         if count > 0 {
             let mut file = File::open(archive_path)?;
-            let magic_file = file.try_clone()?;
+            // Separate overlapped handle on Windows (see
+            // `read_span_clone`) so offset reads never move `file`'s
+            // sequential scan position.
+            let magic_file = read_span_clone(&file)
+                .ok_or_else(|| std::io::Error::other("could not clone archive handle"))?;
             let has_magic =
                 |at: u64| read_span_at(&magic_file, at, 4).is_some_and(|sig| sig == b"PK\x03\x04");
             let mut magic_ok = has_magic(archive_offset) || has_magic(0);

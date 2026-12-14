@@ -197,7 +197,25 @@ impl SlidingRateLimiter {
     /// not extend it), so callers sleeping the result actually wait until admission.
     pub fn trigger_cooldown_at(&self, now: Instant, dur: Duration) -> Duration {
         let mut guard = self.state.lock();
-        let new_until = now + dur;
+        // Cap internally (a direct caller must not bypass the
+        // `Retry-After` ceiling `fail_at` applies) and saturate the
+        // addition: `now + dur` panics on overflow for huge durations
+        // (`Instant::saturating_add` is not stable, so saturate via
+        // `checked_add`, halving the step toward the representable
+        // maximum in the unreachable overflow case).
+        let capped = dur.min(RETRY_AFTER_MAX);
+        let new_until = now.checked_add(capped).unwrap_or_else(|| {
+            let mut step = capped;
+            loop {
+                step /= 2;
+                if step.is_zero() {
+                    break now;
+                }
+                if let Some(t) = now.checked_add(step) {
+                    break t;
+                }
+            }
+        });
         let effective = match guard.cooldown_until {
             Some(existing) if existing > new_until => existing,
             _ => new_until,

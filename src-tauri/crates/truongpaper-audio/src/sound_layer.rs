@@ -2715,6 +2715,12 @@ fn vorbis_setup_packet_codebooks_dangerous(
         // after the FULL list has been read — symphonia synthesizes
         // only then, so a truncated list errors gracefully first.
         let mut codeword_sim = VorbisCodewordSim::default();
+        // Present (nonzero-length) codewords and the maximum assigned
+        // length, for the Huffman LUT charge below: symphonia's LUT
+        // is built in 8-bit blocks along codeword paths, so its size
+        // follows the block/prefix structure, not just `entries`.
+        let mut present_count: u64 = 0;
+        let mut max_code_len: u32 = 0;
         if ordered == 0 {
             let Some(sparse) = br.read_bits(1) else {
                 return false;
@@ -2729,6 +2735,8 @@ fn vorbis_setup_packet_codebooks_dangerous(
                             return false;
                         };
                         codeword_sim.push(code_len + 1);
+                        present_count += 1;
+                        max_code_len = max_code_len.max(code_len + 1);
                     } else {
                         codeword_sim.push(0);
                     }
@@ -2739,6 +2747,8 @@ fn vorbis_setup_packet_codebooks_dangerous(
                         return false;
                     };
                     codeword_sim.push(code_len + 1);
+                    present_count += 1;
+                    max_code_len = max_code_len.max(code_len + 1);
                 }
             }
         } else {
@@ -2773,6 +2783,8 @@ fn vorbis_setup_packet_codebooks_dangerous(
                 }
                 for _ in 0..num {
                     codeword_sim.push(cur_len);
+                    present_count += 1;
+                    max_code_len = max_code_len.max(cur_len);
                 }
                 cur_len = cur_len.saturating_add(1);
                 cur_entry += num;
@@ -2792,11 +2804,43 @@ fn vorbis_setup_packet_codebooks_dangerous(
         // Every codebook retains per-entry vecs (codeword lengths +
         // builder values, ~5 B/entry) AND the Huffman decoding LUT
         // symphonia builds for it (`Codebook<Entry32x32>` table entries
-        // at 8 B, expanded per block — ~12 B/entry at depth-17 codes).
-        // The LUT is built for lookup-0 codebooks too (they have no VQ
-        // table to inflate the estimate), so charge it for every
-        // codebook: 17 B/entry here plus the VQ table below when present.
-        estimated = estimated.saturating_add(u64::from(entries).saturating_mul(17));
+        // at 8 B). The LUT is built for lookup-0 codebooks too (they
+        // have no VQ table to inflate the estimate), so charge it for
+        // every codebook here plus the VQ table below when present.
+        //
+        // LUT size model (vendored symphonia `CodebookBuilder` with
+        // `bits_per_read(8)`): the table is built in blocks of at most
+        // 8 bits along each codeword path — a block for the root and
+        // one per distinct 8/16/24-bit prefix of the present
+        // codewords — each block contributing `2^width` entries
+        // (width 8 for internal blocks, the remaining 1..=8 bits for
+        // the final level), plus one root jump entry. Distinct
+        // prefixes at a level are at most
+        // `min(present_count, 256^level)`, giving a sound upper bound
+        // that follows the block structure instead of a flat
+        // per-entry rate (a few entries at length 32 still expand
+        // several 256-entry blocks; a flat 2^max_len table would
+        // wildly overcharge the blocked layout symphonia uses).
+        let lut_bytes = if max_code_len == 0 {
+            0
+        } else {
+            let levels = max_code_len.div_ceil(8);
+            let mut lut_entries: u64 = 1; // root jump entry
+            for level in 0..levels {
+                let prefix_cap: u64 = 1u64 << (8 * level.min(7));
+                let blocks = present_count.min(prefix_cap).max(1);
+                let width = if level + 1 < levels {
+                    8
+                } else {
+                    max_code_len - 8 * (levels - 1)
+                };
+                lut_entries = lut_entries.saturating_add(blocks.saturating_mul(1u64 << width));
+            }
+            lut_entries.saturating_mul(8)
+        };
+        estimated = estimated
+            .saturating_add(u64::from(entries).saturating_mul(5))
+            .saturating_add(lut_bytes);
         if estimated > max_alloc {
             return true;
         }
@@ -3005,7 +3049,26 @@ fn vorbis_setup_tail_dangerous(
                 // the table (or below 0) and panic. Reject such
                 // setups here (the masterbook only selects the
                 // subclass via a mask, so its range does not count).
-                if max_subbook_scalar.saturating_mul(multiplier) >= 256 {
+                //
+                // The first two Y values are NOT subbook scalars and
+                // are not folded: symphonia reads them raw in
+                // `ilog(range - 1)` bits (`range` per multiplier:
+                // 256/128/86/64 for multiplier 1..=4), so the largest
+                // encodable first-two Y is `2^ilog(range-1) - 1`
+                // (255/127/127/63) — for multiplier 3 that reaches
+                // 127 * 3 = 381, past the 256-entry table. Gate it
+                // here too, so a floor1 with no used subbooks at all
+                // (max_subbook_scalar == 0) cannot smuggle it past.
+                let first_y_range = match multiplier {
+                    1 => 256,
+                    2 => 128,
+                    3 => 86,
+                    _ => 64,
+                };
+                let max_first_y = (1u32 << vorbis_ilog(first_y_range - 1)).saturating_sub(1);
+                if max_subbook_scalar.saturating_mul(multiplier) >= 256
+                    || max_first_y.saturating_mul(multiplier) >= 256
+                {
                     return true;
                 }
                 let Some(rangebits) = br.read_bits(4) else {

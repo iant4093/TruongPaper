@@ -471,7 +471,22 @@ function parseTomlMinimal(text, label) {
       current = ensureTomlTable(root, trimmed.slice(1, -1).trim());
       return;
     }
-    const eq = trimmed.indexOf('=');
+    // Quote-aware `=` search: a quoted key may itself contain `=`
+    // (`"a=b" = 1`, `'a=b' = 1`) — the first `=` OUTSIDE any quoted
+    // string is the key/value separator. Basic strings (") escape
+    // with backslash; literal strings (') do not.
+    let eq = -1;
+    let eqQuote = '';
+    for (let ei = 0; ei < trimmed.length; ei += 1) {
+      const ech = trimmed[ei];
+      if (eqQuote) {
+        if (ech === '\\' && eqQuote === '"') ei += 1;
+        else if (ech === eqQuote) eqQuote = '';
+        continue;
+      }
+      if (ech === '"' || ech === "'") { eqQuote = ech; continue; }
+      if (ech === '=') { eq = ei; break; }
+    }
     if (eq < 0) throw new Error(`${label}: unsupported TOML line "${trimmed}" (minimal TOML subset)`);
     assignTomlKeys(current, trimmed.slice(0, eq).trim(), parseTomlScalarOrComposite(trimmed.slice(eq + 1)));
   };
@@ -609,7 +624,13 @@ function parseJson5Minimal(text, label) {
           else if (esc === 'r') { value += '\r'; i += 2; }
           else if (esc === 't') { value += '\t'; i += 2; }
           else if (esc === 'v') { value += '\v'; i += 2; }
-          else if (esc === '0') { value += '\u0000'; i += 2; }
+          else if (esc === '0') {
+            // JSON5: \0 is only the NUL escape when NOT followed by a
+            // digit (`'\01'`/`'\08'` are octal-style escapes JSON5
+            // forbids) — reject instead of silently decoding NUL + digit.
+            if (/[0-9]/.test(withoutComments[i + 2] ?? '')) throw new Error(`${label}: invalid JSON5 \\0 escape followed by a digit in a single-quoted string (minimal subset)`);
+            value += '\u0000'; i += 2;
+          }
           else if (esc === 'x') {
             const hex = withoutComments.slice(i + 2, i + 4);
             if (!/^[0-9a-fA-F]{2}$/.test(hex)) throw new Error(`${label}: invalid JSON5 \\x escape in a single-quoted string (minimal subset)`);
@@ -631,6 +652,12 @@ function parseJson5Minimal(text, label) {
             i += 2; // line continuation: dropped
           } else if (esc === '\r') {
             i += withoutComments[i + 2] === '\n' ? 3 : 2; // CRLF/CR continuation: dropped
+          } else if (/[1-9]/.test(esc)) {
+            // JSON5 has no octal/backreference escapes: \1..\9 are
+            // EscapeCharacter digits, not NonEscapeCharacters, so
+            // they are invalid in a string (as strict JSON rejects
+            // them in the double-quoted path via JSON.parse).
+            throw new Error(`${label}: invalid JSON5 \\${esc} escape in a single-quoted string (minimal subset)`);
           } else {
             value += esc;
             i += 2;

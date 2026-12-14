@@ -123,11 +123,20 @@ export const LocalImport: React.FC<{
   // until the Escape keyUP, swallowing repeats at capture phase meanwhile.
   const suppressEscapeRepeatRef = useRef(false);
   const suppressEscapeTimerRef = useRef<number | null>(null);
+  // Guarded focus for trigger/item sites: a throwing focus() (foreign
+  // element/mock) must never escape the handler that called it.
+  const safeFocus = (el: HTMLElement | null | undefined) => {
+    try { el?.focus(); } catch { /* focus guarded */ }
+  };
+  const safeBoundingRect = (el: Element): DOMRect | null => {
+    try { return el.getBoundingClientRect(); } catch { return null; }
+  };
   const clearSuppressEscapeGuard = () => {
     suppressEscapeRepeatRef.current = false;
     if (suppressEscapeTimerRef.current !== null) {
-      window.clearTimeout(suppressEscapeTimerRef.current);
+      const timer = suppressEscapeTimerRef.current;
       suppressEscapeTimerRef.current = null;
+      try { window.clearTimeout(timer); } catch { /* timer clear guarded */ }
     }
   };
   // (Re)arm the held-Escape guard and refresh its failsafe: while the key
@@ -136,9 +145,25 @@ export const LocalImport: React.FC<{
   // stop (keyup missed elsewhere), the failsafe expires 5s after the LAST
   // repeat instead of mid-hold.
   const armSuppressEscapeGuard = () => {
-    suppressEscapeRepeatRef.current = true;
-    if (suppressEscapeTimerRef.current !== null) window.clearTimeout(suppressEscapeTimerRef.current);
-    suppressEscapeTimerRef.current = window.setTimeout(clearSuppressEscapeGuard, 5000);
+    // Timers guarded, and the arm flag set ONLY after the failsafe timer
+    // is actually installed: a throwing setTimeout/clearTimeout must
+    // neither escape the keydown handler nor leave the guard armed with
+    // no failsafe to ever clear it. On failure the guard stays disarmed
+    // (a fresh Escape then passes normally instead of being swallowed
+    // forever by a timer-less latch).
+    try {
+      if (suppressEscapeTimerRef.current !== null) {
+        const previous = suppressEscapeTimerRef.current;
+        suppressEscapeTimerRef.current = null;
+        try { window.clearTimeout(previous); } catch { /* clear guarded */ }
+      }
+      const timer = window.setTimeout(clearSuppressEscapeGuard, 5000);
+      suppressEscapeTimerRef.current = timer;
+      suppressEscapeRepeatRef.current = true;
+    } catch {
+      suppressEscapeTimerRef.current = null;
+      suppressEscapeRepeatRef.current = false;
+    }
   };
   useEffect(() => {
     const outside = (event: Event) => !(event.target instanceof Node && root.current?.contains(event.target));
@@ -234,7 +259,7 @@ export const LocalImport: React.FC<{
           bodyEl = document.body;
         } catch { return; }
         if (activeEl === bodyEl || (hadTriggerFocusAtStart && activeEl === bodyEl)) {
-          try { triggerRef.current?.focus(); } catch { /* focus guarded */ }
+          try { safeFocus(triggerRef.current); } catch { /* focus guarded */ }
         }
       } catch { /* settle refocus is best-effort */ } finally { settleFlight(); }
     };
@@ -282,7 +307,7 @@ export const LocalImport: React.FC<{
         // suppressed; a missed keyup still bounds it, and the next FRESH
         // Escape disarms upstream.)
         setChoosing(false);
-        triggerRef.current?.focus();
+        safeFocus(triggerRef.current);
       }
     };
     const pointerDown = (event: Event) => {
@@ -326,7 +351,7 @@ export const LocalImport: React.FC<{
         pe.preventDefault?.();
         clearItemPress();
         setChoosing(false);
-        triggerRef.current?.focus();
+        safeFocus(triggerRef.current);
       }
     };
     // Drag-off dismissal focus restore (Escape/click-close parity): hand
@@ -335,10 +360,20 @@ export const LocalImport: React.FC<{
     // press (WKWebView blurs the item on pointerdown). A real outside
     // control holding focus is never stolen from.
     const restoreTriggerFocusIfInside = () => {
-      const active = document.activeElement;
-      if (active === document.body || (active instanceof Node && !!root.current?.contains(active))) {
-        triggerRef.current?.focus();
-      }
+      // Guarded activeElement/body reads: a throwing getter (foreign
+      // stub) must not escape pointerup/cancel/blur handlers before
+      // their close/cleanup already ran.
+      let active: Element | null | undefined;
+      let body: Element | null | undefined;
+      try {
+        active = document.activeElement;
+        body = document.body;
+      } catch { return; }
+      try {
+        if (active === body || (active instanceof Node && !!root.current?.contains(active))) {
+          safeFocus(triggerRef.current);
+        }
+      } catch { /* contains guarded: focus restore is best-effort */ }
     };
     const pointerUp = (event: Event) => {
       const pe = event as PointerEvent;
@@ -357,10 +392,13 @@ export const LocalImport: React.FC<{
       if (menuItemPressRef.current && pressedItem) {
         const target = event.target;
         const releaseItem = target instanceof Element ? target.closest('.menu-item') : null;
-        const rect = pressedItem.getBoundingClientRect();
-        const withinRect = typeof pe.clientX === 'number' && typeof pe.clientY === 'number'
+        // Guarded rect: a throwing getBoundingClientRect reads as
+        // outside (fail-safe close below, which clears the press state
+        // incl. menuPointerDownRef) instead of escaping pointerup.
+        const rect = safeBoundingRect(pressedItem);
+        const withinRect = rect !== null && typeof pe.clientX === 'number' && typeof pe.clientY === 'number'
           ? pe.clientX >= rect.left && pe.clientX <= rect.right && pe.clientY >= rect.top && pe.clientY <= rect.bottom
-          : true;
+          : rect !== null;
         if (releaseItem !== pressedItem || !withinRect) {
           clearItemPress();
           setChoosing(false);
@@ -376,7 +414,7 @@ export const LocalImport: React.FC<{
       if (pressedInsideEarly && !menuItemPressRef.current && pressedInsideEarly.classList?.contains('menu-popover')) {
         clearItemPress();
         setChoosing(false);
-        triggerRef.current?.focus();
+        safeFocus(triggerRef.current);
         return;
       }
       // Drag-off release for trigger/padding-origin presses too: pressed
@@ -385,10 +423,13 @@ export const LocalImport: React.FC<{
       // a stale open menu.
       const pressedInside = pressedInsideRef.current;
       if (pressedInside && !menuItemPressRef.current) {
-        const rect = pressedInside.getBoundingClientRect();
-        const withinRect = typeof pe.clientX === 'number' && typeof pe.clientY === 'number'
+        // Guarded rect (item-branch parity): a throw reads as outside,
+        // so the close below clears the press state incl.
+        // menuPointerDownRef instead of escaping pointerup.
+        const rect = safeBoundingRect(pressedInside);
+        const withinRect = rect !== null && typeof pe.clientX === 'number' && typeof pe.clientY === 'number'
           ? pe.clientX >= rect.left && pe.clientX <= rect.right && pe.clientY >= rect.top && pe.clientY <= rect.bottom
-          : true;
+          : rect !== null;
         if (!withinRect) {
           clearItemPress();
           setChoosing(false);
@@ -397,7 +438,7 @@ export const LocalImport: React.FC<{
         }
       }
       const token = pressTokenRef.current;
-      window.setTimeout(() => {
+      const clearPressState = () => {
         // Cancellable by token: a newer press supersedes this cleanup.
         if (pressTokenRef.current !== token) return;
         menuPointerDownRef.current = false;
@@ -405,7 +446,11 @@ export const LocalImport: React.FC<{
         pressedItemRef.current = null;
         pressedInsideRef.current = null;
         pressedPointerIdRef.current = null;
-      }, 0);
+      };
+      // Guarded scheduling: a throwing setTimeout (foreign stub) must
+      // not strand menuPointerDownRef/press state — clear synchronously
+      // (token-checked) instead of escaping pointerup.
+      try { window.setTimeout(clearPressState, 0); } catch { clearPressState(); }
     };
     const pointerCancel = (event: Event) => {
       const pid = typeof (event as PointerEvent).pointerId === 'number' ? (event as PointerEvent).pointerId : null;
@@ -458,7 +503,7 @@ export const LocalImport: React.FC<{
         if (pressedEl && !menuItemPressRef.current && pressedEl.classList?.contains('menu-popover')) {
           clearItemPress();
           setChoosing(false);
-          triggerRef.current?.focus();
+          safeFocus(triggerRef.current);
         }
         return;
       }
@@ -510,12 +555,19 @@ export const LocalImport: React.FC<{
   const menuOpenFocusLastRef = useRef(false);
   useEffect(() => {
     if (!choosing) return;
-    const items = [...(root.current?.querySelectorAll<HTMLElement>('.menu-popover .menu-item:not(:disabled)') ?? [])];
-    const target = (menuOpenFocusLastRef.current ? items[items.length - 1] : items[0])
-      ?? root.current?.querySelector<HTMLElement>('.menu-popover .menu-item')
-      ?? triggerRef.current;
-    menuOpenFocusLastRef.current = false;
-    target?.focus();
+    // Guarded query + focus: a throwing querySelectorAll/root read or
+    // focus() (foreign stub) must not escape the effect; the open-focus
+    // intent is consumed in the finally either way so a stale
+    // ArrowUp-open never replays on a later open.
+    try {
+      const items = [...(root.current?.querySelectorAll<HTMLElement>('.menu-popover .menu-item:not(:disabled)') ?? [])];
+      const target = (menuOpenFocusLastRef.current ? items[items.length - 1] : items[0])
+        ?? root.current?.querySelector<HTMLElement>('.menu-popover .menu-item')
+        ?? triggerRef.current;
+      safeFocus(target);
+    } catch { /* menu-open focus is best-effort */ } finally {
+      menuOpenFocusLastRef.current = false;
+    }
   }, [choosing]);
 
   const pick = async (kind: 'folder' | 'video') => {
@@ -598,12 +650,13 @@ export const LocalImport: React.FC<{
           const items = [...(root.current?.querySelectorAll<HTMLElement>('.menu-popover .menu-item:not(:disabled)') ?? [])];
           if (items.length === 0) return;
           event.preventDefault();
-          const at = items.indexOf(document.activeElement as HTMLElement);
+          let at = -1;
+          try { at = items.indexOf(document.activeElement as HTMLElement); } catch { at = -1; }
           const next = event.key === 'Home' ? 0
             : event.key === 'End' ? items.length - 1
               : event.key === 'ArrowDown' ? (at < 0 ? 0 : (at + 1) % items.length)
                 : (at < 0 ? items.length - 1 : (at - 1 + items.length) % items.length);
-          items[next]?.focus();
+          safeFocus(items[next]);
         }
       }}>
       <button ref={triggerRef} type="button" className="button" aria-haspopup="menu" aria-expanded={choosing} disabled={busy}
@@ -618,7 +671,7 @@ export const LocalImport: React.FC<{
           // Closing via the trigger: the focused menu item unmounts, so
           // hand focus back to the trigger instead of dropping to <body>
           // (WKWebView buttons take no click focus on their own).
-          if (!next) triggerRef.current?.focus();
+          if (!next) safeFocus(triggerRef.current);
         }}>
         <FolderInput size={14} />{busy ? 'Importing…' : label}
       </button>

@@ -4132,8 +4132,15 @@ globalThis.__WEColor = {
     // prototype constructor, copied statics).
     const MAX_GENERATED_CODE_CHARS34 = 256 * 1024;
     const MAX_GENERATED_DECL_KEYWORDS34 = 1024;
-    const __countGeneratedDeclKeywords34 = (src, initial) => {
+    // Round-44 #2: the same total cap for function parameters (the
+    // property-script prescan in #1 uses it too, so a registration
+    // carries exactly the eval/Function limits). Returns
+    // [declaratorCount, paramCount]; either past its cap throws
+    // RangeError before any native compile.
+    const MAX_GENERATED_PARAMS44 = 1024;
+    const __countGeneratedDeclKeywords34 = (src, initial, paramInitial44, paramString44) => {
         let count = initial;
+        let paramCount44 = paramInitial44 || 0;
         let i = 0;
         const n = src.length;
         let mode = 'code';
@@ -4238,6 +4245,161 @@ globalThis.__WEColor = {
                 fr.afterColon = true;
             }
         };
+        // Round-44 #2: parameter counting in a parallel bracket-frame
+        // stack (same single pass, so strings/comments/regex/templates
+        // are skipped exactly as for declarators). Every '(' pushes a
+        // tentative frame recording its top-level commas plus extra
+        // bindings from destructuring patterns in binding position
+        // (before any top-level `=` default switch). A frame is only
+        // charged when it is known to be a parameter list: after the
+        // `function` keyword (definite), when its ')' is followed by
+        // `=>` (arrow), or when its ')' is followed by `{` after a
+        // plausible method name (object/class method; control-header
+        // keywords and member calls excluded). Single-identifier
+        // arrows (`x =>`, `async x =>`) charge 1 at their `=>`.
+        // Calls/groupings never charge. The `)` lookahead only skips
+        // whitespace/comments: the spans it crosses are disjoint
+        // between tokens (an inner ')' stops at the next ')'), so the
+        // prescan stays linear over the already length-capped source.
+        const __bracketStack44 = [];
+        let __paramPendingFn44 = false;
+        let __paramLastIdentMember44 = false;
+        const __bumpParams44 = (n44) => { paramCount44 += n44; if (paramCount44 > MAX_GENERATED_PARAMS44) throw new RangeError('Generated code too large'); };
+        const __paramTop44 = () => (__bracketStack44.length ? __bracketStack44[__bracketStack44.length - 1] : null);
+        // Pattern frames carry their enclosing paren frame directly
+        // (set at open), so pattern commas/opens stay O(1) even at
+        // pathological nesting depth — a stack walk per comma would
+        // itself be quadratic-bypassable on deeply nested patterns.
+        const __paramMark44 = () => {
+            const fr = __paramTop44();
+            if (fr && fr.kind === 'paren') { fr.hasContent = true; fr.elemStarted = true; fr.lastComma = false; }
+        };
+        const __paramFrameCount44 = (fr) => {
+            let elems = fr.commas + (fr.hasContent ? 1 : 0);
+            if (fr.hasContent && fr.lastComma) elems -= 1;
+            if (elems < 0) elems = 0;
+            return elems + fr.patternExtra;
+        };
+        const __paramLookaheadAfter44 = (from44) => {
+            let k44 = from44;
+            while (k44 < n) {
+                const c44 = src[k44];
+                if (c44 === '/' && src[k44 + 1] === '/') {
+                    k44 += 2;
+                    while (k44 < n && !isLineTerm43(src[k44])) k44++;
+                    continue;
+                }
+                if (c44 === '/' && src[k44 + 1] === '*') {
+                    k44 += 2;
+                    while (k44 < n && !(src[k44] === '*' && src[k44 + 1] === '/')) k44++;
+                    k44 += 2;
+                    continue;
+                }
+                if (c44 === ' ' || c44 === '\t' || c44 === '\r' || c44 === '\n' || c44 === '\v' || c44 === '\f' || isUnicodeSep43(src.charCodeAt(k44))) { k44++; continue; }
+                break;
+            }
+            return k44;
+        };
+        const __paramOpen44 = (opener) => {
+            const parent = __paramTop44();
+            if (opener === '(') {
+                if (parent && parent.kind === 'paren') { parent.hasContent = true; parent.elemStarted = true; parent.lastComma = false; }
+                const definite44 = __paramPendingFn44;
+                __paramPendingFn44 = false;
+                __bracketStack44.push({
+                    opener, kind: 'paren', definite: definite44, prevSigBefore: prevSig,
+                    memberCall44: __paramLastIdentMember44,
+                    commas: 0, patternExtra: 0, hasContent: false, elemStarted: false, lastComma: false,
+                    mode: 'binding', afterColon: false,
+                });
+                return;
+            }
+            __paramPendingFn44 = false;
+            let kind44 = 'expr';
+            let encParen44 = null;
+            if (parent && parent.kind === 'paren' && parent.mode === 'binding' && !parent.elemStarted) {
+                kind44 = 'pattern';
+                encParen44 = parent;
+                parent.hasContent = true; parent.elemStarted = true; parent.lastComma = false;
+            } else if (parent && parent.kind === 'pattern' && parent.mode === 'binding' && (parent.opener === '[' || parent.afterColon)) {
+                kind44 = 'pattern';
+                encParen44 = parent.encParen44;
+                if (encParen44) encParen44.patternExtra++;
+                parent.elemStarted = true;
+            } else if (parent && (parent.kind === 'paren' || parent.kind === 'pattern')) {
+                parent.elemStarted = true;
+                if (parent.kind === 'paren') { parent.hasContent = true; parent.lastComma = false; }
+            }
+            __bracketStack44.push({ opener, kind: kind44, mode: kind44 === 'pattern' ? 'binding' : 'initializer', afterColon: false, elemStarted: false, encParen44 });
+        };
+        const __paramClose44 = (closer) => {
+            const opener = closer === '}' ? '{' : closer === ']' ? '[' : '(';
+            const fr = __paramTop44();
+            if (!fr || fr.opener !== opener) return;
+            __bracketStack44.pop();
+            if (fr.kind === 'pattern') {
+                const parent = __paramTop44();
+                if (parent && (parent.kind === 'paren' || parent.kind === 'pattern')) { parent.mode = 'afterBinding'; parent.afterColon = false; }
+                return;
+            }
+            if (fr.kind !== 'paren') return;
+            let countIt44 = fr.definite;
+            if (!countIt44) {
+                const k44 = __paramLookaheadAfter44(i + 1);
+                if (src[k44] === '=' && src[k44 + 1] === '>') {
+                    countIt44 = true;
+                } else if (src[k44] === '{') {
+                    const ps44 = fr.prevSigBefore;
+                    const control44 = ps44 === 'if' || ps44 === 'for' || ps44 === 'while' || ps44 === 'switch' || ps44 === 'catch' || ps44 === 'with';
+                    if (!control44 && ps44) {
+                        if (ps44 === ']' || ps44 === '\'' || ps44 === '"' || ps44 === '`' || ps44 === '0') countIt44 = true;
+                        else if (isIdStart(ps44.charCodeAt(0)) && !fr.memberCall44) countIt44 = true;
+                    }
+                }
+            }
+            if (countIt44) __bumpParams44(__paramFrameCount44(fr));
+            const parent44 = __paramTop44();
+            if (parent44 && parent44.mode === 'binding') { parent44.mode = 'afterBinding'; parent44.afterColon = false; }
+        };
+        const __paramComma44 = () => {
+            const fr = __paramTop44();
+            if (!fr) return;
+            if (fr.kind === 'paren') {
+                fr.commas++; fr.mode = 'binding'; fr.afterColon = false; fr.elemStarted = false; fr.lastComma = true;
+            } else if (fr.kind === 'pattern') {
+                if (fr.encParen44) fr.encParen44.patternExtra++;
+                fr.mode = 'binding'; fr.afterColon = false; fr.elemStarted = false;
+            }
+        };
+        const __paramEquals44 = () => {
+            const fr = __paramTop44();
+            if (fr && (fr.kind === 'paren' || fr.kind === 'pattern') && (fr.mode === 'binding' || fr.mode === 'afterBinding')) { fr.mode = 'initializer'; fr.afterColon = false; }
+        };
+        const __paramColon44 = () => {
+            const fr = __paramTop44();
+            if (fr && fr.kind === 'pattern' && fr.opener === '{' && fr.mode !== 'initializer') { fr.mode = 'binding'; fr.afterColon = true; fr.elemStarted = false; }
+        };
+        const __paramIdent44 = () => {
+            const fr = __paramTop44();
+            if (!fr) return;
+            if (fr.kind === 'paren') {
+                fr.hasContent = true; fr.elemStarted = true; fr.lastComma = false;
+                if (fr.mode === 'binding') fr.mode = 'afterBinding';
+            } else if (fr.kind === 'pattern') {
+                if (fr.mode === 'binding') fr.mode = 'afterBinding';
+                fr.elemStarted = true;
+            }
+        };
+        if (paramString44) {
+            // Function-constructor parameter string: scan it as the
+            // contents of a synthetic definite parameter list (its
+            // top-level commas/defaults/patterns are the parameters).
+            __bracketStack44.push({
+                opener: '(', kind: 'paren', definite: true, prevSigBefore: '', memberCall44: false, synthetic44: true,
+                commas: 0, patternExtra: 0, hasContent: false, elemStarted: false, lastComma: false,
+                mode: 'binding', afterColon: false,
+            });
+        }
         while (i < n) {
             const ch = src[i];
             const cc = src.charCodeAt(i);
@@ -4250,7 +4412,7 @@ globalThis.__WEColor = {
             if (mode === 'template') {
                 if (ch === '\\') { i += 2; continue; }
                 if (ch === '`') { mode = 'code'; regexAllowed = false; prevSig = '`'; prevIsValue43 = true; i++; continue; }
-                if (ch === '$' && src[i + 1] === '{') { tplBrace.push(0); mode = 'code'; regexAllowed = true; prevSig = '${'; prevIsValue43 = false; i += 2; continue; }
+                if (ch === '$' && src[i + 1] === '{') { tplBrace.push(0); __bracketStack44.push({ opener: '{', kind: 'template', mode: 'initializer', afterColon: false, elemStarted: false }); mode = 'code'; regexAllowed = true; prevSig = '${'; prevIsValue43 = false; i += 2; continue; }
                 i++; continue;
             }
             // Round-43: a // comment ends at ANY LineTerminator
@@ -4270,23 +4432,26 @@ globalThis.__WEColor = {
             if (ch === '/' && src[i + 1] === '/') { mode = 'lineComment'; i += 2; continue; }
             if (ch === '/' && src[i + 1] === '*') { mode = 'blockComment'; i += 2; continue; }
             if (ch === '/') {
-                if (regexAllowed) { mode = 'regex'; regexClass = false; i++; continue; }
+                if (regexAllowed) { mode = 'regex'; regexClass = false; __paramMark44(); __paramPendingFn44 = false; i++; continue; }
+                __paramMark44(); __paramPendingFn44 = false;
                 prevSig = '/'; regexAllowed = true; prevIsValue43 = false; i++; continue;
             }
-            if (ch === '\'') { mode = 'single'; i++; continue; }
-            if (ch === '"') { mode = 'double'; i++; continue; }
-            if (ch === '`') { mode = 'template'; i++; continue; }
-            if (ch === '{') { if (tplBrace.length) tplBrace[tplBrace.length - 1]++; __declOpen35('{'); prevSig = '{'; regexAllowed = true; prevIsValue43 = false; i++; continue; }
+            if (ch === '\'') { mode = 'single'; __paramMark44(); __paramPendingFn44 = false; i++; continue; }
+            if (ch === '"') { mode = 'double'; __paramMark44(); __paramPendingFn44 = false; i++; continue; }
+            if (ch === '`') { mode = 'template'; __paramMark44(); __paramPendingFn44 = false; i++; continue; }
+            if (ch === '{') { if (tplBrace.length) tplBrace[tplBrace.length - 1]++; __declOpen35('{'); __paramOpen44('{'); prevSig = '{'; regexAllowed = true; prevIsValue43 = false; i++; continue; }
             if (ch === '}') {
-                if (tplBrace.length && tplBrace[tplBrace.length - 1] === 0) { tplBrace.pop(); mode = 'template'; i++; continue; }
+                if (tplBrace.length && tplBrace[tplBrace.length - 1] === 0) { tplBrace.pop(); __paramClose44('}'); mode = 'template'; i++; continue; }
                 if (tplBrace.length) tplBrace[tplBrace.length - 1]--;
                 __declClose35('}');
+                __paramPendingFn44 = false; __paramClose44('}');
                 prevSig = '}'; regexAllowed = false; prevIsValue43 = true; i++; continue;
             }
             if (isIdStart(cc)) {
                 let j = i + 1;
                 while (j < n && isIdChar(src.charCodeAt(j))) j++;
                 const word = src.slice(i, j);
+                const prevSigBefore44 = prevSig;
                 const after = j < n ? src[j] : '';
                 const isDeclKw35 = word === 'let' || word === 'const' || word === 'var';
                 let bindingSlot35 = false;
@@ -4317,6 +4482,9 @@ globalThis.__WEColor = {
                     fm1.mode = 'afterBinding';
                     fm1.afterColon = false;
                 }
+                __paramIdent44();
+                if (word === 'function' && prevSigBefore44 !== '.') __paramPendingFn44 = true;
+                __paramLastIdentMember44 = prevSigBefore44 === '.';
                 if (word === 'return' || word === 'typeof' || word === 'new' || word === 'delete' || word === 'void' || word === 'in' || word === 'instanceof' || word === 'case' || word === 'await' || word === 'yield' || word === 'else' || word === 'do' || word === 'let' || word === 'const' || word === 'var') { regexAllowed = true; prevIsValue43 = false; }
                 else { regexAllowed = false; prevIsValue43 = true; }
                 prevSig = word;
@@ -4325,6 +4493,7 @@ globalThis.__WEColor = {
             if (cc >= 48 && cc <= 57) {
                 let j = i + 1;
                 while (j < n && (isIdChar(src.charCodeAt(j)) || src[j] === '.')) j++;
+                __paramMark44(); __paramPendingFn44 = false;
                 prevSig = '0'; regexAllowed = false; prevIsValue43 = true; i = j; continue;
             }
             if (ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t' || ch === '\v' || ch === '\f' || isUnicodeSep43(cc)) {
@@ -4354,19 +4523,31 @@ globalThis.__WEColor = {
                 }
                 i++; continue;
             }
-            if (ch === '[') { __declOpen35('['); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
-            if (ch === '(') { __declOpen35('('); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
-            if (ch === ')' || ch === ']') { __declClose35(ch); prevSig = ch; regexAllowed = false; prevIsValue43 = true; i++; continue; }
-            if (ch === ',') { __declComma35(); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
+            if (ch === '[') { __declOpen35('['); __paramOpen44('['); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
+            if (ch === '(') { __declOpen35('('); __paramOpen44('('); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
+            if (ch === ')' || ch === ']') { __declClose35(ch); __paramPendingFn44 = false; __paramClose44(ch); prevSig = ch; regexAllowed = false; prevIsValue43 = true; i++; continue; }
+            if (ch === ',') { __declComma35(); __paramPendingFn44 = false; __paramComma44(); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
             if (ch === ';') {
                 if (__declStack35.length && !__declStack35[__declStack35.length - 1].brackets.length) __declStack35.pop();
+                __paramPendingFn44 = false; __paramMark44();
                 prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue;
             }
             if (ch === '=') {
-                if (src[i + 1] !== '=' && src[i + 1] !== '>') __declEquals35();
+                if (src[i + 1] === '>') {
+                    // Single-identifier arrow parameter (`x =>`, also
+                    // `async x =>`): the `)` case was already charged
+                    // by __paramClose44's lookahead, so only an
+                    // identifier prevSig charges here.
+                    if (prevSig && isIdStart(prevSig.charCodeAt(0))) __bumpParams44(1);
+                    __paramPendingFn44 = false;
+                } else {
+                    if (src[i + 1] !== '=') __declEquals35();
+                    if (src[i + 1] !== '=' && prevSig !== '=' && prevSig !== '!' && prevSig !== '<' && prevSig !== '>' && prevSig !== '+' && prevSig !== '-' && prevSig !== '*' && prevSig !== '/' && prevSig !== '%' && prevSig !== '&' && prevSig !== '|' && prevSig !== '^') __paramEquals44();
+                    __paramPendingFn44 = false;
+                }
                 prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue;
             }
-            if (ch === ':') { __declColon35(); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
+            if (ch === ':') { __declColon35(); __paramPendingFn44 = false; __paramColon44(); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
             // Round-43: ++/-- are ONE token here. Postfix position
             // (previous significant token is a value: identifier,
             // literal, `)`, `]`, `}`, or a postfix ++/--) means the
@@ -4381,23 +4562,44 @@ globalThis.__WEColor = {
             // between the operand and ++ do not reset prevIsValue43.
             if ((ch === '+' || ch === '-') && src[i + 1] === ch) {
                 const postfix43 = prevIsValue43;
+                __paramPendingFn44 = false; __paramMark44();
                 prevSig = ch + ch;
                 regexAllowed = !postfix43;
                 prevIsValue43 = postfix43;
                 i += 2; continue;
             }
+            // `*` is the one fallthrough token that may sit between
+            // `function` and its parameter '(': generator syntax.
+            // A '.' never marks an element started (so `...[a]` still
+            // opens a rest pattern), matching the open handler.
+            if (ch !== '*') __paramPendingFn44 = false;
+            if (ch !== '.') __paramMark44();
             regexAllowed = true;
             prevIsValue43 = false;
             prevSig = ch; i++;
         }
-        return count;
+        if (paramString44) {
+            for (const fr44 of __bracketStack44) {
+                if (fr44.synthetic44) { __bumpParams44(__paramFrameCount44(fr44)); break; }
+            }
+        }
+        return [count, paramCount44];
+    };
+    // Round-44 #1: token-guarded prescan entry point for Rust property
+    // registration. Runs the same scanner (declarators + parameters
+    // over caps throw RangeError) before Module::declare, so a module
+    // can no longer pay quadratic native compile past either cap.
+    globalThis.__prescanGeneratedCode44 = function (tk, src44) {
+        if (tk !== __tk || typeof src44 !== 'string') return false;
+        __countGeneratedDeclKeywords34(src44, 0, 0, false);
+        return true;
     };
     const __origEval34 = globalThis.eval;
     if (typeof __origEval34 === 'function') {
         const __evalWrapper34 = function (code) {
             if (typeof code !== 'string') return code;
             if (code.length > MAX_GENERATED_CODE_CHARS34) throw new RangeError('Generated code too large');
-            __countGeneratedDeclKeywords34(code, 0);
+            __countGeneratedDeclKeywords34(code, 0, 0, false);
             return __reflectApply(__origEval34, undefined, [code]);
         };
         try { __objDefineProperty(__evalWrapper34, 'name', { value: 'eval' }); } catch {}
@@ -4434,7 +4636,17 @@ globalThis.__WEColor = {
                 if (total > MAX_GENERATED_CODE_CHARS34) throw new RangeError('Generated code too large');
             }
             let decls = 0;
-            for (const s of measured) decls = __countGeneratedDeclKeywords34(s, decls);
+            let params44 = 0;
+            // Round-44 #2: every argument but the last is a parameter
+            // string (scanned as a synthetic parameter list so its
+            // top-level elements/defaults/patterns count); the last
+            // argument is the body, scanned as code. A lone argument
+            // is a body with no parameters, exactly as natively.
+            for (let a44 = 0; a44 < measured.length; a44++) {
+                const scanned44 = __countGeneratedDeclKeywords34(measured[a44], decls, params44, a44 < measured.length - 1);
+                decls = scanned44[0];
+                params44 = scanned44[1];
+            }
             const nt = new.target !== undefined ? new.target : wrapper;
             return __reflectConstruct(origCtor, measured, nt);
         };
@@ -8494,6 +8706,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         '__peekPendingRegistration', '__clearPendingRegistration', '__rollbackRegistration', '__commitRegistration', '__finishRegistration', '__finishAsyncInit', '__initPendingState',
         '__writeSlotValue', '__updateScriptProps', '__dispatchMediaIdle', '__dispatchMediaOne', '__applyUserPropsHost',
         '__commitCollected', '__discardCollected',
+        '__prescanGeneratedCode44',
         '__audioDetachOwner', '__clearAudioDetachOwners']);
     for (const n of [
         '__log', '__now', '__resetDiff', '__callAll', '__fireTimers', '__step', '__sync', '__register', '__collectLayers',
@@ -8507,7 +8720,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         '__setInputState', '__localTimeOfDay', '__beginRegistration',
         '__peekPendingRegistration', '__clearPendingRegistration', '__rollbackRegistration', '__commitRegistration', '__finishRegistration', '__finishAsyncInit', '__initPendingState',
         '__writeSlotValue', '__updateScriptProps', '__dispatchMediaIdle', '__dispatchMediaOne', '__applyUserPropsHost',
-        '__commitCollected', '__discardCollected',
+        '__commitCollected', '__discardCollected', '__prescanGeneratedCode44',
         '__localMatrix', '__WEMath', '__WEColor', '__layers', '__scripts', '__parents', '__audioBuffers',
         // Intrinsic bindings are locked too (non-writable/non-configurable
         // where the global-object property spec allows redefinition, which
@@ -10107,6 +10320,11 @@ impl LogLimiter {
 
 /// Makes an untrusted script log message safe to write: control characters (newlines
 /// especially) are escaped and the text is cut to [`LOG_MAX_CHARS`] characters.
+/// Round-44 #3: the Zl/Zp line/paragraph separators (U+2028/U+2029) and the
+/// bidi controls (U+202A..U+202E, U+2066..U+2069) are not `Cc`, so
+/// `char::is_control` misses them even though they can spoof line structure
+/// or audience/log text direction when written raw; they are escaped as
+/// `\u{XXXX}` instead of being emitted verbatim.
 pub fn sanitize_log_message(msg: &str) -> String {
     // O(kept output): stop at the cap instead of counting the whole (possibly multi-MB,
     // script-controlled) message first.
@@ -10122,6 +10340,9 @@ pub fn sanitize_log_message(msg: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push(' '),
+            c if matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') => {
+                out.push_str(&format!("\\u{{{:04X}}}", c as u32))
+            }
             c if c.is_control() => out.push('?'),
             c => out.push(c),
         }
@@ -10820,12 +11041,40 @@ fn we_module_source(name: &str) -> Option<&'static str> {
 /// script-visible `__pendingReg` binding can never be used to rewrite the
 /// host pending/rollback records. The namespace object stays in Rust hands (never a `__ns`
 /// global) and is handed straight to `__finishRegistration`.
+///
+/// Round-44 #1: `source` first goes through the generated-code scanner
+/// prescan (`__prescanGeneratedCode44`, the same round-35 counter the
+/// eval/Function wrappers use, extended in #2 with parameter counting)
+/// before any `Module::declare`: declarators or parameters past the
+/// 1024 caps reject with the scanner's RangeError, so native compile
+/// never pays the quadratic cost the interrupt handler cannot poll.
+/// Reusing the scanner (rather than a Rust-side re-scan) keeps the
+/// prescan linear and identical in string/comment/regex handling to
+/// the eval/Function caps.
 fn load_script_module<'js>(
     ctx: &Ctx<'js>,
     unique: usize,
     source: &str,
     token_js: &str,
+    host_token: &str,
 ) -> anyhow::Result<rquickjs::Object<'js>> {
+    let prescan: Function<'js> = host_fn(ctx, "__prescanGeneratedCode44")?;
+    let scanned: bool = prescan
+        .call::<_, bool>((host_token.to_string(), source.to_string()))
+        .map_err(|e| {
+            // CaughtError's Display carries the message+stack but not
+            // the error name, so restore the scanner's RangeError name
+            // on cap rejections (callers see the same name JS does).
+            let msg = format!("{}", CaughtError::from_error(ctx, e));
+            if msg.contains("Generated code too large") {
+                anyhow::anyhow!("RangeError: {msg}")
+            } else {
+                anyhow::anyhow!("{msg}")
+            }
+        })?;
+    if !scanned {
+        anyhow::bail!("RangeError: Generated code too large");
+    }
     let full = format!(
         "let __pendingReg = globalThis.__peekPendingRegistration({token_js});\nlet thisObject = __pendingReg.thisLayer, thisLayer = thisObject;\nconst createScriptProperties = __pendingReg.createScriptProperties;\n{source}"
     );
@@ -11991,7 +12240,7 @@ impl SceneScriptEngine {
             if !began {
                 anyhow::bail!("could not begin script registration");
             }
-            let ns = match load_script_module(ctx, unique, raw_es_script, &token_js) {
+            let ns = match load_script_module(ctx, unique, raw_es_script, &token_js, &host_token) {
                 Ok(ns) => ns,
                 Err(e) => {
                     clear_pending(ctx);
@@ -14490,6 +14739,16 @@ export function update(v) { return v; }",
         assert!(out.starts_with(&"x".repeat(LOG_MAX_CHARS)));
         assert!(out.ends_with("...[truncated]"));
         assert_eq!(sanitize_log_message("héllo"), "héllo");
+        // Round-44 #3: Zl/Zp and bidi controls are not Cc controls, but
+        // are escaped as \u{XXXX} rather than written raw.
+        assert_eq!(
+            sanitize_log_message("a\u{2028}b\u{2029}"),
+            "a\\u{2028}b\\u{2029}"
+        );
+        assert_eq!(
+            sanitize_log_message("x\u{202a}y\u{202e}z\u{2066}w\u{2069}"),
+            "x\\u{202A}y\\u{202E}z\\u{2066}w\\u{2069}"
+        );
     }
 
     #[test]
@@ -19562,6 +19821,129 @@ export function update(v) { return v; }",
                }"#,
         );
         assert_eq!(format!("{out1}|{out2}"), "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|NaN|6|15|6|10|3|3|3|a,b,let x|x,y 2|2-4-6|3|11|7|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|3|3|3|3|9|7|let x,y|true|2.5");
+    }
+
+    #[test]
+    fn round44_eval_and_function_count_parameters_and_preserve_legit() {
+        // Round-44 #2: function parameters (including default-valued
+        // and destructured ones, across every function form) share the
+        // 1024 total cap with declarators; calls/groupings/control
+        // headers and fake parameter lists in strings/comments/regex
+        // do not count. Split across two frame runs like the round-35
+        // scanner test so parallel load cannot blow the frame deadline.
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(30));
+        let out1 = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 const defs = (n) => Array.from({ length: n }, (_, i) => 'a' + i + '=1').join(',');
+                 parts.push(att(() => String(eval('(' + names(2000) + ')=>a0'))));
+                 parts.push(att(() => String(eval('function f(' + names(2000) + '){return a0} f'))));
+                 parts.push(att(() => String(eval('async function f(' + names(2000) + '){} 1'))));
+                 parts.push(att(() => String(eval('(function* g(' + names(2000) + '){})'))));
+                 parts.push(att(() => String(eval('let o={m(' + names(2000) + '){return a0}}; o.m'))));
+                 parts.push(att(() => String(eval('(' + defs(2000) + ')=>a0'))));
+                 parts.push(att(() => String(eval('let f=({' + names(2000) + '})=>a0; f'))));
+                 parts.push(att(() => String(eval('[' + Array.from({ length: 20 }, () => '(' + names(100) + ')=>0').join(',') + ']'))));
+                 parts.push(att(() => String(Function(names(2000), 'return a0'))));
+                 parts.push(att(() => String(Function(defs(2000), 'return a0'))));
+                 parts.push(att(() => String(Function('{' + names(2000) + '}', 'return 1'))));
+                 parts.push(att(() => String(Function('return (function(' + names(2000) + '){return a0})'))));
+                 parts.push(String(eval('((a=[1,2],b=(3,4))=>a[0]+b)()')));
+                 parts.push(String(eval('let f=(a,b)=>a+b; f(1,2,3)')));
+                 parts.push(String(eval('((1,2),3)')));
+                 parts.push(String(eval('let o={m(a,b=2){return a+b}}; o.m(1)')));
+                 parts.push(String(eval('let s=0; for(let i=0;i<3;i++) s+=i; if(s==3){s+=10} s')));
+                 parts.push(String(eval('let f=x=>x+1; f(2)')));
+                 return parts.join('|');
+               }"#,
+        );
+        let out2 = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 parts.push(att(() => String((async function () {}).constructor(names(2000), 'return 1'))));
+                 parts.push(String(Function('a,b=[1,2]', 'return a+b[1]')(1)));
+                 parts.push(String(Function('{a},[b,c=3]', 'return a+b+c')({ a: 1 }, [2])));
+                 parts.push(String(Function('return 7')()));
+                 parts.push(String(Function(names(1024), 'return a0')(7)));
+                 parts.push(String(eval('let s="(a,b,c) => 1 function f(x,y){}"; s.length')));
+                 parts.push(String(eval('let r=/function(a,b)/; r.source')));
+                 parts.push(String(eval('/* (a,b)=>1 */ 42')));
+                 parts.push(String(eval('let t=`${((a,b)=>a+b)(2,3)}`; t')));
+                 parts.push(String(eval('let o={ async m(a){return a}, *g(b){yield b}, get x(){return 5} }; o.x')));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            format!("{out1}|{out2}"),
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|5|3|3|3|13|3|XRangeError|3|6|7|7|30|function(a,b)|42|5|5"
+        );
+    }
+
+    #[test]
+    fn round44_property_script_prescan_rejects_oversized_declarators_and_params() {
+        // Round-44 #1: registration prescans before Module::declare, so
+        // oversized declarator/parameter lists (including a nested
+        // arrow's) reject with RangeError instead of reaching native
+        // compile, and the runtime stays usable afterwards.
+        let e = engine();
+        let names = |n: usize| -> String {
+            (0..n)
+                .map(|i| format!("a{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let err = e
+            .register_property_script(
+                "bigdecl",
+                "L",
+                &format!(
+                    "let {}; export function update(v) {{ return a0; }}",
+                    names(2000)
+                ),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let err = e
+            .register_property_script(
+                "bigparams",
+                "L",
+                &format!("export function update({}) {{ return a0; }}", names(2000)),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let err = e
+            .register_property_script(
+                "bigarrow",
+                "L",
+                &format!(
+                    "const f = ({}) => a0; export function update(v) {{ return f; }}",
+                    names(2000)
+                ),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        e.register_property_script(
+            "ok",
+            "L",
+            "export function update(v) { return v + 1; }",
+            "0",
+        )
+        .unwrap();
+        assert_eq!(step(&e)["ok"], "1");
     }
     #[test]
     fn round36_concat_and_to_locale_string_cap_spreadable_and_preserve_legit() {

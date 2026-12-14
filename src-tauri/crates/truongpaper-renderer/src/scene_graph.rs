@@ -1839,6 +1839,17 @@ fn text_anchored_by_alignment_values(alignment: Option<&str>, anchor: Option<&st
             .is_none_or(|a| a.is_empty() || a == "none")
 }
 
+/// Segment-boundary suffix match on a normalized path: `path` equals
+/// `suffix` or ends with `/suffix` — a bare `ends_with(suffix)` also
+/// matched mid-segment (`mymodels/util/solidlayer.json` counted as the
+/// stock solid layer).
+fn path_ends_with_segment(path: &str, suffix: &str) -> bool {
+    path == suffix
+        || path
+            .strip_suffix(suffix)
+            .is_some_and(|pre| pre.ends_with('/'))
+}
+
 fn normalize_path(p: &str) -> String {
     p.trim()
         .trim_start_matches(['/', '\\'])
@@ -3062,11 +3073,11 @@ impl SceneGraph {
         if let Some(mdl) = obj
             .model
             .as_deref()
-            .filter(|m| m.to_ascii_lowercase().ends_with(".mdl"))
+            .filter(|m| m.trim().to_ascii_lowercase().ends_with(".mdl"))
         {
             return Some((
                 SceneLayerKind::Model {
-                    mdl_path: mdl.to_string(),
+                    mdl_path: mdl.trim().to_string(),
                 },
                 Vec2::ZERO,
             ));
@@ -3185,8 +3196,8 @@ impl SceneGraph {
 
         if model.solidlayer == Some(true)
             || is_solid_model
-            || norm.ends_with(SOLID_MODEL_PATH)
-            || norm.ends_with(SOLID_DEPTHTEST_MODEL_PATH)
+            || path_ends_with_segment(&norm, SOLID_MODEL_PATH)
+            || path_ends_with_segment(&norm, SOLID_DEPTHTEST_MODEL_PATH)
         {
             return Ok((
                 SceneLayerKind::Solid { color: Vec3::ONE },
@@ -3208,7 +3219,9 @@ impl SceneGraph {
 
         let is_composition = model.passthrough == Some(true)
             || model.fullscreen == Some(true)
-            || COMPOSITION_MODEL_PATHS.iter().any(|p| norm.ends_with(p));
+            || COMPOSITION_MODEL_PATHS
+                .iter()
+                .any(|p| path_ends_with_segment(&norm, p));
         if is_composition {
             return Ok((
                 SceneLayerKind::Composition {

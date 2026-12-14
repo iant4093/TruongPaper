@@ -15,6 +15,6 @@ varying vec2 v_NoiseCoord;
 void main() {
 	gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
 	v_TexCoord = a_TexCoord;
-	float aspect = g_Texture0Resolution.x / max(g_Texture0Resolution.y, 1.0);
+	float aspect = g_Texture0Resolution.z / max(g_Texture0Resolution.w, 1.0);
 	v_NoiseCoord = a_TexCoord * vec2(aspect * u_scaleX, 1.0) * u_scale + vec2(g_Time * u_speed, 0.0);
 }

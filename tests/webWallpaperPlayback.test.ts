@@ -1558,15 +1558,28 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   // unwinding the IIFE.
   let sandboxMediaElement: typeof Media = Media;
   if (opts.volumeDescriptorThrows) {
+    // Round-44 #93: the fixtures must sit ON the throwing proxy's
+    // prototype chain — `instanceof` compares prototype OBJECTS by
+    // identity, and the plain Media.prototype chain never contains
+    // the proxy, so every `instanceof HTMLMediaElement` gate in the
+    // preload was false for the fixtures and the leg passed
+    // vacuously (it never exercised the wraps). The getPrototypeOf
+    // trap returns the target itself so the chain is
+    // instance → throwingProto → Media.prototype → EventTarget…:
+    // BOTH `instanceof FakeMediaCtor` (preload) and `instanceof
+    // Media` (this harness's selector filters) then hold.
     const throwingProto = new Proxy(Media.prototype, {
       getOwnPropertyDescriptor(target, prop) {
         if (prop === 'volume') throw new Error('volume descriptor exploded (round-43)');
         return Reflect.getOwnPropertyDescriptor(target, prop);
       },
+      getPrototypeOf(target) { return target; },
     });
-    const FakeMediaCtor = function (this: unknown) { return Reflect.construct(Media, [], Media); } as unknown as typeof Media;
+    const FakeMediaCtor = function (this: unknown) { return Reflect.construct(Media, [], FakeMediaCtor as unknown as typeof Media); } as unknown as typeof Media;
     FakeMediaCtor.prototype = throwingProto;
     sandboxMediaElement = FakeMediaCtor;
+    Object.setPrototypeOf(playing, throwingProto);
+    Object.setPrototypeOf(idle, throwingProto);
   }
   runInNewContext(preload, { window: opts.rawWindow ? win : sandboxWindow, document, HTMLMediaElement: sandboxMediaElement, AudioNode, Element: FakeElement, AudioContext: AudioContextCtor, Animation: FakeAnimation, SVGSVGElement: FakeSVGSVGElement, Attr: FakeAttr, HTMLSourceElement: FakeSourceElement, performance: clock, Date: FakeDateClass ?? date, Event: FakeEventClass, MutationObserver: FakeMutationObserver });
   // Host controls are token-gated (the wallpaper's own scripts must not be able to
@@ -9556,6 +9569,13 @@ it('round-43 #93: volume configurable:false — trap install skipped (native wri
 it('round-43 #93: volume descriptor THROWS (getOwnPropertyDescriptor proxy trap) — preload degrades to no-trap/no-sync instead of unwinding', async () => {
   const p = page(true, { volumeDescriptorThrows: true });
   const { win, playing } = p;
+  // Round-44 #93 harness fix witness: the fixtures sit ON the proxy
+  // prototype chain, so BOTH instanceof checks hold — without this
+  // they were false for the sandbox constructor and every
+  // `instanceof HTMLMediaElement` gate in the preload skipped the
+  // fixtures (the leg passed without exercising the wraps).
+  expect(playing instanceof p.Media).toBe(true);
+  expect(p.idle instanceof p.Media).toBe(true);
   await playing.play();
   // syncMedia is a no-op (volume descriptor read threw → null): the
   // host level never reaches the element.
@@ -9566,6 +9586,17 @@ it('round-43 #93: volume descriptor THROWS (getOwnPropertyDescriptor proxy trap)
   playing.volume = 0.6;
   expect(playing.outputLevel()).toBe(0.6);
   win.__truongpaper_set_paused(true);
+  expect(playing.paused).toBe(true);
+  win.__truongpaper_set_paused(false);
+  expect(playing.paused).toBe(false);
+  // Round-44 #93: the composedPath instanceof witness — a raw-playing
+  // start while host-paused must be found by mediaFromEvent (which
+  // gates on `instanceof HTMLMediaElement` = the sandbox proxy-proto
+  // constructor) and re-paused by onPlay. With the fixtures off the
+  // proxy chain this find returned null and the element kept sounding.
+  win.__truongpaper_set_paused(true);
+  playing.paused = false; // raw autoplay start under the host pause
+  p.fire('play', playing, [playing]);
   expect(playing.paused).toBe(true);
   win.__truongpaper_set_paused(false);
   expect(playing.paused).toBe(false);
@@ -9895,4 +9926,303 @@ it('round-43 #93: clock VALUE asserts (single-leg + same-rate poison at adjustme
     expect(clock.now(), kind).toBe(1100);
     expect(date.now(), kind).toBe(start + 1100);
   }
+});
+
+// ---------------------------------------------------------------------------
+// Round-44 slice 93: shadow-elements insertion (tracked/untracked),
+// SMIL rAF throw arm/rearm, raw-playing paused play(), observer
+// double-fault crosses, per-instance volume getter/setter throws,
+// prototype seek trap × throwing playState, subframe throwing tagName.
+// ---------------------------------------------------------------------------
+
+it('round-44 #93: shadow elements insertion — TRACKED (wrapped play) and UNTRACKED (raw) media living ONLY in a wired shadow root are pause-swept, volume-synced and thaw-resumed via the shadow legs', async () => {
+  const p = page();
+  const { win } = p;
+  const host = new p.FakeElement();
+  const shadow = host.attachShadow({ mode: 'open' });
+  // Tracked: started through the wrapped play() (trackMedia).
+  const tracked = new p.Media();
+  await tracked.play();
+  expect(tracked.paused).toBe(false);
+  // Untracked: raw autoplay start, never through play() — only the
+  // wired-root query legs can ever reach it.
+  const untracked = new p.Media();
+  untracked.paused = false;
+  shadow.elements.push(tracked, untracked);
+  // Preconditions: NEITHER element is in the document fixture set
+  // (the existing shadow legs reuse the document fixtures, so their
+  // asserts pass through the document query even with the shadow
+  // legs deleted — these asserts are meaningful only because the
+  // document leg cannot reach either element).
+  expect(p.document.querySelectorAll('video')).not.toContain(tracked);
+  expect(p.document.querySelectorAll('video')).not.toContain(untracked);
+  expect(shadow.querySelectorAll('video')).toEqual(expect.arrayContaining([tracked, untracked]));
+  // Insertion records targeting the wired shadow root.
+  p.mutationObservers[0].cb([{ target: shadow, removedNodes: [], addedNodes: [tracked, untracked] }]);
+  // Volume sweep reaches the untracked element ONLY via the shadow leg.
+  win.__truongpaper_set_volume(0.5);
+  expect(tracked.outputLevel()).toBeCloseTo(0.5);
+  expect(untracked.outputLevel(), 'untracked shadow media volume-synced').toBeCloseTo(0.5);
+  // Host pause sweep: both frozen (deleting the shadow-root pause leg
+  // would leave the untracked element sounding through the pause).
+  win.__truongpaper_set_paused(true);
+  expect(tracked.paused).toBe(true);
+  expect(untracked.paused, 'untracked shadow media pause-swept').toBe(true);
+  // Thaw: pauseMedia recorded intent for BOTH (tracked via play(),
+  // untracked via the sweep) — both replay.
+  win.__truongpaper_set_paused(false);
+  expect(tracked.paused).toBe(false);
+  expect(untracked.paused, 'untracked shadow media thaw-resumed').toBe(false);
+});
+
+it('round-44 #93: SMIL stepper rAF throw — ARM falls back to the 16ms timer and recovers to rAF; RE-ARM throw inside step falls back and stepping continues', () => {
+  const p = page();
+  const { win, clock, frame } = p;
+  const svg = p.makeSvg(10);
+  p.documentSvgs.push(svg);
+  const timer16 = () => [...p.timerHandles.entries()].reverse().find(([, e]) => e.delay === 16);
+  // ARM leg: the very first schedule (from the rate change) throws in
+  // native rAF — guarded scheduleStep must arm the timer fallback
+  // instead of escaping or killing the stepper.
+  p.nativeRequest.mockImplementationOnce(() => { throw new Error('native rAF unavailable (round-44 arm)'); });
+  expect(() => win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 })).not.toThrow();
+  expect(p.pendingFrames.size).toBe(0);
+  const armed = timer16();
+  expect(armed, '16ms timer fallback armed').toBeTruthy();
+  // Timer fire: baseline stamp from the perf clock (no setTime yet),
+  // re-arm now healthy goes back to rAF.
+  clock.t = 1000;
+  p.fireTimerHandle(armed![0]);
+  expect(svg.setTimeCalls).toEqual([]);
+  expect(p.pendingFrames.size).toBe(1);
+  frame(1500);
+  expect(svg.setTimeCalls).toEqual([10.5]);
+  // RE-ARM leg: the throw lands on the re-arm INSIDE step (handle
+  // already cleared) — the step itself still lands, then the timer
+  // fallback carries the next step.
+  p.nativeRequest.mockImplementationOnce(() => { throw new Error('native rAF unavailable (round-44 rearm)'); });
+  frame(2000);
+  expect(svg.setTimeCalls).toEqual([10.5, 11]);
+  expect(p.pendingFrames.size).toBe(0);
+  const rearmed = timer16();
+  expect(rearmed, 're-arm fell back to the 16ms timer').toBeTruthy();
+  clock.t = 2500;
+  p.fireTimerHandle(rearmed![0]); // step(2500): dt 0.5 → +0.5
+  expect(svg.setTimeCalls).toEqual([10.5, 11, 11.5]);
+  expect(p.pendingFrames.size).toBe(1); // healthy again → rAF
+  frame(3000);
+  expect(svg.setTimeCalls).toEqual([10.5, 11, 11.5, 12]);
+});
+
+it('round-44 #93: raw-playing element + play() while host-paused — the wrapped play freezes it now (pauseMedia) and records deferred intent; thaw replays', async () => {
+  const p = page();
+  const { win } = p;
+  win.__truongpaper_set_paused(true);
+  // Raw autoplay start under the host pause (bypasses the wrap, so
+  // untracked and sounding straight through the pause).
+  const el = new p.Media();
+  el.paused = false;
+  expect(el.paused).toBe(false);
+  // The page then calls play(): the wrap tracks it, and because it is
+  // ALREADY playing, pauseMedia freezes it immediately and records
+  // the deferred intent; play() resolves without the native call.
+  await expect(el.play()).resolves.toBeUndefined();
+  expect(el.paused, 'already-playing element frozen by the wrapped play()').toBe(true);
+  // Control: a second raw element that never calls play() is never
+  // frozen or tracked — it keeps sounding through the pause/thaw.
+  const control = new p.Media();
+  control.paused = false;
+  win.__truongpaper_set_paused(false);
+  expect(el.paused, 'deferred intent replays at thaw').toBe(false);
+  expect(control.paused, 'never-play()ed raw element untouched').toBe(false);
+});
+
+it('round-44 #93: observer DOUBLE-Fault cross A — ctor throws once AND observe throws once: latch stays clear through both, deferred retry still installs exactly once', () => {
+  const p = page(true, { observerCtorThrows: 1, observerObserveThrows: 1 });
+  // Attempt 1: ctor refused (nothing recorded). Retry observer: ctor
+  // healthy (recorded), but its observe(document) is the first observe
+  // call — refuses. Neither fault latches the install.
+  expect(p.mutationObservers).toHaveLength(1);
+  const retry = p.mutationObservers[0];
+  expect(retry.observe).toHaveBeenCalledTimes(1);
+  // The retry callback: both fault budgets are spent, install lands.
+  retry.cb([]);
+  expect(p.mutationObservers).toHaveLength(2);
+  expect(retry.disconnect).toHaveBeenCalledTimes(1);
+  expect(p.mutationObservers[1].observe).toHaveBeenCalledTimes(1);
+  retry.cb([]);
+  expect(p.mutationObservers).toHaveLength(2); // latched
+  // Live: insertion scan + rate sync reach a shadow animation.
+  const host = new p.FakeElement();
+  const shadow = host.attachShadow({ mode: 'open' });
+  const anim = { id: 'x-a-anim', playState: 'running', playbackRate: 1, pause() { this.playState = 'paused'; }, play() { this.playState = 'running'; } };
+  shadow.animations.push(anim);
+  p.mutationObservers[1].cb([{ addedNodes: [host] }]);
+  p.win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  expect(anim.playbackRate).toBe(2);
+});
+
+it('round-44 #93: observer DOUBLE-Fault cross B — observe throws once AND documentElement getter throws at install: retry installs only after BOTH heal', () => {
+  const p = page(true, { observerObserveThrows: 1, throwingDocumentElementGetter: true });
+  // Attempt 1 died on the documentElement read (before any ctor);
+  // the retry observer exists but its observe(document) refused too.
+  expect(p.mutationObservers).toHaveLength(1);
+  const retry = p.mutationObservers[0];
+  // Healing only the observe budget is not enough: retryInstall reads
+  // documentElement again — still throwing, so still no main observer,
+  // and the retry observer is NOT disconnected (it stays armed).
+  retry.cb([]);
+  expect(p.mutationObservers).toHaveLength(1);
+  expect(retry.disconnect).not.toHaveBeenCalled();
+  // Heal the getter too: the same retry observer now installs.
+  p.documentElementFault.throws = false;
+  retry.cb([]);
+  expect(p.mutationObservers).toHaveLength(2);
+  expect(retry.disconnect).toHaveBeenCalledTimes(1);
+  retry.cb([]);
+  expect(p.mutationObservers).toHaveLength(2); // latched
+});
+
+it('round-44 #93: observer DOUBLE-Fault cross C — ctor throws TWICE (initial + retry observer construction): DOMContentLoaded backstop installs exactly once', () => {
+  const p = page(true, { observerCtorThrows: 2 });
+  // Attempt 1 ctor refused; the retry observer's ctor ALSO refused —
+  // nothing recorded at all, but the DCL backstop stays registered.
+  expect(p.mutationObservers).toHaveLength(0);
+  p.fire('DOMContentLoaded', p.document);
+  expect(p.mutationObservers).toHaveLength(1);
+  expect(p.mutationObservers[0].observe).toHaveBeenCalledWith(p.root, { childList: true, subtree: true });
+  p.fire('DOMContentLoaded', p.document);
+  expect(p.mutationObservers).toHaveLength(1); // latched, no re-construction
+  // Live install: insertion scan + rate sync reach a shadow animation.
+  const host = new p.FakeElement();
+  const shadow = host.attachShadow({ mode: 'open' });
+  const anim = { id: 'x-c-anim', playState: 'running', playbackRate: 1, pause() { this.playState = 'paused'; }, play() { this.playState = 'running'; } };
+  shadow.animations.push(anim);
+  p.mutationObservers[0].cb([{ addedNodes: [host] }]);
+  p.win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  expect(anim.playbackRate).toBe(2);
+});
+
+it('round-44 #93: per-instance volume THROWING GETTER — syncMedia skips only that element (no escape, no recorded level); healing re-syncs from the project level', async () => {
+  const p = page();
+  const { win, playing } = p;
+  const el = new p.Media();
+  let lvl = 0.8;
+  const healGetter = () => Object.defineProperty(el, 'level', { configurable: true, get: () => lvl, set: (v: number) => { lvl = v; } });
+  healGetter();
+  Object.defineProperty(el, 'level', {
+    configurable: true,
+    get: () => { throw new Error('level getter exploded44'); },
+    set: (v: number) => { lvl = v; },
+  });
+  // trackMedia → syncMedia: the captured native getter throws inside
+  // the guard — play() still resolves and the element plays.
+  await expect(el.play()).resolves.toBeUndefined();
+  expect(el.paused).toBe(false);
+  // A page read through the trap reaches the same throwing native get.
+  expect(() => { void el.volume; }).toThrow('level getter exploded44');
+  // Host volume sweep: no escape, the OTHER element still syncs, this
+  // element's level is untouched (nothing recorded off a throwing read).
+  expect(() => win.__truongpaper_set_volume(0.5)).not.toThrow();
+  expect(playing.outputLevel()).toBeCloseTo(0.5);
+  expect(lvl).toBe(0.8);
+  // Heal: the next sync records project level 0.8 and scales it (×0.5).
+  healGetter();
+  win.__truongpaper_set_volume(0.5);
+  expect(lvl).toBeCloseTo(0.4);
+});
+
+it('round-44 #93: per-instance volume THROWING SETTER — syncMedia records the project level but the write is skipped (no escape); a trap write still records, heal scales the recorded level', async () => {
+  const p = page();
+  const { win, playing } = p;
+  const el = new p.Media();
+  let lvl = 0.8;
+  Object.defineProperty(el, 'level', { configurable: true, get: () => lvl, set: (v: number) => { lvl = v; } });
+  Object.defineProperty(el, 'level', {
+    configurable: true,
+    get: () => lvl,
+    set: () => { throw new Error('level setter exploded44'); },
+  });
+  await expect(el.play()).resolves.toBeUndefined();
+  expect(el.paused).toBe(false);
+  expect(() => win.__truongpaper_set_volume(0.5)).not.toThrow();
+  expect(playing.outputLevel()).toBeCloseTo(0.5);
+  expect(lvl).toBe(0.8); // the throwing setter never landed a level
+  // A page write through the trap records the PROJECT level (0.3) even
+  // though syncMedia's write throws inside its guard — the write itself
+  // must not escape.
+  expect(() => { el.volume = 0.3; }).not.toThrow();
+  expect(lvl).toBe(0.8);
+  // Heal the setter: the next host sync scales the RECORDED 0.3 (×0.5),
+  // proving the trap recorded it despite the skipped write.
+  Object.defineProperty(el, 'level', { configurable: true, get: () => lvl, set: (v: number) => { lvl = v; } });
+  win.__truongpaper_set_volume(0.5);
+  expect(lvl).toBeCloseTo(0.15);
+});
+
+it('round-44 #93: prototype seek trap × throwing playState CROSS — a never-swept stray whose playState getter throws is still re-paused + rate-synced by the PROTOTYPE trap', () => {
+  const p = page();
+  const { win } = p;
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  win.__truongpaper_set_paused(true);
+  // Fresh strays created AFTER the pause (never swept — per-instance
+  // traps cannot exist), each with a throwing playState getter (setter
+  // stores, so the native seek's own playState write still lands).
+  const makePoisoned = () => {
+    const anim = new p.FakeAnimation();
+    expect(Object.hasOwn(anim, 'currentTime')).toBe(false);
+    expect(Object.hasOwn(anim, 'startTime')).toBe(false);
+    expect(Object.hasOwn(anim, 'timeline')).toBe(false);
+    let level = 'running';
+    Object.defineProperty(anim, 'playState', {
+      configurable: true,
+      get: () => { throw new Error('playState getter exploded44'); },
+      set: (v: string) => { level = v; },
+    });
+    return {
+      anim,
+      heal: () => Object.defineProperty(anim, 'playState', { configurable: true, writable: true, value: level }),
+    };
+  };
+  // currentTime prototype trap × throwing playState.
+  const ct = makePoisoned();
+  expect(() => { ct.anim.currentTime = 4200; }).not.toThrow();
+  expect(ct.anim.currentTime).toBe(4200); // native seek landed
+  ct.heal();
+  expect(ct.anim.playState).toBe('paused'); // prototype trap re-paused it
+  expect(ct.anim.playbackRate).toBe(2);
+  // startTime prototype trap × throwing playState (isolated stray).
+  const st = makePoisoned();
+  expect(() => { st.anim.startTime = 250; }).not.toThrow();
+  expect(st.anim.startTime).toBe(250);
+  st.heal();
+  expect(st.anim.playState).toBe('paused');
+  expect(st.anim.playbackRate).toBe(2);
+});
+
+it('round-44 #93: subframe sync — a THROWING tagName getter on a container before the iframe does not skip the iframe (per-node guard)', () => {
+  const p = page();
+  const { win } = p;
+  win.__truongpaper_set_volume(0.6);
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 3 });
+  win.__truongpaper_set_paused(true);
+  const good = p.makeIframe();
+  const bad = new p.FakeElement();
+  Object.defineProperty(bad, 'tagName', {
+    configurable: true,
+    get: () => { throw new Error('tagName exploded44'); },
+  });
+  bad.children.push(good);
+  const container = new p.FakeElement();
+  container.children.push(bad);
+  expect(() => { void (bad as unknown as { tagName: unknown }).tagName; }).toThrow('tagName exploded44');
+  expect(good.loadHandlerCount()).toBe(0);
+  expect(() => p.mutationObservers[0].cb([{ target: p.root, removedNodes: [], addedNodes: [container] }])).not.toThrow();
+  // The walk treated the throwing node as a non-iframe and CONTINUED
+  // into its children: the good iframe is insertion-synced with the
+  // current host state (paused/volume/adjustments all applied).
+  expect(good.loadHandlerCount()).toBe(1);
+  expect(good.state?.paused).toBe(true);
+  expect(good.state?.volume).toBe(0.6);
+  expect(good.state?.adjustments).toMatchObject({ playbackSpeed: 3 });
 });

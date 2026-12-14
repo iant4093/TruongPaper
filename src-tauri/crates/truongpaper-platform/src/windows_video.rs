@@ -1479,8 +1479,23 @@ mod tests {
             std::process::id()
         ));
         if let Err(err) = write_test_clip_h264(&path, 320, 240, 60) {
-            eprintln!("skipping: cannot encode an H.264 test clip here: {err:#}");
-            return;
+            // Encoder failure must fail loudly (round-44), not silently
+            // skip: this test is `#[ignore]`d and only runs when invoked
+            // manually (`--ignored`), so a host without the Media
+            // Foundation H.264 encoder should report a clear failure
+            // here instead of a green pass that decoded nothing. The
+            // error is asserted non-empty first so an empty/contextless
+            // encoder error is itself a failure with context.
+            let msg = format!("{err:#}");
+            assert!(
+                !msg.trim().is_empty(),
+                "H.264 test-clip encoder failed with an empty error: {err:?}"
+            );
+            panic!(
+                "cannot encode an H.264 test clip here (Media Foundation \
+                 H.264 encoder unavailable or failed): {msg} \
+                 — run this ignored test only on a host with the encoder"
+            );
         }
         let result = (|| -> Result<()> {
             let mut decoder = WinVideoDecoder::open(&path)?;

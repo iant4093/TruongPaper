@@ -649,6 +649,105 @@ fn parse_varying_decl(core: &str) -> Option<(&str, usize, &str)> {
     Some((kind, width, &core[rest_start..]))
 }
 
+/// `(code, real // comment)` split for one physical line, block-comment
+/// aware: a `//` inside a `/* … */` span (including one carried over
+/// from earlier lines via `starts_in_block`) is block-comment text, not
+/// a line comment — the naive `split("//")` truncated code after such a
+/// `//` (`varying vec2 a, /* // */ b`) and salvaged the block tail as a
+/// fake line comment. String literals are honoured too.
+fn split_real_line_comment(line: &str, starts_in_block: bool) -> (&str, Option<&str>) {
+    let bytes = line.as_bytes();
+    let (mut i, mut in_block, mut in_string) = (0usize, starts_in_block, false);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_block {
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                in_block = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_string {
+            match b {
+                b'\\' => i += 2,
+                b'"' => {
+                    in_string = false;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
+        match b {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                return (&line[..i], Some(&line[i + 2..]));
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                in_block = true;
+                i += 2;
+            }
+            b'"' => {
+                in_string = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    (line, None)
+}
+
+/// Whether each physical line of `src` starts inside a `/* … */`
+/// block comment (state carried across lines, string-aware per line —
+/// the same convention the 450 rewrite's per-line mask uses).
+fn line_block_comment_starts(src: &str) -> Vec<bool> {
+    let mut starts = Vec::new();
+    let (mut in_block, mut in_string) = (false, false);
+    for line in src.lines() {
+        starts.push(in_block);
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_block {
+                if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    in_block = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_string {
+                match b {
+                    b'\\' => i += 2,
+                    b'"' => {
+                        in_string = false;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+                continue;
+            }
+            match b {
+                b'/' if bytes.get(i + 1) == Some(&b'/') => break,
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    in_block = true;
+                    i += 2;
+                }
+                b'"' => {
+                    in_string = true;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        in_string = false;
+    }
+    starts
+}
+
 /// Physical lines with wrapped `varying`/`in` declarations joined onto
 /// one logical line (comments carried to the end, like
 /// `joined_uniform_lines_with_comments`): a declaration split after a
@@ -687,11 +786,17 @@ fn joined_varying_decl_lines(src: &str) -> Vec<String> {
     // joining: a `#…` inside a block comment is not a directive break.
     let masked_src = strip_comments(src);
     let masked_lines: Vec<&str> = masked_src.lines().collect();
+    // Block-comment start state per physical line (aligned 1:1): the
+    // real-`//` split below must not treat a `//` inside a carried-over
+    // `/* … */` span as a line comment.
+    let line_starts_in_block = line_block_comment_starts(src);
     let mut out = Vec::with_capacity(lines.len());
     let mut i = 0usize;
     while i < lines.len() {
         let first = lines[i];
-        let first_code = first.split("//").next().unwrap_or(first).trim();
+        let (first_code_full, first_line_comment) =
+            split_real_line_comment(first, line_starts_in_block.get(i).copied().unwrap_or(false));
+        let first_code = first_code_full.trim();
         // A wrapped declaration is the statement-boundary TAIL segment
         // reaching end-of-line unterminated: a same-line preceding
         // statement (`float g; varying vec2 a,`) terminates at its own
@@ -700,17 +805,24 @@ fn joined_varying_decl_lines(src: &str) -> Vec<String> {
         // appears after the tail segment's start instead.
         // Masked search (offsets align 1:1): a `;`/`{`/`}` inside a
         // block comment in the tail is comment text, not a statement
-        // boundary, and must not end/start the tail segment.
-        let tail_start = strip_comments(first_code)
+        // boundary, and must not end/start the tail segment. The
+        // whole-source masked twin carries carried-over block state, so
+        // the search runs on it (not a per-line strip that starts
+        // outside every block comment).
+        let indent_len = first.len() - first.trim_start().len();
+        let masked_first = masked_lines.get(i).copied().unwrap_or(first);
+        let tail_start = masked_first[..(indent_len + first_code.len()).min(masked_first.len())]
             .rfind([';', '{', '}'])
-            .map_or(0, |at| at + 1);
+            .map_or(0, |at| at + 1)
+            .saturating_sub(indent_len)
+            .min(first_code.len());
         let tail = &first_code[tail_start..];
         if is_starter_segment(tail) {
             let indent_len = first.len() - first.trim_start().len();
             let acc = format!("{}{}", &first[..indent_len], first_code);
             let decl_start = indent_len + tail_start;
             let mut comments: Vec<&str> = Vec::new();
-            if let Some((_, c)) = first.split_once("//") {
+            if let Some(c) = first_line_comment {
                 if !c.trim().is_empty() {
                     comments.push(c.trim());
                 }
@@ -788,12 +900,16 @@ fn joined_varying_decl_lines(src: &str) -> Vec<String> {
                     continue;
                 }
                 let cont = lines[j];
-                let cont_code = cont.split("//").next().unwrap_or(cont).trim();
+                let (cont_code_full, cont_line_comment) = split_real_line_comment(
+                    cont,
+                    line_starts_in_block.get(j).copied().unwrap_or(false),
+                );
+                let cont_code = cont_code_full.trim();
                 match &mut cur {
                     Some(c) => {
                         c.push(' ');
                         c.push_str(cont_code);
-                        if let Some((_, cm)) = cont.split_once("//") {
+                        if let Some(cm) = cont_line_comment {
                             if !cm.trim().is_empty() {
                                 comments.push(cm.trim());
                             }
@@ -804,7 +920,7 @@ fn joined_varying_decl_lines(src: &str) -> Vec<String> {
                             let prefix = resume_prefix.clone().unwrap_or_default();
                             cur = Some(format!("{prefix}{cont_code}"));
                             cur_decl_start = 0;
-                            if let Some((_, cm)) = cont.split_once("//") {
+                            if let Some(cm) = cont_line_comment {
                                 if !cm.trim().is_empty() {
                                     comments.push(cm.trim());
                                 }
@@ -3299,7 +3415,15 @@ fn rewrite_linked_assignments(
                 var_name.len()
             };
             let after_name = &code[idx + target_len..];
-            let before_trim = code[..idx].trim_end();
+            // Statement-start detection on the comment-MASKED prefix
+            // (`strip_comments` preserves byte length): a terminator or
+            // bare-less keyword inside a block comment before the name
+            // is comment text, not a boundary (`/* ; */ v_X = …` IS a
+            // statement start; `x /* else */ v_X = …` is not), and a
+            // block comment ending right before the name must not hide
+            // the real preceding boundary.
+            let masked_before = strip_comments(&code[..idx]);
+            let before_trim = masked_before.trim_end();
             // Brace-less substatement keywords (`else`, `do`) also start
             // a statement: `do v_X = uv; while (…)` widens like any
             // other assignment to the upgraded varying.
@@ -9651,7 +9775,7 @@ fn eval_int_expr(expr: &str, defines: &HashMap<String, usize>) -> Option<i64> {
         defines: &'a HashMap<String, usize>,
         depth: usize,
     }
-    impl P<'_> {
+    impl<'a> P<'a> {
         fn skip_ws(&mut self) {
             while self.pos < self.bytes.len() && (self.bytes[self.pos] as char).is_whitespace() {
                 self.pos += 1;
@@ -9690,6 +9814,86 @@ fn eval_int_expr(expr: &str, defines: &HashMap<String, usize>) -> Option<i64> {
                 _ => v,
             }
         }
+        /// Reads one identifier word (skipping leading whitespace);
+        /// `""` when the next non-whitespace byte is not a word byte.
+        fn take_word(&mut self) -> &'a str {
+            self.skip_ws();
+            let start = self.pos;
+            while self.pos < self.bytes.len()
+                && ((self.bytes[self.pos] as char).is_ascii_alphanumeric()
+                    || self.bytes[self.pos] == b'_')
+            {
+                self.pos += 1;
+            }
+            std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or("")
+        }
+        /// Cast kind for a (possibly multi-word) integer type spelling:
+        /// `unsigned long long`, `signed char`, `long long`,
+        /// `unsigned short`, … — the spaced forms fold exactly like
+        /// their single-token spellings (`ulonglong`/`longlong`).
+        fn cast_kind_of_words(words: &[&str]) -> Option<&'static str> {
+            if words.is_empty() {
+                return None;
+            }
+            // Single-token spellings (`uint`, `ushort`, `int32_t`, …)
+            // resolve directly; only bare `unsigned`/`signed` fall
+            // through to the multi-word assembly below.
+            if words.len() == 1 && !matches!(words[0], "unsigned" | "signed") {
+                return Self::cast_kind_of(words[0]);
+            }
+            let (unsigned, had_sign, rest) = match words[0] {
+                "unsigned" => (true, true, &words[1..]),
+                "signed" => (false, true, &words[1..]),
+                _ => (false, false, words),
+            };
+            let ty: &str = match rest {
+                [] => {
+                    if had_sign {
+                        if unsigned {
+                            "uint"
+                        } else {
+                            "int"
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                ["int"] => {
+                    if unsigned {
+                        "uint"
+                    } else {
+                        "int"
+                    }
+                }
+                ["long"]
+                | ["long", "int"]
+                | ["long", "long"]
+                | ["long", "long", "int"]
+                | ["longlong"] => {
+                    if unsigned {
+                        "ulong"
+                    } else {
+                        "long"
+                    }
+                }
+                ["short"] | ["short", "int"] => {
+                    if unsigned {
+                        "ushort"
+                    } else {
+                        "short"
+                    }
+                }
+                ["char"] => {
+                    if unsigned {
+                        "uchar"
+                    } else {
+                        "char"
+                    }
+                }
+                _ => return None,
+            };
+            Self::cast_kind_of(ty)
+        }
         /// Parenthesized-type cast (`(int)(expr)`, `(unsigned
         /// long)x`): the `(` factor branch would otherwise read the
         /// type name as a parenthesized value. Outer `None` = not a
@@ -9698,40 +9902,30 @@ fn eval_int_expr(expr: &str, defines: &HashMap<String, usize>) -> Option<i64> {
         fn try_paren_cast(&mut self) -> Option<Option<i64>> {
             let save = self.pos;
             self.pos += 1;
-            self.skip_ws();
-            let wstart = self.pos;
-            while self.pos < self.bytes.len()
-                && ((self.bytes[self.pos] as char).is_ascii_alphanumeric()
-                    || self.bytes[self.pos] == b'_')
-            {
-                self.pos += 1;
-            }
-            let w1 = std::str::from_utf8(&self.bytes[wstart..self.pos]).ok()?;
+            let w1 = self.take_word();
             if w1.is_empty() {
                 self.pos = save;
                 return None;
             }
-            let mut ty: &str = w1;
-            if w1 == "unsigned" || w1 == "signed" {
-                let save2 = self.pos;
-                self.skip_ws();
-                let s2 = self.pos;
-                while self.pos < self.bytes.len()
-                    && ((self.bytes[self.pos] as char).is_ascii_alphanumeric()
-                        || self.bytes[self.pos] == b'_')
-                {
-                    self.pos += 1;
+            // Multi-word spellings (`unsigned long long`, `signed
+            // char`, `long long`): greedily collect following cast
+            // words; anything else ends the type (the `)` check below
+            // then decides cast vs. parenthesized value).
+            let mut words: Vec<&'a str> = vec![w1];
+            loop {
+                if words.len() >= 4 {
+                    break;
                 }
-                match std::str::from_utf8(&self.bytes[s2..self.pos]) {
-                    Ok("int") => ty = if w1 == "unsigned" { "uint" } else { "int" },
-                    Ok("long") => ty = if w1 == "unsigned" { "ulong" } else { "long" },
-                    _ => {
-                        self.pos = save2;
-                        ty = if w1 == "unsigned" { "uint" } else { "int" };
-                    }
+                let save_word = self.pos;
+                let w = self.take_word();
+                if matches!(w, "int" | "long" | "short" | "char") {
+                    words.push(w);
+                } else {
+                    self.pos = save_word;
+                    break;
                 }
             }
-            let Some(kind) = Self::cast_kind_of(ty) else {
+            let Some(kind) = Self::cast_kind_of_words(&words) else {
                 self.pos = save;
                 return None;
             };
@@ -9971,33 +10165,32 @@ fn eval_int_expr(expr: &str, defines: &HashMap<String, usize>) -> Option<i64> {
                     }
                     let name = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
                     // Integer casts (`(int)expr`, `(uint)(expr)`,
-                    // `(unsigned long)expr`, …) fold through the cast:
-                    // defined widths truncate/wrap like the typed
-                    // conversion, so `[ (int)(1 << 4) ]` dimensions and
-                    // shift-built defines resolve instead of failing.
-                    let mut ty_name: &str = name;
-                    if name == "unsigned" || name == "signed" {
-                        let save = self.pos;
-                        self.skip_ws();
-                        let wstart = self.pos;
-                        while self.pos < self.bytes.len()
-                            && ((self.bytes[self.pos] as char).is_ascii_alphanumeric()
-                                || self.bytes[self.pos] == b'_')
-                        {
-                            self.pos += 1;
+                    // `(unsigned long)expr`, `unsigned long long(x)`,
+                    // `signed char(x)`, `long long(x)`, …) fold through
+                    // the cast: defined widths truncate/wrap like the
+                    // typed conversion, so `[ (int)(1 << 4) ]` dimensions
+                    // and shift-built defines resolve instead of failing.
+                    // Collect following cast words (the spaced
+                    // multi-word spellings); the position is restored
+                    // to just after the first word when no functional
+                    // cast follows, so a define lookup / operator parse
+                    // still sees the remaining words.
+                    let after_first = self.pos;
+                    let mut words: Vec<&'a str> = vec![name];
+                    loop {
+                        if words.len() >= 4 {
+                            break;
                         }
-                        match std::str::from_utf8(&self.bytes[wstart..self.pos]) {
-                            Ok("int") => ty_name = if name == "unsigned" { "uint" } else { "int" },
-                            Ok("long") => {
-                                ty_name = if name == "unsigned" { "ulong" } else { "long" }
-                            }
-                            _ => {
-                                self.pos = save;
-                                ty_name = if name == "unsigned" { "uint" } else { "int" };
-                            }
+                        let save_word = self.pos;
+                        let w = self.take_word();
+                        if matches!(w, "int" | "long" | "short" | "char") {
+                            words.push(w);
+                        } else {
+                            self.pos = save_word;
+                            break;
                         }
                     }
-                    let cast = Self::cast_kind_of(ty_name);
+                    let cast = Self::cast_kind_of_words(&words);
                     if let Some(kind) = cast {
                         if self.peek() == Some(b'(') {
                             if self.depth >= MAX_EXPR_RECURSION_DEPTH {
@@ -10016,6 +10209,11 @@ fn eval_int_expr(expr: &str, defines: &HashMap<String, usize>) -> Option<i64> {
                             self.pos += 1;
                             return Some(Self::apply_cast(kind, v));
                         }
+                        // Not a functional cast: un-consume the extra
+                        // cast words so the parse below sees them.
+                        self.pos = after_first;
+                    } else {
+                        self.pos = after_first;
                     }
                     // A following `(` is a call, not a define value.
                     if self.peek() == Some(b'(') {
@@ -11005,8 +11203,28 @@ fn upgrade_to_naga_glsl450(
         needed.sort();
         needed
     };
-    let vert_needed_defines = stage_needed_defines(&vert_defines_only, &vert_int_defines);
-    let frag_needed_defines = stage_needed_defines(&frag_defines_only, &frag_int_defines);
+    let mut vert_needed_defines = stage_needed_defines(&vert_defines_only, &vert_int_defines);
+    let mut frag_needed_defines = stage_needed_defines(&frag_defines_only, &frag_int_defines);
+    // The UBO block (and the packed scalar-array globals) are SHARED:
+    // emitted ahead of BOTH stage bodies with the same bracket-length
+    // text, so a size define resolved in only one stage's source must
+    // still be emitted in the other stage — otherwise the shared
+    // block references an undefined macro there. Emit the UNION of
+    // both stages' needed defines in both stages; a stage's own clean
+    // value wins when both stages resolve the name (per-stage values
+    // above), the other stage's value fills only stages that lack it.
+    for (name, value) in frag_needed_defines.clone() {
+        if !vert_needed_defines.iter().any(|(n, _)| n == &name) {
+            vert_needed_defines.push((name, value));
+        }
+    }
+    for (name, value) in vert_needed_defines.clone() {
+        if !frag_needed_defines.iter().any(|(n, _)| n == &name) {
+            frag_needed_defines.push((name, value));
+        }
+    }
+    vert_needed_defines.sort();
+    frag_needed_defines.sort();
     // Global `const int` array lengths (not `#define`): the block and
     // the packed scalar-array globals are emitted ahead of the body,
     // so a length referencing a `const int N = …;` declared later in
@@ -11038,15 +11256,31 @@ fn upgrade_to_naga_glsl450(
         needed.sort();
         needed
     };
-    let vert_needed_consts = stage_needed_consts(&vert_consts, &vert_defines_only);
-    let frag_needed_consts = stage_needed_consts(&frag_consts, &frag_defines_only);
+    let mut vert_needed_consts = stage_needed_consts(&vert_consts, &vert_defines_only);
+    let mut frag_needed_consts = stage_needed_consts(&frag_consts, &frag_defines_only);
+    // Shared-block union, like the defines above: emit each stage's
+    // needed size consts in BOTH stages (the block is ahead of both
+    // bodies), preferring a stage's own clean value. A name that is
+    // branch-varying in the target stage is NOT filled from the other
+    // stage — its conditional originals stay in place there (see the
+    // branch-varying note above) instead of being stripped for a
+    // single re-emitted value.
+    for (name, value) in frag_needed_consts.clone() {
+        if !vert_needed_consts.iter().any(|(n, _)| n == &name) && !vert_varying.contains(&name) {
+            vert_needed_consts.push((name, value));
+        }
+    }
+    for (name, value) in vert_needed_consts.clone() {
+        if !frag_needed_consts.iter().any(|(n, _)| n == &name) && !frag_varying.contains(&name) {
+            frag_needed_consts.push((name, value));
+        }
+    }
+    vert_needed_consts.sort();
+    frag_needed_consts.sort();
     let vert_needed_names: std::collections::HashSet<String> =
         vert_needed_consts.iter().map(|(n, _)| n.clone()).collect();
     let frag_needed_names: std::collections::HashSet<String> =
         frag_needed_consts.iter().map(|(n, _)| n.clone()).collect();
-    // Touch the branch-varying sets so the intent is explicit at the
-    // call site: those names are deliberately absent above.
-    let _ = (&vert_varying, &frag_varying);
     // The folded values above are re-emitted ahead of the UBO block; the original
     // (expression) `#define NAME (... * ...)` lines still sit in the body, and
     // naga's preprocessor rejects a second, different definition of the same
@@ -11541,13 +11775,31 @@ fn upgrade_to_naga_glsl450(
             // continuation lines instead of orphaning `b;`.
             let line_owned: String = {
                 let first = first_text.trim();
-                let first_code = first.split("//").next().unwrap_or(first).trim();
+                // Comment-aware `//` split (block-aware, carried-over
+                // block state via the per-line starts / chunk override):
+                // a naive `split("//")` truncated code after a `//`
+                // inside a `/* … */` span on the starter line.
+                let first_starts_in_block = if from_requeue_chunk {
+                    chunk_starts_in_block_override
+                } else {
+                    line_starts_in_block_comment
+                        .get(logical_start)
+                        .copied()
+                        .unwrap_or(false)
+                };
+                let (first_code_full, _) = split_real_line_comment(first, first_starts_in_block);
+                let first_code = first_code_full.trim();
                 // Masked first line for the starter tests below: a
                 // block-comment-led line (`/*c*/ varying vec4 a,`) read
                 // `/*c*/` as the first token under the `//`-only strip, so
                 // `wrapped_decl_starter`/`unterminated_uniform_start`
                 // missed the wrap and orphaned the continuation declarator.
-                let masked_first_code = strip_comments(first_code).trim().to_string();
+                // Mask with the line's carried-over block state (a
+                // per-line strip starting outside the block misreads a
+                // continuation line's closing `*/` as code).
+                let masked_first_code = mask_comments_strings(first_code, first_starts_in_block)
+                    .trim()
+                    .to_string();
                 // ALL wrapped attribute/varying/in/out declarations join
                 // (after comma, type, keyword, or qualifiers-only), by
                 // the shared rule `attribute_declarations` reflects
@@ -11579,9 +11831,16 @@ fn upgrade_to_naga_glsl450(
                     let mut broke_at_directive = false;
                     while j < src_lines.len()
                         && if uniform_only {
-                            unterminated_uniform_start(&strip_comments(&acc))
+                            unterminated_uniform_start(&mask_comments_strings(
+                                &acc,
+                                first_starts_in_block,
+                            ))
                         } else {
-                            !strip_comments(&acc).contains(';')
+                            // Masked terminator search with the starter
+                            // line's carried-over block state: a `;`
+                            // inside a block comment accumulated into
+                            // the declaration does not terminate it.
+                            !mask_comments_strings(&acc, first_starts_in_block).contains(';')
                         }
                     {
                         // Directive break (like `joined_uniform_lines`):
@@ -11595,7 +11854,17 @@ fn upgrade_to_naga_glsl450(
                             break;
                         }
                         let cont = src_lines[j].trim();
-                        let cont_code = cont.split("//").next().unwrap_or(cont).trim();
+                        // Block-aware `//` split with this continuation
+                        // line's carried-over block state (see the
+                        // starter line above).
+                        let (cont_code_full, _) = split_real_line_comment(
+                            cont,
+                            line_starts_in_block_comment
+                                .get(j)
+                                .copied()
+                                .unwrap_or(false),
+                        );
+                        let cont_code = cont_code_full.trim();
                         acc.push(' ');
                         acc.push_str(cont_code);
                         j += 1;
@@ -12246,10 +12515,14 @@ fn upgrade_to_naga_glsl450(
                     (ty.to_string(), rest)
                 })
                 .or_else(|| {
-                    // Generic fallback (scalar varyings), precision-aware
-                    // in either position. Only the `varying` keyword
-                    // converts here (stage `in`/`out` spellings without a
-                    // vec width keep their verbatim form, as before).
+                    // Generic fallback (non-vec varyings: scalar/matrix
+                    // `in`/`out`/`varying`), precision-aware in either
+                    // position. The stage keyword converts here too
+                    // (vertex `out`, fragment `in`): a scalar/mat
+                    // varying spelled with its stage keyword previously
+                    // kept its verbatim form with NO location, so the
+                    // two stages linked it inconsistently (or not at
+                    // all) while vec spellings got locations above.
                     let base = {
                         // Precision/interpolation qualifiers may precede the
                         // `varying` keyword (`flat varying …`, `smooth highp
@@ -12285,36 +12558,39 @@ fn upgrade_to_naga_glsl450(
                         }
                         base
                     };
-                    decl_keyword_rest(base, "varying").and_then(|mut rest| {
-                        loop {
-                            let after_layout = skip_layout_prefix(rest);
-                            if after_layout.len() < rest.trim_start().len() {
-                                rest = after_layout;
-                                continue;
+                    let stage_kw = if is_vert { "out" } else { "in" };
+                    decl_keyword_rest(base, "varying")
+                        .or_else(|| decl_keyword_rest(base, stage_kw))
+                        .and_then(|mut rest| {
+                            loop {
+                                let after_layout = skip_layout_prefix(rest);
+                                if after_layout.len() < rest.trim_start().len() {
+                                    rest = after_layout;
+                                    continue;
+                                }
+                                let first = rest.split_whitespace().next()?;
+                                if matches!(
+                                    first,
+                                    "highp"
+                                        | "mediump"
+                                        | "lowp"
+                                        | "flat"
+                                        | "smooth"
+                                        | "centroid"
+                                        | "noperspective"
+                                        | "sample"
+                                ) && rest.len() > first.len()
+                                {
+                                    rest = rest[first.len()..].trim_start();
+                                } else {
+                                    break;
+                                }
                             }
-                            let first = rest.split_whitespace().next()?;
-                            if matches!(
-                                first,
-                                "highp"
-                                    | "mediump"
-                                    | "lowp"
-                                    | "flat"
-                                    | "smooth"
-                                    | "centroid"
-                                    | "noperspective"
-                                    | "sample"
-                            ) && rest.len() > first.len()
-                            {
-                                rest = rest[first.len()..].trim_start();
-                            } else {
-                                break;
-                            }
-                        }
-                        let mut parts = rest.splitn(2, char::is_whitespace);
-                        let ty = parts.next()?;
-                        let names = parts.next()?;
-                        Some((ty.to_string(), names))
-                    })
+                            let mut parts = rest.splitn(2, char::is_whitespace);
+                            let ty = parts.next()?;
+                            let names = parts.next()?;
+                            Some((ty.to_string(), names))
+                        })
                 });
             if let Some((ty_owned, rest)) = varying_decl {
                 if inactive_branch {

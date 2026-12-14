@@ -266,8 +266,12 @@ export class ShellFeedbackErrorBoundary extends React.Component<
     try { currentResetKey = this.props.resetKey; } catch { currentResetKey = undefined; }
     try { currentToasts = this.props.toasts; } catch { currentToasts = undefined; }
     if (currentResetKey !== this.lastCatchResetKey || currentToasts !== this.lastCatchToasts) {
+      // Guarded setState, and the record is cleared ONLY after it succeeds:
+      // a throwing setState must neither escape componentDidUpdate nor
+      // consume the record (a later signal must still be able to retry
+      // this reset against it).
+      try { this.setState({ hasError: false }); } catch { return; }
       this.clearCatchRecord();
-      this.setState({ hasError: false });
     }
   }
 
@@ -291,9 +295,12 @@ export class ShellFeedbackErrorBoundary extends React.Component<
             && (next === this.lastCatchStoreToasts
               || (this.lastCatchToasts !== undefined && next === this.lastCatchToasts))) return;
           // Refresh the record at the reset so this catch can never
-          // reset twice, then clear the latch exactly once.
+          // reset twice, then clear the latch exactly once. Guarded like
+          // the componentDidUpdate path: the record is cleared only after
+          // a successful setState, so a throwing setState leaves the
+          // record in place for a later retry signal.
+          try { this.setState({ hasError: false }); } catch { return; }
           this.clearCatchRecord();
-          this.setState({ hasError: false });
         } catch { /* a hostile store shape never escapes the subscription */ }
       });
     } catch { /* subscription unavailable: the latch holds until remount */ }
@@ -324,8 +331,11 @@ export const STUDIO_TABS = [
  *  degrade to '' (neither Mac nor Windows) instead of aborting the import. */
 const moduleEvalPlatform = (): string => {
   try {
-    return typeof navigator !== 'undefined' && typeof navigator.platform === 'string'
-      ? navigator.platform : '';
+    if (typeof navigator === 'undefined') return '';
+    // Single read: a per-read-varying `platform` getter must be decided
+    // by the one value captured here, never re-read for the return.
+    const platform: unknown = navigator.platform;
+    return typeof platform === 'string' ? platform : '';
   } catch { return ''; }
 };
 const nativeMacTitlebar = /Mac/.test(moduleEvalPlatform());
@@ -521,8 +531,16 @@ export const App: React.FC = () => {
   // Failure settle: the replacement Retry button mounts with the new
   // loadError — land focus on it when the parked focus is still stranded.
   useEffect(() => {
-    if (!loadError || !loadRetryHadFocusRef.current) return;
-    if (!loadFocusStranded()) { loadRetryHadFocusRef.current = false; loadParkedHeadingRef.current = null; return; }
+    // Guarded ref read: a throwing ref proxy reads as no-focus instead of
+    // escaping the retry-settle effect into the boundary.
+    let hadFocus = false;
+    try { hadFocus = !!loadRetryHadFocusRef.current; } catch { hadFocus = false; }
+    if (!loadError || !hadFocus) return;
+    if (!loadFocusStranded()) {
+      try { loadRetryHadFocusRef.current = false; } catch { /* ref write guarded */ }
+      try { loadParkedHeadingRef.current = null; } catch { /* ref write guarded */ }
+      return;
+    }
     // Guarded focus, flags cleared ALWAYS: a throwing ref read or focus()
     // (hostile ref proxy, detached button) must still settle the retry
     // flags instead of leaving them latched for the next failure.
@@ -557,9 +575,16 @@ export const App: React.FC = () => {
         }
         cleanup = fn as (() => void) | undefined;
         // Success settle: Retry replacement does not exist — refocus heading.
-        if (loadRetryHadFocusRef.current && loadFocusStranded()) focusViewHeadingEarly();
-        loadRetryHadFocusRef.current = false;
-        loadParkedHeadingRef.current = null;
+        // Guarded ref read/writes: a throwing ref must neither escape this
+        // `.then` (it would land on the loadError catch as a bogus failure)
+        // nor leave the retry flags latched — the writes run regardless.
+        let hadFocus = false;
+        try { hadFocus = !!loadRetryHadFocusRef.current; } catch { hadFocus = false; }
+        try {
+          if (hadFocus && loadFocusStranded()) focusViewHeadingEarly();
+        } catch { /* heading focus is best-effort */ }
+        try { loadRetryHadFocusRef.current = false; } catch { /* ref write guarded */ }
+        try { loadParkedHeadingRef.current = null; } catch { /* ref write guarded */ }
       })
       // Guarded text (same-file `safeErrorText`): `errorMessage` can throw
       // (revoked proxy, throwing message/toString) and an empty/falsy
@@ -593,7 +618,10 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!writeError) return;
     toast.error(writeError);
-    dismissWriteError();
+    // Guarded: a throwing dismiss (foreign store action / throwing
+    // subscriber) must never escape the effect into the root boundary —
+    // the toast above already reported the failure.
+    try { dismissWriteError(); } catch { /* the toast already surfaced */ }
   }, [writeError, dismissWriteError]);
 
   // The control that opened the drawer gets focus back when it closes.
@@ -789,9 +817,15 @@ export const App: React.FC = () => {
       || (source.kind === 'workshop' && (Array.isArray(s.wallpapers) ? s.wallpapers : []).some((w) => w?.wallpaperId === source.wallpaperId))
       || (source.kind === 'playlist' && (Array.isArray(s.playlists) ? s.playlists : []).some((p) => p?.playlistId === source.playlistId));
     if (!inspectable) { setDetailsOpen(false); return; }
-    if (source.kind === 'workshop') s.selectWallpaper(source.wallpaperId);
-    else if (source.kind === 'playlist') s.selectPlaylist(source.playlistId);
-    else if (source.kind === 'photo_api') s.selectPhotoSource();
+    // Guarded store actions: a throwing select (foreign store action or a
+    // throwing subscriber) must neither escape the click handler nor
+    // strand the drawer closed — the drawer still opens below (the
+    // selection simply stays whatever it was).
+    try {
+      if (source.kind === 'workshop') s.selectWallpaper(source.wallpaperId);
+      else if (source.kind === 'playlist') s.selectPlaylist(source.playlistId);
+      else if (source.kind === 'photo_api') s.selectPhotoSource();
+    } catch { /* selection failed; the drawer still opens */ }
     setDetailsOpen(true);
   }, []);
 
@@ -806,22 +840,34 @@ export const App: React.FC = () => {
   const wasInspectorOpen = useRef(false);
   const pendingNavFocusRef = useRef(false);
   useEffect(() => {
-    const wasOpen = wasInspectorOpen.current;
-    wasInspectorOpen.current = showInspector;
+    // Guarded ref reads/writes: a throwing ref proxy degrades to the
+    // not-open/no-pending defaults instead of escaping the effect.
+    let wasOpen = false;
+    try { wasOpen = !!wasInspectorOpen.current; } catch { wasOpen = false; }
+    try { wasInspectorOpen.current = showInspector; } catch { /* ref write guarded */ }
     if (showInspector && !wasOpen) {
       // Guarded: a throwing ref read or focus() must never escape the
       // drawer-open effect into the root boundary.
       try { closeButtonRef.current?.focus(); } catch { /* close focus is best-effort */ }
     }
-    else if (wasOpen && !showInspector && !pendingNavFocusRef.current) {
+    else if (wasOpen && !showInspector && !(() => { try { return !!pendingNavFocusRef.current; } catch { return false; } })()) {
       // The drawer hid without closeDetails (selection loss, or a direct
       // detailsOpen=false): focus was on the close button or dropped to
       // <body>. Restore it to the opener, falling back to the view heading
       // when the opener unmounted with the selection. A close via
       // closeDetails already focused the opener, so it is left alone.
-      const active = document.activeElement;
-      const inInspector = active instanceof Node && !!inspectorSlotRef.current?.contains(active);
-      if (active === document.body || inInspector) {
+      // Every read is individually guarded: an unreadable activeElement /
+      // body / inspector slot degrades to not-stranded (no restore)
+      // instead of escaping the effect into the root boundary.
+      let active: Element | null = null;
+      try { active = document.activeElement; } catch { active = null; }
+      let inInspector = false;
+      try {
+        inInspector = !!active && active instanceof Node && !!(inspectorSlotRef.current?.contains(active));
+      } catch { inInspector = false; }
+      let body: HTMLElement | null = null;
+      try { body = document.body; } catch { body = null; }
+      if ((body !== null && active === body) || inInspector) {
         // Shared verified restore (see restoreOpenerFocus): a focus() that
         // no-ops on the hidden opener (or had no opener at all) falls back
         // to the view heading instead of stranding focus on <body>.

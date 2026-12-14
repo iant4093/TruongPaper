@@ -1559,6 +1559,56 @@ describe('VirtualGrid windowing', () => {
       renderItem={(item) => <WallpaperCard id={item.id} title={item.title} preview={null} kind="Scene" canApply onApply={() => {}} />} />);
     expect(tileEls()).toHaveLength(20);
   });
+
+  it('round-44 #92: VIRTUALIZE_ABOVE threshold pin — exactly 60 items render ALL under a tiny viewport (measured width > 0), 61 items window', async () => {
+    // Absolute boundary (60/61), not the imported constant: at exactly
+    // VIRTUALIZE_ABOVE the grid is NOT windowed even when measured —
+    // a lowered threshold would window the 60-list (tiles missing,
+    // padding lent), a raised one would render the 61-list whole. The
+    // viewport height is shrunk to 40px so windowing (if it engaged)
+    // could only show ~3 rows: the 60-list keeping every tile under
+    // that viewport can only mean the count conjunct is false.
+    const ThresholdHarness = ({ count }: { count: number }) => (
+      <div data-testid="scroller" style={{ overflowY: 'auto', height: 600 }}>
+        <VirtualGrid items={items.slice(0, count)} getKey={(i) => i.id} label="Test grid"
+          renderItem={(item, cell) => (
+            <WallpaperCard id={item.id} title={item.title} preview={null} kind="Scene" canApply tabIndex={cell.tabIndex}
+              onApply={() => {}} />
+          )} />
+      </div>
+    );
+    const prevH = sizes.h;
+    sizes.h = 40;
+    try {
+      // --- Exactly 60: measured (width > 0, columns resolved) yet ALL
+      // render, with no lent padding (the unwindowed layout).
+      const view60 = render(<ThresholdHarness count={60} />);
+      defineSize();
+      await act(async () => { fireEvent.scroll(window); });
+      const grid60 = screen.getByRole('group', { name: 'Test grid' });
+      await waitFor(() => expect(grid60.style.gridTemplateColumns).toBe('repeat(4, minmax(0, 1fr))'));
+      expect(tileEls(), '60 items all rendered at the threshold').toHaveLength(60);
+      expect(tileEls()[59].getAttribute('aria-label')).toBe('Item 59');
+      expect(grid60.style.paddingBottom).toBe('');
+      expect(grid60.style.paddingTop).toBe('');
+      view60.unmount();
+      restoreSize();
+
+      // --- 61: one over the threshold windows under the same tiny
+      // viewport (only the first rows render, padding lent below).
+      render(<ThresholdHarness count={61} />);
+      defineSize();
+      await remeasure();
+      const grid61 = screen.getByRole('group', { name: 'Test grid' });
+      await waitFor(() => expect(tileEls().length).toBeLessThan(61));
+      expect(tileEls().length).toBeGreaterThan(0);
+      expect(tileEls()[0].getAttribute('aria-label')).toBe('Item 0');
+      expect(parseFloat(grid61.style.paddingBottom)).toBeGreaterThan(0);
+    } finally {
+      restoreSize();
+      sizes.h = prevH;
+    }
+  });
 });
 
 describe('Displays: Shows picker', () => {
@@ -3380,6 +3430,83 @@ describe('Photography page', () => {
           expect(useAppStore.getState().photoStatus!.cachedBytes).toBeGreaterThan(clearedBytes);
         }, { timeout: 5000 });
       } catch { /* refill is best-effort cleanup; the asserts above already ran */ }
+      // Round-44 #92: VERIFIED restore — the local waitFor above can be
+      // swallowed by the catch; the BACKEND status must prove the
+      // refill actually landed (queue regained, bytes above the
+      // cleared level) or this test fails loudly instead of leaking a
+      // drained cache into later tests.
+      await waitFor(async () => {
+        const backendStatus = await invoke<{ unusedQueue: unknown[]; cachedBytes: number }>('photo_get_status');
+        expect(backendStatus.unusedQueue.length).toBeGreaterThanOrEqual(queueLengthBefore);
+        expect(backendStatus.cachedBytes).toBeGreaterThan(clearedBytes);
+      }, { timeout: 5000 });
+    }
+  });
+
+  it('round-44 #92: Clear watch history CLICK leg — gated reset disables the button mid-flight, success toast lands, button re-enabled on settle', async () => {
+    await openApp();
+    await goto('Photography', /^Ian Truong Photography$/);
+    const originalReset = useAppStore.getState().resetPhotoHistory;
+    let releaseReset!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseReset = resolve; });
+    const resetSpy = vi.fn(async (): Promise<void> => { await gate; });
+    await act(async () => { useAppStore.setState({ resetPhotoHistory: resetSpy }); });
+    try {
+      const btn = () => screen.getByRole('button', { name: /Clear watch history/ }) as HTMLButtonElement;
+      await waitFor(() => expect(btn().disabled).toBe(false));
+      await act(async () => { fireEvent.click(btn()); });
+      await waitFor(() => expect(resetSpy).toHaveBeenCalledTimes(1));
+      // Mid-flight the shared photo-action pending mark disables the
+      // button (a second click cannot re-fire the reset).
+      await waitFor(() => expect(btn().disabled).toBe(true));
+      await act(async () => { releaseReset(); });
+      expect(await screen.findByText('History cleared — photos you have seen can show again. Hidden photos stay hidden.')).toBeTruthy();
+      await waitFor(() => expect(btn().disabled).toBe(false));
+      expect(resetSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      releaseReset();
+      await act(async () => { useAppStore.setState({ resetPhotoHistory: originalReset }); });
+    }
+  });
+
+  it('round-44 #95: album-toggle LIVE-RECHECK leg — a refill landing same-tick before the toggle change snaps the checkbox back and refuses (no toggle call, no optimistic flip); after heal the toggle lands', async () => {
+    await openApp();
+    await goto('Photography', /^Ian Truong Photography$/);
+    // Wait for the saved-album card + its enabled toggle.
+    const toggle = await screen.findByRole('checkbox', { name: /Use Bald Mountain/ });
+    await waitFor(() => expect((toggle as HTMLInputElement).disabled).toBe(false));
+    expect((toggle as HTMLInputElement).checked).toBe(true);
+    const originalToggle = useAppStore.getState().toggleAlbum;
+    const toggleSpy = vi.fn(async (): Promise<void> => {});
+    await act(async () => { useAppStore.setState({ toggleAlbum: toggleSpy }); });
+    try {
+      // Same-tick: a refill lands in the store (render-time `disabled`
+      // has not flushed) and the change fires in the same batch — only
+      // the handler's live recheck (store isRefilling) can refuse.
+      await act(async () => {
+        useAppStore.setState((s) => ({ photoStatus: s.photoStatus ? { ...s.photoStatus, isRefilling: true } : s.photoStatus }));
+        fireEvent.click(toggle);
+      });
+      expect(toggleSpy, 'toggle refused by the live recheck').not.toHaveBeenCalled();
+      expect(useAppStore.getState().savedAlbums.find((a) => a.albumSlug === 'bald-mountain-11-1')?.isEnabled).toBe(true);
+      expect((toggle as HTMLInputElement).checked, 'checkbox snapped back to the previous value').toBe(true);
+      // Heal the refill: the same toggle now lands (optimistic flip +
+      // store call with the canonical slug and the new value).
+      await act(async () => {
+        useAppStore.setState((s) => ({ photoStatus: s.photoStatus ? { ...s.photoStatus, isRefilling: false } : s.photoStatus }));
+      });
+      await waitFor(() => expect((toggle as HTMLInputElement).disabled).toBe(false));
+      await act(async () => { fireEvent.click(toggle); });
+      expect(toggleSpy).toHaveBeenCalledTimes(1);
+      expect(toggleSpy).toHaveBeenCalledWith('bald-mountain-11-1', false);
+      expect(useAppStore.getState().savedAlbums.find((a) => a.albumSlug === 'bald-mountain-11-1')?.isEnabled).toBe(false);
+    } finally {
+      await act(async () => {
+        useAppStore.setState({
+          toggleAlbum: originalToggle,
+          savedAlbums: useAppStore.getState().savedAlbums.map((a) => (a.albumSlug === 'bald-mountain-11-1' ? { ...a, isEnabled: true } : a)),
+        });
+      });
     }
   });
 
@@ -3500,6 +3627,46 @@ describe('Workshop page', () => {
         await relogin;
       }
       expect(await invoke('steam_account')).toBe('ian');
+    }
+  });
+
+  it('round-44 #92: Refresh library sync REJECTS — mid-flight Refreshing…/disabled, error toast on settle, syncing released, retry succeeds', async () => {
+    await openApp();
+    await goto('Workshop', /^Workshop$/);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Installed' })); });
+    const originalSync = useAppStore.getState().syncLocalSteamFolders;
+    let rejectSync!: (err: Error) => void;
+    const gate = new Promise<never>((_resolve, reject) => { rejectSync = reject; });
+    const syncSpy = vi.fn((): Promise<void> => gate);
+    await act(async () => { useAppStore.setState({ syncLocalSteamFolders: syncSpy }); });
+    try {
+      const refreshBtn = () => screen.getByRole('button', { name: /Refresh library|Refreshing/ });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Refresh library/ })); });
+      await waitFor(() => expect(syncSpy).toHaveBeenCalledTimes(1));
+      // Mid-flight: the shared syncing mark disables the button and
+      // relabels it — a duplicate click cannot fire a second sync.
+      await waitFor(() => expect(refreshBtn().textContent).toContain('Refreshing…'));
+      expect((refreshBtn() as HTMLButtonElement).disabled).toBe(true);
+      await act(async () => { fireEvent.click(refreshBtn()); });
+      await act(async () => {});
+      expect(syncSpy).toHaveBeenCalledTimes(1);
+      // The rejection surfaces as the prefixed error toast…
+      await act(async () => { rejectSync(new Error('sync exploded44')); });
+      expect(await screen.findByText(/Could not refresh: sync exploded44/)).toBeTruthy();
+      // …and syncing is RELEASED in the finally: button back to its
+      // resting label and enabled (a wedged mark would strand it
+      // disabled on 'Refreshing…' forever).
+      await waitFor(() => expect((refreshBtn() as HTMLButtonElement).disabled).toBe(false));
+      expect(refreshBtn().textContent).toContain('Refresh library');
+      expect(refreshBtn().textContent).not.toContain('Refreshing…');
+      // Retry after the failure runs a fresh sync to success.
+      syncSpy.mockImplementation(async (): Promise<void> => {});
+      await act(async () => { fireEvent.click(refreshBtn()); });
+      await waitFor(() => expect(syncSpy).toHaveBeenCalledTimes(2));
+      expect(await screen.findByText('Library refreshed from the Steam app')).toBeTruthy();
+      await waitFor(() => expect((refreshBtn() as HTMLButtonElement).disabled).toBe(false));
+    } finally {
+      await act(async () => { useAppStore.setState({ syncLocalSteamFolders: originalSync }); });
     }
   });
 
@@ -3650,6 +3817,15 @@ describe('Workshop page', () => {
         const idToDelete = addedId;
         try { await act(async () => { await useAppStore.getState().deleteWallpaper(idToDelete); }); } catch { /* guarded cleanup */ }
       }
+      // Round-44 #92: VERIFIED restore — the guarded delete above must
+      // have actually removed the retry download from the BACKEND
+      // library, or fail loudly here instead of leaking it into
+      // later tests (a swallowed delete failure previously passed
+      // silently behind the catch).
+      await waitFor(async () => {
+        const listed = await invoke<Array<{ workshopId?: string }>>('library_list_wallpapers');
+        expect(listed.some((w) => w.workshopId === RETRY_ID)).toBe(false);
+      });
     }
     await act(async () => { useAppStore.setState({ downloadsById: { '78': { workshopId: '78', title: 'Broken Again', progressPercent: 10, state: 'error', error: 'Disk full' } } }); });
     const failed = (await screen.findByText('Broken Again')).closest('.download-card')! as HTMLElement;

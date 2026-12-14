@@ -470,7 +470,7 @@ pub struct IdleState {
     /// until the next unrelated host change.
     pub fault_blocked: bool,
     /// A webview preview decode is deferred until its reveal window opens
-    /// (`sync_content` saw `can_show_preview` false and did not submit):
+    /// (`sync_content` saw the preview not showable and did not submit):
     /// skipping would strand it — the reveal expiry is wall-clock only, no
     /// host change ever reopens the gate for it.
     pub preview_retry_pending: bool,
@@ -4640,15 +4640,20 @@ impl MonitorRenderer {
             ..
         }) = rt.map(|runtime| &runtime.active)
         {
-            if !crate::wallpaper_webview::can_show_preview(label) {
+            // One snapshot under one lock: reading can-show / reveal-pending /
+            // registered as three separate lookups let a build's `WINDOWS`
+            // insert land between them, pairing a pre-insert "not pending"
+            // with a post-insert "registered" (or vice versa) and taking the
+            // vanished return for a window that had just appeared.
+            let preview_state = crate::wallpaper_webview::preview_label_state(label);
+            if !preview_state.can_show {
                 // Deferred until the reveal window opens: flag it so the loop
                 // retries in a retry wait instead of idle-skipping (the reveal
                 // expiry posts no host change, so an idle skip here would
                 // strand the preview until some unrelated change). Only while
                 // the reveal is actually pending — a vanished label can never
                 // become ready, and retrying for it would spin the loop.
-                self.preview_retry_pending =
-                    crate::wallpaper_webview::preview_reveal_pending(label);
+                self.preview_retry_pending = preview_state.reveal_pending;
                 if self.preview_retry_pending {
                     self.preview_insert_wait_since = None;
                     return;
@@ -4674,7 +4679,7 @@ impl MonitorRenderer {
                     _ => (generation, now),
                 };
                 self.preview_insert_wait_since = Some(wait_since);
-                if !crate::wallpaper_webview::preview_label_registered(label)
+                if !preview_state.registered
                     && preview_unregistered_deferrable(
                         self.generation,
                         generation,
@@ -4685,29 +4690,69 @@ impl MonitorRenderer {
                     self.preview_retry_pending = true;
                     return;
                 }
-                // Past-grace fallthrough and the vanished path converge here
-                // (no registered window, so neither deferral above applies):
-                // record this generation as synced *before* clearing the
-                // wait, so a later pass that re-arms `preview_insert_wait_since`
-                // for the same generation reads `preview_unregistered_deferrable`
-                // as false (recorded == generation) instead of deferring for
-                // another grace window — forever, one 20 s grace at a time.
-                self.generation = Some(generation);
-                self.preview_insert_wait_since = None;
-                self.preview_retry_pending = false;
-                {
-                    // The reveal window is gone for good (the label can never
-                    // become ready): clear the failure/retry state here too.
-                    // The clears below this early return are unreachable on
-                    // this path, and a stale `photo_retry_at` would keep the
-                    // `photo_retry_due` idle term true on every 250 ms pass
-                    // forever — spinning the loop the pending flag exists to
-                    // avoid.
-                    self.load_failed = false;
-                    self.photo_retry_at = None;
-                    self.photo_retry_attempt = 0;
+                // Re-read before the vanished return: the build's insert may
+                // have landed after the snapshot above (between that snapshot
+                // and this return). A now-registered, now-showable window
+                // must submit below instead of being recorded as
+                // synced-but-vanished (which would strand it: the next pass
+                // early-returns on the recorded generation); a registered
+                // but not-yet-showable one defers like the reveal-pending
+                // path above (registered + not showable is reveal-pending
+                // by construction).
+                let preview_now = crate::wallpaper_webview::preview_label_state(label);
+                if preview_now.registered && !preview_now.can_show {
+                    self.preview_retry_pending = true;
+                    self.preview_insert_wait_since = None;
+                    return;
                 }
-                return;
+                if !preview_now.registered {
+                    // Past-grace fallthrough and the vanished path converge
+                    // here (no registered window, so neither deferral above
+                    // applies): record this generation as synced *before*
+                    // clearing the wait, so a later pass that re-arms
+                    // `preview_insert_wait_since` for the same generation
+                    // reads `preview_unregistered_deferrable` as false
+                    // (recorded == generation) instead of deferring for
+                    // another grace window — forever, one 20 s grace at a
+                    // time.
+                    self.generation = Some(generation);
+                    self.preview_insert_wait_since = None;
+                    self.preview_retry_pending = false;
+                    {
+                        // The reveal window is gone for good (the label can
+                        // never become ready): clear the failure/retry state
+                        // here too. The clears below this early return are
+                        // unreachable on this path, and a stale
+                        // `photo_retry_at` would keep the `photo_retry_due`
+                        // idle term true on every 250 ms pass forever —
+                        // spinning the loop the pending flag exists to avoid.
+                        self.load_failed = false;
+                        self.photo_retry_at = None;
+                        self.photo_retry_attempt = 0;
+                    }
+                    // Mirror the webview-preview reset in the match below
+                    // (`Content::None` + transition layers dropped) and the
+                    // scene-diagnostics clear above it: returning here
+                    // without them left the previous content (possibly a
+                    // running scene with its transition layers and installed
+                    // size) on screen for a generation that will never
+                    // submit a preview, and stranded its diagnostics in the
+                    // UI list.
+                    if matches!(self.content, Content::Scene(_)) {
+                        if let Content::Scene(old) = &self.content {
+                            self.diag_clear = Some(old.wallpaper_id.clone());
+                        }
+                    }
+                    self.content = Content::None;
+                    self.installed_scene_size = None;
+                    self.from = None;
+                    self.to = None;
+                    self.transition_started = None;
+                    self.compositor.invalidate_caches();
+                    return;
+                }
+                // Registered and showable on the re-read: fall through to
+                // the submit paths below.
             }
         }
         self.preview_retry_pending = false;
@@ -4936,11 +4981,21 @@ impl MonitorRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         rt: Option<&MonitorRuntime>,
+        host_generation: Option<u64>,
     ) {
         let Some(done) = self.ready_scene.take() else {
             return;
         };
         let stage_started = std::time::Instant::now();
+        // Host-side currency first (see `finish_photo`): a load superseded
+        // by a newer host generation — which landed after this pass's
+        // runtime snapshot was taken, so the renderer's own synced
+        // generation check below still passes — must not install. The
+        // await stays standing for the superseding sync pass to clear.
+        if !photo_done_is_current(host_generation, done.generation) {
+            discard(done);
+            return;
+        }
         if self.generation != Some(done.generation) || self.awaiting_photo != Some(done.generation)
         {
             discard(done);
@@ -4995,6 +5050,12 @@ impl MonitorRenderer {
                 if let Some(ActiveRuntime::Scene(fresh)) = rt.map(|r| &r.active) {
                     if fresh.user_properties_json != desc.user_properties_json {
                         state.apply_properties(device, queue, &fresh.user_properties_json);
+                        // Keep the installed descriptor in sync with what
+                        // was just replayed (mirror the keep path's
+                        // `scene.desc = desc`): a stale copy would make the
+                        // next sync re-apply the full merged properties
+                        // (duplicate application + GPU reload).
+                        state.desc.user_properties_json = fresh.user_properties_json.clone();
                     }
                 }
                 // Success path clears the dropped scene's diagnostics too
@@ -6677,6 +6738,17 @@ fn run_renderer(
         let scenes = scene_worker.drain();
         let photo_ready = photo_ready || !scenes.is_empty();
         for done in scenes {
+            // Host currency at drain time, like the photo drain above: a
+            // load superseded while it ran must not even occupy the ready
+            // slot (`finish_scene` re-checks against the live host
+            // generation later this pass, for applies landing between this
+            // pass's snapshot and the install). Span-routed jobs resolve
+            // through the span source, as for photos.
+            let host_generation = host.photo_done_host_generation(&done.monitor_id);
+            if !photo_done_is_current(host_generation, done.generation) {
+                discard(done);
+                continue;
+            }
             match monitors
                 .iter_mut()
                 .find(|m| m.monitor_id == done.monitor_id)
@@ -6928,7 +7000,11 @@ fn run_renderer(
                 !playing(&m.monitor_id),
                 owners[index],
             );
-            m.finish_scene(&gpu.device, &gpu.queue, rt);
+            // Live host generation at install time (not the snapshot's):
+            // an apply landing between the snapshot above and this call
+            // superseded the ready load even though `rt` still names it.
+            let host_generation = host.photo_done_host_generation(&m.monitor_id);
+            m.finish_scene(&gpu.device, &gpu.queue, rt, host_generation);
         }
         // Recompute sound owners AFTER the `finish_scene` installs above and
         // BEFORE the property-flush loop below: the pre-pass snapshot predates

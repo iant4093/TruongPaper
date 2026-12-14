@@ -6,9 +6,9 @@
 // main.tsx is imported fresh per test after stubbing the dev module.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-const installSpy = vi.fn((): void => { throw new Error('DEV preview install exploded43'); });
+const installSpy = vi.fn((_label?: string): void => { throw new Error('DEV preview install exploded43'); });
 vi.mock('../src/dev/mockTauri', () => ({
-  installBrowserPreviewMocksIfNeeded: () => installSpy(),
+  installBrowserPreviewMocksIfNeeded: (label?: string) => installSpy(label),
   createMockBackend: () => { throw new Error('createMockBackend must not be reached by boot'); },
   buildDemoQrMatrix: () => [],
 }));
@@ -21,6 +21,16 @@ vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(async () => () => {}),
   emit: vi.fn(async () => undefined),
 }));
+// Tray boot leg: TrayApp drives the webview-window focus/hide APIs;
+// stub them so the popover shell mounts against the doubled IPC.
+vi.mock('@tauri-apps/api/webviewWindow', () => ({
+  WebviewWindow: { getByLabel: vi.fn(async () => null) },
+  getCurrentWebviewWindow: () => ({
+    hide: vi.fn(async () => {}),
+    onFocusChanged: vi.fn(async () => () => {}),
+  }),
+}));
+vi.mock('@tauri-apps/plugin-shell', () => ({ open: vi.fn(async () => {}) }));
 
 afterEach(() => {
   document.body.innerHTML = '';
@@ -39,5 +49,18 @@ describe('boot (src/main.tsx) DEV-import rejection', () => {
     await vi.waitFor(() => expect(document.querySelector('.studio-shell')).toBeTruthy());
     expect(document.body.textContent).not.toContain('TruongPaper could not start');
     expect(document.querySelector('[role="alert"]')?.textContent ?? '').not.toContain('could not start');
+  });
+
+  it('round-44 #98: tray-main boot — a throwing DEV installer (label tray-popover) never aborts tray boot: import resolves, installer called with the tray label, popover shell mounts, no boot-error UI', async () => {
+    document.body.innerHTML = '<div id="tray-root"></div>';
+    vi.resetModules();
+    installSpy.mockClear();
+    await import('../src/tray/tray-main');
+    await vi.waitFor(() => expect(installSpy).toHaveBeenCalledWith('tray-popover'));
+    // The popover shell itself mounted (TrayApp header), proving boot
+    // continued past the guarded DEV-install leg to the React render.
+    await vi.waitFor(() => expect(document.querySelector('.tray-shell')).toBeTruthy());
+    expect(document.body.textContent).toContain('TruongPaper');
+    expect(document.body.textContent).not.toContain('tray could not start');
   });
 });

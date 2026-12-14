@@ -1908,4 +1908,44 @@ describe('<SteamAuthModal />', () => {
       unlisten();
     }
   });
+
+  it('round-44 #95: hostile safeErrorText legs — throwing message getter / throwing toString degrade to Unknown error; custom toString surfaces; latch cleared each time (retryable)', async () => {
+    const realSubmit = useAppStore.getState().submitSteamCredentials;
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true });
+      render(<SteamAuthModal />);
+    });
+    try {
+      fireEvent.click(screen.getByText('Username and code'));
+      fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+      const throwingMessage = new Error('hidden44');
+      Object.defineProperty(throwingMessage, 'message', {
+        configurable: true,
+        get: () => { throw new Error('message getter exploded44'); },
+      });
+      const legs: Array<{ label: string; rejection: unknown; expected: string }> = [
+        // Error.prototype.toString reads .message too — both throw.
+        { label: 'throwing message getter', rejection: throwingMessage, expected: 'Unknown error' },
+        { label: 'throwing toString (plain object)', rejection: { toString: () => { throw new Error('toString exploded44'); } }, expected: 'Unknown error' },
+        { label: 'custom toString', rejection: { toString: () => 'hostile steam text44' }, expected: 'hostile steam text44' },
+        { label: 'empty-message Error', rejection: new Error(''), expected: 'Error' },
+      ];
+      for (const { label, rejection, expected } of legs) {
+        await act(async () => {
+          useAppStore.setState({
+            steamAuthError: null,
+            submitSteamCredentials: (async () => { throw rejection; }) as never,
+          });
+        });
+        fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw44' } });
+        await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+        await vi.waitFor(() => expect(useAppStore.getState().steamAuthError, label).toBe(expected));
+        expect(await screen.findByText(new RegExp(expected === 'Unknown error' ? 'Unknown error' : expected)), label).toBeTruthy();
+        // Latch cleared every time: Sign In live again for the retry.
+        await vi.waitFor(() => expect((screen.getByText('Sign In') as HTMLButtonElement).disabled, label).toBe(false));
+      }
+    } finally {
+      await act(async () => { useAppStore.setState({ submitSteamCredentials: realSubmit }); });
+    }
+  });
 });

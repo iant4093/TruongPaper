@@ -198,6 +198,50 @@ describe('GpuPicker', () => {
     }
   });
 
+  it('round-44 #96: unmount with load IN FLIGHT (empty resolve) — the late empty answer schedules NO retry after unmount (no timer, no further loads)', async () => {
+    vi.useFakeTimers();
+    try {
+      let releaseLoad!: (list: unknown) => void;
+      const gate = new Promise<unknown>((resolve) => { releaseLoad = resolve; });
+      invokeMock.mockImplementationOnce(() => gate);
+      const view = render(<GpuPicker value="adapter:Old GPU" onChange={vi.fn()} />);
+      await act(async () => {});
+      const loads = () => invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters').length;
+      expect(loads()).toBe(1); // the gated load is in flight, no retry armed yet
+      view.unmount();
+      // The late EMPTY answer would scheduleRetry(0) if mounted — the
+      // cancelled guard must return before any timer is armed.
+      await act(async () => { releaseLoad([]); });
+      await act(async () => {});
+      expect(vi.getTimerCount()).toBe(0);
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(loads()).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('round-44 #96: unmount with load IN FLIGHT (reject) — the late rejection schedules NO retry after unmount and publishes nothing', async () => {
+    vi.useFakeTimers();
+    try {
+      let rejectLoad!: (err: unknown) => void;
+      const gate = new Promise<unknown>((_resolve, reject) => { rejectLoad = reject; });
+      invokeMock.mockImplementationOnce(() => gate);
+      const view = render(<GpuPicker value="adapter:Old GPU" onChange={vi.fn()} />);
+      await act(async () => {});
+      const loads = () => invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters').length;
+      expect(loads()).toBe(1);
+      view.unmount();
+      await act(async () => { rejectLoad(new Error('enumeration down44')); });
+      await act(async () => {});
+      expect(vi.getTimerCount()).toBe(0);
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(loads()).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('rejected adapter list retains the saved name with (couldn\'t load list) and retries with backoff until it lands', async () => {
     vi.useFakeTimers();
     try {

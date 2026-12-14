@@ -188,8 +188,14 @@ fn folder_activity_capped(
                 continue;
             };
             bytes = bytes.saturating_add(meta.len());
-            if let Ok(modified) = meta.modified() {
-                newest = newest.max(Some(modified));
+            match meta.modified() {
+                Ok(modified) => {
+                    newest = newest.max(Some(modified));
+                }
+                // An unreadable mtime is a partial walk, not "no
+                // activity": the newest-write time is unknown, so
+                // stall/sweep decisions must fail safe (incomplete).
+                Err(_) => incomplete = true,
             }
         }
     }
@@ -1330,7 +1336,13 @@ impl SteamSession {
                 }
             }
         }
-        None
+        // `legacy_checked` fallthrough: the migration is done, so the
+        // account file is authoritative — re-read it under
+        // `account_write_lock` instead of reporting the fast-path
+        // read's stale empty. A sign-in landing between that read and
+        // here (its save holds the same lock) is then reported, not
+        // masked as signed-out for the rest of the call.
+        self.account_file_name()
     }
 
     /// Writes the account file under `account_write_lock` (see `account()`).
@@ -1397,6 +1409,30 @@ fn sibling_dir(workshop_root: &Path, name: &str) -> PathBuf {
     workshop_root.parent().unwrap_or(workshop_root).join(name)
 }
 
+/// RAII claim on one `deleting_folders` entry (see
+/// `recover_install_leftovers`): releases exactly its own token on
+/// drop — normal loop exit, `continue`, early return, *and panic
+/// unwind* — so a folder can never stay claimed (and downloads for
+/// it refused) forever because a manual release was skipped on some
+/// path through the recovery pass. Token `0` with no registry is the
+/// no-map fallback: drop is a no-op.
+struct DeletingFolderClaim<'a> {
+    deleting_folders: Option<&'a Mutex<HashMap<String, u64>>>,
+    name: String,
+    token: u64,
+}
+
+impl Drop for DeletingFolderClaim<'_> {
+    fn drop(&mut self) {
+        if let Some(deleting) = self.deleting_folders {
+            let mut deleting = deleting.lock();
+            if deleting.get(&self.name) == Some(&self.token) {
+                deleting.remove(&self.name);
+            }
+        }
+    }
+}
+
 /// Cleans up after an install that did not finish: a `workshop-backup/<id>` whose item is gone
 /// is moved back (the app stopped mid-swap), any other backup is deleted, and staging folders
 /// no running download owns are deleted. Errors are ignored; the next download tries again.
@@ -1434,21 +1470,30 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
     // folder under the second). Each successful claim takes a unique token
     // and only its own token releases it.
     static NEXT_CLAIM_TOKEN: AtomicU64 = AtomicU64::new(0);
-    let claim_deleting = |name: &str| -> Option<u64> {
-        // Token `0` is the no-registry fallback (tests pass neither map): the
-        // `is_active` check alone decides, and release is a no-op.
-        let try_claim = |name: &str| -> Option<u64> {
+    let claim_deleting = |name: &str| -> Option<DeletingFolderClaim<'_>> {
+        // Token `0` with no registry is the fallback (tests pass
+        // neither map): the `is_active` check alone decides, and the
+        // guard's drop is a no-op.
+        let try_claim = |name: &str| -> Option<DeletingFolderClaim<'_>> {
             match deleting_folders {
                 Some(deleting) => {
-                    let mut deleting = deleting.lock();
-                    if deleting.contains_key(name) {
+                    let mut lock = deleting.lock();
+                    if lock.contains_key(name) {
                         return None;
                     }
                     let token = NEXT_CLAIM_TOKEN.fetch_add(1, Ordering::SeqCst) + 1;
-                    deleting.insert(name.to_string(), token);
-                    Some(token)
+                    lock.insert(name.to_string(), token);
+                    Some(DeletingFolderClaim {
+                        deleting_folders: Some(deleting),
+                        name: name.to_string(),
+                        token,
+                    })
                 }
-                None => Some(0),
+                None => Some(DeletingFolderClaim {
+                    deleting_folders: None,
+                    name: name.to_string(),
+                    token: 0,
+                }),
             }
         };
         match active_downloads {
@@ -1464,14 +1509,6 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                     return None;
                 }
                 try_claim(name)
-            }
-        }
-    };
-    let release_deleting = |name: &str, token: u64| {
-        if let Some(deleting) = deleting_folders {
-            let mut deleting = deleting.lock();
-            if deleting.get(name) == Some(&token) {
-                deleting.remove(name);
             }
         }
     };
@@ -1546,7 +1583,7 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
         if truongpaper_steam::local_sync::read_item_dir(&entry.path(), id).is_none() {
             continue;
         }
-        let Some(token) = claim_deleting(id) else {
+        let Some(_claim) = claim_deleting(id) else {
             continue;
         };
         // Rechecked under the claim: another recovery pass may have
@@ -1563,7 +1600,7 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                 }
             }
         }
-        release_deleting(id, token);
+        // `_claim` drops here, releasing the folder claim.
     }
     for entry in entries(sibling_dir(workshop_root, "workshop-backup")) {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -1659,7 +1696,7 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
             }
         };
         // A backup of a download still running is mid-swap, not a leftover: never touch it.
-        if let Some(token) = claim_deleting(&name) {
+        if let Some(_claim) = claim_deleting(&name) {
             if user_deleted(&target, &entry.path()) {
                 // The user deleted this wallpaper: the backup must not come
                 // back (nor may stale siblings of it), marker included.
@@ -1675,7 +1712,7 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                              retaining its generation marker for the next recovery pass",
                             entry.path().display()
                         );
-                        release_deleting(&name, token);
+                        // `_claim` drops on `continue`, releasing the claim.
                         continue;
                     }
                 }
@@ -1690,7 +1727,7 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                     cleanup_stale_backup_siblings(&entry.path());
                 }
             }
-            release_deleting(&name, token);
+            // `_claim` drops at the block end, releasing the claim.
         }
     }
     for entry in entries(sibling_dir(workshop_root, "workshop-staging")) {
@@ -1704,9 +1741,8 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
         // every other staging entry.
         if name.starts_with(".guest-") {
             if guest_tempdir_is_stale(&entry.path()) {
-                if let Some(token) = claim_deleting(&name) {
+                if let Some(_claim) = claim_deleting(&name) {
                     let _ = std::fs::remove_dir_all(entry.path());
-                    release_deleting(&name, token);
                 }
             }
             continue;
@@ -1714,9 +1750,8 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
         if name.starts_with('.') {
             continue;
         }
-        if let Some(token) = claim_deleting(&name) {
+        if let Some(_claim) = claim_deleting(&name) {
             let _ = std::fs::remove_dir_all(entry.path());
-            release_deleting(&name, token);
         }
     }
 }
@@ -3351,7 +3386,11 @@ pub async fn steam_download_workshop_item(
     match download {
         Ok(wallpaper_id) => {
             emit_progress(&app, &workshop_id, &title, 100.0, "completed", None);
-            if let Some(username) = username {
+            // Signed-in state, not the download-source username: a GG
+            // (guest) download carries no Steam username, but a user
+            // who *is* signed in still needs the core-assets bootstrap
+            // its signed-in session can run.
+            if let Some(username) = state.steam.account() {
                 // Tracked (not a detached spawn): `abort_all_and_wait` aborts and awaits
                 // bootstrap tasks too, so one cannot spawn a sidecar after shutdown began.
                 state
@@ -4320,6 +4359,42 @@ mod tests {
         assert_eq!(session.account(), None);
         session.set_account(None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_folder_claim_releases_on_drop_including_panic() {
+        let deleting: Mutex<HashMap<String, u64>> = Mutex::new(HashMap::new());
+        deleting.lock().insert("w1".to_string(), 7);
+        // Normal drop releases only its own token.
+        drop(DeletingFolderClaim {
+            deleting_folders: Some(&deleting),
+            name: "w1".to_string(),
+            token: 7,
+        });
+        assert!(deleting.lock().is_empty(), "drop released the claim");
+        // A stale-token claim must not release a newer owner's entry.
+        deleting.lock().insert("w1".to_string(), 9);
+        drop(DeletingFolderClaim {
+            deleting_folders: Some(&deleting),
+            name: "w1".to_string(),
+            token: 7,
+        });
+        assert_eq!(deleting.lock().get("w1"), Some(&9));
+        // Panic unwind drops the guard too.
+        let deleting_ref = &deleting;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _claim = DeletingFolderClaim {
+                deleting_folders: Some(deleting_ref),
+                name: "w1".to_string(),
+                token: 9,
+            };
+            panic!("simulated recovery failure");
+        }));
+        assert!(outcome.is_err());
+        assert!(
+            deleting.lock().is_empty(),
+            "panic unwind released the claim"
+        );
     }
 
     #[tokio::test]

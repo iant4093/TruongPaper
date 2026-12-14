@@ -176,14 +176,17 @@ struct PendingWallpaperCustomizations {
 /// bogus `fitMode` *variant* previously passed the `is_string` check and
 /// then failed the whole entry's deserialize, dropping everything.
 fn salvage_adjustment_fields(adjustments: &mut Value) {
-    // A missing/non-object adjustments value salvages to `{}` (serde
-    // defaults fill every field): preset adjustments are a required
-    // field, so a preset carrying none (or a string/array/null in its
-    // place) previously failed the whole preset's deserialize and took
-    // the preset — and, for pending entries, its sibling fields — with
-    // it. Callers insert `{}` for a *missing* preset key before calling.
+    // Only an object is salvaged here. A non-object value is left
+    // untouched: at the pending-entry level `null` must stay `null`
+    // (it deserializes to `None` — *no* customization — instead of
+    // becoming `Some(defaults)`, which would apply adjustments the
+    // user never stored), and callers handle the other non-object
+    // shapes themselves. Required-field callers (presets, backup
+    // adjustment entries) convert a non-object — `null` included —
+    // to `{}` *before* calling, so serde's defaults fill it and the
+    // preset/entry survives (see the call sites).
     if !adjustments.is_object() {
-        *adjustments = Value::Object(Map::new());
+        return;
     }
     const NUMERIC_FIELDS: [&str; 10] = [
         "volume",
@@ -263,19 +266,32 @@ fn load_pending_wallpaper_customizations(
         for entry in wallpapers.values_mut() {
             if let Some(entry_obj) = entry.as_object_mut() {
                 // Entry adjustments are optional (`None` = no
-                // customization): salvage a present value in place
-                // (non-object becomes `{}`), leave a missing key absent.
+                // customization): salvage a present *object* in place,
+                // leave a missing key absent, and keep `null` as
+                // `null` so it still reads as `None` (a non-object
+                // wrong-type value likewise collapses to `null`/`None`
+                // rather than a fabricated default customization or a
+                // dropped entry).
                 if let Some(adjustments) = entry_obj.get_mut("adjustments") {
-                    salvage_adjustment_fields(adjustments);
+                    if adjustments.is_object() {
+                        salvage_adjustment_fields(adjustments);
+                    } else {
+                        *adjustments = Value::Null;
+                    }
                 }
                 if let Some(presets) = entry_obj.get_mut("presets").and_then(Value::as_array_mut) {
                     for preset in presets.iter_mut() {
                         if let Some(preset_obj) = preset.as_object_mut() {
                             // Preset adjustments are required: insert
-                            // `{}` when missing so the preset survives.
+                            // `{}` when missing, and convert any
+                            // non-object (a stored `null` included) to
+                            // `{}` so the preset survives on defaults.
                             let adjustments = preset_obj
                                 .entry("adjustments")
                                 .or_insert_with(|| Value::Object(Map::new()));
+                            if !adjustments.is_object() {
+                                *adjustments = Value::Object(Map::new());
+                            }
                             salvage_adjustment_fields(adjustments);
                         }
                     }
@@ -326,6 +342,89 @@ fn save_pending_wallpaper_customizations(
 /// it is refused rather than stored unaccounted).
 fn json_blob_len<T: Serialize>(value: &T) -> usize {
     serde_json::to_string(value).map_or(usize::MAX, |blob| blob.len())
+}
+
+/// Serialized size of one pending wallpaper entry as stored in the
+/// merged record (`"id":<entry>` plus the separator overhead the
+/// per-insertion charges have always approximated with `+ 4`).
+fn pending_wallpaper_entry_bytes(id: &str, entry: &PendingWallpaperCustomization) -> usize {
+    id.len() + json_blob_len(entry) + 4
+}
+
+/// Merge-aware byte charge for staging one wallpaper field: `staged`
+/// holds the merged-so-far entry per id (starting from the loaded
+/// record's entry), and only the *delta* serialized size of applying
+/// this field to it is charged against `pending_blob_bytes` — the
+/// id/wrapper overhead is paid once per id (dedupe staging by id
+/// across the favorite/properties/adjustments/presets collections),
+/// and replacing a loaded entry's field charges (or credits) just
+/// the size change, never the full entry again. Returns whether the
+/// field fits the cap (and was charged + recorded in `staged`).
+fn charge_pending_wallpaper_field(
+    pending_blob_bytes: &mut usize,
+    loaded: &PendingWallpaperCustomizations,
+    staged: &mut BTreeMap<String, PendingWallpaperCustomization>,
+    id: &str,
+    apply_field: impl FnOnce(&mut PendingWallpaperCustomization),
+) -> bool {
+    let mut candidate = staged
+        .get(id)
+        .cloned()
+        .or_else(|| loaded.wallpapers.get(id).cloned())
+        .unwrap_or_default();
+    apply_field(&mut candidate);
+    let new_bytes = pending_wallpaper_entry_bytes(id, &candidate);
+    let old_bytes = match staged.get(id) {
+        Some(current) => pending_wallpaper_entry_bytes(id, current),
+        None => loaded
+            .wallpapers
+            .get(id)
+            .map_or(0, |existing| pending_wallpaper_entry_bytes(id, existing)),
+    };
+    if new_bytes >= old_bytes {
+        let delta = new_bytes - old_bytes;
+        if pending_blob_bytes.saturating_add(delta) > MAX_PENDING_SETTINGS_BLOB_BYTES {
+            return false;
+        }
+        *pending_blob_bytes += delta;
+    } else {
+        *pending_blob_bytes = pending_blob_bytes.saturating_sub(old_bytes - new_bytes);
+    }
+    staged.insert(id.to_string(), candidate);
+    true
+}
+
+/// Merge-aware byte charge for staging one pending monitor source:
+/// same delta accounting as `charge_pending_wallpaper_field`, against
+/// the loaded record's current source for that monitor (a re-staged
+/// monitor replaces it at merge, so only the size change is charged).
+fn charge_pending_monitor_source(
+    pending_blob_bytes: &mut usize,
+    loaded: &PendingWallpaperCustomizations,
+    staged: &mut BTreeMap<String, PendingMonitorSource>,
+    monitor_id: &str,
+    source: PendingMonitorSource,
+) -> bool {
+    let entry_bytes = |value: &PendingMonitorSource| monitor_id.len() + json_blob_len(value) + 4;
+    let new_bytes = entry_bytes(&source);
+    let old_bytes = match staged.get(monitor_id) {
+        Some(current) => entry_bytes(current),
+        None => loaded
+            .monitor_sources
+            .get(monitor_id)
+            .map_or(0, |existing| entry_bytes(existing)),
+    };
+    if new_bytes >= old_bytes {
+        let delta = new_bytes - old_bytes;
+        if pending_blob_bytes.saturating_add(delta) > MAX_PENDING_SETTINGS_BLOB_BYTES {
+            return false;
+        }
+        *pending_blob_bytes += delta;
+    } else {
+        *pending_blob_bytes = pending_blob_bytes.saturating_sub(old_bytes - new_bytes);
+    }
+    staged.insert(monitor_id.to_string(), source);
+    true
 }
 
 /// Trims a merged pending record back under
@@ -1572,6 +1671,12 @@ pub fn parse_backup(text: &str) -> Result<Backup, String> {
             .and_then(Value::as_object_mut)
         {
             for entry in adjustments.values_mut() {
+                // Required-field map values: a non-object (stored
+                // `null` included) becomes `{}` so the entry survives
+                // on defaults instead of dropping at parse.
+                if !entry.is_object() {
+                    *entry = Value::Object(Map::new());
+                }
                 salvage_adjustment_fields(entry);
             }
         }
@@ -1584,10 +1689,15 @@ pub fn parse_backup(text: &str) -> Result<Backup, String> {
                     for preset in presets.iter_mut() {
                         if let Some(preset_obj) = preset.as_object_mut() {
                             // Required field: insert `{}` when missing
-                            // (see the pending-load salvage above).
+                            // and convert a non-object (stored `null`
+                            // included) to `{}` (see the pending-load
+                            // salvage above).
                             let adjustments = preset_obj
                                 .entry("adjustments")
                                 .or_insert_with(|| Value::Object(Map::new()));
+                            if !adjustments.is_object() {
+                                *adjustments = Value::Object(Map::new());
+                            }
                             salvage_adjustment_fields(adjustments);
                         }
                     }
@@ -1789,11 +1899,20 @@ pub fn apply_backup(
     let mut deferred_presets_total = 0usize;
     let mut deferred_truncated = false;
     // Pending-blob byte budget: start from the loaded record's
-    // serialized size and charge every deferred insertion below its
-    // entry's serialized size, refusing (tallied like the count cap)
-    // once the total would pass the cap — the count cap alone let a
-    // merged record of large entries grow past the backup-file cap.
-    let mut pending_blob_bytes = json_blob_len(&load_pending_wallpaper_customizations(conn)?);
+    // serialized size and charge every deferred insertion below only
+    // its merge *delta* (see `charge_pending_wallpaper_field` /
+    // `charge_pending_monitor_source`), refusing (tallied like the
+    // count cap) once the total would pass the cap — the count cap
+    // alone let a merged record of large entries grow past the
+    // backup-file cap. The loaded snapshot is retained so staging a
+    // field for an id the loaded record already carries charges just
+    // the serialized size change of that entry, and `staged_*` dedupes
+    // the id/wrapper overhead across fields staged for the same id.
+    let loaded_pending_at_start = load_pending_wallpaper_customizations(conn)?;
+    let mut pending_blob_bytes = json_blob_len(&loaded_pending_at_start);
+    let mut staged_wallpaper_entries: BTreeMap<String, PendingWallpaperCustomization> =
+        BTreeMap::new();
+    let mut staged_monitor_entries: BTreeMap<String, PendingMonitorSource> = BTreeMap::new();
 
     // Validate/dedupe before the cap: iterate all (bounded by the file-size
     // cap) and count only *distinct successfully saved* ids toward it, so
@@ -1865,18 +1984,18 @@ pub fn apply_backup(
                 } else {
                     // Byte budget (see `pending_blob_bytes`): refuse
                     // past the pending-blob cap, tallied like the
-                    // count cap.
-                    let entry_bytes = id.len()
-                        + json_blob_len(&PendingWallpaperCustomization {
-                            favorite: true,
-                            ..Default::default()
-                        })
-                        + 4;
-                    if pending_blob_bytes + entry_bytes > MAX_PENDING_SETTINGS_BLOB_BYTES {
-                        deferred_truncated = true;
-                    } else {
-                        pending_blob_bytes += entry_bytes;
+                    // count cap. Merge-aware: only the delta against
+                    // the loaded/staged entry for this id is charged.
+                    if charge_pending_wallpaper_field(
+                        &mut pending_blob_bytes,
+                        &loaded_pending_at_start,
+                        &mut staged_wallpaper_entries,
+                        id,
+                        |entry| entry.favorite = true,
+                    ) {
                         deferred_favorites.insert(id.to_string());
+                    } else {
+                        deferred_truncated = true;
                     }
                 }
                 continue;
@@ -1931,23 +2050,21 @@ pub fn apply_backup(
                     // Byte budget: a deferred property map is stored
                     // raw, so charge its serialized size here instead
                     // of letting the pending blob grow unchecked.
-                    // Charge the full stored entry (the
-                    // `PendingWallpaperCustomization` wrapper around
-                    // the payload, ~64 B of field-name/null overhead),
-                    // consistent with the favorite/monitor charges —
-                    // charging only the payload undercounted every
-                    // deferred entry by that wrapper.
-                    let entry_bytes = id.len()
-                        + json_blob_len(&PendingWallpaperCustomization {
-                            properties: Some(props.clone()),
-                            ..Default::default()
-                        })
-                        + 4;
-                    if pending_blob_bytes + entry_bytes > MAX_PENDING_SETTINGS_BLOB_BYTES {
-                        deferred_truncated = true;
-                    } else {
-                        pending_blob_bytes += entry_bytes;
+                    // Merge-aware delta (see
+                    // `charge_pending_wallpaper_field`): the wrapper
+                    // overhead is charged once per id, and replacing a
+                    // loaded entry's properties charges only the size
+                    // change.
+                    if charge_pending_wallpaper_field(
+                        &mut pending_blob_bytes,
+                        &loaded_pending_at_start,
+                        &mut staged_wallpaper_entries,
+                        id,
+                        |entry| entry.properties = Some(props.clone()),
+                    ) {
                         deferred_properties.insert(id.to_string(), props.clone());
+                    } else {
+                        deferred_truncated = true;
                     }
                 }
             }
@@ -2045,20 +2162,18 @@ pub fn apply_backup(
                     // and the whole record then fails to load, dropping
                     // every other deferred customization with it.
                     let sanitized = adj.clone().sanitized();
-                    // Charge the full stored entry including its
-                    // `PendingWallpaperCustomization` wrapper (see the
+                    // Merge-aware delta charge (see the
                     // deferred-properties charge above).
-                    let entry_bytes = id.len()
-                        + json_blob_len(&PendingWallpaperCustomization {
-                            adjustments: Some(sanitized.clone()),
-                            ..Default::default()
-                        })
-                        + 4;
-                    if pending_blob_bytes + entry_bytes > MAX_PENDING_SETTINGS_BLOB_BYTES {
-                        deferred_truncated = true;
-                    } else {
-                        pending_blob_bytes += entry_bytes;
+                    if charge_pending_wallpaper_field(
+                        &mut pending_blob_bytes,
+                        &loaded_pending_at_start,
+                        &mut staged_wallpaper_entries,
+                        id,
+                        |entry| entry.adjustments = Some(sanitized.clone()),
+                    ) {
                         deferred_adjustments.insert(id.to_string(), sanitized);
+                    } else {
+                        deferred_truncated = true;
                     }
                 } else if !id.is_empty() && !deferred_adjustments.contains_key(id) {
                     deferred_truncated = true;
@@ -2141,22 +2256,20 @@ pub fn apply_backup(
                             p
                         })
                         .collect();
-                    // Byte budget: charge the deferred list's
-                    // serialized size like the other deferred entries,
-                    // including the full `PendingWallpaperCustomization`
-                    // wrapper around it (see deferred properties).
-                    let entry_bytes = id.len()
-                        + json_blob_len(&PendingWallpaperCustomization {
-                            presets: sanitized_presets.clone(),
-                            ..Default::default()
-                        })
-                        + 4;
-                    if pending_blob_bytes + entry_bytes > MAX_PENDING_SETTINGS_BLOB_BYTES {
-                        deferred_truncated = true;
-                    } else {
-                        pending_blob_bytes += entry_bytes;
+                    // Byte budget: merge-aware delta charge like the
+                    // other deferred entries (see
+                    // `charge_pending_wallpaper_field`).
+                    if charge_pending_wallpaper_field(
+                        &mut pending_blob_bytes,
+                        &loaded_pending_at_start,
+                        &mut staged_wallpaper_entries,
+                        id,
+                        |entry| entry.presets = sanitized_presets.clone(),
+                    ) {
                         deferred_presets_total += presets.len();
                         deferred_presets.insert(id.to_string(), sanitized_presets);
+                    } else {
+                        deferred_truncated = true;
                     }
                 }
             }
@@ -2382,14 +2495,20 @@ pub fn apply_backup(
                                 sources_before_import.get(monitor_id),
                             ),
                         };
-                        let entry_bytes = monitor_id.len() + json_blob_len(&pending_source) + 4;
-                        if pending_blob_bytes + entry_bytes > MAX_PENDING_SETTINGS_BLOB_BYTES {
-                            deferred_truncated = true;
-                            dropped_failed_deferrals += 1;
-                        } else {
-                            pending_blob_bytes += entry_bytes;
+                        // Merge-aware delta charge (see
+                        // `charge_pending_monitor_source`).
+                        if charge_pending_monitor_source(
+                            &mut pending_blob_bytes,
+                            &loaded_pending_at_start,
+                            &mut staged_monitor_entries,
+                            monitor_id,
+                            pending_source.clone(),
+                        ) {
                             seen_deferred_monitors.insert(monitor_id.to_string());
                             deferred_monitor_sources.insert(monitor_id.to_string(), pending_source);
+                        } else {
+                            deferred_truncated = true;
+                            dropped_failed_deferrals += 1;
                         }
                     }
                 } else if !wallpaper_id.is_empty()
@@ -4051,6 +4170,101 @@ mod tests {
         assert_eq!(entry.presets.len(), 1, "preset survives");
         assert_eq!(entry.presets[0].adjustments.contrast, 1.0);
         assert_eq!(entry.presets[0].adjustments.saturation, 1.25);
+    }
+
+    #[test]
+    fn pending_load_null_entry_adjustments_stay_none_but_preset_null_defaults() {
+        // Entry-level `adjustments: null` is *no customization*
+        // (`None`), not a fabricated default set; a preset's null
+        // adjustments (required field) salvage to `{}` defaults.
+        let src = test_db();
+        let raw = r#"{"wallpapers":{"workshop:1":{"favorite":true,"adjustments":null,"presets":[{"presetId":"p1","wallpaperId":"workshop:1","name":"P","properties":{},"adjustments":null}]},"workshop:2":{"favorite":true}}}"#;
+        src.execute(
+            "INSERT INTO settings (key, value_json) VALUES (?1, ?2)",
+            rusqlite::params![SETTING_PENDING_WALLPAPER_CUSTOMIZATIONS, raw],
+        )
+        .unwrap();
+        let loaded = load_pending_wallpaper_customizations(&src).unwrap();
+        let entry = &loaded.wallpapers["workshop:1"];
+        assert!(entry.favorite, "entry survives its null adjustments");
+        assert_eq!(entry.adjustments, None, "null stays None at entry level");
+        assert_eq!(
+            entry.presets.len(),
+            1,
+            "preset survives its null adjustments"
+        );
+        assert_eq!(
+            entry.presets[0].adjustments,
+            UniversalAdjustments::default().sanitized()
+        );
+        assert_eq!(loaded.wallpapers["workshop:2"].adjustments, None);
+    }
+
+    #[test]
+    fn pending_blob_charge_is_merge_aware_per_id() {
+        // Loaded entry carries a large property map; staging a small
+        // replacement credits the delta instead of charging the full
+        // entry again, and a second field for a new id charges only
+        // its delta over the already-charged wrapper.
+        let mut big_props = Map::new();
+        big_props.insert("big".to_string(), Value::String("x".repeat(512)));
+        let mut loaded = PendingWallpaperCustomizations::default();
+        loaded.wallpapers.insert(
+            "w1".into(),
+            PendingWallpaperCustomization {
+                properties: Some(big_props),
+                ..Default::default()
+            },
+        );
+        let mut total = json_blob_len(&loaded);
+        let mut staged: BTreeMap<String, PendingWallpaperCustomization> = BTreeMap::new();
+        let small_props = Map::new();
+        assert!(charge_pending_wallpaper_field(
+            &mut total,
+            &loaded,
+            &mut staged,
+            "w1",
+            |entry| entry.properties = Some(small_props.clone()),
+        ));
+        assert!(
+            total < json_blob_len(&loaded),
+            "replacing the big map with a small one credits the delta: {total}"
+        );
+        // New id: first field pays id+wrapper+field, second field for
+        // the same id pays only its own delta over the staged entry.
+        let before = total;
+        assert!(charge_pending_wallpaper_field(
+            &mut total,
+            &loaded,
+            &mut staged,
+            "w2",
+            |entry| entry.favorite = true,
+        ));
+        let first_delta = total - before;
+        let expected_first = pending_wallpaper_entry_bytes(
+            "w2",
+            &PendingWallpaperCustomization {
+                favorite: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(first_delta, expected_first);
+        let staged_w2_bytes = pending_wallpaper_entry_bytes("w2", &staged["w2"]);
+        let mut fav_props = Map::new();
+        fav_props.insert("a".to_string(), json!(1));
+        assert!(charge_pending_wallpaper_field(
+            &mut total,
+            &loaded,
+            &mut staged,
+            "w2",
+            |entry| entry.properties = Some(fav_props.clone()),
+        ));
+        let second_delta = total - before - first_delta;
+        assert_eq!(
+            second_delta + staged_w2_bytes,
+            pending_wallpaper_entry_bytes("w2", &staged["w2"]),
+            "second field charged only the delta over the staged entry"
+        );
     }
 
     #[test]

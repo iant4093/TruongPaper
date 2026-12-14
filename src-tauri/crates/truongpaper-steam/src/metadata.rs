@@ -40,13 +40,13 @@ const MAX_TIME_UPDATED_SKEW_SECS: u64 = 24 * 60 * 60;
 /// it renders as `Invalid Date`.
 const MAX_DATE_SECS: u64 = 8_640_000_000_000;
 
-fn plausible_file_size(details: &serde_json::Value) -> u64 {
+pub(crate) fn plausible_file_size(details: &serde_json::Value) -> u64 {
     u64_field(details, "file_size")
         .filter(|&size| size <= MAX_PLAUSIBLE_FILE_SIZE_BYTES)
         .unwrap_or(0)
 }
 
-fn plausible_time_updated(details: &serde_json::Value) -> u64 {
+pub(crate) fn plausible_time_updated(details: &serde_json::Value) -> u64 {
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

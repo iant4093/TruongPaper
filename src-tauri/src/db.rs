@@ -426,6 +426,38 @@ fn sanitize_discovered_title(title: &str, install_dir: &str) -> String {
 /// Inserts or refreshes a scanned wallpaper. User properties and adjustments are preserved.
 pub fn upsert_discovered(conn: &Connection, w: &DiscoveredWorkshopWallpaper) -> DbResult<()> {
     let title = sanitize_discovered_title(&w.title, &w.install_dir);
+    // Trim-resolve first: a legacy row stored under a padded spelling
+    // of this id is the same wallpaper, so the refresh updates that
+    // winner row in place (preserving its user properties and
+    // adjustments, which the UPDATE below never touches) instead of
+    // inserting a trimmed twin beside it.
+    if let Some(stored_id) = resolve_stored_wallpaper_id(conn, &w.wallpaper_id)? {
+        conn.execute(
+            "UPDATE wallpaper_configs SET
+                workshop_id = ?1,
+                title = ?2,
+                wallpaper_type = ?3,
+                install_dir = ?4,
+                preview_path = ?5,
+                bytes = ?6,
+                audio_reactive = ?7,
+                updated_at = ?8
+             WHERE wallpaper_id = ?9",
+            params![
+                w.workshop_id,
+                title,
+                w.r#type,
+                w.install_dir,
+                w.preview_path,
+                w.bytes.min(i64::MAX as u64) as i64,
+                i32::from(w.audio_reactive),
+                now_ms(),
+                stored_id,
+            ],
+        )
+        .map_err(e)?;
+        return Ok(());
+    }
     conn.execute(
         "INSERT INTO wallpaper_configs (
             wallpaper_id, workshop_id, title, wallpaper_type, install_dir, preview_path,
@@ -456,6 +488,29 @@ pub fn upsert_discovered(conn: &Connection, w: &DiscoveredWorkshopWallpaper) -> 
     Ok(())
 }
 
+/// Every stored favorite id, verbatim (for trim-equivalent favorite
+/// matching in `list_wallpapers`/`get_wallpaper`/`set_wallpaper_favorite`).
+fn wallpaper_favorite_ids(conn: &Connection) -> DbResult<Vec<String>> {
+    let mut stmt = conn
+        .prepare("SELECT wallpaper_id FROM wallpaper_favorites")
+        .map_err(e)?;
+    let ids = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(e)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(e)?;
+    Ok(ids)
+}
+
+/// Stored favorite ids trim-equivalent to `trimmed` (already trimmed),
+/// exact spelling first — see `sorted_trim_eq_ids`.
+fn stored_wallpaper_favorite_ids_trim_eq(
+    conn: &Connection,
+    trimmed: &str,
+) -> DbResult<Vec<String>> {
+    Ok(sorted_trim_eq_ids(wallpaper_favorite_ids(conn)?, trimmed))
+}
+
 pub fn list_wallpapers(conn: &Connection) -> DbResult<Vec<WallpaperRow>> {
     let mut stmt = conn
         .prepare(&format!(
@@ -467,7 +522,47 @@ pub fn list_wallpapers(conn: &Connection) -> DbResult<Vec<WallpaperRow>> {
         .map_err(e)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(e)?;
-    Ok(rows)
+    drop(stmt);
+    // Dedupe trim-equivalent twins (`" workshop:1 "` legacy row + the
+    // `"workshop:1"` row are ONE wallpaper): keep one winner per
+    // trimmed id with exactly the playlist listing's winner ordering
+    // (exact spelling, then byte length, then lexicographic — the row
+    // `get_wallpaper`'s trim-resolving lookup picks), preserving the
+    // SQL order among the winners.
+    let mut winner_by_trimmed: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (idx, row) in rows.iter().enumerate() {
+        let trimmed = row.wallpaper_id.trim();
+        let challenger_wins = match winner_by_trimmed.get(trimmed) {
+            None => true,
+            Some(&incumbent_idx) => {
+                let rank =
+                    |id: &String| (usize::from(id.trim() != id.as_str()), id.len(), id.clone());
+                rank(&row.wallpaper_id) < rank(&rows[incumbent_idx].wallpaper_id)
+            }
+        };
+        if challenger_wins {
+            winner_by_trimmed.insert(trimmed.to_string(), idx);
+        }
+    }
+    let mut winner_indices: Vec<usize> = winner_by_trimmed.into_values().collect();
+    winner_indices.sort_unstable();
+    let mut winners: Vec<WallpaperRow> = winner_indices
+        .into_iter()
+        .map(|idx| rows[idx].clone())
+        .collect();
+    // `is_favorite` trim-equivalent across spellings: the column's
+    // EXISTS joins on the exact stored spelling, so a favorite stored
+    // under a padded twin spelling would read as not-favorite here.
+    // Recompute against every favorite id with a Rust-trim compare
+    // (SQLite `trim()` folds only the ASCII set it is handed).
+    let favorite_ids = wallpaper_favorite_ids(conn)?;
+    for row in &mut winners {
+        row.is_favorite = favorite_ids
+            .iter()
+            .any(|favorite| favorite.trim() == row.wallpaper_id.trim());
+    }
+    Ok(winners)
 }
 
 /// The stored `wallpaper_id` spelling `wallpaper_id` resolves to
@@ -505,13 +600,22 @@ pub fn get_wallpaper(conn: &Connection, wallpaper_id: &str) -> DbResult<Option<W
     let Some(stored_id) = resolve_stored_wallpaper_id(conn, wallpaper_id)? else {
         return Ok(None);
     };
-    conn.query_row(
-        &format!("SELECT {WALLPAPER_COLUMNS} FROM wallpaper_configs WHERE wallpaper_id = ?1"),
-        params![stored_id],
-        wallpaper_row,
-    )
-    .optional()
-    .map_err(e)
+    let mut row = conn
+        .query_row(
+            &format!("SELECT {WALLPAPER_COLUMNS} FROM wallpaper_configs WHERE wallpaper_id = ?1"),
+            params![stored_id],
+            wallpaper_row,
+        )
+        .optional()
+        .map_err(e)?;
+    if let Some(row) = &mut row {
+        // Trim-equivalent favorite (see `list_wallpapers`): the
+        // column's exact-spelling EXISTS must not hide a favorite
+        // stored under a padded twin spelling of this id.
+        let trimmed = row.wallpaper_id.trim().to_string();
+        row.is_favorite = !stored_wallpaper_favorite_ids_trim_eq(conn, &trimmed)?.is_empty();
+    }
+    Ok(row)
 }
 
 fn require_wallpaper(conn: &Connection, wallpaper_id: &str) -> DbResult<WallpaperRow> {
@@ -555,6 +659,60 @@ pub fn set_adjustments(
     Ok(())
 }
 
+/// Runs `write` in this call's own transaction when `conn` is in
+/// autocommit, or joins the caller's transaction under a SAVEPOINT
+/// otherwise (the `save_playlist` pattern): `unchecked_transaction`
+/// inside a caller's transaction fails to BEGIN, so tx-aware callers
+/// (a backup import wrapping a whole apply) could not compose these
+/// deletes. In the joined case the savepoint makes this call's writes
+/// atomic on their own — a failure rolls back to the savepoint and
+/// surfaces any rollback failure — while the caller's outer
+/// commit/rollback still decides the savepoint's fate. `savepoint`
+/// is always one of this module's literal names, never user input.
+fn write_in_tx_or_savepoint<T>(
+    conn: &Connection,
+    savepoint: &str,
+    write: impl FnOnce(&Connection) -> DbResult<T>,
+) -> DbResult<T> {
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction().map_err(e)?;
+        let out = write(&tx)?;
+        tx.commit().map_err(e)?;
+        Ok(out)
+    } else {
+        conn.execute_batch(&format!("SAVEPOINT {savepoint}"))
+            .map_err(e)?;
+        let rollback = |conn: &Connection| -> DbResult<()> {
+            conn.execute_batch(&format!("ROLLBACK TO {savepoint}; RELEASE {savepoint}"))
+                .map_err(e)
+        };
+        match write(conn) {
+            Ok(out) => {
+                if let Err(release_err) = conn
+                    .execute_batch(&format!("RELEASE {savepoint}"))
+                    .map_err(e)
+                {
+                    return Err(match rollback(conn) {
+                        Ok(()) => release_err,
+                        Err(rollback_err) => {
+                            format!(
+                                "{release_err} (rollback to savepoint also failed: {rollback_err})"
+                            )
+                        }
+                    });
+                }
+                Ok(out)
+            }
+            Err(err) => Err(match rollback(conn) {
+                Ok(()) => err,
+                Err(rollback_err) => {
+                    format!("{err} (rollback to savepoint also failed: {rollback_err})")
+                }
+            }),
+        }
+    }
+}
+
 /// Deletes the library row (presets cascade) and every monitor assignment pointing at it.
 /// All four deletes run in one transaction: a failure part-way must not leave a dangling
 /// monitor assignment (or a half-deleted row the caller cannot retry).
@@ -574,65 +732,68 @@ pub fn delete_wallpaper(conn: &Connection, wallpaper_id: &str) -> DbResult<Optio
     // the SQL fallback and the delete returned no row for a folder it
     // then deleted below.
     let row = get_wallpaper(conn, target_id)?;
-    let tx = conn.unchecked_transaction().map_err(e)?;
-    for table in [
-        "wallpaper_presets",
-        "wallpaper_favorites",
-        "wallpaper_configs",
-    ] {
-        let ids: Vec<String> = {
+    // Tx-aware (see `write_in_tx_or_savepoint`): joins a caller's
+    // transaction under a savepoint instead of failing to BEGIN one.
+    write_in_tx_or_savepoint(conn, "truongpaper_delete_wallpaper", |tx: &Connection| {
+        for table in [
+            "wallpaper_presets",
+            "wallpaper_favorites",
+            "wallpaper_configs",
+        ] {
+            let ids: Vec<String> = {
+                let mut stmt = tx
+                    .prepare(&format!("SELECT wallpaper_id FROM {table}"))
+                    .map_err(e)?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(e)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(e)?;
+                rows
+            };
+            for stored_id in ids.into_iter().filter(|id| id.trim() == target_id) {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE wallpaper_id = ?1"),
+                    params![stored_id],
+                )
+                .map_err(e)?;
+            }
+        }
+        // Match the parsed source rather than the exact stored JSON text: an assignment stored
+        // with different key order/spacing (older build, manual edit) must still be cleaned up,
+        // just like `monitor_sources` readers see it. The comparison trims both
+        // sides (Rust `str::trim`, Unicode): a source persisted with a padded
+        // workshop id (`" workshop:1 "`) must not survive the delete just
+        // because the exact id spelling differs.
+        let stale: Vec<String> = {
             let mut stmt = tx
-                .prepare(&format!("SELECT wallpaper_id FROM {table}"))
+                .prepare("SELECT monitor_id, source_json FROM monitor_assignments")
                 .map_err(e)?;
             let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
                 .map_err(e)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(e)?;
-            rows
+            rows.into_iter()
+                .filter(|(_, json)| {
+                    matches!(
+                        WallpaperSource::from_stored_json(json),
+                        WallpaperSource::Workshop { wallpaper_id: ref id }
+                            if id.trim() == target_id
+                    )
+                })
+                .map(|(id, _)| id)
+                .collect()
         };
-        for stored_id in ids.into_iter().filter(|id| id.trim() == target_id) {
+        for monitor_id in &stale {
             tx.execute(
-                &format!("DELETE FROM {table} WHERE wallpaper_id = ?1"),
-                params![stored_id],
+                "DELETE FROM monitor_assignments WHERE monitor_id = ?1",
+                params![monitor_id],
             )
             .map_err(e)?;
         }
-    }
-    // Match the parsed source rather than the exact stored JSON text: an assignment stored
-    // with different key order/spacing (older build, manual edit) must still be cleaned up,
-    // just like `monitor_sources` readers see it. The comparison trims both
-    // sides (Rust `str::trim`, Unicode): a source persisted with a padded
-    // workshop id (`" workshop:1 "`) must not survive the delete just
-    // because the exact id spelling differs.
-    let stale: Vec<String> = {
-        let mut stmt = tx
-            .prepare("SELECT monitor_id, source_json FROM monitor_assignments")
-            .map_err(e)?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .map_err(e)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(e)?;
-        rows.into_iter()
-            .filter(|(_, json)| {
-                matches!(
-                    WallpaperSource::from_stored_json(json),
-                    WallpaperSource::Workshop { wallpaper_id: ref id }
-                        if id.trim() == target_id
-                )
-            })
-            .map(|(id, _)| id)
-            .collect()
-    };
-    for monitor_id in &stale {
-        tx.execute(
-            "DELETE FROM monitor_assignments WHERE monitor_id = ?1",
-            params![monitor_id],
-        )
-        .map_err(e)?;
-    }
-    tx.commit().map_err(e)?;
+        Ok(())
+    })?;
     Ok(row)
 }
 
@@ -654,19 +815,19 @@ pub fn set_wallpaper_favorite(
         )
         .map_err(e)?;
     } else {
-        // Trim-resolve for the delete too: a favorite stored under the
-        // row's padded spelling must be removable by any spelling of
-        // its id (falling back to the trimmed argument when no row
-        // resolves, which simply deletes nothing).
-        let stored_id = resolve_stored_wallpaper_id(conn, wallpaper_id)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| wallpaper_id.trim().to_string());
-        conn.execute(
-            "DELETE FROM wallpaper_favorites WHERE wallpaper_id = ?1",
-            params![stored_id],
-        )
-        .map_err(e)?;
+        // Trim-equivalent across ALL spellings: delete every favorite
+        // row whose stored id trims to the argument's trimmed id (a
+        // favorite may be stored under the config row's padded
+        // spelling, the trimmed spelling, or both as twins). Resolve
+        // errors propagate — swallowing a failed scan as "nothing to
+        // delete" reported success while the favorite survived.
+        for stored_id in stored_wallpaper_favorite_ids_trim_eq(conn, wallpaper_id.trim())? {
+            conn.execute(
+                "DELETE FROM wallpaper_favorites WHERE wallpaper_id = ?1",
+                params![stored_id],
+            )
+            .map_err(e)?;
+        }
     }
     Ok(())
 }
@@ -736,15 +897,49 @@ pub fn apply_preset(
     // delete must not read as a successful apply); the UPDATE rowcount
     // below is the second line of that check.
     let row = require_wallpaper(conn, wallpaper_id)?;
-    let found: Option<(String, String)> = conn
-        .query_row(
-            "SELECT user_properties_json, adjustments_json FROM wallpaper_presets
-             WHERE preset_id = ?1 AND wallpaper_id = ?2",
-            params![preset_id, row.wallpaper_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(e)?;
+    // Trim-equivalent preset lookup: both ids compare Rust-trimmed
+    // (exact spellings win), so a preset stored against a padded
+    // wallpaper-id twin — or addressed by a padded preset id — still
+    // resolves, mirroring `resolve_stored_wallpaper_id`. The winner
+    // ordering is exact preset id, then exact wallpaper id, then
+    // shorter, then lexicographic.
+    let preset_trimmed = preset_id.trim();
+    let wallpaper_trimmed = row.wallpaper_id.trim();
+    let found: Option<(String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT preset_id, wallpaper_id, user_properties_json, adjustments_json
+                 FROM wallpaper_presets",
+            )
+            .map_err(e)?;
+        let candidates = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(e)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(e)?;
+        candidates
+            .into_iter()
+            .filter(|(pid, wid, _, _)| {
+                pid.trim() == preset_trimmed && wid.trim() == wallpaper_trimmed
+            })
+            .min_by_key(|(pid, wid, _, _)| {
+                (
+                    usize::from(pid.as_str() != preset_trimmed),
+                    usize::from(wid.as_str() != wallpaper_trimmed),
+                    pid.len(),
+                    pid.clone(),
+                    wid.clone(),
+                )
+            })
+            .map(|(_, _, props, adjustments)| (props, adjustments))
+    };
     let (props, adjustments) =
         found.ok_or_else(|| format!("Preset '{preset_id}' not found for '{wallpaper_id}'"))?;
     // Apply the salvaged/canonical forms, not the verbatim stored blobs:
@@ -1354,68 +1549,70 @@ pub fn scrub_wallpaper_from_playlists(
         return Ok(Vec::new());
     }
     let sources = monitor_sources(conn)?;
-    let tx = conn.unchecked_transaction().map_err(e)?;
-    let mut changed_ids = Vec::new();
-    for mut playlist in changed {
-        playlist.items.retain(|item| {
-            !matches!(
-                item,
-                crate::models::PlaylistItem::Workshop { wallpaper_id: id }
-                if id.trim() == target_id
-            )
-        });
-        changed_ids.push(playlist.playlist_id.clone());
-        // Enforce the same invariant `save_playlist` rejects: a playlist whose remaining
-        // items are all disallowed by its mode (e.g. WorkshopOnly left with only photo
-        // draws) can never play, so it is deleted like an emptied one instead of being
-        // persisted in an unplayable state.
-        let unplayable = playlist.items.is_empty()
-            || !playlist
-                .items
-                .iter()
-                .any(|item| crate::scheduler::playlist_item_allowed(playlist.mode, item));
-        if unplayable {
-            // Trim-equivalent matching throughout (see
-            // `stored_playlist_ids_trim_eq`): `playlist.playlist_id` is
-            // the read-sanitized trimmed id, while the stored row,
-            // positions, and monitor sources may carry padded spellings.
-            for (monitor_id, source) in &sources {
-                if matches!(
-                    source,
-                    WallpaperSource::Playlist { playlist_id: id }
-                    if id.trim() == playlist.playlist_id
-                ) {
-                    set_monitor_source(&tx, monitor_id, &WallpaperSource::PhotoApi)?;
+    // Tx-aware (see `write_in_tx_or_savepoint`): joins a caller's
+    // transaction under a savepoint instead of failing to BEGIN one.
+    write_in_tx_or_savepoint(conn, "truongpaper_scrub_playlists", |tx: &Connection| {
+        let mut changed_ids = Vec::new();
+        for mut playlist in changed {
+            playlist.items.retain(|item| {
+                !matches!(
+                    item,
+                    crate::models::PlaylistItem::Workshop { wallpaper_id: id }
+                    if id.trim() == target_id
+                )
+            });
+            changed_ids.push(playlist.playlist_id.clone());
+            // Enforce the same invariant `save_playlist` rejects: a playlist whose remaining
+            // items are all disallowed by its mode (e.g. WorkshopOnly left with only photo
+            // draws) can never play, so it is deleted like an emptied one instead of being
+            // persisted in an unplayable state.
+            let unplayable = playlist.items.is_empty()
+                || !playlist
+                    .items
+                    .iter()
+                    .any(|item| crate::scheduler::playlist_item_allowed(playlist.mode, item));
+            if unplayable {
+                // Trim-equivalent matching throughout (see
+                // `stored_playlist_ids_trim_eq`): `playlist.playlist_id` is
+                // the read-sanitized trimmed id, while the stored row,
+                // positions, and monitor sources may carry padded spellings.
+                for (monitor_id, source) in &sources {
+                    if matches!(
+                        source,
+                        WallpaperSource::Playlist { playlist_id: id }
+                        if id.trim() == playlist.playlist_id
+                    ) {
+                        set_monitor_source(tx, monitor_id, &WallpaperSource::PhotoApi)?;
+                    }
+                }
+                for stored_id in resolve_playlist_position_ids(tx, &playlist.playlist_id)? {
+                    tx.execute(
+                        "DELETE FROM playlist_positions WHERE playlist_id = ?1",
+                        params![stored_id],
+                    )
+                    .map_err(e)?;
+                }
+                for stored_id in resolve_playlist_pk_rows(tx, &playlist.playlist_id)? {
+                    tx.execute(
+                        "DELETE FROM playlists WHERE playlist_id = ?1",
+                        params![stored_id],
+                    )
+                    .map_err(e)?;
+                }
+            } else {
+                let items_json = serde_json::to_string(&playlist.items).map_err(e)?;
+                for stored_id in resolve_playlist_pk_rows(tx, &playlist.playlist_id)? {
+                    tx.execute(
+                        "UPDATE playlists SET items_json = ?1, updated_at = ?2
+                             WHERE playlist_id = ?3",
+                        params![items_json, now_ms(), stored_id],
+                    )
+                    .map_err(e)?;
                 }
             }
-            for stored_id in resolve_playlist_position_ids(&tx, &playlist.playlist_id)? {
-                tx.execute(
-                    "DELETE FROM playlist_positions WHERE playlist_id = ?1",
-                    params![stored_id],
-                )
-                .map_err(e)?;
-            }
-            for stored_id in resolve_playlist_pk_rows(&tx, &playlist.playlist_id)? {
-                tx.execute(
-                    "DELETE FROM playlists WHERE playlist_id = ?1",
-                    params![stored_id],
-                )
-                .map_err(e)?;
-            }
-        } else {
-            let items_json = serde_json::to_string(&playlist.items).map_err(e)?;
-            for stored_id in resolve_playlist_pk_rows(&tx, &playlist.playlist_id)? {
-                tx.execute(
-                    "UPDATE playlists SET items_json = ?1, updated_at = ?2
-                     WHERE playlist_id = ?3",
-                    params![items_json, now_ms(), stored_id],
-                )
-                .map_err(e)?;
-            }
         }
-    }
-    tx.commit().map_err(e)?;
-    Ok(changed_ids)
+        Ok(changed_ids)
+    })
 }
 
 /// Deletes a playlist. Monitors using it fall back to the Photo API (their persisted source is
@@ -1436,27 +1633,29 @@ pub fn delete_playlist(conn: &Connection, playlist_id: &str) -> DbResult<Vec<Str
         .map(|(id, _)| id)
         .collect();
     // Rewires + deletes commit together: a mid-loop failure must not leave some monitors
-    // persisted as PhotoApi while the playlist still exists.
-    let tx = conn.unchecked_transaction().map_err(e)?;
-    for id in &affected {
-        set_monitor_source(&tx, id, &WallpaperSource::PhotoApi)?;
-    }
-    for stored_id in resolve_playlist_position_ids(&tx, playlist_id)? {
-        tx.execute(
-            "DELETE FROM playlist_positions WHERE playlist_id = ?1",
-            params![stored_id],
-        )
-        .map_err(e)?;
-    }
-    for stored_id in resolve_playlist_pk_rows(&tx, playlist_id)? {
-        tx.execute(
-            "DELETE FROM playlists WHERE playlist_id = ?1",
-            params![stored_id],
-        )
-        .map_err(e)?;
-    }
-    tx.commit().map_err(e)?;
-    Ok(affected)
+    // persisted as PhotoApi while the playlist still exists. Tx-aware
+    // (see `write_in_tx_or_savepoint`): joins a caller's transaction
+    // under a savepoint instead of failing to BEGIN one.
+    write_in_tx_or_savepoint(conn, "truongpaper_delete_playlist", |tx: &Connection| {
+        for id in &affected {
+            set_monitor_source(tx, id, &WallpaperSource::PhotoApi)?;
+        }
+        for stored_id in resolve_playlist_position_ids(tx, playlist_id)? {
+            tx.execute(
+                "DELETE FROM playlist_positions WHERE playlist_id = ?1",
+                params![stored_id],
+            )
+            .map_err(e)?;
+        }
+        for stored_id in resolve_playlist_pk_rows(tx, playlist_id)? {
+            tx.execute(
+                "DELETE FROM playlists WHERE playlist_id = ?1",
+                params![stored_id],
+            )
+            .map_err(e)?;
+        }
+        Ok(affected)
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2374,5 +2573,115 @@ mod tests {
         big.push_str("\"}");
         std::fs::write(dir.0.join("project.json"), big).unwrap();
         assert!(read_project_json(&dir.0).is_none());
+    }
+
+    #[test]
+    fn trim_twins_upsert_list_favorite_and_preset_resolve() {
+        let conn = test_db();
+        let dir = TempDir::new("twins");
+        // Legacy padded row: the discovered (trimmed) refresh must
+        // update THIS row in place, preserving user properties.
+        add_row(&conn, " workshop:1 ");
+        set_user_property(&conn, "workshop:1", "speed", &json!(2)).unwrap();
+        upsert_discovered(&conn, &discovered("1", &dir.0)).unwrap();
+        let rows = list_wallpapers(&conn).unwrap();
+        assert_eq!(rows.len(), 1, "no trimmed twin inserted: {rows:?}");
+        assert_eq!(rows[0].wallpaper_id, " workshop:1 ");
+        assert_eq!(rows[0].title, "Title 1");
+        assert_eq!(rows[0].user_properties()["speed"], json!(2));
+        // A second exact-spelled twin dedupes in the listing, exact
+        // spelling winning (the `get_wallpaper` winner).
+        add_row(&conn, "workshop:1");
+        let rows = list_wallpapers(&conn).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].wallpaper_id, "workshop:1");
+        // A favorite stored under the padded spelling counts for the
+        // exact row, and clearing by any spelling removes every twin.
+        conn.execute(
+            "INSERT INTO wallpaper_favorites (wallpaper_id, added_at) VALUES (' workshop:1 ', 1)",
+            [],
+        )
+        .unwrap();
+        assert!(
+            get_wallpaper(&conn, "workshop:1")
+                .unwrap()
+                .unwrap()
+                .is_favorite
+        );
+        assert!(list_wallpapers(&conn).unwrap()[0].is_favorite);
+        set_wallpaper_favorite(&conn, "  workshop:1 ", false).unwrap();
+        assert!(list_wallpaper_favorites(&conn).unwrap().is_empty());
+        assert!(
+            !get_wallpaper(&conn, "workshop:1")
+                .unwrap()
+                .unwrap()
+                .is_favorite
+        );
+        // Preset lookup trims both ids.
+        conn.execute(
+            "INSERT INTO wallpaper_presets
+                 (preset_id, wallpaper_id, preset_name, user_properties_json, adjustments_json, created_at)
+             VALUES (' p1 ', ' workshop:1 ', 'P', ?1, ?2, 1)",
+            rusqlite::params![r#"{"speed":3}"#, "{}"],
+        )
+        .unwrap();
+        apply_preset(&conn, "workshop:1", "p1", IpcFitMode::Fill).unwrap();
+        assert_eq!(
+            get_wallpaper(&conn, "workshop:1")
+                .unwrap()
+                .unwrap()
+                .user_properties()["speed"],
+            json!(3)
+        );
+    }
+
+    #[test]
+    fn playlist_and_wallpaper_deletes_join_a_caller_transaction() {
+        let conn = test_db();
+        add_row(&conn, "workshop:1");
+        save_playlist(
+            &conn,
+            Playlist {
+                playlist_id: "pl1".into(),
+                name: "P".into(),
+                mode: PlaylistMode::Mixed,
+                interval_seconds: 60,
+                items: vec![
+                    PlaylistItem::Workshop {
+                        wallpaper_id: "workshop:1".into(),
+                    },
+                    PlaylistItem::PhotoApiDraw,
+                ],
+                transition: None,
+            },
+        )
+        .unwrap();
+        set_monitor_source(
+            &conn,
+            "M1",
+            &WallpaperSource::Playlist {
+                playlist_id: "pl1".into(),
+            },
+        )
+        .unwrap();
+        // delete_playlist inside a caller transaction: visible there,
+        // undone by the caller's rollback.
+        let tx = conn.unchecked_transaction().unwrap();
+        delete_playlist(&tx, "pl1").unwrap();
+        assert!(get_playlist(&tx, "pl1").unwrap().is_none());
+        tx.rollback().unwrap();
+        assert!(get_playlist(&conn, "pl1").unwrap().is_some());
+        // Same for the playlist scrub.
+        let tx = conn.unchecked_transaction().unwrap();
+        scrub_wallpaper_from_playlists(&tx, "workshop:1").unwrap();
+        assert_eq!(get_playlist(&tx, "pl1").unwrap().unwrap().items.len(), 1);
+        tx.rollback().unwrap();
+        assert_eq!(get_playlist(&conn, "pl1").unwrap().unwrap().items.len(), 2);
+        // And for the wallpaper delete.
+        let tx = conn.unchecked_transaction().unwrap();
+        delete_wallpaper(&tx, "workshop:1").unwrap();
+        assert!(get_wallpaper(&tx, "workshop:1").unwrap().is_none());
+        tx.rollback().unwrap();
+        assert!(get_wallpaper(&conn, "workshop:1").unwrap().is_some());
     }
 }

@@ -336,7 +336,12 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   // from the stale fetched page the click handlers closed over.
   const [jumpDraft, setJumpDraft] = useState('');
   const displayedPage = data ? (error ? query.page : data.page) : query.page;
-  useEffect(() => { setJumpDraft(String(displayedPage)); }, [displayedPage]);
+  // Load identity (shop/sort/filter epoch): a filter/sort change that
+  // lands back on the SAME page number must still resync the jump draft
+  // to that page — keying the resync on the page number alone left a
+  // stale typed draft (e.g. "5") in the box over the new query's page 1.
+  const querySignature = JSON.stringify({ search: query.search, sort: query.sort, days: query.days, tags: query.tags });
+  useEffect(() => { setJumpDraft(String(displayedPage)); }, [displayedPage, querySignature]);
   // Pager total: the live page's when it has one, else the last good
   // success's FOR THIS QUERY SIGNATURE (on error `data` is cleared). The
   // pager renders from the preserved total so step-back survives an
@@ -345,7 +350,6 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   // last-good page number. A failed page-1 query under NEW filters has
   // no last-good of its own — suppressing the pager there avoids an
   // inert "Page 1 of N" over a total this query never earned.
-  const querySignature = JSON.stringify({ search: query.search, sort: query.sort, days: query.days, tags: query.tags });
   const lastGoodForQuery = lastGoodPager && lastGoodPager.signature === querySignature ? lastGoodPager : null;
   const pagerTotalPages = data && data.totalPages > 1 ? data.totalPages : (lastGoodForQuery?.totalPages ?? data?.totalPages ?? 1);
   const showPager = !!lastGoodForQuery && lastGoodForQuery.totalPages > 1

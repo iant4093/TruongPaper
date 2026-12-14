@@ -8,9 +8,10 @@ pub mod scene_schema;
 pub mod vfs;
 
 pub use binary::{
-    decode_parsed_tex_mipmap_to_rgba8, decode_tex_mipmap_to_rgba8, npot_uv_scale, parse_pkg_index,
-    parse_tex, tex_flags, ParsedTex, PkgArchive, PkgEntry, TexFormat, TexFrameInfo, TexHeader,
-    TexMipmap, WeBinaryExt, FIF_MP4, FIF_UNKNOWN, FIF_WEBP,
+    decode_parsed_tex_mipmap_to_rgba8, decode_parsed_tex_mipmap_to_rgba8_with_dims,
+    decode_tex_mipmap_to_rgba8, decode_tex_mipmap_to_rgba8_with_dims, npot_uv_scale,
+    parse_pkg_index, parse_tex, tex_flags, ParsedTex, PkgArchive, PkgEntry, TexFormat,
+    TexFrameInfo, TexHeader, TexMipmap, WeBinaryExt, FIF_MP4, FIF_UNKNOWN, FIF_WEBP,
 };
 pub use mdl::{
     parse_mdl, MdlPuppetVertex, MdlSection, ParsedMdlMesh, MDL_TRIANGLE_BYTES, MDL_VERTEX_STRIDE,

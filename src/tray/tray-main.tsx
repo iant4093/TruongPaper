@@ -189,8 +189,28 @@ export class StatusBannerErrorBoundary extends React.Component<
         }
       }
       this.latchResetPending = true;
+      // Snapshot the catch record before clearing it: if setState throws,
+      // the record is RESTORED (a later signal must still reset against
+      // it) and the pending flag is cleared in the finally — otherwise
+      // the pending guard stays latched forever and every later reset
+      // signal for this catch is silently dropped.
+      const savedCatchError = this.lastCatchError;
+      const savedResetKey = this.lastCatchResetKey;
+      const savedToasts = this.lastCatchToasts;
+      const savedHasRecord = this.hasCatchRecord;
       this.clearCatchRecord();
-      this.setState({ hasError: false });
+      let setStateFailed = false;
+      try {
+        this.setState({ hasError: false });
+      } catch {
+        setStateFailed = true;
+        this.lastCatchError = savedCatchError;
+        this.lastCatchResetKey = savedResetKey;
+        this.lastCatchToasts = savedToasts;
+        this.hasCatchRecord = savedHasRecord;
+      } finally {
+        if (setStateFailed) this.latchResetPending = false;
+      }
     } catch { /* a hostile state/props read never escapes a signal path */ }
   };
 

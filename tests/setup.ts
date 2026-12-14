@@ -110,41 +110,69 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
     },
     get length() { return data.size; },
   };
+  // Round-44 #98: reserved-name parity — interface members WIN over
+  // items for named reads. `length`, the Storage methods, and every
+  // Object.prototype name (`toString`, `constructor`, `__proto__`, …)
+  // read through to the interface even when an item of the same name
+  // exists in the Map (reachable only via getItem); named get/has/
+  // ownKeys/descriptor therefore EXCLUDE reserved items, exactly like
+  // the native legacy platform object. Writes go the other way: the
+  // native named setter coerces and stores an item under ANY string
+  // name — reserved names included — without disturbing the interface
+  // member of the same name (and never the prototype for `__proto__`).
+  const RESERVED_NAMES = new Set<string>([
+    'length', 'getItem', 'setItem', 'removeItem', 'clear', 'key',
+    ...Object.getOwnPropertyNames(Object.prototype),
+  ]);
   const sessionStorageStub: object = new Proxy(sessionStorageTarget, {
     get(target, prop, receiver) {
-      if (prop === 'length') return data.size;
-      if (typeof prop === 'string' && data.has(prop)) return data.get(prop);
+      if (typeof prop === 'string' && !RESERVED_NAMES.has(prop) && data.has(prop)) return data.get(prop);
       return Reflect.get(target, prop, receiver);
     },
     has(target, prop) {
-      if (typeof prop === 'string' && data.has(prop)) return true;
+      if (typeof prop === 'string' && !RESERVED_NAMES.has(prop) && data.has(prop)) return true;
       return Reflect.has(target, prop);
     },
-    set(target, prop, value) {
-      if (typeof prop === 'string' && prop !== 'length') {
-        // Named setter: an item write under any non-method name — method
-        // names keep their functions (a real Storage has no named setter
-        // for its interface members either).
-        if (!(prop in sessionStorageTarget)) {
-          data.set(prop, toDomString(value));
-          return true;
-        }
+    set(_target, prop, value) {
+      if (typeof prop === 'string') {
+        // Named setter (native parity): coerce + store under ANY string
+        // prop, reserved names included; the interface member (length,
+        // a method, an Object.prototype member) keeps winning reads.
+        data.set(prop, toDomString(value));
+        return true;
       }
-      return Reflect.set(target, prop, value);
+      // Symbol-named writes are silently ignored natively (no item).
+      return true;
     },
     deleteProperty(target, prop) {
       if (typeof prop === 'string' && data.has(prop)) {
         data.delete(prop);
         return true;
       }
+      // Deleting an itemless reserved name is a no-op success natively:
+      // the interface member itself is not deletable through the proxy.
+      if (typeof prop === 'string' && RESERVED_NAMES.has(prop)) return true;
       return Reflect.deleteProperty(target, prop);
     },
+    defineProperty(_target, prop, descriptor) {
+      // Native parity: defineProperty routes to ITEM creation for
+      // string names (value descriptors store the String()-coerced
+      // value under that name — reserved names included, where the
+      // item then stays Map-only). Accessor/empty descriptors create
+      // no item (Node-native behavior); symbol names are ignored.
+      if (typeof prop !== 'string') return true;
+      if (!descriptor || !('value' in descriptor)) return true;
+      data.set(prop, toDomString(descriptor.value));
+      return true;
+    },
     ownKeys() {
-      // Native Storage own keys are exactly the item keys (methods and
-      // `length` live on the prototype/interface, not as own keys).
-      return [...data.keys()];
+      // Native Storage own keys are exactly the NON-reserved item keys
+      // (methods and `length` live on the prototype/interface, and a
+      // reserved-named item is not an own named property either).
+      return [...data.keys()].filter((k) => !RESERVED_NAMES.has(k));
     },
     getOwnPropertyDescriptor(target, prop) {
+      if (typeof prop === 'string' && RESERVED_NAMES.has(prop)) return undefined;
       if (typeof prop === 'string' && data.has(prop)) {
         return { value: data.get(prop), writable: true, enumerable: true, configurable: true };
       }

@@ -793,7 +793,7 @@ export const AllWallpapersView: React.FC<{
   // shared registry, so a remounted view converges on the same marks).
   useEffect(() => {
     for (const id of getCancellingDownloadsSnapshot()) {
-      if (downloadsById[id]?.state !== 'downloading') clearDownloadCancelling(id);
+      if ((downloadsById ?? {})[id]?.state !== 'downloading') clearDownloadCancelling(id);
     }
   }, [downloadsById]);
   // Disabling a focused Cancel/Retry button (cancelling/retrying marks) drops
@@ -849,9 +849,9 @@ export const AllWallpapersView: React.FC<{
       if (workshopId !== undefined) {
         let focusedId = focusedDownloadIdRef.current;
         if (focusedId && focusedId !== workshopId) {
-          const downloadsNow = useAppStore.getState().downloadsById;
+          const downloadsNow = useAppStore.getState().downloadsById ?? {};
           const escaped = escapeCssAttributeValue(focusedId);
-          if (!downloadsNow[focusedId] || downloadsNow[focusedId].state === 'completed'
+          if (!downloadsNow[focusedId] || downloadsNow[focusedId]?.state === 'completed'
             || !safeQuerySelector(`.wallpaper-card[data-workshop-id="${escaped}"]`)) {
             focusedDownloadIdRef.current = null;
             focusedId = null;
@@ -859,9 +859,9 @@ export const AllWallpapersView: React.FC<{
         }
         if (focusedId && focusedId !== workshopId
           && downloadInFlightRef.current.has(focusedId)
-          && !downloadAwayByIdRef.current.get(focusedId)) return;
+          && !downloadAwayByIdRef.current.get(focusedId)) { clearMinted(); return; }
         for (const other of downloadInFlightRef.current) {
-          if (other !== workshopId && !downloadAwayByIdRef.current.get(other)) return;
+          if (other !== workshopId && !downloadAwayByIdRef.current.get(other)) { clearMinted(); return; }
         }
       }
       if (document.activeElement === document.body) searchRef.current?.focus();
@@ -1219,8 +1219,17 @@ export const AllWallpapersView: React.FC<{
       // outside the cards) cleared the had-focus record and/or set this
       // download's away entry — focusing search now would steal focus
       // back from wherever the user went.
+      // Clear-minted semantics (recoverDownloadFocus twin): a blocked frame
+      // must not leave this dismiss's had-focus mint set to pair with a
+      // later unrelated settle. Only clears when the mint still belongs to
+      // this flight (no other card has claimed the focused id since).
+      const clearMinted = () => {
+        if (focusedDownloadIdRef.current === null || focusedDownloadIdRef.current === workshopId) {
+          downloadCardHadFocusRef.current = false;
+        }
+      };
       if (!downloadCardHadFocusRef.current) return;
-      if (downloadAwayByIdRef.current.get(workshopId)) return;
+      if (downloadAwayByIdRef.current.get(workshopId)) { clearMinted(); return; }
       // Same focused-id / other-in-flight guard as recoverDownloadFocus:
       // a settle for the dismissed card must not steal focus while the
       // user is mid-flight on another card. A focused id whose card is no
@@ -1228,9 +1237,9 @@ export const AllWallpapersView: React.FC<{
       // and does not block.
       let focusedId = focusedDownloadIdRef.current;
       if (focusedId && focusedId !== workshopId) {
-        const downloadsNow = useAppStore.getState().downloadsById;
+        const downloadsNow = useAppStore.getState().downloadsById ?? {};
         const escaped = escapeCssAttributeValue(focusedId);
-        if (!downloadsNow[focusedId] || downloadsNow[focusedId].state === 'completed'
+        if (!downloadsNow[focusedId] || downloadsNow[focusedId]?.state === 'completed'
           || !safeQuerySelector(`.wallpaper-card[data-workshop-id="${escaped}"]`)) {
           focusedDownloadIdRef.current = null;
           focusedId = null;
@@ -1238,9 +1247,9 @@ export const AllWallpapersView: React.FC<{
       }
       if (focusedId && focusedId !== workshopId
         && downloadInFlightRef.current.has(focusedId)
-        && !downloadAwayByIdRef.current.get(focusedId)) return;
+        && !downloadAwayByIdRef.current.get(focusedId)) { clearMinted(); return; }
       for (const other of downloadInFlightRef.current) {
-        if (other !== workshopId && !downloadAwayByIdRef.current.get(other)) return;
+        if (other !== workshopId && !downloadAwayByIdRef.current.get(other)) { clearMinted(); return; }
       }
       searchRef.current?.focus();
     });

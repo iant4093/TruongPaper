@@ -1207,6 +1207,9 @@ impl<T: PhotoTransport> PhotoApiClient<T> {
             {
                 item.cover_thumbnail_url = String::new();
             }
+            if !item.cover_image_url.is_empty() && !is_allowed_image_url(&item.cover_image_url) {
+                item.cover_image_url = String::new();
+            }
         }
         Ok(page)
     }

@@ -758,6 +758,42 @@ describe('context menu', () => {
     }
   });
 
+  it('round-44 #95: top-layer MOUSE-CLICK gate — a click on a menu item under a newer escape layer neither runs the item nor closes/restores; after the layer pops the same click runs and closes', async () => {
+    // Keyboard paths gate at their call sites (legs above); the CLICK
+    // path gates inside activateMenuItem. Pin the mouse twin: seed the
+    // newer layer, click 'Settings' with the mouse (button 0) — the
+    // item must not run, the menu must stay OPEN, and focus must NOT
+    // be restored to the opener underneath the newer layer.
+    const onOpenSettings = vi.fn();
+    const opener = document.createElement('button');
+    opener.textContent = 'opener';
+    document.body.appendChild(opener);
+    opener.focus();
+    render(<ContextMenu onOpenSettings={onOpenSettings} />);
+    try {
+      await act(async () => { fireEvent.contextMenu(opener); });
+      const menuEl = screen.getByRole('menu');
+      expect(document.activeElement).toBe(menuEl);
+      const newer = pushEscapeLayer();
+      try {
+        await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }), { button: 0 }); });
+        expect(onOpenSettings, 'click under newer layer runs nothing').not.toHaveBeenCalled();
+        expect(screen.getByRole('menu'), 'menu stays open under the newer layer').toBeTruthy();
+        expect(document.activeElement, 'focus not restored under the newer layer').toBe(menuEl);
+      } finally {
+        popEscapeLayer(newer);
+      }
+      // Gate released: the same mouse click now runs the item and
+      // closes the menu (restoring focus to the opener).
+      await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }), { button: 0 }); });
+      expect(onOpenSettings).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      opener.remove();
+    }
+  });
+
   it('Escape at window capture beats a modal competitor and restores focus to the opener; Tab closes the same way', async () => {
     const opener = document.createElement('button');
     opener.textContent = 'opener';

@@ -1059,6 +1059,78 @@ describe('<PropertyInspector />', () => {
     expect(screen.queryByRole('textbox', { name: 'Dep Color Empty' })).toBeNull();
   });
 
+  it('round-44 #95: stored-\'\' legs — a stored empty COLOR judges the displayed white fallback (\'1 1 1\', over the definition black) and a stored empty SLIDER judges clamped Number(\'\') === 0 (over the definition 8 and the min)', () => {
+    // Stored '' (currentVal keeps ''): conditions must judge what the
+    // CONTROLS display — color white '1 1 1', slider clamped-0 — not
+    // '' itself and not the definition defaults.
+    const colorProject = {
+      title: 'Stored Empty Color', type: 'scene', file: 'scene.json',
+      general: {
+        properties: {
+          gate_color: { type: 'color', text: 'Gate Color', order: 0, value: '0 0 0' },
+          dep_white: { type: 'textinput', text: 'Dep Color White', order: 1, condition: "gate_color.value == '1 1 1'" },
+          dep_black: { type: 'textinput', text: 'Dep Color Black', order: 2, condition: "gate_color.value == '0 0 0'" },
+          dep_empty: { type: 'textinput', text: 'Dep Color Empty', order: 3, condition: "gate_color.value == ''" },
+        },
+      },
+    } as unknown as ProjectJsonSchema;
+    const colorView = renderInspector({ gate_color: '' }, colorProject);
+    expect(screen.getByRole('textbox', { name: 'Dep Color White' }), 'stored-empty color judges white').toBeTruthy();
+    expect(screen.queryByRole('textbox', { name: 'Dep Color Black' }), 'not the definition black').toBeNull();
+    expect(screen.queryByRole('textbox', { name: 'Dep Color Empty' }), 'not the raw empty string').toBeNull();
+    colorView.unmount();
+    cleanup();
+
+    const sliderProject = {
+      title: 'Stored Empty Slider', type: 'scene', file: 'scene.json',
+      general: {
+        properties: {
+          gate_slider: { type: 'slider', text: 'Gate Slider', order: 0, min: -10, max: 10, value: 8 },
+          dep_zero: { type: 'textinput', text: 'Dep Slider Zero', order: 1, condition: 'gate_slider.value == 0' },
+          dep_min: { type: 'textinput', text: 'Dep Slider Min', order: 2, condition: 'gate_slider.value == -10' },
+          dep_def: { type: 'textinput', text: 'Dep Slider Def', order: 3, condition: 'gate_slider.value == 8' },
+        },
+      },
+    } as unknown as ProjectJsonSchema;
+    renderInspector({ gate_slider: '' }, sliderProject);
+    expect(screen.getByRole('textbox', { name: 'Dep Slider Zero' }), 'stored-empty slider judges clamped 0').toBeTruthy();
+    expect(screen.queryByRole('textbox', { name: 'Dep Slider Min' }), 'not the min').toBeNull();
+    expect(screen.queryByRole('textbox', { name: 'Dep Slider Def' }), 'not the definition').toBeNull();
+  });
+
+  it('round-44 #95: definition-\'\' SLIDER leg — an explicit "value": \'\' definition judges clamped 0 (NOT the min), while a genuinely absent default still judges the min', () => {
+    const defEmptyProject = {
+      title: 'Definition Empty Slider', type: 'scene', file: 'scene.json',
+      general: {
+        properties: {
+          gate_slider: { type: 'slider', text: 'Gate Slider', order: 0, min: -10, max: 10, value: '' },
+          dep_zero: { type: 'textinput', text: 'Dep Slider Zero', order: 1, condition: 'gate_slider.value == 0' },
+          dep_min: { type: 'textinput', text: 'Dep Slider Min', order: 2, condition: 'gate_slider.value == -10' },
+        },
+      },
+    } as unknown as ProjectJsonSchema;
+    const view = renderInspector({}, defEmptyProject);
+    expect(screen.getByRole('textbox', { name: 'Dep Slider Zero' }), 'definition-empty slider judges clamped 0').toBeTruthy();
+    expect(screen.queryByRole('textbox', { name: 'Dep Slider Min' }), 'not the min substitution').toBeNull();
+    view.unmount();
+    cleanup();
+
+    // Control twin: NO definition value at all → the min substitution.
+    const absentProject = {
+      title: 'Absent Slider', type: 'scene', file: 'scene.json',
+      general: {
+        properties: {
+          gate_slider: { type: 'slider', text: 'Gate Slider', order: 0, min: -10, max: 10 },
+          dep_zero: { type: 'textinput', text: 'Dep Slider Zero', order: 1, condition: 'gate_slider.value == 0' },
+          dep_min: { type: 'textinput', text: 'Dep Slider Min', order: 2, condition: 'gate_slider.value == -10' },
+        },
+      },
+    } as unknown as ProjectJsonSchema;
+    renderInspector({}, absentProject);
+    expect(screen.getByRole('textbox', { name: 'Dep Slider Min' }), 'absent default judges the min').toBeTruthy();
+    expect(screen.queryByRole('textbox', { name: 'Dep Slider Zero' })).toBeNull();
+  });
+
   it('markdown mailto QUERY is rejected (no headers smuggled into a mail client), while a bare single-recipient mailto links', () => {
     // markdownLinkHref mailto arm: `mailto:[^@\s,;?%\/\\#]+@[^@\s,;?%\/\\#]+$`
     // — a query (?subject=…) makes the href null, so the label renders as

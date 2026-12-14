@@ -1221,7 +1221,12 @@ fn sweep_stale_import_staging(local_root: &Path) {
             continue;
         }
         let now = std::time::SystemTime::now();
-        let fresh_after = now - STALE_AFTER;
+        // Saturating subtraction: a clock set before the Unix epoch
+        // plus the stale window must not panic the sweep (SystemTime
+        // arithmetic panics on underflow).
+        let fresh_after = now
+            .checked_sub(STALE_AFTER)
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         let stale = newest_mtime_within(&entry.path(), fresh_after).is_some_and(|modified| {
             now.duration_since(modified)
                 .is_ok_and(|age| age > STALE_AFTER)

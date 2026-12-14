@@ -890,6 +890,11 @@ fn is_jpeg(bytes: &[u8]) -> bool {
     let mut pos = 2usize; // past SOI
     let mut saw_sos = false;
     let mut saw_sof = false;
+    // Our encoder always emits quantization (DQT) and Huffman (DHT)
+    // tables before the scan: entropy data without either table is
+    // not a preview we wrote (see the SOS gate below).
+    let mut saw_dqt = false;
+    let mut saw_dht = false;
     // SOF component ids/count, for the SOS component-relation checks.
     let mut sof_components: Vec<u8> = Vec::new();
     while pos + 1 < bytes.len() {
@@ -908,14 +913,26 @@ fn is_jpeg(bytes: &[u8]) -> bool {
         let at = marker_at + 1; // first byte after the marker code
         match marker {
             0xD9 => return saw_sos && at == bytes.len(), // EOI
-            // Standalone markers carry no length: RSTn, TEM.
-            0x01 | 0xD0..=0xD7 => pos = at,
+            // Rejected segment markers: `0x00` is the stuffed-byte
+            // escape (entropy data only, never a header marker), and
+            // a second SOI (`0xD8`) mid-stream is a concatenated-file
+            // splice, not an encoder segment. Neither may be walked
+            // as a length-prefixed segment.
+            0x00 | 0xD8 => return false,
+            // Standalone RSTn/TEM markers are entropy-data-only: the
+            // outer walk runs strictly before SOS (the SOS arm scans
+            // the entropy stream itself, restarts included), so any
+            // standalone marker seen here is before the scan and not
+            // a shape our encoder emits.
+            0x01 | 0xD0..=0xD7 => return false,
             0xDA => {
                 // SOS: a length-prefixed header, then entropy-coded data
                 // running to the final EOI (already checked above). A
                 // frame header (SOF0/SOF2) must have preceded it — entropy
-                // data with no frame is not a decodable JPEG.
-                if !saw_sof || at + 1 >= bytes.len() {
+                // data with no frame is not a decodable JPEG — and so
+                // must both tables our encoder emits before the scan
+                // (DQT + DHT).
+                if !saw_sof || !saw_dqt || !saw_dht || at + 1 >= bytes.len() {
                     return false;
                 }
                 let len = u16::from_be_bytes([bytes[at], bytes[at + 1]]) as usize;
@@ -967,7 +984,17 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                 if len < 2 || at + len > bytes.len() {
                     return false;
                 }
+                if marker == 0xDB {
+                    saw_dqt = true;
+                } else if marker == 0xC4 {
+                    saw_dht = true;
+                }
                 if matches!(marker, 0xC0 | 0xC2) {
+                    // Exactly one frame header: a second SOF is a
+                    // spliced/concatenated stream, not our encode.
+                    if saw_sof {
+                        return false;
+                    }
                     // SOF fields must actually be present: the segment
                     // length covers the 2 length bytes plus precision (1)
                     // + height (2) + width (2) + component count (1), and
@@ -1513,6 +1540,60 @@ mod tests {
             .encode_image(&img)
             .unwrap();
         assert!(is_jpeg(&bytes));
+    }
+
+    #[test]
+    fn jpeg_check_requires_tables_and_rejects_spliced_or_early_markers() {
+        // A real encoder output to mutate: locate its pre-SOS segments
+        // (all length-prefixed) by walking marker/length pairs.
+        let img = image::RgbImage::from_pixel(8, 8, image::Rgb([200, 30, 30]));
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 82)
+            .encode_image(&img)
+            .unwrap();
+        assert!(is_jpeg(&bytes));
+        let segment_range = |data: &[u8], wanted: u8| -> Option<(usize, usize)> {
+            let mut pos = 2usize;
+            while pos + 3 < data.len() {
+                if data[pos] != 0xFF {
+                    return None;
+                }
+                let marker = data[pos + 1];
+                if marker == 0xDA {
+                    return None;
+                }
+                let len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+                if marker == wanted {
+                    return Some((pos, pos + 2 + len));
+                }
+                pos += 2 + len;
+            }
+            None
+        };
+        // Dropping either table kind breaks the SOS gate (the encoder
+        // may emit several segments of a kind — remove them all).
+        for table_marker in [0xDBu8, 0xC4] {
+            let mut mutated = bytes.clone();
+            while let Some((start, end)) = segment_range(&mutated, table_marker) {
+                mutated.drain(start..end);
+            }
+            assert!(
+                !is_jpeg(&mutated),
+                "missing table marker {table_marker:#x} must reject"
+            );
+        }
+        // A second SOF segment spliced after the first rejects.
+        let (start, end) = segment_range(&bytes, 0xC0).unwrap();
+        let mut mutated = bytes.clone();
+        let sof: Vec<u8> = bytes[start..end].to_vec();
+        mutated.splice(end..end, sof);
+        assert!(!is_jpeg(&mutated), "second SOF must reject");
+        // Standalone RST / stuffed-00 / SOI markers before SOS reject.
+        for marker in [0xD0u8, 0x01, 0x00, 0xD8] {
+            let mut mutated = bytes.clone();
+            mutated.splice(2..2, [0xFF, marker]);
+            assert!(!is_jpeg(&mutated), "early marker {marker:#x} must reject");
+        }
     }
 
     #[test]

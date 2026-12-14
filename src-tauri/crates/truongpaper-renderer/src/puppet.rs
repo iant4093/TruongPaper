@@ -2201,8 +2201,17 @@ fn find_next_header_inner_skip_memo(
     };
     if early_exact_exit {
         if let Some(p) = stream_best_exact {
-            if let Some(Some(q)) = nonanchored_header_before(bytes, from, p, memo) {
-                return (Some(q), false, certified_no_anchor, false);
+            match nonanchored_header_before(bytes, from, p, memo) {
+                Some(Some(q)) => {
+                    return (Some(q), false, certified_no_anchor, false);
+                }
+                // Unknown (over-budget): absence of an earlier
+                // non-anchored header was NOT established, so the
+                // winner must not be certified — return no successor
+                // (the caller fails Truncated) instead of treating
+                // unknown as absence.
+                None => return (None, false, 0, false),
+                Some(None) => {}
             }
             if !generation_capped {
                 memo.certified_successors = certified_successor_entries(
@@ -2261,8 +2270,14 @@ fn find_next_header_inner_skip_memo(
         }
     }
     if let Some(p) = best_exact {
-        if let Some(Some(q)) = nonanchored_header_before(bytes, from, p, memo) {
-            return (Some(q), false, certified_no_anchor, false);
+        match nonanchored_header_before(bytes, from, p, memo) {
+            Some(Some(q)) => {
+                return (Some(q), false, certified_no_anchor, false);
+            }
+            // Unknown (over-budget): not certified — see the
+            // early-exact site above.
+            None => return (None, false, 0, false),
+            Some(None) => {}
         }
         if !generation_capped {
             memo.certified_successors = certified_successor_entries(
@@ -2293,8 +2308,14 @@ fn find_next_header_inner_skip_memo(
     let low_anchored_best = match best {
         Some((bs, p)) if bs < 60 => Some((bs, p)),
         Some((_, p)) => {
-            if let Some(Some(q)) = nonanchored_header_before(bytes, from, p, memo) {
-                return (Some(q), false, certified_no_anchor, false);
+            match nonanchored_header_before(bytes, from, p, memo) {
+                Some(Some(q)) => {
+                    return (Some(q), false, certified_no_anchor, false);
+                }
+                // Unknown (over-budget): not certified — see the
+                // early-exact site above.
+                None => return (None, false, 0, false),
+                Some(None) => {}
             }
             // Anchored-best winner: subset-stable for later starts inside
             // `[from, p]` (same scores, no non-anchored header before p),
@@ -2385,10 +2406,12 @@ fn find_next_header_inner_skip_memo(
                 (Some(fb_p), false, certified_no_anchor, false)
             }
             _ => {
-                if let Some(Some(q)) = nonanchored_header_before(bytes, from, anchored_p, memo) {
-                    (Some(q), false, certified_no_anchor, false)
-                } else {
-                    (Some(anchored_p), false, certified_no_anchor, true)
+                match nonanchored_header_before(bytes, from, anchored_p, memo) {
+                    Some(Some(q)) => (Some(q), false, certified_no_anchor, false),
+                    // Unknown (over-budget): not certified — no
+                    // successor, so the caller fails Truncated.
+                    None => (None, false, 0, false),
+                    Some(None) => (Some(anchored_p), false, certified_no_anchor, true),
                 }
             }
         },

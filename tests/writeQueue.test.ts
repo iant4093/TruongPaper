@@ -2,7 +2,12 @@
 // (round-42 #96). Node env: flush() drives writes synchronously past the
 // debounce timer, gated promises control settle order deterministically.
 import { describe, expect, it, vi } from 'vitest';
-import { WriteQueue } from '../src/lib/writeQueue';
+import {
+  WriteQueue,
+  adjustmentWriteKey,
+  monitorVolumeWriteKey,
+  propertyWriteKey,
+} from '../src/lib/writeQueue';
 
 describe('round-42 #96 WriteQueue', () => {
   it('drain-failure: a latest-write failure settling during drain rejects drain with that error (and the schedule promise rejects too)', async () => {
@@ -189,6 +194,72 @@ describe('round-43 #96 WriteQueue second-prefix isolation', () => {
     await expect(adjDrainOutcome).resolves.toBe(adjBoom);
     await expect(propDone).resolves.toBeUndefined();
     await expect(propDrain).resolves.toBeUndefined();
+  });
+});
+
+describe('round-44 #96 WriteQueue sibling-prefix boundary + key constructors', () => {
+  it('key constructors are separator-terminated: adj:…123: cannot prefix-match …1234:, monitor-volume DISPLAY-1 cannot prefix-match DISPLAY-12', () => {
+    expect(propertyWriteKey('workshop:1', 'rain_speed')).toBe('prop:workshop:1:rain_speed');
+    expect(adjustmentWriteKey('workshop:123')).toBe('adj:workshop:123:');
+    expect(adjustmentWriteKey('workshop:1234').startsWith(adjustmentWriteKey('workshop:123'))).toBe(false);
+    expect(monitorVolumeWriteKey('DISPLAY-1')).toBe('monitor-volume:DISPLAY-1:');
+    expect(monitorVolumeWriteKey('DISPLAY-12').startsWith(monitorVolumeWriteKey('DISPLAY-1'))).toBe(false);
+    // And the exact key still prefix-matches itself + its own prop keys.
+    expect(adjustmentWriteKey('workshop:123').startsWith(adjustmentWriteKey('workshop:123'))).toBe(true);
+    expect(monitorVolumeWriteKey('DISPLAY-1').startsWith(monitorVolumeWriteKey('DISPLAY-1'))).toBe(true);
+  });
+
+  it('sibling boundary behavioral: flush/drain/hasPending/pendingKeys/failure are scoped to adj:workshop:123: — the …1234: sibling neither starts, blocks, nor leaks its failure', async () => {
+    const q = new WriteQueue(60_000);
+    const siblingBoom = new Error('sibling 1234 exploded44');
+    let rejectSibling!: (e: unknown) => void;
+    const siblingGate = new Promise<unknown>((_resolve, reject) => { rejectSibling = reject; });
+    const siblingWrite = vi.fn(() => siblingGate);
+    const ownWrite = vi.fn(async () => 'fine');
+    const siblingDone = q.schedule(adjustmentWriteKey('workshop:1234'), siblingWrite);
+    const siblingOutcome = siblingDone.then(() => 'resolved', (e: unknown) => e);
+    const ownDone = q.schedule(adjustmentWriteKey('workshop:123'), ownWrite);
+    // flush(scoped prefix) starts ONLY the 123 write.
+    q.flush(adjustmentWriteKey('workshop:123'));
+    expect(ownWrite).toHaveBeenCalledTimes(1);
+    expect(siblingWrite).not.toHaveBeenCalled();
+    expect(q.pendingKeys(adjustmentWriteKey('workshop:123'))).toEqual(['adj:workshop:123:']);
+    expect(q.hasPending(adjustmentWriteKey('workshop:1234'))).toBe(true);
+    await expect(ownDone).resolves.toBeUndefined();
+    // drain(scoped) resolves while the sibling still debounces.
+    await expect(q.drain(adjustmentWriteKey('workshop:123'))).resolves.toBeUndefined();
+    expect(q.hasPending(adjustmentWriteKey('workshop:123'))).toBe(false);
+    // Fail the sibling: its failure must not leak into the 123 prefix.
+    q.flush(adjustmentWriteKey('workshop:1234'));
+    expect(siblingWrite).toHaveBeenCalledTimes(1);
+    rejectSibling(siblingBoom);
+    await expect(siblingOutcome).resolves.toBe(siblingBoom);
+    await expect(q.drain(adjustmentWriteKey('workshop:123'))).resolves.toBeUndefined();
+    expect(q.firstFailureSince(adjustmentWriteKey('workshop:123'), 0)).toBeUndefined();
+    expect(q.firstFailureSince(adjustmentWriteKey('workshop:1234'), 0)?.error).toBe(siblingBoom);
+    expect(q.keysScheduledSince(adjustmentWriteKey('workshop:123'), 0)).toEqual(['adj:workshop:123:']);
+  });
+
+  it('monitor-volume sibling boundary: DISPLAY-1 drains/resolves while DISPLAY-12 is still pending', async () => {
+    const q = new WriteQueue(60_000);
+    let release12!: () => void;
+    const gate12 = new Promise<void>((resolve) => { release12 = resolve; });
+    const write12 = vi.fn(async () => { await gate12; });
+    const write1 = vi.fn(async () => 'fine');
+    const done12 = q.schedule(monitorVolumeWriteKey('DISPLAY-12'), write12);
+    const done1 = q.schedule(monitorVolumeWriteKey('DISPLAY-1'), write1);
+    q.flush(monitorVolumeWriteKey('DISPLAY-1'));
+    expect(write1).toHaveBeenCalledTimes(1);
+    expect(write12).not.toHaveBeenCalled();
+    await expect(done1).resolves.toBeUndefined();
+    await expect(q.drain(monitorVolumeWriteKey('DISPLAY-1'))).resolves.toBeUndefined();
+    expect(q.hasPending(monitorVolumeWriteKey('DISPLAY-1'))).toBe(false);
+    expect(q.hasPending(monitorVolumeWriteKey('DISPLAY-12'))).toBe(true);
+    expect(q.pendingKeys(monitorVolumeWriteKey('DISPLAY-1'))).toEqual([]);
+    // Cleanup: flush the sibling and let it land.
+    q.flush(monitorVolumeWriteKey('DISPLAY-12'));
+    release12();
+    await done12;
   });
 });
 

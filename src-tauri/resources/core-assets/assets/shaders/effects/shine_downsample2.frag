@@ -19,7 +19,10 @@ void main() {
 	float weight = color.a * mask * smoothstep(g_Threshold, g_Threshold + 0.04, luma);
 #if NOISE == 1
 	float n = sqrt(texSample2D(g_Texture2, v_NoiseTexCoord.xy).r * texSample2D(g_Texture2, v_NoiseTexCoord.zw).r);
-	float gate = smoothstep(0.5 - g_NoiseSmoothness, 0.5 + g_NoiseSmoothness, n);
+	// Clamp to the declared range so the smoothstep edges stay ordered (edge0 < edge1):
+	// an out-of-range smoothness (negative or > 0.5) reversed the edges.
+	float smoothness = clamp(g_NoiseSmoothness, 0.01, 0.5);
+	float gate = smoothstep(0.5 - smoothness, 0.5 + smoothness, n);
 	weight *= mix(1.0, gate, g_NoiseAmount);
 #endif
 	gl_FragColor = vec4(color.rgb * weight, weight);

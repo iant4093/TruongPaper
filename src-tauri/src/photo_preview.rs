@@ -187,7 +187,7 @@ fn sweep_parent_still_pinned(path: &Path, pinned: &Path) -> bool {
 /// no path spelling is resolved for the delete itself, so even a swap
 /// landing after the canonical-parent recheck cannot redirect it.
 #[cfg(unix)]
-fn unlink_temp_via_dir(dir: &std::fs::File, name: &std::ffi::OsStr) -> bool {
+fn unlink_temp_via_dir(dir: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::AsRawFd;
     extern "C" {
@@ -197,12 +197,22 @@ fn unlink_temp_via_dir(dir: &std::fs::File, name: &std::ffi::OsStr) -> bool {
             flags: std::ffi::c_int,
         ) -> std::ffi::c_int;
     }
-    let Ok(name) = std::ffi::CString::new(name.as_bytes()) else {
-        return false;
-    };
+    let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "preview temp name contains NUL",
+        )
+    })?;
     // SAFETY: plain unlinkat on a NUL-terminated single component
-    // relative to the live held dir fd.
-    unsafe { unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) == 0 }
+    // relative to the live held dir fd. `ENOENT` surfaces as the
+    // `NotFound` error so the caller can read already-gone as success
+    // (the temp was concurrently swept) instead of a deletion failure.
+    let rc = unsafe { unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// Sweeps stale preview temp files (`.part{pid}-{counter}`) from `dir`
@@ -270,18 +280,30 @@ fn sweep_stale_preview_temps(dir: &Path) {
         let path = pinned.join(&name_os);
         // Per-deletion recheck immediately before removal (see
         // `sweep_parent_still_pinned`): a swap since the listing skips
-        // this temp instead of sweeping the swap target.
+        // this temp instead of sweeping the swap target. A safety skip
+        // counts as a deletion failure so the dir stays unswept for a
+        // later retry instead of latching swept with the temp left
+        // behind (a fresh-mtime skip below is *not* a failure: the
+        // temp is legitimately not stale yet).
         if !sweep_parent_still_pinned(&path, &pinned) {
+            deletion_failures += 1;
             continue;
         }
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            deletion_failures += 1;
             continue;
         };
         if meta.file_type().is_symlink() || !meta.is_file() {
+            deletion_failures += 1;
             continue;
         }
-        if !meta.modified().is_ok_and(|mtime| mtime < session_start) {
-            continue;
+        match meta.modified() {
+            Ok(mtime) if mtime >= session_start => continue,
+            Ok(_) => {}
+            Err(_) => {
+                deletion_failures += 1;
+                continue;
+            }
         }
         // Confinement re-verified immediately before deleting, with a
         // FRESH canonicalization of the pinned dir (not the loop-stable
@@ -303,8 +325,13 @@ fn sweep_stale_preview_temps(dir: &Path) {
             // a by-path `remove_file`, which a path swap could redirect
             // outside the pinned directory.
             match &pinned_dir_handle {
-                Some(dir_handle) if unlink_temp_via_dir(dir_handle, &name_os) => {}
-                _ => deletion_failures += 1,
+                // `ENOENT` (already gone, concurrently swept) is success.
+                Some(dir_handle) => match unlink_temp_via_dir(dir_handle, &name_os) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => deletion_failures += 1,
+                },
+                None => deletion_failures += 1,
             }
         }
         #[cfg(not(unix))]

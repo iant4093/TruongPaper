@@ -944,6 +944,31 @@ describe('WindowsCaptionButtons', () => {
     }
   });
 
+  it('round-44 #96: isWindowsPlatform throwing-getter predicate — the predicate itself PROPAGATES the throw (unguarded read; App\'s module-eval wrapper and the per-view boundaries are the guards), and recovers when healed', () => {
+    const originalPlatform = navigator.platform;
+    try {
+      Object.defineProperty(navigator, 'platform', {
+        configurable: true,
+        get() { throw new Error('platform getter exploded44'); },
+      });
+      expect(() => isWindowsPlatform()).toThrow('platform getter exploded44');
+      // Healed value getter (per-read): predicate follows the value.
+      Object.defineProperty(navigator, 'platform', {
+        configurable: true,
+        get: () => 'Win32',
+      });
+      expect(isWindowsPlatform()).toBe(true);
+      Object.defineProperty(navigator, 'platform', {
+        configurable: true,
+        get: () => 'MacIntel',
+      });
+      expect(isWindowsPlatform()).toBe(false);
+    } finally {
+      Object.defineProperty(navigator, 'platform', { value: originalPlatform, configurable: true });
+    }
+    expect(navigator.platform).toBe(originalPlatform);
+  });
+
   // ---- Round-24 #96 legs ----
   it('mount-throw has NO resize handler (subscription never landed), and a toggle CLICK recovers the label once the getter is healthy (both variants)', async () => {
     // Mount with the getter throwing: sync() fails closed AND the

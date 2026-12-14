@@ -20,6 +20,26 @@ const safeErrorText = (error: unknown): string => {
   } catch { return 'Unknown error'; }
 };
 
+/** Whether a QR matrix is actually renderable: a non-empty list of array
+ *  rows with at least one column and at least one dark (truthy) cell.
+ *  An empty/all-light/corrupt matrix must show the retry (Show/New QR)
+ *  state, not a blank canvas announced as "QR code ready". */
+const usableQrMatrix = (matrix: unknown): matrix is boolean[][] => {
+  try {
+    if (!Array.isArray(matrix) || matrix.length === 0) return false;
+    let cols = 0;
+    let hasDark = false;
+    for (const row of matrix) {
+      if (!Array.isArray(row) || row.length === 0) return false;
+      cols = Math.max(cols, row.length);
+      for (const cell of row) {
+        try { if (cell) hasDark = true; } catch { return false; }
+      }
+    }
+    return cols > 0 && hasDark;
+  } catch { return false; }
+};
+
 export const SteamAuthModal: React.FC = () => {
   const authModalOpen = useAppStore((s) => s.authModalOpen);
   const qrMatrix = useAppStore((s) => s.qrMatrix);
@@ -132,7 +152,7 @@ export const SteamAuthModal: React.FC = () => {
       }, 0);
     });
   };
-  const tabsDisabled = steamSigningIn || startingAttempt;
+  const tabsDisabled = steamSigningIn || startingAttempt || verifying;
   const qrCanvasRef = useRef<HTMLCanvasElement | null>(null);
   // 2FA submit attempts: a settling attempt may only clear verifying/refocus
   // when it is still the latest attempt (a newer submit supersedes it).
@@ -163,6 +183,10 @@ export const SteamAuthModal: React.FC = () => {
     // Bump the sign-in attempt token: a settle/timeout from the abandoned
     // attempt must not clear the starting flag or refocus a reopened modal.
     startAttemptRef.current += 1;
+    // Bump the 2FA attempt token too: an abandoned verify's settle/timeout
+    // must not clear `verifying` or refocus a reopened modal (the timeout
+    // rechecks this token at fire time).
+    twoFaAttemptRef.current += 1;
     headingLandedRef.current = false;
     setStartingAttempt(false);
     setVerifying(false);
@@ -174,7 +198,13 @@ export const SteamAuthModal: React.FC = () => {
 
   // Nothing typed here outlives the window: the component stays mounted after it closes.
   useEffect(() => {
-    if (!authModalOpen) { setUsername(''); setPassword(''); setTwoFaCode(''); setVerifying(false); setQrGenerated(false); }
+    if (!authModalOpen) {
+      // Any close path (not only close() above) abandons an in-flight 2FA
+      // attempt: bump its token so a late settle/timeout cannot touch a
+      // reopened modal.
+      twoFaAttemptRef.current += 1;
+      setUsername(''); setPassword(''); setTwoFaCode(''); setVerifying(false); setQrGenerated(false);
+    }
   }, [authModalOpen]);
   // QR ready: announce via the live region (below) and keep focus on the
   // heading — the canvas swap unmounts the focused QR button, and the
@@ -284,12 +314,16 @@ export const SteamAuthModal: React.FC = () => {
 
   useEffect(() => {
     const canvas = qrCanvasRef.current;
-    if (!canvas || !qrMatrix || qrMatrix.length === 0) return;
+    if (!canvas || !usableQrMatrix(qrMatrix)) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    // Safe reads: rows are array-guarded (a corrupt row is skipped, never
+    // indexed blindly) and each cell read is guarded (a throwing getter
+    // reads as a light cell instead of aborting the draw mid-QR).
     const rows = qrMatrix.length;
-    const cols = qrMatrix[0].length;
+    const cols = qrMatrix.reduce((max, row) => (Array.isArray(row) ? Math.max(max, row.length) : max), 0);
+    if (cols <= 0) return;
     const quietZone = 4;
     const modulePx = 5;
     canvas.width = (cols + quietZone * 2) * modulePx;
@@ -300,8 +334,12 @@ export const SteamAuthModal: React.FC = () => {
 
     ctx.fillStyle = '#090b12';
     for (let r = 0; r < rows; r++) {
+      const row: unknown = qrMatrix[r];
+      if (!Array.isArray(row)) continue;
       for (let c = 0; c < cols; c++) {
-        if (qrMatrix[r][c]) {
+        let cell: unknown;
+        try { cell = row[c]; } catch { cell = undefined; }
+        if (cell) {
           ctx.fillRect(
             (c + quietZone) * modulePx,
             (r + quietZone) * modulePx,
@@ -362,7 +400,7 @@ export const SteamAuthModal: React.FC = () => {
             <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 14 }}>
               Sign in with the Steam mobile app. Steam remembers you on this computer, so you only need to sign in once.
             </p>
-            {qrMatrix ? (
+            {usableQrMatrix(qrMatrix) ? (
               <>
                 <div role="status" aria-live="polite" style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)', clipPath: 'inset(50%)', whiteSpace: 'nowrap' }}>
                   QR code ready

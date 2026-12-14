@@ -14,8 +14,8 @@ use crate::host::WallpaperHost;
 use crate::models::{PlaybackPauseChanged, WallpaperSource, EVENT_PLAYBACK_PAUSE_CHANGED};
 use crate::state::AppState;
 use parking_lot::Mutex;
-use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
+use rusqlite::{Connection, OptionalExtension};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
 use tauri::{AppHandle, Emitter, Listener, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
@@ -43,15 +43,39 @@ pub struct PauseState {
     pub monitors: BTreeMap<String, bool>,
 }
 
+/// Reads a JSON setting distinguishing *absent* from *undecodable*:
+/// `truongpaper_core::get_setting` collapses both to `None` (its decode
+/// uses `.ok()`), so migration paths built on it mistook a corrupt stored
+/// value for an empty setting — nothing to move — and could persist the
+/// migrated flag over legacy data it never read. This raw read returns
+/// `Ok(None)` only when no row exists; a present-but-corrupt (or
+/// wrong-type) value is an `Err`, so fail-closed callers (the monitor-id
+/// migration) retry next launch instead of enshrining the loss. The
+/// `settings` table is read directly (read-only here) because the core
+/// helper offers no strict variant.
+fn get_setting_strict<T: DeserializeOwned>(conn: &Connection, key: &str) -> CoreResult<Option<T>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            rusqlite::params![key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match raw {
+        None => Ok(None),
+        Some(value) => Ok(Some(serde_json::from_str(&value)?)),
+    }
+}
+
 pub fn load_pause(conn: &Connection) -> PauseState {
     load_pause_result(conn).unwrap_or_default()
 }
 
 /// [`load_pause`] with the read error propagated: the monitor-id migration
-/// paths must not mistake a failed read for an empty (nothing-to-move)
-/// setting (see [`monitor_id_migration_pending`]).
+/// paths must not mistake a failed *or undecodable* read for an empty
+/// (nothing-to-move) setting (see [`monitor_id_migration_pending`]).
 fn load_pause_result(conn: &Connection) -> CoreResult<PauseState> {
-    Ok(get_setting::<PauseState>(conn, SETTING_USER_PAUSE)?.unwrap_or_default())
+    Ok(get_setting_strict::<PauseState>(conn, SETTING_USER_PAUSE)?.unwrap_or_default())
 }
 
 /// Records a user pause change (`monitor_id = None` = all displays).
@@ -79,7 +103,10 @@ pub fn load_monitor_volumes(conn: &Connection) -> BTreeMap<String, f32> {
 /// [`load_monitor_volumes`] with the read error propagated (see
 /// [`load_pause_result`]).
 fn load_monitor_volumes_result(conn: &Connection) -> CoreResult<BTreeMap<String, f32>> {
-    Ok(get_setting::<BTreeMap<String, f32>>(conn, SETTING_MONITOR_VOLUMES)?.unwrap_or_default())
+    Ok(
+        get_setting_strict::<BTreeMap<String, f32>>(conn, SETTING_MONITOR_VOLUMES)?
+            .unwrap_or_default(),
+    )
 }
 
 pub fn persist_monitor_volume(
@@ -118,7 +145,7 @@ pub fn migrate_monitor_ids(conn: &Connection, renames: &[(String, String)]) -> C
     // of an empty default that silently skips the move and reports success.
     let mut pause = load_pause_result(conn)?;
     let mut volumes = load_monitor_volumes_result(conn)?;
-    let mut selected = get_setting::<String>(conn, SETTING_SELECTED_MONITOR_ID)?;
+    let mut selected = get_setting_strict::<String>(conn, SETTING_SELECTED_MONITOR_ID)?;
     let (mut pause_changed, mut volumes_changed, mut selected_changed) = (false, false, false);
     for (old, new) in renames.iter().filter(|(old, new)| old != new) {
         for table in ["monitor_assignments", "playlist_positions"] {
@@ -180,7 +207,7 @@ fn monitor_id_migration_pending_result(
 ) -> CoreResult<bool> {
     let pause = load_pause_result(conn)?;
     let volumes = load_monitor_volumes_result(conn)?;
-    let selected = get_setting::<String>(conn, SETTING_SELECTED_MONITOR_ID)?;
+    let selected = get_setting_strict::<String>(conn, SETTING_SELECTED_MONITOR_ID)?;
     for (old, new) in renames.iter().filter(|(old, new)| old != new) {
         if selected.as_deref() == Some(old.as_str())
             || pause.monitors.contains_key(old)
@@ -1909,6 +1936,48 @@ mod tests {
         let conn = test_db();
         conn.execute("DROP TABLE monitor_assignments", []).unwrap();
         assert!(monitor_id_migration_pending(&conn, &renames));
+    }
+
+    #[test]
+    fn migration_is_fail_closed_on_undecodable_settings() {
+        let renames = vec![(r"\\.\DISPLAY5".to_string(), "DISPLAY#STABLE".to_string())];
+        // A present-but-corrupt setting is not an absent one: every loader
+        // the migration reads (pause :53, volumes :81, selection :121/:183)
+        // must error so pending stays true and the move retries next
+        // launch, instead of the core `get_setting` decode collapsing the
+        // corruption to `None`/empty and reporting a successful no-op.
+        for key in [
+            SETTING_USER_PAUSE,
+            SETTING_MONITOR_VOLUMES,
+            SETTING_SELECTED_MONITOR_ID,
+        ] {
+            let conn = test_db();
+            conn.execute(
+                "INSERT INTO settings (key, value_json) VALUES (?1, '{corrupt')",
+                rusqlite::params![key],
+            )
+            .unwrap();
+            assert!(
+                monitor_id_migration_pending(&conn, &renames),
+                "{key} corrupt must read as pending (fail-closed)"
+            );
+            assert!(
+                migrate_monitor_ids(&conn, &renames).is_err(),
+                "{key} corrupt must make the move error, not silently no-op"
+            );
+        }
+        // Wrong-type JSON (decodable JSON, undecodable as the setting) is
+        // also an error, while a genuinely absent setting is not: fresh DB
+        // above already proves absent reads as not-pending in
+        // `migration_pending_reflects_only_rows_still_to_move`.
+        let conn = test_db();
+        conn.execute(
+            "INSERT INTO settings (key, value_json) VALUES (?1, '123')",
+            rusqlite::params![SETTING_USER_PAUSE],
+        )
+        .unwrap();
+        assert!(monitor_id_migration_pending(&conn, &renames));
+        assert!(migrate_monitor_ids(&conn, &renames).is_err());
     }
 
     #[test]

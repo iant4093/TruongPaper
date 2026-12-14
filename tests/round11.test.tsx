@@ -1178,6 +1178,196 @@ describe('PresetBar', () => {
       await act(async () => { setPlaylistsBusy({ savingDraft: false, importingPlaylists: false, deletingPlaylist: false }); });
     }
   });
+
+  it('round-44 #94: busy-by-others CHOICE-TIME guard — savingDraft ALONE (seeded same-tick before the pick) refuses synchronously: selection unchanged, no claim, no apply; clearing it, the next pick selects SYNCHRONOUSLY at choice time', async () => {
+    useAppStore.setState({
+      presetsByWallpaper: { 'workshop:1': [
+        { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} } as never,
+      ] },
+    });
+    const appliedIds: string[] = [];
+    let releaseApply!: () => void;
+    const applyGate = new Promise<void>((resolve) => { releaseApply = resolve; });
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'wallpaper_apply_preset') {
+        appliedIds.push((args as { presetId: string }).presetId);
+        await applyGate;
+      }
+      return null;
+    });
+    render(<PresetBar wallpaperId="workshop:1" />);
+    const combo = () => screen.getByRole('combobox', { name: 'Preset' });
+    try {
+      expect(getPlaylistsBusyState()).toEqual({ savingDraft: false, importingPlaylists: false, deletingPlaylist: false });
+      fireEvent.click(combo());
+      const nightOption = await screen.findByRole('option', { name: /Night/ });
+      // Distinguishing seed: ONLY savingDraft (no import/delete hold,
+      // no other bar's claim). The choice-time guard keys off
+      // isAnyPlaylistsBusy() here — a mutant checking only the
+      // import/delete flags at choice time would select + apply.
+      await act(async () => {
+        setPlaylistsBusy({ savingDraft: true });
+        fireEvent.click(nightOption);
+      });
+      // SYNCHRONOUS selection assert: the refusal happens before
+      // setSelected — the trigger still shows the placeholder, the
+      // apply never fired, and no claim was registered (busy state is
+      // exactly the external seed).
+      expect(combo().textContent).toContain('Choose a preset');
+      expect(combo().textContent).not.toContain('Preset: Night');
+      expect(appliedIds).toEqual([]);
+      expect(getPlaylistsBusyState()).toEqual({ savingDraft: true, importingPlaylists: false, deletingPlaylist: false });
+      // Clear the external hold and pick again: the selection lands
+      // SYNCHRONOUSLY at choice time (visible while the apply is
+      // still gated in flight), and our own claim holds savingDraft.
+      await act(async () => { setPlaylistsBusy({ savingDraft: false }); });
+      fireEvent.click(combo());
+      const nightOption2 = await screen.findByRole('option', { name: /Night/ });
+      await act(async () => { fireEvent.click(nightOption2); });
+      expect(combo().textContent, 'selection set synchronously at choice').toContain('Preset: Night');
+      await waitFor(() => expect(appliedIds).toEqual(['p1']));
+      expect(getPlaylistsBusyState().savingDraft).toBe(true); // own claim held
+      await act(async () => { releaseApply(); });
+      await act(async () => {});
+      expect(getPlaylistsBusyState()).toEqual({ savingDraft: false, importingPlaylists: false, deletingPlaylist: false });
+    } finally {
+      releaseApply();
+      await act(async () => { setPlaylistsBusy({ savingDraft: false, importingPlaylists: false, deletingPlaylist: false }); });
+    }
+  });
+
+  it('round-44 #94: PresetBar LIVE-LIST guard — the picked preset is DELETED from the live list during its gated apply: success must NOT record it as the rollback target (a later failure rolls back to placeholder, not the deleted id)', async () => {
+    useAppStore.setState({
+      presetsByWallpaper: { 'workshop:1': [
+        { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} } as never,
+        { presetId: 'p2', wallpaperId: 'workshop:1', name: 'Day', properties: {}, adjustments: {} } as never,
+      ] },
+    });
+    const appliedIds: string[] = [];
+    let releaseDay!: () => void;
+    const dayGate = new Promise<void>((resolve) => { releaseDay = resolve; });
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'wallpaper_apply_preset') {
+        const presetId = (args as { presetId: string }).presetId;
+        appliedIds.push(presetId);
+        if (presetId === 'p2') await dayGate;
+        if (presetId === 'p1') throw new Error('night gone live-list44');
+      }
+      return null;
+    });
+    render(<PresetBar wallpaperId="workshop:1" />);
+    const combo = () => screen.getByRole('combobox', { name: 'Preset' });
+    try {
+      fireEvent.click(combo());
+      await act(async () => { fireEvent.click(await screen.findByRole('option', { name: /Day/ })); });
+      await waitFor(() => expect(appliedIds).toEqual(['p2']));
+      // Delete Day from the LIVE list while its apply is in flight.
+      await act(async () => {
+        useAppStore.setState({
+          presetsByWallpaper: { 'workshop:1': [
+            { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} } as never,
+          ] },
+        });
+      });
+      await act(async () => { releaseDay(); });
+      await act(async () => {});
+      // Success landed, but the live-list guard must NOT have recorded
+      // p2 as appliedIdRef. Observable via the next failure: picking
+      // Night (fails) rolls back to '' (placeholder). A broken guard
+      // would roll back to the deleted p2 — a phantom Dropdown value
+      // showing blank instead of the placeholder.
+      fireEvent.click(combo());
+      await act(async () => { fireEvent.click(await screen.findByRole('option', { name: /Night/ })); });
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'error' && t.message.includes('night gone live-list44'))).toBe(true));
+      await waitFor(() => expect(combo().textContent).toContain('Choose a preset'));
+      expect(combo().textContent).not.toContain('Preset: Day');
+      expect(appliedIds).toEqual(['p2', 'p1']);
+    } finally {
+      releaseDay();
+    }
+  });
+
+  it('round-44 #94: queued-pick SUCCESS-CLEARING focus leg — a queued pick that SUCCEEDS clears its queued origin at settle, so a later unrelated same-preset rollback (focus moved away) must NOT steal focus to the remounted trigger', async () => {
+    useAppStore.setState({
+      presetsByWallpaper: { 'workshop:1': [
+        { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} } as never,
+        { presetId: 'p2', wallpaperId: 'workshop:1', name: 'Day', properties: {}, adjustments: {} } as never,
+      ] },
+    });
+    const appliedIds: string[] = [];
+    let dayCalls = 0;
+    let releaseNight!: () => void;
+    const nightGate = new Promise<void>((resolve) => { releaseNight = resolve; });
+    let releaseDayFail!: () => void;
+    const dayFailGate = new Promise<void>((resolve) => { releaseDayFail = resolve; });
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'wallpaper_apply_preset') {
+        const presetId = (args as { presetId: string }).presetId;
+        appliedIds.push(presetId);
+        if (presetId === 'p1') await nightGate; // succeeds once released
+        if (presetId === 'p2') {
+          dayCalls += 1;
+          if (dayCalls === 2) { await dayFailGate; throw new Error('day gone success-clear44'); }
+        }
+      }
+      return null;
+    });
+    const awayBtn = document.createElement('button');
+    awayBtn.textContent = 'away44';
+    document.body.appendChild(awayBtn);
+    try {
+      render(<PresetBar wallpaperId="workshop:1" />);
+      const combo = () => screen.getByRole('combobox', { name: 'Preset' });
+      const choose = async (name: RegExp) => {
+        fireEvent.click(combo());
+        await act(async () => { fireEvent.click(await screen.findByRole('option', { name })); });
+      };
+      // Night starts and stays gated in flight; Day is QUEUED behind
+      // it (applyPending > 0 at choice → queued-pick origin recorded).
+      await choose(/Night/);
+      await waitFor(() => expect(appliedIds).toEqual(['p1']));
+      await choose(/Day/);
+      await waitFor(() => expect(combo().textContent).toContain('Preset: Day'));
+      expect(appliedIds).toEqual(['p1']); // Day task not yet invoked
+      // Release: Night succeeds, then the queued Day apply runs and
+      // SUCCEEDS — its settle must CLEAR the queued-pick origin
+      // (clearQueuedPickFor(seq) in the finally).
+      await act(async () => { releaseNight(); });
+      await waitFor(() => expect(appliedIds).toEqual(['p1', 'p2']));
+      await waitFor(() => expect(combo().textContent).toContain('Preset: Day'));
+      await act(async () => {});
+      // Clear, then re-pick Day (NOT queued — nothing in flight; the
+      // clear exists because the Dropdown suppresses a same-value
+      // re-pick of the still-selected Day): this apply FAILS (gated)
+      // with target (p2) === failing (p2) → same-preset rollback
+      // remount. Move focus AWAY during the flight (clears the trigger
+      // record; activeNow ends on <body>), so the ONLY possible
+      // refocus operand left is a STALE queued-pick flag.
+      await choose(/Choose a preset/);
+      await choose(/Day/);
+      await waitFor(() => expect(appliedIds).toEqual(['p1', 'p2', 'p2']));
+      await act(async () => { awayBtn.focus(); });
+      expect(document.activeElement).toBe(awayBtn);
+      await act(async () => { awayBtn.blur(); });
+      expect(document.activeElement).toBe(document.body);
+      await act(async () => { releaseDayFail(); });
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'error' && t.message.includes('day gone success-clear44'))).toBe(true));
+      await waitFor(() => expect(combo().textContent).toContain('Choose a preset'));
+      // The rollback remounted the Dropdown (selection cleared) but
+      // must NOT have stolen focus back to the remounted trigger:
+      // the queued origin was cleared by the earlier SUCCESS settle.
+      // A stale flag would refocus the new trigger here.
+      await act(async () => {});
+      expect(document.activeElement).toBe(document.body);
+      expect(document.activeElement).not.toBe(combo());
+    } finally {
+      releaseNight();
+      releaseDayFail();
+      awayBtn.remove();
+    }
+  });
 });
 
 describe('Playlist export', () => {
@@ -1739,10 +1929,10 @@ describe('Playlist export', () => {
     expect(useFeedback.getState().toasts.some((t) => t.tone === 'error')).toBe(false);
   });
 
-  it('round-42 #94: export busy veto + per-slice loadFailed veto — shared playlist-busy refuses silently (same-tick), savedAlbumsLoadFailed/presetsLoadFailed refuse via the load gate', async () => {
+  it('round-42 #94: export busy veto + per-slice loadFailed veto — shared playlist-busy refuses silently (same-tick), albumsLoadFailed/presetsLoadFailed refuse via the load gate', async () => {
     render(<PlaylistsView />);
     const btn = () => screen.getByRole('button', { name: /Save playlists to a file/ }) as HTMLButtonElement;
-    const READY = { playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true, loadFailed: false, savedAlbumsLoadFailed: false, presetsLoadFailed: false };
+    const READY = { playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true, loadFailed: false, albumsLoadFailed: false, presetsLoadFailed: false };
     const seedReady = async (extra: Record<string, unknown> = {}) => {
       invokeMock.mockClear();
       saveMock.mockClear();
@@ -1782,7 +1972,7 @@ describe('Playlist export', () => {
       // click) — the live gate is the only refusal path, as in #30.
       await seedReady();
       await act(async () => {
-        useAppStore.setState({ savedAlbumsLoadFailed: true } as never);
+        useAppStore.setState({ albumsLoadFailed: true } as never);
         fireEvent.click(btn());
       });
       await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
@@ -1800,7 +1990,7 @@ describe('Playlist export', () => {
       expect(saveMock).not.toHaveBeenCalled();
       expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'playlist_export')).toBe(false);
       // Control: clearing the vetoes re-enables and exports.
-      await seedReady({ savedAlbumsLoadFailed: false, presetsLoadFailed: false });
+      await seedReady({ albumsLoadFailed: false, presetsLoadFailed: false });
       expect(btn().disabled).toBe(false);
       await act(async () => { fireEvent.click(btn()); });
       expect(saveMock).toHaveBeenCalledTimes(1);
@@ -1809,6 +1999,88 @@ describe('Playlist export', () => {
     } finally {
       await act(async () => { setPlaylistsBusy({ savingDraft: false, importingPlaylists: false, deletingPlaylist: false }); });
     }
+  });
+
+  it('round-44 #94: export trimmed-collision refusal — preset property keys colliding after Rust trim refuse beside the other refusals (NEL collides, FEFF does not)', async () => {
+    render(<PlaylistsView />);
+    const btn = () => screen.getByRole('button', { name: /Save playlists to a file/ }) as HTMLButtonElement;
+    const withWorkshopItem = { ...playlist, items: [{ kind: 'photo_api_draw' }, { kind: 'workshop', wallpaperId: 'workshop:1' }] };
+    const runLeg = async (properties: Record<string, unknown>) => {
+      invokeMock.mockClear();
+      saveMock.mockClear();
+      await act(async () => {
+        useFeedback.setState({ toasts: [] });
+        useAppStore.setState({
+          playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true,
+          loadFailed: false, albumsLoadFailed: false, presetsLoadFailed: false,
+          playlists: [withWorkshopItem as never],
+          presetsByWallpaper: { 'workshop:1': [{ presetId: 'collide-44', wallpaperId: 'workshop:1', name: 'Collide44', properties, adjustments: {} } as never] },
+          savedAlbums: [],
+        } as never);
+      });
+      await act(async () => { fireEvent.click(btn()); });
+    };
+    // 'rain' + ' rain ' collide after trimming: the restore would
+    // collapse them last-wins, so the export refuses up front.
+    await runLeg({ rain: 1, ' rain ': 2 });
+    await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+      t.tone === 'error' && t.message.includes('collide after trimming') && t.message.includes('“rain”') && t.message.includes('Collide44'))).toBe(true));
+    expect(saveMock).not.toHaveBeenCalled();
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'playlist_export')).toBe(false);
+    expect(btn().disabled).toBe(false); // live for a retry after fixing
+    // NEL-padded twin: U+0085 IS Rust whitespace — collides too (a JS
+    // trim mirror keeps NEL and would export the lossy file).
+    await runLeg({ rain: 1, '\u0085rain': 2 });
+    await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+      t.tone === 'error' && t.message.includes('collide after trimming'))).toBe(true));
+    expect(saveMock).not.toHaveBeenCalled();
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'playlist_export')).toBe(false);
+    // FEFF twin: U+FEFF is NOT Rust whitespace — '\ufeffrain' stays a
+    // DISTINCT key on restore, so the export proceeds with both.
+    await runLeg({ rain: 1, '\ufeffrain': 2 });
+    expect(saveMock).toHaveBeenCalledTimes(1);
+    const call = invokeMock.mock.calls.find(([cmd]) => cmd === 'playlist_export');
+    expect(call).toBeTruthy();
+    const exported = JSON.parse((call![1] as { contents: string }).contents);
+    expect(Object.keys(exported.presets[0].properties).sort()).toEqual(['rain', '\ufeffrain']);
+    await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+      t.tone === 'success' && t.message === 'Playlists saved to a file')).toBe(true));
+  });
+
+  it('round-44 #94: same-tick data-slice swap export — slices replaced between render and click (same batch) export the LIVE B slices, not the rendered A snapshot', async () => {
+    const playlistA = { ...playlist, playlistId: 'pl-a44', name: 'Alpha44', items: [{ kind: 'photo_api_draw' }, { kind: 'workshop', wallpaperId: 'workshop:1' }] };
+    const playlistB = { ...playlist, playlistId: 'pl-b44', name: 'Bravo44', items: [{ kind: 'photo_api_draw' }, { kind: 'workshop', wallpaperId: 'workshop:1' }] };
+    useAppStore.setState({
+      playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true,
+      loadFailed: false, albumsLoadFailed: false, presetsLoadFailed: false,
+      playlists: [playlistA as never],
+      presetsByWallpaper: { 'workshop:1': [{ presetId: 'preset-a44', wallpaperId: 'workshop:1', name: 'PresetA44', properties: { rain: 1 }, adjustments: {} } as never] },
+      savedAlbums: [{ albumSlug: 'album-a44', displayName: 'Album A44', albumUrl: '', isEnabled: true, addedAt: 0 } as never],
+    });
+    render(<PlaylistsView />);
+    const btn = screen.getByRole('button', { name: /Save playlists to a file/ }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(false);
+    // A render → setState B → click, all in ONE batch: the handler's
+    // live getState() reads must see B. A render-closure snapshot
+    // would export A behind the success toast.
+    await act(async () => {
+      useAppStore.setState({
+        playlists: [playlistB as never],
+        presetsByWallpaper: { 'workshop:1': [{ presetId: 'preset-b44', wallpaperId: 'workshop:1', name: 'PresetB44', properties: { rain: 2 }, adjustments: {} } as never] },
+        savedAlbums: [{ albumSlug: 'album-b44', displayName: 'Album B44', albumUrl: '', isEnabled: true, addedAt: 1 } as never],
+      } as never);
+      fireEvent.click(btn);
+    });
+    expect(saveMock).toHaveBeenCalledTimes(1);
+    const call = invokeMock.mock.calls.find(([cmd]) => cmd === 'playlist_export');
+    expect(call).toBeTruthy();
+    const exported = JSON.parse((call![1] as { contents: string }).contents);
+    expect(exported.playlists.map((p: { playlistId: string }) => p.playlistId)).toEqual(['pl-b44']);
+    expect(exported.playlists[0].name).toBe('Bravo44');
+    expect(exported.presets.map((p: { presetId: string }) => p.presetId)).toEqual(['preset-b44']);
+    expect(exported.albumSlugs).toEqual(['album-b44']);
+    await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+      t.tone === 'success' && t.message === 'Playlists saved to a file')).toBe(true));
   });
 
   it('round-42 #94: invalid preset on an UNREFERENCED wallpaper does NOT block export (excluded before validity; referenced set exports clean)', async () => {

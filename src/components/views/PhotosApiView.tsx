@@ -599,7 +599,13 @@ export const PhotosApiView: React.FC = () => {
     // snapshot read before a pending remove lands still contains the
     // removed slug, and resetting here would resurrect it in the merge.
     if (pendingActionsRef.current === 0) tombstonedAlbumsRef.current = new Set();
-    invoke<SavedAlbum[]>('photo_list_albums')
+    // Promise-normalize the invoke: a synchronous throw (bridge down) must
+    // land in the catch below (failed + Retry, in-flight cleared) instead
+    // of escaping the effect and stranding the load state on 'unknown'.
+    let albumsPromise: Promise<SavedAlbum[]>;
+    try { albumsPromise = Promise.resolve(invoke<SavedAlbum[]>('photo_list_albums')); }
+    catch (err) { albumsPromise = Promise.reject(err); }
+    albumsPromise
       .then((list) => {
         if (!alive || seq !== albumsSeq.current) return;
         albumsLoadInFlightRef.current = false;
@@ -1389,7 +1395,7 @@ export const PhotosApiView: React.FC = () => {
           value={mode}
           options={PHOTO_POOL_OPTIONS}
           disabled={!photoStatus || photoStatus?.isRefilling || photoActionPending || albumsFeaturedWritePending}
-          onChange={(next) => { if (!photoStatus || photoStatus.isRefilling || pendingActionsRef.current > 0 || isAlbumsFeaturedWritePending()) return; void runPhotoAction(() => setPhotoFilter(next, albumsFeaturedOnlyAtSend() ?? albumsFeaturedOnly)); }}
+          onChange={(next) => { if (!photoStatus || useAppStore.getState().photoStatus?.isRefilling || pendingActionsRef.current > 0 || isAlbumsFeaturedWritePending()) return; void runPhotoAction(() => setPhotoFilter(next, albumsFeaturedOnlyAtSend() ?? albumsFeaturedOnly)); }}
         />
         {mode === 'albums' && (
           <div style={{ marginTop: 12 }}>
@@ -1403,7 +1409,7 @@ export const PhotosApiView: React.FC = () => {
               checked={albumsFeaturedOnly}
               disabled={photoStatus?.isRefilling || photoActionPending || albumsFeaturedWritePending}
               onChange={(next) => {
-                if (photoStatus?.isRefilling || pendingActionsRef.current > 0 || isAlbumsFeaturedWritePending()) return;
+                if (useAppStore.getState().photoStatus?.isRefilling || pendingActionsRef.current > 0 || isAlbumsFeaturedWritePending()) return;
                 // Roll the remembered preference back when the save fails, so it never
                 // diverges from what the backend actually applied. The
                 // rollback is now visible (checked binds the optimistic
@@ -1538,7 +1544,7 @@ export const PhotosApiView: React.FC = () => {
                     data-settle-key={`catalog-add:${album.slug}`}
                     disabled={isSavedCatalogSlug(album.slug) || photoActionPending || photoStatus?.isRefilling}
                     onClick={() => {
-                      if (photoStatus?.isRefilling || pendingActionsRef.current > 0) return;
+                      if (useAppStore.getState().photoStatus?.isRefilling || pendingActionsRef.current > 0) return;
                       settleFocusKeyRef.current = `catalog-add:${album.slug}`;
                       void runPhotoAction(async () => {
                       const loadDiscarded = albumsLoadInFlightRef.current;

@@ -664,7 +664,12 @@ pub fn scan_workshop_roots(roots: &[PathBuf]) -> Vec<DiscoveredWorkshopWallpaper
             let dir_path = entry.path();
             let folder_name = entry.file_name().to_string_lossy().into_owned();
             if let Some(found) = read_item_dir(&dir_path, &folder_name) {
-                by_workshop_id.insert(folder_name, found);
+                // Key by the canonical workshop id (leading zeros
+                // stripped by `read_item_dir`): the same item seen
+                // under zero-padded and canonical folder names in
+                // different roots dedupes to one entry (later roots
+                // still override earlier ones).
+                by_workshop_id.insert(found.workshop_id.clone(), found);
             }
         }
     }
@@ -800,9 +805,15 @@ pub fn read_item_dir(dir_path: &Path, folder_name: &str) -> Option<DiscoveredWor
         .to_string_lossy()
         .into_owned();
 
+    // Canonical workshop id when the folder name is a valid numeric
+    // id (leading zeros stripped), so `workshop:0002841928371` and
+    // `workshop:2841928371` name the same item and dedupe in scans;
+    // non-numeric/local folder names keep their raw form.
+    let canonical_id = crate::workshop_id::normalize_workshop_id(folder_name)
+        .unwrap_or_else(|| folder_name.to_string());
     Some(DiscoveredWorkshopWallpaper {
-        wallpaper_id: format!("workshop:{folder_name}"),
-        workshop_id: folder_name.to_string(),
+        wallpaper_id: format!("workshop:{canonical_id}"),
+        workshop_id: canonical_id,
         title,
         r#type: raw_type,
         preview_path,
@@ -859,11 +870,24 @@ pub fn workshop_event_paths(event: &Event) -> Vec<PathBuf> {
     for p in &event.paths {
         if p.file_name().and_then(|n| n.to_str()) == Some("project.json") {
             out.push(p.clone());
-        } else if p.extension().is_none() {
-            // A directory event (item folder renamed/removed/created) carries the folder
-            // path, not its child: expand to the folder's project.json candidate (the
-            // caller re-syncs whether or not it still exists).
-            out.push(p.join("project.json"));
+        } else {
+            // Classify by what the path IS, not by its name: an item
+            // folder may carry a dot (`my.item`, previously missed
+            // because `extension()` was `Some`) and a plain file may
+            // carry no extension (previously expanded to a bogus
+            // `<file>/project.json`). A directory event (item folder
+            // renamed/removed/created) expands to the folder's
+            // project.json candidate (the caller re-syncs whether or
+            // not it still exists). Only a vanished path (metadata
+            // error: a removed folder) falls back to the extension
+            // heuristic, since its kind can no longer be observed.
+            let is_dir = match std::fs::metadata(p) {
+                Ok(meta) => meta.is_dir(),
+                Err(_) => p.extension().is_none(),
+            };
+            if is_dir {
+                out.push(p.join("project.json"));
+            }
         }
     }
     out

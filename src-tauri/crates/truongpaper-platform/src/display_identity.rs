@@ -1197,6 +1197,31 @@ mod tests {
         invalidate_display_identities();
         let ids = display_identities();
         let gdi = unsafe { crate::win_desktop::enumerate_monitors_win32() };
+        // Non-empty + exact-count parity (round-44): an empty identity
+        // list (or one covering fewer/more GDI devices than are
+        // actually connected) must fail here, not pass vacuously
+        // through the per-monitor loop below.
+        assert!(
+            !ids.is_empty(),
+            "no display identities reported for {} connected GDI display(s)",
+            gdi.len()
+        );
+        assert!(
+            !gdi.is_empty(),
+            "no connected GDI displays enumerated; identities: {ids:?}"
+        );
+        // Cloned topologies legitimately yield more identities than GDI
+        // names (several target ids share one GDI name), so exact-count
+        // parity would false-fail there; instead every identity must
+        // name a connected GDI device and every GDI device must appear.
+        for d in &ids {
+            assert!(
+                gdi.iter().any(|m| m.device_name == d.gdi_name),
+                "stale identity {} names no connected GDI display (gdi: {:?})",
+                d.gdi_name,
+                gdi.iter().map(|m| &m.device_name).collect::<Vec<_>>()
+            );
+        }
         for m in &gdi {
             let found = ids.iter().find(|d| d.gdi_name == m.device_name);
             assert!(

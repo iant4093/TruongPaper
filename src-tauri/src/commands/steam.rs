@@ -1685,6 +1685,17 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
             .flatten()
             .flatten()
             .filter(|e| std::fs::symlink_metadata(e.path()).is_ok())
+            // Generation-marker FILES (`<id>.deleted-generation`) are
+            // evidence beside a backup, never backups themselves: the
+            // backup loop below would otherwise treat the marker as
+            // an item folder (validating/renaming a file onto the
+            // workshop target), and the stale-sibling loop would
+            // clear a stale marker as a non-directory occupant.
+            .filter(|e| {
+                !e.file_name()
+                    .to_string_lossy()
+                    .ends_with(".deleted-generation")
+            })
             .collect::<Vec<_>>()
     };
     // Whether the user deleted `target` since the backup at `backup_path`
@@ -1769,7 +1780,16 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
         // restored a backup for this id while this one was validating.
         if std::fs::symlink_metadata(&backup).is_err() {
             match std::fs::rename(&entry.path(), &backup) {
-                Ok(()) => restore_stale_backup_marker(&entry.path(), &backup),
+                Ok(()) => {
+                    if let Err(err) = restore_stale_backup_marker(&entry.path(), &backup) {
+                        tracing::warn!(
+                            "could not move the stale backup marker for {} back to {} ({err}); \
+                             the marker stays at its stale name for the next pass",
+                            entry.path().display(),
+                            backup.display()
+                        );
+                    }
+                }
                 Err(err) => {
                     tracing::warn!(
                         "could not restore preserved stale backup {} to {}: {err}",
@@ -2097,11 +2117,17 @@ fn remove_backup_generation_marker(backup: &Path) {
 
 /// Moves a stale sibling's generation marker back to `backup`'s marker
 /// name (after the stale folder itself was renamed back there).
-fn restore_stale_backup_marker(stale: &Path, backup: &Path) {
+/// Failures PROPAGATE: swallowing the rename error left the marker at
+/// the stale name while callers proceeded to write a fresh marker at
+/// `backup`'s name — overwriting evidence whose folder move had in
+/// fact failed, or stranding the only generation record at a path no
+/// recovery pass reads for this backup.
+fn restore_stale_backup_marker(stale: &Path, backup: &Path) -> std::io::Result<()> {
     let stale_marker = backup_generation_marker_path(stale);
     if std::fs::symlink_metadata(&stale_marker).is_ok() {
-        let _ = rename_with_retry(&stale_marker, &backup_generation_marker_path(backup));
+        rename_with_retry(&stale_marker, &backup_generation_marker_path(backup))?;
     }
+    Ok(())
 }
 
 fn remove_stale_backup_marker(stale: &Path) {
@@ -2205,7 +2231,16 @@ fn restore_first_stale_sibling(backup: &Path) {
     let first_dir = siblings.iter().find(|path| path.is_dir()).cloned();
     if let Some(first) = &first_dir {
         match std::fs::rename(first, backup) {
-            Ok(()) => restore_stale_backup_marker(first, backup),
+            Ok(()) => {
+                if let Err(err) = restore_stale_backup_marker(first, backup) {
+                    tracing::warn!(
+                        "could not move the stale backup marker for {} back to {} ({err}); \
+                         the marker stays at its stale name for the next pass",
+                        first.display(),
+                        backup.display()
+                    );
+                }
+            }
             Err(err) => {
                 tracing::warn!(
                     "could not restore the preserved backup {} to {}: {err}",
@@ -2340,7 +2375,15 @@ fn install_staged(staged: &Path, target: &Path, backup: &Path) -> std::io::Resul
         let marker = backup_generation_marker_path(backup);
         if std::fs::symlink_metadata(&marker).is_ok() {
             let stale_marker = backup_generation_marker_path(&stale);
-            let _ = rename_with_retry(&marker, &stale_marker);
+            // Propagate: on failure put the preserved backup back at
+            // `backup` and abort BEFORE any later marker write at
+            // `backup`'s marker name — overwriting the still-present
+            // old marker would destroy the preserved copy's
+            // generation evidence while it sits at the stale path.
+            if let Err(err) = rename_with_retry(&marker, &stale_marker) {
+                let _ = std::fs::rename(&stale, backup);
+                return Err(err);
+            }
         }
         Some(stale)
     } else {
@@ -2364,8 +2407,13 @@ fn install_staged(staged: &Path, target: &Path, backup: &Path) -> std::io::Resul
                         stale.display(),
                         backup.display()
                     );
-                } else {
-                    restore_stale_backup_marker(stale, backup);
+                } else if let Err(marker_err) = restore_stale_backup_marker(stale, backup) {
+                    tracing::warn!(
+                        "could not move the preserved backup marker for {} back to {} \
+                         ({marker_err}); the marker stays at its stale name",
+                        stale.display(),
+                        backup.display()
+                    );
                 }
             }
             return Err(err);
@@ -2391,8 +2439,12 @@ fn install_staged(staged: &Path, target: &Path, backup: &Path) -> std::io::Resul
                                 stale.display(),
                                 backup.display()
                             );
-                        } else {
-                            restore_stale_backup_marker(stale, backup);
+                        } else if let Err(marker_err) = restore_stale_backup_marker(stale, backup) {
+                            tracing::warn!(
+                                    "could not move the preserved backup marker for {} back to {} ({marker_err}); the marker stays at its stale name",
+                                    stale.display(),
+                                    backup.display()
+                                );
                         }
                     }
                 }
@@ -2447,8 +2499,14 @@ fn install_staged(staged: &Path, target: &Path, backup: &Path) -> std::io::Resul
                                     stale.display(),
                                     backup.display()
                                 );
-                            } else {
-                                restore_stale_backup_marker(stale, backup);
+                            } else if let Err(marker_err) =
+                                restore_stale_backup_marker(stale, backup)
+                            {
+                                tracing::warn!(
+                                        "could not move the preserved backup marker for {} back to {} ({marker_err}); the marker stays at its stale name",
+                                        stale.display(),
+                                        backup.display()
+                                    );
                             }
                         }
                     }
@@ -2475,8 +2533,13 @@ fn install_staged(staged: &Path, target: &Path, backup: &Path) -> std::io::Resul
                         stale.display(),
                         backup.display()
                     );
-                } else {
-                    restore_stale_backup_marker(stale, backup);
+                } else if let Err(marker_err) = restore_stale_backup_marker(stale, backup) {
+                    tracing::warn!(
+                        "could not move the preserved backup marker for {} back to {} \
+                         ({marker_err}); the marker stays at its stale name",
+                        stale.display(),
+                        backup.display()
+                    );
                 }
             }
             Err(err)
@@ -3268,6 +3331,18 @@ pub async fn steam_download_workshop_item(
                                     && !preexisting_guest_tempdirs.contains(&path)
                                 {
                                     download_guard.record_guest_tempdir(path);
+                                    // Claim ONLY the first own-new
+                                    // tempdir: this download's guest
+                                    // installer creates exactly one, so
+                                    // any other new `.guest-*` dir in
+                                    // the same scan belongs to a
+                                    // concurrent download — claiming it
+                                    // too would release-protect a
+                                    // stranger's tempdir under this
+                                    // guard and leave theirs unclaimed.
+                                    if download_guard.has_claimed_guest_tempdir() {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -4633,6 +4708,49 @@ mod tests {
         std::fs::write(guest.join("wallpaper.zip"), "partial").unwrap();
         recover_install_leftovers(&root, |_| false, None, None, None, None);
         assert!(guest.is_dir(), "a fresh guest tempdir is never swept");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn leftovers_never_sweep_a_claimed_guest_tempdir_however_stale() {
+        // Slice-97 guest-claim leg: a tempdir claimed by a tracked
+        // download (`DownloadGuard::record_guest_tempdir`) is never
+        // swept, however stale its contents look — while an
+        // UNCLAIMED stale tempdir beside it is swept.
+        let base =
+            std::env::temp_dir().join(format!("tp-leftover-guestclaim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("workshop");
+        std::fs::create_dir_all(&root).unwrap();
+        let staging = base.join("workshop-staging");
+        let claimed = staging.join(".guest-claimed");
+        let unclaimed = staging.join(".guest-stray");
+        std::fs::create_dir_all(&claimed).unwrap();
+        std::fs::create_dir_all(&unclaimed).unwrap();
+        std::fs::write(claimed.join("wallpaper.zip"), "partial").unwrap();
+        std::fs::write(unclaimed.join("wallpaper.zip"), "partial").unwrap();
+        // Backdate both dirs + contents well past the stale age.
+        let stale_at = std::time::SystemTime::now()
+            - GUEST_TEMP_STALE_AGE
+            - std::time::Duration::from_secs(3600);
+        for dir in [&claimed, &unclaimed] {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let _ = std::fs::File::open(entry.path()).map(|f| f.set_modified(stale_at));
+            }
+            let _ = std::fs::File::open(dir).map(|f| f.set_modified(stale_at));
+        }
+        assert!(guest_tempdir_is_stale(&claimed));
+        assert!(guest_tempdir_is_stale(&unclaimed));
+        let claimed_set: Mutex<HashSet<PathBuf>> = Mutex::new(HashSet::from([claimed.clone()]));
+        recover_install_leftovers(&root, |_| false, None, None, None, Some(&claimed_set));
+        assert!(
+            claimed.is_dir(),
+            "a claimed guest tempdir must survive recovery however stale"
+        );
+        assert!(
+            !unclaimed.exists(),
+            "an unclaimed stale guest tempdir is swept"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

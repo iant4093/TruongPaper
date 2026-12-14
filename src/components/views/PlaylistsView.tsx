@@ -303,7 +303,11 @@ const canonicalWallpaperIdValue = (id: string): string => {
     // `workshop:00123` instead of keeping its padded spelling.
     let remainder = trimmed;
     if (/^workshop:/i.test(remainder)) remainder = rustTrim(remainder.slice('workshop:'.length));
-    return /^\d+$/.test(remainder) ? `workshop:${remainder.replace(/^0+(?=\d)/, '')}` : trimmed;
+    // Non-numeric ids mirror canonicalWallpaperIdKey exactly: the
+    // (case-insensitive) `workshop:` prefix is stripped and the
+    // remainder Rust-trimmed, so `Workshop:  local-1 ` values to
+    // `local-1` — the same key the match side compares by.
+    return /^\d+$/.test(remainder) ? `workshop:${remainder.replace(/^0+(?=\d)/, '')}` : remainder;
   } catch { return id; }
 };
 
@@ -523,7 +527,12 @@ const snapshotPlaylistRow = (entry: unknown): Playlist | null => {
     // Object-form mode parity (round-49): `{photos_only: null}` reads
     // as its variant (a missing/invalid mode still falls back to mixed
     // in this partial-entry snapshot).
-    const safeMode: Playlist['mode'] = canonicalPlaylistMode(mode) ?? 'mixed';
+    // Guarded (round-52): a mode object whose entries throw (hostile
+    // `Object.entries` getter) must fall back to mixed here instead of
+    // escaping snapshotPlaylistRow's callers as a filtered-out row.
+    const safeMode: Playlist['mode'] = ((): Playlist['mode'] => {
+      try { return canonicalPlaylistMode(mode) ?? 'mixed'; } catch { return 'mixed'; }
+    })();
     const effectiveMode: Playlist['mode'] = safeItems.length > 0
       && !safeItems.some((i) => safeMode === 'mixed' ? true : safeMode === 'photos_only' ? i.kind === 'photo_api_draw' : i.kind === 'workshop')
       ? 'mixed'
@@ -1671,7 +1680,20 @@ export const PlaylistsView: React.FC<{
     const exportItemCount = (index: number): number => {
       try {
         const cp = canonicalPlaylists[index];
-        return cp ? cp.items.length : safePlaylistItems(livePlaylists[index]).length;
+        if (cp) return cp.items.length;
+        // Seq-form fallback (round-52): a canonical-null seq entry (e.g.
+        // rejected BY the over-cap length itself) carries its items at
+        // index 4 (`[playlistId, name, mode, intervalSeconds, items,
+        // transition]`), not `.items` — count those so an over-cap seq
+        // playlist is refused instead of slipping out as 0 items.
+        const entry: unknown = livePlaylists[index];
+        try {
+          if (Array.isArray(entry)) {
+            const seqItems: unknown = entry[4];
+            return Array.isArray(seqItems) ? seqItems.length : 0;
+          }
+        } catch { return 0; }
+        return safePlaylistItems(entry).length;
       } catch { return 0; }
     };
     const overItemCapIndex = livePlaylists.findIndex((_p, index) => exportItemCount(index) > MAX_PLAYLIST_ITEMS);
@@ -2026,22 +2048,36 @@ export const PlaylistsView: React.FC<{
     // prefix drain resolves the moment its own prefix is quiet, so a write
     // scheduled for the earlier prefix while the other was still draining
     // (e.g. during the adjustment drain) would slip past sequential drains.
+    // Queue ops key on the INSTALLED row's stored id spelling
+    // (round-52): pending writes are scheduled under that exact
+    // spelling (`prop:<stored>:…` / the adjustment key for the stored
+    // id), so flushing/draining/checking by the FILE's spelling
+    // (`workshop:00123` vs installed `123`) missed every pending write.
+    // Snapshot the stored spelling once per drain pass series; the
+    // savePreset arg below uses the same installed spelling.
+    const installedWallpaperId = (): string => {
+      try {
+        const installed: unknown = wallpaper?.wallpaperId;
+        return typeof installed === 'string' && installed !== '' ? installed : preset.wallpaperId;
+      } catch { return preset.wallpaperId; }
+    };
     const drainWritesQuiescent = async (): Promise<void> => {
       // Bounded (like the rollback loops below): a writer that keeps
       // rescheduling during every pass must fail honestly instead of
       // hanging the restore — and with it importingPlaylists — forever.
+      const queueWallpaperId = installedWallpaperId();
       for (let attempt = 0; attempt < 25; attempt += 1) {
-        wallpaperWrites.flush(`prop:${preset.wallpaperId}:`);
-        wallpaperWrites.flush(adjustmentWriteKey(preset.wallpaperId));
+        wallpaperWrites.flush(`prop:${queueWallpaperId}:`);
+        wallpaperWrites.flush(adjustmentWriteKey(queueWallpaperId));
         // A drain rejection propagates (like savePreset's own drain): a
         // pending write that never landed must abort the restore instead
         // of snapshotting over it.
         await Promise.all([
-          wallpaperWrites.drain(`prop:${preset.wallpaperId}:`),
-          wallpaperWrites.drain(adjustmentWriteKey(preset.wallpaperId)),
+          wallpaperWrites.drain(`prop:${queueWallpaperId}:`),
+          wallpaperWrites.drain(adjustmentWriteKey(queueWallpaperId)),
         ]);
-        if (!wallpaperWrites.hasPending(`prop:${preset.wallpaperId}:`)
-          && !wallpaperWrites.hasPending(adjustmentWriteKey(preset.wallpaperId))) return;
+        if (!wallpaperWrites.hasPending(`prop:${queueWallpaperId}:`)
+          && !wallpaperWrites.hasPending(adjustmentWriteKey(queueWallpaperId))) return;
       }
       throw new Error(`Writes for “${preset.name}” kept changing, so its restore stopped instead of hanging — try again when nothing is adjusting this wallpaper`);
     };
@@ -2453,11 +2489,14 @@ export const PlaylistsView: React.FC<{
         const generationBeforeRewrite = wallpaperWrites.scheduleGeneration();
         await writeProps(importedProps);
         await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: filledAdjustments });
-        const scheduledDuringRewrite = wallpaperWrites.keysScheduledSince(`prop:${preset.wallpaperId}:`, generationBeforeRewrite).length > 0
-          || wallpaperWrites.keysScheduledSince(adjustmentWriteKey(preset.wallpaperId), generationBeforeRewrite).length > 0;
+        // Installed-row spelling for the queue checks (round-52, drain
+        // parity above): snapshot once for this attempt.
+        const rewriteQueueWallpaperId = installedWallpaperId();
+        const scheduledDuringRewrite = wallpaperWrites.keysScheduledSince(`prop:${rewriteQueueWallpaperId}:`, generationBeforeRewrite).length > 0
+          || wallpaperWrites.keysScheduledSince(adjustmentWriteKey(rewriteQueueWallpaperId), generationBeforeRewrite).length > 0;
         if (!scheduledDuringRewrite
-          && !wallpaperWrites.hasPending(`prop:${preset.wallpaperId}:`)
-          && !wallpaperWrites.hasPending(adjustmentWriteKey(preset.wallpaperId))) rewriteQuiescent = true;
+          && !wallpaperWrites.hasPending(`prop:${rewriteQueueWallpaperId}:`)
+          && !wallpaperWrites.hasPending(adjustmentWriteKey(rewriteQueueWallpaperId))) rewriteQuiescent = true;
       }
       if (!rewriteQuiescent) throw new Error(`“${preset.name}” kept changing while it was being restored, so it was not saved`);
       // Duplicate-name recheck immediately before savePreset, after all the
@@ -2468,7 +2507,9 @@ export const PlaylistsView: React.FC<{
         duplicate.presetRestoreSkipped = true;
         throw duplicate;
       }
-      await savePreset(preset.wallpaperId, preset.name);
+      // Installed row's stored spelling (round-52): savePreset flushes
+      // and snapshots under that exact id, matching the queue keys above.
+      await savePreset(installedWallpaperId(), preset.name);
     } catch (err) {
       if ((err as { presetRestoreSkipped?: unknown } | null)?.presetRestoreSkipped) {
         if (!(await rollback())) {

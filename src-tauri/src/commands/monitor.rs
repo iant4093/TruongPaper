@@ -657,7 +657,7 @@ pub(crate) fn pending_apply_monitors_for_playlist(playlist_id: &str) -> Vec<Stri
 
 /// Every monitor a `wallpaper_id` write must serialize with right now: the ones already
 /// showing it *and* the ones with an apply for it in flight.
-fn wallpaper_write_targets(
+pub(crate) fn wallpaper_write_targets(
     state: &AppState,
     wallpaper_id: &str,
 ) -> std::collections::BTreeSet<String> {
@@ -2348,6 +2348,118 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".ex")
         || lower.ends_with(".erl")
         || lower.ends_with(".es")
+        // AppleScript sources (`.scpt` compiled, `.applescript` text) a
+        // script host loads/runs by path — the compiled form's magic
+        // is also probed in `bytes_have_loadable_magic`.
+        || lower.ends_with(".scpt")
+        || lower.ends_with(".applescript")
+        // SquashFS filesystem images (`.snap` Snap packages, `.sqsh`/
+        // `.squashfs`): a host can mount/load one by path — the
+        // `hsqs`/`sqsh` magics are also probed in
+        // `bytes_have_loadable_magic`.
+        || lower.ends_with(".snap")
+        || lower.ends_with(".sqsh")
+        || lower.ends_with(".squashfs")
+        // Compiled-language sources a toolchain compiles/loads by path:
+        // Pascal/Delphi (`.pas`/`.dpr`), D (`.d`), F# (`.fs`, beside
+        // `.fsx` above), assembly (`.asm`/`.s`), Ada (`.adb`),
+        // Fortran (`.f90`), Solidity (`.sol`), Odin (`.odin`) and
+        // V (`.v`) — text, so magic probing cannot see them.
+        || lower.ends_with(".pas")
+        || lower.ends_with(".dpr")
+        || lower.ends_with(".d")
+        || lower.ends_with(".fs")
+        || lower.ends_with(".asm")
+        || lower.ends_with(".s")
+        || lower.ends_with(".adb")
+        || lower.ends_with(".f90")
+        || lower.ends_with(".sol")
+        || lower.ends_with(".odin")
+        || lower.ends_with(".v")
+        // Niche interpreter scripts a host runs by path: Nushell
+        // (`.nu`), Xonsh (`.xsh`), Raku (`.raku`/`.rakumod`/`.pm6`),
+        // Wolfram Language (`.wl`/`.wls`), LiveScript (`.ls`), MoonScript
+        // (`.moon`), Groovy variants (`.gvy`/`.gy`/`.gsh`), Forth
+        // (`.fth`), J (`.ijs`), q/kdb+ (`.q`), Smalltalk (`.st`), Red
+        // (`.red`) and BQN (`.bqn`) — all text, like `.py` above.
+        || lower.ends_with(".nu")
+        || lower.ends_with(".xsh")
+        || lower.ends_with(".raku")
+        || lower.ends_with(".rakumod")
+        || lower.ends_with(".pm6")
+        || lower.ends_with(".wl")
+        || lower.ends_with(".wls")
+        || lower.ends_with(".ls")
+        || lower.ends_with(".moon")
+        || lower.ends_with(".gvy")
+        || lower.ends_with(".gy")
+        || lower.ends_with(".gsh")
+        || lower.ends_with(".fth")
+        || lower.ends_with(".ijs")
+        || lower.ends_with(".q")
+        || lower.ends_with(".st")
+        || lower.ends_with(".red")
+        || lower.ends_with(".bqn")
+        // Component-framework template sources a web host compiles by
+        // path: Vue (`.vue`), MDX (`.mdx`), Svelte (`.svelte`), Astro
+        // (`.astro`) and the templating families Jinja (`.jinja2`/`.j2`),
+        // Nunjucks (`.njk`), Handlebars/Mustache (`.hbs`/`.mustache`),
+        // Liquid (`.liquid`), Haml/Slim (`.haml`/`.slim`) and EEx/HEEx
+        // (`.eex`/`.heex`) — text templates, like `.ejs` above.
+        || lower.ends_with(".vue")
+        || lower.ends_with(".mdx")
+        || lower.ends_with(".svelte")
+        || lower.ends_with(".astro")
+        || lower.ends_with(".jinja2")
+        || lower.ends_with(".j2")
+        || lower.ends_with(".njk")
+        || lower.ends_with(".hbs")
+        || lower.ends_with(".mustache")
+        || lower.ends_with(".liquid")
+        || lower.ends_with(".haml")
+        || lower.ends_with(".slim")
+        || lower.ends_with(".eex")
+        || lower.ends_with(".heex")
+        // Header/interface sources pulled in by a sibling translation
+        // unit: C++ headers/impl (`.hh`/`.hxx`/`.inl`/`.tpp`), CUDA
+        // headers (`.cuh`), OCaml interfaces (`.mli`, beside `.ml`
+        // above), Erlang headers (`.hrl`), F# signatures (`.fsi`),
+        // D interfaces (`.di`) and ReScript interfaces (`.resi`).
+        || lower.ends_with(".hh")
+        || lower.ends_with(".hxx")
+        || lower.ends_with(".inl")
+        || lower.ends_with(".tpp")
+        || lower.ends_with(".cuh")
+        || lower.ends_with(".mli")
+        || lower.ends_with(".hrl")
+        || lower.ends_with(".fsi")
+        || lower.ends_with(".di")
+        || lower.ends_with(".resi")
+        // Legacy Office documents (`.doc`/`.xls`/`.ppt` and their
+        // template forms `.dot`/`.xlt`/`.pot`): an Office host opens
+        // these by path and macros ride along — bound by extension
+        // only (their shared OLE magic is deliberately not probed,
+        // like `.msi` above).
+        || lower.ends_with(".doc")
+        || lower.ends_with(".xls")
+        || lower.ends_with(".ppt")
+        || lower.ends_with(".dot")
+        || lower.ends_with(".xlt")
+        || lower.ends_with(".pot")
+        // Build/tool definition files a toolchain reads by exact name
+        // beside the code it builds: Ruby (Gemfile/Rakefile), CocoaPods
+        // (Podfile), Homebrew (Brewfile), Vagrant (Vagrantfile), Fastlane
+        // (Fastfile) and Deno (deno.json/deno.jsonc) — exact basename
+        // only, like `package.json` above; each can redirect a host to
+        // scripts/dependencies it then loads.
+        || lower == "gemfile"
+        || lower == "rakefile"
+        || lower == "podfile"
+        || lower == "brewfile"
+        || lower == "vagrantfile"
+        || lower == "fastfile"
+        || lower == "deno.json"
+        || lower == "deno.jsonc"
 }
 
 /// The file name a symlink at `path` resolves to (its canonical target's
@@ -2391,6 +2503,17 @@ fn bytes_have_loadable_magic(bytes: &[u8]) -> bool {
         &[0xca, 0xfe, 0xba, 0xbf],
     ];
     if MACHO_MAGICS.iter().any(|magic| bytes.starts_with(magic)) {
+        return true;
+    }
+    // SquashFS filesystem images (little-endian `hsqs`, big-endian
+    // `sqsh`): mountable/loadable by path under any name (`.snap`
+    // packages are SquashFS), like the disk images probed below.
+    if bytes.starts_with(b"hsqs") || bytes.starts_with(b"sqsh") {
+        return true;
+    }
+    // Compiled AppleScript (`.scpt`): the compiled-script header
+    // (`\0Fndr…`) a script host loads by path regardless of name.
+    if bytes.starts_with(&[0x00, b'F', b'n', b'd', b'r']) {
         return true;
     }
     // WebAssembly modules (`\0asm`) and Lua chunks (`\x1bLua`) are loadable
@@ -6760,6 +6883,73 @@ mod tests {
             "usf",
             "ush",
             "gdshaderinc",
+            // Round-52 companions: AppleScript, SquashFS, compiled-lang
+            // sources, niche interpreters, web templates, headers and
+            // legacy Office documents.
+            "scpt",
+            "applescript",
+            "snap",
+            "sqsh",
+            "squashfs",
+            "pas",
+            "dpr",
+            "d",
+            "fs",
+            "asm",
+            "s",
+            "adb",
+            "f90",
+            "sol",
+            "odin",
+            "v",
+            "nu",
+            "xsh",
+            "raku",
+            "rakumod",
+            "pm6",
+            "wl",
+            "wls",
+            "ls",
+            "moon",
+            "gvy",
+            "gy",
+            "gsh",
+            "fth",
+            "ijs",
+            "q",
+            "st",
+            "red",
+            "bqn",
+            "vue",
+            "mdx",
+            "svelte",
+            "astro",
+            "jinja2",
+            "j2",
+            "njk",
+            "hbs",
+            "mustache",
+            "liquid",
+            "haml",
+            "slim",
+            "eex",
+            "heex",
+            "hh",
+            "hxx",
+            "inl",
+            "tpp",
+            "cuh",
+            "mli",
+            "hrl",
+            "fsi",
+            "di",
+            "resi",
+            "doc",
+            "xls",
+            "ppt",
+            "dot",
+            "xlt",
+            "pot",
         ] {
             assert!(
                 is_executable_companion_name(&format!("helper.{ext}")),
@@ -6788,12 +6978,78 @@ mod tests {
         assert!(!is_executable_companion_name("xqmldir"));
         assert!(!is_executable_companion_name("qmldir.bak"));
         assert!(!is_executable_companion_name("other.qmldir.txt"));
+        // Round-52 exact-basename tool definitions bind by exact name
+        // only (R51 leftovers `.kt`/`.library-ms` verified above/below).
+        assert!(is_executable_companion_name("x.kt"));
+        assert!(is_executable_companion_name("x.library-ms"));
+        for name in [
+            "Gemfile",
+            "Rakefile",
+            "Podfile",
+            "Brewfile",
+            "Vagrantfile",
+            "Fastfile",
+            "deno.json",
+            "deno.jsonc",
+            "GEMFILE",
+            "DENO.JSONC",
+        ] {
+            assert!(is_executable_companion_name(name), "{name} must bind");
+        }
+        for name in [
+            "xGemfile",
+            "Gemfile.bak",
+            "xdeno.json",
+            "deno.json.bak",
+            "other.jsonc",
+        ] {
+            assert!(!is_executable_companion_name(name), "{name} must not bind");
+        }
+    }
+
+    #[test]
+    fn pending_apply_guard_is_counted_per_monitor_wallpaper_pair() {
+        // Slice-97 counted legs (the playlist guard's sibling): nested
+        // guards for the same pair keep the monitor pending until the
+        // last drops; a different wallpaper on the same monitor is
+        // counted independently.
+        let outer = PendingApplyGuard::register("TEST-PA-MON", "workshop:pa1");
+        assert_eq!(
+            pending_apply_monitors("workshop:pa1"),
+            vec!["TEST-PA-MON".to_string()]
+        );
+        let inner = PendingApplyGuard::register("TEST-PA-MON", "workshop:pa1");
+        drop(inner);
+        assert_eq!(
+            pending_apply_monitors("workshop:pa1"),
+            vec!["TEST-PA-MON".to_string()],
+            "one nested drop must not clear the outer guard"
+        );
+        let other = PendingApplyGuard::register("TEST-PA-MON", "workshop:pa2");
+        drop(outer);
+        assert!(
+            pending_apply_monitors("workshop:pa1").is_empty(),
+            "dropping the last pa1 guard clears only pa1"
+        );
+        assert_eq!(
+            pending_apply_monitors("workshop:pa2"),
+            vec!["TEST-PA-MON".to_string()]
+        );
+        drop(other);
+        assert!(pending_apply_monitors("workshop:pa2").is_empty());
     }
 
     #[test]
     fn loadable_magic_covers_zip_and_rpyc_headers() {
         // LuaJIT bytecode (ESC 'L' 'J') binds regardless of name, like
         // plain Lua chunks (ESC 'L' 'u' 'a').
+        // Round-52 magics: SquashFS (both byte orders) and compiled
+        // AppleScript bind regardless of name.
+        assert!(bytes_have_loadable_magic(b"hsqs\x03\x00\x00\x00"));
+        assert!(bytes_have_loadable_magic(b"sqsh\x00\x00\x00\x03"));
+        assert!(bytes_have_loadable_magic(&[
+            0x00, b'F', b'n', b'd', b'r', 0x00, 0x80
+        ]));
         assert!(bytes_have_loadable_magic(&[0x1b, b'L', b'J', 0x02, 0x08]));
         assert!(bytes_have_loadable_magic(b"\x1bLua\x54rest"));
         assert!(!bytes_have_loadable_magic(&[0x1b, b'L']));

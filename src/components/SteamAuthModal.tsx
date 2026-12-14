@@ -37,7 +37,12 @@ const usableQrMatrix = (matrix: unknown): matrix is boolean[][] => {
     let hasDark = false;
     for (const row of matrix) {
       if (!Array.isArray(row) || row.length === 0 || row.length > MAX_QR_DIMENSION) return false;
-      cols = Math.max(cols, row.length);
+      // Rectangular requirement: every row must have exactly the first
+      // row's column count (the max). A ragged/corrupt matrix is not a
+      // renderable QR — accepting it would draw a distorted code over
+      // the max-cols canvas and announce it ready.
+      if (cols === 0) cols = row.length;
+      else if (row.length !== cols) return false;
       if (cols > MAX_QR_DIMENSION) return false;
       for (const cell of row) {
         try { if (cell) hasDark = true; } catch { return false; }
@@ -194,8 +199,16 @@ export const SteamAuthModal: React.FC = () => {
         const target = focusTarget();
         // A disabled target (e.g. the password input mid-sign-in) cannot
         // take focus: fall back to the heading instead of a silent no-op.
+        // The heading fallback ARMS `headingLandedRef` (like every other
+        // heading park): focus actually landed on the title, so a later
+        // settle must still treat the heading as stranded and refocus
+        // from there instead of bailing on a "real" focus placement.
         if (target?.isConnected && !(target as HTMLInputElement).disabled) target.focus();
-        else (titleRef.current ?? closeBtnRef.current)?.focus();
+        else {
+          const titleEl = titleRef.current;
+          if (titleEl) headingLandedRef.current = true;
+          (titleEl ?? closeBtnRef.current)?.focus();
+        }
       }, 0);
     });
   };
@@ -358,11 +371,14 @@ export const SteamAuthModal: React.FC = () => {
   // Verify button; when THAT button held focus the disable drops focus to
   // <body> for the whole flight — park on the heading at start (and arm
   // headingLanded so the settle refocus can fire from the heading), like
-  // the QR/password start parks above. The input keeps focus under
-  // verifying (readOnly), so an input-focused submit never parks.
+  // the QR/password start parks above. The park is UNCONDITIONAL on
+  // verifying-start (subject only to focus actually stranded on <body>):
+  // a WKWebView mouse submit never focuses the Verify button, so the old
+  // had-focus gate missed exactly that flight. The input keeps focus
+  // under verifying (readOnly), so an input-focused submit never parks
+  // (its activeElement is the input, not <body>).
   useEffect(() => {
     if (!verifying || !authModalOpen || !need2Fa) return;
-    if (!verifyButtonHadFocusRef.current) return;
     if (document.activeElement !== document.body) return;
     verifyButtonHadFocusRef.current = false;
     headingLandedRef.current = true;
@@ -383,7 +399,11 @@ export const SteamAuthModal: React.FC = () => {
     const target = tab === 'qr'
       ? (twoFaInputRef.current ?? qrButtonRef.current)
       : dialogRef.current?.querySelector<HTMLElement>('input:not(:disabled)');
-    const el = target && !(target as HTMLInputElement).disabled ? target : titleRef.current;
+    const titleEl = titleRef.current;
+    const el = target && !(target as HTMLInputElement).disabled ? target : titleEl;
+    // Heading fallback arms the landed record (see the settle fallback
+    // above): focus on the title counts as stranded for the next settle.
+    if (el && el === titleEl) headingLandedRef.current = true;
     el?.focus();
   }, [tab, authModalOpen]);
 

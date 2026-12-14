@@ -6465,16 +6465,29 @@ impl SceneRenderer {
             //   groups (children accumulate on a cleared buffer and blend
             //   as a unit), so the group target must be retained — only a
             //   copybackground group (the default) is a true passthrough
-            //   whose children may draw straight through.
+            //   whose children may draw straight through;
+            // - tinted compositions: drawing children straight through
+            //   drops the group's colour×brightness/alpha multiply, so
+            //   the skip requires an identity tint that cannot change
+            //   after load (animation/script/user-driven tints included).
             let copy_background = graph
                 .scene
                 .objects
                 .get(layer.object_index)
                 .and_then(|o| o.copybackground)
                 .unwrap_or(true);
+            let tint_is_identity = direct_tint(layer.color, layer.brightness, layer.alpha)
+                == Vec4::ONE
+                && !graph.layer_tint_may_change(layer_index)
+                && graph.scene.objects.get(layer.object_index).is_none_or(|o| {
+                    !tint_is_driven(&o.alpha)
+                        && !tint_is_driven(&o.brightness)
+                        && !tint_is_driven(&o.color)
+                });
             if matches!(layer.kind, SceneLayerKind::Composition { .. })
                 && !is_color_blend_mode(layer.color_blend_mode)
                 && copy_background
+                && tint_is_identity
                 && plan.as_ref().is_some_and(|p| {
                     p.steps.is_empty() || plain_image_blend(p) == Some(BlendMode::Normal)
                 })
@@ -7134,8 +7147,11 @@ impl SceneRenderer {
             if members.is_empty() {
                 continue;
             }
-            let copy_bg = graph.scene.objects[graph.layers[gi].object_index]
-                .copybackground
+            let copy_bg = graph
+                .scene
+                .objects
+                .get(graph.layers[gi].object_index)
+                .and_then(|o| o.copybackground)
                 .unwrap_or(true);
             let Some(GpuLayer::Effects(fx)) = self.layers[gi].as_ref() else {
                 continue;
@@ -8700,7 +8716,12 @@ impl SceneRenderer {
                 Some(GpuLayer::Effects(fx)) => {
                     // Puppet deformation (CPU skinning).
                     if let Some(p) = fx.puppet.as_mut() {
-                        let configured = &graph.scene.objects[layer.object_index].animation_layers;
+                        let configured = graph
+                            .scene
+                            .objects
+                            .get(layer.object_index)
+                            .map(|o| o.animation_layers.as_slice())
+                            .unwrap_or_default();
                         let mut clips: Vec<_> = configured
                             .iter()
                             .filter(|clip| resolve_bound_bool(&clip.visible, &graph.user_props))
@@ -9550,10 +9571,19 @@ impl SceneRenderer {
                         });
                     } else if let Some(group) = &fx.group {
                         let draw = &group.base;
+                        // The group's own tint (colour × brightness,
+                        // alpha) multiplies HERE, at the group base copy
+                        // into FboA — the same position an image layer's
+                        // base tint takes, so the group's effect passes
+                        // process the tinted composite and the final
+                        // composite draw stays untinted (once only).
                         queue.write_buffer(
                             &draw.uniform,
                             0,
-                            bytemuck::bytes_of(&SimpleUniforms::new(Mat4::IDENTITY, Vec4::ONE)),
+                            bytemuck::bytes_of(&SimpleUniforms::new(
+                                Mat4::IDENTITY,
+                                direct_tint(layer.color, layer.brightness, layer.alpha),
+                            )),
                         );
                         let pipeline = &self.composite_pipelines[&(FBO_FORMAT, BlendMode::Normal)];
                         run_pass(encoder, "scene_layer_group_base", view, transparent, |rp| {
@@ -9790,6 +9820,15 @@ impl SceneRenderer {
                             },
                             if color_blend {
                                 Vec4::splat(layer.color_blend_mode as f32)
+                            } else if fx.is_composition && fx.group.is_none() {
+                                // Non-group composition (samples-scene
+                                // copy at DrawBase): that copy stays
+                                // untinted (it is the scene snapshot the
+                                // effects sample), so the layer tint
+                                // multiplies once HERE at the final
+                                // composite. Group compositions already
+                                // tinted at the group base above.
+                                direct_tint(layer.color, layer.brightness, layer.alpha)
                             } else {
                                 Vec4::ONE
                             },

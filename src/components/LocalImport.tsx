@@ -93,6 +93,12 @@ export const LocalImport: React.FC<{
   // pointerUp; consumed by the next trigger click / pick; a guarded
   // 0ms failsafe clears a stale arm whose click never lands.
   const suppressClickAfterDragOffRef = useRef(false);
+  // Generation token for the drag-off arm (round-52): every arm
+  // increments it, so the choosing effect's mount-time cleanup can
+  // tell a STALE arm (token unchanged since mount → consume) from an
+  // in-session re-arm (token bumped → survive to suppress the
+  // imminent retargeted click).
+  const suppressClickAfterDragOffGenRef = useRef(0);
   // Closed-menu trigger press (round-51): a touch/pen press that began on
   // the trigger while the menu was CLOSED has no choosing-effect press
   // tracking, yet implicit pointer capture retargets its drag-off release
@@ -130,11 +136,21 @@ export const LocalImport: React.FC<{
     // successful install — the 0ms callback cannot run until this task
     // ends, so arming after scheduling still precedes the failsafe firing.
     let timerInstalled = false;
+    // This arm's generation: bumped only when the arm actually lands
+    // (below), and the failsafe clears only while THIS generation is
+    // still current — a stale arm's failsafe must not disarm a newer
+    // in-session re-arm.
+    const armGen = suppressClickAfterDragOffGenRef.current + 1;
     try {
-      window.setTimeout(() => { suppressClickAfterDragOffRef.current = false; }, 0);
+      window.setTimeout(() => {
+        if (suppressClickAfterDragOffGenRef.current === armGen) suppressClickAfterDragOffRef.current = false;
+      }, 0);
       timerInstalled = true;
     } catch { timerInstalled = false; } finally {
-      if (timerInstalled) suppressClickAfterDragOffRef.current = true;
+      if (timerInstalled) {
+        suppressClickAfterDragOffGenRef.current = armGen;
+        suppressClickAfterDragOffRef.current = true;
+      }
     }
   };
 
@@ -391,8 +407,11 @@ export const LocalImport: React.FC<{
     // swallowing the next FRESH Escape: window blur / page-hide clear it,
     // and the failsafe timeout armed in the choosing effect bounds it
     // even when neither fires.
-    const onWindowBlur = () => clearSuppressEscapeGuard();
-    const onVisibility = () => { if (documentIsHidden()) clearSuppressEscapeGuard(); };
+    // Window blur / page-hide also drops a pending closed-trigger
+    // press (round-52): its pointerup may never land, and a stale
+    // press must not arm suppression on a later unrelated release.
+    const onWindowBlur = () => { clearSuppressEscapeGuard(); closedTriggerPressRef.current = null; };
+    const onVisibility = () => { if (documentIsHidden()) { clearSuppressEscapeGuard(); closedTriggerPressRef.current = null; } };
     // Closed-menu trigger drag-off (round-51): consume the pending press
     // recorded at trigger pointerdown. A release OUTSIDE the snapshot rect
     // arms the touch/pen click suppression (consumed by the trigger's
@@ -522,6 +541,10 @@ export const LocalImport: React.FC<{
     // cleanup to suppress the imminent retargeted click, which consumes
     // it (trigger onClick / pick) or the failsafe clears it.
     const armedAtEffectMount = suppressClickAfterDragOffRef.current;
+    // Generation recorded at mount (round-52): the cleanup below
+    // consumes the arm only while this token is still current — an
+    // in-session re-arm bumps it and survives the cleanup.
+    const dragOffGenAtEffectMount = suppressClickAfterDragOffGenRef.current;
     const away = (event: Event) => { if (!safeContains(root.current, safeEventTarget(event))) setChoosing(false); };
     const key = (event: KeyboardEvent) => {
       // Guarded key/repeat reads + swallow calls (see onEscapeDown).
@@ -742,8 +765,8 @@ export const LocalImport: React.FC<{
     // click/drag-off, restore the trigger when focus was inside the menu
     // (or stranded on <body>) — otherwise the focused item unmounts and
     // focus is dropped with no recovery.
-    const windowBlur = () => { clearItemPress(); setChoosing(false); restoreTriggerFocusIfInside(); };
-    const visibility = () => { if (documentIsHidden()) { clearItemPress(); setChoosing(false); restoreTriggerFocusIfInside(); } };
+    const windowBlur = () => { clearItemPress(); closedTriggerPressRef.current = null; setChoosing(false); restoreTriggerFocusIfInside(); };
+    const visibility = () => { if (documentIsHidden()) { clearItemPress(); closedTriggerPressRef.current = null; setChoosing(false); restoreTriggerFocusIfInside(); } };
     const focusOut = (event: FocusEvent) => {
       // Tabbing past the last item (or focus leaving the popover any other way) closes it,
       // so aria-expanded never reports an open menu that focus has already left.
@@ -810,8 +833,11 @@ export const LocalImport: React.FC<{
         }
       } finally {
         try { clearItemPress(); } catch { /* trailing clear is best-effort */ }
-        // Item unmount-close consumes a stale arm (see armedAtEffectMount).
-        if (armedAtEffectMount) suppressClickAfterDragOffRef.current = false;
+        // Item unmount-close consumes a stale arm (see armedAtEffectMount)
+        // — only while its generation is unchanged since mount: an arm
+        // RE-armed during this session carries a newer token and must
+        // survive to suppress the imminent retargeted click (round-52).
+        if (armedAtEffectMount && suppressClickAfterDragOffGenRef.current === dragOffGenAtEffectMount) suppressClickAfterDragOffRef.current = false;
       }
     };
   }, [choosing]);

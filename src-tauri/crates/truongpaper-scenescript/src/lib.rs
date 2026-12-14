@@ -4199,6 +4199,10 @@ globalThis.__WEColor = {
         // put `extends` at statement start, where it is a bare
         // identifier, not the class-heritage keyword.
         let __sawLTsinceToken48 = false;
+        // Round-52 #3: whether the block comment currently being
+        // scanned has contained a LineTerminator (evaluated for
+        // newline-ASI at its close; see __declAsiPop52 below).
+        let __blockCommentHadLT52 = false;
         // Round-49 #4: depth snapshot per '{' (parallel to
         // __braceKind45), so a '#' directly in a class body (no nested
         // bracket/brace/template since the class '{') can be told from
@@ -4577,7 +4581,12 @@ globalThis.__WEColor = {
             let k49 = pos49 + 1;
             while (k49 < n) {
                 const c49 = src[k49];
-                if (c49 === '\\') { k49 += 2; continue; }
+                // Round-52 #5: a backslash-CRLF escape is one
+                // LineTerminatorSequence, so skip both halves;
+                // skipping only the CR left the LF to end the
+                // string early (and bailed the import/export
+                // specifier count below uncharged).
+                if (c49 === '\\') { k49 += src[k49 + 1] === '\r' && src[k49 + 2] === '\n' ? 3 : 2; continue; }
                 if (c49 === quote49) return k49 + 1;
                 if (c49 === '\n' || c49 === '\r') return k49;
                 k49++;
@@ -4832,6 +4841,71 @@ globalThis.__WEColor = {
                 fr.elemStarted = true;
             }
         };
+        // Round-52 #1/#2/#3: the newline-ASI declaration-frame pop,
+        // factored out of the whitespace branch so the same test
+        // runs at a LineTerminator in code (\n, \r, U+2028/U+2029 --
+        // a lone \r is a terminator exactly like the others, and a
+        // CRLF pair is evaluated once by its callers), at the
+        // terminator ending a // or HTML-like line comment, and at
+        // the close of a block comment that contained a terminator.
+        // from52 is where the next-token lookahead starts skipping
+        // whitespace (the terminator position, or just past `*/`).
+        // An ASI pop needs an expression-COMPLETE previous token
+        // (Round-48 #4), and does not fire when the next token
+        // continues the initializer: member/call/index/tag
+        // openers, binary operators, `in`/`instanceof`, a `{` or
+        // identifier after a pending function/class/typeof/await
+        // head. Round-52 #2 exclusions from the continuation set:
+        // a `!` NOT followed by `=` (a prefix `!` starts a new
+        // statement; `!=`/`!==` still continue), `~` always (it is
+        // only ever a prefix operator), a prefix `++`/`--` at line
+        // start (postfix ++/-- may not cross a LineTerminator, so
+        // `a` <newline> `++x` is two statements), and a `.`
+        // followed by a digit (a numeric literal such as `.5`
+        // starting a new statement, not member access). Keeping
+        // the frame across such a terminator left it in
+        // initializer mode for the following tokens' comma to put
+        // it in binding mode, swallowing a following
+        // `let {pattern}` (2000 bindings) as an expression frame.
+        const __declAsiPop52 = (from52) => {
+            if (!__declStack35.length) return;
+            const ctxN = __declStack35[__declStack35.length - 1];
+            if (ctxN.brackets.length || !(ctxN.mode === 'afterBinding' || ctxN.mode === 'initializer')) return;
+            const lastCh = prevSig ? prevSig[prevSig.length - 1] : '';
+            const complete52 = prevIsValue43 && !!lastCh && (isIdChar(lastCh.charCodeAt(0)) || lastCh === ')' || lastCh === ']' || lastCh === '}' || lastCh === '\'' || lastCh === '"' || lastCh === '`' || prevSig === '++' || prevSig === '--');
+            if (!complete52) return;
+            let j2 = from52;
+            while (j2 < n && (src[j2] === ' ' || src[j2] === '\t' || src[j2] === '\r' || src[j2] === '\n' || src[j2] === '\v' || src[j2] === '\f' || isUnicodeSep43(src.charCodeAt(j2)))) j2++;
+            if (j2 >= n) return;
+            const nc = src[j2];
+            let nextWord52 = '';
+            let nextIsId52 = false;
+            if (isIdStart(src.charCodeAt(j2)) || (nc === '\\' && __isEscIdStart48(j2))) {
+                nextIsId52 = true;
+                let k2 = j2;
+                while (k2 < n) {
+                    if (src[k2] === '\\') {
+                        const e52 = __unicodeEscape48(k2);
+                        if (!e52 || !isIdChar(e52[0])) break;
+                        k2 = e52[1];
+                        continue;
+                    }
+                    if (!isIdChar(src.charCodeAt(k2))) break;
+                    k2++;
+                }
+                nextWord52 = src.slice(j2, k2);
+            }
+            const fnBodyPending48 = prevSig === ')' && (!!__closedParenBodyKind46 || __closedParenMethod46);
+            const fnHeadPending48 = __paramPendingFn44;
+            const classHead48 = __classHeadTop46();
+            const classHeadPending48 = !!classHead48 && classHead48.braceDepth === __braceDepth46 && classHead48.bracketDepth === __bracketDepth45 && classHead48.tplDepth === tplBrace.length;
+            const awaitOperand49 = prevSig === 'await' && !__awaitMember49;
+            const cont52 = (nc === '.' && !(src[j2 + 1] >= '0' && src[j2 + 1] <= '9')) || nc === ',' || nc === '=' || nc === '?' || nc === ':' || (nc === '+' && src[j2 + 1] !== '+') || (nc === '-' && src[j2 + 1] !== '-') || nc === '*' || nc === '/' || nc === '%' || nc === '<' || nc === '>' || nc === '&' || nc === '|' || nc === '^' || (nc === '!' && src[j2 + 1] === '=') || nc === '(' || nc === '[' || nc === '`'
+                || (nc === '{' && (fnBodyPending48 || classHeadPending48 || prevSig === 'typeof' || awaitOperand49))
+                || (nextIsId52 && (fnHeadPending48 || classHeadPending48 || prevSig === 'typeof' || prevSig === 'extends' || awaitOperand49))
+                || (awaitOperand49 && (nc === '"' || nc === '\'' || (nc >= '0' && nc <= '9')));
+            if (!cont52 && nextWord52 !== 'in' && nextWord52 !== 'instanceof') __declStack35.pop();
+        };
         if (paramString44) {
             // Function-constructor parameter string: scan it as the
             // contents of a synthetic definite parameter list (its
@@ -4858,22 +4932,46 @@ globalThis.__WEColor = {
             const cc = src.charCodeAt(i);
             if (mode === 'single' || mode === 'double') {
                 const quote = mode === 'single' ? '\'' : '"';
-                if (ch === '\\') { i += 2; continue; }
+                // Round-52 #5: a backslash-CRLF escape is one
+                // LineTerminatorSequence, so skip all three code
+                // units. Skipping only `\<CR>` left the LF to end
+                // the string here, re-entering string mode at the
+                // real closing quote and hiding the following
+                // declarators in a phantom string.
+                if (ch === '\\') { i += src[i + 1] === '\r' && src[i + 2] === '\n' ? 3 : 2; continue; }
                 if (ch === quote || ch === '\n') { mode = 'code'; __pendingDeclName45 = ''; __arrowBody45 = false; regexAllowed = false; prevSig = quote; prevIsValue43 = true; i++; continue; }
                 i++; continue;
             }
             if (mode === 'template') {
                 if (ch === '\\') { i += 2; continue; }
                 if (ch === '`') { mode = 'code'; __pendingDeclName45 = ''; __arrowBody45 = false; regexAllowed = false; prevSig = '`'; prevIsValue43 = true; i++; continue; }
-                if (ch === '$' && src[i + 1] === '{') { tplBrace.push(0); __bracketStack44.push({ opener: '{', kind: 'template', mode: 'initializer', afterColon: false, elemStarted: false }); mode = 'code'; __pendingDeclName45 = ''; __arrowBody45 = false; regexAllowed = true; prevSig = '${'; prevIsValue43 = false; i += 2; continue; }
+                // Round-52 #4: `${` opens a declaration EXPRESSION
+                // frame (like a `{` in initializer position), so a
+                // comma operator inside the substitution does not
+                // bump the declarator count or put the enclosing
+                // declaration frame in binding mode -- the latter
+                // left it unpopped at the following newline, and a
+                // following `let {pattern}` was swallowed as an
+                // expression-frame object instead of a pattern.
+                // The matching substitution `}` closes it below.
+                if (ch === '$' && src[i + 1] === '{') { tplBrace.push(0); __declOpen35('{'); __bracketStack44.push({ opener: '{', kind: 'template', mode: 'initializer', afterColon: false, elemStarted: false }); mode = 'code'; __pendingDeclName45 = ''; __arrowBody45 = false; regexAllowed = true; prevSig = '${'; prevIsValue43 = false; i += 2; continue; }
                 i++; continue;
             }
             // Round-43: a // comment ends at ANY LineTerminator
             // (\r, U+2028, U+2029 as well as \n), not just \n —
             // otherwise code after a CR/LS/PS-terminated comment was
             // scanned as comment text and its declarators escaped.
-            if (mode === 'lineComment') { if (isLineTerm43(ch)) { mode = 'code'; __sawLTsinceToken48 = true; if (__restricted46) __restrictedLT46 = true; } i++; continue; }
-            if (mode === 'blockComment') { if (isLineTerm43(ch)) { __sawLTsinceToken48 = true; if (__restricted46) __restrictedLT46 = true; } if (ch === '*' && src[i + 1] === '/') { mode = 'code'; i += 2; continue; } i++; continue; }
+            // Round-52 #3: a LineTerminator ending a // or HTML-like
+            // line comment (or inside a block comment, evaluated at
+            // its close below) is an ASI terminator for the
+            // declaration frame exactly like one in code whitespace;
+            // without evaluating the pop in these branches the frame
+            // survived across the comment, and a comma after it put
+            // it in binding mode, swallowing a following
+            // `let {pattern}` uncharged. A CRLF terminator is
+            // consumed as one sequence (evaluated once).
+            if (mode === 'lineComment') { if (isLineTerm43(ch)) { mode = 'code'; __sawLTsinceToken48 = true; if (__restricted46) __restrictedLT46 = true; __declAsiPop52(i); if (ch === '\r' && src[i + 1] === '\n') i++; } i++; continue; }
+            if (mode === 'blockComment') { if (isLineTerm43(ch)) { __sawLTsinceToken48 = true; if (__restricted46) __restrictedLT46 = true; __blockCommentHadLT52 = true; } if (ch === '*' && src[i + 1] === '/') { mode = 'code'; i += 2; const hadLT52 = __blockCommentHadLT52; __blockCommentHadLT52 = false; if (hadLT52) __declAsiPop52(i); continue; } i++; continue; }
             if (mode === 'regex') {
                 // Round-51 #1: a regex ends (natively, with an error)
                 // at ANY LineTerminator, not just \n: \r, U+2028 and
@@ -4909,7 +5007,7 @@ globalThis.__WEColor = {
             if (__isHtmlOpen50(i)) { mode = 'lineComment'; i += 4; continue; }
             if (__isHtmlClose50(i)) { mode = 'lineComment'; i += 3; continue; }
             if (ch === '/' && src[i + 1] === '/') { mode = 'lineComment'; i += 2; continue; }
-            if (ch === '/' && src[i + 1] === '*') { mode = 'blockComment'; i += 2; continue; }
+            if (ch === '/' && src[i + 1] === '*') { mode = 'blockComment'; __blockCommentHadLT52 = false; i += 2; continue; }
             if (ch === '/') {
                 __pendingDeclName45 = ''; __arrowBody45 = false;
                 if (regexAllowed) { mode = 'regex'; regexClass = false; __paramMark44(); __paramPendingFn44 = false; i++; continue; }
@@ -4921,7 +5019,7 @@ globalThis.__WEColor = {
             if (ch === '`') { mode = 'template'; __paramMark44(); __paramPendingFn44 = false; __pendingDeclName45 = ''; __arrowBody45 = false; i++; continue; }
             if (ch === '{') { if (tplBrace.length) tplBrace[tplBrace.length - 1]++; const braceKind45 = __braceKindForOpen45(); __braceKind45.push(braceKind45); __bracketDepth45++; __braceDepth46++; __braceSnap49.push({ kind: braceKind45, bracketDepth: __bracketDepth45, braceDepth: __braceDepth46, tplDepth: tplBrace.length }); __restricted46 = ''; __restrictedLT46 = false; __declOpen35('{'); __paramOpen44('{'); __pendingDeclName45 = ''; __arrowBody45 = false; prevSig = '{'; regexAllowed = true; prevIsValue43 = false; i++; continue; }
             if (ch === '}') {
-                if (tplBrace.length && tplBrace[tplBrace.length - 1] === 0) { tplBrace.pop(); __paramClose44('}'); __pendingDeclName45 = ''; __arrowBody45 = false; mode = 'template'; i++; continue; }
+                if (tplBrace.length && tplBrace[tplBrace.length - 1] === 0) { tplBrace.pop(); __declClose35('}'); __paramClose44('}'); __pendingDeclName45 = ''; __arrowBody45 = false; mode = 'template'; i++; continue; }
                 if (tplBrace.length) tplBrace[tplBrace.length - 1]--;
                 __declClose35('}');
                 __paramPendingFn44 = false; __paramClose44('}');
@@ -5223,67 +5321,14 @@ globalThis.__WEColor = {
                 // Round-46 #4: record a LineTerminator seen since a
                 // pending return/yield (the comment branches above do
                 // the same for terminators inside/ending comments).
-                if (isLineTerm43(ch)) { __sawLTsinceToken48 = true; if (__restricted46) __restrictedLT46 = true; }
-                // Round-43: U+2028/U+2029 are LineTerminators, so the
-                // newline-ASI frame pop fires for them exactly as \n.
-                if ((ch === '\n' || ch === '\u2028' || ch === '\u2029') && __declStack35.length) {
-                    const ctxN = __declStack35[__declStack35.length - 1];
-                    if (!ctxN.brackets.length && (ctxN.mode === 'afterBinding' || ctxN.mode === 'initializer')) {
-                        const lastCh = prevSig ? prevSig[prevSig.length - 1] : '';
-                        // Round-48 #4: an ASI pop needs an
-                        // expression-COMPLETE previous token, not
-                        // merely an identifier-shaped last char:
-                        // keywords that expect an operand (`typeof`,
-                        // `extends`, `new`, ...) and prefix ++/--
-                        // end in identifier chars / fail prevIsValue.
-                        // A `{` or identifier after a pending head
-                        // (function awaiting its name/`(`/body, a
-                        // class head awaiting name/`extends`/heritage/
-                        // body, a typeof operand) is a continuation
-                        // of the initializer, not a new statement, so
-                        // those heads keep the frame across the
-                        // newline and later declarator commas count.
-                        const complete35 = prevIsValue43 && !!lastCh && (isIdChar(lastCh.charCodeAt(0)) || lastCh === ')' || lastCh === ']' || lastCh === '}' || lastCh === '\'' || lastCh === '"' || lastCh === '`' || prevSig === '++' || prevSig === '--');
-                        if (complete35) {
-                            let j2 = i + 1;
-                            while (j2 < n && (src[j2] === ' ' || src[j2] === '\t' || src[j2] === '\r' || src[j2] === '\n' || src[j2] === '\v' || src[j2] === '\f' || isUnicodeSep43(src.charCodeAt(j2)))) j2++;
-                            if (j2 < n) {
-                                const nc = src[j2];
-                                let nextWord35 = '';
-                                let nextIsId35 = false;
-                                if (isIdStart(src.charCodeAt(j2)) || (nc === '\\' && __isEscIdStart48(j2))) {
-                                    nextIsId35 = true;
-                                    let k2 = j2;
-                                    while (k2 < n) {
-                                        if (src[k2] === '\\') {
-                                            const e35 = __unicodeEscape48(k2);
-                                            if (!e35 || !isIdChar(e35[0])) break;
-                                            k2 = e35[1];
-                                            continue;
-                                        }
-                                        if (!isIdChar(src.charCodeAt(k2))) break;
-                                        k2++;
-                                    }
-                                    nextWord35 = src.slice(j2, k2);
-                                }
-                                const fnBodyPending48 = prevSig === ')' && (!!__closedParenBodyKind46 || __closedParenMethod46);
-                                const fnHeadPending48 = __paramPendingFn44;
-                                const classHead48 = __classHeadTop46();
-                                const classHeadPending48 = !!classHead48 && classHead48.braceDepth === __braceDepth46 && classHead48.bracketDepth === __bracketDepth45 && classHead48.tplDepth === tplBrace.length;
-                                // Round-49 #2: a genuine `await`/`typeof`
-                                // operator is operand-expecting, so a
-                                // newline before its `{`/identifier operand
-                                // is a continuation, not ASI (a member
-                                // `o.await` is a complete value and pops).
-                                const awaitOperand49 = prevSig === 'await' && !__awaitMember49;
-                                const cont35 = nc === '.' || nc === ',' || nc === '=' || nc === '?' || nc === ':' || nc === '+' || nc === '-' || nc === '*' || nc === '/' || nc === '%' || nc === '<' || nc === '>' || nc === '&' || nc === '|' || nc === '^' || nc === '!' || nc === '~' || nc === '(' || nc === '[' || nc === '`'
-                                    || (nc === '{' && (fnBodyPending48 || classHeadPending48 || prevSig === 'typeof' || awaitOperand49))
-                                    || (nextIsId35 && (fnHeadPending48 || classHeadPending48 || prevSig === 'typeof' || prevSig === 'extends' || awaitOperand49))
-                                    || (awaitOperand49 && (nc === '"' || nc === '\'' || (nc >= '0' && nc <= '9')));
-                                if (!cont35 && nextWord35 !== 'in' && nextWord35 !== 'instanceof') __declStack35.pop();
-                            }
-                        }
-                    }
+                if (isLineTerm43(ch)) {
+                    __sawLTsinceToken48 = true; if (__restricted46) __restrictedLT46 = true;
+                    // Round-52 #1: a lone \r is a LineTerminator for
+                    // the ASI pop exactly like \n/U+2028/U+2029
+                    // (Round-43), and a CRLF pair is one terminator:
+                    // evaluate once here and consume the LF below.
+                    __declAsiPop52(i);
+                    if (ch === '\r' && src[i + 1] === '\n') i++;
                 }
                 i++; continue;
             }
@@ -21821,6 +21866,261 @@ export function update(v) { return v; }",
         )
         .unwrap();
         assert_eq!(step(&e)["okfnnamed51"], "1000");
+    }
+
+    #[test]
+    fn round52_asi_decl_frame_bypasses() {
+        // Round-52 ASI / declaration-frame scanner bypasses. Common
+        // shape: a construct that must end (or not continue) the
+        // enclosing declaration frame leaves the scanner in that
+        // frame, a following comma puts it in binding mode, and a
+        // following `let {2000 names} = {}` is swallowed as a
+        // binding-name/object-expression instead of a pattern, so
+        // its 2000 bindings go uncharged. Every bypass payload must
+        // RangeError; the plain-\n controls (already RangeError)
+        // must match, and genuine continuations (binary operators,
+        // member access, declarator commas) must keep counting the
+        // declarators behind them.
+        // #1 a lone \r is a LineTerminator for the ASI pop, exactly
+        // like \n/U+2028/U+2029, with CRLF evaluated as one.
+        // #2 ASI continuation exclusions: `!` not followed by `=`
+        // (!= / !== still continue), `~` always, prefix ++/-- at
+        // line start, and `.` followed by a digit.
+        // #3 the ASI pop also runs when the terminator ending a //
+        // or HTML-like line comment, or inside a block comment.
+        // #4 `${` opens a declaration expression frame, so commas
+        // inside a template substitution neither count nor put the
+        // enclosing frame in binding mode.
+        // #5 a backslash-CRLF string escape is one
+        // LineTerminatorSequence in both the main scanner and
+        // __skipString49 (prescan import/export specifier strings).
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(30));
+        let out1 = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 const pat = (n) => '{' + names(n) + '}';
+                 parts.push(att(() => String(eval('let a=1\rx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\nx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\r\nx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\r!x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\r+2,' + names(2000) + ';a'))));
+                 parts.push(att(() => String(eval('let a=1\r\n+2,' + names(2000) + ';a'))));
+                 parts.push(String(eval('let a=1\r+2; a')));
+                 parts.push(String(eval('let a=1\r,b=2; a+b')));
+                 parts.push(String(eval('let a=1\r\n+2; a')));
+                 parts.push(String(eval('let a=1\n+2; a')));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out1,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|3|3|3|3"
+        );
+        let out2 = run(
+            &e,
+            "r",
+            "L2",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 const pat = (n) => '{' + names(n) + '}';
+                 parts.push(att(() => String(eval('let a=1\n!x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\n~x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\n++x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\n--x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\n.5,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\nx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\n!=2,' + names(2000) + ';a'))));
+                 parts.push(att(() => String(eval('let a=1\n!==2,' + names(2000) + ';a'))));
+                 parts.push(att(() => String(eval('let a=1\n+2,' + names(2000) + ';a'))));
+                 parts.push(att(() => String(eval('let a=1\n-2,' + names(2000) + ';a'))));
+                 parts.push(att(() => String(eval('let a=1\n.toString(),' + names(2000) + ';a'))));
+                 parts.push(String(eval('let a=1\n!=2; String(a)')));
+                 parts.push(String(eval('let a=1\n+2; a')));
+                 parts.push(String(eval('let a=1\n-2; a')));
+                 parts.push(String(eval('let a=1\n.toString(); a')));
+                 parts.push(String(eval('let a=1\n.5; a')));
+                 parts.push(String(eval('let x=2; let a=1\n!x; a')));
+                 parts.push(String(eval('let x=2; let a=1\n++x; a+x')));
+                 parts.push(String(eval('let x=2; let a=1\n~x; a')));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out2,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|true|3|-1|1|1|1|4|1"
+        );
+        let out3 = run(
+            &e,
+            "r",
+            "L3",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 const pat = (n) => '{' + names(n) + '}';
+                 parts.push(att(() => String(eval('let a=1//c\nx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1//c\rx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1//c\r\nx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1/*c\nc*/x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1/*c\rc*/x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1/*c\r\nc*/x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1<!--c\nx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\n-->c\nx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\nx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1/*c\nc*/+2,' + names(2000) + ';a'))));
+                 parts.push(att(() => String(eval('let a=1//c\n+2,' + names(2000) + ';a'))));
+                 parts.push(String(eval('let a=1/*c\nc*/+2; a')));
+                 parts.push(String(eval('let a=1//c\n+2; a')));
+                 parts.push(String(eval('let a=1<!--c\n+2; a')));
+                 parts.push(String(eval('let a=1/*c*/+2; a')));
+                 parts.push(String(eval('var x=2; let a=1//c\nx=3; a+x')));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out3,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|3|3|3|3|4"
+        );
+        let out4 = run(
+            &e,
+            "r",
+            "L4",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 const pat = (n) => '{' + names(n) + '}';
+                 parts.push(att(() => String(eval('let a=`${1,2}`\nlet' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=`${1}`\nlet' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=`${`x${1,2}y`}`\nlet' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=`${1,2}`\rlet' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=`${1,2}`;let' + pat(2000) + '={};1'))));
+                 parts.push(String(eval('let a=`${1,2}`,b=3; a+b')));
+                 parts.push(String(eval('let t=`x,y ${1,2}`; t')));
+                 parts.push(String(eval('let {a=`${1,2}`,b=3}={}; a+b')));
+                 parts.push(String(eval('let a=`${`x${1,2}y`}`; a')));
+                 parts.push(String(eval('let a=[`${1,2}`]; a[0]')));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out4,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|23|x,y 2|23|x2y|2"
+        );
+        let out5 = run(
+            &e,
+            "r",
+            "L5",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 const pat = (n) => '{' + names(n) + '}';
+                 parts.push(att(() => String(eval('let s="\\\r\nq";let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let s="\\\nq";let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let s="\\\rq";let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let s=\'\\\r\nq\';let' + pat(2000) + '={};1'))));
+                 parts.push(String(eval('let s="a\\\r\nb"; s')));
+                 parts.push(String(eval('let s="a\\\nb"; s')));
+                 parts.push(String(eval('let s=\'a\\\r\nb\'; s')));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out5,
+            "XRangeError|XRangeError|XRangeError|XRangeError|ab|ab|ab"
+        );
+        // #1/#3/#4/#5 through the registration prescan, plus #5's
+        // __skipString49 paths (import/export specifier strings).
+        let joined52 = |n: usize, f: &dyn Fn(usize) -> String| -> String {
+            (0..n).map(|i| f(i)).collect::<Vec<_>>().join(",")
+        };
+        let decl_names52 = joined52(2000, &|i| format!("a{i}"));
+        let err = e
+            .register_property_script(
+                "bigr52",
+                "L",
+                &format!("let a52=1\rx,let{{{decl_names52}}}={{}}; export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let err = e
+            .register_property_script(
+                "bigblock52",
+                "L",
+                &format!("let a52=1/*c\nc*/x,let{{{decl_names52}}}={{}}; export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let mut tpl52 = String::from("let a52=`${1,2}`\nlet{");
+        tpl52.push_str(&decl_names52);
+        tpl52.push_str("}={}; export function update(v) { return v; }");
+        let err = e
+            .register_property_script("bigtpl52", "L", &tpl52, "0")
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let mut str52 = String::from("let s52=\"a\\\r\nb\";let{");
+        str52.push_str(&decl_names52);
+        str52.push_str("}={}; export function update(v) { return v; }");
+        let err = e
+            .register_property_script("bigstr52", "L", &str52, "0")
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let mut imp52 = String::from("import {\"a\\\r\nb\" as a0, ");
+        for i in 1..2000 {
+            if i > 1 {
+                imp52.push(',');
+            }
+            imp52.push_str(&format!("x as a{i}"));
+        }
+        imp52.push_str("} from 'WEColor'; export function update(v) { return v; }");
+        let err = e
+            .register_property_script("bigimp52", "L", &imp52, "0")
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let mut exp52 = String::from("export {\"a\\\r\nb\" as e0, ");
+        for i in 1..2000 {
+            if i > 1 {
+                exp52.push(',');
+            }
+            exp52.push_str(&format!("x as e{i}"));
+        }
+        exp52.push_str("} from 'WEColor'; export function update(v) { return v; }");
+        let err = e
+            .register_property_script("bigexp52", "L", &exp52, "0")
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let mut expas52 = String::from("export {x as \"a\\\r\nb\", ");
+        for i in 1..2000 {
+            if i > 1 {
+                expas52.push(',');
+            }
+            expas52.push_str(&format!("x as e{i}"));
+        }
+        expas52.push_str("} from 'WEColor'; export function update(v) { return v; }");
+        let err = e
+            .register_property_script("bigexpas52", "L", &expas52, "0")
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        // Small legit forms of #1/#4/#5 register and run cleanly.
+        e.register_property_script(
+            "ok52",
+            "L",
+            "let a52 = `x${1,2}`\nlet {b52} = {b52: 3};\nlet s52 = \"a\\\r\nb\";\nexport function update(v) { return a52.length + b52 + s52.length; }",
+            "0",
+        )
+        .unwrap();
+        assert_eq!(step(&e)["ok52"], "7");
     }
 
     #[test]

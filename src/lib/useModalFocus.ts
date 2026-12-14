@@ -2640,6 +2640,70 @@ function collectFocusable(root: HTMLElement): HTMLElement[] {
  *  container descendant tests); nested calls must not re-gather popovers. */
 let gatheringPortaledPopovers = false;
 
+/** Portaled/top-layer popover ROOTS gathered for `root` (round-52
+ *  extraction): every popover whose invoker is in scope (or which is
+ *  itself contained in `root` / an already-gathered popover), iterated
+ *  to a fixpoint. `tabbableIn` consumes this for its item list; the
+ *  inside-helper below consumes the roots directly for ELEMENT
+ *  containment (a focused non-tabbable inside a gathered popover is
+ *  still inside `root`'s territory). Re-entrancy-guarded like the
+ *  original inline block: a nested call while gathering reads []. */
+function gatheredPortaledPopoverRoots(root: HTMLElement): Element[] {
+  if (gatheringPortaledPopovers) return [];
+  gatheringPortaledPopovers = true;
+  let includedPopovers: Element[] = [];
+  try {
+    const scanRoots: Element[] = [];
+    try { scanRoots.push(topmostComposedAncestor(root)); } catch { /* detached root */ }
+    try {
+      const docEl = root.ownerDocument?.documentElement;
+      if (docEl && !scanRoots.includes(docEl)) scanRoots.push(docEl);
+    } catch { /* no document */ }
+    const seenElements = new Set<Element>();
+    const candidatePopovers: Element[] = [];
+    for (const scanRoot of scanRoots) {
+      for (const el of allTreeElements(scanRoot)) {
+        if (seenElements.has(el)) continue;
+        seenElements.add(el);
+        if (isPopoverElement(el)) candidatePopovers.push(el);
+      }
+    }
+    const preferredTriggers = [...seenElements];
+    const inScope = (el: Element | null | undefined): boolean => {
+      if (!el) return false;
+      try {
+        if (el === (root as Element) || composedContains(root, el)) return true;
+      } catch { /* keep checking */ }
+      return includedPopovers.some((p) => {
+        try { return p === el || composedContains(p, el); } catch { return false; }
+      });
+    };
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (const popoverEl of candidatePopovers) {
+        if (includedPopovers.includes(popoverEl)) continue;
+        let include = false;
+        try {
+          if (popoverEl === (root as Element) || composedContains(root, popoverEl)
+            || includedPopovers.some((p) => composedContains(p, popoverEl))) include = true;
+        } catch { /* fall through to the trigger check */ }
+        if (!include) {
+          // EVERY trigger naming this popover qualifies (an in-dialog
+          // trigger counts even when an earlier out-of-dialog button
+          // declares the same popover id and wins the single-trigger
+          // lookup).
+          const triggers = findAllPopoverTriggers(popoverEl, preferredTriggers);
+          if (triggers.some((trigger) => inScope(trigger))) include = true;
+        }
+        if (include) { includedPopovers.push(popoverEl); progressed = true; }
+      }
+    }
+  } catch { includedPopovers = []; /* gathering is best-effort */ }
+  gatheringPortaledPopovers = false;
+  return includedPopovers;
+}
+
 function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HTMLElement[] {
   // Per-element guarded isTabbable: one element whose tabbability
   // reads throw (foreign stub/mocked getter) is SKIPPED instead of
@@ -2655,63 +2719,17 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
   // trigger authority as popoverTriggerFor below; nested popovers iterate
   // to a fixpoint (a popover whose invoker sits in an included popover).
   if (!gatheringPortaledPopovers) {
-    gatheringPortaledPopovers = true;
-    try {
-      const scanRoots: Element[] = [];
-      try { scanRoots.push(topmostComposedAncestor(root)); } catch { /* detached root */ }
+    // Gathered roots via the shared extraction (round-52); the
+    // re-entrancy guard inside it keeps nested tabbableIn calls
+    // (scroll-container descendant tests) from re-gathering.
+    for (const popoverEl of gatheredPortaledPopoverRoots(root)) {
+      if (popoverEl === (root as Element)) continue;
       try {
-        const docEl = root.ownerDocument?.documentElement;
-        if (docEl && !scanRoots.includes(docEl)) scanRoots.push(docEl);
-      } catch { /* no document */ }
-      const seenElements = new Set<Element>();
-      const candidatePopovers: Element[] = [];
-      for (const scanRoot of scanRoots) {
-        for (const el of allTreeElements(scanRoot)) {
-          if (seenElements.has(el)) continue;
-          seenElements.add(el);
-          if (isPopoverElement(el)) candidatePopovers.push(el);
-        }
-      }
-      const preferredTriggers = [...seenElements];
-      const includedPopovers: Element[] = [];
-      const inScope = (el: Element | null | undefined): boolean => {
-        if (!el) return false;
-        try {
-          if (el === (root as Element) || composedContains(root, el)) return true;
-        } catch { /* keep checking */ }
-        return includedPopovers.some((p) => {
-          try { return p === el || composedContains(p, el); } catch { return false; }
-        });
-      };
-      let progressed = true;
-      while (progressed) {
-        progressed = false;
-        for (const popoverEl of candidatePopovers) {
-          if (includedPopovers.includes(popoverEl)) continue;
-          let include = false;
-          try {
-            if (popoverEl === (root as Element) || composedContains(root, popoverEl)
-              || includedPopovers.some((p) => composedContains(p, popoverEl))) include = true;
-          } catch { /* fall through to the trigger check */ }
-          if (!include) {
-            // EVERY trigger naming this popover qualifies (an in-dialog
-            // trigger counts even when an earlier out-of-dialog button
-            // declares the same popover id and wins the single-trigger
-            // lookup).
-            const triggers = findAllPopoverTriggers(popoverEl, preferredTriggers);
-            if (triggers.some((trigger) => inScope(trigger))) include = true;
-          }
-          if (include) { includedPopovers.push(popoverEl); progressed = true; }
-        }
-      }
-      for (const popoverEl of includedPopovers) {
-        if (popoverEl === (root as Element)) continue;
         for (const extra of collectFocusable(popoverEl as HTMLElement).filter(guardedIsTabbable)) {
           if (!items.includes(extra)) items.push(extra);
         }
-      }
-    } catch { /* popover gathering is best-effort: the flat walk above stands */ }
-    gatheringPortaledPopovers = false;
+      } catch { /* one popover's collection is best-effort */ }
+    }
   }
   // Radio groups (same tree root + same name + same form owner): only the checked
   // radio — or, when none is checked, the first enabled one — is a tab stop; every
@@ -3155,6 +3173,103 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
   return ordered;
 }
 
+/** Per-event caches for the inside-helper below (round-52): one
+ *  focusin handler may test the SAME root many times (every open
+ *  scope, every direct layer anchor, descendant-scope exclusions) —
+ *  `tabbableIn` and popover gathering per root are deduped by root
+ *  for the duration of that single event instead of rescanning the
+ *  document per check. */
+interface InsideCheckCache {
+  gatheredByRoot: Map<Element, Element[]>;
+  tabbableByRoot: Map<Element, HTMLElement[]>;
+}
+function newInsideCheckCache(): InsideCheckCache {
+  return { gatheredByRoot: new Map(), tabbableByRoot: new Map() };
+}
+function gatheredRootsCached(root: Element, cache?: InsideCheckCache): Element[] {
+  try {
+    const hit = cache?.gatheredByRoot.get(root);
+    if (hit) return hit;
+  } catch { /* cache unreadable: recompute below */ }
+  let roots: Element[] = [];
+  try { roots = gatheredPortaledPopoverRoots(root as HTMLElement); } catch { roots = []; }
+  try { cache?.gatheredByRoot.set(root, roots); } catch { /* cache write best-effort */ }
+  return roots;
+}
+function tabbableInCached(root: Element, cache?: InsideCheckCache): HTMLElement[] {
+  try {
+    const hit = cache?.tabbableByRoot.get(root);
+    if (hit) return hit;
+  } catch { /* cache unreadable: recompute below */ }
+  let items: HTMLElement[] = [];
+  try { items = tabbableIn(root as HTMLElement); } catch { items = []; }
+  try { cache?.tabbableByRoot.set(root, items); } catch { /* cache write best-effort */ }
+  return items;
+}
+/** aria-controls / aria-owns containment (round-52): BOTH attributes
+ *  are whitespace-separated IDREF LISTS (multi-IDREF) — every listed
+ *  id resolves in the ANCHOR's tree root (`elementByIdInTreeRoot`,
+ *  never the bare ownerDocument, so shadow-tree menus resolve in
+ *  their own tree), and `el` inside any resolved menu counts. */
+function elementInsideAriaControlledMenu(anchor: Element, el: Element): boolean {
+  for (const attr of ['aria-controls', 'aria-owns'] as const) {
+    let raw: string | null = null;
+    try { raw = (anchor as HTMLElement).getAttribute?.(attr) ?? null; } catch { raw = null; }
+    if (!raw) continue;
+    for (const id of raw.split(/\s+/).filter(Boolean)) {
+      let menuEl: Element | null = null;
+      try { menuEl = elementByIdInTreeRoot(anchor, id); } catch { menuEl = null; }
+      if (!menuEl) continue;
+      try { if (menuEl === el || composedContains(menuEl, el)) return true; } catch { /* keep checking */ }
+    }
+  }
+  return false;
+}
+/** One anchor's territory (round-52 inside-helper leg): the anchor
+ *  itself / composed containment, ELEMENT containment in any of its
+ *  gathered popover roots (not merely membership in the tabbable
+ *  list — a focused non-tabbable inside a gathered popover counts),
+ *  the (cached) tabbable list, and aria-controlled menus. */
+function elementInsideAnchorTerritory(anchor: Element | null | undefined, el: Element | null | undefined, cache?: InsideCheckCache): boolean {
+  if (!anchor || !el) return false;
+  try { if (anchor === el || composedContains(anchor, el)) return true; } catch { /* keep checking other legs */ }
+  try {
+    for (const pop of gatheredRootsCached(anchor, cache)) {
+      try { if (pop === el || composedContains(pop, el)) return true; } catch { /* keep checking */ }
+    }
+  } catch { /* gathered leg unavailable */ }
+  try { if (tabbableInCached(anchor, cache).includes(el as HTMLElement)) return true; } catch { /* tabbable leg unavailable */ }
+  try { if (elementInsideAriaControlledMenu(anchor, el)) return true; } catch { /* aria leg unavailable */ }
+  return false;
+}
+/** Inside-`root` verdict (round-52): composed containment OR
+ *  gathered-popover containment OR direct-layer anchor containment —
+ *  a direct escape layer anchored inside `root` (or inside one of
+ *  root's gathered popovers) extends root's territory to the
+ *  anchor's own territory (its gathered popovers / aria menus).
+ *  Used by the focus-outside tracker, onScopeFocusIn, the iframe
+ *  rescue's prevUsable check, and the close-restore prevUsable. */
+function elementInsideRoot(root: Element | null | undefined, el: Element | null | undefined, cache?: InsideCheckCache): boolean {
+  if (!root || !el) return false;
+  if (elementInsideAnchorTerritory(root, el, cache)) return true;
+  try {
+    const gathered = gatheredRootsCached(root, cache);
+    for (const token of escapeLayerOrder()) {
+      let anchor: Element | null = null;
+      try { anchor = escapeLayerAnchor(token); } catch { anchor = null; }
+      if (!anchor || anchor === root) continue;
+      let anchorInside = false;
+      try {
+        anchorInside = composedContains(root, anchor)
+          || gathered.some((p) => { try { return p === anchor || composedContains(p, anchor); } catch { return false; } });
+      } catch { anchorInside = false; }
+      if (!anchorInside) continue;
+      if (elementInsideAnchorTerritory(anchor, el, cache)) return true;
+    }
+  } catch { /* direct-layer leg unavailable */ }
+  return false;
+}
+
 // Same-commit escape-layer pushes are batched and ordered by TREE
 // position, not effect order: layout effects run child-before-parent (and
 // sibling order is render order), so a nested child dialog's push landing
@@ -3513,37 +3628,32 @@ function ensureFocusOutsideTracker(): void {
       // clobber the tracked pre-mount opener with an element that
       // unmounts with the dialog.
       try {
+        // Inside-helper + per-event cache (round-52): one cache for
+        // this whole focusin, so `tabbableIn`/popover gathering per
+        // root runs once even when several scopes/layers share a root
+        // (or the same root is rechecked as scope then anchor below).
+        const insideCache = newInsideCheckCache();
         for (const scope of openModalScopes) {
           const scopeDialog = safeDialogRefElement(scope.dialogRef);
           if (!scopeDialog) continue;
-          if (composedContains(scopeDialog, el)) return;
-          // Gathered popovers (round-51): a portaled/top-layer popover whose
-          // invoker sits in this dialog is OUTSIDE the dialog's flat tree
-          // (composedContains misses it) but INSIDE the trap by its own
-          // determination — tabbableIn gathers it. Reuse that verdict.
-          try {
-            if (tabbableIn(scopeDialog as HTMLElement).includes(el as HTMLElement)) return;
-          } catch { /* gathering unavailable for this scope */ }
+          // Composed OR gathered-popover ELEMENT containment (a
+          // portaled popover whose invoker sits in this dialog is
+          // outside the flat tree but inside the trap — including its
+          // non-tabbable focused elements) OR a direct layer anchored
+          // in this dialog: none of these focusins is an outside opener.
+          if (elementInsideRoot(scopeDialog, el, insideCache)) return;
         }
         // Direct layers (round-51): focus inside a direct escape layer's
         // anchor territory (dropdown trigger/menu, context-menu list,
         // color-picker panel pushed via pushEscapeLayer outside any modal
         // scope) is likewise not an outside opener — those elements unmount
-        // with the layer. The anchor's own gathered popovers count too
-        // (tabbableIn parity), as does a menu the anchor controls via
-        // aria-controls/aria-owns (portaled sibling, not a descendant).
+        // with the layer. The helper covers the anchor's own gathered
+        // popovers and its aria-controls/aria-owns menus (multi-IDREF,
+        // tree-root resolved) exactly like the scope leg above.
         for (const token of escapeLayerOrder()) {
           const anchor = escapeLayerAnchor(token);
           if (!anchor) continue;
-          if (anchor === el || composedContains(anchor, el)) return;
-          try {
-            if (tabbableIn(anchor as HTMLElement).includes(el as HTMLElement)) return;
-          } catch { /* gathering unavailable for this layer */ }
-          try {
-            const controlsId = (anchor as HTMLElement).getAttribute?.('aria-controls') || (anchor as HTMLElement).getAttribute?.('aria-owns');
-            const menuEl = controlsId ? anchor.ownerDocument?.getElementById(controlsId) : null;
-            if (menuEl && composedContains(menuEl, el)) return;
-          } catch { /* aria-controls resolution unavailable */ }
+          if (elementInsideRoot(anchor, el, insideCache)) return;
         }
       } catch { /* scope scan unavailable: the stop walk above stands */ }
       lastFocusOutsideDialog = el;
@@ -3848,7 +3958,13 @@ export function useModalFocus(
         } catch { deepTarget = null; }
       }
       if (!deepTarget) deepTarget = target instanceof Element ? target : null;
-      if (dialog && deepTarget && composedContains(dialog, deepTarget)) {
+      // Inside-helper (round-52): composed containment OR gathered-
+      // popover element containment OR a direct layer anchored in
+      // this dialog — focus in this scope's portaled popover/dropdown
+      // is THIS scope's lastFocused, not ignored. One per-event cache
+      // dedupes the root scans across the descendant checks below.
+      const insideCache = newInsideCheckCache();
+      if (dialog && deepTarget && elementInsideRoot(dialog, deepTarget, insideCache)) {
         // Ignore focus inside a DESCENDANT scope: that focus is the child's
         // lastFocused, not this scope's. Recording it here made a child
         // exit-animation close restore to the exiting element, whose
@@ -3857,7 +3973,7 @@ export function useModalFocus(
           if (other === scopeRecord) continue;
           const otherDialog = safeDialogRefElement(other.dialogRef);
           if (otherDialog && otherDialog !== dialog
-            && composedContains(dialog, otherDialog) && composedContains(otherDialog, deepTarget)) return;
+            && elementInsideRoot(dialog, otherDialog, insideCache) && elementInsideRoot(otherDialog, deepTarget, insideCache)) return;
         }
         scopeRecord.lastFocused = deepTarget as HTMLElement;
       }
@@ -4808,6 +4924,9 @@ export function useModalFocus(
       try { watchFrameLoad(frame); } catch { /* retry is best-effort */ }
       try { attachIframeListeners(frame); } catch { /* retry is best-effort */ }
       const items = focusable();
+      // Inside-helper cache for this rescue event (round-52): shared
+      // by the gathered exception below and the prevUsable check.
+      const insideCache = newInsideCheckCache();
       // Gathered-items exception (Tab-path parity): a body-portaled
       // popover's item is part of `items` (gathered in tabbableIn) even
       // though composedContains(dialog, ...) above is false for it — focus
@@ -4815,10 +4934,15 @@ export function useModalFocus(
       // INSIDE the trap's sequence, not a frame exit, so do not rescue
       // focus away from it. The deep active element resolves shadow
       // retargeting, exactly as the Tab path's activeInItems check does.
+      // Round-52: the inside-helper also counts ELEMENT containment in
+      // a gathered popover root / direct-layer anchor territory, so a
+      // focused NON-tabbable inside the popover survives the exit too.
       try {
         const deepTarget = deepActiveElement(document) as HTMLElement | null;
         if (items.includes(target as HTMLElement)
-          || (deepTarget !== null && items.includes(deepTarget))) {
+          || (deepTarget !== null && items.includes(deepTarget))
+          || elementInsideRoot(boundaryDialog, target as HTMLElement, insideCache)
+          || (deepTarget !== null && elementInsideRoot(boundaryDialog, deepTarget, insideCache))) {
           // Popover exception: focus is inside the trap's sequence via a
           // gathered popover item, so no frame entry survives it.
           enteredInaccessibleFrame = null;
@@ -4916,11 +5040,14 @@ export function useModalFocus(
           try {
             if (!prevEl || !prevEl.isConnected) return false;
             if (prevEl === document.body || prevEl === document.documentElement) return false;
-            if (boundaryDialog && composedContains(boundaryDialog, prevEl)) return false;
+            // Inside-helper (round-52): prev inside this dialog via
+            // composed, gathered-popover, OR direct-layer anchor
+            // containment is not an outside opener.
+            if (boundaryDialog && elementInsideRoot(boundaryDialog, prevEl, insideCache)) return false;
             for (const scope of openModalScopes) {
               if (scope === scopeRecord) continue;
               const scopeDialogEl = safeDialogRefElement(scope.dialogRef);
-              if (scopeDialogEl && composedContains(scopeDialogEl, prevEl)) return false;
+              if (scopeDialogEl && elementInsideRoot(scopeDialogEl, prevEl, insideCache)) return false;
             }
             return true;
           } catch { return false; }
@@ -5065,8 +5192,16 @@ export function useModalFocus(
           if (!el) return false;
           try { return isProgrammaticallyFocusable(el); } catch { return false; }
         };
+        // Inside-helper for the top remaining scope (round-52):
+        // prev/candidates inside its gathered popovers or direct-layer
+        // anchors count as inside the top scope, not just flat-tree
+        // composed containment. One cache for this cleanup event.
+        const cleanupInsideCache = newInsideCheckCache();
+        const insideTopDialog = (el: HTMLElement | null | undefined): boolean => {
+          try { return !!topDialog && !!el && (safeComposedContains(topDialog, el) || elementInsideRoot(topDialog, el, cleanupInsideCache)); } catch { return false; }
+        };
         const prevUsable = safeIsConnected(prev) && prev !== cleanupBody && prev !== cleanupDocumentElement
-          && (!topRemaining || (!!topDialog && safeComposedContains(topDialog, prev)))
+          && (!topRemaining || insideTopDialog(prev))
           && (!topRemaining || focusableNow(prev));
         // prevUsable is trusted only with LANDED verification (like the
         // candidates below): a focus() that silently no-ops (e.g. a
@@ -5078,7 +5213,7 @@ export function useModalFocus(
         }
         if (!prevLanded && topRemaining && topDialog) {
           const usable = (el: HTMLElement | null | undefined): el is HTMLElement =>
-            !!el && safeIsConnected(el) && safeComposedContains(topDialog, el) && focusableNow(el);
+            !!el && safeIsConnected(el) && insideTopDialog(el) && focusableNow(el);
           // Each candidate is read/gated in its OWN try, and the tabbable
           // fallback in a separate one: previously all three shared one
           // try whose catch reset candidates=[], discarding valid
@@ -5125,7 +5260,7 @@ export function useModalFocus(
             // each verified, so a no-op focus() falls through instead of
             // stranding focus on <body>.
             const prevInTop = safeIsConnected(prev) && prev !== cleanupBody && prev !== cleanupDocumentElement
-              && safeComposedContains(topDialog, prev);
+              && insideTopDialog(prev);
             const lastResort: Array<HTMLElement | undefined> = [];
             if (prevInTop && prev) lastResort.push(prev);
             try { lastResort.push(tabbableIn(topDialog)[0]); } catch { /* no tabbable */ }

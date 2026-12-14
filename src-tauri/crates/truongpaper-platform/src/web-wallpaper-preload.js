@@ -1079,6 +1079,12 @@
         let skipDelivery = false;
         for (let attempt = 0; attempt < 8; attempt++) {
           const generationAtRecord = payloadGeneration(name);
+          // Delivery sequence at record time (round-52): the post-copy
+          // already-called recheck below keys off it to tell a nested
+          // replay made *during this copy* (seq after this point) from
+          // an earlier dispatch's delivery of the same payload (seq at
+          // or before it, which must not suppress a regular dispatch).
+          const seqAtRecord = deliverySeq;
           // In-flight attempt only (round-45): `called: false` until
           // the actual call below, so an attempt superseded by the
           // generation recheck (or skipped after the bounded loop)
@@ -1091,6 +1097,22 @@
           // Recorded with the exact payload passed, like the per-fn record.
           recordWatcherReplay(listener, name, invocationPayload, false);
           deliveryCopy = copyPayloadForDelivery(invocationPayload);
+          if (payloadGeneration(name) === generationAtRecord
+              && (deliveredMatchesSince(listener, name, effectiveFn, invocationPayload, seqAtRecord)
+                || watcherReplayMatchesSince(listener, name, invocationPayload, seqAtRecord))) {
+            // Post-copy already-called recheck (round-52): the copy
+            // above can run page getters that trigger a nested replay
+            // of this same payload generation to this same fn (recorded
+            // called, seq after `seqAtRecord`) without moving the
+            // generation. Our own in-flight records are still
+            // never-called here, so the called-only matchers see only
+            // the nested delivery. It already invoked the fn — skip
+            // this outer invocation instead of delivering twice. The
+            // nested records stay called (they are the delivery); do
+            // not unmark them.
+            skipDelivery = true;
+            break;
+          }
           if (payloadGeneration(name) === generationAtRecord) {
             // Flip the in-flight attempt to called (round-45) and
             // recheck the generation AFTER marking (round-46):
@@ -1775,8 +1797,23 @@
     return window.__truongpaper_files_by_prop;
   };
   const snapshotFromLiveDirectorySource = () => {
+    // Stale-overwrite guard (round-52): capture the current snapshot
+    // map as the token BEFORE reading/converting the source. Both
+    // steps can run page code (a redefined source getter, accessor
+    // values, proxy traps, a page `slice`) that assigns a newer
+    // snapshot — its setter reconcile runs reentrantly and installs a
+    // fresh `directorySnapshotMap`. If the token moved, this call's
+    // map is stale: assigning it (and its source) would overwrite the
+    // fresh snapshot, and this caller would then reconcile the stale
+    // map (its token check passes against the map it just assigned,
+    // losing the newer snapshot). Return the fresh map instead and
+    // leave the fresh source/token state untouched; the nested
+    // reconcile already delivered its diffs, so this caller's diff
+    // against the fresh snapshot is a no-op.
+    const token = directorySnapshotMap;
     const source = readFilesByPropSource();
     const map = directoryMapFromSource(source);
+    if (directorySnapshotMap !== token) return directorySnapshotMap;
     lastDirectorySource = source;
     hasDirectorySource = true;
     directorySnapshotMap = map;
@@ -1929,19 +1966,74 @@
         set = new Set();
         delivered.set(propertyName, set);
       }
+      // Recorded-fn consistency before invoking (round-52): the identity
+      // check at the top of this reconcile recorded the Added fn it
+      // adopted (`directoryAddedFnByListener`). Page code since then (a
+      // Removed callback, a hostile snapshot array) may have replaced
+      // that handler: `fn` captured above is then a NEW fn, but `files`
+      // is only the diff against the OLD fn's delivered set and the
+      // record still names the old fn — delivering the diff to the new
+      // fn would credit the old fn's set with files the new fn never
+      // saw (and leave it missing the pre-existing ones), while the
+      // stale record makes a later identity check clear+replay. Deliver
+      // to the re-resolved fn as a replacement instead: forget every
+      // delivered set (in place, so the caller's per-property set refs
+      // stay live and later properties recompute as full), expand this
+      // delivery to the property's full snapshot (mirroring the Added
+      // computation below: holes/null skipped, deduped), and update the
+      // recorded fn to the fn actually invoked (applied only after the
+      // rechecks below pass — an aborted delivery must not adopt it).
+      // A bound-getter adoption (sentinel/`boundAdopted`) is the same
+      // slot, not a replacement; a fresh-per-access re-read likewise
+      // proves no stable replacement, so the diff proceeds unchanged.
+      // The unknown-sentinel record resolves to its `lastKnownFn`
+      // (round-44); a `undefined` record is a first appearance.
+      let effectiveFiles = files;
+      let pendingRecordedFn;
+      if (name === 'userDirectoryFilesAddedOrChanged') {
+        let recorded;
+        try { recorded = directoryAddedFnByListener.get(listener); } catch (err) { recorded = undefined; }
+        const boundAdopted = !!recorded
+          && (recorded.fn === directoryAddedFnBound || !!recorded.boundAdopted);
+        if (!boundAdopted && recorded) {
+          const recordedFn = recorded.fn === directoryAddedFnUnknown
+            ? recorded.lastKnownFn : recorded.fn;
+          if (recordedFn !== fn) {
+            let stableFn = false;
+            try { stableFn = listener[name] === fn; } catch (err) { stableFn = false; }
+            if (stableFn) {
+              const fullFiles = [];
+              const seenFull = new Set();
+              const snapshotFiles = snapshot.get(propertyName) ?? [];
+              for (let i = 0; i < snapshotFiles.length; i++) {
+                if (!(i in snapshotFiles)) continue;
+                const file = snapshotFiles[i];
+                if (file === null || file === undefined || seenFull.has(file)) continue;
+                seenFull.add(file);
+                fullFiles.push(file);
+              }
+              if (fullFiles.length) {
+                for (const existingSet of delivered.values()) existingSet.clear();
+                effectiveFiles = fullFiles;
+                pendingRecordedFn = fn;
+              }
+            }
+          }
+        }
+      }
       // Record before invoking (like the apply* paths): a reentrant
       // snapshot assignment / registration during the callback must
       // not re-deliver the same diff.
       if (name === 'userDirectoryFilesAddedOrChanged') {
-        for (const file of files) set.add(file);
+        for (const file of effectiveFiles) set.add(file);
       } else {
-        for (const file of files) set.delete(file);
+        for (const file of effectiveFiles) set.delete(file);
       }
       const undoRecord = () => {
         if (name === 'userDirectoryFilesAddedOrChanged') {
-          for (const file of files) set.delete(file);
+          for (const file of effectiveFiles) set.delete(file);
         } else {
-          for (const file of files) set.add(file);
+          for (const file of effectiveFiles) set.add(file);
         }
       };
       // Stale-handler recheck before invoking (round-44): re-read the
@@ -1974,13 +2066,46 @@
       // the current diff) before returning — the handler identity
       // checks above still pass, but invoking now would deliver this
       // stale snapshot's diff to the superseded pass. Checked after
-      // the `files.slice()` copy too, so the recheck is the last step
-      // before invocation. Undo the pre-invoke record and return
+      // the `files.slice()` copy below too (and again after the
+      // post-copy handler recheck, round-52, as the last step before
+      // invocation). Undo the pre-invoke record and return
       // `null` (unknown/abort): the caller aborts this reconcile and
       // the next pass re-derives the diff against the undo-restored
       // delivered set.
-      const fileCopy = files.slice();
+      const fileCopy = effectiveFiles.slice();
+      // Handler recheck after the copy (round-52): `slice()` is the last
+      // page-code-running step before invocation (a hostile array/copy
+      // can swap the handler), and the round-44 recheck above predates
+      // it — invoking now could deliver to a handler no longer
+      // installed. Re-resolve here with the same stable-replacement
+      // rule: a stable different fn (or a throwing re-read) aborts with
+      // the record undone (`null`, or `false` when the handler is now
+      // genuinely gone); a fresh-per-access getter proceeds with the
+      // captured fn. The reconcile-staleness check then runs LAST,
+      // covering listener/snapshot switches made by these re-reads.
+      let currentFnAfterCopy;
+      try { currentFnAfterCopy = listener[name]; } catch (err) { undoRecord(); return null; }
+      if (currentFnAfterCopy !== fn) {
+        let checkFnAfterCopy;
+        let checkKnownAfterCopy = true;
+        try { checkFnAfterCopy = listener[name]; } catch (err) { checkKnownAfterCopy = false; }
+        if (!checkKnownAfterCopy) { undoRecord(); return null; }
+        if (checkFnAfterCopy === currentFnAfterCopy) {
+          undoRecord();
+          return typeof currentFnAfterCopy === 'function' ? null : false;
+        }
+      }
       if (reconciliationStale()) { undoRecord(); return null; }
+      // Delivering to a new Added fn (above): update its record now —
+      // after every recheck, immediately before invocation (no page
+      // code runs between), so a reentrant reconcile during the
+      // callback sees the recipient the record names instead of
+      // clearing+replaying the set this delivery just recorded.
+      if (pendingRecordedFn) {
+        try {
+          directoryAddedFnByListener.set(listener, { fn: pendingRecordedFn });
+        } catch (err) { /* best-effort, as above */ }
+      }
       try {
         fn.call(listener, propertyName, fileCopy);
       } catch (err) {

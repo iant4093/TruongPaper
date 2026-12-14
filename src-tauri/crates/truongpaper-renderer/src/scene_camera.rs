@@ -278,8 +278,44 @@ pub fn collect_camera_objects(raw_scene: &Value) -> Vec<CameraObjectRef> {
             // (root, entry) require an object payload, so
             // failure-unwrap when the `value` member actually is an
             // object/array instead of losing the whole scene/entry.
+            // Placeholder-gated: an object carrying real scene/entry
+            // keys (`objects`, `general`, `camera`, `fov`, …) is the
+            // authored scene/entry itself — its `value` member (a
+            // field value like a property's) must not replace it.
             if matches!(v, Value::Object(_)) {
-                let failed = crate::scene_assets::failure_value_member_unwrap(v);
+                const WRAPPER_DATA_KEYS: &[&str] = &[
+                    "general",
+                    "objects",
+                    "camera",
+                    "center",
+                    "eye",
+                    "up",
+                    "fov",
+                    "id",
+                    "parent",
+                    "name",
+                    "visible",
+                    "origin",
+                    "scale",
+                    "angles",
+                    "size",
+                    "alignment",
+                    "copybackground",
+                    "alpha",
+                    "brightness",
+                    "color",
+                    "image",
+                    "model",
+                    "particle",
+                    "sound",
+                    "volume",
+                    "text",
+                    "font",
+                    "effects",
+                    "animation",
+                    "zoom",
+                ];
+                let failed = crate::scene_assets::failure_unwrap_gated(v, WRAPPER_DATA_KEYS);
                 if !std::ptr::eq(failed, v)
                     && (failed.is_object() || matches!(failed, Value::Array(_)))
                 {
@@ -1461,9 +1497,11 @@ mod tests {
         let mut props = UserPropertyMap::new();
         props.insert("camfov".into(), serde_json::json!([1, 2, 3]));
         assert_eq!(fov_value(&v, &props), Some(50.0));
-        // A plain array (no binding) has no default to take.
+        // A plain sole-element array (no binding) resolves through the
+        // sole-array scalar unwrap in `resolve_json_binding` (the same
+        // sole-array tolerance the binding paths accept): `[50]` is 50.
         let v = Value::parse(r#"[50]"#).unwrap();
-        assert_eq!(fov_value(&v, &props), None);
+        assert_eq!(fov_value(&v, &props), Some(50.0));
         // Overflow numeric resolutions (beyond f32) likewise fall back
         // to the binding default instead of Some(inf).
         props.insert("camfov".into(), serde_json::json!("1e39"));
@@ -1592,5 +1630,27 @@ mod tests {
             refs.iter().map(|r| r.object_index).collect::<Vec<_>>(),
             [0, 2, 3]
         );
+    }
+}
+
+#[cfg(test)]
+mod round52_tests {
+    use super::*;
+
+    #[test]
+    fn round52_unwrap_wrappers_placeholder_gate() {
+        // Entry 0 carries a real `name` key: kept verbatim (its
+        // `value` camera entry does not win, and the wrapper itself
+        // has no camera) — not collected. Entry 1 is a filler-only
+        // wrapper: unwraps and collects.
+        let raw = Value::parse(
+            r#"{"objects":[
+                {"value":{"camera":"default","fov":40},"name":"real"},
+                {"value":{"camera":"default","fov":44},"extra":1}
+            ]}"#,
+        )
+        .unwrap();
+        let refs = collect_camera_objects(&raw);
+        assert_eq!(refs.iter().map(|r| r.object_index).collect::<Vec<_>>(), [1]);
     }
 }

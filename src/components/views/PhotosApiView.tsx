@@ -136,6 +136,55 @@ const guardedActiveSource = (m: unknown): { kind: string; key: string | null } |
 const guardedSourceKeyOf = (m: unknown): string | null => guardedActiveSource(m)?.key ?? null;
 const guardedSourceKindOf = (m: unknown): string | null => guardedActiveSource(m)?.kind ?? null;
 
+/** One guarded string-field read: a throwing getter or a non-string value
+ *  (object/number/array — a throwing React child) reads as ''. */
+const safeStringField = (entry: unknown, field: string): string => {
+  try {
+    const value: unknown = (entry as Record<string, unknown> | null | undefined)?.[field];
+    return typeof value === 'string' ? value : '';
+  } catch { return ''; }
+};
+
+/** A monitor's display name, string-guarded: a non-string/throwing `name`
+ *  reads as '' instead of rendering as a React child / option label. */
+const guardedMonitorName = (m: unknown): string => safeStringField(m, 'name');
+
+/** Photo-entry completeness for queue/favorite tiles: a plain non-array
+ *  object with a usable string `id`, `filePath` (dereferenced by
+ *  `photoPreviewSrc`) and `albumSlug` (dereferenced by `photoAlbumTitle`),
+ *  whose rendered dimension/byte fields also read without throwing (the
+ *  orientation filter and tile meta re-read them). Anything else is
+ *  excluded per entry instead of throwing the section render. */
+const completePhotoEntry = (entry: unknown): PhotoItem | null => {
+  try {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+    const record = entry as Record<string, unknown>;
+    const id: unknown = record.id;
+    const filePath: unknown = record.filePath;
+    const albumSlug: unknown = record.albumSlug;
+    if (typeof id !== 'string' || !id || typeof filePath !== 'string' || typeof albumSlug !== 'string') return null;
+    // Touch the fields the tile/filter re-read: a throwing getter here
+    // excludes the entry now instead of throwing mid-render.
+    void record.width; void record.height; void record.bytes;
+    return entry as PhotoItem;
+  } catch { return null; }
+};
+
+/** Sanitized photo-list snapshot: a non-array list reads as [], and each
+ *  entry must be complete (see above) — hostile entries are skipped
+ *  individually. */
+const sanitizedPhotoList = (list: unknown): PhotoItem[] => {
+  try {
+    if (!Array.isArray(list)) return [];
+    const out: PhotoItem[] = [];
+    for (const entry of list) {
+      const valid = completePhotoEntry(entry);
+      if (valid) out.push(valid);
+    }
+    return out;
+  } catch { return []; }
+};
+
 /** Album titles from the latest photo status (read where a tile renders). */
 const photoAlbumName = (photo: PhotoItem) => photoAlbumTitle(photo, useAppStore.getState().photoStatus?.albumTitles);
 
@@ -198,7 +247,13 @@ export const CaptionControls: React.FC<{
     : monitors.some((m) => m.monitorId === scope) ? scope : ALL_DISPLAYS;
   const parts = captionFor(settings, current);
   const own = hasOwnCaption(settings, current);
-  const nameOf = (id: string) => monitors.find((m) => m.monitorId === id)?.name;
+  const nameOf = (id: string) => {
+    try {
+      const found = monitors.find((m) => { try { return m.monitorId === id; } catch { return false; } });
+      const name = found ? guardedMonitorName(found) : '';
+      return name || undefined;
+    } catch { return undefined; }
+  };
   const withOwn = Object.keys(captionOverrides(settings)).map(nameOf).filter((n): n is string => !!n);
   const toggle = (part: keyof PhotoCaptionParts, label: string, description?: string) => (
     <ToggleRow
@@ -244,7 +299,7 @@ export const CaptionControls: React.FC<{
           <Dropdown<string>
             label="Caption display"
             value={current}
-            options={[[ALL_DISPLAYS, 'All displays'] as const, ...monitors.map((m) => [m.monitorId, m.name] as const)]}
+            options={[[ALL_DISPLAYS, 'All displays'] as const, ...monitors.map((m) => [m.monitorId, guardedMonitorName(m) || m.monitorId] as const)]}
             onChange={setScope}
           />
           <span className="view-subtitle">
@@ -289,7 +344,15 @@ export const PhotoSchemeColorControls: React.FC<{
   settings: AppSettings | null;
   onChange: (patch: Partial<AppSettings>) => void;
 }> = ({ settings, onChange }) => {
-  const raw = settings?.photoSchemeColor ?? '';
+  // String guard BEFORE normalizeHex/rustTrim (both dereference string
+  // methods): a non-string stored color (or a throwing getter) reads as
+  // unset ('') instead of throwing the controls render.
+  const raw = ((): string => {
+    try {
+      const value: unknown = settings?.photoSchemeColor;
+      return typeof value === 'string' ? value : '';
+    } catch { return ''; }
+  })();
   const custom = normalizeHex(raw);
   // Mirror the backend parse: 'auto' is trimmed/case-folded, and only a
   // 6-digit hex is a stored custom color ('#abc' reads as Unchanged — the
@@ -497,15 +560,28 @@ export const PhotosApiView: React.FC = () => {
       let drawnId: unknown;
       try { drawnId = drawn.monitor?.monitorId; } catch { drawnId = undefined; }
       if (typeof drawnId !== 'string' || !drawnId) return null;
+      // Item-id normalization parity with `capturedDrawnItemId`
+      // (SourceDetails, the clearance this snapshot is compared against):
+      // ANY non-nullish activeWallpaperId wins verbatim — including ''
+      // and non-string values, exactly as the clearance re-read returns
+      // them — and only a nullish/throwing active read falls through to
+      // the photo id, likewise captured verbatim when present. Capturing
+      // only a non-empty string here (the old read) made the snapshot
+      // disagree with every later clearance read for those shapes, so an
+      // unrelated store emission falsely released the Next claim.
       let itemId: string | null = null;
+      let activeCaptured = false;
       try {
         const activeId: unknown = drawn.monitor?.activeWallpaperId;
-        if (typeof activeId === 'string') itemId = activeId;
+        if (activeId !== null && activeId !== undefined) {
+          itemId = activeId as string;
+          activeCaptured = true;
+        }
       } catch { /* fall through to the photo leg */ }
-      if (itemId === null) {
+      if (!activeCaptured) {
         try {
           const photoId: unknown = drawn.photo?.id;
-          if (typeof photoId === 'string' && photoId) itemId = photoId;
+          if (photoId !== null && photoId !== undefined) itemId = photoId as string;
         } catch { /* no photo identity */ }
       }
       let drawsSpan = false;
@@ -841,6 +917,10 @@ export const PhotosApiView: React.FC = () => {
   const storageLoading = settings === null || photoStatus === null;
   const activeMonitor = monitors.find((monitor) => monitor.monitorId === selectedMonitorId) ?? monitors[0];
   const activeMonitorId = activeMonitor?.monitorId;
+  // String-guarded display name for the heading below: a non-string or
+  // throwing `name` falls back to a generic label instead of rendering
+  // as a React child.
+  const activeMonitorName = guardedMonitorName(activeMonitor) || 'This display';
   // Own-entry reads only: a monitor id like '__proto__'/'constructor'/
   // 'toString' must not resolve through Object.prototype to a non-photo
   // inherited member.
@@ -855,7 +935,14 @@ export const PhotosApiView: React.FC = () => {
       if (typeof monitorId !== 'string' || !monitorId) return null;
       if (!Object.hasOwn(byMonitor as Record<string, unknown>, monitorId)) return null;
       const entry: unknown = (byMonitor as Record<string, unknown>)[monitorId];
-      return entry && typeof entry === 'object' ? entry as PhotoItem : null;
+      // Complete-entry requirement: `photoPreviewSrc` dereferences a
+      // string `filePath` and `photoAlbumTitle` dereferences a string
+      // `albumSlug` — an entry missing either (or with a throwing getter)
+      // reads as no direct entry instead of throwing a later render.
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+      const filePath: unknown = (entry as { filePath?: unknown }).filePath;
+      const albumSlug: unknown = (entry as { albumSlug?: unknown }).albumSlug;
+      return typeof filePath === 'string' && typeof albumSlug === 'string' ? entry as PhotoItem : null;
     } catch { return null; }
   };
   const directCurrentPhoto =
@@ -922,8 +1009,13 @@ export const PhotosApiView: React.FC = () => {
     // primary — and while it is span-eligible it reports its drawn source
     // on every spanned display, so the routed group identifies it.
     const inSpanMode = settings?.multiMonitorMode === 'span';
-    const spanSource = spanSourceMonitor(monitors, wallpapers, photoStatus, inSpanMode) ?? activeMonitor;
-    const activeIsSpanSource = activeMonitor.monitorId === spanSource.monitorId;
+    // The routed span source is kept DISTINCT from its fallback: a null
+    // routed source means no display is known to draw a span, so it must
+    // never make this display's own runtime read as 'spanning' (the old
+    // `?? activeMonitor` fallback made every secondary the span source).
+    const routedSpanSource = spanSourceMonitor(monitors, wallpapers, photoStatus, inSpanMode);
+    const spanSource = routedSpanSource ?? activeMonitor;
+    const activeIsSpanSource = routedSpanSource !== null && activeMonitor.monitorId === routedSpanSource.monitorId;
     // Span-eligibility gate (useHere / MonitorsView landed checks): only an
     // ELIGIBLE span source is what a secondary draws. When the primary is
     // not span-eligible (video/web/application/none, or a playlist drawing
@@ -932,11 +1024,15 @@ export const PhotosApiView: React.FC = () => {
     // secondary itself and its OWN entry
     // is authoritative — treating it as drawing the primary hid its photo
     // behind the primary's gates and routed fallbacks.
-    const secondaryDrawsSpan = inSpanMode && !activeIsSpanSource
+    const secondaryDrawsSpan = routedSpanSource !== null && inSpanMode && !activeIsSpanSource
       && isSpanEligibleMonitor(spanSource, monitors, wallpapers, photoStatus);
-    // This display draws the span picture when it IS the span source in
-    // span mode, or when it is an eligible spanned secondary.
-    const drawingSpan = secondaryDrawsSpan || (inSpanMode && activeIsSpanSource);
+    // This display draws the span picture only when a routed span source
+    // exists AND it equals the DRAWN monitor (the eligible span source
+    // for a spanned secondary, this display itself otherwise): a null
+    // routed source, or an ineligible source this display does not draw,
+    // is never 'spanning' — the display keeps its own runtime.
+    const drawnMonitor = secondaryDrawsSpan ? spanSource : activeMonitor;
+    const drawingSpan = inSpanMode && routedSpanSource !== null && routedSpanSource.monitorId === drawnMonitor.monitorId;
     // For a spanned secondary the DRAWN source is the span source, so the
     // same source-kind + drawn-item gates the generic fallback applies to
     // the span source (:649) and to this display (:657) must also gate the
@@ -1048,8 +1144,27 @@ export const PhotosApiView: React.FC = () => {
     // span source is actually showing.
     return spanRoutedPhoto;
   })();
-  const queue = offlinePhotosForDisplay(photoStatus, activeMonitor, settings?.skipMismatchedOrientation ?? true);
-  const favorites = photoStatus?.favoritePhotos ?? [];
+  // Sanitized snapshots: a non-array unusedQueue/favoritePhotos (or a
+  // throwing list getter) reads as [], and each entry must be complete
+  // (see completePhotoEntry) before the orientation filter / tiles see
+  // it — a hostile list or entry can neither throw or wedge the filter
+  // nor feed a non-string id/filePath/albumSlug into a tile.
+  const queue = ((): PhotoItem[] => {
+    let statusForQueue: PhotoStatus | null = null;
+    try {
+      const rawQueue: unknown = (photoStatus as { unusedQueue?: unknown } | null | undefined)?.unusedQueue;
+      statusForQueue = { unusedQueue: sanitizedPhotoList(rawQueue) } as PhotoStatus;
+    } catch { statusForQueue = null; }
+    try {
+      return offlinePhotosForDisplay(statusForQueue, activeMonitor, settings?.skipMismatchedOrientation ?? true);
+    } catch { return sanitizedPhotoList(statusForQueue?.unusedQueue); }
+  })();
+  const favorites = ((): PhotoItem[] => {
+    try {
+      const rawFavorites: unknown = (photoStatus as { favoritePhotos?: unknown } | null | undefined)?.favoritePhotos;
+      return sanitizedPhotoList(rawFavorites);
+    } catch { return []; }
+  })();
 
   // Gate-refusal settle-key clear, conditioned (never blind): only when
   // this initiation was the SOLE pending action and no settle transition
@@ -1542,12 +1657,21 @@ export const PhotosApiView: React.FC = () => {
   // vice versa) — an exact-string set would show "Add album" for an album
   // that is already saved (and enabled-limiting to a duplicate add).
   const savedSlugs = new Set(savedAlbums.flatMap((a) => {
-    const canonical = typeof a.albumSlug === 'string' ? parseCanonicalAlbumSlug(a.albumSlug) : null;
-    return canonical ? [canonical] : [];
+    try {
+      const slug: unknown = (a as { albumSlug?: unknown } | null | undefined)?.albumSlug;
+      const canonical = typeof slug === 'string' ? parseCanonicalAlbumSlug(slug) : null;
+      return canonical ? [canonical] : [];
+    } catch { return []; }
   }));
-  const isSavedCatalogSlug = (slug: string): boolean => {
-    const canonical = parseCanonicalAlbumSlug(slug);
-    return canonical !== null && savedSlugs.has(canonical);
+  const isSavedCatalogSlug = (slug: unknown): boolean => {
+    // String guard: `parseCanonicalAlbumSlug` dereferences string
+    // methods, so a non-string catalog slug reads as not-saved instead
+    // of throwing the catalog render.
+    if (typeof slug !== 'string') return false;
+    try {
+      const canonical = parseCanonicalAlbumSlug(slug);
+      return canonical !== null && savedSlugs.has(canonical);
+    } catch { return false; }
   };
   const albumsConfirmed = albumsLoadState === 'ready';
   const noAlbumsEnabled = albumsConfirmed && savedAlbums.length > 0 && !savedAlbums.some((a) => a.isEnabled);
@@ -1626,7 +1750,7 @@ export const PhotosApiView: React.FC = () => {
       {!onPhotos && activeMonitorId && photoStatus !== null && (
         <div className="card photo-use-here">
           <MonitorIcon size={16} aria-hidden="true" />
-          <span>{activeMonitor?.name} is not showing photos.</span>
+          <span>{activeMonitorName} is not showing photos.</span>
           <button type="button" className="button button-primary" data-settle-key="use-photos" disabled={photoActionPending} onClick={() => { settleFocusKeyRef.current = 'use-photos'; useHere(); }}>Use photos here</button>
         </div>
       )}
@@ -1822,19 +1946,27 @@ export const PhotosApiView: React.FC = () => {
               </div>
             )}
             <div style={cardGrid}>
-              {publicCatalog.map((album) => (
+              {publicCatalog.map((album) => {
+                // String-guarded title/category snapshot (read once): a
+                // non-string/throwing title or category reads as '' —
+                // never a throwing React child or attribute — and the
+                // aria-label / addAlbum call reuse the same snapshot.
+                if (!album || typeof album !== 'object') return null;
+                const catalogTitle = safeStringField(album, 'title');
+                const catalogCategory = safeStringField(album, 'category');
+                return (
                 <div key={album.albumId} className="card" style={{ padding: 12 }}>
-                  <Thumb src={album.coverThumbnailUrl} alt={album.title} height={110} lazy />
+                  <Thumb src={album.coverThumbnailUrl} alt={catalogTitle} height={110} lazy />
                   <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
-                    <Badge>{album.category}</Badge>
+                    <Badge>{catalogCategory}</Badge>
                     <Badge tone="muted">{plural(album.imageCount, 'photo')}</Badge>
                   </div>
-                  <div style={{ fontWeight: 600, marginTop: 6 }}>{album.title}</div>
+                  <div style={{ fontWeight: 600, marginTop: 6 }}>{catalogTitle}</div>
                   <button
                     type="button"
                     className="button button-primary"
                     style={{ width: '100%', marginTop: 10, fontSize: 12 }}
-                    aria-label={isSavedCatalogSlug(album.slug) ? `Saved ${album.title}` : `Add album ${album.title}`}
+                    aria-label={isSavedCatalogSlug(album.slug) ? `Saved ${catalogTitle}` : `Add album ${catalogTitle}`}
                     data-settle-key={`catalog-add:${album.slug}`}
                     disabled={isSavedCatalogSlug(album.slug) || photoActionPending || photoStatus?.isRefilling}
                     onClick={() => {
@@ -1844,7 +1976,7 @@ export const PhotosApiView: React.FC = () => {
                       const loadDiscarded = albumsLoadInFlightRef.current;
                       albumsSeq.current += 1;
                       try {
-                        const saved = await addAlbum(album.slug, album.title);
+                        const saved = await addAlbum(album.slug, catalogTitle);
                         tombstonedAlbumsRef.current.delete(canonicalAlbumSlugKey(saved.albumSlug));
                         tombstonedAlbumsRef.current.delete(saved.albumSlug);
                         settleAlbumsAfterMutation(loadDiscarded);
@@ -1858,7 +1990,8 @@ export const PhotosApiView: React.FC = () => {
                     {isSavedCatalogSlug(album.slug) ? 'Saved' : 'Add album'}
                   </button>
                 </div>
-              ))}
+                );
+              })}
               {publicCatalog.length === 0 && !catalogError && (catalogReady
                 ? <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>No albums in the catalog yet.</div>
                 : <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>Loading catalog…</div>)}
@@ -1895,13 +2028,19 @@ export const PhotosApiView: React.FC = () => {
         <p className="saved-album-hint" role="alert">Your saved albums could not be loaded. <button type="button" className="button" data-settle-key="saved-albums-retry" disabled={photoActionPending || albumSubmitting} onClick={() => { unmountFocusKeyRef.current = 'saved-albums-retry'; setAlbumsLoadState('unknown'); setAlbumsRetry((n) => n + 1); }}>Retry</button></p>
       )}
       {savedAlbums.length ? <div style={cardGrid}>
-        {savedAlbums.map((album) => (
+        {savedAlbums.map((album) => {
+          // String-guarded displayName snapshot (read once): a
+          // non-string/throwing displayName reads as '' for the title,
+          // alt, aria-labels and the remove call — never a throwing
+          // React child or a coerced "[object Object]".
+          const displayName = safeStringField(album, 'displayName');
+          return (
           <div key={album.albumSlug} className="card" style={{ padding: 12 }}>
-            <Thumb src={album.coverThumbnailUrl} alt={album.displayName} height={90} lazy />
-            <div className="album-title">{album.displayName}</div>
+            <Thumb src={album.coverThumbnailUrl} alt={displayName} height={90} lazy />
+            <div className="album-title">{displayName}</div>
             {album.imageCount != null && <div className="view-subtitle" style={{ marginTop: 2 }}>{plural(album.imageCount, 'photo')}</div>}
             <label className="album-switch">
-              <input type="checkbox" className="toggle-switch" aria-label={`Use ${album.displayName}`} checked={album.isEnabled} disabled={photoActionPending || photoStatus?.isRefilling} data-settle-key={`album-toggle:${album.albumSlug}`}
+              <input type="checkbox" className="toggle-switch" aria-label={`Use ${displayName}`} checked={album.isEnabled} disabled={photoActionPending || photoStatus?.isRefilling} data-settle-key={`album-toggle:${album.albumSlug}`}
                 onChange={(e) => {
                   const slug = album.albumSlug;
                   const next = e.target.checked;
@@ -1951,17 +2090,18 @@ export const PhotosApiView: React.FC = () => {
               <span>{album.isEnabled ? 'On' : 'Off'}</span>
             </label>
             <div className="album-actions">
-              <button type="button" className="icon-button" title="Open on the website" aria-label={`Open ${album.displayName} on the website`}
+              <button type="button" className="icon-button" title="Open on the website" aria-label={`Open ${displayName} on the website`}
                 onClick={() => void openExternal(safeAlbumUrl(album)).catch((err) => toast.error(err, 'Could not open the album page'))}>
                 <ExternalLink size={14} />
               </button>
-              <button type="button" className="button button-quiet" aria-label={`Remove ${album.displayName}`} data-settle-key={`remove-album:${album.albumSlug}`} disabled={photoActionPending || photoStatus?.isRefilling}
-                onClick={() => { settleFocusKeyRef.current = `remove-album:${album.albumSlug}`; void removeSavedAlbum(album.albumSlug, album.displayName); }}>
+              <button type="button" className="button button-quiet" aria-label={`Remove ${displayName}`} data-settle-key={`remove-album:${album.albumSlug}`} disabled={photoActionPending || photoStatus?.isRefilling}
+                onClick={() => { settleFocusKeyRef.current = `remove-album:${album.albumSlug}`; void removeSavedAlbum(album.albumSlug, displayName); }}>
                 <Trash2 size={13} /> Remove…
               </button>
             </div>
           </div>
-        ))}
+          );
+        })}
       </div> : albumsLoadState === 'failed'
           // The failed-load banner already rendered above (Albums mode: the
           // Photo source card banner; other modes: the alert above the

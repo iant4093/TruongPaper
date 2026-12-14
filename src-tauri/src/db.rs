@@ -1187,13 +1187,28 @@ pub fn apply_preset(
     // 1–128-char trimmed key, bounded string/number), storing trimmed
     // keys, exactly like the backup import cleaning.
     let mut filtered_props: Map<String, Value> = Map::new();
+    // Trimmed-key winner ranking (mirroring `set_user_property`'s
+    // merge): when several stored keys trim to one canonical key,
+    // the exact spelling wins, then the shorter raw key, then
+    // lexicographic — never whichever the map happened to iterate
+    // last.
+    let mut winner_rank: std::collections::HashMap<String, (bool, usize, String)> =
+        std::collections::HashMap::new();
     let mut dropped_preset_properties = 0usize;
     for (key, value) in clean_props {
         if crate::models::validate_property_update(&key, &value).is_err() {
             dropped_preset_properties += 1;
             continue;
         }
-        filtered_props.insert(key.trim().to_string(), value);
+        let canonical = key.trim().to_string();
+        let rank = (key.trim() != key.as_str(), key.len(), key.clone());
+        match winner_rank.get(&canonical) {
+            Some(incumbent) if *incumbent <= rank => {}
+            _ => {
+                winner_rank.insert(canonical.clone(), rank);
+                filtered_props.insert(canonical, value);
+            }
+        }
     }
     if dropped_preset_properties > 0 {
         tracing::warn!(
@@ -2143,6 +2158,41 @@ mod tests {
     }
 
     #[test]
+    fn set_user_property_merge_cleans_trim_twins_and_invalid_values() {
+        let conn = test_db();
+        let dir = TempDir::new("merge");
+        upsert_discovered(&conn, &discovered("9", &dir.0)).unwrap();
+        // Seed a messy stored map directly: padded twins of `speed`
+        // (exact spelling present), a padded-only twin of `volume`
+        // (shorter raw key wins), invalid non-scalar values, and a
+        // twin of the incoming key.
+        conn.execute(
+            "UPDATE wallpaper_configs SET user_properties_json = ?1 WHERE wallpaper_id = 'workshop:9'",
+            rusqlite::params![
+                r#"{"speed":1,"  speed  ":99," speed":88,"  volume  ":0.7," volume":0.5,"nested":{"a":1},"arr":[1],"nothing":null," color ":5}"#
+            ],
+        )
+        .unwrap();
+        let merged = set_user_property(&conn, "workshop:9", " color ", &json!("red")).unwrap();
+        // Exact `speed` spelling wins over its padded twins; the
+        // shorter raw key wins `volume`; non-scalars drop; the
+        // incoming trimmed key replaces its stored twin.
+        assert_eq!(merged.get("speed"), Some(&json!(1)));
+        assert_eq!(merged.get("volume"), Some(&json!(0.5)));
+        assert_eq!(merged.get("color"), Some(&json!("red")));
+        assert!(!merged.contains_key("nested"), "{merged:?}");
+        assert!(!merged.contains_key("arr"), "{merged:?}");
+        assert!(!merged.contains_key("nothing"), "{merged:?}");
+        assert_eq!(merged.len(), 3, "{merged:?}");
+        // Persisted form matches the returned merge.
+        let stored = get_wallpaper(&conn, "workshop:9")
+            .unwrap()
+            .unwrap()
+            .user_properties();
+        assert_eq!(stored, merged);
+    }
+
+    #[test]
     fn discovered_title_is_trimmed_capped_and_falls_back_to_folder() {
         let conn = test_db();
         let dir = TempDir::new("title");
@@ -2915,6 +2965,31 @@ mod tests {
         assert!(!props.contains_key("arr"), "{props:?}");
         assert!(!props.contains_key("nothing"), "{props:?}");
         assert!(!props.contains_key(""), "{props:?}");
+    }
+
+    #[test]
+    fn apply_preset_trimmed_key_winner_is_exact_then_shorter() {
+        let conn = test_db();
+        add_row(&conn, "workshop:1");
+        conn.execute(
+            "INSERT INTO wallpaper_presets
+                 (preset_id, wallpaper_id, preset_name, user_properties_json, adjustments_json, created_at)
+             VALUES ('p1', 'workshop:1', 'P', ?1, '{}', 1)",
+            rusqlite::params![
+                r#"{"  speed  ":99,"speed":1," volume":0.9,"volume":0.5,"  volume ":0.7}"#
+            ],
+        )
+        .unwrap();
+        apply_preset(&conn, "workshop:1", "p1", IpcFitMode::Fill).unwrap();
+        let props = get_wallpaper(&conn, "workshop:1")
+            .unwrap()
+            .unwrap()
+            .user_properties();
+        // Exact spelling wins `speed`; exact `volume` beats both
+        // padded twins, whose shorter raw key would otherwise win.
+        assert_eq!(props.get("speed"), Some(&json!(1)), "{props:?}");
+        assert_eq!(props.get("volume"), Some(&json!(0.5)), "{props:?}");
+        assert_eq!(props.len(), 2, "{props:?}");
     }
 
     #[test]

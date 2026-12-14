@@ -3535,9 +3535,11 @@ impl WallpaperHost {
         // so the guard missed after the restore and the pending photo
         // behind it landed at the pre-change fit. Collected from
         // pre-refresh clones here and applied after both loops, so neither
-        // loop's guards see half-moved snapshots. Every link of a chain is
-        // itself a refreshee above (its own `previous` is in the set), so
-        // this one pass pairs the whole cascade transitively.
+        // loop's guards see half-moved snapshots. The collection below
+        // closes over paired predecessors/successors to a fixpoint, so a
+        // landed link (its own `previous` was not a pending/skipped
+        // refreshee's) still pairs the whole cascade transitively rather
+        // than stranding the links beyond it at the old fit.
         //
         // Still-pending photo entries qualify here even when their
         // `written` no longer matches the live source (superseded by a
@@ -3553,6 +3555,33 @@ impl WallpaperHost {
         // pending photo. Only that entry's `previous` fit fields move;
         // its own `written` (the newer write standing on the source) is
         // untouched.
+        // Landed-deferred entries that are still current on their span
+        // source: the source entry still carries this entry's `written`
+        // identity (source/wallpaper/generation/active — the fit fields
+        // this update just moved are deliberately not compared, so a
+        // standing entry whose fit was refreshed above still qualifies).
+        // Such an entry is the paired predecessor the cascade unwinds to
+        // when the later write restores, so its snapshots take the new
+        // globals like a still-pending entry's — currency rechecked here,
+        // not the blanket `landed` skip the pending loop below used.
+        let landed_standing_photo: std::collections::HashSet<(String, String)> = stash
+            .iter()
+            .filter(|(key, entry)| {
+                let written_is_pending_photo = entry.written.source == WallpaperSource::PhotoApi
+                    || (matches!(entry.written.source, WallpaperSource::Playlist { .. })
+                        && entry.written.wallpaper_id.is_none());
+                entry.landed
+                    && written_is_pending_photo
+                    && monitors.get(&key.0).is_some_and(|rt| {
+                        entry.written.source == rt.source
+                            && entry.written.wallpaper_id == rt.wallpaper_id
+                            && entry.written.runtime_wallpaper_id == rt.runtime_wallpaper_id
+                            && entry.written.generation == rt.generation
+                            && entry.written.active == rt.active
+                    })
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
         let (paired_predecessor_written, successor_previous): (
             std::collections::HashSet<(String, String)>,
             std::collections::HashSet<(String, String)>,
@@ -3563,7 +3592,8 @@ impl WallpaperHost {
                 let written_is_pending_photo = entry.written.source == WallpaperSource::PhotoApi
                     || (matches!(entry.written.source, WallpaperSource::Playlist { .. })
                         && entry.written.wallpaper_id.is_none());
-                let pending_photo_entry = !entry.landed && written_is_pending_photo;
+                let pending_photo_entry = (!entry.landed && written_is_pending_photo)
+                    || landed_standing_photo.contains(key);
                 if !pending_photo_entry && !skipped_live_photo_sources.contains(&key.0) {
                     continue;
                 }
@@ -3574,6 +3604,59 @@ impl WallpaperHost {
                     if previous.is_photo_snapshot() {
                         refreshed_previous.push((key.clone(), previous.clone()));
                     }
+                }
+            }
+            // Transitive closure over paired predecessors/successors: every
+            // link the loops below move must be paired from the *pre-move*
+            // snapshots, including a link that is itself landed (the claim
+            // that every chain link is a pending/skipped refreshee fails
+            // for a landed link — its `previous` then never entered the
+            // set and the cascade beyond it stranded at the old fit).
+            // Grow both sets to a fixpoint: a predecessor's `previous` (and
+            // `written`, for its successors) joins the refreshed set, and a
+            // successor's `previous` joins it likewise.
+            loop {
+                let before_previous = refreshed_previous.len();
+                let before_written = refreshed_written.len();
+                for (key, entry) in stash.iter() {
+                    let is_predecessor = entry.written.is_photo_snapshot()
+                        && refreshed_previous.iter().any(|(previous_key, previous)| {
+                            previous_key.0 == key.0 && entry.written.matches_snapshot(previous)
+                        });
+                    if is_predecessor {
+                        if let Some(previous) = &entry.previous {
+                            if previous.is_photo_snapshot()
+                                && !refreshed_previous.iter().any(|(other_key, other)| {
+                                    other_key.0 == key.0 && other.matches_snapshot(previous)
+                                })
+                            {
+                                refreshed_previous.push((key.clone(), previous.clone()));
+                            }
+                        }
+                        if !refreshed_written.iter().any(|(written_key, written)| {
+                            written_key.0 == key.0 && written.matches_snapshot(&entry.written)
+                        }) {
+                            refreshed_written.push((key.clone(), entry.written.clone()));
+                        }
+                    }
+                    if let Some(previous) = &entry.previous {
+                        let is_successor = previous.is_photo_snapshot()
+                            && refreshed_written.iter().any(|(written_key, written)| {
+                                written_key.0 == key.0 && previous.matches_snapshot(written)
+                            });
+                        if is_successor
+                            && !refreshed_previous.iter().any(|(other_key, other)| {
+                                other_key.0 == key.0 && other.matches_snapshot(previous)
+                            })
+                        {
+                            refreshed_previous.push((key.clone(), previous.clone()));
+                        }
+                    }
+                }
+                if refreshed_previous.len() == before_previous
+                    && refreshed_written.len() == before_written
+                {
+                    break;
                 }
             }
             let predecessors = stash
@@ -3604,7 +3687,16 @@ impl WallpaperHost {
             let written_is_pending_photo = entry.written.source == WallpaperSource::PhotoApi
                 || (matches!(entry.written.source, WallpaperSource::Playlist { .. })
                     && entry.written.wallpaper_id.is_none());
-            if entry.landed || !written_is_pending_photo {
+            // Landed-deferred entries refresh too when still current: the
+            // span source still carries their `written` identity
+            // (`landed_standing_photo`), or they are a paired predecessor
+            // of a just-refreshed `previous` (collected transitively
+            // above) whose cascade restore re-materializes `written`/
+            // `previous` onto the source/target. A landed entry meeting
+            // neither is superseded/disconnected and keeps its snapshots.
+            let landed_current =
+                landed_standing_photo.contains(key) || paired_predecessor_written.contains(key);
+            if !written_is_pending_photo || (entry.landed && !landed_current) {
                 continue;
             }
             // No live-match guard: a superseded still-pending entry's

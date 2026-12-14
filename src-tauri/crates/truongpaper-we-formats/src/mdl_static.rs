@@ -15,10 +15,12 @@
 //!   | [bbox min f32x3, max f32x3 (MDLV0017+)]
 //!   | u32 vertex format bitmask (MDLV0015+; else the legacy format)
 //!   | u32 vertex bytes | vertices (stride/field offsets computed
-//!     from the format bits: position 0x1, normal 0x2, tangent4 0x4,
-//!     texcoord vec2/vec3/vec4 0x8/0x10/0x20, further texcoord
-//!     channels 0x40..0x400000, blend indices/weights
-//!     0x800000/0x1000000 — interleaved in that table order)
+//!     from the format bits: position 0x1, PositionVec4 0x10000
+//!     (second), normal 0x2, tangent4 0x4, blend indices/weights
+//!     0x800000/0x1000000, texcoord vec2/vec3/vec4 0x8/0x10/0x20,
+//!     further texcoord channels C1..C5 at bits 6/9/12/17/20,
+//!     PositionC1 0x2000000, Color 0x8000 last — interleaved in
+//!     that table order)
 //!   | u32 index bytes | indices (u16, or u32 when the flags bit0 is
 //!     set / the mesh has over 65535 vertices)
 //!   | [MDLV0021+ texture-layout/bone-range blobs]
@@ -70,11 +72,13 @@ fn f32_at(b: &[u8], at: usize) -> f32 {
 /// Computed static-vertex layout for one format bitmask word:
 /// stride plus the byte offset of each field this parser keeps.
 /// Fields are interleaved in fixed TABLE order (not bit order):
-/// position, normal, tangent4, blend indices, blend weights, then
-/// texcoord channels (channel 0 as vec2/vec3/vec4 by bits
-/// 0x8/0x10/0x20, channels C1..C5 at bits 0x40..0x400000), so a
-/// subset format's offsets are the running sums of the present
-/// fields' sizes. Missing kept fields read as zeros downstream.
+/// position, PositionVec4 (bit 16, second), normal, tangent4,
+/// blend indices/weights (bits 23/24), then texcoord channels
+/// (channel 0 as vec2/vec3/vec4 by bits 0x8/0x10/0x20, channels
+/// C1..C5 at bits 6/9/12/17/20), PositionC1 (bit 25), and Color
+/// (bit 15) last — so a subset format's offsets are the running
+/// sums of the present fields' sizes. Missing kept fields read
+/// as zeros downstream.
 #[derive(Debug, Clone, Copy)]
 struct VertexLayout {
     stride: usize,
@@ -85,11 +89,13 @@ struct VertexLayout {
 }
 
 fn layout_from_format(fmt: u32) -> Option<VertexLayout> {
-    // Bits 0..=24 are the defined attribute bits (position/normal/
-    // tangent, the five texcoord channels' vec2/vec3/vec4 variants,
-    // blend indices/weights); anything above is not a format this
-    // parser can stride.
-    const KNOWN_MASK: u32 = 0x01FF_FFFF;
+    // Bits 0..=25 are the 26 defined WE attribute bits; anything above
+    // is not a format this parser can stride. The bit assignment is
+    // NOT the serialization order: bit 15 is Color and bit 16 is
+    // PositionVec4 (they sit between the C3 and C4 texcoord trios in
+    // bit order, shifting C4 to bits 17..19 and C5 to bits 20..22),
+    // bits 23/24 are blend indices/weights, and bit 25 is PositionC1.
+    const KNOWN_MASK: u32 = 0x03FF_FFFF;
     if fmt == 0 || fmt & !KNOWN_MASK != 0 {
         return None;
     }
@@ -101,26 +107,37 @@ fn layout_from_format(fmt: u32) -> Option<VertexLayout> {
         Tangent,
         Uv,
     }
-    // (bit, byte size, field) in table order.
+    // (bit, byte size, field) in SERIALIZATION (table) order:
+    // PositionVec4 second (right after Position), texcoord channels
+    // in order, PositionC1 after C5, and Color LAST.
     let mut entries: Vec<(u32, usize, Field)> = vec![
         (0x1, 12, Field::Position),
+        // PositionVec4 (bit 16, 16 B): second in the record. It feeds
+        // the `position` slot when the plain vec3 Position is absent
+        // (first Position-field entry in table order wins the slot).
+        (1 << 16, 16, Field::Position),
         (0x2, 12, Field::Normal),
         (0x4, 16, Field::Tangent),
-        (0x800000, 16, Field::Skip),  // blend indices
-        (0x1000000, 16, Field::Skip), // blend weights
+        (0x800000, 16, Field::Skip),  // blend indices (bit 23)
+        (0x1000000, 16, Field::Skip), // blend weights (bit 24)
         (0x8, 8, Field::Uv),          // texcoord vec2
         (0x10, 12, Field::Uv),        // texcoord vec3
         (0x20, 16, Field::Uv),        // texcoord vec4 (uv + second set)
     ];
-    // Texcoord channels C1..C5: three variant bits each starting at
-    // 0x40, doubling per channel (vec2/vec3/vec4, 8/12/16 bytes).
-    // Only channel 0 feeds `uv`; the rest are skipped stride.
-    for ch in 0..5u32 {
-        let base = 0x40u32 << (3 * ch);
+    // Texcoord channels C1..C5: three variant bits each (vec2/vec3/
+    // vec4, 8/12/16 bytes) at bits 6..8 (C1), 9..11 (C2), 12..14 (C3),
+    // 17..19 (C4) and 20..22 (C5) — bits 15/16 are Color/PositionVec4,
+    // so C4/C5 do NOT continue the 3-bit stride from C1. Only channel
+    // 0 feeds `uv`; the rest are skipped stride.
+    for base in [0x40u32, 0x200, 0x1000, 1 << 17, 1 << 20] {
         entries.push((base, 8, Field::Skip));
         entries.push((base << 1, 12, Field::Skip));
         entries.push((base << 2, 16, Field::Skip));
     }
+    // PositionC1 (bit 25, vec3-sized second position channel) after
+    // C5, then Color (bit 15, vec4) LAST in the record.
+    entries.push((1 << 25, 12, Field::Skip));
+    entries.push((1 << 15, 16, Field::Skip));
     let mut layout = VertexLayout {
         stride: 0,
         position: None,
@@ -361,8 +378,10 @@ fn parse_structured_static_mdl(bytes: &[u8], version_num: u32) -> IoResult<Stati
         }
         pos += ilen;
         // MDLV0021+ per-mesh blobs: a texture-layout block (`u8 has`,
-        // one word, then 12 bytes per vertex when present) and a
-        // bone-range blob (`u8 has`, then a length-prefixed blob).
+        // then a length-prefixed blob) and a bone-range blob (`u8 has`,
+        // then a length-prefixed blob) — BOTH length-prefixed: the
+        // first blob's word is its byte length, not a fixed header
+        // word followed by a vertex-count-derived skip.
         if version_num >= 21 {
             // EOF exactly at a blob boundary means the blob is absent
             // (files may end at the index blob); a present blob must
@@ -370,15 +389,12 @@ fn parse_structured_static_mdl(bytes: &[u8], version_num: u32) -> IoResult<Stati
             if let Some(&has) = bytes.get(pos) {
                 pos += 1;
                 if has != 0 {
-                    u32_at(bytes, pos).ok_or_else(|| bad("truncated v21 blob"))?;
+                    let len = u32_at(bytes, pos).ok_or_else(|| bad("truncated v21 blob"))? as usize;
                     pos += 4;
-                    let skip = vcount
-                        .checked_mul(12)
-                        .ok_or_else(|| bad("v21 blob overflow"))?;
-                    if pos.checked_add(skip).is_none_or(|end| end > bytes.len()) {
+                    if pos.checked_add(len).is_none_or(|end| end > bytes.len()) {
                         return Err(bad("v21 blob exceeds file"));
                     }
-                    pos += skip;
+                    pos += len;
                 }
                 if let Some(&has) = bytes.get(pos) {
                     pos += 1;
@@ -845,6 +861,126 @@ mod tests {
         let m = parse_static_mdl(&bytes).unwrap();
         assert_eq!(m.vertices[0].normal, [0.0, 0.0, 1.0]);
         assert_eq!(m.vertices[0].uv, [0.0; 2]);
+
+        // PositionVec4 is bit 16 (16 B) and SECOND in the record:
+        // with no plain Position, the vec4's first three floats feed
+        // `position` and the normal starts right after it at byte 16.
+        let bytes = build_subset(
+            "MDLV0016",
+            (1 << 16) | 0x2 | 0x4 | 0x8,
+            &[&[
+                1.0, 2.0, 3.0, 9.0, // positionVec4 (w skipped downstream)
+                0.0, 1.0, 0.0, // normal @16
+                1.0, 0.0, 0.0, 1.0, // tangent @28
+                0.25, 0.75, // uv @44
+            ]],
+            &[0, 0, 0],
+        );
+        let m = parse_static_mdl(&bytes).unwrap();
+        assert_eq!(m.vertices[0].position, [1.0, 2.0, 3.0]);
+        assert_eq!(m.vertices[0].normal, [0.0, 1.0, 0.0]);
+        assert_eq!(m.vertices[0].tangent, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(m.vertices[0].uv, [0.25, 0.75]);
+
+        // Color is bit 15 (16 B) and LAST: the full 0xF record plus a
+        // trailing color quad leaves every kept offset unchanged.
+        let bytes = build_subset(
+            "MDLV0016",
+            0xF | (1 << 15),
+            &[&[
+                1.0, 2.0, 3.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.5, 0.5, // 48 B record
+                1.0, 0.0, 0.0, 1.0, // color @48 (skipped)
+            ]],
+            &[0, 0, 0],
+        );
+        let m = parse_static_mdl(&bytes).unwrap();
+        assert_eq!(m.vertices[0].position, [1.0, 2.0, 3.0]);
+        assert_eq!(m.vertices[0].uv, [0.5, 0.5]);
+
+        // C4 is bits 17..19 and C5 bits 20..22 (not 15..20): a C4 vec4
+        // (bit 19) and a C5 vec2 (bit 20) after the uv channel are
+        // skipped stride, and PositionC1 (bit 25, 12 B) sits after C5
+        // and before the trailing Color.
+        let bytes = build_subset(
+            "MDLV0023",
+            0xF | (1 << 19) | (1 << 20) | (1 << 25) | (1 << 15),
+            &[&[
+                1.0, 2.0, 3.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.5, 0.5, // base 48 B
+                7.0, 8.0, 9.0, 10.0, // C4 vec4
+                11.0, 12.0, // C5 vec2
+                13.0, 14.0, 15.0, // PositionC1
+                1.0, 1.0, 1.0, 1.0, // Color last
+            ]],
+            &[0, 0, 0],
+        );
+        let m = parse_static_mdl(&bytes).unwrap();
+        assert_eq!(m.vertices[0].position, [1.0, 2.0, 3.0]);
+        assert_eq!(m.vertices[0].uv, [0.5, 0.5]);
+
+        // A format above bit 24 alone (PositionC1 only, bit 25) is a
+        // defined subset, not an unsupported format.
+        let bytes = build_subset("MDLV0023", 1 << 25, &[&[7.0, 8.0, 9.0]], &[0, 0, 0]);
+        let m = parse_static_mdl(&bytes).unwrap();
+        assert_eq!(m.vertices[0].position, [0.0; 3]);
+    }
+
+    #[test]
+    fn v21_first_blob_is_length_prefixed() {
+        // MDLV0021 structured mesh whose first trailing blob carries a
+        // 4-byte payload (NOT 12 bytes per vertex): the second blob
+        // and the following mesh must still line up. The old
+        // fixed-skip read consumed 12*vcount bytes for blob one and
+        // desynchronised the walk.
+        let mut b = b"MDLV0021".to_vec();
+        b.push(0);
+        for v in [15u32, 1, 2] {
+            b.extend(v.to_le_bytes());
+        }
+        // Mesh 1: material, flags, bbox (V>=17), format, one vertex.
+        b.extend(b"materials/a.json\0");
+        b.extend(0u32.to_le_bytes());
+        for v in [-1.0f32, -1.0, -1.0, 1.0, 1.0, 1.0] {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend(15u32.to_le_bytes());
+        b.extend(48u32.to_le_bytes());
+        let row = [
+            1.0f32, 2.0, 3.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.5, 0.5,
+        ];
+        for v in row {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend(6u32.to_le_bytes());
+        for i in [0u16, 0, 0] {
+            b.extend(i.to_le_bytes());
+        }
+        // Blob 1: has=1, length=4, 4 payload bytes. Blob 2: has=0.
+        b.push(1);
+        b.extend(4u32.to_le_bytes());
+        b.extend_from_slice(&[0xAA; 4]);
+        b.push(0);
+        // Mesh 2 (same shape): proves the walk stayed synchronised.
+        b.extend(b"materials/b.json\0");
+        b.extend(0u32.to_le_bytes());
+        for v in [-2.0f32, -2.0, -2.0, 2.0, 2.0, 2.0] {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend(15u32.to_le_bytes());
+        b.extend(48u32.to_le_bytes());
+        for v in row {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend(6u32.to_le_bytes());
+        for i in [0u16, 0, 0] {
+            b.extend(i.to_le_bytes());
+        }
+        b.push(0);
+        b.push(0);
+        let m = parse_static_mdl(&b).unwrap();
+        assert_eq!(m.vertices.len(), 2);
+        assert_eq!(m.vertices[0].position, [1.0, 2.0, 3.0]);
+        assert_eq!(m.vertices[1].position, [1.0, 2.0, 3.0]);
+        assert_eq!(m.bbox_min, [-2.0; 3]);
     }
 
     #[test]

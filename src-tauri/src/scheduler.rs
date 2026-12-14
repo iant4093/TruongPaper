@@ -691,7 +691,8 @@ impl RotationScheduler {
                     // dedupes against an already-queued identical change,
                     // instead of pushing a duplicate that inherits a stale
                     // backoff. Untagged: the rollback change stays freely
-                    // persistable (see the deferred-tagging above).
+                    // persistable (see the deferred-tagging above) and
+                    // receives its origin seq at enqueue.
                     self.queue_position_change_tagged(
                         (plan.monitor_id.clone(), prev.0, prev.1),
                         None,
@@ -970,11 +971,16 @@ impl RotationScheduler {
     /// [`Self::queue_position_change_with_origin`] with the entry's deferred
     /// tag explicit: `Some(seq)` re-queues it as that plan's deferred change
     /// (mark restored), `None` as a freely persistable change (any tag
-    /// dropped). This is the fresh-change path: it clears any failed-persist
-    /// backoff for the entry, so a new trigger surfaces a persist attempt
-    /// immediately instead of inheriting the previous entry's backoff (the
-    /// persist-failure path uses `queue_position_persist_retry` instead,
-    /// which must not reset its own counters).
+    /// dropped). An untagged free entry receives a fresh origin seq at
+    /// enqueue (from the shared plan-seq counter): without one it had no
+    /// ordering against newer persisted positions, so a failed-persist
+    /// backoff requeue of the older entry could later overwrite the newer
+    /// displayed position. This is the fresh-change path: it clears any
+    /// failed-persist backoff for the entry, so a new trigger surfaces a
+    /// persist attempt immediately instead of inheriting the previous
+    /// entry's backoff (the persist-failure path uses
+    /// `queue_position_persist_retry` instead, which must not reset its
+    /// own counters).
     fn queue_position_change_tagged(&mut self, entry: (String, String, usize), tag: Option<u64>) {
         self.clear_position_persist_state(&entry);
         let monitor_id = entry.0.clone();
@@ -986,6 +992,8 @@ impl RotationScheduler {
             }
             None => {
                 self.deferred_tags.remove(&entry);
+                let origin_seq = next_plan_seq();
+                self.record_position_entry_seq(&entry, origin_seq);
             }
         }
         // Dedupe moves an already-queued entry to the back: a fresh queue of
@@ -1001,7 +1009,8 @@ impl RotationScheduler {
     /// Clears a position entry's failed-persist attempt count, backoff
     /// timestamp and recorded origin seq (a successful write, a superseded
     /// drop, or a fresh queue — see the callers; a fresh queue re-records
-    /// its origin seq right after this clear via its tag).
+    /// its origin seq right after this clear via its tag, or a fresh
+    /// enqueue allocation for an untagged free entry).
     fn clear_position_persist_state(&mut self, entry: &(String, String, usize)) {
         self.position_persist_attempts.remove(entry);
         self.position_persist_retry_at.remove(entry);
@@ -1018,9 +1027,12 @@ impl RotationScheduler {
     }
 
     /// The originating plan seq of a queued entry: its recorded origin, or
-    /// its (nonzero) deferred tag when none was recorded. `None` for a
-    /// freely persistable entry with no owning plan seq (its ordering
-    /// against persisted positions is queue order, as before).
+    /// its (nonzero) deferred tag when none was recorded. Freely
+    /// persistable entries receive one at enqueue (see
+    /// `queue_position_change_tagged`/`queue_position_persist_retry`), so
+    /// the stale-persist guard can order them against newer persisted
+    /// positions; `None` remains only for entries queued outside those
+    /// paths (direct test pushes).
     fn position_entry_origin_seq(
         &self,
         entry: &(String, String, usize),
@@ -1030,6 +1042,24 @@ impl RotationScheduler {
             .get(entry)
             .copied()
             .or_else(|| tag.filter(|seq| *seq != 0))
+    }
+
+    /// Recomputes `monitor_id`'s revision-deferred mark from the tags
+    /// actually remaining queued for it: stale-drop sites that remove a
+    /// monitor's last deferred tag must clear the mark (or the next
+    /// persistable drain keeps holding its free entries as
+    /// revision-pending forever), and a monitor with tags left keeps it.
+    fn recompute_revision_deferred_position(&mut self, monitor_id: &str) {
+        if self
+            .deferred_tags
+            .keys()
+            .any(|change| change.0 == monitor_id)
+        {
+            self.revision_deferred_positions
+                .insert(monitor_id.to_string());
+        } else {
+            self.revision_deferred_positions.remove(monitor_id);
+        }
     }
 
     /// Whether a queued entry must be dropped rather than persisted: its
@@ -1078,7 +1108,10 @@ impl RotationScheduler {
     /// Returns whether the entry was re-queued. Unlike
     /// `queue_position_change_tagged` this never clears the entry's own
     /// attempt count and does not `request_replan` (the backoff timestamp,
-    /// surfaced via `next_wake`, paces the retry tick).
+    /// surfaced via `next_wake`, paces the retry tick). The entry's origin
+    /// seq is preserved across the requeue (a `Some(0)` release retag
+    /// records nothing over it; an untagged entry with no recorded origin
+    /// yet receives one now, at this enqueue, and keeps it thereafter).
     fn queue_position_persist_retry(
         &mut self,
         entry: (String, String, usize),
@@ -1115,6 +1148,10 @@ impl RotationScheduler {
             }
             None => {
                 self.deferred_tags.remove(&entry);
+                if !self.position_entry_seqs.contains_key(&entry) {
+                    let origin_seq = next_plan_seq();
+                    self.record_position_entry_seq(&entry, origin_seq);
+                }
             }
         }
         if !self.position_changes.contains(&entry) {
@@ -1216,6 +1253,7 @@ impl RotationScheduler {
         };
         let mut persist = Vec::new();
         let mut held = Vec::new();
+        let mut stale_monitors: Vec<String> = Vec::new();
         for change in std::mem::take(&mut self.position_changes) {
             // Stale-persist guard: an entry whose originating plan is older
             // than the newest position already persisted for this
@@ -1231,6 +1269,9 @@ impl RotationScheduler {
             if self.position_persist_is_stale(&change, self.deferred_tags.get(&change).copied()) {
                 self.deferred_tags.remove(&change);
                 self.clear_position_persist_state(&change);
+                if !stale_monitors.contains(&change.0) {
+                    stale_monitors.push(change.0.clone());
+                }
                 continue;
             }
             // A failed-persist backoff that has not elapsed yet holds the
@@ -1276,6 +1317,12 @@ impl RotationScheduler {
             }
         }
         self.position_changes = held;
+        // A stale drop may have removed a monitor's last deferred tag:
+        // recompute its mark from the tags now remaining (held entries
+        // for it re-inserted theirs above) instead of stranding it set.
+        for monitor_id in &stale_monitors {
+            self.recompute_revision_deferred_position(monitor_id);
+        }
         persist
     }
 
@@ -1298,6 +1345,7 @@ impl RotationScheduler {
     ) -> Vec<((String, String, usize), u64)> {
         let mut taken = Vec::new();
         let mut kept = Vec::new();
+        let mut stale_monitors: Vec<String> = Vec::new();
         for change in std::mem::take(&mut self.position_changes) {
             let tag = self.deferred_tags.get(&change).copied();
             // Stale-persist guard (see `position_persist_is_stale`): an
@@ -1309,6 +1357,9 @@ impl RotationScheduler {
             if self.position_persist_is_stale(&change, tag) {
                 self.deferred_tags.remove(&change);
                 self.clear_position_persist_state(&change);
+                if !stale_monitors.contains(&change.0) {
+                    stale_monitors.push(change.0.clone());
+                }
                 continue;
             }
             // A failed-persist backoff not yet elapsed keeps the entry
@@ -1329,16 +1380,14 @@ impl RotationScheduler {
             }
         }
         self.position_changes = kept;
-        if self
-            .deferred_tags
-            .keys()
-            .any(|change| change.0 == monitor_id)
-        {
-            self.revision_deferred_positions
-                .insert(monitor_id.to_string());
-        } else {
-            self.revision_deferred_positions.remove(monitor_id);
+        // Stale drops above may have touched monitors other than the
+        // releasing one (this drain scans every queued entry): recompute
+        // each such monitor's mark from its remaining tags, then the
+        // releasing monitor's as before.
+        for stale_monitor_id in &stale_monitors {
+            self.recompute_revision_deferred_position(stale_monitor_id);
         }
+        self.recompute_revision_deferred_position(monitor_id);
         taken
     }
 
@@ -2542,8 +2591,9 @@ impl RotationScheduler {
                     // (`positions != current` above), so the queued entry
                     // clears any failed-persist backoff and dedupes against
                     // an already-queued identical change instead of pushing
-                    // a duplicate. Untagged: the persistable drain tags
-                    // revision-stamped advances by owning plan.
+                    // a duplicate. Untagged (receiving an origin seq at
+                    // enqueue): the persistable drain tags
+                    // revision-stamped advances by owning plan over it.
                     fresh_position_changes.push((
                         m.monitor_id.clone(),
                         current.0.clone(),
@@ -3405,13 +3455,15 @@ fn manual_generation_current_routed_group(
     }
     // The global generation is bumped only by `photo_rotate_next(None)`, which
     // targets PhotoApi-source monitors: it supersedes PhotoApi plans, and
-    // every routed-group plan (a plan stamped with its shared routed
-    // entry's group reaches monitors whose own source is a playlist or a
-    // single Workshop item while drawing the PhotoApi span source's
-    // entry, so the global manual photo action supersedes those too).
-    // A non-routed playlist or single-Workshop plan on another monitor is
-    // never superseded by it.
-    let routed_group_plan = !plan.manual_routed_generations.is_empty();
+    // every multi-monitor routed-group plan (a plan stamped with its
+    // shared routed entry's group reaches monitors whose own source is a
+    // playlist or a single Workshop item while drawing the PhotoApi span
+    // source's entry, so the global manual photo action supersedes those
+    // too). A singleton stamp is not a routed group — production stamps
+    // only groups of at least two (`take_manual_notes_with_snapshot_and_routed_groups`)
+    // — so a non-routed playlist or single-Workshop plan is never
+    // superseded by it merely for carrying its own id.
+    let routed_group_plan = plan.manual_routed_generations.len() >= 2;
     if (plan.source == WallpaperSource::PhotoApi || routed_group_plan)
         && generations.global != plan.manual_global_generation
     {
@@ -4072,8 +4124,14 @@ fn take_manual_notes_with_snapshot_and_routed_groups(
             }
             ids.sort();
             ids.dedup();
-            groups.insert(
-                monitor_id.clone(),
+            // Stamp only multi-monitor groups onto plans: a singleton
+            // group (this monitor alone on its routed entry) stamped as
+            // `[(self, gen)]` made every such plan a "routed-group plan"
+            // at the global-generation check, so a global PhotoApi manual
+            // action superseded unrelated single Workshop/playlist plans.
+            // Singleton groups are stamped empty (the plan's own
+            // per-monitor generation already covers its own manual bump).
+            let stamped = if ids.len() >= 2 {
                 ids.iter()
                     .map(|id| {
                         (
@@ -4081,8 +4139,11 @@ fn take_manual_notes_with_snapshot_and_routed_groups(
                             snapshot.per_monitor.get(id).copied().unwrap_or(0),
                         )
                     })
-                    .collect(),
-            );
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            groups.insert(monitor_id.clone(), stamped);
         }
     }
     drop(generations);
@@ -8398,7 +8459,16 @@ mod tests {
             let (gen, global) = manual_generations_for(id);
             plan.manual_generation = gen;
             plan.manual_global_generation = global;
-            plan.manual_routed_generations = vec![(id.to_string(), gen)];
+            // A multi-monitor routed group (this monitor plus the span
+            // source it draws): only this shape is a routed-group plan.
+            let routed_source = format!("{id}-SRC");
+            plan.manual_routed_generations = vec![
+                (id.to_string(), gen),
+                (
+                    routed_source.clone(),
+                    manual_generations_for(&routed_source).0,
+                ),
+            ];
             assert!(
                 manual_generation_current(&plan),
                 "{id}: routed-group plan current before the global note"
@@ -8425,6 +8495,22 @@ mod tests {
         plan.manual_global_generation = global;
         note_manual_rotation(None, false);
         assert!(manual_generation_current(&plan));
+        // A singleton stamp (only the plan monitor itself) is not a
+        // multi-monitor routed group: the global note must not supersede
+        // it either (production stamps singleton groups empty).
+        let mut singleton = photo_plan("GEN-GLOBAL-SINGLE");
+        singleton.source = WallpaperSource::Workshop {
+            wallpaper_id: "w".into(),
+        };
+        let (gen, global) = manual_generations_for("GEN-GLOBAL-SINGLE");
+        singleton.manual_generation = gen;
+        singleton.manual_global_generation = global;
+        singleton.manual_routed_generations = vec![("GEN-GLOBAL-SINGLE".to_string(), gen)];
+        note_manual_rotation(None, false);
+        assert!(
+            manual_generation_current(&singleton),
+            "a singleton-stamped plan is not a routed-group plan for the global generation"
+        );
         let _ = take_manual_notes();
     }
 

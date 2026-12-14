@@ -2365,3 +2365,46 @@ describe('round-50 #95 PropertyInspector hostile adjustments', () => {
     }
   });
 });
+
+describe('round-52 #95 PropertyInspector NON-fraction precision', () => {
+  it('non-fraction slider precision legs: an explicit precision drives decimals even WITHOUT fraction (3→2 places, 2→1, 1→0); absent/0 precision falls back to the INTEGER 0 places (not the fraction 2-place default)', () => {
+    const renderWith = (propOver: Record<string, unknown>) => {
+      const prop: Record<string, unknown> = {
+        type: 'slider', text: 'NonFrac52', order: 2, min: 0, max: 2, value: 1.25,
+        ...propOver,
+      };
+      const proj = {
+        title: 'NonFrac52', type: 'scene', file: 'scene.json',
+        general: { properties: { nf52: prop } },
+      } as unknown as ProjectJsonSchema;
+      const utils = render(
+        <PropertyInspector
+          wallpaperId="workshop:1"
+          project={proj}
+          values={{ nf52: 1.25 }}
+          adjustments={adjustments}
+          onPropertyChange={vi.fn()}
+          onAdjustmentChange={vi.fn()}
+        />,
+      );
+      const label = screen.getByText('NonFrac52').closest('label')!;
+      return { ...utils, text: label.querySelector('.property-value')?.textContent ?? '' };
+    };
+    const cases: Array<{ label: string; over: Record<string, unknown>; expected: string }> = [
+      { label: 'no precision, no fraction → 0 places', over: {}, expected: '1' },
+      { label: 'fraction:false, no precision → 0 places', over: { fraction: false }, expected: '1' },
+      { label: 'precision 1 (non-fraction) → 0 places', over: { precision: 1 }, expected: '1' },
+      { label: 'precision 2 (non-fraction) → 1 place', over: { precision: 2 }, expected: '1.3' },
+      { label: 'precision 3 (non-fraction) → 2 places', over: { precision: 3 }, expected: '1.25' },
+      { label: 'precision 3 + fraction:false → 2 places (precision wins over the flag)', over: { precision: 3, fraction: false }, expected: '1.25' },
+      { label: 'precision 0 (non-fraction) → integer fallback 0 places', over: { precision: 0 }, expected: '1' },
+      { label: 'precision 2.9 (non-fraction) → floor−1 = 1 place', over: { precision: 2.9 }, expected: '1.3' },
+    ];
+    for (const { label, over, expected } of cases) {
+      const r = renderWith(over);
+      try {
+        expect(r.text, label).toBe(expected);
+      } finally { r.unmount(); }
+    }
+  });
+});

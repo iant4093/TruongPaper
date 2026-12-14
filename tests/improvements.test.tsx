@@ -1422,3 +1422,77 @@ describe('settings and displays additions', () => {
     expect(comboText()).toContain('Title Z–A');
   });
 });
+
+describe('round-52 #96 improvements legs', () => {
+  it('mixed diagnostics RENDER: non-string entries (number/null/object/NaN) never reach the drawer — only strings render, the count is the string count; an in-place same-length mutation re-filters via the content fingerprint', async () => {
+    await act(async () => { render(<App />); });
+    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Details for Neon Rain City' })); });
+    const mixed: unknown[] = ['Shader foo52 skipped', 42, null, 'Texture bar52 missing', { bad: 52 }, Number.NaN];
+    await act(async () => {
+      useAppStore.setState({ diagnosticsByWallpaper: { [NEON]: mixed } as never });
+    });
+    await act(async () => {});
+    const summary = screen.getByText('Scene report (2)');
+    const details = summary.closest('details')!;
+    expect(within(details).getByText('Shader foo52 skipped')).toBeTruthy();
+    expect(within(details).getByText('Texture bar52 missing')).toBeTruthy();
+    expect(details.textContent).not.toContain('42');
+    expect(details.textContent).not.toContain('[object');
+    // Same array identity + length, one element swapped string→number:
+    // the fingerprint must miss and re-filter (identity+length alone
+    // would serve the stale 2-string copy).
+    mixed[0] = 4242;
+    await act(async () => {
+      useAppStore.setState((s) => ({ diagnosticsByWallpaper: { ...s.diagnosticsByWallpaper } }));
+    });
+    await act(async () => {});
+    expect(screen.getByText('Scene report (1)')).toBeTruthy();
+    expect(screen.queryByText('Shader foo52 skipped')).toBeNull();
+    expect(screen.getByText('Texture bar52 missing')).toBeTruthy();
+    // NaN-carrying array: Object.is fingerprint keeps identity stable —
+    // a forced re-render neither loops nor drops the string entry.
+    const withNaN: unknown[] = [Number.NaN, 'Gamma52 diag'];
+    await act(async () => {
+      useAppStore.setState({ diagnosticsByWallpaper: { [NEON]: withNaN } as never });
+    });
+    await act(async () => {});
+    expect(screen.getByText('Scene report (1)')).toBeTruthy();
+    expect(screen.getByText('Gamma52 diag')).toBeTruthy();
+    await act(async () => {
+      useAppStore.setState((s) => ({ diagnosticsByWallpaper: { ...s.diagnosticsByWallpaper } }));
+    });
+    await act(async () => {});
+    expect(screen.getByText('Gamma52 diag')).toBeTruthy();
+  });
+
+  it('round-52 #96: sortLibrary ASTRAL-vs-BMP — UTF-8 byte order puts every astral title after the BMP edge (U+E000 < U+FFFF < U+10000), where UTF-16 code-unit order would interleave the lead surrogate (U+D800) before U+E000; desc is the exact reverse and the id tie-break is byte order too', () => {
+    const mk = (wallpaperId: string, title: string, bytes = 1) => ({ wallpaperId, title, type: 'scene', bytes }) as never;
+    const GRIN = '\u{1F600} grin52'; // astral: UTF-8 F0…, UTF-16 lead D83D
+    const LINEAR = '\u{10000} linear52'; // astral: UTF-8 F0 90…, UTF-16 lead D800
+    const PRIVATE = '\uE000 private52'; // BMP private use: UTF-8 EE…
+    const BMP_EDGE = '\uFFFF edge52'; // BMP max: UTF-8 EF BF BF
+    const items = [
+      mk('w:grin', GRIN),
+      mk('w:linear', LINEAR),
+      mk('w:private', PRIVATE),
+      mk('w:edge', BMP_EDGE),
+      mk('w:zebra', 'zebra52'),
+    ];
+    // UTF-8 byte order of the first significant byte: 'z'(0x7A) <
+    // U+E000(0xEE) < U+FFFF(0xEF) < U+10000(0xF0 0x90) < U+1F600(0xF0 0x9F).
+    // JS string < would order both astrals (lead surrogates D800/D83D)
+    // BEFORE U+E000.
+    expect(sortLibrary(items, 'name').map((w) => w.wallpaperId)).toEqual([
+      'w:zebra', 'w:private', 'w:edge', 'w:linear', 'w:grin',
+    ]);
+    const asc = sortLibrary(items, 'name').map((w) => w.wallpaperId);
+    expect(sortLibrary(items, 'title_desc').map((w) => w.wallpaperId)).toEqual([...asc].reverse());
+    // Fold-equal astral/BMP titles: the BINARY id tie-break is UTF-8 too.
+    const tied = [
+      mk('w:\u{10000}b', 'Rain'),
+      mk('w:\uE000a', 'RAIN'),
+    ];
+    expect(sortLibrary(tied, 'name').map((w) => w.wallpaperId)).toEqual(['w:\uE000a', 'w:\u{10000}b']);
+    expect(sortLibrary(tied, 'title_desc').map((w) => w.wallpaperId)).toEqual(['w:\u{10000}b', 'w:\uE000a']);
+  });
+});

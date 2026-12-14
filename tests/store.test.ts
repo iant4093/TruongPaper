@@ -24,6 +24,7 @@ vi.mock('@tauri-apps/api/event', () => ({
   emit: vi.fn(async () => undefined),
 }));
 
+import { listen as listenMockImport } from '@tauri-apps/api/event';
 import { compareSavedAlbums, currentWallpaperForMonitor, legacyAlbumsToMigrate, mergeNewWallpapers, useAppStore } from '../src/store/useAppStore';
 import { useFeedback } from '../src/store/feedback';
 import { IPC_COMMANDS } from '../src/types/ipc';
@@ -9392,5 +9393,175 @@ describe('round-51 #91 store legs', () => {
     expect(useFeedback.getState().confirm?.title).toBe('NewAsk94');
     useFeedback.getState().answer(false, useFeedback.getState().confirm!.id);
     await expect(asked2).resolves.toBe(false);
+  });
+});
+
+describe('round-52 #91 store legs', () => {
+  const dlCalls = () => invokeMock.mock.calls.filter(([c]) => c === 'steam_download_workshop_item');
+  const resetInvokeCapture = () => { invokeMock.mockClear(); };
+
+  it('downloadWorkshopItem SOURCE-MEMORY: an explicit source is remembered per id (bare→bare and ?id=URL→bare alias); a source-less first call sends NO source key', async () => {
+    // Source-less first call: invoke carries exactly { urlOrId }.
+    useAppStore.setState({ inspectedWorkshop: null });
+    resetInvokeCapture();
+    await useAppStore.getState().downloadWorkshopItem('7770001001');
+    expect(dlCalls()).toEqual([['steam_download_workshop_item', { urlOrId: '7770001001' }]]);
+    // Explicit source remembered for later source-less calls (same id).
+    resetInvokeCapture();
+    await useAppStore.getState().downloadWorkshopItem('7770001002', 'ggnetwork');
+    expect(dlCalls()).toEqual([['steam_download_workshop_item', { urlOrId: '7770001002', source: 'ggnetwork' }]]);
+    resetInvokeCapture();
+    await useAppStore.getState().downloadWorkshopItem('7770001002');
+    expect(dlCalls()).toEqual([['steam_download_workshop_item', { urlOrId: '7770001002', source: 'ggnetwork' }]]);
+    // URL form with the inspected preview: the chosen source mirrors to
+    // the canonical id, so a later BARE source-less call replays it.
+    useAppStore.setState({ inspectedWorkshop: { workshopId: '7770001003', title: 'Alias52', previewUrl: 'p52.png' } as never });
+    resetInvokeCapture();
+    await useAppStore.getState().downloadWorkshopItem('https://steamcommunity.com/sharedfiles/filedetails/?id=7770001003&searchtext=x', 'ggnetwork');
+    expect(dlCalls()).toEqual([['steam_download_workshop_item', { urlOrId: 'https://steamcommunity.com/sharedfiles/filedetails/?id=7770001003&searchtext=x', source: 'ggnetwork' }]]);
+    resetInvokeCapture();
+    await useAppStore.getState().downloadWorkshopItem('7770001003');
+    expect(dlCalls()).toEqual([['steam_download_workshop_item', { urlOrId: '7770001003', source: 'ggnetwork' }]]);
+    useAppStore.setState({ inspectedWorkshop: null });
+  });
+
+  it('downloadWorkshopItem EXACT ?id= alias: a prefix id (?id=…1112) does NOT alias onto the inspected …1111 (no source/preview mirror); the exact id with extra params DOES', async () => {
+    useAppStore.setState({ inspectedWorkshop: { workshopId: '7770001111', title: 'Exact52', previewUrl: 'pe52.png' } as never });
+    // Prefix lookalike: explicit source on the 1112 call must NOT be
+    // mirrored onto inspected 1111 — the bare 1111 retry sends none.
+    resetInvokeCapture();
+    await useAppStore.getState().downloadWorkshopItem('https://steamcommunity.com/sharedfiles/filedetails/?id=77700011112', 'ggnetwork');
+    expect(dlCalls()).toEqual([['steam_download_workshop_item', { urlOrId: 'https://steamcommunity.com/sharedfiles/filedetails/?id=77700011112', source: 'ggnetwork' }]]);
+    resetInvokeCapture();
+    await useAppStore.getState().downloadWorkshopItem('7770001111');
+    expect(dlCalls()).toEqual([['steam_download_workshop_item', { urlOrId: '7770001111' }]]);
+    // Exact id (extra params after it): mirrors source to the bare id.
+    resetInvokeCapture();
+    await useAppStore.getState().downloadWorkshopItem('https://steamcommunity.com/sharedfiles/filedetails/?id=7770001111&x=1', 'steam');
+    resetInvokeCapture();
+    await useAppStore.getState().downloadWorkshopItem('7770001111');
+    expect(dlCalls()).toEqual([['steam_download_workshop_item', { urlOrId: '7770001111', source: 'steam' }]]);
+    useAppStore.setState({ inspectedWorkshop: null });
+  });
+
+  it('downloadWorkshopItem bare→URL alias (correct behavior): a source remembered under the BARE id replays on an exact ?id= URL call for the inspected item', async () => {
+    useAppStore.setState({ inspectedWorkshop: { workshopId: '7770001004', title: 'Sym52', previewUrl: 'ps52.png' } as never });
+    resetInvokeCapture();
+    await useAppStore.getState().downloadWorkshopItem('7770001004', 'ggnetwork');
+    expect(dlCalls()).toEqual([['steam_download_workshop_item', { urlOrId: '7770001004', source: 'ggnetwork' }]]);
+    resetInvokeCapture();
+    await useAppStore.getState().downloadWorkshopItem('https://steamcommunity.com/sharedfiles/filedetails/?id=7770001004');
+    expect(dlCalls()).toEqual([['steam_download_workshop_item', { urlOrId: 'https://steamcommunity.com/sharedfiles/filedetails/?id=7770001004', source: 'ggnetwork' }]]);
+    useAppStore.setState({ inspectedWorkshop: null });
+  });
+
+  it('initAppListeners LISTEN-REJECT cleanup: one rejected subscription unlistens every fulfilled listener EXACTLY once and rethrows the ORIGINAL error object', async () => {
+    const listenMock = listenMockImport as unknown as ReturnType<typeof vi.fn>;
+    const sentinel = new Error('listen exploded52');
+    const baseImpl = async (event: string, cb: (e: { payload: unknown }) => void) => {
+      listeners.set(event, cb);
+      const un = vi.fn();
+      unlistenSpies.push(un);
+      return un;
+    };
+    listenMock.mockImplementation(async (event: string, cb: (e: { payload: unknown }) => void) => {
+      if (event === 'wallpaper://error') throw sentinel;
+      return baseImpl(event, cb);
+    });
+    try {
+      await expect(useAppStore.getState().initAppListeners()).rejects.toBe(sentinel);
+    } finally {
+      listenMock.mockImplementation(baseImpl);
+    }
+    // Every fulfilled subscription was created (one spy each) and the
+    // cleanup called each exactly once — no leak, no double-release.
+    expect(unlistenSpies.length).toBeGreaterThan(3);
+    for (const un of unlistenSpies) expect(un).toHaveBeenCalledTimes(1);
+    // Recovery: a fresh init after the rejection registers cleanly.
+    const unlisten = await useAppStore.getState().initAppListeners();
+    unlisten();
+  });
+
+  it('initAppListeners REFRESHALL-REJECT cleanup: a rejecting initial load unlistens every subscription EXACTLY once and rethrows the ORIGINAL error', async () => {
+    const realRefreshAll = useAppStore.getState().refreshAll;
+    const sentinel = new Error('refreshAll exploded52');
+    useAppStore.setState({ refreshAll: (async () => { throw sentinel; }) as never });
+    try {
+      await expect(useAppStore.getState().initAppListeners()).rejects.toBe(sentinel);
+    } finally {
+      useAppStore.setState({ refreshAll: realRefreshAll });
+    }
+    expect(unlistenSpies.length).toBeGreaterThan(3);
+    for (const un of unlistenSpies) expect(un).toHaveBeenCalledTimes(1);
+    // A non-Error sentinel also propagates by identity.
+    const sentinelObj = { boom: 'refresh52' };
+    useAppStore.setState({ refreshAll: (async () => { throw sentinelObj; }) as never });
+    unlistenSpies.length = 0;
+    try {
+      await expect(useAppStore.getState().initAppListeners()).rejects.toBe(sentinelObj);
+    } finally {
+      useAppStore.setState({ refreshAll: realRefreshAll });
+    }
+    for (const un of unlistenSpies) expect(un).toHaveBeenCalledTimes(1);
+  });
+
+  it('loadGuestAvailability: dedupe + known filter (available AND unavailable) + slice(0,30) + merge + zero-invoke-when-known + reject-swallow', async () => {
+    const guestCalls = () => invokeMock.mock.calls.filter(([c]) => c === 'steam_guest_availability');
+    const idsOf = (i: number) => (guestCalls()[i][1] as { workshopIds: string[] }).workshopIds;
+    let result: Record<string, string> = { '111111': 'available', '222222': 'unavailable' };
+    let rejectGuest = false;
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'steam_guest_availability') {
+        if (rejectGuest) throw new Error('guest probe exploded52');
+        // Echo only the requested ids, like the real backend.
+        const wanted = (args as { workshopIds: string[] }).workshopIds;
+        return Object.fromEntries(wanted.filter((id) => id in result).map((id) => [id, result[id]]));
+      }
+      return responses[cmd] ?? null;
+    });
+    try {
+      // Dedupe preserves first-seen order.
+      useAppStore.setState({ guestAvailability: {} });
+      invokeMock.mockClear();
+      await useAppStore.getState().loadGuestAvailability(['111111', '111111', '222222', '111111']);
+      expect(guestCalls()).toHaveLength(1);
+      expect(idsOf(0)).toEqual(['111111', '222222']);
+      expect(useAppStore.getState().guestAvailability).toEqual({ '111111': 'available', '222222': 'unavailable' });
+      // Zero-invoke: everything already known (available + unavailable).
+      invokeMock.mockClear();
+      await useAppStore.getState().loadGuestAvailability(['111111', '222222']);
+      expect(guestCalls()).toHaveLength(0);
+      // 'unknown' is NOT a known verdict: it is re-probed.
+      useAppStore.setState({ guestAvailability: { '333333': 'unknown' } });
+      invokeMock.mockClear();
+      result = { '333333': 'available' };
+      await useAppStore.getState().loadGuestAvailability(['333333']);
+      expect(idsOf(0)).toEqual(['333333']);
+      // Merge: prior verdicts outside this batch survive.
+      expect(useAppStore.getState().guestAvailability['333333']).toBe('available');
+      // Slice 30: 35 fresh ids → exactly the first 30 requested/merged.
+      const many = Array.from({ length: 35 }, (_, i) => String(400000 + i));
+      useAppStore.setState({ guestAvailability: { '333333': 'available' } });
+      invokeMock.mockClear();
+      result = Object.fromEntries(many.map((id) => [id, 'available']));
+      await useAppStore.getState().loadGuestAvailability(many);
+      expect(idsOf(0)).toEqual(many.slice(0, 30));
+      expect(useAppStore.getState().guestAvailability['333333']).toBe('available');
+      expect(useAppStore.getState().guestAvailability[many[29]]).toBe('available');
+      expect(useAppStore.getState().guestAvailability[many[30]]).toBeUndefined();
+      // Reject: resolves silently, state untouched, next call retries.
+      useAppStore.setState({ guestAvailability: { '444444': 'available' } });
+      rejectGuest = true;
+      invokeMock.mockClear();
+      await expect(useAppStore.getState().loadGuestAvailability(['555555'])).resolves.toBeUndefined();
+      expect(guestCalls()).toHaveLength(1);
+      expect(useAppStore.getState().guestAvailability).toEqual({ '444444': 'available' });
+      rejectGuest = false;
+      result = { '555555': 'unavailable' };
+      await useAppStore.getState().loadGuestAvailability(['555555']);
+      expect(useAppStore.getState().guestAvailability['555555']).toBe('unavailable');
+    } finally {
+      rejectGuest = false;
+    }
   });
 });

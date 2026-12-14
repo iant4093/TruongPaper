@@ -34,14 +34,23 @@ void main() {
 	vec2 flow = (texSample2D(g_Texture1, v_TexCoord).rg - 0.5) * 2.0;
 	float t = g_Speed * g_Time + phase;
 	float wave = TpShakeWave(t);
-	float s = wave * 0.5 + 0.5;
-	// Friction branch by the wave's own direction of travel: the analytic
-	// derivative sign of the (possibly multi-sine NOISE) wave, not cos(t)
+	// Friction by the wave's own direction of travel: the analytic
+	// derivative of the (possibly multi-sine NOISE) wave, not cos(t)
 	// (whose sign only matches d/dt sin(t)). No finite-difference step: the
 	// 0.001 probe quantised the branch near wave extrema where the true
-	// derivative crosses zero within one step.
+	// derivative crosses zero within one step. Moving out (derivative
+	// positive) eases with g_Friction.x, coming back with g_Friction.y.
+	// Signed easing: ease the signed magnitude |wave| and restore its
+	// sign, with the exponent blended continuously by the derivative
+	// (smoothstep around 0) instead of a hard branch — at a wave
+	// extremum the derivative is 0, so both approaches meet at the
+	// midpoint exponent and the eased offset is continuous there. The
+	// old [0,1]-space branch applied a different formula on each side
+	// of an extremum, which jumps whenever the extremum sits inside
+	// (0,1) — exactly the NOISE wave's interior turning points.
 	float wave_deriv = TpShakeWaveDeriv(t);
-	s = mix(1.0 - pow(1.0 - s, max(g_Friction.x, 0.01)), pow(s, max(g_Friction.y, 0.01)), step(0.0, wave_deriv));
+	float friction_k = mix(max(g_Friction.y, 0.01), max(g_Friction.x, 0.01), smoothstep(-0.25, 0.25, wave_deriv));
+	float s = sign(wave) * pow(abs(wave), friction_k) * 0.5 + 0.5;
 	s = saturate((s - g_Bounds.x) / max(g_Bounds.y - g_Bounds.x, 0.0001));
 #if DIRECTION == 1
 	float offset = s;

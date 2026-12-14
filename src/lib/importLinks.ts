@@ -118,8 +118,14 @@ function rustTrim(value: string): string {
 }
 
 /** One guard segment normalized for marker comparison: percent-decode it
- *  (so `%73haredfiles`, `file%64etails` and `%20`-padded spellings compare
- *  equal to their plain markers), then Rust-trim and lowercase. A malformed
+ *  FIRST (so `%73haredfiles`, `file%64etails` and `%20`-padded spellings
+ *  compare equal to their plain markers), THEN strip tab/LF/CR and split
+ *  on separators (`/` and `\`): a decoded tab (`shared%09files`,
+ *  `file%0adetails`) must vanish so the marker rejoins, and a decoded
+ *  separator (`sharedfiles%2ffiledetails`, `sharedfiles%5cfiledetails`)
+ *  must become a segment boundary (the caller flat-maps the `/`-joined
+ *  result back into segments) instead of hiding inside one segment.
+ *  Each resulting piece is Rust-trimmed and lowercased. A malformed
  *  percent sequence degrades to a byte-wise `%XX` decode (ASCII markers
  *  still match) instead of throwing out of the guard. */
 const normalizeGuardSegment = (seg: string): string => {
@@ -130,7 +136,12 @@ const normalizeGuardSegment = (seg: string): string => {
     decoded = seg.replace(/%([0-9a-fA-F]{2})/g, (_m, hex: string) =>
       String.fromCharCode(Number.parseInt(hex, 16)));
   }
-  return rustTrim(decoded).toLowerCase();
+  return decoded
+    .replace(/[\t\n\r]/g, '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((part) => rustTrim(part).toLowerCase())
+    .join('/');
 };
 
 /** URL-normalized form of a raw import-link path for the failed-workshop
@@ -212,7 +223,10 @@ export function parseImportLink(raw: string): ImportTarget | null {
   // equal to its marker instead of slipping past the guard on spelling
   // alone. The terminal segment is the last NON-EMPTY normalized segment
   // (a trailing whitespace-only segment never forms the terminal).
-  const normalizedGuardSegments = guardSegments.map(normalizeGuardSegment);
+  // Flat-map: a segment that percent-decodes to contain a separator
+  // (`sharedfiles%2ffiledetails`) normalizes to `/`-joined pieces, which
+  // are separate guard segments again.
+  const normalizedGuardSegments = guardSegments.flatMap((seg) => normalizeGuardSegment(seg).split('/'));
   let lastSeg = '';
   for (let i = normalizedGuardSegments.length - 1; i >= 0; i -= 1) {
     if (normalizedGuardSegments[i]) { lastSeg = normalizedGuardSegments[i]; break; }

@@ -1348,17 +1348,62 @@ export const App: React.FC = () => {
       }
     } catch { inspectable = false; }
     if (!inspectable) { setDetailsOpen(false); return; }
+    // Post-attempt inspectability (used only on the throw path below): a
+    // fresh guarded read of the live state — the photo source, or a
+    // wallpaper/playlist selection that still resolves to a loaded entry
+    // (mirroring the `photoSourceSelected`/`wallpaperSelected`/
+    // `playlistSelected` selectors). Any throwing read degrades that leg
+    // to not-inspectable instead of escaping the click handler.
+    const selectionInspectableAfterAttempt = (): boolean => {
+      let current: ReturnType<typeof useAppStore.getState> | null = null;
+      try { current = useAppStore.getState(); } catch { current = null; }
+      if (!current) {
+        try { current = s; } catch { current = null; }
+      }
+      if (!current) return false;
+      try {
+        const photoSelected: unknown = current.selectedPhotoSource;
+        if (photoSelected) return true;
+      } catch { /* leg degrades to not-inspectable */ }
+      try {
+        const selectedId: unknown = current.selectedWallpaperId;
+        const list: unknown = current.wallpapers;
+        if (typeof selectedId === 'string' && selectedId && (Array.isArray(list) ? list : []).some((w) => {
+          try {
+            const entryId: unknown = (w as { wallpaperId?: unknown } | null | undefined)?.wallpaperId;
+            return trimmedIdEquals(entryId, selectedId);
+          } catch { return false; }
+        })) return true;
+      } catch { /* leg degrades to not-inspectable */ }
+      try {
+        const selectedId: unknown = current.selectedPlaylistId;
+        const list: unknown = current.playlists;
+        if (typeof selectedId === 'string' && selectedId && (Array.isArray(list) ? list : []).some((p) => {
+          try {
+            const entryId: unknown = (p as { playlistId?: unknown } | null | undefined)?.playlistId;
+            return trimmedIdEquals(entryId, selectedId);
+          } catch { return false; }
+        })) return true;
+      } catch { /* leg degrades to not-inspectable */ }
+      return false;
+    };
     // Guarded store actions: a throwing select (foreign store action or a
     // throwing subscriber) must neither escape the click handler nor
-    // strand the drawer closed — the drawer still opens below (the
-    // selection simply stays whatever it was). The selects use ONLY the
-    // captured locals above, never a re-read of the source getters.
+    // latch the drawer open for a selection that is not inspectable. On
+    // the throw path the drawer opens ONLY when a selection is still
+    // inspectable after the attempt (the prior selection simply stays
+    // whatever it was); otherwise the latch is left cleared. The selects
+    // use ONLY the captured locals above, never a re-read of the source
+    // getters.
+    let selectFailed = false;
     try {
       if (kind === 'workshop' && typeof capturedWallpaperId === 'string') s.selectWallpaper(capturedWallpaperId);
       else if (kind === 'playlist' && typeof capturedPlaylistId === 'string') s.selectPlaylist(capturedPlaylistId);
       else if (kind === 'photo_api') s.selectPhotoSource();
-    } catch { /* selection failed; the drawer still opens */ }
-    setDetailsOpen(true);
+    } catch { selectFailed = true; }
+    if (!selectFailed) setDetailsOpen(true);
+    else if (selectionInspectableAfterAttempt()) setDetailsOpen(true);
+    else setDetailsOpen(false);
   }, []);
 
   const canInspect = photoSourceSelected || wallpaperSelected || playlistSelected;
@@ -1701,9 +1746,15 @@ export const App: React.FC = () => {
     setActiveTab(tab);
   };
   const navigateFromDrawer = (tab: StudioTab) => {
-    // Not closeDetails: refocusing the opener would strand focus on the
-    // outgoing view. The pending flag lands it on the destination heading.
-    armPendingNavFocus();
+    // Same-tab guard (mirroring `navigate`/`openSettings`): arming the
+    // pending-focus flag for a tab that is not changing would linger and
+    // land focus on a heading at some later unrelated effect. The drawer
+    // still closes; only the heading landing is skipped.
+    if (tab !== activeTab) {
+      // Not closeDetails: refocusing the opener would strand focus on the
+      // outgoing view. The pending flag lands it on the destination heading.
+      armPendingNavFocus();
+    }
     setDetailsOpen(false);
     setActiveTab(tab);
   };

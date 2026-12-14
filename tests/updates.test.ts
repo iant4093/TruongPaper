@@ -1302,3 +1302,100 @@ describe('services/updates', () => {
     }
   });
 });
+
+describe('round-52 #95/#96 updates legs', () => {
+  it('round-52 #95: FALSY retry errors never mask the first error — retry rejecting with ""/0/false still throws the FIRST error; both falsy throws the generic fallback Error', async () => {
+    for (const falsyRetry of ['', 0, false] as const) {
+      vi.useFakeTimers();
+      const m = await freshModule();
+      const first = new Error(`first exploded52-${String(falsyRetry)}`);
+      checkMock.mockReset();
+      checkMock.mockRejectedValueOnce(first);
+      checkMock.mockRejectedValueOnce(falsyRetry);
+      invokeMock.mockResolvedValue('ok');
+      const attempt = m.checkForUpdate();
+      const assertion = expect(attempt).rejects.toBe(first);
+      await vi.advanceTimersByTimeAsync(1500);
+      await assertion;
+      expect(checkMock).toHaveBeenCalledTimes(2); // initial + one retry, no more
+      vi.useRealTimers();
+    }
+    // Both attempts falsy: the generic fallback Error surfaces.
+    for (const [f1, f2] of [['', 0], ['', ''], [0, false]] as const) {
+      vi.useFakeTimers();
+      const m = await freshModule();
+      checkMock.mockReset();
+      checkMock.mockRejectedValueOnce(f1);
+      checkMock.mockRejectedValueOnce(f2);
+      invokeMock.mockResolvedValue('ok');
+      const attempt = m.checkForUpdate();
+      let caught: unknown;
+      const settled = attempt.then(() => { caught = 'resolved'; }, (e: unknown) => { caught = e; });
+      await vi.advanceTimersByTimeAsync(1500);
+      await settled;
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).toBe('Update check failed');
+      vi.useRealTimers();
+    }
+  });
+
+  it('round-52 #96: SAME-TICK double-Check sharing a REJECTION — two synchronous calls join one flight (initial+retry = 2 plugin checks total, not 4) and both reject with the same error; the next call re-checks', async () => {
+    vi.useFakeTimers();
+    try {
+      const m = await freshModule();
+      const boom = new Error('double-check exploded52');
+      checkMock.mockRejectedValue(boom);
+      invokeMock.mockResolvedValue('ok');
+      const p1 = m.checkForUpdate();
+      const p2 = m.checkForUpdate(); // same tick: no await between
+      const a1 = expect(p1).rejects.toBe(boom);
+      const a2 = expect(p2).rejects.toBe(boom);
+      expect(checkMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1500);
+      await a1;
+      await a2;
+      expect(checkMock).toHaveBeenCalledTimes(2); // ONE retry for the shared flight
+      // Slot cleared after settle: a fresh call checks again.
+      checkMock.mockReset();
+      checkMock.mockResolvedValueOnce(null);
+      await expect(m.checkForUpdate()).resolves.toBeNull();
+      expect(checkMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('round-52 #96: SAME-TICK double-Install — two synchronous installUpdate calls share one download/install/restart; only the FIRST progress callback fires; a progress-callback re-entry also joins the same flight', async () => {
+    const m = await freshModule();
+    const update = fakeUpdate();
+    checkMock.mockResolvedValueOnce(update);
+    await m.checkForUpdate();
+    let releaseDownload!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseDownload = resolve; });
+    const progress1 = vi.fn();
+    const progress2 = vi.fn();
+    let reentrant: Promise<void> | undefined;
+    update.download.mockImplementation(async (cb: (e: unknown) => void) => {
+      cb({ event: 'Started', data: { contentLength: 10 } });
+      // Synchronous re-entry from inside the plugin progress callback:
+      // the slot was reserved at installUpdate entry, so this joins.
+      reentrant = m.installUpdate(progress2);
+      cb({ event: 'Progress', data: { chunkLength: 4 } });
+      await gate;
+    });
+    const i1 = m.installUpdate(progress1);
+    const i2 = m.installUpdate(progress2); // same tick, before any await settles
+    expect(i2).toBe(i1);
+    releaseDownload();
+    await i1;
+    await i2;
+    await reentrant;
+    expect(update.download).toHaveBeenCalledTimes(1);
+    expect(update.install).toHaveBeenCalledTimes(1);
+    expect(progress1).toHaveBeenCalledWith(0, 10);
+    expect(progress1).toHaveBeenCalledWith(4, 10);
+    expect(progress2).not.toHaveBeenCalled(); // second caller's callback never wired
+    expect(invokeMock.mock.calls.filter(([c]) => c === 'restart_app_after_update')).toHaveLength(1);
+    expect(invokeMock.mock.calls.filter(([c]) => c === 'runtime_shutdown_for_update')).toHaveLength(1);
+  });
+});

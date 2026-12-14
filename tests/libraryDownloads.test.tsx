@@ -1628,3 +1628,84 @@ describe('download previews', () => {
     }
   });
 });
+
+describe('round-52 #96 Library legs', () => {
+  it('round-52 #96: CANCEL-during-retry + wheel-away AFTER the cancel ACK — the ack clears only the Cancelling mark (retry flight survives), a wheel outside after the ack still cancels retry settle recovery (focus stays on <body>, no reclaim, no toasts)', async () => {
+    await openApp();
+    const ID = '77700252';
+    let releaseRetry!: () => void;
+    const retryGate = new Promise<void>((resolve) => { releaseRetry = resolve; });
+    let releaseCancel!: () => void;
+    const cancelGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+    const cancelStub = vi.fn(async () => { await cancelGate; return true; });
+    const realDownload = useAppStore.getState().downloadWorkshopItem;
+    const realCancel = useAppStore.getState().cancelWorkshopDownload;
+    await act(async () => {
+      useAppStore.setState({
+        downloadWorkshopItem: (async () => { await retryGate; }) as never,
+        cancelWorkshopDownload: cancelStub as never,
+        downloadsById: { [ID]: { workshopId: ID, title: 'Ack Wheel52', progressPercent: 30, state: 'error', error: 'Disk full52' } },
+      });
+    });
+    try {
+      const cardEl = await screen.findByText('Ack Wheel52');
+      const card = (cardEl.closest('.download-card') ?? cardEl.closest('article'))! as HTMLElement;
+      const withinCard = within(card);
+      const retryBtn = withinCard.getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
+      retryBtn.focus();
+      expect(document.activeElement).toBe(retryBtn);
+      await act(async () => { fireEvent.click(retryBtn); });
+      await vi.waitFor(() => expect(withinCard.getByRole('button', { name: /^Retry download:/ }).textContent).toContain('Retrying…'));
+      // Progress flips the card to downloading: Cancel appears mid-retry.
+      await act(async () => {
+        useAppStore.setState((s) => ({
+          downloadsById: { ...s.downloadsById, [ID]: { ...s.downloadsById[ID], state: 'downloading', error: undefined } },
+        }));
+      });
+      const cancelBtn = await withinCard.findByRole('button', { name: 'Cancel download: Ack Wheel52' });
+      await act(async () => { fireEvent.click(cancelBtn); });
+      expect(cancelStub).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(withinCard.getByRole('button', { name: 'Cancel download: Ack Wheel52' }).textContent).toContain('Cancelling…'));
+      // The cancel ACK lands (resolves true): only its Cancelling mark
+      // clears — the RETRY flight is still in flight behind its gate.
+      useFeedback.setState({ toasts: [] });
+      await act(async () => { releaseCancel(); });
+      await act(async () => {});
+      await act(async () => {});
+      expect(withinCard.getByRole('button', { name: 'Cancel download: Ack Wheel52' }).textContent).not.toContain('Cancelling…');
+      // Wheel AWAY after the ack, while the retry is still in flight:
+      // the away record must still cancel the retry's settle recovery.
+      const searchBox = screen.getByRole('textbox', { name: 'Search library' }) as HTMLInputElement;
+      const outside = document.createElement('div');
+      outside.textContent = 'elsewhere52';
+      document.body.appendChild(outside);
+      try {
+        await act(async () => { fireEvent.wheel(outside); });
+        // Disable-drop to <body> (recovery would otherwise reclaim —
+        // the no-wheel control reclaims to the search box).
+        searchBox.focus();
+        searchBox.blur();
+        expect(document.activeElement).toBe(document.body);
+        await act(async () => { releaseRetry(); });
+        await act(async () => {});
+        await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+        expect(document.activeElement).toBe(document.body); // no reclaim after wheel-away-after-ack
+        expect(document.activeElement).not.toBe(searchBox);
+        expect(useFeedback.getState().toasts.some((t) => t.message.includes('not running yet'))).toBe(false);
+        expect(useFeedback.getState().toasts.some((t) => t.message.includes('Could not cancel'))).toBe(false);
+      } finally {
+        outside.remove();
+      }
+    } finally {
+      try { releaseCancel(); } catch { /* keep restoring */ }
+      try { releaseRetry(); } catch { /* keep restoring */ }
+      try {
+        await act(async () => {
+          useAppStore.setState({ downloadWorkshopItem: realDownload, cancelWorkshopDownload: realCancel });
+        });
+      } catch { /* keep restoring */ }
+      expect(useAppStore.getState().downloadWorkshopItem).toBe(realDownload);
+      expect(useAppStore.getState().cancelWorkshopDownload).toBe(realCancel);
+    }
+  });
+});

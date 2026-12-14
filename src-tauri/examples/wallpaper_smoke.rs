@@ -552,6 +552,214 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 wgpu::TextureFormat::Bgra8UnormSrgb,
             );
         }
+        // PhotoOverlay update/draw through the production paths (not
+        // just construction): `update` rasterizes + uploads the caption
+        // strip, `draw` composites it over a cleared target, and the
+        // readback must show strip pixels when a system font is
+        // available (the strip is a no-op without one). A second
+        // identical `update` must report no change.
+        {
+            let mut overlay = truongpaper_renderer::PhotoOverlay::new(&device, TARGET);
+            let text = truongpaper_renderer::OverlayText {
+                time: Some("12:00".to_string()),
+                date: Some("Monday".to_string()),
+                album: None,
+                exif: None,
+            };
+            if !overlay.update(&device, &queue, Some(&text), 256, 256) {
+                return Err("photo overlay first update must report a change".into());
+            }
+            if overlay.update(&device, &queue, Some(&text), 256, 256) {
+                return Err("photo overlay identical update must report no change".into());
+            }
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("smoke_overlay_target"),
+                size: wgpu::Extent3d {
+                    width: 256,
+                    height: 256,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: TARGET,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = target.create_view(&Default::default());
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("smoke_overlay_clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                let _ = &mut pass;
+            }
+            overlay.draw(&mut encoder, &view, 256, 256);
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("smoke_overlay_readback"),
+                size: (256 * 4 * 256) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture {
+                    texture: &target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::ImageCopyBuffer {
+                    buffer: &buffer,
+                    layout: wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256 * 4),
+                        rows_per_image: Some(256),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 256,
+                    height: 256,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(Some(encoder.finish()));
+            let slice = buffer.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::Maintain::Wait);
+            let any_lit = {
+                let data = slice.get_mapped_range();
+                data.iter().any(|b| *b > 0)
+            };
+            // The strip rasterizes only with a system font; when one is
+            // available the draw must land lit pixels, otherwise the
+            // exercised draw is the documented no-op strip path.
+            let font_available =
+                truongpaper_renderer::photo_overlay::rasterize_overlay(&text, 256, 256).is_some();
+            if font_available && !any_lit {
+                return Err("photo overlay draw must light strip pixels".into());
+            }
+        }
+        // Production CompositorPipeline draw: `new` +
+        // `precompute_kawase_blur` (both targets) + `render_frame`
+        // into a real surface-format texture, read back at the centre.
+        // The hand-built pipeline above only validated the shader
+        // module/layouts; a broken production bind-group/pipeline
+        // wiring passed silently. Crossfade at progress 1 must land
+        // the blue `to` image.
+        {
+            let mut pipeline = truongpaper_renderer::CompositorPipeline::new(
+                &device,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                64,
+                64,
+            );
+            let solid =
+                |label: &str, rgba: [u8; 4]| -> Result<wgpu::Texture, Box<dyn std::error::Error>> {
+                    let mut pixels = Vec::with_capacity(64 * 64 * 4);
+                    for _ in 0..64 * 64 {
+                        pixels.extend_from_slice(&rgba);
+                    }
+                    truongpaper_renderer::upload_rgba_texture(
+                        &device,
+                        &queue,
+                        &truongpaper_renderer::RgbaImageData {
+                            width: 64,
+                            height: 64,
+                            pixels,
+                        },
+                        label,
+                    )
+                    .ok_or_else(|| format!("{label} upload failed").into())
+                };
+            let from_tex = solid("smoke_compositor_from", [255, 0, 0, 255])?;
+            let to_tex = solid("smoke_compositor_to", [0, 0, 255, 255])?;
+            let from_view = from_tex.create_view(&Default::default());
+            let to_view = to_tex.create_view(&Default::default());
+            let dest = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("smoke_compositor_dest"),
+                size: wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let dest_view = dest.create_view(&Default::default());
+            let mut encoder = device.create_command_encoder(&Default::default());
+            pipeline.precompute_kawase_blur(&device, &mut encoder, &from_view, false);
+            pipeline.precompute_kawase_blur(&device, &mut encoder, &to_view, true);
+            let mut uniforms = truongpaper_renderer::CompositorUniforms::default();
+            uniforms.monitor_aspect = 1.0;
+            uniforms.from_image_aspect = 1.0;
+            uniforms.to_image_aspect = 1.0;
+            pipeline.render_frame(
+                &device,
+                &queue,
+                &mut encoder,
+                &from_view,
+                &to_view,
+                &dest_view,
+                &uniforms,
+            );
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("smoke_compositor_readback"),
+                size: (64 * 4 * 64) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture {
+                    texture: &dest,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::ImageCopyBuffer {
+                    buffer: &buffer,
+                    layout: wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(64 * 4),
+                        rows_per_image: Some(64),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(Some(encoder.finish()));
+            let slice = buffer.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::Maintain::Wait);
+            let centre = {
+                let data = slice.get_mapped_range();
+                let i = (32 * 64 + 32) * 4;
+                [data[i], data[i + 1], data[i + 2], data[i + 3]]
+            };
+            if !(centre[0] < 64 && centre[1] < 64 && centre[2] > 191) {
+                return Err(format!(
+                    "compositor render_frame crossfade at progress 1 must land the blue to-image, got {centre:?}"
+                )
+                .into());
+            }
+        }
         // Model3d (production `ensure_pipeline`: bounded variant
         // module, explicit BGL, additive OVER blend — colour
         // SrcAlpha/One with the alpha channel OVER, not
@@ -1011,7 +1219,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if r.is_finite() && r > max_red {
                         max_red = r;
                     }
-                    if r > 0.5 && g < 0.25 && b < 0.25 {
+                    // Finite-positive only: a +Inf red channel passed
+                    // the bare `>` comparisons and faked a tint hit.
+                    if r.is_finite() && r > 0.5 && g < 0.25 && b < 0.25 {
                         tinted_red = true;
                     }
                     // Bloom halo: red bleed OUTSIDE the child's rect
@@ -1042,7 +1252,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if outside_child && r > halo_max {
                         halo_max = r;
                     }
-                    if outside_child && r > 0.02 && r > g * 2.0 && r > b * 2.0 {
+                    if outside_child && r.is_finite() && r > 0.02 && r > g * 2.0 && r > b * 2.0 {
                         bloom_halo = true;
                     }
                 }
@@ -1349,19 +1559,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let shifted = px(28, 32);
             let unshifted = px(20, 32);
             let outside = px(4, 4);
-            if !(shifted[2] > 0.5 && shifted[0] < 0.25) {
+            if !(shifted[2].is_finite() && shifted[2] > 0.5 && shifted[0] < 0.25) {
                 return Err(format!(
                     "refract pixel left of the boundary must sample blue across it, got {shifted:?}"
                 )
                 .into());
             }
-            if !(unshifted[0] > 0.5 && unshifted[2] < 0.25) {
+            if !(unshifted[0].is_finite() && unshifted[0] > 0.5 && unshifted[2] < 0.25) {
                 return Err(format!(
                     "refract pixel well left of the boundary must stay red, got {unshifted:?}"
                 )
                 .into());
             }
-            if outside.iter().any(|c| *c > 0.05) {
+            // Finite check included: NaN and -Inf both slip past a
+            // bare `> 0.05` comparison and faked a clear corner.
+            if outside.iter().any(|c| !c.is_finite() || *c > 0.05) {
                 return Err(format!(
                     "refract corner outside the quad must stay clear, got {outside:?}"
                 )
@@ -1583,7 +1795,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Embedded-video GPU load/upload/render: an FIF_MP4 `.tex`
         // behind a plain image layer must decode to the white
         // placeholder texture, register in `embedded_video_paths`,
-        // and draw white across the layer.
+        // accept a production `upload_video_frame`, survive a
+        // production `reload`, and draw the uploaded frame.
         {
             let smoke_dir = std::env::temp_dir()
                 .join(format!("truongpaper-smoke-video-{}", std::process::id()));
@@ -1668,6 +1881,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
+            // Production `upload_video_frame`: a solid-red BGRA frame
+            // at the placeholder size must land (and an unknown path
+            // must refuse) — the render below then draws RED, not the
+            // white placeholder, proving the upload path ran.
+            let red_frame = truongpaper_renderer::VideoFrame {
+                width: 64,
+                height: 64,
+                stride: 64 * 4,
+                format: truongpaper_renderer::VideoPixelFormat::Bgra8,
+                data: [0u8, 0, 255, 255].repeat(64 * 64),
+            };
+            if !renderer.upload_video_frame(&queue, "materials/vid.tex", &red_frame) {
+                return Err("upload_video_frame must accept the vid.tex frame".into());
+            }
+            if renderer.upload_video_frame(&queue, "materials/nope.tex", &red_frame) {
+                return Err("upload_video_frame must refuse an unknown path".into());
+            }
+            // Production `reload` of the same scene: textures (and the
+            // uploaded video frame above) stay on the GPU while
+            // shaders/targets rebuild — the render below must still
+            // draw the uploaded red frame, not a fresh placeholder.
+            let reload_warnings = renderer.reload(&device, &queue, &vfs, &graph);
+            if !reload_warnings.is_empty() {
+                return Err(
+                    format!("embedded-video smoke reload warnings: {reload_warnings:?}").into(),
+                );
+            }
+            let video_paths = renderer.embedded_video_paths();
+            if !video_paths.iter().any(|p| p == "materials/vid.tex") {
+                return Err(
+                    format!("embedded-video tex must survive reload: {video_paths:?}").into(),
+                );
+            }
             let target = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("smoke_video_target"),
                 size: wgpu::Extent3d {
@@ -1747,9 +1993,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 f16_to_f32(u16::from_le_bytes([data[i + 2], data[i + 3]])),
                 f16_to_f32(u16::from_le_bytes([data[i + 4], data[i + 5]])),
             ];
-            if center.iter().any(|c| !c.is_finite() || *c < 0.9) {
+            // Red, not the white placeholder: the uploaded frame
+            // survived `reload` (textures stay on the GPU) and the
+            // render drew it. Finite checks included (a +Inf centre
+            // channel must not pass the red-positive test).
+            if !center[0].is_finite()
+                || center[0] < 0.9
+                || center.iter().any(|c| !c.is_finite())
+                || center[1] > 0.25
+                || center[2] > 0.25
+            {
                 return Err(format!(
-                    "embedded-video placeholder must draw white at the centre, got {center:?}"
+                    "uploaded video frame (red) must draw at the centre after reload, got {center:?}"
                 )
                 .into());
             }

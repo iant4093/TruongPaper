@@ -720,3 +720,36 @@ describe('SettingsView updates (round-37 #14)', () => {
     }
   });
 });
+
+describe('round-52 #95 updatesUi legs', () => {
+  it('round-52 #95: REJECTING check with focus STAYING on Check restores focus to the Check button at settle (the focused twin of the round-51 away leg)', async () => {
+    let rejectCheck!: (e: Error) => void;
+    const checkGate = new Promise<unknown>((_resolve, reject) => { rejectCheck = reject; });
+    checkMock.mockImplementation(() => checkGate);
+    await renderSettings();
+    await act(async () => { checkBtn().focus(); });
+    expect(document.activeElement).toBe(checkBtn());
+    await act(async () => { fireEvent.click(checkBtn()); });
+    expect((checkBtn() as HTMLButtonElement).disabled).toBe(true);
+    // Replay the real-browser disable focus-drop (jsdom keeps focus on
+    // a just-disabled button; temporarily un-disabling lets blur() run).
+    document.body.tabIndex = -1;
+    try {
+      await act(async () => {
+        checkBtn().removeAttribute('disabled');
+        checkBtn().blur();
+        checkBtn().setAttribute('disabled', '');
+      });
+      expect(document.activeElement).toBe(document.body); // disable dropped it
+      await act(async () => { rejectCheck(new Error('check exploded52')); });
+      await vi.waitFor(() => expect(getSettingsBusyState().checking).toBe(false));
+      // Focus stayed on Check through the flight: the rejection settle
+      // restores it to the (re-enabled) Check button, error status shown.
+      await vi.waitFor(() => expect(document.activeElement).toBe(checkBtn()));
+      expect((checkBtn() as HTMLButtonElement).disabled).toBe(false);
+      expect(statusText()).toContain('check exploded52');
+    } finally {
+      document.body.removeAttribute('tabindex');
+    }
+  });
+});

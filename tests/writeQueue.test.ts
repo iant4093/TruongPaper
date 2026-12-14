@@ -623,3 +623,47 @@ const actTick = async (): Promise<void> => {
   await Promise.resolve();
   await Promise.resolve();
 };
+
+describe('round-52 #96 writeQueue legs', () => {
+  it('earliest-seq DRAIN: with two failing keys settling B-then-A, drain rejects with the EARLIEST FAILURE-seq error (not the earliest-scheduled key, not dones order); prefix-isolated and post-settle drains resolve', async () => {
+    const q = new WriteQueue(60_000);
+    let rejectA!: (e: Error) => void;
+    let rejectB!: (e: Error) => void;
+    const gateA = new Promise<never>((_r, reject) => { rejectA = reject; });
+    const gateB = new Promise<never>((_r, reject) => { rejectB = reject; });
+    const boomA = new Error('A write exploded52');
+    const boomB = new Error('B write exploded52');
+    // Schedule A FIRST (writeSeq 1), B second (writeSeq 2)…
+    const aWrite = vi.fn(() => gateA);
+    const bWrite = vi.fn(() => gateB);
+    const pa = q.schedule('prop:a52', aWrite);
+    const paOutcome = pa.then(() => 'resolved', (e: unknown) => e);
+    const pb = q.schedule('prop:b52', bWrite);
+    const pbOutcome = pb.then(() => 'resolved', (e: unknown) => e);
+    const draining = q.drain('prop:');
+    const drainOutcome = draining.then(() => 'resolved', (e: unknown) => e);
+    // …but flush B first, so B RUNS (and settles) before A despite its
+    // later schedule seq. Failure seq stamps settle order: B=1, A=2.
+    q.flush('prop:b52');
+    q.flush('prop:a52'); // queued behind B
+    expect(bWrite).toHaveBeenCalledTimes(1);
+    expect(aWrite).not.toHaveBeenCalled(); // single runner
+    rejectB(boomB);
+    expect(await pbOutcome).toBe(boomB);
+    expect(aWrite).toHaveBeenCalledTimes(1); // finish started A synchronously
+    rejectA(boomA);
+    expect(await paOutcome).toBe(boomA);
+    // Drain surfaces the EARLIEST failure-seq error — B's — even though
+    // A was scheduled first and A is alphabetically first in dones order.
+    expect(await drainOutcome).toBe(boomB);
+    expect(q.failureGeneration()).toBe(2);
+    // writeSeq is PER-KEY (each key's first write is seq 1); the drain /
+    // firstFailure ordering key is the global FAILURE seq (settle order).
+    expect(q.firstFailureSince('prop:', 0)).toEqual({ error: boomB, seq: 1, writeSeq: 1 });
+    expect(q.firstFailureSince('prop:', 1)).toEqual({ error: boomA, seq: 2, writeSeq: 1 });
+    // Prefix isolation: an unrelated-prefix drain never sees prop failures.
+    await expect(q.drain('adj:')).resolves.toBeUndefined();
+    // Post-settle drain: no NEW failures since its start → resolves.
+    await expect(q.drain('prop:')).resolves.toBeUndefined();
+  });
+});

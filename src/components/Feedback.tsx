@@ -95,11 +95,15 @@ const safeToasts = (list: unknown): Toast[] => {
 // pairing happens here over the raw entries.
 let toastBirthSeqCounter = 0;
 const toastBirthSeqByEntry = new WeakMap<object, number>();
-const toastBirthKeyForEntry = (entry: unknown): string | null => {
+// Single-read (round-52): the caller passes the SNAPSHOT's id (read
+// once by snapshotToast in the same pass) — re-reading `entry.id` here
+// via safeToastId let a per-read-varying getter pair this birth key
+// with a DIFFERENT id than the snapshot it travels with.
+const toastBirthKeyForEntry = (entry: unknown, snapshotId: number): string | null => {
   try {
     if (!entry || typeof entry !== 'object') return null;
-    const id = safeToastId(entry);
-    if (id === null) return null;
+    if (typeof snapshotId !== 'number' || !Number.isFinite(snapshotId)) return null;
+    const id = snapshotId;
     let seq = toastBirthSeqByEntry.get(entry);
     if (seq === undefined) {
       seq = ++toastBirthSeqCounter;
@@ -122,7 +126,7 @@ const safeToastSnapshotsWithBirth = (list: unknown): Array<{ snap: Toast; birth:
       const snap = snapshotToast(entry);
       if (!snap || seenIds.has(snap.id)) continue;
       seenIds.add(snap.id);
-      const birth = toastBirthKeyForEntry(entry);
+      const birth = toastBirthKeyForEntry(entry, snap.id);
       if (birth === null) continue;
       out.push({ snap, birth });
     }
@@ -333,15 +337,22 @@ function pointerInsideElement(el: HTMLElement, point: { x: number; y: number } |
   return true;
 }
 
-const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void; stackSignature?: string }> = ({ toast, onDismiss: dismissAtRaw, stackSignature }) => {
+const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number, birth?: string) => void; stackSignature?: string; birthKey?: string }> = ({ toast, onDismiss: dismissAtRaw, stackSignature, birthKey }) => {
   // Snapshot ONCE: every field read below (effect deps/arm, render, Undo)
   // uses this plain copy, so a foreign entry whose getters throw or change
   // shape on re-read can never crash a hook or handler after validation.
   const snap = snapshotToast(toast);
   // Safe-call wrapper: a foreign/non-function dismiss (or one that throws)
   // must never escape into timer/click handlers.
+  // Birth identity rides a REF (round-52): the host passes its STABLE
+  // dismiss callback + this instance's birthKey prop, so this wrapper
+  // keeps identity across host re-renders — an inline per-item arrow
+  // changed identity on every render and re-armed the auto-dismiss
+  // effect below (deps include dismissSelf) on every queue change.
+  const birthKeyRef = useRef(birthKey);
+  birthKeyRef.current = birthKey;
   const dismissAt = useCallback((id: number) => {
-    try { if (typeof dismissAtRaw === 'function') dismissAtRaw(id); } catch { /* dismiss guarded */ }
+    try { if (typeof dismissAtRaw === 'function') dismissAtRaw(id, birthKeyRef.current); } catch { /* dismiss guarded */ }
   }, [dismissAtRaw]);
   // Dismiss by this toast's ID (via ref, so the auto-dismiss timer never
   // re-arms on a shift): an index captured at render goes stale when an
@@ -1380,42 +1391,42 @@ export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({ floatingT
   const [initialEntries] = useState(() => {
     try { return safeToastSnapshotsWithBirth(useFeedback.getState().toasts); } catch { return [] as Array<{ snap: Toast; birth: string }>; }
   });
-  const [initialToasts] = useState(() => initialEntries.map((e) => e.snap));
-  const [queued, setQueued] = useState<Toast[]>(initialToasts);
+  // Queued entries carry their BIRTH key (round-52): the render key is
+  // `id#birthSeq` and dismiss filters by that birth identity, so a
+  // foreign store REUSING a numeric id for a new toast can neither
+  // collide keys (React reusing the old ToastItem instance/timer for
+  // the new toast) nor dismiss the wrong birth when both are queued.
+  const [queuedEntries, setQueuedEntries] = useState<Array<{ snap: Toast; birth: string }>>(initialEntries);
   // Seen by BIRTH key (id#birthSeq, round-51), not bare id: a foreign
   // store reusing a seen numeric id for a NEW toast object must queue the
   // new toast instead of dropping it as already-seen.
   const seenRef = useRef(new Set(initialEntries.map((e) => e.birth)));
-  const queuedBirthByIdRef = useRef(new Map(initialEntries.map((e) => [e.snap.id, e.birth] as const)));
-  const queuedRef = useRef(queued);
-  queuedRef.current = queued;
-  // Id-based dismiss: every queued entry carries a finite id (safeToasts
-  // guarantees it), and splicing by a render-time INDEX removed the wrong
-  // toast when two dismissals landed before a re-render (same-expiry
-  // timers): the second splice hit whatever had shifted into its index,
-  // leaving the expired toast mounted with its timer consumed and the
-  // queue blocked. Filtering by id removes exactly the intended toast
-  // regardless of dismissal order within the batch.
-  const dismissAt = useCallback((id: number) => {
+  const queuedRef = useRef(queuedEntries);
+  queuedRef.current = queuedEntries;
+  // Birth-based dismiss: every queued entry carries its birth key (the
+  // per-item onDismiss below binds it), and splicing/filtering by a
+  // bare ID (or a render-time INDEX) removed the wrong toast when two
+  // dismissals landed before a re-render — or when the id was reused.
+  // Filtering by birth removes exactly the intended entry regardless
+  // of dismissal order within the batch. The store dismiss still
+  // receives the numeric id. A birthless call falls back to id.
+  const dismissAt = useCallback((id: number, birth?: string) => {
     if (typeof id === 'number' && Number.isFinite(id)) {
       try { useFeedback.getState().dismiss(id); } catch { /* store dismiss guarded */ }
     }
-    queuedBirthByIdRef.current.delete(id);
-    setQueued((prev) => prev.filter((t) => safeToastId(t) !== id));
+    setQueuedEntries((prev) => prev.filter((e) => (birth !== undefined ? e.birth !== birth : safeToastId(e.snap) !== id)));
   }, []);
   useEffect(() => {
     if (!floatingToasts) return;
     const sync = (state: { toasts: Toast[] }) => {
-      let fresh: Toast[] = [];
-      let freshBirths: string[] = [];
+      let freshEntries: Array<{ snap: Toast; birth: string }> = [];
       let storeBirths: string[] = [];
       try {
         const storeEntries = safeToastSnapshotsWithBirth(state?.toasts);
         storeBirths = storeEntries.map((e) => e.birth);
-        const freshEntries = storeEntries.filter((e) => !seenRef.current.has(e.birth));
-        fresh = freshEntries.map((e) => e.snap);
-        freshBirths = freshEntries.map((e) => e.birth);
+        freshEntries = storeEntries.filter((e) => !seenRef.current.has(e.birth));
       } catch { return; }
+      const freshBirths = freshEntries.map((e) => e.birth);
       // Bounded seen-set (shownIds parity): the set otherwise retains every
       // toast birth ever seen for the host's lifetime. Prune oldest-first
       // (insertion order) past the cap, but only births that are neither
@@ -1424,7 +1435,7 @@ export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({ floatingT
       const pruneSeen = (extraLiveBirths: Iterable<string>) => {
         const liveBirths = new Set<string>(extraLiveBirths);
         try {
-          for (const birth of queuedBirthByIdRef.current.values()) liveBirths.add(birth);
+          for (const e of queuedRef.current) liveBirths.add(e.birth);
         } catch { /* queued births unreadable: store births still guard */ }
         for (const birth of storeBirths) liveBirths.add(birth);
         while (seenRef.current.size > 200) {
@@ -1435,16 +1446,10 @@ export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({ floatingT
           if (!evicted) break;
         }
       };
-      if (fresh.length === 0) { pruneSeen([]); return; }
-      fresh.forEach((t, i) => {
-        const birth = freshBirths[i];
-        if (birth !== undefined) {
-          seenRef.current.add(birth);
-          queuedBirthByIdRef.current.set(t.id, birth);
-        }
-      });
+      if (freshEntries.length === 0) { pruneSeen([]); return; }
+      for (const birth of freshBirths) seenRef.current.add(birth);
       pruneSeen(freshBirths);
-      setQueued((prev) => [...prev, ...fresh]);
+      setQueuedEntries((prev) => [...prev, ...freshEntries]);
     };
     // Subscribe FIRST, then sync: a reentrant push while the snapshot
     // reads are in flight (a getter that pushes) would otherwise be
@@ -1461,8 +1466,8 @@ export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({ floatingT
     <>
       {floatingToasts && (
         <div className="toast-stack" aria-live="polite">
-          {queued.slice(0, MAX_VISIBLE_TOASTS).map((t) => (isValidToast(t)
-            ? <ToastItem key={t.id} toast={t} onDismiss={dismissAt} stackSignature={queued.slice(0, MAX_VISIBLE_TOASTS).map((q) => safeToastId(q)).join(',')} />
+          {queuedEntries.slice(0, MAX_VISIBLE_TOASTS).map((e) => (isValidToast(e.snap)
+            ? <ToastItem key={e.birth} toast={e.snap} onDismiss={dismissAt} birthKey={e.birth} stackSignature={queuedEntries.slice(0, MAX_VISIBLE_TOASTS).map((q) => safeToastId(q.snap)).join(',')} />
             : null))}
         </div>
       )}
@@ -1506,26 +1511,38 @@ export const StatusBanner: React.FC = () => {
   // missing/throws/no-ops): filtered out of every derived list below so a
   // banner the store refuses to drop still leaves, its timer re-arms
   // against the successor instead of firing into the void forever.
-  const [locallyDismissedIds, setLocallyDismissedIds] = useState<ReadonlySet<number>>(new Set());
-  const toasts = useMemo(
-    () => safeToasts(toastsRaw).filter((t) => !locallyDismissedIds.has(t.id)),
-    [toastsRaw, locallyDismissedIds],
+  // Local dismissal is BIRTH-keyed (round-52): the set holds
+  // id#birthSeq keys, so a store dismissing-by-id no-op leaves THIS
+  // toast hidden while a NEW toast reusing the same numeric id (new
+  // store object, new birth) still shows — an id-keyed set hid the
+  // successor forever.
+  const [locallyDismissedBirths, setLocallyDismissedBirths] = useState<ReadonlySet<string>>(new Set());
+  // Snapshot+birth pairs from the RAW list (snapshots minted by
+  // safeToasts carry no birth identity): one derivation drives both
+  // the locally-filtered toast list and the birth-by-id map below.
+  const toastEntriesWithBirth = useMemo(
+    () => safeToastSnapshotsWithBirth(toastsRaw),
+    [toastsRaw],
   );
   // Birth keys by toast id (round-51): the shown-set below keys by
   // id#birthSeq (store-object identity) so a foreign store reusing a shown
   // numeric id for a NEW toast still shows it, instead of reading it as an
-  // already-shown predecessor. Derived from the RAW list (snapshots minted
-  // by safeToasts carry no birth identity); the bare-id fallback only
-  // covers a snap whose raw entry vanished between the two derivations.
+  // already-shown predecessor; the bare-id fallback only covers a snap
+  // whose raw entry vanished between derivations.
   const birthByToastId = useMemo(() => {
     const byId = new Map<number, string>();
-    for (const e of safeToastSnapshotsWithBirth(toastsRaw)) byId.set(e.snap.id, e.birth);
+    for (const e of toastEntriesWithBirth) byId.set(e.snap.id, e.birth);
     return byId;
-  }, [toastsRaw]);
+  }, [toastEntriesWithBirth]);
   const birthKeyOfToast = (t: { id: number }): string => birthByToastId.get(t.id) ?? `${t.id}`;
-  // Prune locally-dismissed ids once their toast leaves the store list:
+  const toasts = useMemo(
+    () => safeToasts(toastsRaw).filter((t) => !locallyDismissedBirths.has(birthKeyOfToast(t))),
+    // birthByToastId identity tracks toastsRaw (derived above).
+    [toastsRaw, locallyDismissedBirths, birthByToastId],
+  );
+  // Prune locally-dismissed births once their toast leaves the store list:
   // the set is only the local fallback for a store that refused to drop
-  // the toast, so an id no longer present needs no record — keeping it
+  // the toast, so a birth no longer present needs no record — keeping it
   // would grow the set for the host's whole session. Runs on toasts
   // changes only, and only for a readable array (an unreadable/non-array
   // list proves nothing about presence, so prune nothing then).
@@ -1539,27 +1556,29 @@ export const StatusBanner: React.FC = () => {
     let isArray = false;
     try { isArray = Array.isArray(toastsRaw); } catch { return; }
     if (!isArray) return;
-    const presentIds = new Set<number>();
-    // A throwing iterator (foreign array/proxy whose next() throws
-    // mid-walk) must skip the prune entirely: unguarded, it escaped the
-    // effect and unmounted the banner/root, and the partially-walked
-    // present-set would also have pruned ids still in the list. Past
-    // the iteration cap the walk is likewise incomplete, so skip.
+    // Completeness gate (round-52 birth parity): a throwing iterator
+    // (foreign array/proxy whose next() throws mid-walk) must skip the
+    // prune entirely — unguarded, it escaped the effect and unmounted
+    // the banner/root, and a partially-walked present-set would prune
+    // births still in the list. Past the iteration cap the walk is
+    // likewise incomplete, so skip. Only a FULL walk licenses pruning
+    // against the birth set derived above.
     try {
       let examined = 0;
       for (const entry of toastsRaw) {
         examined += 1;
         if (examined > MAX_FOREIGN_LIST_ITEMS) return;
-        const id = safeToastId(entry);
-        if (id !== null) presentIds.add(id);
+        safeToastId(entry);
       }
     } catch { return; }
-    setLocallyDismissedIds((prev) => {
+    const presentBirths = new Set<string>();
+    for (const e of toastEntriesWithBirth) presentBirths.add(e.birth);
+    setLocallyDismissedBirths((prev) => {
       if (prev.size === 0) return prev;
       let pruned = false;
-      const next = new Set<number>();
-      for (const id of prev) {
-        if (presentIds.has(id)) next.add(id);
+      const next = new Set<string>();
+      for (const birth of prev) {
+        if (presentBirths.has(birth)) next.add(birth);
         else pruned = true;
       }
       return pruned ? next : prev;
@@ -1611,6 +1630,12 @@ export const StatusBanner: React.FC = () => {
       if (typeof fresh === 'function') fresh(id);
     } catch { /* dismiss guarded: fall through to the local fallback */ }
     let gone = false;
+    // Birth captured for the local fallback (round-52): the matching
+    // entry's id#birthSeq from the SAME single snapshot read below
+    // (WeakMap-keyed by the store object, so it is the very birth the
+    // derived list above filtered by). Bare `${id}` only when no
+    // matching valid entry could be read.
+    let dismissBirth = `${id}`;
     try {
       // Unknown state (getState threw → null, a non-array list, a throwing
       // iterator, or ANY unreadable/invalid entry) is NOT gone: the old
@@ -1632,19 +1657,27 @@ export const StatusBanner: React.FC = () => {
           // per-read-varying entry cannot falsely read as gone (skipping
           // the local dismissal while its timer/undo latch already ran).
           const snap = snapshotToast(entry);
-          if (!snap || snap.id === id) { gone = false; break; }
+          if (!snap || snap.id === id) {
+            gone = false;
+            if (snap && snap.id === id) {
+              const birth = toastBirthKeyForEntry(entry, snap.id);
+              if (birth !== null) dismissBirth = birth;
+            }
+            break;
+          }
         }
       }
     } catch { gone = false; }
     if (!gone) {
-      // Local fallback dismissal (identity splice, mirroring ToastItem):
-      // record the id so the derived toast lists drop it even when the
-      // store dismiss never fires.
+      // Local fallback dismissal (birth-keyed, round-52): record THIS
+      // toast's birth so the derived list drops it even when the store
+      // dismiss never fires — without hiding a successor that reuses
+      // the same numeric id under a new birth.
       try {
-        setLocallyDismissedIds((prev) => {
-          if (prev.has(id)) return prev;
+        setLocallyDismissedBirths((prev) => {
+          if (prev.has(dismissBirth)) return prev;
           const next = new Set(prev);
-          next.add(id);
+          next.add(dismissBirth);
           return next;
         });
         gone = true;

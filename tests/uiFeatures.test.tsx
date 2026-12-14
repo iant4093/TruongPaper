@@ -5567,6 +5567,12 @@ describe('round-50 #92 flight-record legs', () => {
       expect(sharedDownloadRetryOwnerGen.get(ID)).toBeUndefined();
       expect(sharedDownloadFlightGen.get(ID)).toBe(retryGen);
     } finally {
+      // Round-52 #92: release the retry gate in the finally — an assert
+      // failure above must never strand the gated retry flight (its
+      // settle would leak into later legs). Rejecting an already-
+      // settled gate is a no-op.
+      try { rejectRetry(new Error('retry gate released52')); } catch { /* keep restoring */ }
+      try { await act(async () => {}); } catch { /* keep restoring */ }
       try { await act(async () => { useAppStore.setState({ downloadWorkshopItem: realDownload, cancelWorkshopDownload: realCancel }); }); } catch { /* keep restoring */ }
       expect(useAppStore.getState().downloadWorkshopItem).toBe(realDownload);
       expect(useAppStore.getState().cancelWorkshopDownload).toBe(realCancel);
@@ -5710,26 +5716,33 @@ describe('round-50 #92 flight-record legs', () => {
       const beginGen = snaps.begin.flightGen ?? 0;
       expect(beginGen).toBeGreaterThan(0);
       // Begin + flip: same generation, still in flight, nothing handled.
+      // Round-52 #92: ownerGen is asserted at ALL phases — a cancel
+      // flight never mints a retry owner, so it stays undefined through
+      // begin/flip/dismiss/settle/fresh (any stray owner write leaks).
       expect(snaps.begin.inFlight).toBe(true);
       expect(snaps.begin.handledGen).toBeUndefined();
       expect(snaps.begin.ownerGen).toBeUndefined();
       expect(snaps.flipped.flightGen).toBe(beginGen);
       expect(snaps.flipped.inFlight).toBe(true);
       expect(snaps.flipped.handledGen).toBeUndefined();
+      expect(snaps.flipped.ownerGen).toBeUndefined();
       // Dismiss: gen and handled-gen bump TOGETHER by exactly 1; flight KEPT.
       expect(snaps.dismissed.flightGen).toBe(beginGen + 1);
       expect(snaps.dismissed.handledGen).toBe(beginGen + 1);
       expect(snaps.dismissed.inFlight).toBe(true);
+      expect(snaps.dismissed.ownerGen).toBeUndefined();
       // Late settle: flight ended, generations untouched, still silent.
       expect(snaps.settled.inFlight).toBe(false);
       expect(snaps.settled.flightGen).toBe(beginGen + 1);
       expect(snaps.settled.handledGen).toBe(beginGen + 1);
+      expect(snaps.settled.ownerGen).toBeUndefined();
       expect(useFeedback.getState().toasts.some((t) => t.message.includes('not running yet'))).toBe(false);
       expect(useFeedback.getState().toasts.some((t) => t.message.includes('Could not cancel'))).toBe(false);
       // Fresh begin: NEW generation (+1 again), handled cleared, in flight.
       expect(snaps.fresh.flightGen).toBe(beginGen + 2);
       expect(snaps.fresh.handledGen).toBeUndefined();
       expect(snaps.fresh.inFlight).toBe(true);
+      expect(snaps.fresh.ownerGen).toBeUndefined();
       // Live tail: releasing the fresh cancel ends its flight, gens retained.
       await act(async () => { releaseSecond(); });
       await act(async () => {});
@@ -5784,7 +5797,31 @@ describe('round-51 #94 seq-form stored playlist draft open/save', () => {
       { kind: 'photo_api_draw' },
       { kind: 'workshop', wallpaperId: 'workshop:2841928371' },
     ]);
-    // Cleanup: remove the seeded playlist from the shared backend.
-    await act(async () => { await useAppStore.getState().deletePlaylist('pl-seq94'); });
+    // Round-52 #92: the seq-form fields PERSIST exactly — mode,
+    // intervalSeconds and transition survive the open/save round-trip
+    // in BOTH the store row and the backend row (not just id/name).
+    expect(stored.mode).toBe('mixed');
+    expect(stored.intervalSeconds).toBe(120);
+    expect(stored.transition).toEqual({ type: 'crossfade', durationSeconds: 1.5 });
+    const backendRow = (await invoke<Array<Record<string, unknown>>>('playlist_list'))
+      .find((p) => p.playlistId === 'pl-seq94')!;
+    expect(backendRow).toBeTruthy();
+    expect(backendRow.name).toBe('SeqForm94 Renamed');
+    expect(backendRow.mode).toBe('mixed');
+    expect(backendRow.intervalSeconds).toBe(120);
+    expect(backendRow.transition).toEqual({ type: 'crossfade', durationSeconds: 1.5 });
+    expect(backendRow.items).toEqual([
+      { kind: 'photo_api_draw' },
+      { kind: 'workshop', wallpaperId: 'workshop:2841928371' },
+    ]);
+    // Round-52 #92: cleanup runs in try/finally and the BACKEND absence
+    // is verified inside the finally — a failed delete must fail here,
+    // never strand the seeded playlist in the shared backend.
+    try {
+      await act(async () => { await useAppStore.getState().deletePlaylist('pl-seq94'); });
+    } finally {
+      const listedAfter = await invoke<Array<{ playlistId: string }>>('playlist_list');
+      expect(listedAfter.map((p) => p.playlistId)).not.toContain('pl-seq94');
+    }
   }, 15000);
 });

@@ -303,6 +303,32 @@ fn load_pending_wallpaper_customizations(
             }
         }
     }
+    // Per-preset tolerant parse: one malformed preset (missing a
+    // required field, a mistyped name/adjustments) must drop ALONE,
+    // not take its whole wallpaper entry (favorite/properties/
+    // sibling presets) with it through `tolerant_entry_map` below.
+    // Likewise per-field: a mistyped `favorite`/`properties` collapses
+    // to its default instead of failing the entry parse.
+    if let Some(wallpapers) = obj.get_mut("wallpapers").and_then(Value::as_object_mut) {
+        for entry in wallpapers.values_mut() {
+            let Some(entry_obj) = entry.as_object_mut() else {
+                continue;
+            };
+            if entry_obj.get("favorite").is_some_and(|v| !v.is_boolean()) {
+                entry_obj.remove("favorite");
+            }
+            if let Some(properties) = entry_obj.get_mut("properties") {
+                if !properties.is_object() && !properties.is_null() {
+                    *properties = Value::Null;
+                }
+            }
+            if let Some(presets) = entry_obj.get_mut("presets").and_then(Value::as_array_mut) {
+                presets.retain(|preset| {
+                    serde_json::from_value::<WallpaperPreset>(preset.clone()).is_ok()
+                });
+            }
+        }
+    }
     let (wallpapers, dropped_wallpapers) =
         tolerant_entry_map::<PendingWallpaperCustomization>(obj.get("wallpapers"));
     let (monitor_sources, dropped_monitors) =
@@ -371,19 +397,32 @@ fn charge_pending_wallpaper_field(
     id: &str,
     apply_field: impl FnOnce(&mut PendingWallpaperCustomization),
 ) -> bool {
-    let mut candidate = staged
-        .get(id)
+    // Canonical-key lookup: the loaded record may carry this
+    // wallpaper under a twin spelling (padded/zero-padded), and the
+    // staged map is keyed by caller id — an exact-only lookup missed
+    // the loaded entry, double-charging the wrapper overhead and
+    // letting the field replace instead of merge with it.
+    let canonical = db::wallpaper_id_canonical_key(id);
+    let staged_key = staged
+        .keys()
+        .find(|key| db::wallpaper_id_canonical_key(key) == canonical)
+        .cloned();
+    let loaded_entry = loaded
+        .wallpapers
+        .iter()
+        .find(|(key, _)| db::wallpaper_id_canonical_key(key) == canonical)
+        .map(|(_, entry)| entry);
+    let mut candidate = staged_key
+        .as_ref()
+        .and_then(|key| staged.get(key))
         .cloned()
-        .or_else(|| loaded.wallpapers.get(id).cloned())
+        .or_else(|| loaded_entry.cloned())
         .unwrap_or_default();
     apply_field(&mut candidate);
     let new_bytes = pending_wallpaper_entry_bytes(id, &candidate);
-    let old_bytes = match staged.get(id) {
+    let old_bytes = match staged_key.as_ref().and_then(|key| staged.get(key)) {
         Some(current) => pending_wallpaper_entry_bytes(id, current),
-        None => loaded
-            .wallpapers
-            .get(id)
-            .map_or(0, |existing| pending_wallpaper_entry_bytes(id, existing)),
+        None => loaded_entry.map_or(0, |existing| pending_wallpaper_entry_bytes(id, existing)),
     };
     if new_bytes >= old_bytes {
         let delta = new_bytes - old_bytes;
@@ -878,7 +917,13 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
             WallpaperSource::Workshop { wallpaper_id } => {
                 existing.contains_key(&db::wallpaper_id_canonical_key(wallpaper_id))
             }
-            WallpaperSource::Playlist { playlist_id } => known_playlists.contains(playlist_id),
+            // Trimmed contains: `known_playlists` holds trimmed ids
+            // (`playlist_from_row` sanitizes), so a padded pending
+            // playlist id never matched exactly and stayed pending
+            // forever despite its playlist existing.
+            WallpaperSource::Playlist { playlist_id } => {
+                known_playlists.contains(playlist_id.trim())
+            }
             WallpaperSource::PhotoApi | WallpaperSource::None => true,
         };
         if !source_ready {
@@ -1658,15 +1703,20 @@ fn grouped_presets_by_key(
             .or_default()
             .push((preset_id, stored_id, name, props, adj));
     }
+    // ONE id-scan cache for every group's resolve: the winner
+    // spellings come from a single deduped listing (the same winners
+    // `resolve_stored_wallpaper_id` picks), instead of a full
+    // `wallpaper_configs` scan per group.
+    let stored_spellings = existing_wallpaper_spellings(conn)?;
     let mut out: BTreeMap<String, Vec<WallpaperPreset>> = BTreeMap::new();
     for (key, group_rows) in groups {
-        // Resolve the stored wallpaper spelling once per group (the
-        // same trim/leading-zero resolution `list_presets` applied per
-        // call); fall back to the first stored preset spelling trimmed
-        // when no wallpaper row resolves.
+        // Resolve the stored wallpaper spelling from the shared
+        // cache; fall back to the first stored preset spelling
+        // trimmed when no wallpaper row resolves.
         let first_stored = group_rows[0].1.clone();
-        let resolved_id = db::resolve_stored_wallpaper_id(conn, &first_stored)
-            .map_err(s)?
+        let resolved_id = stored_spellings
+            .get(&key)
+            .cloned()
             .unwrap_or_else(|| first_stored.trim().to_string());
         let presets = group_rows
             .into_iter()
@@ -2323,19 +2373,26 @@ pub fn apply_backup(
             // Dedupe by canonical key: a zero-padded twin of an id
             // already seen is the same favorite (one apply, one count,
             // one deferral) — not a second distinct favorite.
-            if id.is_empty() || !seen.insert(db::wallpaper_id_canonical_key(id)) {
+            let seen_key = db::wallpaper_id_canonical_key(id);
+            if id.is_empty() || seen.contains(&seen_key) {
                 continue;
             }
-            let Some(stored_id) = existing.get(&db::wallpaper_id_canonical_key(id)) else {
+            let Some(stored_id) = existing.get(&seen_key) else {
                 // Not yet downloaded: defer the favorite instead of
                 // dropping it (cap counts distinct deferred ids only).
                 // Overlong deferred ids are dropped at staging (tallied
                 // like the count/byte caps below): no generated
                 // workshop id is ever this long, and persisting one
-                // wastes a pending slot on an unmatchable key.
+                // wastes a pending slot on an unmatchable key. The
+                // seen-claim happens only AFTER this length check
+                // passes, so an overlong raw spelling never claims
+                // the canonical key against a later valid twin.
                 if id.chars().count() > MAX_DEFERRED_ID_CHARS {
                     deferred_truncated = true;
-                } else if deferred_favorites.len() >= MAX_PENDING_WALLPAPER_CUSTOMIZATIONS {
+                    continue;
+                }
+                seen.insert(seen_key);
+                if deferred_favorites.len() >= MAX_PENDING_WALLPAPER_CUSTOMIZATIONS {
                     deferred_truncated = true;
                 } else {
                     // Byte budget (see `pending_blob_bytes`): refuse
@@ -2356,6 +2413,7 @@ pub fn apply_backup(
                 }
                 continue;
             };
+            seen.insert(seen_key);
             if summary.favorites >= MAX_IMPORT_FAVORITES {
                 // Over-cap direct-apply entries are skipped, but scanning
                 // CONTINUES: a later not-yet-present wallpaper must still
@@ -2851,7 +2909,7 @@ pub fn apply_backup(
                 existing.contains_key(&db::wallpaper_id_canonical_key(wallpaper_id))
             }
             WallpaperSource::Playlist { playlist_id } => {
-                known_playlists.contains(playlist_id.as_str())
+                known_playlists.contains(playlist_id.trim())
             }
         };
         // Store the trimmed id: an untrimmed key would never match a live monitor.
@@ -3793,6 +3851,26 @@ fn ensure_private_snapshot_dir(parent: &Path) -> Result<(), String> {
 }
 
 /// Snapshot of the live database next to it before an import rewrites it.
+/// Claims a snapshot target path with an O_EXCL empty placeholder:
+/// `VACUUM INTO` binds the path as text and would write through a
+/// pre-planted symlink at the (predictable) snapshot name. `create_new`
+/// refuses any pre-existing entry (symlink, file, …) and reserves the
+/// name; SQLite accepts an existing *empty* file as the VACUUM INTO
+/// target.
+fn claim_snapshot_placeholder(target: &Path) -> Result<(), String> {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+    {
+        Ok(file) => {
+            drop(file);
+            Ok(())
+        }
+        Err(err) => Err(format!("{}: {err}", target.display())),
+    }
+}
+
 fn backup_database(conn: &Connection, dir: &Path) -> Result<PathBuf, String> {
     // Unique suffix (pid + a process-wide counter): two imports in the same millisecond
     // previously collided on the bare `now_ms` name and the second `VACUUM INTO` failed.
@@ -3827,22 +3905,10 @@ fn backup_database(conn: &Connection, dir: &Path) -> Result<PathBuf, String> {
                 continue;
             }
         }
-        // O_EXCL no-follow claim: `VACUUM INTO` binds the path as text
-        // and would write through a pre-planted symlink at the
-        // (predictable) snapshot name. Claiming an empty placeholder
-        // with `create_new` first refuses any pre-existing entry
-        // (symlink, file, …) and reserves the name; SQLite accepts an
-        // existing *empty* file as the VACUUM INTO target.
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)
-        {
-            Ok(file) => drop(file),
-            Err(err) => {
-                last_err = Some(format!("{}: {err}", target.display()));
-                continue;
-            }
+        // O_EXCL no-follow claim (see `claim_snapshot_placeholder`).
+        if let Err(err) = claim_snapshot_placeholder(&target) {
+            last_err = Some(err);
+            continue;
         }
         match conn.execute("VACUUM INTO ?1", [target.to_str().unwrap_or_default()]) {
             Ok(_) => return Ok(target),
@@ -4412,6 +4478,13 @@ pub async fn backup_import(
                 }
             }
         }
+    } else {
+        // No photo service state (early/no-app context): the imported
+        // sources are persisted but nothing live-applies them here —
+        // queue them for the pending-refresh drain instead of
+        // dropping them on the floor (the drain rechecks persisted
+        // equality, connectivity and span-shadow before applying).
+        queue_pending_monitor_refresh(sources.clone());
     }
     Ok(summary)
 }
@@ -5094,6 +5167,83 @@ mod tests {
                 .is_some_and(|parent| !parent.as_os_str().is_empty()),
             "fallback snapshot parent must be a real dir, got {path:?}"
         );
+    }
+
+    #[test]
+    fn ensure_private_snapshot_dir_rejects_symlink_and_file_occupants() {
+        // Slice-97 negatives: a symlinked or regular-file occupant at
+        // the shared temp snapshot dir path must fail closed, never
+        // be followed/tightened into a usable snapshot dir.
+        let root = std::env::temp_dir().join(format!(
+            "truongpaper-privdir-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        #[cfg(unix)]
+        {
+            let real = root.join("real");
+            std::fs::create_dir_all(&real).unwrap();
+            let link = root.join("linked");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(
+                ensure_private_snapshot_dir(&link).is_err(),
+                "a symlinked snapshot dir must be rejected"
+            );
+        }
+        let file = root.join("afile");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(
+            ensure_private_snapshot_dir(&file).is_err(),
+            "a regular file at the snapshot dir path must be rejected"
+        );
+        // A missing dir is created owner-only on unix.
+        let missing = root.join("fresh");
+        ensure_private_snapshot_dir(&missing).unwrap();
+        assert!(missing.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&missing).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o777,
+                0o700,
+                "fresh snapshot dir must be 0700: {mode:o}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snapshot_placeholder_claim_refuses_preplanted_occupants() {
+        // Slice-97 O_EXCL leg: the placeholder claim must refuse a
+        // pre-planted symlink (without writing through it to its
+        // target) and any existing file, and only an empty new file
+        // is claimed.
+        let root = std::env::temp_dir().join(format!(
+            "truongpaper-snapclaim-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let victim = root.join("victim.txt");
+        std::fs::write(&victim, b"keep me").unwrap();
+        #[cfg(unix)]
+        {
+            let link = root.join("planted.bak");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(claim_snapshot_placeholder(&link).is_err());
+            assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+        }
+        assert!(claim_snapshot_placeholder(&victim).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+        let free = root.join("free.bak");
+        claim_snapshot_placeholder(&free).unwrap();
+        assert!(free.is_file());
+        assert_eq!(std::fs::read(&free).unwrap().len(), 0);
+        // Second claim on the same path refuses.
+        assert!(claim_snapshot_placeholder(&free).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

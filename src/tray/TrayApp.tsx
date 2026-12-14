@@ -62,7 +62,18 @@ export const TrayApp: React.FC = () => {
   const run = (action: () => Promise<unknown>, landed?: (state: { photoStatus: PhotoStatus | null }) => boolean) => {
     const seq = ++refreshSeqRef.current;
     setActionError(null);
-    action().catch(async (error) => {
+    // Promise-normalized invocation: a SYNCHRONOUS throw from `action()`
+    // (or a non-promise return, e.g. a foreign store action replacing
+    // `retryPhotoNow`) must land in the same catch below instead of
+    // escaping the click handler — and so a `.finally` the caller attached
+    // to its own normalized action promise always runs.
+    let actionPromise: Promise<unknown>;
+    try {
+      actionPromise = Promise.resolve(action());
+    } catch (error) {
+      actionPromise = Promise.reject(error);
+    }
+    actionPromise.catch(async (error) => {
       // A parked untrusted-Application prompt (rendered below) owns that outcome;
       // showing "CancelledError" here would be noise next to the dialog.
       // Seq-guarded: a stale action settling after a newer one spoke must not
@@ -194,7 +205,16 @@ export const TrayApp: React.FC = () => {
       // Seq-guarded: a stale refresh must not clear a newer action's error
       // (or overwrite it with its own) when it finally settles.
       const seq = ++refreshSeqRef.current;
-      refreshLive()
+      // Promise-normalized: a synchronous throw (or non-promise return)
+      // from `refreshLive` must land in the catch below instead of
+      // escaping `onFocused` and skipping the trust-prompt focus guard.
+      let refreshPromise: Promise<unknown>;
+      try {
+        refreshPromise = Promise.resolve(refreshLive());
+      } catch (error) {
+        refreshPromise = Promise.reject(error);
+      }
+      refreshPromise
         .then(() => { if (seq === refreshSeqRef.current) setActionError(null); })
         .catch((error) => { if (seq === refreshSeqRef.current) setActionError(String(error)); });
       // Never move focus behind a pending trust prompt: it owns focus while open.
@@ -207,41 +227,61 @@ export const TrayApp: React.FC = () => {
       }
       if (!promptOpen) nextRef.current?.focus();
     };
-    void getCurrentWebviewWindow()
-      .onFocusChanged(({ payload: focused }) => { if (focused) onFocused(); })
-      .then((fn) => {
-        if (cancelled) {
-          try { if (typeof fn === 'function') fn(); } catch { /* already gone */ }
-          return;
-        }
-        unlisten = fn;
-        // Already focused when registration lands: no false→true transition
-        // will ever fire for this focus, so a failed init would otherwise
-        // never retry while the popover sits open and focused.
-        let focusedNow = false;
-        try { focusedNow = document.hasFocus(); } catch { focusedNow = !document.hidden; }
-        if (focusedNow && initFailedRef.current) {
-          initFailedRef.current = false;
-          setInitAttempt((n) => n + 1);
-        }
-      })
-      .catch(() => {
-        // Registration failure must not silently disable focus handling
-        // forever: fall back to the DOM window focus event with the same
-        // retry + refresh + focus behavior.
+    // DOM-focus fallback registration, shared by the asynchronous
+    // registration-failure path below and the synchronous one: a
+    // registration failure must not silently disable focus handling
+    // forever, so fall back to the DOM window focus event with the same
+    // retry + refresh + focus behavior. Fully guarded: every read/write
+    // degrades instead of escaping into a promise catch or the effect.
+    const registerDomFocusFallback = (): void => {
+      try {
         if (cancelled) return;
         windowFocusFallback = onFocused;
-        window.addEventListener('focus', windowFocusFallback);
+        try { window.addEventListener('focus', windowFocusFallback); } catch { /* no window events */ }
         // Already-focused retry, mirrored from the registration-success
-        // completion above: the DOM focus event never fires for the focus
+        // completion below: the DOM focus event never fires for the focus
         // already held, so a failed init would never retry while focused.
         let focusedNow = false;
-        try { focusedNow = document.hasFocus(); } catch { focusedNow = !document.hidden; }
-        if (focusedNow && initFailedRef.current) {
-          initFailedRef.current = false;
-          setInitAttempt((n) => n + 1);
+        try { focusedNow = document.hasFocus(); } catch {
+          try { focusedNow = !document.hidden; } catch { focusedNow = false; }
         }
-      });
+        try {
+          if (focusedNow && initFailedRef.current) {
+            initFailedRef.current = false;
+            setInitAttempt((n) => n + 1);
+          }
+        } catch { /* a hostile ref read never escapes the fallback */ }
+      } catch { /* fallback registration never escapes */ }
+    };
+    // Guarded constructor + call: a SYNCHRONOUS throw from
+    // `getCurrentWebviewWindow()` or `.onFocusChanged(...)` (including a
+    // non-promise return whose `.then` access throws) must not escape
+    // the effect — it lands in the same DOM fallback as an asynchronous
+    // registration failure, the `focusin` listeners below still
+    // register, and the effect cleanup is always returned.
+    try {
+      void getCurrentWebviewWindow()
+        .onFocusChanged(({ payload: focused }) => { if (focused) onFocused(); })
+        .then((fn) => {
+          if (cancelled) {
+            try { if (typeof fn === 'function') fn(); } catch { /* already gone */ }
+            return;
+          }
+          unlisten = fn;
+          // Already focused when registration lands: no false→true transition
+          // will ever fire for this focus, so a failed init would otherwise
+          // never retry while the popover sits open and focused.
+          let focusedNow = false;
+          try { focusedNow = document.hasFocus(); } catch { focusedNow = !document.hidden; }
+          if (focusedNow && initFailedRef.current) {
+            initFailedRef.current = false;
+            setInitAttempt((n) => n + 1);
+          }
+        })
+        .catch(() => registerDomFocusFallback());
+    } catch {
+      registerDomFocusFallback();
+    }
     try { window.addEventListener('focusin', onFocusIn); } catch { /* no window events */ }
     try { document.addEventListener('focusin', onFocusIn); } catch { /* no document events */ }
     return () => {
@@ -260,7 +300,17 @@ export const TrayApp: React.FC = () => {
   // Escape closes the popover.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') void getCurrentWebviewWindow().hide().catch(() => {});
+      // Guarded hide: a synchronous throw from `getCurrentWebviewWindow()`
+      // or `.hide()` (or a non-promise return whose `.catch` access would
+      // throw) must never escape the keydown listener.
+      try {
+        if (event.key !== 'Escape') return;
+        let hidePromise: Promise<unknown>;
+        try {
+          hidePromise = Promise.resolve(getCurrentWebviewWindow().hide());
+        } catch { return; }
+        void hidePromise.catch(() => {});
+      } catch { /* a hostile event read never escapes the listener */ }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
@@ -486,7 +536,17 @@ export const TrayApp: React.FC = () => {
     const seq = ++refreshSeqRef.current;
     setRetryingMonitorIds((set) => new Set(set).add(monitorId));
     setActionError(null);
-    applyMonitorSource(monitorId, source)
+    // Promise-normalized invocation: a synchronous throw (or non-promise
+    // return) from `applyMonitorSource` must still land in the chain
+    // below so the `finally` that clears this display's retrying mark is
+    // ALWAYS attached (a sync throw before `.then` would strand it).
+    let applyPromise: Promise<unknown>;
+    try {
+      applyPromise = Promise.resolve(applyMonitorSource(monitorId, source));
+    } catch (error) {
+      applyPromise = Promise.reject(error);
+    }
+    applyPromise
       // Dismiss only the error instance captured at retry start: a fresh error
       // landing during the retry must survive this settle.
       .then(() => { try { if (useAppStore.getState().wallpaperErrors?.[monitorId] === failureAtStart) dismissWallpaperError(monitorId); } catch { /* hostile map: keep card */ } })
@@ -791,9 +851,19 @@ export const TrayApp: React.FC = () => {
                     target = !currentPhotoIsFavorite;
                   } catch { return; }
                   setFavoritePendingId(photoId);
-                  run(() => setPhotoFavorite(photoId, target).finally(() => {
-                    setFavoritePendingId((pending) => (pending === photoId ? null : pending));
-                  }), (state) => {
+                  // The pending latch clears in this `finally`: inside an
+                  // async action a synchronous throw (or non-promise
+                  // return) from `setPhotoFavorite` still runs it, unlike
+                  // `.finally` attached to the raw call result (whose
+                  // access/attach a sync throw or non-promise would skip,
+                  // stranding the latch). `run()` also normalizes the
+                  // action invocation itself.
+                  run(async () => {
+                    try { await setPhotoFavorite(photoId, target); }
+                    finally {
+                      setFavoritePendingId((pending) => (pending === photoId ? null : pending));
+                    }
+                  }, (state) => {
                     // Guarded landed body: hostile photo-status reads
                     // (throwing getters, non-array lists, throwing entry
                     // ids) degrade to "not landed" instead of escaping

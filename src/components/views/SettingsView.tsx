@@ -908,6 +908,29 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
       const path: unknown = (() => { try { return Array.isArray(picked) ? picked[0] : picked; } catch { return undefined; } })();
       if (typeof path !== 'string' || rustTrim(path) === '') return;
       if (!await confirmAction('Restore from this backup?', 'Restore', 'Your current settings and playlists are replaced by the ones in the file.')) return;
+      // Pre-import load-failure snapshot, each flag read once safely: the
+      // partial-restore determination below (loadFailed OR playlistsLoaded
+      // false OR albumsLoadFailed OR presetsLoadFailed) is compared
+      // against THIS snapshot, so a failure that already stood before the
+      // restore is not blamed on it, and only a slice the restore's own
+      // refresh newly failed to land counts as partial.
+      const storeLoadFlagsSnapshot = (): { loadFailed: boolean | undefined; playlistsLoaded: boolean | undefined; albumsLoadFailed: boolean | undefined; presetsLoadFailed: boolean | undefined } => {
+        let state: unknown;
+        try { state = useAppStore.getState(); } catch { state = undefined; }
+        const readFlag = (field: string): boolean | undefined => {
+          try {
+            const value: unknown = state && typeof state === 'object' ? (state as Record<string, unknown>)[field] : undefined;
+            return typeof value === 'boolean' ? value : undefined;
+          } catch { return undefined; }
+        };
+        return {
+          loadFailed: readFlag('loadFailed'),
+          playlistsLoaded: readFlag('playlistsLoaded'),
+          albumsLoadFailed: readFlag('albumsLoadFailed'),
+          presetsLoadFailed: readFlag('presetsLoadFailed'),
+        };
+      };
+      const preImportLoadFlags = storeLoadFlagsSnapshot();
       const restored = await importBackup(path);
       // Single guarded snapshot of the restored fields BEFORE setSummary
       // (and before the catch can claim a throwing read as a failed
@@ -936,13 +959,20 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
         skipped.push(`${plural(restoredRefreshFailures.length, 'display')} could not be refreshed (${restoredRefreshFailures.join(', ')})`);
       }
       // The restore landed but its follow-up refresh may have failed: the
-      // store keeps `loadFailed` standing (importBackup swallows the refresh
-      // rejection so the summary survives). A fresh guarded read at settle
-      // turns a failed reload into partial-restore wording instead of a
-      // full-success toast over data the app could not reload.
-      let freshLoadFailed = false;
-      try { freshLoadFailed = useAppStore.getState().loadFailed === true; } catch { freshLoadFailed = false; }
-      if (freshLoadFailed) skipped.push('the restored data could not be reloaded');
+      // store keeps the failure standing (importBackup swallows the refresh
+      // rejection so the summary survives). A fresh guarded snapshot at
+      // settle — loadFailed, playlistsLoaded false, albumsLoadFailed, or
+      // presetsLoadFailed — compared against the pre-import snapshot
+      // above turns a NEWLY failed reload slice into partial-restore
+      // wording instead of a full-success toast over data the app could
+      // not reload.
+      const freshLoadFlags = storeLoadFlagsSnapshot();
+      const reloadNewlyFailed =
+        (freshLoadFlags.loadFailed === true && preImportLoadFlags.loadFailed !== true)
+        || (freshLoadFlags.playlistsLoaded === false && preImportLoadFlags.playlistsLoaded !== false)
+        || (freshLoadFlags.albumsLoadFailed === true && preImportLoadFlags.albumsLoadFailed !== true)
+        || (freshLoadFlags.presetsLoadFailed === true && preImportLoadFlags.presetsLoadFailed !== true);
+      if (reloadNewlyFailed) skipped.push('the restored data could not be reloaded');
       if (skipped.length > 0) toast.error(new Error(`Backup restored, but ${skipped.join(' and ')}.`), 'Partial restore');
       else toast.success('Backup restored');
     } catch (err) { toast.error(err, 'Could not restore the backup'); }

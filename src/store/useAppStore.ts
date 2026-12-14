@@ -2220,15 +2220,26 @@ export const useAppStore = create<AppState>((set, get) => {
         : p.mode === 'workshop_only' ? kind === 'workshop'
           : true;
     const playlists = state.playlists.flatMap((p) => {
-      const items = p.items ?? [];
-      const contained = items.some((i) => i.kind === 'workshop' && i.wallpaperId === wallpaperId);
-      if (!contained) return [p];
-      const nextItems = items.filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId));
-      // Only a playlist that CONTAINED the deleted wallpaper and is now left
-      // with no mode-allowed item is dropped (backend scrub invariant);
-      // an unrelated playlist that was already empty/mode-invalid locally
-      // is not this deletion's to drop or tombstone.
-      return nextItems.some((i) => modeAllows(p, i.kind)) ? [{ ...p, items: nextItems }] : [];
+      // Guarded items read: non-array `items`, a null/non-object entry, or
+      // any throwing entry/`mode` read skips THIS playlist unchanged
+      // instead of escaping the scrub (and aborting every other
+      // playlist's scrub + the rest of the deletion landing).
+      try {
+        const rawItems: unknown = (p as { items?: unknown } | null | undefined)?.items;
+        if (!Array.isArray(rawItems)) return [p];
+        for (const entry of rawItems) {
+          if (!entry || typeof entry !== 'object') return [p];
+        }
+        const items = rawItems as Playlist['items'];
+        const contained = items.some((i) => i.kind === 'workshop' && i.wallpaperId === wallpaperId);
+        if (!contained) return [p];
+        const nextItems = items.filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId));
+        // Only a playlist that CONTAINED the deleted wallpaper and is now left
+        // with no mode-allowed item is dropped (backend scrub invariant);
+        // an unrelated playlist that was already empty/mode-invalid locally
+        // is not this deletion's to drop or tombstone.
+        return nextItems.some((i) => modeAllows(p, i.kind)) ? [{ ...p, items: nextItems }] : [];
+      } catch { return [p]; }
     });
     const dropped = new Set(
       state.playlists.map((p) => p.playlistId).filter((id) => !playlists.some((p) => p.playlistId === id)),
@@ -4949,9 +4960,12 @@ export const useAppStore = create<AppState>((set, get) => {
       if (isInspected && inspected?.previewUrl) {
         downloadPreviews.set(inspected.workshopId, inspected.previewUrl);
       }
-      const chosen = source ?? downloadSources.get(urlOrId);
+      const idParam = typeof urlOrId === 'string' ? urlOrId.match(/[?&#]id=([^&#]*)/)?.[1] : undefined;
+      const chosen = source ?? downloadSources.get(urlOrId)
+        ?? (idParam ? downloadSources.get(idParam) : undefined);
       if (chosen) {
         downloadSources.set(urlOrId, chosen);
+        if (idParam) downloadSources.set(idParam, chosen);
         if (isInspected && inspected) downloadSources.set(inspected.workshopId, chosen);
       }
       await invoke<string>('steam_download_workshop_item', chosen ? { urlOrId, source: chosen } : { urlOrId });

@@ -103,16 +103,28 @@ function removeAllFlagOccurrences(flag) {
 // `tauri build …args` shape the real build spawns at the bundle site.
 {
   const end = flagEndIndex();
-  // ONLY the exact standalone tokens `-h`/`--help`/`-V`/`--version`
-  // passthrough: a cluster (`-vh`, `-hotfix`) or an attached value
-  // (`--notes=-h`) is not a help request from this script, and a
-  // token consumed as a value-taking flag's separate value is data,
-  // not a flag — `--notes -h` / `--notes -hotfix` are release-notes
-  // text (`-h`/`-hotfix`), never help. A following token starting
-  // `--` is never consumed as a value (mirroring `peekValueFlag`),
-  // so a valueless `--notes` next to `--help` still passthroughs.
+  // The exact standalone tokens `-h`/`--help`/`-V`/`--version`
+  // passthrough, and so do BOOLEAN-SHORT CLUSTERS containing `h` or
+  // `V` (`-vh`, `-dh`, `-vV`): every char in the cluster is a known
+  // boolean short of the Tauri CLI (`d` debug, `v` verbose, `h`
+  // help, `V` version), so the token IS a help/version request from
+  // this script. A cluster carrying any other char (`-hotfix`,
+  // `-th`) is not: unknown/value-taking shorts own the rest of the
+  // cluster as their value. An attached value (`--notes=-h`) is
+  // likewise not a help request, and a token consumed as a
+  // value-taking flag's separate value is data, not a flag —
+  // `--notes -h` / `--notes -vh` are release-notes text, never
+  // help. A following token starting `--` is never consumed as a
+  // value (mirroring `peekValueFlag`), so a valueless `--notes`
+  // next to `--help` still passthroughs.
   const HELP_VERSION_TOKENS = new Set(['-h', '--help', '-V', '--version']);
   const VALUE_FLAGS = new Set(['--notes', '--target', '--config', '-c', '-t']);
+  const isHelpCluster = (/** @type {string} */ a) =>
+    a.length > 2
+    && a.startsWith('-')
+    && !a.startsWith('--')
+    && [...a.slice(1)].every((ch) => 'dvhV'.includes(ch))
+    && (a.includes('h') || a.includes('V'));
   let passthrough = false;
   for (let i = 0; i < end; i += 1) {
     const a = args[i];
@@ -121,7 +133,7 @@ function removeAllFlagOccurrences(flag) {
       if (next !== undefined && !next.startsWith('--')) i += 1; // its value: data
       continue;
     }
-    if (HELP_VERSION_TOKENS.has(a)) {
+    if (HELP_VERSION_TOKENS.has(a) || isHelpCluster(a)) {
       passthrough = true;
       break;
     }
@@ -443,7 +455,12 @@ function parseTomlScalarOrComposite(text) {
           if (ech === '=') { eq = ei; break; }
         }
         if (eq < 0) throw new Error(`unsupported TOML inline-table entry "${part.trim()}" (minimal TOML subset)`);
-        const key = part.slice(0, eq).trim().replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1');
+        // No quote pre-strip here: stripping a whole-key quoted
+        // spelling (`"a.b" = 1`) before the segment split would turn
+        // the single literal dotted key into nested tables.
+        // `assignTomlKeys`/`tomlKeySegments` split quote-aware and
+        // decode each segment (see `decodeTomlKeySegment`).
+        const key = part.slice(0, eq).trim();
         assignTomlKeys(out, key, parseTomlScalarOrComposite(part.slice(eq + 1)));
       }
     }
@@ -483,9 +500,62 @@ function parseTomlScalarOrComposite(text) {
   }
   return value;
 }
+/** One dotted-key segment, quote-decoded: a basic-string segment
+ *  (`"a.b"`, `"a\"b"`, `"\u0061"`) decodes its TOML escapes instead
+ *  of keeping the raw backslashes, a literal-string segment
+ *  (`'a.b'`) is verbatim, and a bare segment passes through. A
+ *  quoted segment must span the whole segment (a closing quote
+ *  before the end, an unterminated quote, or an invalid escape is
+ *  unsupported rather than silently kept as data).
+ *  @param {string} rawSeg @returns {string} */
+function decodeTomlKeySegment(rawSeg) {
+  const seg = rawSeg.trim();
+  if (seg.startsWith('"')) {
+    let closed = -1;
+    for (let i = 1; i < seg.length; i += 1) {
+      if (seg[i] === '\\') { i += 1; continue; }
+      if (seg[i] === '"') { closed = i; break; }
+    }
+    if (closed !== seg.length - 1) {
+      throw new Error(`unsupported TOML key segment "${seg}" (unterminated or trailing content, minimal TOML subset)`);
+    }
+    const inner = seg.slice(1, -1);
+    let out = '';
+    for (let j = 0; j < inner.length; j += 1) {
+      const ch = inner[j];
+      if (ch !== '\\') { out += ch; continue; }
+      const esc = inner[j + 1];
+      const simple = { b: '\b', t: '\t', n: '\n', f: '\f', r: '\r', '"': '"', '\\': '\\' }[esc];
+      if (simple !== undefined) { out += simple; j += 1; continue; }
+      if (esc === 'u' || esc === 'U') {
+        const digits = esc === 'u' ? 4 : 8;
+        const hex = inner.slice(j + 2, j + 2 + digits);
+        if (hex.length !== digits || !/^[0-9a-fA-F]+$/.test(hex)) {
+          throw new Error(`unsupported TOML key segment "${seg}" (invalid \\${esc} escape, minimal TOML subset)`);
+        }
+        const cp = Number.parseInt(hex, 16);
+        if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+          throw new Error(`unsupported TOML key segment "${seg}" (invalid \\${esc} codepoint, minimal TOML subset)`);
+        }
+        out += String.fromCodePoint(cp);
+        j += 1 + digits;
+        continue;
+      }
+      throw new Error(`unsupported TOML key segment "${seg}" (invalid escape \\${esc ?? ''}, minimal TOML subset)`);
+    }
+    return out;
+  }
+  if (seg.startsWith("'")) {
+    if (seg.length < 2 || !seg.endsWith("'") || seg.slice(1, -1).includes("'")) {
+      throw new Error(`unsupported TOML key segment "${seg}" (unterminated or trailing content, minimal TOML subset)`);
+    }
+    return seg.slice(1, -1);
+  }
+  return seg;
+}
 /** @param {string} dottedKey @returns {string[]} */
 function tomlKeySegments(dottedKey) {
-  const segments = splitTopLevel(dottedKey, '.').map((k) => k.trim().replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1'));
+  const segments = splitTopLevel(dottedKey, '.').map((k) => decodeTomlKeySegment(k));
   // An empty segment (`a..b`, `.a`, `a.`, `a. .b`, a quoted `""`) is an
   // invalid TOML key — filtering it out silently rewrites the key the
   // config actually carries. Reject instead.
@@ -1410,10 +1480,105 @@ function cargoPackageVersion() {
     // `version = { workspace = true }` (inline) in [package] defers to
     // [workspace.package].version — same file first, then ancestor
     // workspace manifests walking up from src-tauri.
-    const inherited = packageBody !== undefined && (
-      /^[ \t]*version\s*\.\s*workspace\s*=\s*true\b/m.test(packageBody)
-      || /^[ \t]*version\s*=\s*\{[^}]*\bworkspace\s*=\s*true\b/m.test(packageBody)
-    );
+    // Quote/depth-aware inheritance probe: only depth-0 outside-
+    // string lines count (a lookalike line inside a multi-line
+    // string or array value is data, not a key), quoted key
+    // segments decode (`"version"."workspace"`, `'version' = {...}`
+    // count), and the inline-table form is scanned with brace
+    // depth so a nested table's `}` cannot hide a later
+    // `workspace = true` entry (or a string's contents fake one).
+    const findEqOutsideQuotes = (/** @type {string} */ text) => {
+      let quote = '';
+      for (let i = 0; i < text.length; i += 1) {
+        const ch = text[i];
+        if (quote) {
+          const [nextQuote, advance] = tomlQuoteStep(quote, text, i);
+          quote = nextQuote;
+          i += advance - 1;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          const [nextQuote, advance] = tomlQuoteStep(quote, text, i);
+          quote = nextQuote;
+          i += advance - 1;
+          continue;
+        }
+        if (ch === '=') return i;
+      }
+      return -1;
+    };
+    /** @param {string | undefined} body @returns {boolean} */
+    const packageBodyInherited = (body) => {
+      if (body === undefined) return false;
+      for (const { start, depth } of outsideLineInfo(body)) {
+        if (depth !== 0 || start >= body.length) continue;
+        const line = lineAt(body, start);
+        const eq = findEqOutsideQuotes(line);
+        if (eq < 0) continue;
+        /** @type {string[]} */
+        let keys;
+        try {
+          keys = tomlKeySegments(line.slice(0, eq).trim());
+        } catch { continue; }
+        const valueText = line.slice(eq + 1);
+        if (keys.length === 2 && keys[0] === 'version' && keys[1] === 'workspace') {
+          const v = stripTomlComment(valueText, { triple: '' }).trim();
+          if (/^true\b/.test(v)) return true;
+          continue;
+        }
+        if (keys.length === 1 && keys[0] === 'version') {
+          // Inline-table form, scanned quote/depth-aware from the
+          // value start (it may span lines and nest tables).
+          const rest = valueText.trimStart();
+          if (!rest.startsWith('{')) continue;
+          let braceDepth = 0;
+          let quote = '';
+          let end = -1;
+          for (let i = 0; i < rest.length; i += 1) {
+            const ch = rest[i];
+            if (quote) {
+              const [nextQuote, advance] = tomlQuoteStep(quote, rest, i);
+              quote = nextQuote;
+              i += advance - 1;
+              continue;
+            }
+            if (ch === '#') {
+              const nl = rest.indexOf('\n', i);
+              if (nl < 0) break;
+              i = nl;
+              continue;
+            }
+            if (ch === '"' || ch === "'") {
+              const [nextQuote, advance] = tomlQuoteStep(quote, rest, i);
+              quote = nextQuote;
+              i += advance - 1;
+              continue;
+            }
+            if (ch === '{' || ch === '[') braceDepth += 1;
+            else if (ch === '}' || ch === ']') {
+              braceDepth -= 1;
+              if (braceDepth === 0) { end = i; break; }
+            }
+          }
+          if (end < 0) continue;
+          for (const entry of splitTopLevel(rest.slice(1, end), ',')) {
+            const entryEq = findEqOutsideQuotes(entry);
+            if (entryEq < 0) continue;
+            /** @type {string[]} */
+            let entryKeys;
+            try {
+              entryKeys = tomlKeySegments(entry.slice(0, entryEq).trim());
+            } catch { continue; }
+            if (entryKeys.length === 1 && entryKeys[0] === 'workspace') {
+              const v = stripTomlComment(entry.slice(entryEq + 1), { triple: '' }).trim();
+              if (/^true\b/.test(v)) return true;
+            }
+          }
+        }
+      }
+      return false;
+    };
+    const inherited = packageBodyInherited(packageBody);
     if (!inherited) return undefined;
     // Dotted headers allow whitespace around the dot (`[ workspace . package ]`).
     const ownWorkspace = versionIn(sectionBody(cargo, 'workspace\\s*\\.\\s*package'));

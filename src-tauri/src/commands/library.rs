@@ -549,6 +549,14 @@ fn import_backup_marker_time(marker: &Path) -> Option<SystemTime> {
     SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }
 
+/// The one Windows folder-identity scheme (`win:<volume>:<index>:<creation>`):
+/// the volume+file-index read and its zeroed fallback share this shape,
+/// so identity strings always compare field-for-field.
+#[cfg(any(windows, test))]
+fn format_windows_dir_identity(volume: u32, index: u64, creation: u64) -> String {
+    format!("win:{volume}:{index}:{creation}")
+}
+
 /// Stable identity string of the folder at `path` (device/inode on Unix,
 /// volume+file-index/creation on Windows, creation time elsewhere), for
 /// recording an aside's origin folder in its marker file. Mtime-free:
@@ -598,8 +606,12 @@ fn dir_identity_string(path: &Path) -> Option<String> {
             })
         };
         return Some(match vol_idx {
-            Some((volume, index)) => format!("win:{volume}:{index}:{creation}"),
-            None => format!("win-creation:{creation}"),
+            Some((volume, index)) => format_windows_dir_identity(volume, index, creation),
+            // Unified scheme: one `win:` shape with zeroed
+            // volume/index when the handle read failed, instead of a
+            // second `win-creation:` scheme the same folder's other
+            // reads never match.
+            None => format_windows_dir_identity(0, 0, creation),
         });
     }
     #[cfg(not(any(unix, windows)))]
@@ -1105,21 +1117,47 @@ pub async fn list_items(
     // the snapshot block under the DB lock (monitor-then-DB order,
     // matching every other writer) and dropped before the live
     // drain below, which takes the apply locks itself.
-    let pending_ready_ids = {
-        let conn = state.db.lock();
-        match crate::commands::backup::pending_ready_wallpaper_ids(&conn) {
-            Ok(ids) => ids,
-            Err(err) => {
-                tracing::warn!("could not peek pending backup customizations: {err}");
-                Vec::new()
-            }
-        }
-    };
+    // Union-acquire once + re-peek until stable: locking per ready id
+    // double-locked any monitor shared by two ready wallpapers (a
+    // self-deadlock on the non-reentrant apply mutex), and ids that
+    // became ready WHILE waiting on the first locks went unguarded.
+    // Each round peeks the ready set, unions every ready id's write
+    // targets, and (only if the peeked set or its targets grew past
+    // what the held guards cover) releases and re-acquires the full
+    // union in sorted order — the `lock_wallpaper_write_targets`
+    // release-and-retry pattern, across ids.
     let mut _pending_write_locks: Vec<tokio::sync::OwnedMutexGuard<()>> = Vec::new();
-    for ready_id in &pending_ready_ids {
-        let (_known, guards) =
-            crate::commands::monitor::lock_wallpaper_write_targets(state, ready_id).await;
-        _pending_write_locks.extend(guards);
+    let mut locked_ready_ids: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut locked_targets: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    loop {
+        let peeked_ids: Vec<String> = {
+            let conn = state.db.lock();
+            match crate::commands::backup::pending_ready_wallpaper_ids(&conn) {
+                Ok(ids) => ids,
+                Err(err) => {
+                    tracing::warn!("could not peek pending backup customizations: {err}");
+                    Vec::new()
+                }
+            }
+        };
+        let mut targets: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for ready_id in &peeked_ids {
+            targets.extend(crate::commands::monitor::wallpaper_write_targets(
+                state, ready_id,
+            ));
+        }
+        let ids_stable = peeked_ids.iter().all(|id| locked_ready_ids.contains(id));
+        let targets_stable = targets.iter().all(|t| locked_targets.contains(t));
+        if ids_stable && targets_stable {
+            break;
+        }
+        drop(_pending_write_locks);
+        _pending_write_locks =
+            crate::commands::monitor::lock_monitor_applies(targets.iter().map(|s| s.as_str()))
+                .await;
+        locked_ready_ids = peeked_ids.into_iter().collect();
+        locked_targets = targets;
     }
     let (rows, pending, override_dirs): (Vec<db::WallpaperRow>, Vec<String>, Vec<String>) = {
         let conn = state.db.lock();
@@ -1732,36 +1770,37 @@ fn claim_pending_delete_with_retry(
 /// and its tombstone was never cleared as recovery-dead).
 fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
-    // Case-insensitive prefix match (Windows verbatim spellings are
-    // case-insensitive and separator-mixed forms occur).
-    fn strip_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
-        text.get(..prefix.len())
-            .filter(|head| head.eq_ignore_ascii_case(prefix))
-            .map(|_| &text[prefix.len()..])
+    // General mixed-separator parse (Windows verbatim spellings are
+    // case-insensitive and separator-mixed forms occur in the wild):
+    //   sep sep ('?' | '.') sep ["UNC" sep] rest
+    // where every `sep` is independently `\` or `/`. The fixed-prefix
+    // spellings this replaces missed mixes like `\\?/UNC\`,
+    // `//?\UNC/` and `\/ ?\` forms entirely.
+    let chars: Vec<char> = text.chars().collect();
+    let is_sep = |c: char| matches!(c, '\\' | '/');
+    if chars.len() < 4
+        || !is_sep(chars[0])
+        || !is_sep(chars[1])
+        || !matches!(chars[2], '?' | '.')
+        || !is_sep(chars[3])
+    {
+        return path.to_path_buf();
     }
-    // UNC: every spelling (`\\?\UNC\`, `//?/UNC/`, mixed separators,
-    // any case) becomes the plain UNC spelling `\\srv\share\…` —
-    // the forward-slash form `//srv/share` never compared equal to
-    // a backslash-built root under lexical (string) comparisons.
-    let unc_rest = strip_ci(&text, r"\\?\UNC")
-        .or_else(|| strip_ci(&text, "//?/UNC"))
-        // The `UNC` keyword must be delimited (or end the path).
-        .filter(|rest| rest.is_empty() || rest.starts_with(['\\', '/']))
-        .map(|rest| rest.trim_start_matches(['\\', '/']));
-    let stripped: Option<String> = unc_rest
-        .map(|rest| format!(r"\\{}", rest.replace('/', r"\")))
-        .or_else(|| {
-            strip_ci(&text, r"\\?\")
-                .or_else(|| strip_ci(&text, r"\\.\"))
-                .or_else(|| strip_ci(&text, r"\\?/"))
-                .or_else(|| strip_ci(&text, "//?/"))
-                .or_else(|| strip_ci(&text, "//./"))
-                .map(str::to_string)
-        });
-    match stripped {
-        Some(stripped) => PathBuf::from(stripped),
-        None => path.to_path_buf(),
+    let rest: String = chars[4..].iter().collect();
+    if chars[2] == '?' {
+        // UNC: the `UNC` keyword (any case) must be delimited (or end
+        // the path). Every UNC spelling becomes the plain UNC
+        // spelling `\\srv\share\…` — the forward-slash form
+        // `//srv/share` never compared equal to a backslash-built
+        // root under lexical (string) comparisons.
+        let rest_chars: Vec<char> = rest.chars().collect();
+        let keyword: String = rest_chars.iter().take(3).collect();
+        if keyword.eq_ignore_ascii_case("UNC") && (rest_chars.len() == 3 || is_sep(rest_chars[3])) {
+            let after: String = rest_chars[3..].iter().skip_while(|c| is_sep(**c)).collect();
+            return PathBuf::from(format!(r"\\{}", after.replace('/', r"\")));
+        }
     }
+    PathBuf::from(rest)
 }
 
 /// Lexically normalized spelling of `path` (verbatim prefix stripped,
@@ -2035,6 +2074,11 @@ pub async fn library_import_local(
     // could delete a pre-existing folder it never touched. Fail closed
     // instead: on snapshot failure the import error path deletes nothing
     // by snapshot attribution (like the DB snapshot's `snap_failed`).
+    // Import start, for the cleanup attribution's positive-evidence
+    // rule (see `swapped_in` in the blocking closure below): a folder
+    // whose pre-import identity snapshot failed counts as swapped in
+    // only when its current identity shows activity at/after this.
+    let import_started_at = SystemTime::now();
     let (preexisting_local_children, preexisting_snapshot_failed): (
         HashMap<String, Option<DirSnapshotIdentity>>,
         bool,
@@ -2254,12 +2298,21 @@ pub async fn library_import_local(
                     // The pre-import identity snapshot for this folder
                     // itself failed (unknown, not "unchanged"): reading
                     // it as untouched leaked a failed import's swapped
-                    // copy in place forever. Attribute the cleanup to
-                    // this import instead — the removal below is still
-                    // guarded by the importing/live-row ownership
-                    // rechecks for folders that are not this call's
-                    // planned destination.
-                    Some(None) => true,
+                    // copy in place forever, but reading it as swapped
+                    // blindly exempted an untouched pre-existing
+                    // folder from the ownership rechecks below (the
+                    // planned-destination blind-delete exemption).
+                    // Require POSITIVE swap evidence instead: the
+                    // folder exists now with an identity created or
+                    // modified at/after this import started.
+                    Some(None) => {
+                        dir_snapshot_identity(&root.join(folder)).is_some_and(|now| {
+                            [now.created, now.modified]
+                                .into_iter()
+                                .flatten()
+                                .any(|t| t >= import_started_at)
+                        })
+                    }
                 }
             };
             // The captured folder is the cleanup destination only when
@@ -3724,8 +3777,19 @@ fn import_aside_still_pending_for_dir(
     // Only folders under the local root can have a pending aside there:
     // a same-named folder elsewhere (or a relative escaping spelling)
     // matched by bare folder name deferred the tombstone for an aside
-    // belonging to a different folder entirely.
-    if !lexically_within(Path::new(dir), local_root) {
+    // belonging to a different folder entirely. The dir spelling is
+    // canonicalized (longest existing ancestor + physical tail)
+    // before the containment check: a stored dir spelled through a
+    // symlinked root alias (or the root itself reached by a different
+    // spelling) must still match, and a lexical escape must still
+    // not — canonicalizing only one side read both wrong.
+    let dir_path = Path::new(dir);
+    let within_local_root = lexically_within(dir_path, local_root) || {
+        let canonical_dir = canonical_or_lexical(dir_path);
+        let canonical_root = canonical_or_lexical(local_root);
+        canonical_dir != canonical_root && canonical_dir.starts_with(&canonical_root)
+    };
+    if !within_local_root {
         return false;
     }
     if !live_row_override_keys_covering(conn, dir).is_empty() {
@@ -4423,32 +4487,63 @@ pub async fn wallpaper_apply_preset(
         // pending-customization reapply that raced in during the
         // async property forward) may have superseded the preset
         // snapshot in the DB while the live wallpaper now shows the
-        // preset values. Re-forward the now-current DB snapshot once
-        // so the live wallpaper matches the DB the newer writer owns;
-        // a further change after that pass is that writer's own
-        // forward/locks to settle.
-        if !preset_snapshot_still_current(&state)? {
-            // Scoped snapshot: the DB guard drops at block end, before
-            // any await (a guard held across the forwards would make
-            // this future non-Send).
+        // preset values. Re-forward the now-current DB snapshot so
+        // the live wallpaper matches the DB the newer writer owns,
+        // with a generation recheck BETWEEN the corrective forwards
+        // (a further write landing during the adjustments forward
+        // must not let the stale properties forward land after it)
+        // and AFTER them (bounded passes: a writer still churning
+        // after the last pass settles with its own forwards/locks).
+        // Scoped snapshots: the DB guard drops at block end, before
+        // any await (a guard held across the forwards would make
+        // this future non-Send).
+        for _corrective_pass in 0..3 {
+            if preset_snapshot_still_current(&state)? {
+                break;
+            }
             let corrective = {
                 let conn = state.db.lock();
                 db::get_wallpaper(&conn, &wallpaper_id)?
                     .map(|current| (current.adjustments(fit), current.user_properties()))
             };
-            if let Some((current_adjustments, current_props)) = corrective {
-                let transition =
-                    IpcTransitionType::from_setting(&state.settings.lock().transition_type);
-                crate::commands::monitor::forward_adjustments(
-                    &state,
-                    &wallpaper_id,
-                    &current_adjustments,
-                    transition,
-                );
-                let changed_now =
-                    preset_property_changes(&project, &row.user_properties(), &current_props);
-                crate::commands::monitor::forward_properties(&state, &wallpaper_id, &changed_now)
-                    .await;
+            let Some((current_adjustments, current_props)) = corrective else {
+                break;
+            };
+            let transition =
+                IpcTransitionType::from_setting(&state.settings.lock().transition_type);
+            crate::commands::monitor::forward_adjustments(
+                &state,
+                &wallpaper_id,
+                &current_adjustments,
+                transition,
+            );
+            // Between-forwards generation recheck: the DB must still
+            // hold exactly the corrective snapshot just forwarded.
+            let still_corrective = {
+                let conn = state.db.lock();
+                db::get_wallpaper(&conn, &wallpaper_id)?.is_some_and(|current| {
+                    current.adjustments(fit) == current_adjustments
+                        && current.user_properties() == current_props
+                })
+            };
+            if !still_corrective {
+                continue;
+            }
+            let changed_now =
+                preset_property_changes(&project, &row.user_properties(), &current_props);
+            crate::commands::monitor::forward_properties(&state, &wallpaper_id, &changed_now).await;
+            // After-forwards recheck: settled only if the DB still
+            // holds the corrective snapshot the live wallpaper now
+            // shows; otherwise take another bounded pass.
+            let settled = {
+                let conn = state.db.lock();
+                db::get_wallpaper(&conn, &wallpaper_id)?.is_some_and(|current| {
+                    current.adjustments(fit) == current_adjustments
+                        && current.user_properties() == current_props
+                })
+            };
+            if settled {
+                break;
             }
         }
     }
@@ -5185,6 +5280,84 @@ mod tests {
         );
         assert!(!import_backup_marker_path(&aside).exists());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_handles_mixed_separator_unc_spellings() {
+        // Slice-97 direct legs: every separator mix of the UNC
+        // verbatim prefix normalizes to plain `\\srv\share\…`.
+        for spelling in [
+            r"\\?\UNC\srv\share\dir",
+            r"//?/UNC/srv/share/dir",
+            r"\\?/UNC\srv\share\dir",
+            r"//?\UNC/srv/share/dir",
+            r"/\?/unc\srv\share\dir",
+            r"\\?\UnC\srv/share\dir",
+        ] {
+            assert_eq!(
+                strip_verbatim_prefix(Path::new(spelling)),
+                PathBuf::from(r"\\srv\share\dir"),
+                "{spelling}"
+            );
+        }
+        // Plain verbatim mixes drop the prefix, rest verbatim.
+        for (spelling, expected) in [
+            (r"\\?\C:\Users\x", r"C:\Users\x"),
+            ("//?/C:/Users/x", "C:/Users/x"),
+            (r"\/.\C:\x", r"C:\x"),
+            (r"C:\plain\path", r"C:\plain\path"),
+            (r"\\srv\share\plain", r"\\srv\share\plain"),
+        ] {
+            assert_eq!(
+                strip_verbatim_prefix(Path::new(spelling)),
+                PathBuf::from(expected),
+                "{spelling}"
+            );
+        }
+        // The UNC keyword must be delimited: `UNCX` is a plain name.
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNCX\srv")),
+            PathBuf::from(r"UNCX\srv")
+        );
+    }
+
+    #[test]
+    fn lexical_normalized_path_legs() {
+        // Slice-97 direct legs: leading `..` of a relative path is
+        // preserved (never eaten), absolute `..` clamps at the root,
+        // `.` drops, and verbatim spellings normalize like plain ones.
+        assert_eq!(
+            lexical_normalized_path(Path::new("../wallpapers/x")),
+            PathBuf::from("../wallpapers/x")
+        );
+        assert_eq!(
+            lexical_normalized_path(Path::new("../../x")),
+            PathBuf::from("../../x")
+        );
+        assert_eq!(
+            lexical_normalized_path(Path::new("a/./b/../c")),
+            PathBuf::from("a/c")
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            lexical_normalized_path(Path::new(r"\\?\UNC\srv\share\a\..\b")),
+            PathBuf::from(r"\\srv\share\b")
+        );
+        assert!(lexically_within(
+            Path::new("root/sub/item"),
+            Path::new("root/sub")
+        ));
+        assert!(!lexically_within(
+            Path::new("root/sub/../escape"),
+            Path::new("root/sub")
+        ));
+        assert!(!lexically_within(
+            Path::new("../root/sub/item"),
+            Path::new("root/sub")
+        ));
+        // Unified Windows identity scheme (fallback shares the shape).
+        assert_eq!(format_windows_dir_identity(7, 42, 99), "win:7:42:99");
+        assert_eq!(format_windows_dir_identity(0, 0, 99), "win:0:0:99");
     }
 
     #[test]

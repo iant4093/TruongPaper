@@ -9,7 +9,7 @@
 //    else the guarded in-memory stub tests/setup.ts defines when the
 //    key is absent (supported Node 22). localStorage is deliberately
 //    NOT stubbed in node suites (src guards it; covered below).
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 type StorageLike = {
   getItem: (key: string) => string | null;
@@ -828,5 +828,230 @@ describe('node-env storage globals (no jsdom window)', () => {
     expect(s.getItem('probe-still-works')).toBeNull();
     s.setItem('probe-still-works', 'alive');
     expect(s.getItem('probe-still-works')).toBe('alive');
+  });
+});
+
+// Round-52 #98: cf:false defineProperty matrix — every shape below is a
+// native SUCCESS (item write or no-op) on BOTH providers; the stub's
+// shadow backing (tests/setup.ts) must not throw the Proxy invariant
+// where the native define succeeds. Descriptor FLAG reports are pinned
+// only where both providers agree (non-cf shapes report all-true
+// natively and in the stub's Map-only path); cf:false flag reports
+// diverge necessarily on the stub (configurable:false shadow) and are
+// pinned stub-only in the last leg. These legs run LAST in the file:
+// cf shadows persist on the stub instance.
+describe('round-52 #98 cf:false defineProperty matrix (BOTH providers)', () => {
+  const storage = () => nodeGlobal.sessionStorage as StorageLike & Record<string, unknown> & Record<symbol, unknown>;
+
+  it('string GENERIC define: {} and {configurable:false} are no-op successes — no item, no length change, read undefined', () => {
+    const s = storage();
+    s.clear();
+    expect(() => { Object.defineProperty(s, 'gen52a', {}); }).not.toThrow();
+    expect(s.getItem('gen52a')).toBeNull();
+    expect(s['gen52a']).toBeUndefined();
+    expect(s.length).toBe(0);
+    expect(() => { Object.defineProperty(s, 'gen52b', { configurable: false }); }).not.toThrow();
+    expect(s.getItem('gen52b')).toBeNull();
+    expect(s['gen52b']).toBeUndefined();
+    expect(s.length).toBe(0);
+    expect(() => { Object.defineProperty(s, 'gen52c', { configurable: false, enumerable: false }); }).not.toThrow();
+    expect(s.getItem('gen52c')).toBeNull();
+    expect(s.length).toBe(0);
+  });
+
+  it('string ACCESSOR define: {get} and {get, configurable:false} are no-op successes — the getter is discarded (read undefined, never invoked)', () => {
+    const s = storage();
+    s.clear();
+    let calls = 0;
+    expect(() => {
+      Object.defineProperty(s, 'acc52a', { get() { calls += 1; return 'ACC52'; } });
+    }).not.toThrow();
+    expect(s.getItem('acc52a')).toBeNull();
+    expect(s['acc52a']).toBeUndefined();
+    expect(s.length).toBe(0);
+    expect(() => {
+      Object.defineProperty(s, 'acc52b', { configurable: false, get() { calls += 1; return 'ACC52'; } });
+    }).not.toThrow();
+    expect(s.getItem('acc52b')).toBeNull();
+    expect(s['acc52b']).toBeUndefined();
+    expect(s.length).toBe(0);
+    expect(calls).toBe(0); // discarded getter never ran on either provider
+  });
+
+  it('string enumerable:false / writable:false VALUE defines (cf omitted): item stored, descriptor reports all-true, assignment writes succeed', () => {
+    const s = storage();
+    s.clear();
+    expect(() => { Object.defineProperty(s, 'enum52', { value: 'EV52', enumerable: false }); }).not.toThrow();
+    expect(s.getItem('enum52')).toBe('EV52');
+    expect(s['enum52']).toBe('EV52');
+    expect(Object.getOwnPropertyDescriptor(s, 'enum52'))
+      .toMatchObject({ value: 'EV52', writable: true, enumerable: true, configurable: true });
+    expect(() => { Object.defineProperty(s, 'wfalse52', { value: 'WV52', writable: false }); }).not.toThrow();
+    expect(s.getItem('wfalse52')).toBe('WV52');
+    expect(Object.getOwnPropertyDescriptor(s, 'wfalse52'))
+      .toMatchObject({ value: 'WV52', writable: true, enumerable: true, configurable: true });
+    // Reported-writable is real: a plain assignment lands on both.
+    s['wfalse52'] = 'WV52-next';
+    expect(s.getItem('wfalse52')).toBe('WV52-next');
+    expect(s['wfalse52']).toBe('WV52-next');
+  });
+
+  it('string cf:false VALUE defines with enumerable:false / writable:false: fresh defines SUCCEED as item writes (readback + getItem + length)', () => {
+    const s = storage();
+    s.clear();
+    expect(() => {
+      Object.defineProperty(s, 'cf-enum52', { value: 'CFEV52', configurable: false, enumerable: false });
+    }).not.toThrow();
+    expect(s.getItem('cf-enum52')).toBe('CFEV52');
+    expect(s['cf-enum52']).toBe('CFEV52');
+    expect(s.length).toBe(1);
+    expect(() => {
+      Object.defineProperty(s, 'cf-wfalse52', { value: 'CFWV52', configurable: false, writable: false });
+    }).not.toThrow();
+    expect(s.getItem('cf-wfalse52')).toBe('CFWV52');
+    expect(s['cf-wfalse52']).toBe('CFWV52');
+    s['cf-wfalse52'] = 'CFWV52-next';
+    expect(s.getItem('cf-wfalse52')).toBe('CFWV52-next'); // assignment lands (native writable)
+    expect(s.length).toBe(2);
+  });
+
+  it('string cf:false REDEFINE legs: same-shape cf redefine and plain {value} redefine update the item (writable shadow sync)', () => {
+    const s = storage();
+    s.clear();
+    expect(() => {
+      Object.defineProperty(s, 'cf-re52', { value: 'R1-52', configurable: false, writable: true, enumerable: true });
+    }).not.toThrow();
+    expect(s.getItem('cf-re52')).toBe('R1-52');
+    expect(() => {
+      Object.defineProperty(s, 'cf-re52', { value: 'R2-52', configurable: false, writable: true, enumerable: true });
+    }).not.toThrow();
+    expect(s.getItem('cf-re52')).toBe('R2-52');
+    expect(s['cf-re52']).toBe('R2-52');
+    // Plain redefine (cf omitted) after a cf:false define updates too.
+    expect(() => { Object.defineProperty(s, 'cf-re52', { value: 'R3-52' }); }).not.toThrow();
+    expect(s.getItem('cf-re52')).toBe('R3-52');
+    // Generic cf:false redefine is a no-op success (item unchanged).
+    expect(() => { Object.defineProperty(s, 'cf-re52', { configurable: false }); }).not.toThrow();
+    expect(s.getItem('cf-re52')).toBe('R3-52');
+    expect(s.length).toBe(1);
+    // Non-cf item redefined with enumerable:false pins all-true still.
+    s.setItem('plain-re52', 'P1-52');
+    expect(() => { Object.defineProperty(s, 'plain-re52', { value: 'P2-52', enumerable: false }); }).not.toThrow();
+    expect(s.getItem('plain-re52')).toBe('P2-52');
+    expect(Object.getOwnPropertyDescriptor(s, 'plain-re52'))
+      .toMatchObject({ value: 'P2-52', writable: true, enumerable: true, configurable: true });
+  });
+
+  it('symbol VALUE/GENERIC/ACCESSOR defines (cf omitted + cf:false): raw readback, in=true, length untouched, accessor getter discarded', () => {
+    const s = storage();
+    s.clear();
+    const valSym = Symbol('val52');
+    expect(() => {
+      Object.defineProperty(s, valSym, { value: 'SV52', writable: false, enumerable: false });
+    }).not.toThrow();
+    expect(s[valSym]).toBe('SV52');
+    expect(valSym in s).toBe(true);
+    expect(s.length).toBe(0);
+    const valCfSym = Symbol('valcf52');
+    expect(() => {
+      Object.defineProperty(s, valCfSym, { value: 'SVCF52', configurable: false, writable: false, enumerable: false });
+    }).not.toThrow();
+    expect(s[valCfSym]).toBe('SVCF52');
+    expect(valCfSym in s).toBe(true);
+    expect(s.length).toBe(0);
+    const genSym = Symbol('gen52');
+    expect(() => { Object.defineProperty(s, genSym, {}); }).not.toThrow();
+    expect(s[genSym]).toBeUndefined();
+    expect(genSym in s).toBe(true);
+    const genCfSym = Symbol('gencf52');
+    expect(() => { Object.defineProperty(s, genCfSym, { configurable: false }); }).not.toThrow();
+    expect(s[genCfSym]).toBeUndefined();
+    expect(genCfSym in s).toBe(true);
+    let calls = 0;
+    const accSym = Symbol('acc52');
+    expect(() => {
+      Object.defineProperty(s, accSym, { get() { calls += 1; return 'ACC52'; } });
+    }).not.toThrow();
+    expect(s[accSym]).toBeUndefined();
+    expect(accSym in s).toBe(true);
+    const accCfSym = Symbol('acccf52');
+    expect(() => {
+      Object.defineProperty(s, accCfSym, { configurable: false, get() { calls += 1; return 'ACC52'; } });
+    }).not.toThrow();
+    expect(s[accCfSym]).toBeUndefined();
+    expect(accCfSym in s).toBe(true);
+    expect(calls).toBe(0);
+    expect(s.length).toBe(0);
+    // Symbol re-define (same cf shape, writable) updates the backing.
+    // (A writable:false cf shadow's value cannot be re-synced through
+    // the proxy target — that combo is not pinned on either provider.)
+    const reSym = Symbol('re52');
+    expect(() => {
+      Object.defineProperty(s, reSym, { value: 'SRE52-1', configurable: false, writable: true, enumerable: true });
+    }).not.toThrow();
+    expect(() => {
+      Object.defineProperty(s, reSym, { value: 'SRE52-2', configurable: false, writable: true, enumerable: true });
+    }).not.toThrow();
+    expect(s[reSym]).toBe('SRE52-2');
+  });
+
+  it('STUB-ONLY cf shadow descriptors: force-installed setup.ts stub reports descriptor-shaped shadows (configurable:false necessarily)', async () => {
+    // Force the stub branch: remove both globals, re-import setup.ts.
+    // The ambient provider's exact descriptors are restored in finally.
+    const g = globalThis as unknown as Record<string, unknown>;
+    const ssDesc = Object.getOwnPropertyDescriptor(g, 'sessionStorage');
+    const stDesc = Object.getOwnPropertyDescriptor(g, 'Storage');
+    const restoreGlobals = () => {
+      delete g.sessionStorage;
+      delete g.Storage;
+      if (ssDesc) Object.defineProperty(g, 'sessionStorage', ssDesc);
+      if (stDesc) Object.defineProperty(g, 'Storage', stDesc);
+    };
+    delete g.sessionStorage;
+    delete g.Storage;
+    vi.resetModules();
+    try {
+      await import('./setup');
+      const s = g.sessionStorage as StorageLike & Record<string, unknown> & Record<symbol, unknown>;
+      expect(s).toBeTypeOf('object');
+      s.clear();
+      // String cf:false + enumerable:false fresh define succeeds and
+      // the stub descriptor RESPECTS it (enumerable:false, cf:false).
+      expect(() => {
+        Object.defineProperty(s, 'stub-enum52', { value: 'SEV52', configurable: false, enumerable: false });
+      }).not.toThrow();
+      expect(s.getItem('stub-enum52')).toBe('SEV52');
+      expect(Object.getOwnPropertyDescriptor(s, 'stub-enum52'))
+        .toMatchObject({ value: 'SEV52', writable: true, enumerable: false, configurable: false });
+      // String cf:false + writable:false fresh define succeeds.
+      expect(() => {
+        Object.defineProperty(s, 'stub-w52', { value: 'SWV52', configurable: false, writable: false });
+      }).not.toThrow();
+      expect(s.getItem('stub-w52')).toBe('SWV52');
+      expect(Object.getOwnPropertyDescriptor(s, 'stub-w52'))
+        .toMatchObject({ value: 'SWV52', writable: false, enumerable: true, configurable: false });
+      // String cf:false generic define: no item (getItem null, read
+      // undefined) even though the invariant shadow stands behind it.
+      expect(() => { Object.defineProperty(s, 'stub-gen52', { configurable: false }); }).not.toThrow();
+      expect(s.getItem('stub-gen52')).toBeNull();
+      expect(s['stub-gen52']).toBeUndefined();
+      // Symbol cf:false value define succeeds (previously threw).
+      const sym = Symbol('stub-sym52');
+      expect(() => {
+        Object.defineProperty(s, sym, { value: 'SSV52', configurable: false, writable: false, enumerable: false });
+      }).not.toThrow();
+      expect(s[sym]).toBe('SSV52');
+      expect(Object.getOwnPropertyDescriptor(s, sym))
+        .toMatchObject({ value: 'SSV52', writable: false, enumerable: false, configurable: false });
+      s.clear();
+    } finally {
+      restoreGlobals();
+      vi.resetModules();
+    }
+    // Ambient provider functional again after restore.
+    const back = storage();
+    back.setItem('restore-probe52', 'alive');
+    expect(back.getItem('restore-probe52')).toBe('alive');
+    back.removeItem('restore-probe52');
   });
 });

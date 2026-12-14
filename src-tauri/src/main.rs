@@ -484,8 +484,21 @@ fn trim_punctuation_padding(directive: &str) -> String {
                         && next.is_some_and(|n| n.is_alphanumeric() || n == '_' || n == ':'))
                         || (next == Some(':')
                             && prev.is_some_and(|p| p.is_alphanumeric() || p == '_' || p == ':')));
-                let adjacent = (!prev_escaped && prev.is_some_and(punctuation))
-                    || next.is_some_and(punctuation)
+                // Inside the span-name brackets every run is name
+                // content (including runs hugging an ordinary
+                // `(`/`[` ordinary name char), except `::` padding
+                // (the colon rule above still drops it) and runs
+                // hugging the STRUCTURAL delimiters — the span's own
+                // opening `[`, its closing `]`, or the fields `{` —
+                // which remain padding to drop.
+                let in_span_name = stack.len() == 1
+                    && matches!(stack.first(), Some(Frame::Bracket))
+                    && brace_depth == 0;
+                let structural_hug = (!prev_escaped && prev == Some('['))
+                    || next.is_some_and(|n| matches!(n, ']' | '{'));
+                let adjacent = (!in_span_name || structural_hug)
+                    && ((!prev_escaped && prev.is_some_and(punctuation))
+                        || next.is_some_and(punctuation))
                     || colon_adjacent;
                 if !adjacent && prev.is_some() && next.is_some() {
                     // Internal whitespace runs in names (span/target names
@@ -542,6 +555,12 @@ fn trim_punctuation_padding(directive: &str) -> String {
             }
             '{' => {
                 if !matches!(stack.last(), Some(Frame::Class)) {
+                    // The fields brace ends span-name level (mirror
+                    // `find_span_close`): reset the ordinary-`[`
+                    // count so it cannot leak into the fields body.
+                    if brace_depth == 0 {
+                        span_name_brackets = 0;
+                    }
                     stack.push(Frame::Brace);
                     class_stage.push(2);
                     brace_depth += 1;
@@ -583,7 +602,12 @@ fn trim_punctuation_padding(directive: &str) -> String {
                 }
             }
             '=' => {
-                if matches!(stack.last(), Some(Frame::Brace)) {
+                // Only the fields frame's first `=` is the separator:
+                // a nested brace inside a value (a quantifier or
+                // alternation group) carries no field state, and
+                // marking it in-value corrupted the boundary rule
+                // for the runs that follow it.
+                if matches!(stack.last(), Some(Frame::Brace)) && brace_in_values.len() == 1 {
                     if let Some(top) = brace_in_values.last_mut() {
                         if !top.0 {
                             // The first `=` at this frame is the field
@@ -597,7 +621,7 @@ fn trim_punctuation_padding(directive: &str) -> String {
                 }
             }
             ',' => {
-                if matches!(stack.last(), Some(Frame::Brace)) {
+                if matches!(stack.last(), Some(Frame::Brace)) && brace_in_values.len() == 1 {
                     if let Some(top) = brace_in_values.last_mut() {
                         if top.0 {
                             top.0 = false;
@@ -1538,6 +1562,12 @@ fn find_span_close(s: &str, open: usize) -> Option<usize> {
                 prev_significant = Some(ch);
             }
             '{' if !in_class => {
+                // The fields brace ends span-name level: any ordinary
+                // `[` in the name is done, so reset its bracket count
+                // instead of letting it leak into the fields body.
+                if brace_depth == 0 {
+                    span_name_brackets = 0;
+                }
                 stack.push(ch);
                 class_stage.push(2);
                 brace_depth += 1;
@@ -1751,6 +1781,65 @@ fn skip_escape_pad(chars: &[char], i: &mut usize, verbose: bool) {
     }
 }
 
+/// The brace-free general-category abbreviation for a braced
+/// `\p{…}`/`\P{…}` interior (`Letter`/`gc=Letter`/`L` -> `L`,
+/// `Decimal_Number`/`Nd` -> `Nd`, …), or `None` when the interior is
+/// not a mappable general category (a script name, a binary property,
+/// a non-`gc` key=value form), keeping it verbatim. Long names and
+/// abbreviations both map, case-insensitively, ignoring `_`/space
+/// separators and an optional `gc=`/`generalcategory=` prefix.
+fn general_category_abbrev(interior: &str) -> Option<&'static str> {
+    let normalized: String = interior
+        .chars()
+        .filter(|c| !matches!(c, '_' | ' ' | '\t'))
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    let name = normalized
+        .strip_prefix("generalcategory=")
+        .or_else(|| normalized.strip_prefix("gc="))
+        .unwrap_or(&normalized);
+    Some(match name {
+        "l" | "letter" => "L",
+        "ll" | "lowercaseletter" => "Ll",
+        "lu" | "uppercaseletter" => "Lu",
+        "lt" | "titlecaseletter" => "Lt",
+        "lm" | "modifierletter" => "Lm",
+        "lo" | "otherletter" => "Lo",
+        "m" | "mark" | "combiningmark" => "M",
+        "mn" | "nonspacingmark" => "Mn",
+        "mc" | "spacingmark" => "Mc",
+        "me" | "enclosingmark" => "Me",
+        "n" | "number" => "N",
+        "nd" | "decimalnumber" | "digit" => "Nd",
+        "nl" | "letternumber" => "Nl",
+        "no" | "othernumber" => "No",
+        "p" | "punctuation" => "P",
+        "pc" | "connectorpunctuation" => "Pc",
+        "pd" | "dashpunctuation" => "Pd",
+        "ps" | "openpunctuation" => "Ps",
+        "pe" | "closepunctuation" => "Pe",
+        "pi" | "initialpunctuation" => "Pi",
+        "pf" | "finalpunctuation" => "Pf",
+        "po" | "otherpunctuation" => "Po",
+        "s" | "symbol" => "S",
+        "sm" | "mathsymbol" => "Sm",
+        "sc" | "currencysymbol" => "Sc",
+        "sk" | "modifiersymbol" => "Sk",
+        "so" | "othersymbol" => "So",
+        "z" | "separator" => "Z",
+        "zs" | "spaceseparator" => "Zs",
+        "zl" | "lineseparator" => "Zl",
+        "zp" | "paragraphseparator" => "Zp",
+        "c" | "other" => "C",
+        "cc" | "control" => "Cc",
+        "cf" | "format" => "Cf",
+        "cs" | "surrogate" => "Cs",
+        "co" | "privateuse" => "Co",
+        "cn" | "unassigned" | "notassigned" => "Cn",
+        _ => return None,
+    })
+}
+
 /// Consumes one escape body in [`rewrite_field_value`]: `chars[*i]` is
 /// the char after the backslash (already pushed to `out`), advanced past
 /// the whole escape. Codepoint escapes are consumed as ONE atom
@@ -1759,13 +1848,16 @@ fn skip_escape_pad(chars: &[char], i: &mut usize, verbose: bool) {
 /// `{`/`}` pair would end the field at the upstream tokenizer), and
 /// unbraced `\uXXXX`/`\UXXXXXXXX` consumed at full width (a following
 /// quantifier must expand over the whole escape, not its last digit).
-/// Braced `\p{..}`/`\P{..}` likewise consume whole-atom, but keep
-/// their braces (and interior) LITERAL in the rebuilt pattern:
-/// hex-escaping them (`\p\x7bL\x7d`) is not a Unicode-property escape
-/// at all — the regex parser reads `\p` followed by `\x7b…` and
-/// rejects it (`UnicodeClassInvalid`, verified against
-/// tracing-subscriber), so the hex form could never match what the
-/// author wrote. Escaped field separators (`\,`/`\}`/`\{`/`\=`)
+/// Braced `\p{..}`/`\P{..}` likewise consume whole-atom: mappable
+/// general categories (`\p{Letter}`, `\p{Nd}`) become the brace-free
+/// `\pL`/`\pNd` forms (see [`general_category_abbrev`]); unmappable
+/// interiors keep their braces (and interior) LITERAL in the rebuilt
+/// pattern: hex-escaping them (`\p\x7bL\x7d`) is not a
+/// Unicode-property escape at all — the regex parser reads `\p`
+/// followed by `\x7b…` and rejects it (`UnicodeClassInvalid`,
+/// verified against tracing-subscriber), so the hex form could
+/// never match what the author wrote. Escaped field separators
+/// (`\,`/`\}`/`\{`/`\=`)
 /// become hex escapes. `None` on a malformed escape. `verbose` is
 /// the x-mode state in force at the escape (false inside a character
 /// class, where whitespace is literal): it gates the pad skipping
@@ -1839,14 +1931,22 @@ fn consume_escape_body(
                 if j >= chars.len() {
                     return None;
                 }
-                // Keep the property escape verbatim — literal braces
-                // and interior (see the fn doc): hex-escaping after
-                // `\p`/`\P` destroys the Unicode-property syntax.
-                out.push('{');
-                for ch in &chars[*i + 1..j] {
-                    out.push(*ch);
+                // Mappable general categories become the brace-free
+                // `\pL`/`\p{Nd}`->`\pNd`… equivalents, so no literal
+                // `{`/`}` reaches the upstream field tokenizer (which
+                // would end the field at the inner `}`). Unmappable
+                // interiors (scripts, binary properties, `sc=…` forms)
+                // keep their braces verbatim — hex-escaping after
+                // `\p`/`\P` destroys the Unicode-property syntax, and
+                // no brace-free spelling exists for them.
+                let interior: String = chars[*i + 1..j].iter().collect();
+                if let Some(abbr) = general_category_abbrev(&interior) {
+                    out.push_str(abbr);
+                } else {
+                    out.push('{');
+                    out.push_str(&interior);
+                    out.push('}');
                 }
-                out.push('}');
                 *i = j + 1;
             } else if *i < chars.len() {
                 out.push(chars[*i]);
@@ -2715,7 +2815,23 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                 i += 1;
                 frames.last_mut()?.atoms.push(start);
             }
-            '#' if frames.last().is_some_and(|f| f.verbose) => {
+            // A `#` in a bare-directive header (`(?x #…`) is judged by
+            // the ENCLOSING frame's verbose state, not the directive
+            // frame's: the directive frame lives only for its header,
+            // during which the enclosing scope's x-mode is the state
+            // in force (the directive's own flags apply only after
+            // the header completes). Everywhere else the innermost
+            // frame's state is the in-force state.
+            '#' if {
+                let top = frames.last();
+                let enclosing = if top.is_some_and(|f| f.flag_directive) {
+                    frames.iter().rev().nth(1)
+                } else {
+                    top
+                };
+                enclosing.is_some_and(|f| f.verbose)
+            } =>
+            {
                 // Verbose-mode comment: `#` runs to end-of-line and the
                 // engine ignores the whole span. STRIP it from `out`
                 // (the terminating newline is handled by the
@@ -3821,6 +3937,43 @@ mod tests {
     }
 
     #[test]
+    fn braced_unicode_properties_map_to_brace_free_categories() {
+        let rw = |v: &str| rewrite_field_value(v).unwrap();
+        // Mappable general categories drop the braces (a literal
+        // `{`/`}` would end the field at the upstream tokenizer).
+        assert_eq!(rw(r"\p{Letter}"), r"\pL");
+        assert_eq!(rw(r"\p{L}"), r"\pL");
+        assert_eq!(rw(r"\p{Nd}"), r"\pNd");
+        assert_eq!(rw(r"\p{Decimal_Number}"), r"\pNd");
+        assert_eq!(rw(r"\p{gc=Letter}"), r"\pL");
+        assert_eq!(rw(r"\P{Number}"), r"\PN");
+        assert_eq!(rw(r"\p{Lowercase_Letter}"), r"\pLl");
+        // Unmappable interiors (scripts, non-gc forms) stay verbatim.
+        assert_eq!(rw(r"\p{Greek}"), r"\p{Greek}");
+        assert_eq!(rw(r"\p{sc=Cyrillic}"), r"\p{sc=Cyrillic}");
+        // Brace-free and quantifier forms are unchanged/whole-atom.
+        assert_eq!(rw(r"\pL"), r"\pL");
+        assert_eq!(rw(r"\p{Letter}{2}"), r"(?:\pL\pL)");
+    }
+
+    #[test]
+    fn trim_preserves_span_name_spaces_and_nested_brace_equals() {
+        // Spaces inside the span-name brackets are name content,
+        // even next to an ordinary-bracket char in the name.
+        assert_eq!(
+            normalize_directive("t[my (span) name{x=1}]=debug"),
+            "t[my (span) name{x=1}]=debug"
+        );
+        // A nested quantifier brace's `=`/`,` are value content: only
+        // the fields frame's first `=` is the separator, so the run
+        // after a nested-brace `=` is preserved value whitespace.
+        assert_eq!(
+            normalize_directive("t[{msg=a{2, 3}b}] = debug"),
+            "t[{msg=a{2, 3}b}]=debug"
+        );
+    }
+
+    #[test]
     fn escaped_separators_hex_escape_in_rebuilt_values() {
         let rw = |v: &str| rewrite_field_value(v).unwrap();
         assert_eq!(rw(r"a\,b\}c\=d\{e"), r"a\x2cb\x7dc\x3dd\x7be");
@@ -3856,17 +4009,20 @@ mod tests {
 
     #[test]
     fn braced_property_escapes_keep_literal_braces_in_rebuilt_values() {
-        // `\p{...}`/`\P{...}` stay verbatim (literal braces and
-        // interior): hex-escaping after `\p` breaks the property
+        // Mappable general categories become brace-free (`\p{L}` ->
+        // `\pL`): literal braces would end the field at the upstream
+        // tokenizer, and hex-escaping after `\p` breaks the property
         // syntax entirely (`\p\x7bL\x7d` is `UnicodeClassInvalid`).
+        // Unmappable interiors (scripts) keep literal braces verbatim.
         let rw = |v: &str| rewrite_field_value(v).unwrap();
-        assert_eq!(rw(r"\p{L}"), r"\p{L}");
-        assert_eq!(rw(r"\P{L}"), r"\P{L}");
-        assert_eq!(rw(r"\p{gc=Letter}"), r"\p{gc=Letter}");
-        assert_eq!(rw(r"[\p{L}]"), r"[\p{L}]");
+        assert_eq!(rw(r"\p{L}"), r"\pL");
+        assert_eq!(rw(r"\P{L}"), r"\PL");
+        assert_eq!(rw(r"\p{gc=Letter}"), r"\pL");
+        assert_eq!(rw(r"[\p{L}]"), r"[\pL]");
+        assert_eq!(rw(r"\p{Greek}"), r"\p{Greek}");
         // Still one whole atom: a quantifier expands over the whole
-        // braced escape, not over its closing brace.
-        assert_eq!(rw(r"\p{L}{2}"), r"(?:\p{L}\p{L})");
+        // property escape, not over its closing brace.
+        assert_eq!(rw(r"\p{L}{2}"), r"(?:\pL\pL)");
     }
 
     #[test]
@@ -4023,7 +4179,7 @@ mod tests {
         // X-mode pad after an escape letter: `\x 41` / `\p {L}` are
         // whole atoms (quantifiers expand over them, pad dropped).
         assert_eq!(rw(r"(?x)\x 41{2}"), r"(?x)(?:\x41\x41)");
-        assert_eq!(rw(r"(?x)\p {L}{2}"), r"(?x)(?:\p{L}\p{L})");
+        assert_eq!(rw(r"(?x)\p {L}{2}"), r"(?x)(?:\pL\pL)");
         assert_eq!(rw(r"(?x)\u 0061{2}"), r"(?x)(?:\u0061\u0061)");
         // Outside x-mode the pad is literal: `\x 41` stays malformed.
         assert_eq!(rewrite_field_value(r"\x 41"), None);

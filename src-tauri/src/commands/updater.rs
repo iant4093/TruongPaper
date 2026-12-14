@@ -326,7 +326,12 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
             // diagnostic verdict, not a probe with a guessed target.
             return "update feed is not supported on this OS/architecture".into();
         };
-        match client.get(&url).send().await {
+        match client
+            .get(&url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+        {
             // 204 No Content is a healthy feed answer (no update
             // available): `ok` without requiring a manifest body.
             Ok(res) if res.status() == reqwest::StatusCode::NO_CONTENT => {
@@ -367,6 +372,14 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
                         }
                     }
                 }
+                // A mid-body read failure is terminal, like invalid
+                // JSON: the endpoint answered 200 but its body cannot
+                // be trusted complete, and probing further endpoints
+                // against the same broken transport would only pile
+                // on equivalent failures.
+                if let Some(failure) = chunk_failure {
+                    return failure;
+                }
                 // The manifest body must be a RemoteRelease-shaped JSON
                 // OBJECT (see `manifest_is_remote_release`): an array /
                 // scalar / wrong-shaped object answer parses as JSON but
@@ -375,7 +388,7 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
                 // wrong endpoint serving HTML) aborts the diagnostic
                 // loop immediately instead of probing every remaining
                 // endpoint against the same interceptor.
-                if body_ok && chunk_failure.is_none() && !body.is_empty() {
+                if body_ok && !body.is_empty() {
                     match serde_json::from_slice::<serde_json::Value>(&body) {
                         Ok(value) => {
                             if value.is_object() {
@@ -385,15 +398,15 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
                                 ) {
                                     ManifestVerdict::Ok => return "ok".into(),
                                     ManifestVerdict::NoPlatformRelease => {
-                                        // Well-shaped feed, just no release
-                                        // for this platform: a distinct
-                                        // diagnostic, not "unparseable".
-                                        // Recorded as the first failure; the
-                                        // next endpoint still gets its turn.
-                                        if first_failure.is_none() {
-                                            first_failure =
-                                                Some("no release for this platform".into());
-                                        }
+                                        // The first parseable manifest is
+                                        // authoritative: a well-shaped feed
+                                        // with no release for this platform
+                                        // is a terminal diagnostic, not a
+                                        // reason to probe further endpoints
+                                        // (a later endpoint's release could
+                                        // only belong to another platform
+                                        // lineup). Return immediately.
+                                        return "no release for this platform".into();
                                     }
                                     ManifestVerdict::Unparseable => {}
                                 }
@@ -406,13 +419,13 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
                                 .into();
                         }
                     }
-                } else if body_ok && chunk_failure.is_none() && body.is_empty() {
+                } else if body_ok && body.is_empty() {
                     return "update feed endpoint answered 200 with an unparseable manifest".into();
                 }
                 if first_failure.is_none() {
-                    first_failure = Some(chunk_failure.unwrap_or_else(|| {
-                        "update feed endpoint answered 200 with an unparseable manifest".into()
-                    }));
+                    first_failure = Some(
+                        "update feed endpoint answered 200 with an unparseable manifest".into(),
+                    );
                 }
             }
             Ok(res) if res.status() == reqwest::StatusCode::NOT_FOUND => {
@@ -542,6 +555,10 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                 use std::os::unix::process::CommandExt;
                 use std::process::{Command, Stdio};
 
+                // Direct-spawn targets resolve the updated bundle's
+                // `CFBundleExecutable`, not this (pre-update) process's
+                // own binary name, which an update may have renamed.
+                let exe = macos_bundle_executable(&bundle_root, &exe);
                 let pid = std::process::id().to_string();
                 // Forward the original process args (minus argv0) to the
                 // relaunched app via `open --args`, like `app.restart()`
@@ -647,6 +664,8 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                                       sleep 0.05; i=$((i + 1)); \
                                     done; \
                                   fi; \
+                                  parent_alive_at_open=0; \
+                                  if kill -0 \"$pid\" 2>/dev/null; then parent_alive_at_open=1; fi; \
                                   if [ \"$#\" -gt 0 ]; then \
                                     /usr/bin/open \"$app\" --args \"$@\"; \
                                   else \
@@ -655,8 +674,12 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                                   rc=$?; printf '%s\\n' \"$rc\" > \"$status\" || true; \
                                   fallback=0; \
                                   if [ \"$rc\" -ne 0 ]; then fallback=1; fi; \
-                                  if kill -0 \"$pid\" 2>/dev/null; then \
-                                    sleep 2; \
+                                  if [ \"$parent_alive_at_open\" -eq 1 ]; then \
+                                    i=0; \
+                                    while [ \"$i\" -lt 40 ]; do \
+                                      if ! kill -0 \"$pid\" 2>/dev/null; then fallback=1; break; fi; \
+                                      sleep 0.05; i=$((i + 1)); \
+                                    done; \
                                     if kill -0 \"$pid\" 2>/dev/null; then fallback=1; fi; \
                                   fi; \
                                   if [ \"$fallback\" -eq 1 ]; then \
@@ -909,9 +932,90 @@ fn macos_app_bundle_root(exe: &std::path::Path) -> Option<std::path::PathBuf> {
     Some(bundle_root.to_path_buf())
 }
 
+/// The executable to direct-spawn for an updated macOS bundle: the
+/// bundle's `CFBundleExecutable` (from `Contents/Info.plist`), which
+/// is the name LaunchServices would run for the *new* bundle — the
+/// running process's own binary name/path may be stale after an
+/// update that renamed the executable. Falls back to `current_exe`
+/// when the plist is missing/unreadable or names no plain file name.
+#[cfg(target_os = "macos")]
+fn macos_bundle_executable(
+    bundle_root: &std::path::Path,
+    current_exe: &std::path::Path,
+) -> std::path::PathBuf {
+    macos_bundle_executable_in(bundle_root, current_exe, None)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_bundle_executable_in(
+    bundle_root: &std::path::Path,
+    current_exe: &std::path::Path,
+    plist_override: Option<&str>,
+) -> std::path::PathBuf {
+    let text = match plist_override {
+        Some(text) => text.to_string(),
+        None => {
+            let plist = bundle_root.join("Contents").join("Info.plist");
+            match std::fs::read_to_string(&plist) {
+                Ok(text) => text,
+                Err(_) => return current_exe.to_path_buf(),
+            }
+        }
+    };
+    let Some(name) = cf_bundle_executable_name(&text) else {
+        return current_exe.to_path_buf();
+    };
+    bundle_root.join("Contents").join("MacOS").join(name)
+}
+
+/// Extracts the `CFBundleExecutable` string value from Info.plist
+/// XML text: the `<string>` following the key, as a plain file name
+/// (no separators, no `..`). `None` when absent or malformed.
+#[cfg(any(target_os = "macos", test))]
+fn cf_bundle_executable_name(plist_text: &str) -> Option<&str> {
+    let key_at = plist_text.find("<key>CFBundleExecutable</key>")?;
+    let rest = &plist_text[key_at + "<key>CFBundleExecutable</key>".len()..];
+    let value_start = rest.find("<string>")? + "<string>".len();
+    let rest = &rest[value_start..];
+    let value_end = rest.find("</string>")?;
+    let name = rest[..value_end].trim();
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name == ".." || name == "." {
+        return None;
+    }
+    Some(name)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{manifest_verdict_for, ManifestVerdict};
+    use super::{
+        cf_bundle_executable_name, macos_bundle_executable_in, manifest_verdict_for,
+        ManifestVerdict,
+    };
+
+    #[test]
+    fn cf_bundle_executable_resolves_from_info_plist() {
+        let plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist><dict>\
+             <key>CFBundleName</key><string>TruongPaper</string>\
+             <key>CFBundleExecutable</key><string>TruongPaper Next</string>\
+             </dict></plist>";
+        assert_eq!(cf_bundle_executable_name(plist), Some("TruongPaper Next"));
+        let bundle = std::path::Path::new("/tmp/TruongPaper.app");
+        let current = std::path::Path::new("/tmp/TruongPaper.app/Contents/MacOS/old-name");
+        assert_eq!(
+            macos_bundle_executable_in(bundle, current, Some(plist)),
+            bundle.join("Contents/MacOS/TruongPaper Next")
+        );
+        // Missing key, traversal, and separator names fall back.
+        assert_eq!(cf_bundle_executable_name("<plist/>"), None);
+        assert_eq!(
+            cf_bundle_executable_name("<key>CFBundleExecutable</key><string>../evil</string>"),
+            None
+        );
+        assert_eq!(
+            macos_bundle_executable_in(bundle, current, Some("<plist/>")),
+            current
+        );
+    }
 
     #[test]
     fn remote_release_shape_requires_version_and_platforms_or_url() {

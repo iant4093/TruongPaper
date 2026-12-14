@@ -203,14 +203,23 @@ function notify(info: AvailableUpdate | null): void {
  *  install time. Guarded reads: a throwing getter reads as unusable.
  *  `version` is not required: `summarize` already degrades a missing or
  *  unreadable version to `''`, and nothing on the install path reads it. */
-const hasUsableUpdateMethods = (u: Update): boolean => {
-  try {
-    if (typeof u.download !== 'function') return false;
-  } catch { return false; }
-  try {
-    return typeof u.install === 'function';
-  } catch { return false; }
+const captureUpdateMethods = (u: Update): {
+  download: Update['download'];
+  install: Update['install'];
+} | null => {
+  let download: unknown;
+  try { download = u.download; } catch { return null; }
+  if (typeof download !== 'function') return null;
+  let install: unknown;
+  try { install = u.install; } catch { return null; }
+  if (typeof install !== 'function') return null;
+  return {
+    download: download as Update['download'],
+    install: install as Update['install'],
+  };
 };
+
+const hasUsableUpdateMethods = (u: Update): boolean => captureUpdateMethods(u) !== null;
 
 async function checkWithDiagnosis(): Promise<Update | null> {
   try {
@@ -385,8 +394,13 @@ async function installSnapshot(onProgress: (downloaded: number, total: number | 
   // hostile) since the check that offered it. An unusable update can
   // never download/install, so drop it from `pending` (listeners told
   // `null`) and error BEFORE any download — and therefore before the
-  // `runtime_shutdown_for_update` invoke below.
-  if (!hasUsableUpdateMethods(update)) {
+  // `runtime_shutdown_for_update` invoke below. The method references
+  // are captured ONCE here (single guarded reads) and the captured
+  // download reference is invoked below — no per-read-varying getter
+  // can pair this gate's verdict with a different function at invoke
+  // time.
+  const gatedMethods = captureUpdateMethods(update);
+  if (!gatedMethods) {
     if (pending === update) {
       pending = null;
       notify(null);
@@ -394,6 +408,7 @@ async function installSnapshot(onProgress: (downloaded: number, total: number | 
     closeUpdate(update);
     throw new Error('No update available');
   }
+  const downloadFn = gatedMethods.download;
   installingUpdate = update;
   try {
   let downloaded = 0;
@@ -409,7 +424,10 @@ async function installSnapshot(onProgress: (downloaded: number, total: number | 
   // install that follows) would mislead the UI.
   let downloadSettled = false;
   try {
-  await update.download((event) => {
+  // Invoke the reference captured at the gate above (never a re-read of
+  // `update.download`), with `update` as the receiver: the real plugin
+  // methods read `this.rid`/`this.downloadedBytes`.
+  await downloadFn.call(update, (event) => {
     if (downloadSettled) return;
     // Parse the event under a guard: a null/throwing `event`/`data` read
     // (or a throwing `event` getter) skips the event instead of escaping
@@ -462,8 +480,11 @@ async function installSnapshot(onProgress: (downloaded: number, total: number | 
   // the methods could have been removed during the download (a progress
   // callback or plugin mutation). If unusable now, drop the pending
   // update and error BEFORE the shutdown invoke — the desktop hosts
-  // must not be torn down for an install that cannot run.
-  if (!hasUsableUpdateMethods(update)) {
+  // must not be torn down for an install that cannot run. The method
+  // references are captured ONCE here and the captured install
+  // reference is invoked below — no re-read at invoke time.
+  const postDownloadMethods = captureUpdateMethods(update);
+  if (!postDownloadMethods) {
     if (pending === update) {
       pending = null;
       notify(null);
@@ -475,10 +496,27 @@ async function installSnapshot(onProgress: (downloaded: number, total: number | 
     closeUpdate(update);
     throw new Error('No update available');
   }
+  const installFn = postDownloadMethods.install;
   // Detach the desktop wallpaper hosts before the installer replaces the executable.
   await safeInvoke('runtime_shutdown_for_update');
+  // Re-gate install usability AFTER the shutdown invoke and BEFORE the
+  // install call: the shutdown await is a window in which the methods
+  // could have been removed/replaced (or their getters turned hostile).
+  // Refuse cleanly pre-install, exactly like the gates above — drop the
+  // pending update (listeners told `null`), release it exactly once,
+  // and error without invoking install.
+  if (!hasUsableUpdateMethods(update)) {
+    if (pending === update) {
+      pending = null;
+      notify(null);
+    }
+    closeUpdate(update);
+    throw new Error('No update available');
+  }
   try {
-    await update.install();
+    // Invoke the reference captured at the post-download gate (never a
+    // re-read of `update.install`), with `update` as the receiver.
+    await installFn.call(update);
   } catch (error) {
     // Recovery is fully guarded, in this order: the error text is computed
     // guarded FIRST (a throwing message/toString/instanceof read degrades

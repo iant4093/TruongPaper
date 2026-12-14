@@ -26,6 +26,56 @@ export function editableTarget(target: EventTarget | null): Editable | null {
   return null;
 }
 
+/** The editing HOST for a contentEditable target (round-52): walk up
+ *  from the target (element, or a text node's parent) to the first
+ *  `isContentEditable` element, then up to the ancestor-or-self that
+ *  actually carries a non-`false` contenteditable attribute (the
+ *  host whose contents the selection APIs act on). Null when the
+ *  target is not in an editable subtree. Every read is guarded: a
+ *  throwing getter reads as "not editable" instead of escaping. */
+/** Editable check for one element: the `isContentEditable` IDL
+ *  (inherited through ancestors), OR — for engines/fixtures that do
+ *  not implement it (jsdom) — a non-`false` `contenteditable`
+ *  attribute / `contentEditable` property on the element itself. */
+function elementIsContentEditable(el: Element): boolean {
+  try { if ((el as HTMLElement).isContentEditable === true) return true; } catch { /* fall through */ }
+  try {
+    const attr = (el as HTMLElement).getAttribute?.('contenteditable');
+    if (attr !== null && attr !== undefined) return attr.toLowerCase() !== 'false';
+  } catch { /* fall through */ }
+  try {
+    const prop: unknown = (el as HTMLElement).contentEditable;
+    if (prop === 'true' || prop === '') return true;
+  } catch { /* unreadable */ }
+  return false;
+}
+function contentEditableHostOf(target: EventTarget | null): HTMLElement | null {
+  try {
+    let el: Element | null = target instanceof Element
+      ? target
+      : target instanceof Node ? target.parentElement : null;
+    const seen = new Set<Element>();
+    while (el && !seen.has(el) && seen.size < 100) {
+      seen.add(el);
+      const editable = elementIsContentEditable(el);
+      if (editable) {
+        let host: Element | null = el;
+        const hostSeen = new Set<Element>();
+        while (host && !hostSeen.has(host) && hostSeen.size < 100) {
+          hostSeen.add(host);
+          let attr: string | null = null;
+          try { attr = (host as HTMLElement).getAttribute?.('contenteditable') ?? null; } catch { attr = null; }
+          if (attr !== null && attr.toLowerCase() !== 'false') return host as HTMLElement;
+          try { host = host.parentElement; } catch { break; }
+        }
+        return el as HTMLElement;
+      }
+      try { el = el.parentElement; } catch { break; }
+    }
+  } catch { /* unreadable target: not editable */ }
+  return null;
+}
+
 /** Live recheck that a captured field is STILL a text-editable target:
  *  a `type` flip behind the open menu (text → checkbox/radio/range/color/
  *  file/hidden/button/…) must fail every command path — paste would
@@ -298,8 +348,9 @@ function insertText(field: Editable, text: string) {
   // of whatever element actually holds focus.
   if (!focusField(field)) return;
   // Focus handlers fired by focusField may have flipped the field
-  // readOnly/disabled: recheck before any write path.
-  if (!fieldStillWritable()) return;
+  // readOnly/disabled (or inert): recheck before any write path —
+  // the entry inert check above predates focusField (round-52).
+  if (!fieldStillWritable() || fieldIsInert(field)) return;
   let inserted = false;
   try { inserted = document.execCommand('insertText', false, execText); } catch { inserted = false; }
   if (inserted === true) return;
@@ -308,7 +359,7 @@ function insertText(field: Editable, text: string) {
   // execCommand attempt above may have moved focus (or failed because
   // focus never landed) — neither fallback may write then.
   if (!focusLanded(field)) return;
-  if (!fieldStillWritable()) return;
+  if (!fieldStillWritable() || fieldIsInert(field)) return;
   // Number/email (and similar) inputs have no usable selection/setRangeText API:
   // reading selectionStart or calling setRangeText throws InvalidStateError
   // (or yields null) there, which used to surface as a spurious "Could not
@@ -344,10 +395,14 @@ function insertText(field: Editable, text: string) {
     // setRangeText failure path (or a focus yank during it) must not
     // convert into a direct value write on an unfocused field.
     if (!focusLanded(field)) return;
-    if (!fieldStillWritable()) return;
+    if (!fieldStillWritable() || fieldIsInert(field)) return;
     if (descriptor?.set) descriptor.set.call(field, truncated);
     else field.value = truncated;
   }
+  // Final inert recheck before the mutation-signalling dispatch
+  // (round-52): a write path above whose handlers inerted the field
+  // must not announce a change to it.
+  if (fieldIsInert(field)) return;
   field.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
@@ -359,10 +414,21 @@ export function contextMenuItems(
   const items: ContextMenuItem[] = [];
   const field = editableTarget(target);
   const selected = field ? '' : window.getSelection()?.toString() ?? '';
+  // contentEditable host (round-52): a right-click inside an editable
+  // subtree gets the full Cut/Copy/Paste/Select-all set via the WINDOW
+  // selection APIs below (there is no field.value/selectionStart).
+  const ceHost = field ? null : contentEditableHostOf(target);
   if (field) {
     // Inert counts as disabled for every field command (Copy included).
     const inert = fieldIsInert(field);
-    const readOnly = field.readOnly || field.disabled || inert;
+    // Guarded build-time field reads (round-52): a throwing
+    // readOnly/disabled/type getter must not escape contextMenuItems
+    // (the menu would never open) — unreadable reads fail CLOSED
+    // (disabled/readOnly, non-password type) for the build snapshot.
+    const buildFieldDisabled = ((): boolean => { try { return !!field.disabled; } catch { return true; } })();
+    const buildFieldReadOnly = ((): boolean => { try { return !!field.readOnly; } catch { return true; } })();
+    const buildFieldType = ((): string => { try { return field.type ?? ''; } catch { return ''; } })();
+    const readOnly = buildFieldReadOnly || buildFieldDisabled || inert;
     const some = hasSelection(field);
     // Build-time snapshot: typing/Backspace behind a mouse-opened menu (focus
     // stays in the field) must not desync Cut/Copy — at activation the field
@@ -476,8 +542,8 @@ export function contextMenuItems(
       }
     };
     items.push(
-      { label: 'Cut', icon: <Scissors size={14} />, disabled: readOnly || !some || field.type === 'password', run: () => runFieldCommand('cut') },
-      { label: 'Copy', icon: <Copy size={14} />, disabled: field.disabled || inert || !some || field.type === 'password', run: () => runFieldCommand('copy') },
+      { label: 'Cut', icon: <Scissors size={14} />, disabled: readOnly || !some || buildFieldType === 'password', run: () => runFieldCommand('cut') },
+      { label: 'Copy', icon: <Copy size={14} />, disabled: buildFieldDisabled || inert || !some || buildFieldType === 'password', run: () => runFieldCommand('copy') },
       {
         label: 'Paste', icon: <ClipboardPaste size={14} />, disabled: readOnly,
         run: async () => {
@@ -533,7 +599,124 @@ export function contextMenuItems(
           }
         },
       },
-      { label: 'Select all', icon: <TextSelect size={14} />, disabled: field.disabled || inert || !fieldSupportsSelection(field), run: () => { if (!field.isConnected || field.disabled || fieldIsInert(field) || !fieldStillEditable(field) || !fieldSupportsSelection(field)) return; if (!focusField(field)) return; try { field.select(); } catch { /* selection API unavailable */ } } },
+      { label: 'Select all', icon: <TextSelect size={14} />, disabled: buildFieldDisabled || inert || !fieldSupportsSelection(field), run: () => { if (!field.isConnected || field.disabled || fieldIsInert(field) || !fieldStillEditable(field) || !fieldSupportsSelection(field)) return; if (!focusField(field)) return; try { field.select(); } catch { /* selection API unavailable */ } } },
+    );
+  } else if (ceHost) {
+    // contentEditable editing via the WINDOW selection APIs
+    // (round-52): there is no field.value/selectionStart — Cut/Copy
+    // read the live Range inside the host (clipboard write, Range
+    // delete for Cut), Paste replaces the live Range with the
+    // clipboard text at the caret, Select all ranges the host.
+    // Inert counts as disabled, exactly like the field branch.
+    const host = ceHost;
+    const inert = fieldIsInert(host as unknown as Editable);
+    const hostStillEditable = (): boolean => {
+      try { return host.isConnected && elementIsContentEditable(host) && !fieldIsInert(host as unknown as Editable); } catch { return false; }
+    };
+    const ceSelection = (): { sel: Selection; range: Range; text: string } | null => {
+      try {
+        const sel = window.getSelection();
+        if (!sel || sel.rangeCount === 0) return null;
+        const range = sel.getRangeAt(0);
+        if (!range) return null;
+        let inside = false;
+        try { inside = host.contains(range.startContainer) && host.contains(range.endContainer); } catch { inside = false; }
+        if (!inside) return null;
+        let text = '';
+        try { text = range.toString(); } catch { text = ''; }
+        return { sel, range, text };
+      } catch { return null; }
+    };
+    const buildCeSnap = snapshotWindowSelection();
+    const some = ((): boolean => { const s = ceSelection(); return !!s && s.text !== ''; })();
+    const dispatchCeInput = (): void => { try { host.dispatchEvent(new Event('input', { bubbles: true })); } catch { /* input dispatch guarded */ } };
+    const runCeCopyOrCut = async (command: 'cut' | 'copy') => {
+      if (!hostStillEditable()) return;
+      // Build-drift abort (field parity): a selection moved behind
+      // the open menu must not copy/cut the stale text.
+      if (buildCeSnap && buildCeSnap.text) {
+        try { if (!windowSelectionMatches(buildCeSnap)) return; } catch { /* snapshot check unavailable */ }
+      }
+      const atStart = ceSelection();
+      if (!atStart || atStart.text === '') return;
+      try {
+        if (typeof navigator.clipboard?.writeText !== 'function') throw new Error('Clipboard is unavailable');
+        await navigator.clipboard.writeText(atStart.text);
+      } catch (err) {
+        let copied = false;
+        try {
+          const nowSel = ceSelection();
+          if (!nowSel || nowSel.text !== atStart.text) return;
+          if (typeof document.execCommand === 'function') copied = document.execCommand('copy') === true;
+        } catch { copied = false; }
+        if (!copied) {
+          if (hostStillEditable()) toast.error(err, command === 'cut' ? 'Could not cut' : 'Could not copy');
+          return;
+        }
+      }
+      if (command === 'copy') return;
+      if (!hostStillEditable()) return;
+      const nowSel = ceSelection();
+      if (!nowSel || nowSel.text !== atStart.text) return;
+      try {
+        nowSel.range.deleteContents();
+        try { nowSel.sel.removeAllRanges(); nowSel.sel.addRange(nowSel.range); } catch { /* caret collapse best-effort */ }
+      } catch (err) {
+        if (hostStillEditable()) toast.error(err, 'Could not cut');
+        return;
+      }
+      dispatchCeInput();
+    };
+    items.push(
+      { label: 'Cut', icon: <Scissors size={14} />, disabled: inert || !some, run: () => runCeCopyOrCut('cut') },
+      { label: 'Copy', icon: <Copy size={14} />, disabled: inert || !some, run: () => runCeCopyOrCut('copy') },
+      {
+        label: 'Paste', icon: <ClipboardPaste size={14} />, disabled: inert,
+        run: async () => {
+          if (!hostStillEditable()) return;
+          const atStart = ceSelection();
+          if (!atStart) return;
+          const startSnap = snapshotWindowSelection();
+          try {
+            if (typeof navigator.clipboard?.readText !== 'function') throw new Error('Clipboard is unavailable');
+            const text = await navigator.clipboard.readText();
+            if (text === '') return;
+            if (!hostStillEditable()) return;
+            if (startSnap && !windowSelectionMatches(startSnap)) return;
+            const nowSel = ceSelection();
+            if (!nowSel) return;
+            nowSel.range.deleteContents();
+            const node = document.createTextNode(text);
+            nowSel.range.insertNode(node);
+            try {
+              nowSel.range.setStartAfter(node);
+              nowSel.range.collapse(true);
+              nowSel.sel.removeAllRanges();
+              nowSel.sel.addRange(nowSel.range);
+            } catch { /* caret placement best-effort */ }
+          } catch (err) {
+            if (!hostStillEditable()) return;
+            toast.error(err, 'Could not paste');
+            return;
+          }
+          dispatchCeInput();
+        },
+      },
+      {
+        label: 'Select all', icon: <TextSelect size={14} />, disabled: inert,
+        run: () => {
+          if (!hostStillEditable()) return;
+          try { host.focus(); } catch { /* focus guarded: selection still applies */ }
+          try {
+            const sel = window.getSelection();
+            if (!sel) return;
+            const range = document.createRange();
+            range.selectNodeContents(host);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          } catch { /* selection API unavailable */ }
+        },
+      },
     );
   } else if (selected) {
     // Build-time selection snapshot (string + range): revalidated at
@@ -632,7 +815,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   const menuClosingRef = useRef(false);
   const swallowerCleanupRef = useRef<(() => void) | null>(null);
   // Opener field snapshot at menu-build time (item: live Cut/Copy refresh).
-  const buildFieldSnapshotRef = useRef<{ field: Editable; value: string; start: number | null; end: number | null } | null>(null);
+  const buildFieldSnapshotRef = useRef<{ field: Editable; value: string | null; start: number | null; end: number | null } | null>(null);
   // Non-field selection snapshot at menu-build time: selectionchange drift
   // (Ctrl+A behind the menu) refreshes the Copy item from this, instead of
   // bailing just because there is no field snapshot.
@@ -735,19 +918,35 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     // settle; token-guarded so a late settle after the failsafe
     // cannot release a NEWER claim for this monitor.
     let failsafeReleased = false;
-    const failsafeTimer = window.setTimeout(() => {
-      failsafeReleased = true;
-      endPlaybackNext(claimMonitorId, claim);
-    }, 8000);
+    // Guarded failsafe scheduling (round-52): a throwing
+    // window.setTimeout must not escape AFTER the claim landed —
+    // the claim would leak forever (every surface's Next disabled).
+    // Unguarded clearTimeout legs likewise degrade to no-ops.
+    let failsafeTimer: number | undefined;
+    try {
+      failsafeTimer = window.setTimeout(() => {
+        failsafeReleased = true;
+        endPlaybackNext(claimMonitorId, claim);
+      }, 8000);
+    } catch { failsafeTimer = undefined; }
+    const clearFailsafeTimer = (): void => {
+      if (failsafeTimer === undefined) return;
+      try { window.clearTimeout(failsafeTimer); } catch { /* clear guarded */ }
+    };
     let nextResult: Promise<void>;
     try {
       nextResult = useAppStore.getState().playbackNext(liveMonitorId);
     } catch (err) {
-      window.clearTimeout(failsafeTimer);
+      clearFailsafeTimer();
       endPlaybackNext(claimMonitorId, claim);
       toast.error(err, 'Could not go to the next one');
       return;
     }
+    // Claim release in `finally` on throw (round-52): any synchronous
+    // throw from the promise wiring below (a hostile thenable, a
+    // throwing .catch/.finally hop) releases this claim immediately
+    // instead of wedging the shared Next registry until the failsafe.
+    try {
     Promise.resolve(nextResult)
       .catch(async (err) => {
         // Landed-verification loop before any toast/release (PlaybackBar
@@ -791,9 +990,17 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
         if (!failsafeReleased) toast.error(err, 'Could not go to the next one');
       })
       .finally(() => {
-        window.clearTimeout(failsafeTimer);
+        clearFailsafeTimer();
         endPlaybackNext(claimMonitorId, claim);
       });
+    } catch (err) {
+      // Synchronous wiring throw: release the claim here (the async
+      // .finally above owns release only once wiring succeeded).
+      clearFailsafeTimer();
+      endPlaybackNext(claimMonitorId, claim);
+      toast.error(err, 'Could not go to the next one');
+      return;
+    }
   }, []);
 
   // Live Cut/Copy refresh for mouse-opened menus: focus stays in the opener
@@ -851,7 +1058,9 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       try { return field.type === 'password'; } catch { return false; }
     })();
     let drifted = !fieldConnectedNow;
-    try { if (field.isConnected && field.value !== snap.value) drifted = true; } catch { /* unreadable */ }
+    // Null snapshot value = unreadable at build (round-52): only a
+    // readable build value can drift — '' must not pose as the value.
+    try { if (snap.value !== null && field.isConnected && field.value !== snap.value) drifted = true; } catch { /* unreadable */ }
     try {
       if (snap.start !== null && field.selectionStart !== snap.start) drifted = true;
       if (snap.end !== null && field.selectionEnd !== snap.end) drifted = true;
@@ -1185,7 +1394,12 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       while (searchFrom) {
         const candidate = searchFrom.closest?.('button, input, textarea, select, a[href], [tabindex]') as HTMLElement | null | undefined;
         if (!candidate) break;
-        if ((candidate as HTMLButtonElement).disabled !== true) { fromTarget = candidate; break; }
+        // Guarded disabled read (round-52): a throwing getter reads
+        // as disabled (skip this candidate, keep walking) instead of
+        // escaping the contextmenu handler.
+        let candidateDisabled = true;
+        try { candidateDisabled = (candidate as HTMLButtonElement).disabled === true; } catch { candidateDisabled = true; }
+        if (!candidateDisabled) { fromTarget = candidate; break; }
         searchFrom = candidate.parentElement;
       }
       // A right-click lands inside the already-open menu (its own <ul> is the
@@ -1202,9 +1416,15 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       // list holds focus would otherwise capture the unmounting list and
       // strand focus on <body> at closeAndRestore.
       const activeInOwnMenu = !!activeEl && !!listRef.current && listRef.current.contains(activeEl);
+      // Guarded disabled read (round-52): a throwing getter makes the
+      // active element unusable as an opener instead of escaping.
+      const activeDisabled = ((): boolean => {
+        if (!activeEl) return true;
+        try { return (activeEl as HTMLButtonElement).disabled === true; } catch { return true; }
+      })();
       const usableActive = activeEl && activeEl !== document.body && activeEl !== document.documentElement
         && !activeInOwnMenu
-        && (activeEl as HTMLButtonElement).disabled !== true ? activeEl : null;
+        && !activeDisabled ? activeEl : null;
       // Keep the previous opener when the only capture would be the open
       // menu itself (inOwnMenu, or the list holding focus on a reopen
       // over a non-focusable target): excluding the menu from capture
@@ -1278,8 +1498,14 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       });
       const buildField = editableTarget(event.target);
       if (buildField) {
-        let snapValue = '';
-        try { snapValue = buildField.value; } catch { snapValue = ''; }
+        // Null sentinel on a throwing value getter (round-52): ''
+        // would pose as the build value and make every later read
+        // drift (or a real '' match a throwing field).
+        let snapValue: string | null = null;
+        try {
+          const v: unknown = buildField.value;
+          snapValue = typeof v === 'string' ? v : null;
+        } catch { snapValue = null; }
         let snapStart: number | null = null;
         let snapEnd: number | null = null;
         try {
@@ -1326,8 +1552,14 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       // the list would blur-commit the field behind the menu.
       const opener = openerRef.current;
       const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      const editableOpener = (opener !== null && (editableTarget(opener) !== null || opener.isContentEditable))
-        || (activeEl !== null && editableTarget(activeEl) !== null);
+      // Guarded editable reads (round-52): a throwing isContentEditable
+      // (or editableTarget type) getter reads as not-editable here
+      // instead of escaping the layout effect.
+      const openerIsEditable = ((): boolean => {
+        try { return opener !== null && (editableTarget(opener) !== null || opener.isContentEditable === true); } catch { return false; }
+      })();
+      const editableOpener = openerIsEditable
+        || (activeEl !== null && ((): boolean => { try { return editableTarget(activeEl) !== null; } catch { return false; } })());
       // Focus-steal gate: this layout effect re-runs on EVERY menu-state
       // change (refresh flips included). If a newer escape layer (a
       // confirm/modal opened over the menu) now owns the top, refocusing
@@ -1335,7 +1567,11 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       // while this menu is still the top layer. A null token (first
       // commit, before the passive push lands) still focuses.
       const menuToken = layerRef.current;
-      if (!editableOpener && (!menuToken || isTopEscapeLayer(menuToken))) list.focus();
+      // Guarded focus (round-52): a throwing list.focus() must not
+      // escape the layout effect.
+      if (!editableOpener && (!menuToken || isTopEscapeLayer(menuToken))) {
+        try { list.focus(); } catch { /* focus guarded */ }
+      }
     }
   }, [menu]);
 

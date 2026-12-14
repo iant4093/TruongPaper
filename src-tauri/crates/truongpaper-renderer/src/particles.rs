@@ -3158,7 +3158,21 @@ fn remap_range(record: &Value, key: &str, fallback: f32) -> Vec3 {
         Some(Value::Array(items)) => {
             let mut lanes = [0.0f64; 3];
             for (slot, item) in lanes.iter_mut().zip(items.iter()) {
-                if let Some(v) = crate::scene_assets::scalar_unwrapped(item).as_f64() {
+                // Numeric-string and wrapped elements count like numbers
+                // (`"1.5"`, `{"value": 2}`, sole-element-array wrapped):
+                // `as_f64` alone read every non-number lane as 0.
+                let mut cur = item;
+                loop {
+                    cur = crate::scene_assets::scalar_unwrapped(cur);
+                    match cur {
+                        Value::Array(inner) if inner.len() == 1 => cur = &inner[0],
+                        _ => break,
+                    }
+                }
+                if let Some(v) = cur
+                    .as_f64()
+                    .or_else(|| cur.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                {
                     *slot = v;
                 }
             }
@@ -4289,7 +4303,9 @@ impl CompiledInitializer {
                     || init
                         .get("flags")
                         .map(crate::scene_assets::scalar_unwrapped)
-                        .and_then(Value::as_u64)
+                        .and_then(Value::as_f64)
+                        .filter(|n| n.is_finite())
+                        .map(|n| n.max(0.0) as u64)
                         .is_some_and(|f| f & 2 != 0);
                 let bounds_min = init
                     .get("boundsmin")
@@ -4691,10 +4707,15 @@ impl Operator {
         };
         let vec3 = |key: &str, default: Vec3| parse_vec3_json(op.get(key), default);
         let index = |key: &str| {
+            // Saturating truncating read (like `json_u32`/`op_flags_of`):
+            // fractional (`1.9` -> 1) and out-of-range values saturate
+            // instead of the strict `as_u64` rejection reading as CP 0.
             op.get(key)
                 .map(crate::scene_assets::scalar_unwrapped)
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize
+                .and_then(Value::as_f64)
+                .filter(|n| n.is_finite())
+                .map(|n| n.max(0.0) as usize)
+                .unwrap_or(0)
         };
         let num_first = |keys: &[&str], default: f32| -> f32 {
             for key in keys {
@@ -4784,7 +4805,10 @@ impl Operator {
                 let flags = op_flags_of(op);
                 // `ring` is a radius when numeric, a centred band when
                 // boolean true / set by the ring flag, and off otherwise.
-                let ring_numeric = match op.get("ring") {
+                // Scalar-unwrapped first: a wrapped bool (`{"value":
+                // true}`) is still the boolean ring spelling, not a
+                // numeric radius that reads as 0 through `as_f64`.
+                let ring_numeric = match op.get("ring").map(crate::scene_assets::scalar_unwrapped) {
                     Some(Value::Bool(true)) => lerp(inner, outer, 0.5),
                     Some(Value::Bool(false)) => 0.0,
                     Some(_) => num("ring", 0.0),
@@ -7079,5 +7103,38 @@ mod round13_tests {
         // first-off-only (unreachable) banking spawned bursts alone (25).
         sys.step(1.0, Vec3::ZERO);
         assert_eq!(sys.particles.len(), 27);
+    }
+}
+
+#[cfg(test)]
+mod round52_tests {
+    use super::*;
+
+    #[test]
+    fn round52_vortex_ring_wrapped_bool_remap_lanes_and_truncating_cp() {
+        // Wrapped bool ring (`{"value": true}`) is the boolean
+        // centred-band spelling (midpoint of inner/outer).
+        let op = Operator::compile(
+            &Value::parse(
+                r#"{"name":"vortex","ring":{"value":true},"distanceinner":10,"distanceouter":110,"controlpoint":1.9}"#,
+            )
+            .unwrap(),
+        );
+        match op {
+            Operator::Vortex {
+                ring,
+                control_point,
+                ..
+            } => {
+                assert_eq!(ring, 60.0);
+                // Fractional CP indices truncate (saturating read).
+                assert_eq!(control_point, 1);
+            }
+            other => panic!("expected vortex, got {other:?}"),
+        }
+        // Remap range lanes: numeric strings and wrapped elements.
+        let rec = Value::parse(r#"{"inputmin":["1.5", {"value": 2}, ["3"]]}"#).unwrap();
+        let v = remap_range(&rec, "inputmin", 0.0);
+        assert_eq!(v, Vec3::new(1.5, 2.0, 3.0));
     }
 }

@@ -1919,6 +1919,20 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         let (id, forced) = doctype_quoted_id(rest, &mut i);
                         system_id = id;
                         force_quirks |= forced;
+                    } else if i < rest.len() && rest[i] != b'>' {
+                        // Junk after the public identifier where the
+                        // system identifier (or `>`) was expected:
+                        // the after-public-id state treats anything
+                        // else as a bogus DOCTYPE (force-quirks).
+                        force_quirks = true;
+                    }
+                    // Junk after the system identifier is likewise a
+                    // bogus DOCTYPE (after-system-id state).
+                    while i < rest.len() && is_ws(rest[i]) {
+                        i += 1;
+                    }
+                    if i < rest.len() && rest[i] != b'>' {
+                        force_quirks = true;
                     }
                 } else if rest[i..].starts_with(b"system") {
                     i += 6;
@@ -1931,6 +1945,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         force_quirks |= forced;
                     } else {
                         force_quirks = true; // missing system identifier
+                    }
+                    // Junk after the system identifier (see above).
+                    while i < rest.len() && is_ws(rest[i]) {
+                        i += 1;
+                    }
+                    if i < rest.len() && rest[i] != b'>' {
+                        force_quirks = true;
                     }
                 } else {
                     force_quirks = true; // invalid sequence after the name
@@ -2038,7 +2059,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             }
             false
         }
-        fn document_quirks_mode(lower: &[u8]) -> bool {
+        fn document_quirks_mode(lower: &[u8], original: &[u8]) -> bool {
             fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
                 if needle.is_empty() || hay.len() < needle.len() {
                     return None;
@@ -2049,6 +2070,22 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             loop {
                 while i < lower.len() && matches!(lower[i], b' ' | b'\t' | b'\n' | 0x0C | b'\r') {
                     i += 1;
+                }
+                // Character references in initial mode: a reference
+                // decoding to HTML whitespace is a whitespace
+                // character token (ignored here, the doctype search
+                // continues); any other decoded char — or a literal
+                // `&` — is an anything-else token (quirks). Decoded
+                // on the ORIGINAL bytes (byte-aligned with `lower`)
+                // so exact-case `&Tab;`/`&NewLine;` keep their case.
+                if lower.get(i) == Some(&b'&') {
+                    match decode_char_ref_at(original, i) {
+                        Some((ch, next)) if matches!(ch, ' ' | '\t' | '\n' | '\u{000C}' | '\r') => {
+                            i = next;
+                            continue;
+                        }
+                        _ => return true,
+                    }
                 }
                 if lower[i..].starts_with(b"<!-->") {
                     i += 5;
@@ -2077,6 +2114,26 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         None => return true,
                     }
                 }
+                // `</>` is dropped outright (end-tag-open on `>`):
+                // ignored in initial mode, the search continues.
+                if lower[i..].starts_with(b"</>") {
+                    i += 3;
+                    continue;
+                }
+                // `</` + non-letter is a bogus comment token (ignored
+                // in initial mode); `</` + letter is an end-tag token,
+                // which is anything-else (quirks) below.
+                if lower[i..].starts_with(b"</")
+                    && lower.get(i + 2).is_some_and(|b| !b.is_ascii_alphabetic())
+                {
+                    match lower[i..].iter().position(|&b| b == b'>') {
+                        Some(pos) => {
+                            i += pos + 1;
+                            continue;
+                        }
+                        None => return true,
+                    }
+                }
                 if lower[i..].starts_with(b"<!doctype") {
                     return doctype_is_quirks(&lower[i + 9..]);
                 }
@@ -2095,7 +2152,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 return true;
             }
         }
-        let quirks_mode = document_quirks_mode(lower_bytes);
+        let quirks_mode = document_quirks_mode(lower_bytes, html.as_bytes());
         // Element contents that are raw text / RCDATA (plus inert template
         // contents): a `<script …>` spelled inside them is text, not a tag, so the
         // scan skips to the matching end tag. `plaintext` never ends.
@@ -3123,14 +3180,15 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         ];
         // Table scope (`html`/`table`/`template` only): bounds a `table`
         // in-scope search (`td`/`th` above a table do not block `</table>`),
-        // and is likewise the scope list for `td`/`th` searches themselves
-        // (the in-cell end-tag rule looks the cell up in table scope).
+        // and is likewise the scope list for `caption`/`td`/`th` searches
+        // themselves (the in-table caption rule and the in-cell end-tag
+        // rule look their targets up in table scope).
         const TABLE_SCOPE_STOP_TAGS: [&str; 3] = ["html", "table", "template"];
         fn scope_stop_tags_for(tag: &str) -> &'static [&'static str] {
             match tag {
                 "p" | "button" => &BUTTON_SCOPE_STOP_TAGS,
                 "li" => &LIST_ITEM_SCOPE_STOP_TAGS,
-                "table" | "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" => {
+                "caption" | "table" | "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" => {
                     &TABLE_SCOPE_STOP_TAGS
                 }
                 _ => &HTML_SCOPE_STOP_TAGS,
@@ -4195,6 +4253,15 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // end tags that pop the form element off the stack leave the
         // pointer set, so a later `<form>` start is still ignored.
         let mut form_pointer = false;
+        // Template-contents form pointer: the template scanner's
+        // twin of the main pointer, threaded into its auto-close
+        // calls instead of a constant `false`. Set when a form is
+        // pushed inside the template, cleared only by an in-template
+        // `</form>` processed in-body (other in-template end tags
+        // that pop the form leave it set, so a later in-template
+        // `<form>` is still ignored). Reset when a template opens
+        // and when the outermost template closes.
+        let mut template_form_pointer = false;
         let mut in_cdata = false;
         // Consecutive `]` run length (capped at 2) inside a CDATA section:
         // the section-end state machine (`]]>` closes only after at least
@@ -5152,7 +5219,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                     eff_tpl,
                                                     boundary_seq_tpl,
                                                     quirks_mode,
-                                                    false,
+                                                    template_form_pointer,
                                                     &|tag, seq| {
                                                         scope_stop_tags_for(tag).iter().any(
                                                             |stop| {
@@ -5216,7 +5283,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                     anc_base_tpl,
                                                     eff_tpl,
                                                     quirks_mode,
-                                                    false,
+                                                    template_form_pointer,
                                                     &|tag, seq| {
                                                         foreign_html_stack
                                                             .has_scope_stop_seq_gt_for(tag, seq)
@@ -5298,6 +5365,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                         foreign_elem_stack.len(),
                                                         ancestry_seq,
                                                     );
+                                                    if eff_name == "form" {
+                                                        template_form_pointer = true;
+                                                    }
                                                 }
                                             }
                                         } else if !in_select_ignored_tpl && !self_closing {
@@ -5578,7 +5648,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                     eff_name,
                                                     boundary_seq,
                                                     quirks_mode,
-                                                    false,
+                                                    template_form_pointer,
                                                     &|tag, seq| {
                                                         scope_stop_tags_for(tag).iter().any(
                                                             |stop| {
@@ -5622,7 +5692,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 anc_base,
                                                 eff_name,
                                                 quirks_mode,
-                                                false,
+                                                template_form_pointer,
                                                 &|tag, seq| {
                                                     foreign_html_stack
                                                         .has_scope_stop_seq_gt_for(tag, seq)
@@ -5659,6 +5729,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 &mut ancestry_seq,
                                                 eff_name.to_string(),
                                             );
+                                            if eff_name == "form" {
+                                                template_form_pointer = true;
+                                            }
                                         }
                                     }
                                 } else if ended && closing {
@@ -5832,6 +5905,17 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                             foreign_stack.len(),
                                                             "p",
                                                         );
+                                                    // Foreign-integration guard (template twin of the
+                                                    // main scanner): a foreign integration point
+                                                    // (foreignObject/desc/title, MathML text
+                                                    // integration point) opened INSIDE this template
+                                                    // and still open above the ordinary `p` is a
+                                                    // button-scope stop, so the search stops there
+                                                    // even though no HTML scope-stop entry sits
+                                                    // above the `p`. Integration points at/below
+                                                    // the template's foreign base predate the
+                                                    // template element and sit below its scope
+                                                    // stop, so they do not block.
                                                     let ordinary_blocked = html_ancestor_counts
                                                         .rposition_from("p", anc_base)
                                                         .is_some_and(|opos| {
@@ -5840,6 +5924,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                                     "p",
                                                                     html_ancestor_seqs[opos],
                                                                 )
+                                                                || foreign_elem_integration
+                                                                    .iter()
+                                                                    .any(|&p| {
+                                                                        p >= template_foreign_base
+                                                                    })
                                                         });
                                                     if !segment_blocked && !ordinary_blocked {
                                                         handle_ordinary_html_end_tag(
@@ -5940,6 +6029,22 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                     &mut foreign_elem_integration,
                                                     &tname,
                                                 );
+                                            }
+                                            // In-template `</form>` reaching the in-body
+                                            // handlers clears the template form pointer
+                                            // (mirror of the main scanner's foreign clear).
+                                            if tname == "form"
+                                                && (matched
+                                                    || popped_ancestor
+                                                    || below_now
+                                                    || cur_kind_now != 0
+                                                    || foreign_elem_counts
+                                                        .rposition("form")
+                                                        .is_none_or(|pos| {
+                                                            foreign_html_stack.any_elem_len_gt(pos)
+                                                        }))
+                                            {
+                                                template_form_pointer = false;
                                             }
                                             if !matched
                                                 && !popped_ancestor
@@ -6108,6 +6213,16 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 {
                                                     foreign_html_stack.truncate(pos);
                                                 }
+                                            }
+                                            // An in-template `</form>`
+                                            // reaching the in-body handlers
+                                            // clears the template form
+                                            // pointer (mirror of the main
+                                            // scanner's ordinary clear),
+                                            // even when no form element is
+                                            // on the in-template stack.
+                                            if tname == "form" {
+                                                template_form_pointer = false;
                                             }
                                             // Depth-0 foreign consult
                                             // (mirror of the main
@@ -6444,6 +6559,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     script_escape = 0;
                     template_depth = 0;
                     template_marker_stack.clear();
+                    template_form_pointer = false;
                     template_nested.clear();
                     template_in_comment = false;
                     template_in_bogus_comment = false;
@@ -7721,7 +7837,17 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             body_inserted = true;
                         }
                     }
-                    if processed_as_html && frameset_ok && tag_name == "frameset" {
+                    // After-head frameset latches UNCONDITIONALLY: a
+                    // `<frameset>` token seen before any body element
+                    // is inserted (still in after-head) is processed
+                    // regardless of the frameset-ok flag (a head
+                    // `template` may have set it "not ok" — that only
+                    // gates the IN-BODY frameset rule, which is the
+                    // `body_inserted` case above).
+                    if processed_as_html
+                        && tag_name == "frameset"
+                        && (frameset_ok || !body_inserted)
+                    {
                         // Bounded frameset-context latch (see the variable
                         // declaration): script tags from here on are ignored
                         // tokens, in frameset and in after-frameset alike.
@@ -7775,6 +7901,22 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             | "iframe"
                             | "select"
                     ) || input_sets_frameset_ok;
+                    // A `</br>` end tag is reprocessed as a `br` start
+                    // tag in-body, so the implicit-body insertion runs
+                    // for it too (resetting frameset-ok to "ok" and
+                    // marking the body inserted) BEFORE its own
+                    // not-ok setter below — otherwise a following
+                    // `<frameset>` would be judged after-head (no body
+                    // inserted) instead of in-body.
+                    if tag_closing
+                        && tag_name == "br"
+                        && !body_inserted
+                        && (current_is_html
+                            || (was_foreign && !below_html && !at_integration_point))
+                    {
+                        frameset_ok = true;
+                        body_inserted = true;
+                    }
                     // A foreign `</br>` end-tag breakout (plain foreign
                     // current node) is reprocessed as a `br` start tag in
                     // body and sets the flag even when the breakout pops
@@ -7828,6 +7970,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             // took the current ancestry_seq.
                             template_open_seq = ancestry_seq;
                             template_marker_stack.clear();
+                            template_form_pointer = false;
                         }
                         template_nested.clear();
                         template_in_comment = false;
@@ -9753,6 +9896,149 @@ mod tests {
         assert!(
             parse_browse_page(&page).is_err(),
             "svg root pops current-node colgroup"
+        );
+    }
+
+    #[test]
+    fn round52_browse_template_frameset_doctype_and_initial_mode_cases() {
+        let real = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
+        ]));
+        let decoy = "<script id=\"valve-ssr-data\">{}</script>";
+        let ok_title =
+            |page: &str| parse_browse_page(page).map(|p| p.items[0].preview.title.clone());
+
+        // Template form pointer (persistence): F1 popped by `</div>`
+        // (pointer stays), F2's start is vetoed by the in-template
+        // pointer so it does not close the p — the SPECIAL p blocks
+        // the any-other `</span>` pop-through and the decoy stays
+        // inert inside the svg (real counts).
+        let page = format!(
+            "<template><div><form></div><span><p><form></form><svg><g></span>{decoy}</g></svg></template>{real}"
+        );
+        assert_eq!(
+            ok_title(&page).unwrap(),
+            "Ocean",
+            "template form pointer persistence"
+        );
+        // Foreign-segment twin (the form pushed inside foreignObject):
+        let page = format!(
+            "<template><svg><foreignObject><div><form></div><span><p><form></form><svg><g></span>{decoy}</g></svg></foreignObject></svg></template>{real}"
+        );
+        assert_eq!(
+            ok_title(&page).unwrap(),
+            "Ocean",
+            "template form pointer foreign persistence"
+        );
+        // Template form pointer (clear): F2's `</form>` clears the
+        // in-template pointer (mirroring the main scanner's round51
+        // third-form leg, whose ordinary/foreign twins assert the
+        // Err outcome); the in-template clear site is the
+        // exact counterpart of the two cleared sites there. The
+        // template-internal decoy is never the recorded marker, so
+        // the observable pin here is that the page still resolves
+        // through the real marker after the template.
+        let page = format!(
+            "<template><div><form></div><form></form><span><p><form></form><svg><g></span>{decoy}</g></svg></template>{real}"
+        );
+        assert_eq!(
+            ok_title(&page).unwrap(),
+            "Ocean",
+            "template form pointer clear leg resolves via real marker"
+        );
+
+        // After-head frameset latch is unconditional: a head
+        // `<template>` set frameset-ok "not ok", but the frameset
+        // still latches (no body inserted yet), so the marker
+        // inside it is inert. The in-body control (explicit body)
+        // does NOT latch.
+        let page = format!("<template></template><frameset>{real}</frameset>");
+        assert!(
+            parse_browse_page(&page).is_err(),
+            "after-head frameset latches despite template frameset-ok"
+        );
+        let page = format!("<body><frameset>{real}</frameset>");
+        assert_eq!(
+            ok_title(&page).unwrap(),
+            "Ocean",
+            "in-body frameset after explicit body does not latch"
+        );
+
+        // `</br>` implicit body: the end tag inserts the body
+        // (frameset-ok reset, body inserted) before its own setter,
+        // so a following frameset is IN-BODY and ignored (real
+        // counts) rather than after-head latched.
+        let page = format!("</br><frameset>{real}</frameset>");
+        assert_eq!(
+            ok_title(&page).unwrap(),
+            "Ocean",
+            "</br> inserts body before frameset"
+        );
+
+        // Doctype junk after the public id (and after a system id)
+        // is a bogus DOCTYPE: force-quirks. Transitional + system
+        // would otherwise be limited-quirks (table closes the p,
+        // decoy taken); junk makes it quirks (real counts).
+        let quirks_page = format!("<span><p><table></table><svg><g></span>{decoy}</g></svg>{real}");
+        let junk_after_sys = format!(
+            "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\" junk>{quirks_page}"
+        );
+        assert_eq!(
+            ok_title(&junk_after_sys).unwrap(),
+            "Ocean",
+            "junk after system id force-quirks"
+        );
+        let junk_after_public =
+            format!("<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01//EN\" junk>{quirks_page}");
+        assert_eq!(
+            ok_title(&junk_after_public).unwrap(),
+            "Ocean",
+            "junk after public id force-quirks"
+        );
+
+        // Initial-mode skipping: `</>`, bogus comments, and
+        // whitespace character references do not decide quirks —
+        // the standards doctype after them still applies (table
+        // closes the p, decoy taken).
+        for prefix in [
+            "</>",
+            "</123>",
+            "</ >",
+            "&#32;",
+            "&#x9;",
+            "&#10;",
+            "&Tab;",
+            "&NewLine;",
+        ] {
+            let page = format!("{prefix}<!DOCTYPE html>{quirks_page}");
+            assert!(
+                parse_browse_page(&page).is_err(),
+                "initial-mode skip {prefix:?} reaches standards doctype"
+            );
+        }
+        // Non-whitespace char refs (and the non-reference lowercase
+        // `&tab;`) are anything-else tokens: quirks (real counts).
+        for prefix in ["&#65;", "&Tab", "&tab;", "&#x41;"] {
+            let page = format!("{prefix}<!DOCTYPE html>{quirks_page}");
+            assert_eq!(
+                ok_title(&page).unwrap(),
+                "Ocean",
+                "initial-mode non-whitespace {prefix:?} is quirks"
+            );
+        }
+
+        // Template `</p>` breakout foreign-integration guard: the
+        // breakout pops the inner plain svg to the foreignObject
+        // (integration point, a button-scope stop), so the ordinary
+        // in-template `p` below it is NOT closed — it stays a
+        // SPECIAL blocker and the decoy stays inert (real counts).
+        let page = format!(
+            "<template><span><p><svg><foreignObject><svg><g></p><svg><g></span>{decoy}</g></svg></foreignObject></svg></template>{real}"
+        );
+        assert_eq!(
+            ok_title(&page).unwrap(),
+            "Ocean",
+            "template </p> breakout stops at integration point"
         );
     }
 

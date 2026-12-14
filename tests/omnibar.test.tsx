@@ -736,3 +736,38 @@ it('round-51 #96: INTERIOR C0 rejection — C0 controls INSIDE a slug/id/host re
   expect(parseImportLink('\u0001https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371')).toEqual(steam('2841928371'));
   expect(parseImportLink('cape-horn-11-7')).toEqual({ kind: 'photo_album', albumSlug: 'cape-horn-11-7' });
 });
+
+it('round-52 #96: percent-decoded + NEL marker guard — percent-encoded or NEL-padded sharedfiles/filedetails markers on a failed-workshop URL guard-null (never a bogus filedetails album); a NEL-padded real album still parses', () => {
+  const url = (path: string) => `https://steamcommunity.com/${path}?id=abc`;
+  expect(parseImportLink(url('%73haredfiles/filedetails/'))).toBeNull();
+  expect(parseImportLink(url('sharedfiles/filedetails\u0085/'))).toBeNull();
+  expect(parseImportLink(url('sharedfiles\u0085/filedetails/'))).toBeNull();
+  expect(parseImportLink(url('sharedfiles/%20filedetails'))).toBeNull();
+  expect(parseImportLink(url('%77orkshop/filedetails/'))).toBeNull();
+  // Contrast: a markerless album URL with a trailing NEL still resolves
+  // (the album parser Rust-trims the slug tail).
+  expect(parseImportLink('https://iantruongphotography.com/album/cape-horn-11-7\u0085'))
+    .toEqual({ kind: 'photo_album', albumSlug: 'cape-horn-11-7' });
+});
+
+it('round-52 #96: TRAILING-SEGMENT tolerance — an extra segment after filedetails falls through to the album parser (valid slug tail), a valid id after the extra segment still parses as workshop, and album extra segments still reject', () => {
+  const steam = (workshopId: string) => ({ kind: 'steam_workshop' as const, workshopId });
+  // Trailing id segment: workshop parser needs ?id= (none) → guard's
+  // terminal segment is the digits (not a marker) → album fallthrough.
+  expect(parseImportLink('https://steamcommunity.com/sharedfiles/filedetails/2841928371'))
+    .toEqual({ kind: 'photo_album', albumSlug: '2841928371' });
+  expect(parseImportLink('https://steamcommunity.com/sharedfiles/filedetails/extra-slug52'))
+    .toEqual({ kind: 'photo_album', albumSlug: 'extra-slug52' });
+  // Extra segment BEFORE a valid ?id=: the workshop parser accepts the
+  // '/filedetails/' prefix form with a trailing segment.
+  expect(parseImportLink('https://steamcommunity.com/sharedfiles/filedetails/extra?id=2841928371'))
+    .toEqual(steam('2841928371'));
+  // steam:// CommunityFilePage with a trailing segment: workshop rejects
+  // (non-empty slice[2]), terminal segment is not a marker → album tail.
+  expect(parseImportLink('steam://url/CommunityFilePage/2841928371/extra52'))
+    .toEqual({ kind: 'photo_album', albumSlug: 'extra52' });
+  // Trailing slashes never shield the terminal marker from the guard.
+  expect(parseImportLink('https://steamcommunity.com/sharedfiles/filedetails//?id=abc')).toBeNull();
+  // Contrast: a REAL album URL with an extra segment still rejects.
+  expect(parseImportLink('https://iantruongphotography.com/album/cape-horn-11-7/extra')).toBeNull();
+});

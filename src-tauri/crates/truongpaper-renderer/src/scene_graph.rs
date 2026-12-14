@@ -1539,7 +1539,65 @@ fn sole_entry_unwrapped<'a>(mut v: &'a Value) -> &'a Value {
         // schema `entry_unwrapped`. Scalar members never unwrap into
         // an entry position.
         if matches!(v, Value::Object(_)) {
-            let failed = crate::scene_assets::failure_value_member_unwrap(v);
+            // Placeholder-gated: a wrapper carrying real spec keys for
+            // any position this helper serves (scene root `general`/
+            // `objects`, general section keys, an object entry's
+            // `id`/`visible`/`origin`/…, a property's `animation`) is
+            // data at that position and is kept — only a wrapper that
+            // parses as a placeholder there (no real keys, just
+            // `value` plus filler) unwraps to its `value` member.
+            const ENTRY_DATA_KEYS: &[&str] = &[
+                "general",
+                "objects",
+                "camera",
+                "orthogonalprojection",
+                "clearcolor",
+                "clearenabled",
+                "cameraparallax",
+                "cameraparallaxamount",
+                "cameraparallaxdelay",
+                "cameraparallaxmouseinfluence",
+                "bloom",
+                "bloomstrength",
+                "bloomthreshold",
+                "ambientcolor",
+                "skylightcolor",
+                "zoom",
+                "id",
+                "parent",
+                "name",
+                "visible",
+                "origin",
+                "scale",
+                "angles",
+                "size",
+                "alignment",
+                "copybackground",
+                "alpha",
+                "brightness",
+                "color",
+                "image",
+                "model",
+                "particle",
+                "sound",
+                "playbackmode",
+                "volume",
+                "mintime",
+                "maxtime",
+                "text",
+                "pointsize",
+                "font",
+                "horizontalalign",
+                "verticalalign",
+                "anchor",
+                "padding",
+                "effects",
+                "animation",
+                "parallaxDepth",
+                "colorBlendMode",
+                "attachment",
+            ];
+            let failed = crate::scene_assets::failure_unwrap_gated(v, ENTRY_DATA_KEYS);
             if !std::ptr::eq(failed, v) && matches!(failed, Value::Object(_) | Value::Array(_)) {
                 v = failed;
                 continue;
@@ -1699,6 +1757,15 @@ where
         let mut user_v = v.get("user");
         loop {
             match user_v {
+                // Sole-element array user spec (`{"user": ["x"]}`,
+                // `{"user": [{"name": …, "condition": …}]}`): the sole
+                // element is the spec, in either spelling — without
+                // this step both fell to the scalar arm and dropped
+                // to `user = None`, losing the whole binding.
+                Some(Value::Array(items)) if items.len() == 1 => {
+                    user_v = Some(&items[0]);
+                    continue;
+                }
                 Some(Value::Object(entries))
                     if !entries.is_empty() && entries.iter().all(|(k, _)| k == "value") =>
                 {
@@ -4771,21 +4838,59 @@ fn collect_raw_bound_user_names(v: &Value, keys: &mut HashSet<String>, depth: us
         Value::Object(entries) => {
             for (key, val) in entries {
                 if key == "user" {
+                    // Sole-element array user specs (`{"user": ["x"]}`,
+                    // `{"user": [{"name": …}]}`) and sole-`value`
+                    // wrappers around them carry the same spec as their
+                    // sole element — strip both layers first (mirroring
+                    // `raw_bound`'s user-spec walk).
+                    let mut user_val = val;
+                    loop {
+                        match user_val {
+                            Value::Array(items) if items.len() == 1 => user_val = &items[0],
+                            Value::Object(wrap_entries)
+                                if !wrap_entries.is_empty()
+                                    && wrap_entries.iter().all(|(k, _)| k == "value") =>
+                            {
+                                match wrap_entries.last() {
+                                    Some((_, inner)) => user_val = inner,
+                                    None => break,
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    // Name-present refusal (mirroring `raw_bound`): a
+                    // conditional spec carrying its own `name` is read
+                    // from that name below — `condition_name_string`'s
+                    // failure-unwrap would otherwise surface its scalar
+                    // `value` member as the property name instead.
+                    let has_name = matches!(user_val, Value::Object(entries)
+                        if entries.iter().any(|(k, _) | k == "name"));
                     // Same forms as `condition_name_string` (wrapped
                     // `{"value": …}`, numeric and bool scalars), not
                     // bare strings only — a wrapped/numeric binding name
                     // otherwise never bumped the render epoch.
-                    if let Some(name) = condition_name_string(val) {
+                    let scalar_name = if has_name {
+                        None
+                    } else {
+                        condition_name_string(user_val)
+                    };
+                    if let Some(name) = scalar_name {
                         keys.insert(name);
-                    } else if let Value::Object(_) = val {
+                    } else if let Value::Object(_) = user_val {
                         // Conditional spec, possibly sole-`value`-wrapped
                         // (`{"user": {"value": {"name": …, …}}}`): unwrap
                         // repeated all-`value` wrappers first, then read
                         // the conditional's `name` (itself in any
                         // `condition_name_string` form).
-                        let mut unwrapped = val;
+                        let mut unwrapped = user_val;
                         loop {
                             match unwrapped {
+                                // Sole-element array layer inside the
+                                // conditional-spec unwrap chain.
+                                Value::Array(items) if items.len() == 1 => {
+                                    unwrapped = &items[0];
+                                }
                                 Value::Object(wrap_entries)
                                     if !wrap_entries.is_empty()
                                         && wrap_entries.iter().all(|(k, _)| k == "value") =>
@@ -5439,5 +5544,38 @@ mod round2_tests {
         assert!(graph.refresh_attachment_points(0.0));
         assert_eq!(graph.nodes[2].attachment, Vec3::new(10.0, 0.0, 0.0));
         assert_eq!(graph.nodes[3].attachment, Vec3::new(20.0, 0.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod round52_tests {
+    use super::*;
+
+    #[test]
+    fn round52_sole_entry_placeholder_gate_and_sole_array_user_specs() {
+        // Real spec keys (`visible`) keep the wrapper verbatim…
+        let v = Value::parse(r#"{"value":{"id":1},"visible":false}"#).unwrap();
+        let kept = sole_entry_unwrapped(&v);
+        assert_eq!(kept.get("visible"), Some(&Value::Bool(false)));
+        // …while a filler-only wrapper unwraps to its entry.
+        let v = Value::parse(r#"{"value":{"id":1},"extra":2}"#).unwrap();
+        let unwrapped = sole_entry_unwrapped(&v);
+        assert_eq!(
+            unwrapped.get("id").and_then(Value::as_f64),
+            Some(1.0),
+            "{unwrapped:?}"
+        );
+        // Sole-array user spec collects its name (mirrors `raw_bound`).
+        let mut keys = HashSet::new();
+        let v = Value::parse(r#"{"user":["x"],"value":5}"#).unwrap();
+        collect_raw_bound_user_names(&v, &mut keys, 0);
+        assert!(keys.contains("x"), "{keys:?}");
+        // Name-present refusal: a conditional spec's own `name` wins
+        // over its scalar `value` member.
+        let mut keys = HashSet::new();
+        let v = Value::parse(r#"{"user":{"name":"outer","value":"inner-scalar"}}"#).unwrap();
+        collect_raw_bound_user_names(&v, &mut keys, 0);
+        assert!(keys.contains("outer"), "{keys:?}");
+        assert!(!keys.contains("inner-scalar"), "{keys:?}");
     }
 }

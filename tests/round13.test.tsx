@@ -781,3 +781,126 @@ describe('round-50 #94 round13 legs', () => {
     }
   });
 });
+
+describe('round-52 #94 focus-tracker legs', () => {
+  const makeOpener = (label: string) => {
+    const opener = document.createElement('button');
+    opener.textContent = label;
+    document.body.appendChild(opener);
+    return opener;
+  };
+
+  it('tracker-event CLEAR isolation: a disconnected stored opener is cleared at an INSIDE-dialog focusin (before its early return) so a reconnect cannot resurrect it as the fallback; a CONNECTED stored opener survives the same inside focusin (fallback intact)', async () => {
+    // Phase A — disconnected at the tracker event: cleared.
+    const openerA = makeOpener('openerA52');
+    try {
+      openerA.focus();
+      openerA.blur(); // tracker stores openerA; mount-time focus is <body>
+      expect(document.activeElement).toBe(document.body);
+      const view = render(<Dialog onClose={() => {}} />);
+      expect(document.activeElement?.textContent).toBe('first');
+      openerA.remove();
+      expect(openerA.isConnected).toBe(false);
+      // Inside-dialog focusin: the tracker clears the disconnected
+      // stored opener BEFORE its inside-scope early return.
+      const middle = view.getByText('middle') as HTMLElement;
+      middle.focus();
+      expect(document.activeElement).toBe(middle);
+      document.body.appendChild(openerA); // reconnect the SAME node
+      expect(openerA.isConnected).toBe(true);
+      await act(async () => { view.unmount(); });
+      // Mount-time previous was <body> (unusable): the fallback is the
+      // tracker — cleared at the focusin, so focus strands on <body>
+      // instead of resurrecting the reconnected opener.
+      expect(document.activeElement).toBe(document.body);
+      expect(document.activeElement).not.toBe(openerA);
+    } finally { openerA.remove(); }
+    // Phase B — connected at the tracker event: NOT cleared (isolation).
+    const openerB = makeOpener('openerB52');
+    try {
+      openerB.focus();
+      openerB.blur();
+      const view = render(<Dialog onClose={() => {}} />);
+      const middle = view.getByText('middle') as HTMLElement;
+      middle.focus();
+      expect(document.activeElement).toBe(middle);
+      await act(async () => { view.unmount(); });
+      // The inside focusin left the connected tracker entry alone:
+      // the close fallback restores to openerB.
+      expect(document.activeElement).toBe(openerB);
+    } finally { openerB.remove(); }
+  });
+
+  it('Dialog POPOVER tracker leg: focus inside an out-of-tree popover whose invoker sits in the dialog is NOT stored as the outside opener — closing restores to the real tracker opener', async () => {
+    const PopDialog: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+      const ref = useRef<HTMLDivElement>(null);
+      useModalFocus(true, ref, onClose);
+      return (
+        <div ref={ref} role="dialog">
+          <button type="button" popoverTarget="pop52x">open-pop52</button>
+          <button type="button">middle</button>
+        </div>
+      );
+    };
+    const opener = makeOpener('openerPop52');
+    const popover = document.createElement('div');
+    popover.id = 'pop52x';
+    popover.setAttribute('popover', 'auto');
+    const popButton = document.createElement('button');
+    popButton.textContent = 'popover-inside52';
+    popover.appendChild(popButton);
+    document.body.appendChild(popover);
+    try {
+      opener.focus();
+      opener.blur(); // tracker=opener, mount focus <body>
+      const view = render(<PopDialog onClose={() => {}} />);
+      expect(document.activeElement?.textContent).toBe('open-pop52');
+      // Focus inside the portaled popover (outside the dialog's flat
+      // tree): gathered via the in-dialog invoker, so the tracker must
+      // NOT adopt it as the outside opener.
+      popButton.focus();
+      expect(document.activeElement).toBe(popButton);
+      popover.remove();
+      await act(async () => { view.unmount(); });
+      // Fallback is still the real opener, not the (removed) popover
+      // button a tracker that stored it would have resurrected/cleared
+      // to <body> over.
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      popover.remove();
+      opener.remove();
+    }
+  });
+
+  it('Dialog DIRECT-LAYER tracker leg: focus inside a direct escape-layer anchor (pushed via pushEscapeLayer) is NOT stored as the outside opener — closing restores to the real tracker opener', async () => {
+    const { pushEscapeLayer, popEscapeLayer } = await import('../src/lib/escapeStack');
+    const opener = makeOpener('openerLayer52');
+    const anchor = document.createElement('div');
+    const anchorButton = document.createElement('button');
+    anchorButton.textContent = 'anchor-inside52';
+    anchor.appendChild(anchorButton);
+    document.body.appendChild(anchor);
+    let token: symbol | undefined;
+    try {
+      opener.focus();
+      opener.blur(); // tracker=opener, mount focus <body>
+      const view = render(<Dialog onClose={() => {}} />);
+      expect(document.activeElement?.textContent).toBe('first');
+      // A direct layer (dropdown/menu pushed outside any modal scope):
+      // focus inside its anchor territory is inside-layer focus, never
+      // an outside opener for the tracker.
+      token = pushEscapeLayer(anchor);
+      anchorButton.focus();
+      expect(document.activeElement).toBe(anchorButton);
+      popEscapeLayer(token);
+      token = undefined;
+      anchor.remove();
+      await act(async () => { view.unmount(); });
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      if (token) popEscapeLayer(token);
+      anchor.remove();
+      opener.remove();
+    }
+  });
+});

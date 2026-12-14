@@ -61,11 +61,12 @@
 // or corrupted release artifact, not a hostile same-user process) is fully
 // covered.
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ASSETS_BY_TARGET, assertSidecarExecutableOnHost, effectiveHostTargetTriple, hostTargetTriple, pinForTarget, sha256Bytes } from './depotdownloader-pins.mjs';
+import { ASSETS_BY_TARGET, assertSidecarExecutableOnHost, effectiveHostTargetTriple, hostTargetTriple, pinForTarget, sha256Bytes, sha256File } from './depotdownloader-pins.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const isMac = process.platform === 'darwin';
@@ -143,8 +144,45 @@ const sourceBinary = join(root, 'src-tauri', 'bin', `DepotDownloader-${target}${
 if (!existsSync(sourceBinary)) {
   throw new Error(`[depotdownloader] Bundled sidecar source is missing: ${sourceBinary} (run: npm run bundle:depotdownloader)`);
 }
-const sourceBytes = readFileSync(sourceBinary);
-const sourceDigest = sha256Bytes(sourceBytes);
+// Streaming size cap (mirrors the pins file's hashed-file cap): the
+// pinned sidecar is tens of MiB, so a source/packaged file past the
+// cap is refused BEFORE any whole-file allocation — a planted
+// multi-GiB (or sparse) file must fail closed here instead of
+// OOMing the verifier on `readFileSync`/`Buffer.alloc(size)`.
+const MAX_SIDECAR_BYTES = 512 * 1024 * 1024;
+/**
+ * Read `path` ONCE in fixed chunks, hashing as it goes and retaining
+ * the bytes only up to the cap: past the cap the read fails closed
+ * mid-stream (a file growing during the read is counted as it goes),
+ * and the returned digest/bytes are still one consistent snapshot
+ * feeding both the digest gate and the Mach-O comparison below.
+ * @param {string} path
+ * @returns {{ bytes: Buffer, sha256: string }}
+ */
+function readCappedHashedFile(path) {
+  const hash = createHash('sha256');
+  /** @type {Buffer[]} */
+  const chunks = [];
+  let total = 0;
+  const fd = openSync(path, 'r');
+  try {
+    const buf = Buffer.alloc(64 * 1024);
+    for (;;) {
+      const readCount = readSync(fd, buf, 0, buf.length, null);
+      if (readCount === 0) break;
+      total += readCount;
+      if (total > MAX_SIDECAR_BYTES) {
+        throw new Error(`[depotdownloader] File too large (${total} bytes so far, cap ${MAX_SIDECAR_BYTES}): ${path}. Refusing to read or execute it.`);
+      }
+      hash.update(buf.subarray(0, readCount));
+      chunks.push(Buffer.from(buf.subarray(0, readCount)));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return { bytes: Buffer.concat(chunks, total), sha256: hash.digest('hex') };
+}
+const { bytes: sourceBytes, sha256: sourceDigest } = readCappedHashedFile(sourceBinary);
 if (sourceDigest !== pin.exeSha256) {
   throw new Error(
     `[depotdownloader] SHA-256 mismatch for bundled DepotDownloader sidecar source (${sourceBinary}):\n` +
@@ -554,6 +592,12 @@ const packagedFd = openSync(binary, 'r');
 let packagedBytes;
 try {
   const before = fstatSync(packagedFd);
+  // Size cap BEFORE allocating the snapshot buffer (mirrors the
+  // source read above): an over-cap packaged file fails closed
+  // here instead of sizing a whole-file allocation from fstat.
+  if (before.size > MAX_SIDECAR_BYTES) {
+    throw new Error(`[depotdownloader] Packaged downloader too large (${before.size} bytes, cap ${MAX_SIDECAR_BYTES}): ${binary}. Refusing to read or execute it.`);
+  }
   const buf = Buffer.alloc(before.size);
   let readOff = 0;
   while (readOff < buf.length) {
@@ -591,7 +635,9 @@ const execBinary = join(verifyDir, isWindows ? 'DepotDownloader.exe' : 'DepotDow
 let result;
 try {
   writeFileSync(execBinary, packagedBytes, { flag: 'wx', mode: 0o755 });
-  if (sha256Bytes(readFileSync(execBinary)) !== packagedDigest) {
+  // Streamed re-hash (capped in the pins helper): the temp copy is
+  // already size-bounded by construction, but never whole-read it.
+  if (sha256File(execBinary) !== packagedDigest) {
     throw new Error('[depotdownloader] Verified temp copy of the packaged downloader does not match the hashed bytes; refusing to execute it.');
   }
   if (isMac) {

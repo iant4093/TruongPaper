@@ -3625,7 +3625,9 @@ describe('round-51 #94 export/import canonical spelling + PresetBar blank-name s
       { field: 'WORKSHOP:001', item: 'workshop:001', expected: 'workshop:1' },
       { field: ' 0042 ', item: 'workshop:42', expected: 'workshop:42' },
       { field: ' local:keep-94 ', item: 'local:keep-94', expected: 'local:keep-94' },
-      { field: 'workshop:abc', item: 'workshop:abc', expected: 'workshop:abc' },
+      // Round-52 prod: non-numeric ids mirror canonicalWallpaperIdKey —
+      // the workshop: prefix is stripped (workshop:abc → abc).
+      { field: 'workshop:abc', item: 'workshop:abc', expected: 'abc' },
     ];
     for (const [i, phase] of phases.entries()) {
       const pid = `pspell94-${i}`;
@@ -3738,5 +3740,151 @@ describe('round-51 #94 export/import canonical spelling + PresetBar blank-name s
     await waitFor(() => expect(screen.getByRole('combobox', { name: 'Preset' }).textContent).toContain('Choose a preset'));
     expect(screen.getByRole('combobox', { name: 'Preset' }).textContent).not.toContain('Real94');
     b.unmount();
+  });
+});
+
+describe('round-52 #94 legs', () => {
+  it('PresetBar hostile errorMessage: a save rejection whose message getter THROWS (and whose toString throws) degrades to the exact generic alert — no escape, name kept, save released', async () => {
+    const night = { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} };
+    useAppStore.setState({ presetsByWallpaper: { 'workshop:1': [night as never] } });
+    const hostile = new Error('placeholder52');
+    Object.defineProperty(hostile, 'message', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('message getter exploded52'); },
+    });
+    Object.defineProperty(hostile, 'toString', {
+      configurable: true, writable: true,
+      value: () => { throw new Error('toString exploded52'); },
+    });
+    const saveStub = vi.fn(async () => { throw hostile; });
+    useAppStore.setState({ savePreset: saveStub as never });
+    render(<PresetBar wallpaperId="workshop:1" />);
+    const nameInput = () => screen.getByLabelText('Preset name') as HTMLInputElement;
+    fireEvent.change(nameInput(), { target: { value: 'Hostile52' } });
+    await act(async () => { fireEvent.submit(nameInput().closest('form')!); });
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toBe('Could not save the preset.'));
+    expect(saveStub).toHaveBeenCalledTimes(1);
+    expect(nameInput().value).toBe('Hostile52'); // typed name kept for retry
+    expect((screen.getByRole('button', { name: 'Save preset' }) as HTMLButtonElement).disabled).toBe(false); // released
+    expect(screen.queryByRole('status')).toBeNull();
+  });
+
+  it('parsePlaylistExport CLAMP legs: interval 0 preserved / sub-10 floored to 10 / over-max capped at 86400; transition duration clamped to 0.3..3.0 with legacy+unknown types canonicalized; fractional/negative intervals drop the playlist', () => {
+    const mk = (over: Record<string, unknown>) => ({
+      format: 'truongpaper-playlists', version: 1, exportedAt: 0,
+      playlists: [{
+        playlistId: 'pl-clamp52', name: 'Clamp52', mode: 'mixed', intervalSeconds: 60,
+        items: [{ kind: 'photo_api_draw' }],
+        ...over,
+      }],
+      presets: [], albumSlugs: [],
+    });
+    const parseOne = (over: Record<string, unknown>) => parsePlaylistExport(JSON.stringify(mk(over))).playlists[0];
+    expect(parseOne({ intervalSeconds: 0 }).intervalSeconds).toBe(0); // never preserved
+    expect(parseOne({ intervalSeconds: 5 }).intervalSeconds).toBe(10);
+    expect(parseOne({ intervalSeconds: 9 }).intervalSeconds).toBe(10);
+    expect(parseOne({ intervalSeconds: 10 }).intervalSeconds).toBe(10);
+    expect(parseOne({ intervalSeconds: 86400 }).intervalSeconds).toBe(86400);
+    expect(parseOne({ intervalSeconds: 999999 }).intervalSeconds).toBe(86400);
+    expect(parseOne({ transition: { type: 'crossfade', durationSeconds: 0.1 } }).transition)
+      .toEqual({ type: 'crossfade', durationSeconds: 0.3 });
+    expect(parseOne({ transition: { type: 'blur_dissolve', durationSeconds: 99 } }).transition)
+      .toEqual({ type: 'blur_dissolve', durationSeconds: 3 });
+    expect(parseOne({ transition: { type: 'smooth_crossfade', durationSeconds: 1.5 } }).transition)
+      .toEqual({ type: 'crossfade', durationSeconds: 1.5 }); // legacy alias
+    expect(parseOne({ transition: { type: 'liquid_glass_morph', durationSeconds: 1 } }).transition)
+      .toEqual({ type: 'liquid_glass', durationSeconds: 1 }); // legacy alias
+    expect(parseOne({ transition: { type: 'bogus_type52', durationSeconds: 1 } }).transition)
+      .toEqual({ type: 'liquid_glass', durationSeconds: 1 }); // unknown -> default
+    expect(parseOne({}).intervalSeconds).toBe(60); // in-range untouched
+    // Invalid intervals DROP the playlist (dropped count discloses):
+    for (const bad of [1.5, -5]) {
+      const parsed = parsePlaylistExport(JSON.stringify(mk({ intervalSeconds: bad })));
+      expect(parsed.playlists, `interval ${bad}`).toEqual([]);
+      expect(parsed.droppedPlaylists, `interval ${bad}`).toBe(1);
+    }
+  });
+
+  it('canonical ALL-ZERO leg: "000" (and workshop:/upper/space spellings) canonicalize to exactly workshop:0 in both playlist items and preset wallpaperIds', () => {
+    const file = {
+      format: 'truongpaper-playlists', version: 1, exportedAt: 0,
+      playlists: [{
+        playlistId: 'pl-zero52', name: 'Zero52', mode: 'mixed', intervalSeconds: 60,
+        items: [
+          { kind: 'workshop', wallpaperId: '000' },
+          { kind: 'workshop', wallpaperId: 'workshop:000' },
+          { kind: 'workshop', wallpaperId: 'WORKSHOP: 000' },
+          { kind: 'workshop', wallpaperId: '0' },
+        ],
+      }],
+      presets: [
+        { presetId: 'pz52', wallpaperId: '000', name: 'ZeroPreset52', properties: {}, adjustments: {} },
+      ],
+      albumSlugs: [],
+    };
+    const parsed = parsePlaylistExport(JSON.stringify(file));
+    expect(parsed.playlists[0].items).toEqual([
+      { kind: 'workshop', wallpaperId: 'workshop:0' },
+      { kind: 'workshop', wallpaperId: 'workshop:0' },
+      { kind: 'workshop', wallpaperId: 'workshop:0' },
+      { kind: 'workshop', wallpaperId: 'workshop:0' },
+    ]);
+    expect(parsed.presets[0].wallpaperId).toBe('workshop:0');
+  });
+
+  it('export snapshot PER-READ-VARYING legs: presetsByWallpaper/savedAlbums getters returning DIFFERENT maps per read — the export snapshots each ONCE at click (first-read pair lands in the file; later spellings never consulted)', async () => {
+    const playlist = {
+      playlistId: 'pl-snap52', name: 'Snap52', mode: 'mixed', intervalSeconds: 60,
+      items: [{ kind: 'workshop', wallpaperId: 'workshop:1' }],
+    };
+    const presetA = { presetId: 'snap-a52', wallpaperId: 'workshop:1', name: 'SnapA52', properties: {}, adjustments: {} };
+    const presetB = { presetId: 'snap-b52', wallpaperId: 'workshop:1', name: 'SnapB52', properties: {}, adjustments: {} };
+    const albumA = { albumSlug: 'snap-album-a52', displayName: 'Snap Album A52', albumUrl: '', isEnabled: true, addedAt: 0 };
+    const albumInvalidB = { albumSlug: '   ', displayName: 'Snap Album B52 Invalid', albumUrl: '', isEnabled: true, addedAt: 0 };
+    useAppStore.setState({
+      playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true,
+      playlists: [playlist] as never,
+      presetsByWallpaper: { 'workshop:1': [presetA] } as never,
+      savedAlbums: [albumA] as never,
+    });
+    render(<PlaylistsView />);
+    // Install per-read-varying getters on the LIVE state object. Read #1
+    // returns the A pair; every later read returns the B pair (a B album
+    // is INVALID — an export consulting it would refuse).
+    const state = useAppStore.getState() as unknown as Record<string, unknown>;
+    let presetReads = 0;
+    let albumReads = 0;
+    Object.defineProperty(state, 'presetsByWallpaper', {
+      configurable: true, enumerable: true,
+      get() { presetReads += 1; return presetReads === 1 ? { 'workshop:1': [presetA] } : { 'workshop:1': [presetB] }; },
+    });
+    Object.defineProperty(state, 'savedAlbums', {
+      configurable: true, enumerable: true,
+      get() { albumReads += 1; return albumReads === 1 ? [albumA] : [albumInvalidB]; },
+    });
+    invokeMock.mockClear();
+    saveMock.mockClear();
+    useFeedback.setState({ toasts: [] });
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
+      const call = invokeMock.mock.calls.find(([cmd]) => cmd === 'playlist_export');
+      expect(call, 'export must succeed from the first-read snapshot').toBeTruthy();
+      const contents = JSON.parse((call![1] as { contents: string }).contents) as {
+        presets: Array<{ presetId: string }>; albumSlugs: string[];
+      };
+      expect(contents.presets.map((p) => p.presetId)).toEqual(['snap-a52']);
+      expect(contents.albumSlugs).toEqual(['snap-album-a52']);
+      expect(presetReads).toBe(1); // snapshotted exactly once at click
+      expect(albumReads).toBe(1);
+      expect(useFeedback.getState().toasts.some((t) => t.tone === 'error')).toBe(false);
+    } finally {
+      // Restore plain data fields for later legs (getters removed).
+      await act(async () => {
+        useAppStore.setState({
+          presetsByWallpaper: { 'workshop:1': [presetA] } as never,
+          savedAlbums: [albumA] as never,
+        });
+      });
+    }
   });
 });

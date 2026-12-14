@@ -2473,6 +2473,13 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
     if (immediate) wallpaperWrites.flush(writeKey);
   };
 
+  // Latest handleChange for the shortcut-capture handler (round-52):
+  // the capture effect below subscribes once per arm and must invoke
+  // the CURRENT render's handler (current wallpaperId/onPropertyChange),
+  // not the closure captured when capture was armed.
+  const handleChangeRef = useRef(handleChange);
+  handleChangeRef.current = handleChange;
+
   const handleAdjustmentChange = (patch: Partial<UniversalAdjustments>, immediate = false) => {
     // Build on the latest local value so rapid ticks never overwrite each other.
     // Guarded plain copy (round-50): spread a per-field-safe copy of
@@ -2498,6 +2505,13 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
   useEffect(() => {
     if (!active) setCapturingShortcutKey(null);
   }, [active]);
+  // A wallpaper switch reuses this inspector instance (no remount):
+  // an armed capture belongs to the PREVIOUS wallpaper's property, so
+  // disarm on wallpaperId change instead of assigning the next key
+  // into the new wallpaper (round-52).
+  useEffect(() => {
+    setCapturingShortcutKey(null);
+  }, [wallpaperId]);
   // A modal opening over the (still active) drawer disarms capture too:
   // the top layer owns the keyboard, and the next keydown belongs to it.
   useEffect(() => {
@@ -2546,7 +2560,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
         .filter(Boolean)
         .join('+');
       if (event.key === 'Enter' || event.key === ' ') assignKeyHeldRef.current = event.key;
-      handleChange(capturingShortcutKey, shortcut);
+      handleChangeRef.current(capturingShortcutKey, shortcut);
       setCapturingShortcutKey(null);
     };
     // Pointer focus change + window blur disarm (in addition to the
@@ -2576,7 +2590,8 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
       document.removeEventListener('focusin', disarmOnAway, true);
       window.removeEventListener('blur', onWindowBlur);
     };
-    // handleChange is recreated per render; the effect re-subscribes on capture changes.
+    // handleChange is recreated per render; the handler reaches the latest
+    // via handleChangeRef (round-52), so the effect only re-subscribes on capture changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [capturingShortcutKey, active]);
 
@@ -2899,10 +2914,22 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
               try { return prop.options; } catch { return undefined; }
             })();
             const comboOptions: Array<{ value: string | number | boolean; label: unknown }> = [];
-            for (const option of (Array.isArray(rawComboOptions) ? rawComboOptions : [])) {
+            // Index-loop over a snapshot (round-52): a revoked-proxy
+            // options array throws on Array.isArray/length/iteration —
+            // for-of would escape the per-option try and take the
+            // render down. Snapshot the array + length in guarded legs
+            // (unreadable → no options), then read each index in its
+            // own guarded leg below.
+            const comboSnapshot: unknown[] = ((): unknown[] => {
+              try { return Array.isArray(rawComboOptions) ? rawComboOptions : []; } catch { return []; }
+            })();
+            let comboLength = 0;
+            try { comboLength = comboSnapshot.length; } catch { comboLength = 0; }
+            for (let comboIndex = 0; comboIndex < comboLength; comboIndex += 1) {
               try {
+                const option: unknown = comboSnapshot[comboIndex];
                 if (!option || typeof option !== 'object') continue;
-                const value: unknown = option.value;
+                const value: unknown = (option as { value?: unknown }).value;
                 // Only backend-legal scalar property values may reach the
                 // picker/backend write: object/array (and function/symbol/
                 // bigint) values, strings past the 4096-char backend cap, and

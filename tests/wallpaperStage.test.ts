@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 
 const stage = readFileSync(new URL('../src-tauri/src/wallpaper-stage.js', import.meta.url), 'utf8');
 
-function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; computedOpacity?: string; computedOpacityThrows?: boolean; throwingStyleGetter?: boolean; throwingDisplaySetter?: boolean; throwingDisplayGetter?: boolean; throwingDisabledSetter?: boolean; throwingDisabledGetter?: boolean; rafThrowsOnce?: boolean; timerThrows?: boolean; throwingEventConstructor?: boolean; throwingHrefSetter?: boolean; parentMode?: 'absent' | 'self' | 'other' | 'throwing'; coverParentRig?: boolean; throwingCreateElement?: boolean; nullCreateElement?: boolean; throwingTextContent?: boolean; throwingRootAppend?: boolean; throwingObserverCtor?: boolean; throwingObserverObserve?: boolean; throwingCoverParentNode?: boolean; throwingCoverNextSibling?: boolean; appendOnlyCoverParent?: boolean; rootInsertBefore?: boolean; throwingDocumentElementGetter?: boolean } = {}) {
+function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; computedOpacity?: string; computedOpacityThrows?: boolean; throwingStyleGetter?: boolean; throwingDisplaySetter?: boolean; throwingDisplayGetter?: boolean; throwingDisabledSetter?: boolean; throwingDisabledGetter?: boolean; rafThrowsOnce?: boolean; timerThrows?: boolean; throwingEventConstructor?: boolean; throwingHrefSetter?: boolean; parentMode?: 'absent' | 'self' | 'other' | 'throwing'; coverParentRig?: boolean; throwingCreateElement?: boolean; nullCreateElement?: boolean; throwingTextContent?: boolean; throwingRootAppend?: boolean; throwingObserverCtor?: boolean; throwingObserverObserve?: boolean; throwingCoverParentNode?: boolean; throwingCoverNextSibling?: boolean; appendOnlyCoverParent?: boolean; rootInsertBefore?: boolean; throwingDocumentElementGetter?: boolean; missingNatives?: boolean } = {}) {
   // Stateful cover presence (round-28 #3): the conceal CSS zeroes the
   // root's opacity while the cover is appended AND ACTIVE, so a
   // faithful getComputedStyle fake must return 0 in exactly that
@@ -286,7 +286,12 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
   // that only one send happened.
   const rafQueue: Array<(time: number) => void> = [];
   const timers: Array<{ cb: () => void; delay: number | undefined }> = [];
-  runInNewContext(stage, {
+  // Round-52 #93: the sandbox object is retained + returned so legs can
+  // MUTATE globals post-eval (replace getComputedStyle/Event/timers on
+  // the live context global) and prove which lookups the stage script
+  // captured at load vs reads live per call. `missingNatives` omits
+  // setTimeout/requestAnimationFrame from the sandbox entirely.
+  const sandbox: Record<string, unknown> = {
     window: win,
     document,
     MutationObserver: FakeMutationObserver,
@@ -297,20 +302,23 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
         if (eventFaults.throwOnConstruct) throw new Error('Event constructor unavailable');
       }
     },
-    requestAnimationFrame: (cb: (time: number) => void) => {
+  };
+  if (!opts.missingNatives) {
+    sandbox.requestAnimationFrame = (cb: (time: number) => void) => {
       if (clockFaults.rafThrowsRemaining > 0) { clockFaults.rafThrowsRemaining -= 1; throw new Error('requestAnimationFrame unavailable'); }
       rafQueue.push(cb); return rafQueue.length;
-    },
-    setTimeout: (cb: () => void, delay?: number) => {
+    };
+    sandbox.setTimeout = (cb: () => void, delay?: number) => {
       if (clockFaults.timerThrows) throw new Error('setTimeout unavailable');
       timers.push({ cb, delay }); return timers.length;
-    },
-  });
+    };
+  }
+  runInNewContext(stage, sandbox);
   const reveal = win.__truongpaper_reveal as () => void;
   const signalReady = win.__truongpaper_signal_ready as (() => void) | undefined;
   const stepRaf = () => { const cb = rafQueue.shift(); if (cb) cb(0); };
   const fireTimers = () => { for (const timer of timers.splice(0)) timer.cb(); };
-  return { cover, root, win, document, matchMedia, getComputedStyle, dispatched, reveal, observers, rafQueue, timers, signalReady, stepRaf, fireTimers, createdTags, disabledDuringReads, displayDuringReads, disabledSets, clockFaults, eventFaults, hrefFaults, documentElementFault, readyHrefSets: () => hrefSets, coverParent, coverParentInsertBefore, coverNextSibling, coverParentAppendOnly, rootInsertBefore };
+  return { cover, root, win, document, matchMedia, getComputedStyle, dispatched, reveal, observers, rafQueue, timers, signalReady, stepRaf, fireTimers, createdTags, disabledDuringReads, displayDuringReads, disabledSets, clockFaults, eventFaults, hrefFaults, documentElementFault, readyHrefSets: () => hrefSets, coverParent, coverParentInsertBefore, coverNextSibling, coverParentAppendOnly, rootInsertBefore, sandbox };
 }
 
 it('round-26: normal load conceals IMMEDIATELY (cover appended before any reveal) as a <style> carrying the opacity CSS', () => {
@@ -1675,3 +1683,74 @@ it('round-49 #93: methodless-parent re-append fallback (R48 typeof guards presen
   expect(p.rootInsertBefore).toHaveBeenCalledTimes(1); // success appends nothing
 });
 
+
+// Round-52 #93: sandbox-global mutation legs — the stage script
+// CAPTURES setTimeout/requestAnimationFrame at load (round-50) but
+// reads getComputedStyle/Event live per call. Replacing globals on
+// the retained sandbox object post-eval must therefore redirect the
+// live reads and NEVER the captured handshake natives.
+it('round-52 #93: post-eval replaced setTimeout/requestAnimationFrame never redirect the captured handshake natives', () => {
+  const p = page();
+  let poisonTimerCalls = 0;
+  let poisonRafCalls = 0;
+  p.sandbox.setTimeout = () => { poisonTimerCalls += 1; throw new Error('poison setTimeout52'); };
+  p.sandbox.requestAnimationFrame = () => { poisonRafCalls += 1; throw new Error('poison rAF52'); };
+  p.signalReady?.();
+  // Both legs armed through the CAPTURED originals.
+  expect(poisonTimerCalls).toBe(0);
+  expect(poisonRafCalls).toBe(0);
+  expect(p.timers).toHaveLength(1);
+  expect(p.timers[0].delay).toBe(200);
+  expect(p.rafQueue).toHaveLength(1);
+  p.fireTimers();
+  expect(p.readyHrefSets()).toBe(1); // handshake sent via captured native timer
+  p.stepRaf();
+  p.stepRaf();
+  expect(p.readyHrefSets()).toBe(1); // still exactly once
+  expect(poisonTimerCalls).toBe(0);
+  expect(poisonRafCalls).toBe(0);
+});
+
+it('round-52 #93: post-eval replaced getComputedStyle/Event ARE read live at reveal (fade target + dispatch come from the replacements)', () => {
+  const p = page();
+  const gcsCalls: unknown[] = [];
+  p.sandbox.getComputedStyle = (el: unknown) => { gcsCalls.push(el); return { opacity: '0.77' }; };
+  const eventTypes: string[] = [];
+  p.sandbox.Event = class {
+    constructor(readonly type: string) { eventTypes.push(type); }
+  };
+  const gcsMockCallsBefore = p.getComputedStyle.mock.calls.length;
+  p.reveal();
+  expect(gcsCalls.length).toBeGreaterThanOrEqual(1); // replacement consulted
+  expect(p.getComputedStyle.mock.calls.length).toBe(gcsMockCallsBefore); // original not consulted by reveal
+  expect(p.root.animate).toHaveBeenCalledWith(
+    [{ opacity: 0 }, { opacity: '0.77' }],
+    { id: 'truongpaper-reveal', duration: 180, easing: 'ease-out' },
+  );
+  expect(eventTypes).toEqual(['truongpaper:revealed']); // replacement ctor built the dispatch
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-52 #93: missing natives AT LOAD — signalReady throws the first leg error and stays unarmed even after globals are installed post-eval; conceal/reveal unaffected', () => {
+  const p = page({ missingNatives: true });
+  // Conceal still ran at eval (no timer/native needed for it).
+  expect(p.root.append).toHaveBeenCalledTimes(1);
+  expect(p.cover.textContent).toBe(':root { opacity: 0 !important; }');
+  expect(() => p.signalReady?.()).toThrow('setTimeout unavailable');
+  expect(p.readyHrefSets()).toBe(0);
+  // Installing globals afterwards does NOT resurrect the captured
+  // natives (undefined at load): still throws, installed fns unused.
+  let installedTimerCalls = 0;
+  let installedRafCalls = 0;
+  p.sandbox.setTimeout = () => { installedTimerCalls += 1; return 1; };
+  p.sandbox.requestAnimationFrame = () => { installedRafCalls += 1; return 1; };
+  expect(() => p.signalReady?.()).toThrow('setTimeout unavailable');
+  expect(installedTimerCalls).toBe(0);
+  expect(installedRafCalls).toBe(0);
+  expect(p.readyHrefSets()).toBe(0);
+  // Reveal path needs no natives: full reveal + latch still work.
+  p.reveal();
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  p.reveal();
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});

@@ -1498,3 +1498,73 @@ describe('round-51 #95 LocalImport touch drag-off retargeted click + same-tick s
     expect(invokeMock).toHaveBeenCalledWith('library_import_local', { path: '/Users/me/clip.mp4' });
   });
 });
+
+describe('round-52 #95 LocalImport CLOSED-trigger drag-off (touch/pen arm + throwing-setTimeout arm-gate)', () => {
+  const dispatchPointer52 = (type: string, target: Element, init: { pointerId: number; clientX: number; clientY: number; pointerType: string }) => {
+    const ev = new MouseEvent(type, {
+      bubbles: true, cancelable: true, composed: true,
+      button: 0, clientX: init.clientX, clientY: init.clientY,
+    }) as MouseEvent & { pointerId: number; pointerType: string };
+    Object.defineProperties(ev, {
+      pointerId: { value: init.pointerId },
+      pointerType: { value: init.pointerType },
+    });
+    target.dispatchEvent(ev);
+    return ev;
+  };
+  const dispatchClick52 = (target: Element) => {
+    target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, button: 0 }));
+  };
+
+  it('touch + pen closed-trigger drag-off: press on the CLOSED trigger released outside arms suppression — the retargeted click does NOT open the menu; after the 0ms failsafe a genuine click opens it', async () => {
+    for (const pointerType of ['touch', 'pen'] as const) {
+      render(<LocalImport />);
+      const trigger = screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
+      expect(trigger.getAttribute('aria-expanded')).toBe('false');
+      // Press on the closed trigger, release far outside its rect
+      // (jsdom rect is all-zero; (500,50) is outside any spelling).
+      dispatchPointer52('pointerdown', trigger, { pointerId: 52, clientX: 10, clientY: 10, pointerType });
+      dispatchPointer52('pointerup', document.body, { pointerId: 52, clientX: 500, clientY: 50, pointerType });
+      // The capture-retargeted click, same task: consumed, no reopen.
+      dispatchClick52(trigger);
+      await act(async () => {});
+      expect(trigger.getAttribute('aria-expanded'), pointerType).toBe('false');
+      expect(screen.queryByRole('menu'), pointerType).toBeNull();
+      // Failsafe timer (0ms) clears the arm: a genuine later click opens.
+      await act(async () => { await new Promise<void>((r) => { setTimeout(r, 5); }); });
+      await act(async () => { fireEvent.click(trigger); });
+      expect(trigger.getAttribute('aria-expanded'), pointerType).toBe('true');
+      expect(screen.queryByRole('menu'), pointerType).toBeTruthy();
+      cleanup();
+    }
+  });
+
+  it('mouse closed-trigger drag-off control: no press is recorded for mouse — the click after an outside release OPENS the menu (suppression is touch/pen-only)', async () => {
+    render(<LocalImport />);
+    const trigger = screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
+    dispatchPointer52('pointerdown', trigger, { pointerId: 53, clientX: 10, clientY: 10, pointerType: 'mouse' });
+    dispatchPointer52('pointerup', document.body, { pointerId: 53, clientX: 500, clientY: 50, pointerType: 'mouse' });
+    dispatchClick52(trigger);
+    await act(async () => {});
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.queryByRole('menu')).toBeTruthy();
+  });
+
+  it('throwing-setTimeout ARM-GATE: with window.setTimeout throwing during the drag-off release, suppression stays DISARMED — the retargeted click opens the menu (no forever-swallowed genuine click)', async () => {
+    render(<LocalImport />);
+    const trigger = screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
+    dispatchPointer52('pointerdown', trigger, { pointerId: 54, clientX: 10, clientY: 10, pointerType: 'touch' });
+    const timerSpy = vi.spyOn(window, 'setTimeout').mockImplementation(() => { throw new Error('setTimeout exploded52'); });
+    try {
+      dispatchPointer52('pointerup', document.body, { pointerId: 54, clientX: 500, clientY: 50, pointerType: 'touch' });
+    } finally {
+      timerSpy.mockRestore();
+    }
+    // Arm was gated on a successful failsafe install: disarmed, so the
+    // retargeted click is treated as genuine and opens the menu.
+    dispatchClick52(trigger);
+    await act(async () => {});
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.queryByRole('menu')).toBeTruthy();
+  });
+});

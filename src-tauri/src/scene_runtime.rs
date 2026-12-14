@@ -1630,6 +1630,57 @@ impl SceneRuntime {
             used.insert(k.clone());
             keys.entry(l.object_index).or_insert(k);
         }
+        // Precompute group keys in graph-pull (scene-object-index)
+        // order: the graph resolves a bare-name pull to the FIRST
+        // scene object carrying that name, so the bare name must go
+        // to the scene-order-first group object — not whichever
+        // group a layer-child walk happens to discover first (a
+        // later-indexed group discovered early used to take the bare
+        // name, and the graph-pull for it landed on the earlier
+        // same-named group). Layer keys seeded above still win over
+        // every group key (graph layer resolution runs first).
+        let mut group_ancestors: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+        for l in &self.graph.layers {
+            let mut seen_in_chain: std::collections::HashSet<usize> =
+                std::collections::HashSet::new();
+            let mut parent = l.parent_object;
+            let mut hops = 0;
+            while let Some(p) = parent {
+                hops += 1;
+                if hops > 256 || !seen_in_chain.insert(p) {
+                    break;
+                }
+                group_ancestors.insert(p);
+                parent = self.graph.object_parent(p);
+            }
+        }
+        let mut group_keys: HashMap<usize, String> = HashMap::new();
+        {
+            let mut group_used = used.clone();
+            let mut ordered: Vec<usize> = group_ancestors.iter().copied().collect();
+            ordered.sort_unstable();
+            for p in ordered {
+                let Some((name, _t)) = self.graph.object_node(p) else {
+                    continue;
+                };
+                let mut key = if name.is_empty() {
+                    format!("#{p}")
+                } else {
+                    name.to_string()
+                };
+                if !group_used.insert(key.clone()) {
+                    // Recheck `group_used` for the fallback too: a
+                    // literal layer keyed `#p` must not alias this
+                    // unnamed/duplicate group.
+                    key = format!("#{p}");
+                    while !group_used.insert(key.clone()) {
+                        key.push('#');
+                    }
+                }
+                group_keys.insert(p, key);
+            }
+        }
         let mut groups = Vec::new();
         let mut group_objects: Vec<(usize, String)> = Vec::new();
         let mut group_synced: HashMap<String, LayerState> = HashMap::new();
@@ -1656,20 +1707,14 @@ impl SceneRuntime {
                     let Some((name, t)) = self.graph.object_node(p) else {
                         break;
                     };
-                    let mut key = if name.is_empty() {
-                        format!("#{p}")
-                    } else {
-                        name.to_string()
-                    };
-                    if !used.insert(key.clone()) {
-                        // Recheck `used` for the fallback too: a literal
-                        // layer keyed `#p` must not alias this unnamed
-                        // group — keep appending until the key is fresh.
-                        key = format!("#{p}");
-                        while !used.insert(key.clone()) {
-                            key.push('#');
-                        }
-                    }
+                    let _ = name;
+                    // Key precomputed in scene-object order above;
+                    // `#p` fallback only for a group the precompute
+                    // could not resolve (unreachable in practice).
+                    let key = group_keys
+                        .get(&p)
+                        .cloned()
+                        .unwrap_or_else(|| format!("#{p}"));
                     let group_state = LayerState {
                         name: key.clone(),
                         origin: t.origin.to_array(),

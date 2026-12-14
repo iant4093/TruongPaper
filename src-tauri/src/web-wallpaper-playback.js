@@ -126,7 +126,18 @@
   // `activeMedia` until its pause event lands — only `paused === false`
   // (and not ended) is a was-playing removal.
   function isActivelyPlaying(element) {
-    try { return element.ended !== true && element.paused === false; } catch { return false; }
+    // Per-read split guards (round-52): one throwing getter must not
+    // poison the other read — a throwing `ended` previously read as
+    // "not playing" even with `paused === false` (and vice versa),
+    // losing the was-playing park. Each unknown reads as not-ended /
+    // not-paused (mirroring `pauseMedia`), so the other read decides;
+    // readable non-`false` values keep the original strict meaning.
+    if (!element) return false;
+    let ended = false;
+    try { ended = element.ended; } catch {}
+    let paused = false;
+    try { paused = element.paused; } catch {}
+    return ended !== true && paused === false;
   }
   // Elements observed connected at some point (WeakSet: membership only,
   // never iterated; entries die with their elements). This is the line
@@ -336,7 +347,16 @@
     // strong `activeMedia` set — every later sweep would keep reaching
     // a dead element. Drop it here too when it has no playing state
     // (mirrors the `ended`/`pause`-event leg in the listener below).
-    try { if (element.paused || element.ended) activeMedia.delete(element); } catch {}
+    // Per-read split guards (round-52, twin of `isActivelyPlaying`):
+    // a throwing `paused` getter previously skipped the `ended` read
+    // (and vice versa), leaving a dead element in `activeMedia` for
+    // every later sweep. Each unknown reads as false, so the other
+    // read still drops it.
+    let pausedNow = false;
+    try { pausedNow = !!element.paused; } catch {}
+    let endedNow = false;
+    try { endedNow = !!element.ended; } catch {}
+    if (pausedNow || endedNow) activeMedia.delete(element);
   }
   // Synchronous resource-reset legs: clear now, and open the reset
   // episode an async `emptied`/observer signal for the old resource
@@ -1615,10 +1635,19 @@
     if (typeof media.removeAttributeNodeNS === 'function') {
       const nativeRemoveAttributeNodeNS = media.removeAttributeNodeNS;
       media.removeAttributeNodeNS = function (namespace, name) {
+        // Presence probe + clear only after the native removal
+        // succeeds (round-52, mirroring the round-50 `removeAttributeNode`
+        // twin above): `removeAttributeNodeNS` THROWS when no such node
+        // is associated, and the old pre-native clear discarded the
+        // deferred play for a removal that changed nothing (then threw
+        // anyway). Probe first, call native, only then reset — a throw
+        // propagates before the clear is reached.
         const attr = String(name ?? '').toLowerCase().split(':').pop();
-        if ((attr === 'src' || attr === 'srcobject')
-            && attributeNodeRemovalChanges(this, namespace, name)) resetDeferredPlay(this);
-        return nativeRemoveAttributeNodeNS.apply(this, arguments);
+        const willRemove = (attr === 'src' || attr === 'srcobject')
+          && attributeNodeRemovalChanges(this, namespace, name);
+        const removed = nativeRemoveAttributeNodeNS.apply(this, arguments);
+        if (willRemove) resetDeferredPlay(this);
+        return removed;
       };
     }
   } catch {}
@@ -1768,9 +1797,16 @@
       if (typeof sourceProto.removeAttributeNodeNS === 'function') {
         const nativeSourceRemoveAttributeNodeNS = sourceProto.removeAttributeNodeNS;
         sourceProto.removeAttributeNodeNS = function (namespace, name) {
-          if (sourceNsResets(name)
-              && attributeNodeRemovalChanges(this, namespace, name)) clearParentMedia(this);
-          return nativeSourceRemoveAttributeNodeNS.apply(this, arguments);
+          // Presence probe + parent clear only after the native removal
+          // succeeds (round-52, media twin above): like its media twin,
+          // this throws natively with no associated node, and the old
+          // pre-native clear discarded the parent's deferred play for a
+          // removal that changed nothing.
+          const willRemove = sourceNsResets(name)
+            && attributeNodeRemovalChanges(this, namespace, name);
+          const removed = nativeSourceRemoveAttributeNodeNS.apply(this, arguments);
+          if (willRemove) clearParentMedia(this);
+          return removed;
         };
       }
     }
@@ -1846,27 +1882,56 @@
   if (window.AudioNode) {
     const { connect, disconnect } = AudioNode.prototype;
     AudioNode.prototype.connect = function (destination, ...ports) {
-      const context = this.context;
-      trackContext(context);
-      if (this.mediaElement instanceof HTMLMediaElement && !routedMedia.has(this.mediaElement)) {
-        routedMedia.add(this.mediaElement);
-        syncMedia(this.mediaElement);
+      // Guarded pre-reads (round-52): `context`/`mediaElement` getters,
+      // the offline-capability probe, and the destination comparison all
+      // run page code that can throw — previously any throw escaped
+      // `connect` to the page before the native connect was ever
+      // attempted, leaving the page's graph unbuilt. Each read is now
+      // isolated: an unknown context/capability/destination falls
+      // through to the native connect below, which is always attempted.
+      let context;
+      try { context = this.context; } catch {}
+      try { trackContext(context); } catch {}
+      let mediaElement;
+      try { mediaElement = this.mediaElement; } catch {}
+      if (mediaElement instanceof HTMLMediaElement && !routedMedia.has(mediaElement)) {
+        routedMedia.add(mediaElement);
+        syncMedia(mediaElement);
       }
       // Offline rendering is part of the wallpaper's own sound processing.
       // The routed mark above still applies: this element's output now goes
       // through the page's graph (offline or live), so its own volume must
       // stop being scaled by the master level here (the graph path owns it).
-      if (typeof context.resume !== 'function' || 'startRendering' in context) {
+      // Unknown capability (throwing probe, or no context at all) bypasses
+      // the master path to the native connect.
+      let bypassMaster = false;
+      try {
+        bypassMaster = !context || typeof context.resume !== 'function' || 'startRendering' in context;
+      } catch { bypassMaster = true; }
+      if (bypassMaster) {
         return connect.apply(this, arguments);
       }
-      if (destination && destination === context.destination) {
-        let master = masterNodes.get(context);
+      let isContextDestination = false;
+      try { isContextDestination = destination === context.destination; } catch {}
+      if (destination && isContextDestination) {
+        let master;
+        try { master = masterNodes.get(context); } catch {}
         if (!master) {
-          master = context.createGain();
-          master.gain.value = paused ? 0 : masterVolume;
-          connect.call(master, destination);
-          masterNodes.set(context, master);
-          masterContexts.add(masterContextRef(context));
+          // Guarded master build (round-52): a throwing `createGain`,
+          // `gain` access, or master->destination connect previously
+          // escaped `connect` with the native node->destination connect
+          // never attempted. On any build failure, fall through to the
+          // native direct connect (always attempted; its own throw, if
+          // any, is the native failure the page should see).
+          try {
+            master = context.createGain();
+            master.gain.value = paused ? 0 : masterVolume;
+            connect.call(master, destination);
+          } catch {
+            return connect.apply(this, arguments);
+          }
+          try { masterNodes.set(context, master); } catch {}
+          try { masterContexts.add(masterContextRef(context)); } catch {}
           // Guarded registration (round-44): a context without a
           // callable `addEventListener` (or one that throws on
           // registration) must not escape `connect` to the page — the
@@ -1900,7 +1965,10 @@
           let running;
           try { running = context.state === 'running'; } catch { running = true; }
           if (running) {
-            addSuspendedContext(context);
+            // Guarded (round-52): recording the suspended context must
+            // not escape `connect` after the master work above, before
+            // the node->master connection below has run.
+            try { addSuspendedContext(context); } catch {}
             try { callHostSuspend(context).catch(() => {}); } catch {}
           }
         }
@@ -1910,7 +1978,16 @@
       return connect.apply(this, arguments);
     };
     AudioNode.prototype.disconnect = function (destination, ...ports) {
-      const master = destination === this.context.destination && masterNodes.get(this.context);
+      // Guarded destination resolution (round-52, twin of the connect
+      // pre-reads): a throwing `context`/`destination` getter previously
+      // escaped `disconnect` before the native disconnect was attempted.
+      // Unknown resolution falls through to the native disconnect with
+      // the caller's original arguments, which is always attempted.
+      let master;
+      try {
+        const context = this.context;
+        if (context && destination === context.destination) master = masterNodes.get(context);
+      } catch {}
       return master ? disconnect.call(this, master, ...ports) : disconnect.apply(this, arguments);
     };
   }
@@ -2762,6 +2839,14 @@
       try {
         let svgTime = 0;
         try { svgTime = typeof svg.getCurrentTime === 'function' ? svg.getCurrentTime() : 0; } catch {}
+        // Finite check before recording (round-52, mirroring the
+        // already-recorded branch above and the resume/unpause wraps):
+        // a NaN/Infinity/non-number current time recorded verbatim
+        // made the thaw seek to a bogus time (and keep the record).
+        // Non-finite reads fall back to 0 — the same fallback as a
+        // throwing/missing `getCurrentTime` — so the resume still
+        // records, seeks, and unpauses instead of sticking paused.
+        if (typeof svgTime !== 'number' || !Number.isFinite(svgTime)) svgTime = 0;
         callHostPauseAnimations(svg);
         hostPausedSmil.set(svg, svgTime);
       } catch {}
@@ -3108,8 +3193,26 @@
   // The media element a `play` event belongs to: inside a shadow tree `event.target`
   // is retargeted to the host, so resolve through the composed path when available.
   function mediaFromEvent(event) {
-    const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
-    return path.find((el) => el instanceof HTMLMediaElement) || null;
+    // Guarded path resolution (round-52): a page-overridden
+    // `composedPath` can throw, return a non-array (no `find`), or
+    // yield entries whose `instanceof` check throws — previously any
+    // of those escaped the `play` listener and dropped tracking for
+    // the event entirely. Fall back to `event.target` (itself a media
+    // element outside shadow trees, where retargeting already
+    // resolved the path); an unresolvable event simply has no media.
+    try {
+      const path = typeof event?.composedPath === 'function' ? event.composedPath() : null;
+      if (Array.isArray(path)) {
+        const found = path.find((el) => {
+          try { return el instanceof HTMLMediaElement; } catch { return false; }
+        });
+        if (found) return found;
+      }
+    } catch {}
+    try {
+      const target = event?.target;
+      return target instanceof HTMLMediaElement ? target : null;
+    } catch { return null; }
   }
   function onPlay(event) {
     const element = mediaFromEvent(event);

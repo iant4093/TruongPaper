@@ -126,6 +126,80 @@ pub(crate) fn failure_value_member_unwrap(mut v: &Value) -> &Value {
     v
 }
 
+/// Placeholder-gated failure unwrap (mirroring the schema's
+/// `failure_unwrap_tolerant_entry`): a multi-key wrapper object is
+/// unwrapped to its `value` member ONLY when it carries none of the
+/// target spec's real data keys — an object with real spec keys parses
+/// as data for that spec (however default-valued its siblings), not as
+/// the placeholder a bare wrapper around the authored entry would
+/// yield, so it is kept verbatim. Repeats through further wrapper
+/// layers, stopping at the first layer that carries a data key.
+pub(crate) fn failure_unwrap_gated<'a>(mut v: &'a Value, data_keys: &[&str]) -> &'a Value {
+    loop {
+        match v {
+            Value::Object(entries) => {
+                if entries.iter().any(|(k, _)| data_keys.contains(&k.as_str())) {
+                    break;
+                }
+                match entries.iter().rev().find(|(k, _)| k == "value") {
+                    Some((_, inner)) => v = unwrap_value(inner),
+                    None => break,
+                }
+            }
+            _ => break,
+        }
+    }
+    v
+}
+
+/// Real spec keys of the asset entry shapes [`entry_unwrapped`] feeds
+/// (effect FBO/pass/bind and material pass): a multi-key entry carrying
+/// any of these is data for its parser, not a wrapper around one.
+const ASSET_ENTRY_DATA_KEYS: &[&str] = &[
+    "name",
+    "index",
+    "scale",
+    "format",
+    "width",
+    "height",
+    "fit",
+    "unique",
+    "clear",
+    "uvs",
+    "conditions",
+    "condition",
+    "material",
+    "command",
+    "target",
+    "source",
+    "bind",
+    "shader",
+    "blending",
+    "depthtest",
+    "depthwrite",
+    "cullmode",
+    "textures",
+    "combos",
+    "constantshadervalues",
+];
+
+/// Real spec keys of the asset root shapes [`unwrap_asset_root`] feeds
+/// (model/effect/material documents).
+const ASSET_ROOT_DATA_KEYS: &[&str] = &[
+    "material",
+    "puppet",
+    "width",
+    "height",
+    "autosize",
+    "fullscreen",
+    "solidlayer",
+    "passthrough",
+    "nopadding",
+    "name",
+    "fbos",
+    "passes",
+];
+
 /// [`unwrap_value`] with the failure-path multi-key unwrap applied
 /// when the result is still an object: the scalar-position variant
 /// (mirroring `authored_convertible`'s conversion-failure branch).
@@ -251,7 +325,10 @@ fn get_number(v: &Value, key: &str) -> Option<f64> {
 fn entry_unwrapped(v: &Value) -> &Value {
     let u = unwrap_value(v);
     if matches!(u, Value::Object(_)) {
-        failure_value_member_unwrap(u)
+        // Placeholder-gated: an entry carrying real spec keys (a
+        // declared FBO `name`, a bind `index`, a pass `shader`, …) is
+        // data for its parser and kept, even with a `value` member.
+        failure_unwrap_gated(u, ASSET_ENTRY_DATA_KEYS)
     } else {
         u
     }
@@ -293,7 +370,10 @@ fn flatten_sole_array_items<'a>(mut items: Vec<&'a Value>) -> Vec<&'a Value> {
                 match u {
                     Value::Array(inner) if inner.len() == 1 => cur = &inner[0],
                     Value::Object(_) => {
-                        let failed = failure_value_member_unwrap(u);
+                        // Placeholder-gated like `entry_unwrapped`: a
+                        // sole-array entry carrying real spec keys is
+                        // the authored entry, not a wrapper around one.
+                        let failed = failure_unwrap_gated(u, ASSET_ENTRY_DATA_KEYS);
                         if std::ptr::eq(failed, u) {
                             break cur;
                         }
@@ -319,11 +399,13 @@ fn get_array<'a>(v: &'a Value, key: &str) -> Vec<&'a Value> {
         // (through the same failure-unwrap when the sole object is a
         // multi-key wrapper around the spec).
         Some(obj @ Value::Object(entries)) if !entries.is_empty() => {
-            match failure_value_member_unwrap(obj) {
+            // Placeholder-gated single-entry form: a sole spec object
+            // carrying real spec keys stands as the one element;
+            // only a bare wrapper unwraps to its `value` spec.
+            let gated = failure_unwrap_gated(obj, ASSET_ENTRY_DATA_KEYS);
+            match gated {
                 Value::Array(items) => flatten_sole_array_items(items.iter().collect()),
-                Value::Object(_) => {
-                    flatten_sole_array_items(vec![failure_value_member_unwrap(obj)])
-                }
+                Value::Object(_) => flatten_sole_array_items(vec![gated]),
                 _ => Vec::new(),
             }
         }
@@ -382,8 +464,11 @@ fn unwrap_asset_root<'a>(mut v: &'a Value) -> &'a Value {
         // when the `value` member actually is one. A scalar `value`
         // member leaves the object itself for `expect_object` and the
         // missing-field errors downstream, as before.
+        // Placeholder-gated: a root object carrying real document keys
+        // (`passes`, `material`, `fbos`, …) is the authored document,
+        // not a wrapper — its `value` member does not win.
         if matches!(v, Value::Object(_)) {
-            let failed = failure_value_member_unwrap(v);
+            let failed = failure_unwrap_gated(v, ASSET_ROOT_DATA_KEYS);
             if !std::ptr::eq(failed, v) && (failed.is_object() || matches!(failed, Value::Array(_)))
             {
                 v = failed;
@@ -554,6 +639,90 @@ fn parse_combos(v: &Value) -> HashMap<String, i32> {
     }
     // Sole-array whole-field (`"combos": [{"MASK": 1}]`): the wrapped
     // map is the combos map, behind the object-only candidates above.
+    // Sole-array × failure crossings iterate TOGETHER with the plain
+    // candidates (empty-gated by the loop below): a sole-array element
+    // that is itself a multi-key failure wrapper
+    // (`[{"value": {"MASK": 1}, "extra": …}]`), or a failure wrapper
+    // whose `value` is a sole-element array (`{"value": [{…}],
+    // "extra": …}`), reached neither candidate above — the sole-array
+    // candidate parsed the wrapper entries (spurious/empty) and the
+    // failure candidate was a non-object array. Cross candidates are
+    // pushed BEFORE the plain sole-array candidate so a wrapper's
+    // filler entries cannot win over the real inner map.
+    fn sole_step(mut cur: &Value) -> &Value {
+        loop {
+            match cur {
+                Value::Array(items) if items.len() == 1 => {
+                    let inner = unwrap_value(&items[0]);
+                    if matches!(inner, Value::Array(_) | Value::Object(_)) {
+                        cur = inner;
+                        continue;
+                    }
+                    return cur;
+                }
+                _ => return cur,
+            }
+        }
+    }
+    let mut cross_bases: Vec<&Value> = Vec::new();
+    if let Some(sole) = sole_array_whole_field(v, "combos") {
+        cross_bases.push(sole);
+    }
+    if let Some(u) = get_unwrapped(v, "combos") {
+        cross_bases.push(failure_value_member_unwrap(u));
+    }
+    let mut cross_candidates: Vec<&Vec<(String, Value)>> = Vec::new();
+    for base in cross_bases {
+        // Walk the sole×failure chain for this base, then offer the
+        // DEEPEST candidates first: the plain base entries (the
+        // wrapper itself) parse their filler keys (`extra: 9`) to a
+        // spurious non-empty map that would shadow the real inner
+        // map deeper in the chain.
+        let mut chain: Vec<&Value> = Vec::new();
+        let mut cur = sole_step(base);
+        loop {
+            match cur {
+                Value::Object(entries) => {
+                    chain.push(cur);
+                    let _ = entries;
+                    let failed = failure_value_member_unwrap(cur);
+                    if std::ptr::eq(failed, cur) {
+                        break;
+                    }
+                    cur = sole_step(failed);
+                }
+                _ => break,
+            }
+        }
+        // Deepest failure/sole landing first, the plain base last.
+        for cand in chain
+            .iter()
+            .rev()
+            .take(chain.len().saturating_sub(1))
+            .chain(chain.iter().take(1))
+        {
+            if let Value::Object(entries) = cand {
+                if !candidates.iter().any(|c| std::ptr::eq(*c, entries))
+                    && !cross_candidates.iter().any(|c| std::ptr::eq(*c, entries))
+                {
+                    cross_candidates.push(entries);
+                }
+            }
+        }
+        // The plain base object (sole candidate below re-adds it when
+        // it is the sole-array result; add it here for the
+        // failure-array base whose sole landing is not re-added).
+        if let Some(first) = chain.first() {
+            if let Value::Object(entries) = first {
+                if !candidates.iter().any(|c| std::ptr::eq(*c, entries))
+                    && !cross_candidates.iter().any(|c| std::ptr::eq(*c, entries))
+                {
+                    cross_candidates.push(entries);
+                }
+            }
+        }
+    }
+    candidates.extend(cross_candidates);
     if let Some(Value::Object(entries)) = sole_array_whole_field(v, "combos") {
         if !candidates.iter().any(|c| std::ptr::eq(*c, entries)) {
             candidates.push(entries);
@@ -992,6 +1161,18 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
         }
         if !candidates.iter().any(|c| std::ptr::eq(*c, unwrapped)) {
             candidates.push(unwrapped);
+        }
+        // Whole-field failure candidate, empty-gated by the candidate
+        // loop below (first non-empty parse wins): a multi-key wrapper
+        // (`{"value": {…conditions…}, "extra": …}`) is preserved by
+        // `unwrap_value`, so the raw/unwrapped candidates parse its
+        // filler entries to nothing while the failure-unwrapped
+        // `value` member holds the authored conditions map/list.
+        let failed = failure_value_member_unwrap(unwrapped);
+        if matches!(failed, Value::Array(_) | Value::Object(_))
+            && !candidates.iter().any(|c| std::ptr::eq(*c, failed))
+        {
+            candidates.push(failed);
         }
         // A sole-`value` wrapper whose raw map parses to ONLY a spurious
         // `value`-named condition (`{"value": {"x": 1}}` — the wrapper
@@ -1988,5 +2169,64 @@ mod tests {
         assert_eq!(m.passes[0].shader, "s");
         // A genuine multi-entry root array still errors.
         assert!(ModelJsonFile::from_json_str(r#"[{"material":"a"},{"material":"b"}]"#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod round52_tests {
+    use super::*;
+
+    #[test]
+    fn round52_placeholder_gates_keep_real_spec_keys() {
+        // Entry with a real `name` key is data, not a wrapper: its
+        // `value` member does not win.
+        let f = EffectFboSpec::from_json(entry_unwrapped(
+            &Value::parse(r#"{"name":"RT","value":{"name":"INNER"}}"#).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(f.name, "RT");
+        // Bare multi-key wrapper (filler only) unwraps to its spec.
+        let f = EffectFboSpec::from_json(entry_unwrapped(
+            &Value::parse(r#"{"value":{"name":"INNER","scale":2},"extra":1}"#).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(f.name, "INNER");
+        assert_eq!(f.scale, 2);
+        // Root with real document keys is kept verbatim.
+        let m = ModelJsonFile::from_json_str(
+            r#"{"value":{"material":"inner"},"material":"outer","width":8}"#,
+        )
+        .unwrap();
+        assert_eq!(m.material, "outer");
+        assert_eq!(m.width, Some(8));
+    }
+
+    #[test]
+    fn round52_combos_sole_array_x_failure_and_conditions_failure_candidate() {
+        // Sole-array × failure: the element is a multi-key wrapper
+        // around the combos map.
+        let p = MaterialPassSpec::from_json(
+            &Value::parse(r#"{"shader":"s","combos":[{"value":{"MASK":1},"extra":9}]}"#).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(p.combos.get("MASK"), Some(&1), "{:?}", p.combos);
+        // Failure wrapper whose value is a sole-element array (filler
+        // extra is non-numeric, so the raw map parses empty and the
+        // empty-gated cross candidate wins).
+        let p = MaterialPassSpec::from_json(
+            &Value::parse(r#"{"shader":"s","combos":{"value":[{"MASK":2}],"extra":"x"}}"#).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(p.combos.get("MASK"), Some(&2), "{:?}", p.combos);
+        // Whole-field failure candidate for conditions (empty-gated):
+        // the wrapper's filler entries parse to nothing.
+        let f = EffectFboSpec::from_json(
+            &Value::parse(r#"{"name":"RT","conditions":{"value":{"BLUR":2},"extra":{"z":0}}}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(f.conditions.len(), 1, "{:?}", f.conditions);
+        assert_eq!(f.conditions[0].name, "BLUR");
+        assert_eq!(f.conditions[0].value, 2.0);
     }
 }

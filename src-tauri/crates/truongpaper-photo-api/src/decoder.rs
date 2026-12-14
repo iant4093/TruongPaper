@@ -1132,16 +1132,23 @@ fn gif_subframe_retained_bytes<R: BufRead + Seek>(
     // the same kind, each capped at the gif crate's per-Vec limit).
     let mut xmp_peak = 0u64;
     let mut icc_peak = 0u64;
-    // Charge Vec CAPACITY, not length: the gif crate grows these Vecs by
-    // doubling `extend_from_slice`, so capacity is the next power of two
-    // at/above the length (a 33.5 MiB-length Vec holds a 64 MiB buffer).
+    // Charge Vec CAPACITY, not length: the gif crate grows these Vecs
+    // with `try_reserve(additional)` per sub-block — the first
+    // allocation is exactly the first chunk, later growth doubles —
+    // so the capacity a final length `len` can hold is the
+    // amortized-doubling WORST case (~2*len from a non-power-of-two
+    // first chunk), not the next power of two (a 6.5 MiB-length Vec
+    // can hold a ~13 MiB buffer). The XMP terminator sub-block is
+    // counted in `xmp_peak` (its `try_reserve(1)` + length-byte push
+    // can itself trigger the final doubling when len == capacity).
+    // Small Vecs floor at the 8-byte minimum allocation.
     let extension_total = |xmp_peak: u64, icc_peak: u64| -> u64 {
         let capacity_bound = |len: u64| -> u64 {
             let len = len.min(GIF_VEC_CAP);
             if len == 0 {
                 0
             } else {
-                len.next_power_of_two()
+                len.saturating_mul(2).max(8)
             }
         };
         capacity_bound(xmp_peak).saturating_add(capacity_bound(icc_peak))
@@ -1200,6 +1207,16 @@ fn gif_subframe_retained_bytes<R: BufRead + Seek>(
                     }
                     rel = rel.saturating_add(1);
                     if sz[0] == 0 {
+                        // Terminator sub-block: the gif crate still
+                        // processes it through the XMP arm
+                        // (`try_reserve(1)` + a 0 length-byte push), so
+                        // it counts toward the retained length (and can
+                        // trigger the final doubling — see the
+                        // capacity charge above). ICC reserves 0 here.
+                        if app_kind == Some(AppKind::Xmp) {
+                            xmp_cur = xmp_cur.saturating_add(1).min(GIF_VEC_CAP);
+                            xmp_peak = xmp_peak.max(xmp_cur);
+                        }
                         break;
                     }
                     if is_app && first_sub_block {
@@ -2487,11 +2504,14 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
         // SOS scans seen by this walk (zune caps progressive decode
         // at 100 scans; exceeding it errors the decode).
         scan_count: usize,
-        // A zune scan cap was exceeded: more than 64 markers between
-        // scans (`MAX_INTER_SCAN_MARKERS` in `advance_to_next_sos`)
-        // or more than 100 scans total. zune's decode errors on
-        // both, so prescan dims must not be trusted/answered (the
-        // over-limit inspect shortcut in particular).
+        // A zune scan cap was exceeded, SOF-type-aware: more than 64
+        // markers between scans in a BASELINE frame
+        // (`MAX_INTER_SCAN_MARKERS` in `advance_to_next_sos`, which
+        // only the baseline path calls), or more than 100 scans in a
+        // PROGRESSIVE frame (zune's progressive `max_scans`). zune's
+        // decode errors on both, so prescan dims must not be
+        // trusted/answered (the over-limit inspect shortcut in
+        // particular).
         caps_exceeded: bool,
         // Retained-entry counts for zune's per-segment Vec pushes
         // (ICC chunks, gain-map infos, Extended-XMP segments): their
@@ -2604,9 +2624,17 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
             };
             // Inter-scan marker cap (zune `advance_to_next_sos`):
             // more than 64 non-terminating markers between scans
-            // errors the decode. The header run (before the first
+            // errors the BASELINE decode. The cap is SOF-type-aware:
+            // the progressive loop parses inter-scan markers one at a
+            // time with no such limit (`advance_to_next_sos` is only
+            // called from the baseline path), so a progressive frame
+            // (SOF2) is exempt. The header run (before the first
             // SOS) is uncapped here — only the byte budget bounds it.
-            if acc.saw_sos && !matches!(marker, 0xDA | 0xD9) && segments_in_run > 64 {
+            if acc.saw_sos
+                && acc.sof_marker != Some(0xC2)
+                && !matches!(marker, 0xDA | 0xD9)
+                && segments_in_run > 64
+            {
                 acc.caps_exceeded = true;
             }
             match marker {
@@ -2664,7 +2692,12 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                     }
                     acc.saw_sos = true;
                     acc.scan_count += 1;
-                    if acc.scan_count > 100 {
+                    // The 100-scan cap is zune's PROGRESSIVE
+                    // `max_scans` check only: the baseline loop has
+                    // no scan-count limit (a second SOS with all
+                    // components already scanned returns Ok), so
+                    // only a progressive frame (SOF2) is capped here.
+                    if acc.sof_marker == Some(0xC2) && acc.scan_count > 100 {
                         acc.caps_exceeded = true;
                     }
                 }
@@ -2853,6 +2886,18 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                                 code <<= 1;
                             }
                             if over {
+                                valid = false;
+                                break;
+                            }
+                            // DC tables require every symbol <= 15
+                            // (zune's HuffmanTable validation: DC
+                            // symbols are magnitude categories;
+                            // AC tables accept all byte values).
+                            if class == 0
+                                && !payload
+                                    .get(off + 17..off + 17 + symbols_sum as usize)
+                                    .is_some_and(|syms| syms.iter().all(|&s| s <= 15))
+                            {
                                 valid = false;
                                 break;
                             }
@@ -4588,6 +4633,87 @@ mod tests {
                 "{scans} scans -> dims trusted = {expect_dims}"
             );
         }
+
+        // SOF-type awareness, both caps the other way:
+        // - 101 BASELINE scans still answer dims (the baseline loop
+        //   has no scan-count cap).
+        // - 65 inter-scan markers in a PROGRESSIVE frame still
+        //   answer dims (`advance_to_next_sos` is baseline-only).
+        let mut jpg = vec![0xFF, 0xD8];
+        jpg.extend(sof(0xC0));
+        for _ in 0..101 {
+            jpg.extend(sos.clone());
+            jpg.extend_from_slice(&entropy);
+        }
+        jpg.extend_from_slice(&[0xFF, 0xD9]);
+        let info = jpeg_prescan(&mut Cursor::new(&jpg), 0);
+        assert_eq!(
+            info.dims,
+            Some((800, 800)),
+            "101 baseline scans answer dims"
+        );
+
+        let mut jpg = vec![0xFF, 0xD8];
+        jpg.extend(sof(0xC2));
+        jpg.extend(sos.clone());
+        jpg.extend_from_slice(&entropy);
+        for _ in 0..65 {
+            jpg.extend(app2_icc(10));
+        }
+        jpg.extend(sos.clone());
+        jpg.extend_from_slice(&entropy);
+        jpg.extend_from_slice(&[0xFF, 0xD9]);
+        let info = jpeg_prescan(&mut Cursor::new(&jpg), 0);
+        assert_eq!(
+            info.dims,
+            Some((800, 800)),
+            "65 progressive inter-scan markers answer dims"
+        );
+    }
+
+    #[test]
+    fn jpeg_prescan_rejects_dc_huffman_symbols_over_15() {
+        fn seg(marker: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![0xFF, marker];
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+        fn sof() -> Vec<u8> {
+            seg(
+                0xC0,
+                &[
+                    8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
+                ],
+            )
+        }
+        // DHT with one length-1 code: counts[0]=1, one symbol.
+        fn dht(ht_info: u8, symbol: u8) -> Vec<u8> {
+            let mut p = vec![ht_info, 1];
+            p.extend_from_slice(&[0u8; 15]);
+            p.push(symbol);
+            seg(0xC4, &p)
+        }
+        let sos = seg(0xDA, &[1u8, 1, 0, 0, 0, 0]);
+        for (ht_info, symbol, expect_dims, label) in [
+            (0x00u8, 15u8, true, "DC symbol 15"),
+            (0x00, 16, false, "DC symbol 16"),
+            (0x10, 16, true, "AC symbol 16"),
+            (0x10, 255, true, "AC symbol 255"),
+        ] {
+            let mut jpg = vec![0xFF, 0xD8];
+            jpg.extend(sof());
+            jpg.extend(dht(ht_info, symbol));
+            jpg.extend(sos.clone());
+            jpg.extend_from_slice(&[0x11, 0x22, 0x33]);
+            jpg.extend_from_slice(&[0xFF, 0xD9]);
+            let info = jpeg_prescan(&mut Cursor::new(&jpg), 0);
+            assert_eq!(
+                info.dims.is_some(),
+                expect_dims,
+                "{label} -> dims trusted = {expect_dims}"
+            );
+        }
     }
 
     #[test]
@@ -4934,14 +5060,16 @@ mod tests {
         let (subframe, extension) =
             gif_subframe_retained_bytes(&mut Cursor::new(&gif), 0, Some(gif.len() as u64));
         assert_eq!(subframe, 100 * 100);
-        // ICC length 30 charges its Vec capacity (next power of two ≥30).
-        assert_eq!(extension, 32 + 32);
+        // XMP length 32 + terminator byte = 33 charges the
+        // amortized-doubling worst-case capacity (2*33); ICC length
+        // 30 charges 2*30.
+        assert_eq!(extension, 66 + 60);
         // Direct interlaced: one indexed row only.
         let gif = gif_with(0, 0x40);
         let (subframe, extension) =
             gif_subframe_retained_bytes(&mut Cursor::new(&gif), 0, Some(gif.len() as u64));
         assert_eq!(subframe, 100);
-        assert_eq!(extension, 32 + 32);
+        assert_eq!(extension, 66 + 60);
         // Non-direct non-interlaced: 4 B/px subframe + 1 B/px staging.
         let gif = gif_with(10, 0);
         let (subframe, _) =

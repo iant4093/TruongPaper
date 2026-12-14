@@ -327,14 +327,31 @@ export const DetailsDrawer: React.FC<{
       return typeof v === 'string' ? v : '';
     } catch { return ''; }
   })();
+  // Selector-matched playlist id (round-52): the `playlist` selector
+  // above only resolves an entry whose playlistId TRIM-matches
+  // `selectedPlaylistId`, so that raw selected string is the matched
+  // identity — the snapshot fallback when the entry's own getter
+  // throws/varies on the snapshot re-read (never undefined/'').
+  const selectedPlaylistId = useAppStore((s) => {
+    try {
+      const v: unknown = s.selectedPlaylistId;
+      return typeof v === 'string' ? v : undefined;
+    } catch { return undefined; }
+  });
   // Single guarded playlistId snapshot (round-51): read ONCE per render —
   // selectionKey, the apply source, and the PlaylistDetails key below all
   // reuse it instead of re-reading a throwing/per-read-varying getter.
+  // A readable matched string is kept verbatim (round-52); only an
+  // unreadable/blank read falls back to the selector-matched id above.
   const playlistIdSnapshot: string | undefined = ((): string | undefined => {
     try {
       const v: unknown = playlist?.playlistId;
-      return typeof v === 'string' ? v : undefined;
-    } catch { return undefined; }
+      if (typeof v === 'string' && rustTrim(v) !== '') return v;
+    } catch { /* fall through to the selector-matched fallback */ }
+    try {
+      if (playlist && typeof selectedPlaylistId === 'string' && rustTrim(selectedPlaylistId) !== '') return selectedPlaylistId;
+    } catch { /* fall through */ }
+    return undefined;
   })();
   const monitor = useAppStore(useShallow((s) => {
     try {

@@ -1103,8 +1103,13 @@ fn shadow_decl_names(
                 // carries its grouped continuators across the call's
                 // closing paren on the next line. The gate above still
                 // requires declaration evidence, so a bare call
-                // statement (`f(1,\n2);`) arms nothing.
-                && (seg_ends_top_level_comma(seg) || paren_comma_tail)
+                // statement (`f(1,\n2);`) arms nothing. The paren tail
+                // itself arms ONLY in a declaration statement
+                // (`seg_decl_head`): on a segment that is merely a
+                // pending-carried call (`f(1,` after a wrapped head),
+                // its comma tail armed continuators and the next
+                // line's call ARGUMENTS read as declarator names.
+                && (seg_ends_top_level_comma(seg) || (paren_comma_tail && seg_decl_head))
             {
                 state.pending_decl_type = false;
                 state.pending_decl_continuation = true;
@@ -3136,7 +3141,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             // struct-returning header (`S f() { return {…}; }`) must
             // push its raw type too, or the return brace list types
             // by the float default instead of `S`'s fields.
-            let header = re!(r"(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(\w+)\s+\w+\s*\(")
+            let headers = re!(r"(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(\w+)\s+\w+\s*\(")
                 .captures_iter(&masked_line)
                 .filter(|h| {
                     let ty = h.get(1).map(|m| m.as_str()).unwrap_or("");
@@ -3176,34 +3181,44 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                             | "void"
                     ) || struct_fields.contains_key(ty)
                 })
-                .last();
-            if let Some(h) = header {
-                // A complete same-line header supersedes any split
-                // pending return type from earlier lines.
-                pending_header_ret = None;
-                pending_header_name = false;
-                let ty = h.get(1).map(|m| m.as_str()).unwrap_or("");
-                let is_bool_ret = is_bool_type_name(ty);
-                let ret_conv = conv_of_type(ty);
-                let after = &masked_line[h.get(0).map(|m| m.end()).unwrap_or(0)..];
-                let brace_at = after.find('{');
-                let semi_at = after.find(';');
-                let opens_body = brace_at.is_some_and(|b| semi_at.is_none_or(|s| b < s));
-                if opens_body {
-                    // Depth at the return-type token (not the match
-                    // start): a second header after `}` on the same
-                    // line matched starting at that `}`, and excluding
-                    // it put the entry one deep, popping the function
-                    // at the end of its opening line.
-                    let before = &masked_line[..h.get(1).map(|m| m.start()).unwrap_or(0)];
-                    let entry = depth + before.matches('{').count() as i32
-                        - before.matches('}').count() as i32;
-                    fn_stack.push((entry, is_bool_ret, ret_conv, ty.to_string()));
-                    pending_fn_is_bool = None;
-                } else if semi_at.is_some() {
-                    pending_fn_is_bool = None; // prototype or constructor decl
-                } else {
-                    pending_fn_is_bool = Some((is_bool_ret, ret_conv, ty.to_string()));
+                .collect::<Vec<_>>();
+            // Every header match on the line is processed in order, not
+            // just `.last()`: a definition opening a body that stays
+            // open at EOL must reach `fn_stack` even when a later
+            // same-line match is a prototype/declaration inside it
+            // (`.last()` kept only the prototype, popped/lost the
+            // definition's return typing for following lines), and a
+            // second real definition after a first one's `}` must
+            // supersede it on the stack.
+            if !headers.is_empty() {
+                for h in &headers {
+                    // A complete same-line header supersedes any split
+                    // pending return type from earlier lines.
+                    pending_header_ret = None;
+                    pending_header_name = false;
+                    let ty = h.get(1).map(|m| m.as_str()).unwrap_or("");
+                    let is_bool_ret = is_bool_type_name(ty, &struct_fields);
+                    let ret_conv = conv_of_type(ty);
+                    let after = &masked_line[h.get(0).map(|m| m.end()).unwrap_or(0)..];
+                    let brace_at = after.find('{');
+                    let semi_at = after.find(';');
+                    let opens_body = brace_at.is_some_and(|b| semi_at.is_none_or(|s| b < s));
+                    if opens_body {
+                        // Depth at the return-type token (not the match
+                        // start): a second header after `}` on the same
+                        // line matched starting at that `}`, and excluding
+                        // it put the entry one deep, popping the function
+                        // at the end of its opening line.
+                        let before = &masked_line[..h.get(1).map(|m| m.start()).unwrap_or(0)];
+                        let entry = depth + before.matches('{').count() as i32
+                            - before.matches('}').count() as i32;
+                        fn_stack.push((entry, is_bool_ret, ret_conv, ty.to_string()));
+                        pending_fn_is_bool = None;
+                    } else if semi_at.is_some() {
+                        pending_fn_is_bool = None; // prototype or constructor decl
+                    } else {
+                        pending_fn_is_bool = Some((is_bool_ret, ret_conv, ty.to_string()));
+                    }
                 }
             } else if let Some((is_bool_ret, ret_conv, ret_ty)) = pending_fn_is_bool.clone() {
                 if masked_line.contains('{') {
@@ -3326,8 +3341,12 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                 | "mat2"
                                 | "mat3"
                                 | "mat4"
-                                | "void"
-                        )
+                                | "void" // Struct and typedef return types count too
+                                         // (`S\nf() {…}`, `MyS f\n() {…}`): the known-type
+                                         // registry carries struct names and typedef
+                                         // aliases, mirroring the same-line header scan's
+                                         // `struct_fields` admission.
+                        ) || shadow_known_types.contains(t)
                     };
                     let is_ident_tok = |t: &str| {
                         !t.is_empty()
@@ -3338,14 +3357,14 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                     };
                     if toks.len() == 1 && is_ret_type(toks[0]) {
                         pending_header_ret = Some((
-                            is_bool_type_name(toks[0]),
+                            is_bool_type_name(toks[0], &struct_fields),
                             conv_of_type(toks[0]),
                             toks[0].to_string(),
                         ));
                         pending_header_name = false;
                     } else if toks.len() == 2 && is_ret_type(toks[0]) && is_ident_tok(toks[1]) {
                         pending_header_ret = Some((
-                            is_bool_type_name(toks[0]),
+                            is_bool_type_name(toks[0], &struct_fields),
                             conv_of_type(toks[0]),
                             toks[0].to_string(),
                         ));
@@ -5490,8 +5509,12 @@ fn fix_mixed_ternary_for_bool_depth(
 /// vectors (`bvec2/3/4`, HLSL `bool2/3/4`). Header/target typing compared
 /// only `ty == "bool"`, so `bvec2 f() { return v; }` converted the return
 /// through `float(v)` and `bvec2 x = !v;` through `float(!v)`.
-fn is_bool_type_name(ty: &str) -> bool {
-    ty == "bool" || ty.starts_with("bvec") || (ty.starts_with("bool") && ty.len() > 4)
+fn is_bool_type_name(ty: &str, struct_fields: &StructFieldTypes) -> bool {
+    // A registered struct name is never bool-typed, however bool-ish its
+    // spelling (`boolCfg`, `bvecHolder`): the prefix heuristic below is
+    // for builtin/typedef spellings only.
+    !struct_fields.contains_key(ty)
+        && (ty == "bool" || ty.starts_with("bvec") || (ty.starts_with("bool") && ty.len() > 4))
 }
 
 fn fn_header_types(
@@ -5587,7 +5610,7 @@ fn fn_header_types(
             };
             (
                 h.get(1).map(|m| m.start()).unwrap_or(0),
-                is_bool_type_name(ty),
+                is_bool_type_name(ty, struct_fields),
                 conv,
                 ty.to_string(),
             )
@@ -6018,50 +6041,54 @@ fn bool_rvalue_conversion_typed(
                 let type_tok = toks.get(type_idx).copied();
                 let declaration =
                     toks.len() - type_idx >= 2 && type_tok.is_some_and(|t| is_decl_type(t));
-                let (bool_target, conv, skip, target_ty) = if declaration {
-                    // Array declarators carry their dims into the target
-                    // type (`S arr[2][3]` -> `S[2][3]`): brace-init
-                    // element typing strips one dim per brace level, so
-                    // an array-of-struct initializes per ELEMENT struct
-                    // (fields by position inside each), not per field
-                    // across the whole list.
-                    let target_ty = type_tok.map(|t| {
-                        let mut ty = t.to_string();
-                        let after_type = toks[type_idx + 1..].join(" ");
-                        let after_type = after_type.trim_start_matches('*');
-                        let name_end = after_type
-                            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                            .unwrap_or(after_type.len());
-                        let mut rest = after_type[name_end..].trim_start();
-                        while let Some(after_open) = rest.strip_prefix('[') {
-                            let mut depth = 1i32;
-                            let mut close = None;
-                            for (off, ch) in after_open.char_indices() {
-                                match ch {
-                                    '[' => depth += 1,
-                                    ']' => {
-                                        depth -= 1;
-                                        if depth == 0 {
-                                            close = Some(off);
-                                            break;
-                                        }
+                // Array declarators carry their dims into the target
+                // type (`S arr[2][3]` -> `S[2][3]`): brace-init
+                // element typing strips one dim per brace level, so
+                // an array-of-struct initializes per ELEMENT struct
+                // (fields by position inside each), not per field
+                // across the whole list. Encoded OUTSIDE the
+                // builtin-only declaration branch: a struct-typed
+                // declaration (`S arr[2] = …`) is not a builtin decl
+                // head, so it fell to the plain `S` target and its
+                // brace-init typed per field across the whole list.
+                let decl_target_ty = (toks.len() - type_idx >= 2).then(|| {
+                    let mut ty = type_tok.unwrap_or("").to_string();
+                    let after_type = toks[type_idx + 1..].join(" ");
+                    let after_type = after_type.trim_start_matches('*');
+                    let name_end = after_type
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(after_type.len());
+                    let mut rest = after_type[name_end..].trim_start();
+                    while let Some(after_open) = rest.strip_prefix('[') {
+                        let mut depth = 1i32;
+                        let mut close = None;
+                        for (off, ch) in after_open.char_indices() {
+                            match ch {
+                                '[' => depth += 1,
+                                ']' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        close = Some(off);
+                                        break;
                                     }
-                                    _ => {}
                                 }
+                                _ => {}
                             }
-                            let Some(close) = close else { break };
-                            ty.push('[');
-                            ty.push_str(&after_open[..close]);
-                            ty.push(']');
-                            rest = after_open[close + 1..].trim_start();
                         }
-                        ty
-                    });
+                        let Some(close) = close else { break };
+                        ty.push('[');
+                        ty.push_str(&after_open[..close]);
+                        ty.push(']');
+                        rest = after_open[close + 1..].trim_start();
+                    }
+                    ty
+                });
+                let (bool_target, conv, skip, target_ty) = if declaration {
                     (
                         type_tok.is_some_and(|t| is_bool_type(t)),
                         type_tok.map_or("float", conv_of_decl_type),
                         false,
-                        target_ty,
+                        decl_target_ty.clone(),
                     )
                 } else {
                     // Segment after the last top-level comma (grouped
@@ -6095,9 +6122,13 @@ fn bool_rvalue_conversion_typed(
                     // (`S s = …`), else the plain variable's struct type.
                     let target_ty = member_target_type_name(seg, struct_fields, var_structs)
                         .or_else(|| {
+                            // Struct declaration head: the dim-encoded
+                            // target (`S[2][3]`), falling back to the
+                            // plain struct name when no declarator dims
+                            // were present to encode.
                             type_tok
                                 .filter(|t| struct_fields.contains_key(*t))
-                                .map(str::to_string)
+                                .map(|t| decl_target_ty.clone().unwrap_or_else(|| t.to_string()))
                         })
                         .or_else(|| var_structs.get(&base).cloned());
                     let (bt, cv, sk) =
@@ -6616,9 +6647,14 @@ fn wrap_bool_producing_bracket_indices(s: &str) -> String {
                 match b[j] {
                     b'(' | b'[' | b'{' => depth += 1,
                     b')' | b']' | b'}' => depth -= 1,
-                    b'&' if depth <= 0 && b.get(j + 1) == Some(&b'&') => found = true,
-                    b'|' if depth <= 0 && b.get(j + 1) == Some(&b'|') => found = true,
+                    // Single `&`/`|`/`^` are bitwise ops (bool operands
+                    // stay bool, int operands stay int — wrapping either
+                    // in `int(…)` is valid), and a unary `!` is
+                    // bool-producing: all are index-bool producers the
+                    // old double-operator-only scan missed.
+                    b'&' | b'|' | b'^' if depth <= 0 => found = true,
                     b'=' | b'!' if depth <= 0 && b.get(j + 1) == Some(&b'=') => found = true,
+                    b'!' if depth <= 0 => found = true,
                     b'<' | b'>' if depth <= 0 => {
                         if b.get(j + 1) == Some(&b[j]) {
                             j += 2;
@@ -9610,7 +9646,7 @@ fn negate_non_bool_inner(
                     // An `int`/`uint` declaration takes `int(!bool(h))` /
                     // `uint(!bool(h))`, not the float form (naga rejects a
                     // float store into an integer target).
-                    let is_bool_ty = type_tok.is_some_and(|t| is_bool_type_name(t));
+                    let is_bool_ty = type_tok.is_some_and(|t| is_bool_type_name(t, struct_fields));
                     let conv = match type_tok.unwrap_or("float") {
                         t if t == "int" || t.starts_with("ivec") || t.starts_with("int") => "int",
                         t if t == "uint" || t.starts_with("uvec") || t.starts_with("uint") => {
@@ -9889,7 +9925,34 @@ fn negate_non_bool_inner(
         } else {
             value_context
         };
-        if index_context && !ternary_condition {
+        // Already inside a bracket-pass `int(…)` conversion (the
+        // bracket-index pass wrapping a unary/bitwise index now runs
+        // before this pass): the enclosing `int(` applies the index
+        // conversion, so emit the bool form only — re-wrapping would
+        // double-convert (`arr[int(int(!bool(i)))]`).
+        let in_int_conversion = {
+            let mut head = before.trim_end();
+            while head.ends_with('(') {
+                head = head[..head.len() - 1].trim_end();
+            }
+            let word: String = head
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            word == "int"
+        };
+        if index_context && !ternary_condition && in_int_conversion {
+            match (odd, known_bool) {
+                (true, true) => out.push_str(&format!("!{operand}")),
+                (true, false) => out.push_str(&format!("!bool({operand})")),
+                (false, true) => out.push_str(operand),
+                (false, false) => out.push_str(&format!("bool({operand})")),
+            }
+        } else if index_context && !ternary_condition {
             // GLSL indices are int: `arr[!h]` → `arr[int(!bool(h))]`.
             match (odd, known_bool) {
                 (true, true) => out.push_str(&format!("int(!{operand})")),
@@ -12106,9 +12169,10 @@ fn truncate_operands_typed_full(
         if t.is_empty() {
             return None;
         }
-        if t.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-            return Some(1);
-        }
+        // NOTE: no digit-first shortcut here: a digit-led expression can
+        // still be a ternary/binary (`1 ? v4 : v2`, `2.0 * v3`) whose
+        // width is its widest operand, not 1. The lone-literal case is
+        // handled after the ternary/binary analysis below.
         // Ternary: widest branch (the condition's width is irrelevant).
         {
             let bytes = t.as_bytes();
@@ -12236,6 +12300,12 @@ fn truncate_operands_typed_full(
                     return best;
                 }
             }
+        }
+        // Lone numeric literal (no top-level ternary/binary above took
+        // it): width 1. Digit-first only reaches here when the whole
+        // expression is the literal (binary segments recurse above).
+        if t.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return Some(1);
         }
         // Base identifier and its postfix chain.
         let base_end = t
@@ -17281,5 +17351,47 @@ mod tests {
             "bool flag;\nstruct S { float x; bool ok; };\nvoid main() { S s = S(flag, flag); }\n",
         );
         assert!(out.contains("S(float(flag), flag)"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod round52_tests {
+    use super::*;
+
+    #[test]
+    fn round52_bracket_pass_bitwise_and_unary_operators() {
+        assert_eq!(
+            wrap_bool_producing_bracket_indices("arr[a & b]"),
+            "arr[int(a & b)]"
+        );
+        assert_eq!(
+            wrap_bool_producing_bracket_indices("arr[a | b]"),
+            "arr[int(a | b)]"
+        );
+        assert_eq!(
+            wrap_bool_producing_bracket_indices("arr[a ^ b]"),
+            "arr[int(a ^ b)]"
+        );
+        assert_eq!(
+            wrap_bool_producing_bracket_indices("arr[!a]"),
+            "arr[int(!a)]"
+        );
+        // End-to-end: the bracket wrap and the negate pass compose to a
+        // single int conversion (no int(int(...)) double wrap).
+        let out = fixup_hlsl_source("x = arr[!i];\n");
+        assert!(out.contains("arr[int(!bool(i))]"), "{out}");
+        assert!(!out.contains("int(int("), "{out}");
+    }
+
+    #[test]
+    fn round52_is_bool_type_name_excludes_registered_structs() {
+        let mut sf: StructFieldTypes = HashMap::new();
+        sf.insert(
+            "boolCfg".to_string(),
+            vec![("ok".to_string(), "bool".to_string())],
+        );
+        assert!(!is_bool_type_name("boolCfg", &sf));
+        assert!(is_bool_type_name("bvec2", &sf));
+        assert!(is_bool_type_name("bool", &sf));
     }
 }

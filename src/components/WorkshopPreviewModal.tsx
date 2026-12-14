@@ -249,6 +249,17 @@ const setCancellingEntry = (workshopId: string, cancelling: boolean): void => {
 const useCancellingById = (): ReadonlySet<string> =>
   useSyncExternalStore(subscribeCancelling, getCancellingSnapshot, getCancellingSnapshot);
 
+/** Workshop ids whose cancel RPC acked FOUND while that id's download was
+ *  still in its STARTING flight (recorded in `requestCancel`'s found
+ *  settle). The downloading→finished transition subscriber below cannot
+ *  clear such a mark when the download never entered `downloading` (the
+ *  cancel landed during start, so there is no prev-map transition to
+ *  derive) — both that subscriber and `startDownload`'s finally consult
+ *  this set to clear the mark anyway. Entries are dropped whenever the
+ *  mark itself is cleared by a not-found/rejection settle or a new start,
+ *  so a stale ack can never clear a newer cancel's mark. */
+const cancelAckedFoundDuringStarting = new Set<string>();
+
 /** Applying marks, keyed by workshop id in a module store (same remount
  *  reason as cancelling): a remounted modal must keep showing Applying…
  *  for a still-running apply instead of resetting to an enabled button. */
@@ -446,6 +457,26 @@ try {
       if (prev === cur) return;
       for (const id of Object.keys(prev ?? {})) {
         if (prev?.[id]?.state === 'downloading' && cur?.[id]?.state !== 'downloading') setCancellingEntry(id, false);
+      }
+      // Acked-found-during-starting marks clear even WITHOUT a
+      // downloading→finished prev-map transition: once the current state
+      // is no longer 'downloading' (finished, gone, or never entered it),
+      // the acked cancel has nothing left to wait for. The acked record
+      // itself is KEPT here — `startDownload`'s finally consults it to
+      // clear the SHARED mark too — and only clears eagerly when this
+      // start is no longer in flight or the entry landed finished.
+      for (const id of [...cancelAckedFoundDuringStarting]) {
+        let curState: unknown;
+        let hasEntry = false;
+        try {
+          hasEntry = !!cur && typeof cur === 'object' && Object.hasOwn(cur, id);
+          curState = cur?.[id]?.state;
+        } catch { hasEntry = false; curState = undefined; }
+        if (curState === 'downloading') continue;
+        let stillStarting = false;
+        try { stillStarting = startingSnapshot.has(id); } catch { stillStarting = false; }
+        if (stillStarting && !hasEntry) continue;
+        setCancellingEntry(id, false);
       }
       // A stale download error is invalidated once that workshop is
       // downloading again (or completed): clear it where the remounted
@@ -894,9 +925,18 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
       // (close + reopen of the same item must not strand it); only the
       // toast/refocus stay episode-guarded.
       .then((found) => {
+        // Acked-found DURING starting: track the id so the module
+        // subscriber / start finally can clear the mark even when no
+        // downloading→finished transition ever lands (see the acked set).
+        if (found) {
+          try {
+            if (startingSnapshot.has(cancellingFor)) cancelAckedFoundDuringStarting.add(cancellingFor);
+          } catch { /* guarded */ }
+        }
         // Attempt-token guarded: a superseded cancel settling late must not
         // clear a newer attempt's Cancelling mark (<= like start/apply).
         if (!found && attemptsFor(cancellingFor).cancel <= attempt) {
+          cancelAckedFoundDuringStarting.delete(cancellingFor);
           setCancellingEntry(cancellingFor, false);
           clearDownloadCancelling(cancellingFor);
         }
@@ -913,6 +953,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
       })
       .catch((e) => {
         if (attemptsFor(cancellingFor).cancel <= attempt) {
+          cancelAckedFoundDuringStarting.delete(cancellingFor);
           setCancellingEntry(cancellingFor, false);
           clearDownloadCancelling(cancellingFor);
         }
@@ -959,6 +1000,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
         if (curError === undefined) return state;
         return { downloadsById: { ...map, [startedFor]: { ...cur, error: undefined } } as typeof state.downloadsById };
       });
+      cancelAckedFoundDuringStarting.delete(startedFor);
       setCancellingEntry(startedFor, false);
       // Mark this call as modal-owned so the tracking wrapper does not
       // record it as an EXTERNAL attempt source (see
@@ -990,7 +1032,15 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
         // start: a cancel begun mid-start owns its mark (its own
         // not-found/rejection/transition settle clears it), and clearing
         // it here would re-enable Cancel under a live cancel flight.
-        if (attemptsFor(startedFor).cancel <= cancelTokenAtStart) {
+        // EXCEPT an acked-found-during-starting cancel (tracked set): its
+        // ack already landed while this start was in flight, and with no
+        // downloading→finished transition forthcoming the mark would
+        // strand forever — the start finally consults the acked set and
+        // clears the mark (local + shared) itself.
+        let ackedFoundDuringStart = false;
+        try { ackedFoundDuringStart = cancelAckedFoundDuringStarting.has(startedFor); } catch { ackedFoundDuringStart = false; }
+        if (attemptsFor(startedFor).cancel <= cancelTokenAtStart || ackedFoundDuringStart) {
+          if (ackedFoundDuringStart) cancelAckedFoundDuringStarting.delete(startedFor);
           setCancellingEntry(startedFor, false);
           clearDownloadCancelling(startedFor);
         }

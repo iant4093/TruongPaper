@@ -11883,3 +11883,135 @@ it('round-51 #93: FakeAttr namespaceURI/localName foreign removal — a foreign-
   expect(idle.paused).toBe(false); // preserved
 });
 
+
+it('round-52 #93: FakeAttr PREFIXED attached/removed — a prefixed xlink:src Attr attached via NS: its value write clears the deferred play by LOCAL name, its identity removal clears, and after removal a value write on the detached node clears nothing', async () => {
+  const p = page();
+  const { win, idle, playing } = p;
+  const prefixed = new p.FakeAttr('xlink:src', 'prefixed52.mp4', 'urn:xlink52');
+  expect(prefixed.localName).toBe('src');
+  expect(prefixed.prefix).toBe('xlink');
+  expect(prefixed.namespaceURI).toBe('urn:xlink52');
+  expect(prefixed.name).toBe('xlink:src');
+  idle.setAttributeNodeNS('urn:xlink52', prefixed);
+  expect(prefixed.ownerElement).toBe(idle);
+  expect(idle.getAttributeNodeNS('urn:xlink52', 'src')).toBe(prefixed);
+  // Attached value write while host-paused: the Attr value trap keys
+  // the LOCAL name ('src') and discards idle's deferred play.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  prefixed.value = 'prefixed52-changed.mp4';
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // cleared by the prefixed attached write
+  expect(playing.paused).toBe(false);
+  expect(idle.getAttributeNodeNS('urn:xlink52', 'src')).toBe(prefixed);
+  // Identity removal of the prefixed node clears a fresh deferred play.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  expect(idle.removeAttributeNode(prefixed)).toBe(prefixed);
+  expect(prefixed.ownerElement).toBeNull();
+  expect(idle.getAttributeNodeNS('urn:xlink52', 'src')).toBeNull();
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // cleared by the removal
+  expect(playing.paused).toBe(false);
+  // Detached now: a value write reflects nowhere and clears nothing.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  prefixed.value = 'detached52.mp4';
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(false); // preserved: detached write is inert
+  expect(playing.paused).toBe(false);
+});
+
+it('round-52 #93: SOURCE foreign-identity legs — a same-name/ns/value TWIN node removal throws and preserves the parent deferred play; removal by the ATTACHED identity succeeds and clears it', async () => {
+  const p = page();
+  const { win, idle, playing } = p;
+  const source = new p.FakeSourceElement();
+  source.parentNode = idle;
+  const attached = new p.FakeAttr('src', 'foreign-src52.mp4', 'urn:foreign52');
+  const twin = new p.FakeAttr('src', 'foreign-src52.mp4', 'urn:foreign52');
+  expect(twin).not.toBe(attached);
+  expect(twin.name).toBe(attached.name);
+  expect(twin.namespaceURI).toBe(attached.namespaceURI);
+  expect(twin.value).toBe(attached.value);
+  source.setAttributeNodeNS('urn:foreign52', attached);
+  expect(attached.ownerElement).toBe(source);
+  expect(source.getAttributeNodeNS('urn:foreign52', 'src')).toBe(attached);
+  // Foreign twin removal: identity mismatch throws natively; the
+  // parent media's deferred play is PRESERVED (clear-after-success).
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  expect(() => source.removeAttributeNode(twin)).toThrow(/not associated/);
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(false); // preserved
+  expect(playing.paused).toBe(false);
+  expect(attached.ownerElement).toBe(source); // twin removal detached nothing
+  // Attached identity removal: succeeds and clears the parent intent.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  expect(source.removeAttributeNode(attached)).toBe(attached);
+  expect(attached.ownerElement).toBeNull();
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // cleared by the identity removal
+  expect(playing.paused).toBe(false);
+});
+
+it('round-52 #93: SMIL rate!=1 throwing animationsPaused — the rate stepper reads unknown as RUNNING (catch-true filter): the hostile timeline still steps alongside the good sibling, frame after frame', () => {
+  const p = page();
+  const bad = p.makeSvg(3.25);
+  const good = p.makeSvg(2);
+  p.documentSvgs.push(bad, good);
+  (bad as unknown as Record<string, unknown>).animationsPaused = () => { throw new Error('animationsPaused exploded52'); };
+  // Rate != 1 arms the SMIL rate stepper (rate 1 never frames SMIL).
+  p.win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  p.frame(1000); // first frame only seeds the stepper clock
+  expect(bad.setTimeCalls).toEqual([]);
+  expect(good.setTimeCalls).toEqual([]);
+  p.frame(1500); // dt 500ms at rate 2: +0.5s of timeline each
+  expect(bad.setTimeCalls).toEqual([3.75]); // hostile included despite the throw
+  expect(good.setTimeCalls).toEqual([2.5]);
+  p.frame(2000);
+  expect(bad.setTimeCalls).toEqual([3.75, 4.25]); // stepper kept stepping both
+  expect(good.setTimeCalls).toEqual([2.5, 3]);
+});
+
+it('round-52 #93: readable-running play() SKIP control — an animation recorded running at pause whose playState reads readable "running" at thaw skips the resume play(); the readable-"paused" control replays exactly once', async () => {
+  // The plain-object animation fixture has no playCalls counter, so
+  // count play() invocations with a wrapper installed after the pause
+  // (the thaw's own loop is what must call or skip it).
+  const countPlays = (animation: { playState: string; play: () => void }) => {
+    let calls = 0;
+    const orig = animation.play.bind(animation);
+    animation.play = () => { calls += 1; orig(); };
+    return () => calls;
+  };
+  // Control: readable paused at thaw → play() exactly once.
+  {
+    const p = page();
+    const { win, animation } = p;
+    win.__truongpaper_set_paused(true);
+    expect(animation.playState).toBe('paused');
+    const plays = countPlays(animation as never);
+    win.__truongpaper_set_paused(false);
+    expect(plays()).toBe(1);
+    expect(animation.playState).toBe('running');
+  }
+  // Readable running at thaw (the page escaped the host pause through
+  // an unwrapped path): the thaw must SKIP play() — only a readable
+  // non-paused state skips, and the entry is still dropped.
+  {
+    const p = page();
+    const { win, animation } = p;
+    win.__truongpaper_set_paused(true);
+    expect(animation.playState).toBe('paused');
+    animation.playState = 'running'; // escaped running, readable
+    const plays = countPlays(animation as never);
+    win.__truongpaper_set_paused(false);
+    expect(plays()).toBe(0); // skipped: already running (readable)
+    expect(animation.playState).toBe('running');
+  }
+});

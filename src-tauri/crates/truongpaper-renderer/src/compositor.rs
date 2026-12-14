@@ -924,6 +924,16 @@ pub fn upload_rgba_texture(
     if image.width == 0 || image.height == 0 || image.pixels.len() != expected {
         return None;
     }
+    // Extent beyond the device's texture-dimension limit (or the photo
+    // cap) made `create_texture_with_data` panic on validation instead
+    // of failing soft like the length check above.
+    let limit = device
+        .limits()
+        .max_texture_dimension_2d
+        .min(MAX_PHOTO_TEXTURE_DIMENSION);
+    if image.width > limit || image.height > limit {
+        return None;
+    }
     Some(device.create_texture_with_data(
         queue,
         &wgpu::TextureDescriptor {

@@ -126,23 +126,73 @@ fn photo_done_is_current(host_generation: Option<u64>, done_generation: u64) -> 
 
 /// Keys of a scene-properties JSON object (empty when it does not parse as
 /// one). Pure; unit tested.
+#[allow(dead_code)]
 fn property_keys(json: &str) -> HashSet<String> {
     serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json)
         .map(|map| map.keys().cloned().collect())
         .unwrap_or_default()
 }
 
-/// A property-delta JSON with the keys already applied this pass removed:
-/// `None` when nothing remains (every key was already applied, so applying
-/// again would double-apply it). An unparseable delta passes through
-/// unchanged (the pre-filter behavior: `apply_properties` no-ops on it).
-/// Pure; unit tested.
-fn delta_properties_excluding(changed_json: &str, applied: &HashSet<String>) -> Option<String> {
+/// Canonical string for a property value, object keys sorted recursively
+/// so the same value serializes identically whether it arrived in the
+/// host's merged descriptor JSON or in a drained delta JSON.
+fn canonical_property_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            let parts: Vec<String> = entries
+                .iter()
+                .map(|(key, value)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::Value::String((*key).clone()),
+                        canonical_property_value(value)
+                    )
+                })
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        serde_json::Value::Array(items) => {
+            let parts: Vec<String> = items.iter().map(canonical_property_value).collect();
+            format!("[{}]", parts.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+/// `(key, canonical value)` pairs of a scene-properties JSON object (empty
+/// when it does not parse as one): the set a full apply actually delivered
+/// this pass, used to dedupe drained deltas by value, not key alone — a
+/// delta carrying a *newer* value for an already-applied key must still
+/// land. Pure; unit tested.
+fn property_pairs(json: &str) -> HashSet<(String, String)> {
+    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json)
+        .map(|map| {
+            map.iter()
+                .map(|(key, value)| (key.clone(), canonical_property_value(value)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A property-delta JSON with the `(key, value)` pairs already applied
+/// this pass removed: `None` when nothing remains (every pair was already
+/// applied, so applying again would double-apply it). A pair whose value
+/// differs from the applied one is kept. An unparseable delta passes
+/// through unchanged (the pre-filter behavior: `apply_properties` no-ops
+/// on it). Pure; unit tested.
+fn delta_properties_excluding(
+    changed_json: &str,
+    applied: &HashSet<(String, String)>,
+) -> Option<String> {
     match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(changed_json) {
         Ok(map) => {
             let filtered: serde_json::Map<String, serde_json::Value> = map
                 .into_iter()
-                .filter(|(key, _)| !applied.contains(key))
+                .filter(|(key, value)| {
+                    !applied.contains(&(key.clone(), canonical_property_value(value)))
+                })
                 .collect();
             if filtered.is_empty() {
                 None
@@ -4189,14 +4239,16 @@ struct MonitorRenderer {
     /// (not on a backoff retry, which forgets the synced generation as
     /// `None`).
     scene_retry_attempt: u32,
-    /// Property keys already applied to this monitor's scene *this pass* by
-    /// a full apply: `sync_content`'s keep-path apply of the host descriptor
-    /// or `finish_scene`'s replay of the descriptor merged while the scene
-    /// loaded. Cleared at the top of every render pass (before the sync
-    /// loop); the property-flush loop consults it so a drained delta naming
-    /// one of these keys is not applied a second time in the same pass.
-    /// Pass-scoped only: never carried across a surface rebuild.
-    pass_applied_property_keys: HashSet<String>,
+    /// `(key, value)` property pairs already applied to this monitor's
+    /// scene *this pass* by a full apply: `sync_content`'s keep-path apply
+    /// of the host descriptor or `finish_scene`'s replay of the descriptor
+    /// merged while the scene loaded (and pairs the flush loop itself
+    /// applied). Cleared at the top of every render pass (before the sync
+    /// loop); the property-flush loop consults it so a drained delta
+    /// repeating one of these exact pairs is not applied a second time in
+    /// the same pass, while a delta with a newer value for the same key
+    /// still lands. Pass-scoped only: never carried across a rebuild.
+    pass_applied_properties: HashSet<(String, String)>,
 }
 
 /// Renderer state that survives a surface rebuild of an unchanged display.
@@ -4379,7 +4431,7 @@ impl MonitorRenderer {
             photo_retry_attempt: 0,
             scene_retry_at: None,
             scene_retry_attempt: 0,
-            pass_applied_property_keys: HashSet::new(),
+            pass_applied_properties: HashSet::new(),
         })
     }
 
@@ -5114,10 +5166,11 @@ impl MonitorRenderer {
                             scene.set_sound_owner(scene_sound_owner);
                             scene.apply_properties(device, queue, &desc.user_properties_json);
                             // Record this pass's full apply: the flush loop
-                            // below must not re-apply a drained delta naming
-                            // any of these keys a second time this pass.
-                            self.pass_applied_property_keys
-                                .extend(property_keys(&desc.user_properties_json));
+                            // below must not re-apply a drained delta repeating
+                            // any of these (key, value) pairs a second time
+                            // this pass.
+                            self.pass_applied_properties
+                                .extend(property_pairs(&desc.user_properties_json));
                             scene.apply_adjustments(
                                 &rt.map(MonitorRuntime::effective_adjustments)
                                     .unwrap_or_default(),
@@ -5250,15 +5303,17 @@ impl MonitorRenderer {
             self.fail_scene(device, rt, SCENE_BLOCKED_MESSAGE.into());
             return;
         }
-        // Free the old scene before the GPU stage: keeping both held well over 1 GB for large
-        // 4K scenes. The poll lets wgpu actually destroy its textures before the heap is trimmed.
+        // The old scene stays installed (and rendering) through the GPU
+        // stage below: `Content` is swapped only in the success arm once
+        // the post-stage currency/blocked rechecks pass. Clearing it here
+        // (the old memory-saving order) left a black surface when the
+        // replacement was superseded or blocked during its GPU stage —
+        // the discard path below must be able to keep the previous scene
+        // on screen untouched. Both scenes are therefore briefly resident
+        // during the stage; the swap drops the old one at install.
         let mut dropped_wallpaper_id: Option<Option<String>> = None;
         if let Content::Scene(old) = &self.content {
             dropped_wallpaper_id = Some(old.wallpaper_id.clone());
-        }
-        if matches!(self.content, Content::Scene(_)) {
-            self.content = Content::None;
-            release_gpu_and_heap(device);
         }
         let installed_size = done.monitor_size;
         let done_generation = done.generation;
@@ -5279,9 +5334,10 @@ impl MonitorRenderer {
             host.photo_done_host_generation(&self.monitor_id),
             done_generation,
         ) {
-            if let Some(dropped_id) = dropped_wallpaper_id.clone() {
-                self.diag_clear = Some(dropped_id);
-            }
+            // Superseded during the GPU stage: discard only the built
+            // replacement. The previous scene is still installed in
+            // `self.content` (never cleared above), keeps rendering, and
+            // keeps its diagnostics — no `diag_clear` for it.
             if let Ok(state) = loaded {
                 // Not `discard(state)` (which frees on the reaper thread):
                 // a built `SceneState` is not `Send` (its embedded-video
@@ -5292,14 +5348,15 @@ impl MonitorRenderer {
         }
         if scene_blocked(&desc) {
             if let Ok(state) = loaded {
-                let new_id = state.wallpaper_id.clone();
                 drop(state);
-                if let Some(dropped_id) = dropped_wallpaper_id.clone() {
-                    if dropped_id != new_id {
-                        self.diag_clear = Some(dropped_id);
-                    }
-                }
-            } else if let Some(dropped_id) = dropped_wallpaper_id.clone() {
+            }
+            // Clear the dropped scene's UI diagnostics like the
+            // load-failure arm below — including a same-wallpaper
+            // replacement (`dropped == new`): the blocked scene is
+            // dropped by `fail_scene` and no new scene will replace its
+            // list, so gating on a different wallpaper stranded the
+            // stale diagnostics forever.
+            if let Some(dropped_id) = dropped_wallpaper_id.clone() {
                 self.diag_clear = Some(dropped_id);
             }
             self.fail_scene(device, rt, SCENE_BLOCKED_MESSAGE.into());
@@ -5317,10 +5374,10 @@ impl MonitorRenderer {
                         state.apply_properties(device, queue, &fresh.user_properties_json);
                         // Record this pass's replay (like the keep-path
                         // full apply in `sync_content`): the flush loop
-                        // must not re-apply a drained delta naming any of
-                        // these keys a second time this pass.
-                        self.pass_applied_property_keys
-                            .extend(property_keys(&fresh.user_properties_json));
+                        // must not re-apply a drained delta repeating any of
+                        // these (key, value) pairs a second time this pass.
+                        self.pass_applied_properties
+                            .extend(property_pairs(&fresh.user_properties_json));
                         // Keep the installed descriptor in sync with what
                         // was just replayed (mirror the keep path's
                         // `scene.desc = desc`): a stale copy would make the
@@ -5339,6 +5396,10 @@ impl MonitorRenderer {
                         self.diag_clear = Some(dropped_id);
                     }
                 }
+                // Swap `Content` only now, after the post-stage currency
+                // and blocked rechecks above passed: this drops the
+                // previous scene that stayed installed through the GPU
+                // stage.
                 self.content = Content::Scene(Box::new(state));
                 // The scene renders directly (no photo transition into it):
                 // drop the previous frame's layers and any transition into
@@ -5369,7 +5430,14 @@ impl MonitorRenderer {
                 // (mirrors `finish_photo`'s reset on successful install).
                 self.scene_retry_at = None;
                 self.scene_retry_attempt = 0;
-                release_free_memory();
+                // The swap above dropped the previous scene: poll so wgpu
+                // destroys its textures before the heap trim (the poll the
+                // pre-stage clear used to do, now at install).
+                if dropped_wallpaper_id.is_some() {
+                    release_gpu_and_heap(device);
+                } else {
+                    release_free_memory();
+                }
                 tracing::debug!(
                     "scene {}: render thread busy {:?} for this switch",
                     desc.scene_file,
@@ -7189,13 +7257,22 @@ fn run_renderer(
                 scene.video_dispatch_deferred = false;
             }
         }
-        let snapshot = host.monitors_snapshot();
+        // Drain render events *before* the snapshot: a property change
+        // merges into the host descriptor before its event is queued
+        // (`merge_scene_properties`, then `push_render_event`), so every
+        // drained delta's merge is already in the snapshot taken here and
+        // this pass's keep-path/replay full applies deliver it — the flush
+        // loop then dedupes by exact (key, value) pair. Snapshot-first
+        // (the old order) drained merges that landed after the snapshot:
+        // the full apply used the pre-merge descriptor and the key-only
+        // dedupe dropped the newer delta for the same key.
         let events = host.drain_render_events();
+        let snapshot = host.monitors_snapshot();
         // New pass: no scene has applied properties yet this pass (the
         // sync/finish full applies below record theirs; see
-        // `MonitorRenderer::pass_applied_property_keys`).
+        // `MonitorRenderer::pass_applied_properties`).
         for m in monitors.iter_mut() {
-            m.pass_applied_property_keys.clear();
+            m.pass_applied_properties.clear();
         }
 
         let mut animating = false;
@@ -7443,16 +7520,21 @@ fn run_renderer(
                 } in &events
                 {
                     if scene.wallpaper_id.as_deref() == Some(wallpaper_id.as_str()) {
-                        // Skip delta keys this pass's full apply already
-                        // delivered (the keep-path apply in `sync_content`
-                        // or the replay in `finish_scene`): re-applying
-                        // them here would double-apply the same change.
+                        // Skip delta (key, value) pairs this pass's full
+                        // apply already delivered (the keep-path apply in
+                        // `sync_content` or the replay in `finish_scene`):
+                        // re-applying them here would double-apply the same
+                        // change. A pair with a newer value is kept.
                         let Some(changed_json) =
-                            delta_properties_excluding(changed_json, &m.pass_applied_property_keys)
+                            delta_properties_excluding(changed_json, &m.pass_applied_properties)
                         else {
                             continue;
                         };
+                        let applied_pairs = property_pairs(&changed_json);
                         scene.apply_properties(&gpu.device, &gpu.queue, &changed_json);
+                        // Record the pairs just applied so a later delta in
+                        // this same batch repeating one is not re-applied.
+                        m.pass_applied_properties.extend(applied_pairs);
                         // Keep the descriptor in sync with the live-applied
                         // delta (merged, like `merge_scene_properties` on
                         // the host): the next generation-bump reapply in
@@ -8297,16 +8379,37 @@ mod tests {
 
     #[test]
     fn delta_properties_excluding_skips_keys_applied_this_pass() {
-        let applied = property_keys(r#"{"a":1,"b":2}"#);
-        assert_eq!(applied, HashSet::from(["a".to_string(), "b".to_string()]));
-        // Every delta key already applied by this pass's full apply: skip.
-        assert_eq!(delta_properties_excluding(r#"{"a":9}"#, &applied), None);
+        let applied = property_pairs(r#"{"a":1,"b":2}"#);
         assert_eq!(
-            delta_properties_excluding(r#"{"a":9,"b":8}"#, &applied),
+            applied,
+            HashSet::from([
+                ("a".to_string(), "1".to_string()),
+                ("b".to_string(), "2".to_string())
+            ])
+        );
+        assert_eq!(
+            property_keys(r#"{"a":1,"b":2}"#),
+            HashSet::from(["a".to_string(), "b".to_string()])
+        );
+        // Every delta pair already applied by this pass's full apply: skip.
+        assert_eq!(delta_properties_excluding(r#"{"a":1}"#, &applied), None);
+        assert_eq!(
+            delta_properties_excluding(r#"{"a":1,"b":2}"#, &applied),
             None
         );
-        // A partially applied delta keeps only the unapplied keys.
-        let filtered = delta_properties_excluding(r#"{"a":9,"c":3}"#, &applied).expect("c remains");
+        // Same key with a newer value was not applied: it stays.
+        assert_eq!(
+            delta_properties_excluding(r#"{"a":9}"#, &applied).as_deref(),
+            Some(r#"{"a":9}"#)
+        );
+        // Object key order inside a value does not defeat the dedupe.
+        let nested = property_pairs(r#"{"a":{"y":2,"x":1}}"#);
+        assert_eq!(
+            delta_properties_excluding(r#"{"a":{"x":1,"y":2}}"#, &nested),
+            None
+        );
+        // A partially applied delta keeps only the unapplied pairs.
+        let filtered = delta_properties_excluding(r#"{"a":1,"c":3}"#, &applied).expect("c remains");
         let map: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(&filtered).unwrap();
         assert_eq!(map.keys().collect::<Vec<_>>(), vec!["c"]);

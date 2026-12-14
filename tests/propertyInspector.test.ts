@@ -583,3 +583,34 @@ describe('Import URL and slug parser', () => {
     });
   });
 });
+
+// Round-52 #95: importLinks percent-DECODED guard legs — a failed-workshop
+// URL whose marker segments are percent-encoded still hits the terminal
+// guard (decoded + Rust-trimmed + lowercased) and returns null instead of
+// falling through to a bogus 'filedetails' album slug; malformed percent
+// sequences degrade byte-wise (only exact ASCII marker matches guard).
+describe('round-52 #95 parseImportLink percent-decoded guard', () => {
+  const guardedNulls = [
+    'https://steamcommunity.com/%73haredfiles/filedetails/?id=abc',
+    'https://steamcommunity.com/sharedfiles/file%64etails/?id=abc',
+    'https://steamcommunity.com/sharedfiles/%20filedetails%20?id=abc',
+    'https://steamcommunity.com/%77orkshop/filedetails/?id=abc',
+    'https://steamcommunity.com/sharedfiles/%66iledetails?id=abc',
+    'https://steamcommunity.com/sharedfiles/filedetails%C2%85?id=abc',
+    'https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371%26x',
+  ];
+  for (const input of guardedNulls) {
+    it(`percent-encoded marker guard-nulls: ${input}`, () => {
+      expect(parseImportLink(input)).toBeNull();
+    });
+  }
+  it('malformed percent in the sharedfiles segment misses the marker byte-wise and falls through to the album slug (fallback limit pin)', () => {
+    expect(parseImportLink('https://steamcommunity.com/%73haredfiles%zz/filedetails/?id=abc')).toEqual({
+      kind: 'photo_album', albumSlug: 'filedetails',
+    });
+    // Malformed percent in the TERMINAL segment: byte-wise decode leaves
+    // '%zz' in place, so the marker misses — and the raw tail is not a
+    // valid slug either, so the whole input is null.
+    expect(parseImportLink('https://steamcommunity.com/sharedfiles/file%64etails%zz?id=abc')).toBeNull();
+  });
+});

@@ -1056,6 +1056,38 @@ fn is_video_host_alias(folded: &str) -> bool {
         && rest.get(5..).is_some_and(suffix_then_ht)
 }
 
+/// Whether an already-folded (`fold_str`) single segment normalizes to
+/// the reserved video-host page (or an 8.3 alias of it): dot runs
+/// collapsed, any ADS `:` suffix dropped, and leading/trailing DOS
+/// junk (dot/comma/space/tab) trimmed — mirroring the reserved
+/// candidate computation in `open_asset`. `sanitize_virtual_path`
+/// consults this BEFORE its trailing-junk/colon rejects so a
+/// reserved spelling (`__video_host__.html.`, `…html:hidden`,
+/// `…html,`) normalizes to the canonical reserved name instead of
+/// being rejected before the reserved guard ever sees it.
+fn reserved_video_host_spelling(seg_folded: &str) -> bool {
+    let mut collapsed = String::with_capacity(seg_folded.len());
+    let mut prev_dot = false;
+    for ch in seg_folded.chars() {
+        if ch == '.' {
+            if prev_dot {
+                continue;
+            }
+            prev_dot = true;
+        } else {
+            prev_dot = false;
+        }
+        collapsed.push(ch);
+    }
+    let candidate = collapsed
+        .split(':')
+        .next()
+        .unwrap_or(&collapsed)
+        .trim_start_matches(['.', ',', ' ', '\t', '\n', '\r'])
+        .trim_end_matches(['.', ' ', '\t', '\n', '\r', ',']);
+    candidate == RESERVED_VIDEO_HOST_PAGE || is_video_host_alias(candidate)
+}
+
 /// Whether the OPENED handle still denotes the file at `path`. Both sides use
 /// `metadata` (the following stat family): `File::metadata` stats the handle
 /// itself, and callers pass the CANONICAL target path, whose `metadata` is the
@@ -1497,7 +1529,8 @@ impl WeVirtualFileSystem {
         // only literal separators at the very start are stripped (existing behavior).
         let normalized = normalized.trim_start_matches('/');
         let mut segments: Vec<&str> = Vec::new();
-        for seg in normalized.split('/') {
+        let seg_total = normalized.split('/').count();
+        for (seg_idx, seg) in normalized.split('/').enumerate() {
             if seg.is_empty() || seg == "." {
                 continue;
             }
@@ -1600,6 +1633,17 @@ impl WeVirtualFileSystem {
                     | "LPT8"
                     | "LPT9"
             );
+            // Reserved-page spellings normalize BEFORE the trailing/
+            // colon rejects below: a sole-segment spelling that folds
+            // to the reserved video-host page (`__video_host__.html.`,
+            // `…html:hidden`, 8.3 aliases with trailing junk) is
+            // pushed under its canonical name (and `open_asset` then
+            // serves the builtin) instead of being rejected here —
+            // the dot-collapse spellings (`__video_host__..html`)
+            // already resolve that way, trailing spellings must too.
+            let reserved_spelling = segments.is_empty()
+                && seg_idx + 1 == seg_total
+                && reserved_video_host_spelling(&seg_folded);
             // The traversal/ADS/trailing checks run on the FOLDED segment,
             // not the raw one: fullwidth forms (`..` in `．．`, a fullwidth
             // colon, a fullwidth trailing space/dot) are the same segment
@@ -1607,7 +1651,7 @@ impl WeVirtualFileSystem {
             // covers space, tab, comma and dot.
             if seg_folded == ".."
                 || seg_folded.contains('\0')
-                || seg_folded.contains(':')
+                || (seg_folded.contains(':') && !reserved_spelling)
                 // Folded separators: folding created a `/` or `\` INSIDE
                 // this segment (fullwidth `／`/`＼`, small-form `﹨`) that
                 // the separator split above never saw. Other layers fold
@@ -1617,7 +1661,8 @@ impl WeVirtualFileSystem {
                 || seg_folded.contains(['/', '\\'])
                 || seg_folded.trim().is_empty()
                 || reserved_device
-                || (seg_folded.len() > 1
+                || (!reserved_spelling
+                    && seg_folded.len() > 1
                     && seg_folded.ends_with([
                         ' ',
                         '\t',
@@ -1634,7 +1679,11 @@ impl WeVirtualFileSystem {
             {
                 return Err(rejected());
             }
-            segments.push(seg);
+            segments.push(if reserved_spelling {
+                RESERVED_VIDEO_HOST_PAGE
+            } else {
+                seg
+            });
         }
         // Drive-relative forms like `C:foo` carry a prefix in the first segment.
         if segments
@@ -1998,6 +2047,27 @@ mod tests {
             "__video_host__..html",
             "__video_host__...html",
         ] {
+            assert_eq!(vfs.read_bytes(p).unwrap(), builtin, "{p}");
+        }
+        // Trailing-junk / ADS spellings of the reserved page normalize
+        // in sanitize (before its trailing/colon rejects) to the
+        // canonical reserved name, so they shadow to the builtin
+        // exactly like the dot-collapse spellings above.
+        for p in [
+            "__video_host__.html.",
+            "__video_host__.html..",
+            "__video_host__.html,",
+            "__video_host__.html\u{3002}",
+            "__video_host__.html:hidden",
+            "__video_host__.html:",
+            "__VIDE~1.HTM.",
+            "./__video_host__.html.",
+        ] {
+            assert_eq!(
+                WeVirtualFileSystem::sanitize_virtual_path(p).unwrap(),
+                "__video_host__.html",
+                "{p}"
+            );
             assert_eq!(vfs.read_bytes(p).unwrap(), builtin, "{p}");
         }
         // Default-ignorable code points delete in the fold (UTS #39

@@ -223,11 +223,30 @@ pub fn serve(
     // any-level NUL sweep below is accumulated into a flag per level
     // instead — total work stays linear-per-level with no quadratic
     // retained-clone blowup. Every produced level is checked before any
-    // break so the sweep still sees it.
+    // break so the sweep still sees it. A cumulative scanned-bytes
+    // budget (~8× the input, enforced in the loop) bounds the
+    // slow-shrink quadratic case: past it the request is rejected
+    // rather than decoded to stability.
     let mut current = uri.path().to_string();
     let max_decode_levels = current.len();
     let mut has_nul_at_any_level = current.contains('\0') || current.contains("%00");
+    // Total-work budget: every level re-scans the whole (shrinking)
+    // string, so a path crafted to shrink by a couple of bytes per
+    // level (one `%25` decode amid long padding) costs O(n²) work
+    // for O(n) input. Cap the CUMULATIVE scanned bytes at ~8× the
+    // input length — legitimate nesting (triple/quadruple encoding)
+    // stabilizes within a few full passes — and reject past the cap
+    // instead of decoding to stability.
+    let input_len = current.len();
+    let work_budget = input_len.saturating_mul(8);
+    let mut scanned_bytes = 0usize;
+    let mut decode_over_budget = false;
     for _ in 0..max_decode_levels {
+        scanned_bytes = scanned_bytes.saturating_add(current.len());
+        if scanned_bytes > work_budget && !current.is_empty() {
+            decode_over_budget = true;
+            break;
+        }
         let next = percent_decode(&current);
         if next == current {
             break;
@@ -238,6 +257,9 @@ pub fn serve(
         if !shrinks {
             break;
         }
+    }
+    if decode_over_budget {
+        return plain_response(StatusCode::BAD_REQUEST, b"Bad Request", include_body);
     }
     let fully_decoded = current;
     // A decoded NUL truncates the path at the C/NTFS layers downstream
@@ -604,5 +626,21 @@ mod tests {
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         assert!(res.body().is_empty());
         assert_eq!(res.headers()[header::CONTENT_LENGTH], "11"); // "Bad Request"
+    }
+
+    #[test]
+    fn slow_shrink_deep_nesting_is_rejected_by_the_work_budget() {
+        // One encoded char nested 100 deep behind long padding:
+        // every decode level shrinks the string by only 2 bytes
+        // while re-scanning all of it (quadratic without a budget).
+        // The ~8x-input cumulative budget rejects it instead.
+        let path = format!("{}%{}41", "a".repeat(4000), "25".repeat(100));
+        let res = serve(None, "main", req(&path, None));
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        // A shallow nesting of the same shape still decodes fully
+        // (404 here only because no VFS is mounted).
+        let shallow = format!("{}%252541", "a".repeat(64));
+        let res = serve(None, "main", req(&shallow, None));
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 }

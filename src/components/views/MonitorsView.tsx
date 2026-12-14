@@ -28,6 +28,13 @@ const isPinnedNativeWallpaperType = (type: unknown): boolean => {
   return canonical === 'video' || canonical === 'web' || isApplicationWallpaperType(type);
 };
 
+/** One guarded `type` read off a resolved wallpaper item: a throwing
+ *  getter (or a null/foreign item) reads as undefined — not pinned —
+ *  instead of throwing through the span-source pinned checks. */
+const guardedWallpaperTypeOf = (item: unknown): unknown => {
+  try { return (item as { type?: unknown } | null | undefined)?.type; } catch { return undefined; }
+};
+
 /** Display name with a stable fallback when the backend sends an empty one.
  *  Non-string guards: a numeric/object `name` has no `.trim` (calling it
  *  throws) and a throwing getter must not escape — each field is read
@@ -133,12 +140,21 @@ export const snapshotMonitors = (list: unknown): MonitorInfo[] => {
           // Geometry evidence preserved as raw guarded copies (the typed
           // MonitorInfo carries no coordinate fields today): dropping them
           // here would lose the geometry-origin span evidence downstream
-          // (`geometryOriginMonitor` reads x/y, originX/originY, origin.{x,y}).
+          // (`geometryOriginMonitor` reads x/y, originX/originY,
+          // origin_x/origin_y, positionX/positionY, position_x/position_y,
+          // origin.{x,y} and position.{x,y}).
           x: readField('x'),
           y: readField('y'),
           originX: readField('originX'),
           originY: readField('originY'),
+          origin_x: readField('origin_x'),
+          origin_y: readField('origin_y'),
+          positionX: readField('positionX'),
+          positionY: readField('positionY'),
+          position_x: readField('position_x'),
+          position_y: readField('position_y'),
           origin: readField('origin'),
+          position: readField('position'),
           scaleFactor: readField('scaleFactor'),
           refreshRateHz: readField('refreshRateHz'),
           isPrimary: readField('isPrimary'),
@@ -510,7 +526,7 @@ export function spanSourceMonitor(
   const countsTowardGroupThreshold = (m: MonitorInfo): boolean => {
     if (!wallpapers) return true;
     const item = currentWallpaperForMonitor(m, wallpapers, photoStatus ?? null).wallpaper;
-    if (item && isPinnedNativeWallpaperType(item.type)) return false;
+    if (item && isPinnedNativeWallpaperType(guardedWallpaperTypeOf(item))) return false;
     return isSpanEligibleMonitor(m, monitors, wallpapers, photoStatus ?? null);
   };
   const candidates = list.filter((m) => {
@@ -521,7 +537,7 @@ export function spanSourceMonitor(
     if (!group || group.filter(countsTowardGroupThreshold).length < 2) return false;
     if (wallpapers) {
       const item = currentWallpaperForMonitor(m, wallpapers, photoStatus ?? null).wallpaper;
-      if (item && isPinnedNativeWallpaperType(item.type)) return false;
+      if (item && isPinnedNativeWallpaperType(guardedWallpaperTypeOf(item))) return false;
     }
     return true;
   });
@@ -548,7 +564,7 @@ export function spanSourceMonitor(
   if (spanMode && primary) {
     if (!wallpapers) return primary;
     const item = currentWallpaperForMonitor(primary, wallpapers, photoStatus ?? null).wallpaper;
-    if (!(item && isPinnedNativeWallpaperType(item.type))) return primary;
+    if (!(item && isPinnedNativeWallpaperType(guardedWallpaperTypeOf(item)))) return primary;
   }
   return null;
 }
@@ -1219,28 +1235,39 @@ export const MonitorsView: React.FC = () => {
       // changing getter read as "no application wallpaper" instead of
       // throwing the pick (skipping the trust gate by throw). The first
       // id-matching snapshot decides, exactly as the old find did.
-      const appWallpaper = ((): { item: unknown; wallpaperId: string } | null => {
+      const appWallpaper = ((): { item: unknown; wallpaperId: string; type: unknown } | null => {
         try {
           for (const snap of snapshotWallpapers(wallpapers)) {
             if (snap.wallpaperId !== source.wallpaperId) continue;
             if (!isApplicationWallpaperType(snap.type)) return null;
-            return { item: snap.item, wallpaperId: typeof snap.wallpaperId === 'string' ? snap.wallpaperId : source.wallpaperId };
+            return { item: snap.item, wallpaperId: typeof snap.wallpaperId === 'string' ? snap.wallpaperId : source.wallpaperId, type: snap.type };
           }
           return null;
         } catch { return null; }
       })();
       if (appWallpaper) {
+        // Plain trust snapshot {type, wallpaperId, title} captured ONCE
+        // before the await (title via the guarded fallback): the trust
+        // gate re-reads those three fields, so passing the raw item let
+        // a throwing/changing getter pair a different identity with this
+        // prompt — and re-read the title after the await for the toasts.
+        const trustTitle = wallpaperTitleOf(appWallpaper.item);
+        const trustWallpaper: Pick<WallpaperItem, 'wallpaperId' | 'title' | 'type'> = {
+          type: appWallpaper.type as WallpaperItem['type'],
+          wallpaperId: appWallpaper.wallpaperId,
+          title: trustTitle,
+        };
         beginTrustConfirmFlight(appWallpaper.wallpaperId);
         try {
-          if (!await ensureApplicationTrusted(appWallpaper.item as WallpaperItem)) {
-            if (isCurrent()) toast.info(`“${wallpaperTitleOf(appWallpaper.item)}” was not run — it needs your trust first.`);
+          if (!await ensureApplicationTrusted(trustWallpaper)) {
+            if (isCurrent()) toast.info(`“${trustTitle}” was not run — it needs your trust first.`);
             return;
           }
           forgetUntrusted(appWallpaper.wallpaperId);
           // Recompute the label after the grant: the pre-trust label says "not trusted".
           label = label.replace(/\s*\(Application — not trusted\)$/, '');
         } catch (err) {
-          if (isCurrent()) toast.error(err, `Could not check trust for ${wallpaperTitleOf(appWallpaper.item)}`);
+          if (isCurrent()) toast.error(err, `Could not check trust for ${trustTitle}`);
           return;
         } finally {
           endTrustConfirmFlight(appWallpaper.wallpaperId);
@@ -1535,8 +1562,16 @@ export const MonitorsView: React.FC = () => {
             // a throwing/non-string/whitespace title reads as 'Wallpaper'
             // in both toasts, never a late throwing read after the await.
             const wallpaperTitle = wallpaperTitleOf(appWallpaper.item);
+            // Plain trust snapshot {type, wallpaperId, title} (title
+            // already captured above): the gate re-reads those fields,
+            // so the raw hostile item is never handed over.
+            const trustWallpaper: Pick<WallpaperItem, 'wallpaperId' | 'title' | 'type'> = {
+              type: appWallpaper.type as WallpaperItem['type'],
+              wallpaperId: appWallpaper.wallpaperId,
+              title: wallpaperTitle,
+            };
             beginTrustConfirmFlight(appWallpaper.wallpaperId);
-            try { trusted = await ensureApplicationTrusted(appWallpaper.item as WallpaperItem); }
+            try { trusted = await ensureApplicationTrusted(trustWallpaper); }
             catch (err) {
               // Epoch-guard: a clone superseded while the trust check was in
               // flight (a newer clone, or a picker pick) must not toast.

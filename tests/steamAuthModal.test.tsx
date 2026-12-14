@@ -2143,3 +2143,111 @@ describe('<SteamAuthModal />', () => {
     expect(ctx.rects.length).toBeGreaterThan(0);
   });
 });
+
+describe('round-52 #94/#95 SteamAuthModal legs', () => {
+  it('round-52 #94: Verify-BUTTON-focused park — submitting from the focused Verify button parks focus on the heading for the whole verifying flight (not <body>), and the settle refocuses the code input from that park', async () => {
+    const unlisten = await initStoreListeners();
+    try {
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true });
+        render(<SteamAuthModal />);
+      });
+      fireEvent.click(screen.getByText('Username and code'));
+      fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+      fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw' } });
+      await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+      await act(async () => {
+        listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'totp', prompt: 'Enter the code' } } as never);
+      });
+      fireEvent.change(screen.getByPlaceholderText('Authenticator 2FA Code'), { target: { value: 'AB12C' } });
+      const heading = screen.getByRole('heading', { name: 'Sign in to Steam' });
+      const verifyBtn = screen.getByRole('button', { name: 'Verify code' }) as HTMLButtonElement;
+      // Focus the BUTTON itself (not the code input): its onFocus arms
+      // the verify-button record the verifying-start park requires.
+      await act(async () => { verifyBtn.focus(); });
+      expect(document.activeElement).toBe(verifyBtn);
+      let releaseSubmit!: (v: unknown) => void;
+      const submitGate = new Promise<unknown>((resolve) => { releaseSubmit = resolve; });
+      invokeMock.mockImplementationOnce(() => submitGate);
+      // Browser disable-drop replayed at the commit: a real browser
+      // drops the focused Verify button's focus to <body> when the
+      // verifying render disables it, BEFORE effects run. jsdom keeps
+      // focus on the disabled button, so blur it in the capture phase
+      // of the same click (pre-commit), letting the park effect see
+      // the dropped focus exactly as the browser commit produced it.
+      const dropFocusOnClick = (e: Event) => { if (e.target === verifyBtn) verifyBtn.blur(); };
+      window.addEventListener('click', dropFocusOnClick, true);
+      try {
+        await act(async () => { fireEvent.click(verifyBtn); });
+      } finally {
+        window.removeEventListener('click', dropFocusOnClick, true);
+      }
+      expect(screen.getByRole('button', { name: 'Verifying…' })).toBeTruthy();
+      // Parked on the heading for the whole flight — never stranded on
+      // <body> by the disabled button, and not on the code input.
+      expect(document.activeElement).toBe(heading);
+      expect(document.activeElement).not.toBe(document.body);
+      const codeInput = screen.getByPlaceholderText('Authenticator 2FA Code') as HTMLElement;
+      expect(document.activeElement).not.toBe(codeInput);
+      // Settle: the successful submit acks the prompt (need2Fa clears,
+      // the form unmounts) — the settle re-parks on the heading rather
+      // than stranding focus on <body> or the detached input.
+      await act(async () => { releaseSubmit(null); });
+      await vi.waitFor(() => expect(useAppStore.getState().need2Fa).toBeNull());
+      await vi.waitFor(() => expect(document.activeElement).toBe(heading));
+      expect(screen.queryByRole('button', { name: 'Verify code' })).toBeNull();
+      expect(document.activeElement).not.toBe(codeInput);
+    } finally {
+      unlisten();
+    }
+  });
+
+  it('round-52 #95: QR matrix FLIP-BETWEEN-PHASES (same mount) — usable paints, corrupt swaps to the retry state with no draw, a new usable size repaints at the new dimensions, and signing-in flips keep the corrupt>Generating priority without remounting', async () => {
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true, steamSigningIn: false, qrMatrix: [[true, false], [false, true]] as never });
+      render(<SteamAuthModal />);
+    });
+    expect(document.querySelector('canvas')).toBeTruthy();
+    expect(screen.getByText('QR code ready')).toBeTruthy();
+    const rectsAfterFirstPaint = ctx.rects.length;
+    expect(rectsAfterFirstPaint).toBeGreaterThan(0);
+    // Flip usable → corrupt (ragged): retry state, canvas gone, NO draw.
+    await act(async () => {
+      useAppStore.setState({ qrMatrix: [[true], 'not-a-row'] as never });
+    });
+    expect(document.querySelector('canvas')).toBeNull();
+    expect(screen.queryByText('QR code ready')).toBeNull();
+    expect(screen.getByRole('button', { name: /Show QR code|New QR code/ })).toBeTruthy();
+    expect(ctx.rects.length).toBe(rectsAfterFirstPaint);
+    // Flip corrupt → usable at a NEW size: canvas returns at 3 cols.
+    await act(async () => {
+      useAppStore.setState({ qrMatrix: [[true, true, false], [false, true, false], [true, false, true]] as never });
+    });
+    const canvas = document.querySelector('canvas') as HTMLCanvasElement;
+    expect(canvas).toBeTruthy();
+    expect(screen.getByText('QR code ready')).toBeTruthy();
+    expect(canvas.width).toBe((3 + 8) * 5);
+    expect(ctx.rects.length).toBeGreaterThan(rectsAfterFirstPaint);
+    // Flip signing-in on with the usable matrix: still paints.
+    await act(async () => { useAppStore.setState({ steamSigningIn: true }); });
+    expect(document.querySelector('canvas')).toBeTruthy();
+    expect(screen.queryByText('Generating Steam QR session...')).toBeNull();
+    // Flip to corrupt WHILE signing in: retry outranks Generating.
+    const rectsBeforeCorrupt = ctx.rects.length;
+    await act(async () => {
+      useAppStore.setState({ qrMatrix: [[false, false], [false, false]] as never });
+    });
+    expect(document.querySelector('canvas')).toBeNull();
+    expect(screen.queryByText('Generating Steam QR session...')).toBeNull();
+    expect(screen.queryByText('QR code ready')).toBeNull();
+    expect(screen.getByRole('button', { name: /Show QR code|New QR code/ })).toBeTruthy();
+    expect(ctx.rects.length).toBe(rectsBeforeCorrupt);
+    // Flip back to usable while signing in: paints again.
+    await act(async () => {
+      useAppStore.setState({ qrMatrix: [[true, false], [false, true]] as never });
+    });
+    expect(document.querySelector('canvas')).toBeTruthy();
+    expect(screen.getByText('QR code ready')).toBeTruthy();
+    expect(ctx.rects.length).toBeGreaterThan(rectsBeforeCorrupt);
+  });
+});

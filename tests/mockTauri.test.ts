@@ -5881,3 +5881,330 @@ describe('round-51 #91 mockTauri legs', () => {
     }
   });
 });
+
+describe('round-52 #91 mockTauri legs', () => {
+  // Deterministic scheduler: queued steps fire only when pumped, unless
+  // `fireNow` is flipped for login-finish steps.
+  const makeBackend = () => {
+    const events: Array<[string, unknown]> = [];
+    const queue: Array<() => void> = [];
+    let fireNow = false;
+    const backend = createMockBackend(
+      (e, p) => events.push([e, p]),
+      (fn) => { if (fireNow) fn(); else queue.push(fn); },
+    );
+    const pump = () => { for (const fn of queue.splice(0)) fn(); };
+    const setFireNow = (v: boolean) => { fireNow = v; };
+    return { backend, events, queue, pump, setFireNow };
+  };
+  const track = (p: unknown) => {
+    const outcome: { settled: boolean; value: unknown; error: unknown } = { settled: false, value: undefined, error: undefined };
+    void Promise.resolve(p as Promise<unknown>).then(
+      (v) => { outcome.settled = true; outcome.value = v; },
+      (e) => { outcome.settled = true; outcome.error = e; },
+    );
+    return outcome;
+  };
+  const flushMicro = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); };
+  const signIn = async (h: ReturnType<typeof makeBackend>, username: string) => {
+    const p = h.backend.handle('steam_login_credentials', { username, password: 'pw52' });
+    const outcome = track(p);
+    h.setFireNow(true);
+    expect(() => h.backend.handle('steam_submit_2fa_code', { code: 'AB12C' })).not.toThrow();
+    h.setFireNow(false);
+    await flushMicro();
+    expect(outcome.value).toBe(username);
+    expect(h.backend.handle('steam_account')).toBe(username);
+    return outcome;
+  };
+  const progressOf = (h: ReturnType<typeof makeBackend>) =>
+    h.events.filter(([e]) => e === 'steam-download://progress').map(([, p]) => p as Record<string, unknown>);
+
+  it('steam_login_credentials VALIDATION matrix: empty/CRLF/non-string password, password-before-username precedence, trimmed username, leading -, internal whitespace incl NEL, control/format/bidi — all throw the backend texts; spaces-only password is VALID', async () => {
+    const cases: Array<{ label: string; args: Record<string, unknown>; expected: string }> = [
+      { label: 'empty password', args: { username: 'ian52', password: '' }, expected: 'Steam password must not be empty' },
+      { label: 'non-string password (number)', args: { username: 'ian52', password: 42 }, expected: 'Steam password must not be empty' },
+      { label: 'non-string password (null)', args: { username: 'ian52', password: null }, expected: 'Steam password must not be empty' },
+      { label: 'missing password', args: { username: 'ian52' }, expected: 'Steam password must not be empty' },
+      { label: 'CRLF password', args: { username: 'ian52', password: 'a\r\nb' }, expected: 'Steam password must not contain line breaks' },
+      { label: 'CR-only password', args: { username: 'ian52', password: 'a\rb' }, expected: 'Steam password must not contain line breaks' },
+      { label: 'LF-only password', args: { username: 'ian52', password: 'a\nb' }, expected: 'Steam password must not contain line breaks' },
+      { label: 'newline-only password (non-empty: line-break error, not empty)', args: { username: 'ian52', password: '\n' }, expected: 'Steam password must not contain line breaks' },
+      { label: 'password precedence: empty pw beats bad username', args: { username: '-bad', password: '' }, expected: 'Steam password must not be empty' },
+      { label: 'password precedence: CRLF pw beats bad username', args: { username: '-bad', password: 'a\nb' }, expected: 'Steam password must not contain line breaks' },
+      { label: 'empty username', args: { username: '', password: 'pw' }, expected: 'Invalid Steam account name' },
+      { label: 'whitespace-only username', args: { username: '   ', password: 'pw' }, expected: 'Invalid Steam account name' },
+      { label: 'non-string username', args: { username: 42, password: 'pw' }, expected: 'Invalid Steam account name' },
+      { label: 'missing username', args: { password: 'pw' }, expected: 'Invalid Steam account name' },
+      { label: 'leading dash', args: { username: '-ian52', password: 'pw' }, expected: 'Invalid Steam account name' },
+      { label: 'leading dash after trim', args: { username: '  -ian52  ', password: 'pw' }, expected: 'Invalid Steam account name' },
+      { label: 'internal space', args: { username: 'ia n52', password: 'pw' }, expected: 'Invalid Steam account name' },
+      { label: 'internal tab', args: { username: 'ia\tn52', password: 'pw' }, expected: 'Invalid Steam account name' },
+      { label: 'internal NEL (U+0085 is Rust whitespace)', args: { username: 'ia\u0085n52', password: 'pw' }, expected: 'Invalid Steam account name' },
+      { label: 'internal NBSP', args: { username: 'ia\u00a0n52', password: 'pw' }, expected: 'Invalid Steam account name' },
+      { label: 'C0 control', args: { username: 'ia\u0001n52', password: 'pw' }, expected: 'Invalid Steam account name' },
+      { label: 'DEL control', args: { username: 'ia\u007fn52', password: 'pw' }, expected: 'Invalid Steam account name' },
+      { label: 'C1 control', args: { username: 'ia\u0080n52', password: 'pw' }, expected: 'Invalid Steam account name' },
+      { label: 'ZWSP format', args: { username: 'ia\u200bn52', password: 'pw' }, expected: 'Invalid Steam account name' },
+      { label: 'word joiner format', args: { username: 'ia\u2060n52', password: 'pw' }, expected: 'Invalid Steam account name' },
+      { label: 'BOM/ZWNBSP format (not trimmed by Rust trim)', args: { username: '\ufeffian52', password: 'pw' }, expected: 'Invalid Steam account name' },
+      { label: 'bidi override RLO', args: { username: 'ia\u202en52', password: 'pw' }, expected: 'Invalid Steam account name' },
+      { label: 'bidi isolate LRI', args: { username: 'ia\u2066n52', password: 'pw' }, expected: 'Invalid Steam account name' },
+      { label: 'Arabic letter mark', args: { username: 'ia\u061cn52', password: 'pw' }, expected: 'Invalid Steam account name' },
+      { label: 'Mongolian vowel separator', args: { username: 'ia\u180en52', password: 'pw' }, expected: 'Invalid Steam account name' },
+    ];
+    for (const { label, args, expected } of cases) {
+      const h = makeBackend();
+      expect(() => h.backend.handle('steam_login_credentials', args), label).toThrow(expected);
+      expect(h.backend.handle('steam_account'), label).toBeNull();
+    }
+    // Spaces-only password is VALID (non-empty, no line breaks): the
+    // login starts and finishes; the username is Rust-trimmed
+    // (surrounding spaces AND NEL) before it becomes the account.
+    {
+      const h = makeBackend();
+      const p = h.backend.handle('steam_login_credentials', { username: '\u0085  trim52\t', password: '   ' });
+      const outcome = track(p);
+      h.setFireNow(true);
+      h.backend.handle('steam_submit_2fa_code', { code: 'AB12C' });
+      h.setFireNow(false);
+      await flushMicro();
+      expect(outcome.value).toBe('trim52');
+      expect(h.backend.handle('steam_account')).toBe('trim52');
+    }
+    // Tab/newline INSIDE the password edges is line-break territory,
+    // but a tab-only password has no CR/LF: valid.
+    {
+      const h = makeBackend();
+      const outcome = track(h.backend.handle('steam_login_credentials', { username: 'tabpw52', password: '\t' }));
+      h.setFireNow(true);
+      h.backend.handle('steam_submit_2fa_code', { code: 'AB12C' });
+      h.setFireNow(false);
+      await flushMicro();
+      expect(outcome.value).toBe('tabpw52');
+    }
+  });
+
+  it('invalid credentials attempt does NOT supersede a pending login; VALID attempts supersede across QR/credentials in both directions', async () => {
+    const h = makeBackend();
+    // Credentials pending → invalid attempt (bad password shape) throws
+    // and the original is untouched (still finishable).
+    const first = track(h.backend.handle('steam_login_credentials', { username: 'first52', password: 'pw' }));
+    expect(() => h.backend.handle('steam_login_credentials', { username: '-bad', password: '' }))
+      .toThrow('Steam password must not be empty');
+    expect(() => h.backend.handle('steam_login_credentials', { username: 'ia n', password: 'pw' }))
+      .toThrow('Invalid Steam account name');
+    await flushMicro();
+    expect(first.settled).toBe(false); // not superseded by either invalid attempt
+    // Valid QR supersedes the pending credentials login.
+    const qr = track(h.backend.handle('steam_login_qr'));
+    await flushMicro();
+    expect(first.settled).toBe(true);
+    expect((first.error as Error).message).toBe('Steam sign-in was cancelled.');
+    expect(qr.settled).toBe(false);
+    // Valid credentials supersedes the pending QR.
+    const second = track(h.backend.handle('steam_login_credentials', { username: 'second52', password: 'pw' }));
+    await flushMicro();
+    expect(qr.settled).toBe(true);
+    expect((qr.error as Error).message).toBe('Steam sign-in was cancelled.');
+    expect(second.settled).toBe(false);
+    // Valid credentials supersedes valid credentials.
+    const third = track(h.backend.handle('steam_login_credentials', { username: 'third52', password: 'pw' }));
+    await flushMicro();
+    expect(second.settled).toBe(true);
+    expect((second.error as Error).message).toBe('Steam sign-in was cancelled.');
+    // The survivor finishes normally.
+    h.setFireNow(true);
+    h.backend.handle('steam_submit_2fa_code', { code: 'AB12C' });
+    h.setFireNow(false);
+    await flushMicro();
+    expect(third.value).toBe('third52');
+    expect(h.backend.handle('steam_account')).toBe('third52');
+    // QR → QR: the first QR rejects cancelled, the second stays pending
+    // until cancelled explicitly.
+    const qr1 = track(h.backend.handle('steam_login_qr'));
+    const qr2 = track(h.backend.handle('steam_login_qr'));
+    await flushMicro();
+    expect((qr1.error as Error).message).toBe('Steam sign-in was cancelled.');
+    expect(qr2.settled).toBe(false);
+    h.backend.handle('steam_cancel_login');
+    await flushMicro();
+    expect((qr2.error as Error).message).toBe('Steam sign-in was cancelled.');
+  });
+
+  it('credentials account-switch QUIESCE: a different account cancels in-flight downloads at login start AND at finish (during-switch starts quiesced at finish); same-account (ASCII case-insensitive) never quiesces; first sign-in never quiesces', async () => {
+    const h = makeBackend();
+    await signIn(h, 'alice52');
+    // (a) Different account at login START cancels pre-existing flights.
+    h.backend.handle('steam_download_workshop_item', { urlOrId: '3000000001', source: 'ggnetwork' });
+    const cancelBefore = progressOf(h).length;
+    const bobLogin = track(h.backend.handle('steam_login_credentials', { username: 'bob52', password: 'pw' }));
+    const atStart = progressOf(h).slice(cancelBefore);
+    expect(atStart).toEqual([expect.objectContaining({ workshopId: '3000000001', progressPercent: 0, state: 'cancelled' })]);
+    expect('error' in (atStart[0] as Record<string, unknown>)).toBe(false);
+    h.pump(); // queued steps of the cancelled download: silent, no row
+    expect(progressOf(h).some((p) => p.state === 'completed')).toBe(false);
+    expect((h.backend.handle('library_list_wallpapers') as Array<{ workshopId?: string }>).some((w) => w.workshopId === '3000000001')).toBe(false);
+    // (b) During-switch: a download STARTED while bob's login is pending
+    // (still authenticated as alice) is quiesced at FINISH.
+    h.backend.handle('steam_download_workshop_item', { urlOrId: '3000000002', source: 'ggnetwork' });
+    const beforeFinish = progressOf(h).length;
+    h.setFireNow(true);
+    h.backend.handle('steam_submit_2fa_code', { code: 'AB12C' });
+    h.setFireNow(false);
+    await flushMicro();
+    expect(bobLogin.value).toBe('bob52');
+    const atFinish = progressOf(h).slice(beforeFinish);
+    expect(atFinish).toEqual([expect.objectContaining({ workshopId: '3000000002', progressPercent: 0, state: 'cancelled' })]);
+    h.pump();
+    expect(progressOf(h).some((p) => p.workshopId === '3000000002' && p.state === 'completed')).toBe(false);
+    expect((h.backend.handle('library_list_wallpapers') as Array<{ workshopId?: string }>).some((w) => w.workshopId === '3000000002')).toBe(false);
+    // (c) Same account (case-insensitive) at start AND finish: no quiesce.
+    h.backend.handle('steam_download_workshop_item', { urlOrId: '3000000003', source: 'ggnetwork' });
+    const beforeSame = progressOf(h).length;
+    const sameLogin = track(h.backend.handle('steam_login_credentials', { username: 'BOB52', password: 'pw' }));
+    expect(progressOf(h).slice(beforeSame)).toEqual([]);
+    h.backend.handle('steam_download_workshop_item', { urlOrId: '3000000004', source: 'ggnetwork' });
+    h.setFireNow(true);
+    h.backend.handle('steam_submit_2fa_code', { code: 'AB12C' });
+    h.setFireNow(false);
+    await flushMicro();
+    expect(sameLogin.value).toBe('BOB52');
+    const sameWindow = progressOf(h).slice(beforeSame);
+    expect(sameWindow.some((p) => p.state === 'cancelled')).toBe(false);
+    h.pump();
+    expect(progressOf(h).some((p) => p.workshopId === '3000000003' && p.state === 'completed')).toBe(true);
+    expect(progressOf(h).some((p) => p.workshopId === '3000000004' && p.state === 'completed')).toBe(true);
+    expect((h.backend.handle('library_list_wallpapers') as Array<{ workshopId?: string }>).filter((w) => w.workshopId === '3000000003')).toHaveLength(1);
+  });
+
+  it('first sign-in (no previous account) does NOT quiesce downloads started during the pending attempt', async () => {
+    const h = makeBackend();
+    const login = track(h.backend.handle('steam_login_credentials', { username: 'first52', password: 'pw' }));
+    h.backend.handle('steam_download_workshop_item', { urlOrId: '3000000009', source: 'ggnetwork' });
+    h.setFireNow(true);
+    h.backend.handle('steam_submit_2fa_code', { code: 'AB12C' });
+    h.setFireNow(false);
+    await flushMicro();
+    expect(login.value).toBe('first52');
+    expect(progressOf(h).some((p) => p.state === 'cancelled')).toBe(false);
+    h.pump();
+    expect(progressOf(h).some((p) => p.workshopId === '3000000009' && p.state === 'completed')).toBe(true);
+  });
+
+  it('library_import_local PARITY matrix: canonical aliasing, uppercase ext, dotfile stem/ext, Kelvin ext rejection, slugify (no dash-collapse + 40-cap), re-import preservation, clone isolation', () => {
+    const h = makeBackend();
+    const rowFor = (id: string) => (h.backend.handle('library_list_wallpapers') as Array<Record<string, unknown>>)
+      .filter((w) => w.wallpaperId === id)[0];
+    const importLocal = (path: string) => h.backend.handle('library_import_local', { path }) as Record<string, unknown>;
+    // Canonical aliasing: dup separators, dot segments, trailing slash
+    // all hash to the SAME wallpaperId.
+    const a = importLocal('/Users/me/Videos/clip.mp4');
+    const b = importLocal('/Users/me//Videos/./clip.mp4');
+    const c = importLocal('/Users/me/Videos/sub/../clip.mp4');
+    const d = importLocal('/Users/me/Videos/clip.mp4/');
+    expect(b.wallpaperId).toBe(a.wallpaperId);
+    expect(c.wallpaperId).toBe(a.wallpaperId);
+    expect(d.wallpaperId).toBe(a.wallpaperId);
+    expect(String(a.wallpaperId)).toMatch(/^local:clip-[0-9a-f]+$/);
+    // Uppercase extension: video with the LOWERCASED canonical file name.
+    const upper = importLocal('/Users/me/Videos/CLIPUP.MP4');
+    expect(upper.type).toBe('video');
+    expect((upper.projectJson as { file: string }).file).toBe('clipup.mp4');
+    expect(String(upper.wallpaperId).startsWith('local:clipup-')).toBe(true);
+    // Dotfile folder: leading dot is NOT an extension separator —
+    // stem '.hidden', title '.hidden', slug 'hidden', scene type.
+    const dot = importLocal('/Users/me/.hidden');
+    expect(dot.type).toBe('scene');
+    expect(dot.title).toBe('.hidden');
+    expect(String(dot.wallpaperId).startsWith('local:hidden-')).toBe(true);
+    // Dotfile video-looking name: Rust extension() is null → reject.
+    expect(() => importLocal('/Users/me/.mp4')).toThrow('Choose a folder with project.json or a .mp4, .webm, .mov or .mkv video.');
+    // Kelvin-sign extension: folds to 'mkv' only under UNICODE folding
+    // (Rust ascii-fold rejects) → reject, and no row is added.
+    const rowsBeforeKelvin = (h.backend.handle('library_list_wallpapers') as unknown[]).length;
+    expect(() => importLocal('/Users/me/clip.m\u212Av')).toThrow('Choose a folder with project.json or a .mp4, .webm, .mov or .mkv video.');
+    expect((h.backend.handle('library_list_wallpapers') as unknown[]).length).toBe(rowsBeforeKelvin);
+    // Slugify: per-char mapping, NO dash-run collapsing, THEN trim.
+    const spaced = importLocal('/Users/me/My Cool  Wallpaper!!.mp4');
+    expect(String(spaced.wallpaperId).startsWith('local:my-cool--wallpaper-')).toBe(true);
+    // Slugify 40-char cap after mapping (then trailing-dash trim).
+    const longStem = importLocal(`/Users/me/${'a'.repeat(45)}.mp4`);
+    expect(String(longStem.wallpaperId)).toMatch(/^local:a{40}-[0-9a-f]+$/);
+    // Non-ASCII stem char maps to '-' then trims away at the edge.
+    const cafe = importLocal('/Users/me/café.mp4');
+    expect(String(cafe.wallpaperId).startsWith('local:caf-')).toBe(true);
+    expect(String(cafe.wallpaperId)).not.toContain('café');
+    // Re-import preservation: user edits + favorite survive a re-import
+    // of the same canonical path (ON CONFLICT metadata-only refresh).
+    const targetId = a.wallpaperId as string;
+    h.backend.handle('monitor_update_property', { wallpaperId: targetId, propKey: 'rain52', propValue: 'kept' });
+    h.backend.handle('monitor_update_adjustments', {
+      wallpaperId: targetId,
+      adjustments: { volume: 0.52, muted: true, audioSensitivity: 1, playbackSpeed: 1, fitMode: 'fill', zoom: 1, offsetX: 0, offsetY: 0, brightness: 0, contrast: 1, saturation: 1, hueShift: 0 },
+    });
+    h.backend.handle('library_set_favorite', { wallpaperId: targetId, favorite: true });
+    const re = importLocal('/Users/me//Videos/./clip.mp4');
+    expect(re.wallpaperId).toBe(targetId);
+    const row = rowFor(targetId)!;
+    expect((row.userProperties as Record<string, unknown>).rain52).toBe('kept');
+    expect((row.adjustments as Record<string, unknown>).volume).toBeCloseTo(0.52);
+    expect(row.isFavorite).toBe(true);
+    expect((h.backend.handle('library_list_wallpapers') as Array<Record<string, unknown>>).filter((w) => w.wallpaperId === targetId)).toHaveLength(1);
+    // Clone isolation: mutating the returned item never reaches the row.
+    const ret = importLocal('/Users/me/clone52.mp4');
+    (ret.userProperties as Record<string, unknown>).polluted = 'x';
+    (ret.projectJson as Record<string, unknown>).title = 'POLLUTED52';
+    ret.title = 'POLLUTED52';
+    const cloneRow = rowFor(ret.wallpaperId as string)!;
+    expect((cloneRow.userProperties as Record<string, unknown>).polluted).toBeUndefined();
+    expect((cloneRow.projectJson as Record<string, unknown>).title).not.toBe('POLLUTED52');
+    expect(cloneRow.title).not.toBe('POLLUTED52');
+  });
+
+  it('restart_app_after_update IN-FLIGHT ABORT: steam download errors terminally, GG download cancels, pending logins reject cancelled, registry deregisters (queued steps silent, no completion, no rows), session refuses new Steam work', async () => {
+    const h = makeBackend();
+    await signIn(h, 'alice52');
+    // Both sources in flight, plus a pending QR login.
+    h.backend.handle('steam_download_workshop_item', { urlOrId: '3000000011' }); // steam (signed in)
+    h.backend.handle('steam_download_workshop_item', { urlOrId: '3000000012', source: 'ggnetwork' });
+    const qr = track(h.backend.handle('steam_login_qr'));
+    const before = progressOf(h).length;
+    expect(h.backend.handle('restart_app_after_update')).toBeNull();
+    const abortEvents = progressOf(h).slice(before);
+    expect(abortEvents).toEqual([
+      expect.objectContaining({ workshopId: '3000000011', progressPercent: 0, state: 'error', error: 'Steam task was cancelled' }),
+      expect.objectContaining({ workshopId: '3000000012', progressPercent: 0, state: 'cancelled' }),
+    ]);
+    expect('error' in (abortEvents[1] as Record<string, unknown>)).toBe(false); // GG cancel carries no error detail
+    await flushMicro();
+    expect((qr.error as Error).message).toBe('Steam sign-in was cancelled.'); // login settles, never hangs
+    // Deregistration: queued steps now pump to NOTHING (no completion
+    // emit, no row), and cancel finds no record.
+    h.pump();
+    expect(progressOf(h).some((p) => p.state === 'completed' || p.progressPercent === 100)).toBe(false);
+    expect((h.backend.handle('library_list_wallpapers') as Array<{ workshopId?: string }>).some((w) => w.workshopId === '3000000011' || w.workshopId === '3000000012')).toBe(false);
+    expect(h.backend.handle('steam_cancel_download', { urlOrId: '3000000011' })).toBe(false);
+    // New Steam work refuses with the shutdown texts (no re-register).
+    expect(() => h.backend.handle('steam_download_workshop_item', { urlOrId: '3000000013', source: 'ggnetwork' }))
+      .toThrow('Downloads are unavailable while TruongPaper is shutting down');
+    expect(() => h.backend.handle('steam_login_credentials', { username: 'bob52', password: 'pw' }))
+      .toThrow('Steam session is shutting down');
+    expect(() => h.backend.handle('steam_login_qr')).toThrow('Steam session is shutting down');
+    // The signed-in account itself is NOT wiped by the restart abort.
+    expect(h.backend.handle('steam_account')).toBe('alice52');
+    // Credentials-pending twin: restart settles it cancelled and a late
+    // 2FA submit finds no waiting sign-in.
+    const h2 = makeBackend();
+    const cred = track(h2.backend.handle('steam_login_credentials', { username: 'carol52', password: 'pw' }));
+    expect(h2.backend.handle('restart_app_after_update')).toBeNull();
+    await flushMicro();
+    expect((cred.error as Error).message).toBe('Steam sign-in was cancelled.');
+    expect(() => h2.backend.handle('steam_submit_2fa_code', { code: 'AB12C' }))
+      .toThrow('No Steam sign-in is waiting for a code');
+    expect(h2.backend.handle('steam_account')).toBeNull();
+    // Invalid credentials still validate BEFORE the shutdown gate.
+    expect(() => h2.backend.handle('steam_login_credentials', { username: '-bad', password: '' }))
+      .toThrow('Steam password must not be empty');
+  });
+});

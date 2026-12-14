@@ -1303,6 +1303,17 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                         &cand.entry.album_url,
                         cand.entry.featured,
                     )?;
+                    // Parity with the adopt insert above and the
+                    // download path's `insert_cached`: the inspected
+                    // dims (inspect-first chain computed above) are
+                    // written to the CACHE row too, not only to the
+                    // deck row below — a refresh carrying stale
+                    // cached dims would leave orientation/queue
+                    // consumers reading the wrong axes.
+                    conn.execute(
+                        "UPDATE photos_cache SET width = ?1, height = ?2 WHERE id = ?3",
+                        rusqlite::params![i64::from(width), i64::from(height), cand.entry.id],
+                    )?;
                 }
                 {
                     let conn = db.lock();
@@ -4647,6 +4658,51 @@ mod tests {
                 shuffle,
                 Some(deck_order),
                 "{id} carries the deck shuffle order after adoption"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn deck_refill_refresh_writes_inspected_dims_to_cache_row() {
+        // Slice-97 adoption-parity, refresh leg: an already-usable
+        // final whose cache row EXISTS takes the refresh shortcut —
+        // the inspected dims must land on photos_cache as well as
+        // photo_deck (inspect-first over the stale deck dims seeded
+        // below), or queue consumers keep reading the stale axes.
+        let dir = TempDir::new();
+        let db = new_db();
+        let (t, counters) = deck_api(|_| 5);
+        let f = filter(&[]);
+        let out = deck_refill(&t, &db, &dir.0, &f, &[]).await;
+        assert_eq!(out, RefillOutcome::TargetReached { unused_count: 5 });
+        assert_eq!(counters.images.load(Ordering::SeqCst), 5);
+
+        // Corrupt both dimension stores and mark everything shown so
+        // the next refill must rescan the deck through the
+        // already-usable refresh path (no downloads).
+        {
+            let conn = db.lock();
+            conn.execute("UPDATE photos_cache SET width = 999, height = 888", [])
+                .unwrap();
+            conn.execute("UPDATE photo_deck SET width = 999, height = 888", [])
+                .unwrap();
+            conn.execute("UPDATE photos_cache SET last_shown_at = 1", [])
+                .unwrap();
+        }
+        let out = deck_refill(&t, &db, &dir.0, &f, &[]).await;
+        assert_eq!(out, RefillOutcome::TargetReached { unused_count: 5 });
+        assert_eq!(
+            counters.images.load(Ordering::SeqCst),
+            5,
+            "refresh spends no downloads"
+        );
+        let conn = db.lock();
+        for id in ["d0", "d1", "d2", "d3", "d4"] {
+            let row = get_cached_photo(&conn, id).unwrap().unwrap();
+            assert_eq!(
+                (row.width, row.height),
+                (64, 48),
+                "{id} cache row rewritten with inspected dims"
             );
         }
     }

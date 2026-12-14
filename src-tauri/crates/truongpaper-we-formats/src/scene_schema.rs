@@ -36,6 +36,28 @@ fn unwrap_value_wrapper(mut v: serde_json::Value) -> serde_json::Value {
     v
 }
 
+/// Parses a `user` spec with the authored wrapper compositions the
+/// other binding paths accept: sole-`value` unwrapping, sole-element
+/// array unwrapping, and their composition in either order
+/// (`[{"value": "opacity"}]`, `{"value": ["opacity"]}`, nested
+/// arrays), then the multi-key `{"value": …, "extra": …}` failure
+/// unwrap (on both the sole-unwrapped and the primary form). A
+/// primary parse that succeeds is never re-interpreted.
+fn parse_user_condition_spec(value: serde_json::Value) -> Option<UserConditionSpec> {
+    let primary = unwrap_value_wrapper(value);
+    if let Ok(spec) = serde_json::from_value(primary.clone()) {
+        return Some(spec);
+    }
+    let sole = sole_array_unwrap(primary.clone());
+    if let Ok(spec) = serde_json::from_value(unwrap_value_wrapper(sole.clone())) {
+        return Some(spec);
+    }
+    if let Ok(spec) = serde_json::from_value(failure_value_member_unwrap(sole)) {
+        return Some(spec);
+    }
+    serde_json::from_value(failure_value_member_unwrap(primary)).ok()
+}
+
 /// `condition` accepts scalar forms, not only strings: `"2"`, `2`, `2.0`, `true`.
 /// Numbers/bools are normalized to their string form for `condition_matches`.
 fn de_condition<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -219,6 +241,17 @@ where
             if let Some(v) = string_scalar_fallback(value) {
                 return v;
             }
+            // Sole-element array authored scalars (`["0.5"]`,
+            // `[{"value": 0.5}]`) unwrap on the failure path too:
+            // the primary conversion already failed, so recursing on
+            // the sole element (which re-runs the binding/`value`
+            // unwraps above) can only recover authored data.
+            if depth < 32 {
+                let sole = sole_array_unwrap(value.clone());
+                if sole != *value {
+                    return bound_value_or_depth(&sole, fallback, depth + 1);
+                }
+            }
             // A wrapper narrower than a full binding (`{"value": …}`)
             // still unwraps one authored layer before the fallback.
             if depth < 32 {
@@ -286,6 +319,14 @@ where
             if let Some(v) = string_scalar_fallback(value) {
                 return Some(v);
             }
+            // Sole-element array authored scalars unwrap on the
+            // failure path too (mirrors `bound_value_or_depth`).
+            if depth < 32 {
+                let sole = sole_array_unwrap(value.clone());
+                if sole != *value {
+                    return authored_convertible(&sole, depth + 1);
+                }
+            }
             if depth < 32 {
                 if let Some(inner) = value.as_object().and_then(|o| o.get("value")) {
                     return authored_convertible(inner, depth + 1);
@@ -337,32 +378,44 @@ where
                 // parse that succeeds (e.g. a conditional carrying a
                 // stray `value` member) is never re-interpreted.
                 user: obj.get("user").and_then(|u| {
-                    let primary = unwrap_value_wrapper(u.clone());
                     // Sole-array authored specs (`["opacity"]`,
                     // `[{"name": …, "condition": …}]`) unwrap to
                     // their sole element before failing over to the
-                    // multi-key value-member retry.
-                    match serde_json::from_value(primary.clone()) {
-                        Ok(spec) => Some(spec),
-                        Err(_) => serde_json::from_value(sole_array_unwrap(primary.clone()))
-                            .ok()
-                            .or_else(|| {
-                                serde_json::from_value(failure_value_member_unwrap(primary)).ok()
-                            }),
-                    }
+                    // multi-key value-member retry —
+                    // `parse_user_condition_spec` also composes the
+                    // sole-array unwrap with `{"value": …}` wrapping
+                    // (`[{"value": "opacity"}]`).
+                    parse_user_condition_spec(u.clone())
                 }),
                 script: obj.get("script").and_then(|s| {
                     let unwrapped = unwrap_value_wrapper(s.clone());
                     match unwrapped.as_str() {
                         Some(src) => Some(src.to_string()),
-                        None => sole_array_unwrap(unwrapped.clone())
-                            .as_str()
-                            .map(str::to_string)
-                            .or_else(|| {
-                                failure_value_member_unwrap(unwrapped)
-                                    .as_str()
-                                    .map(str::to_string)
-                            }),
+                        None => {
+                            let sole = sole_array_unwrap(unwrapped.clone());
+                            // Sole-array of value-wrapped script
+                            // (`[{"value": "…()"}]`): the failure
+                            // unwrap must run on the SOLE element,
+                            // not the array (which has no `value`
+                            // member to extract).
+                            sole.as_str()
+                                .map(|src| src.to_string())
+                                .or_else(|| {
+                                    unwrap_value_wrapper(sole.clone())
+                                        .as_str()
+                                        .map(|src| src.to_string())
+                                })
+                                .or_else(|| {
+                                    failure_value_member_unwrap(sole)
+                                        .as_str()
+                                        .map(|src| src.to_string())
+                                })
+                                .or_else(|| {
+                                    failure_value_member_unwrap(unwrapped)
+                                        .as_str()
+                                        .map(|src| src.to_string())
+                                })
+                        }
                     }
                 }),
                 scriptproperties: obj.get("scriptproperties").and_then(|p| {
@@ -656,13 +709,21 @@ fn resolve_json_binding_depth(
     {
         let mut unwrapped = raw.clone();
         loop {
-            let inner = match unwrapped.as_object() {
+            // Sole-element array entries (`[{"user": …, "value": …}]`,
+            // `[[{"value": …}]]`) unwrap interleaved with the
+            // `{"value": …}` layers: a sole-array entry reaches the
+            // `user` check below instead of returning verbatim.
+            let sole = sole_array_unwrap(unwrapped.clone());
+            let inner = match sole.as_object() {
                 Some(o) => value_wrapper_inner(o).cloned(),
                 None => None,
             };
             match inner {
                 Some(v) => unwrapped = v,
-                None => break,
+                None => {
+                    unwrapped = sole;
+                    break;
+                }
             }
         }
         if unwrapped != *raw {
@@ -691,13 +752,20 @@ fn resolve_json_binding_depth(
     // instead of being returned verbatim as an object.
     let mut default = default;
     loop {
-        let inner = match default.as_object() {
+        // Sole-element array defaults (`[[…]]`, `[{"user": …}]`)
+        // unwrap interleaved with the `{"value": …}` layers, mirroring
+        // the entry unwrap at the top of this function.
+        let sole = sole_array_unwrap(default.clone());
+        let inner = match sole.as_object() {
             Some(obj) => value_wrapper_inner(obj).cloned(),
             None => None,
         };
         match inner {
             Some(inner) => default = inner,
-            None => break,
+            None => {
+                default = sole;
+                break;
+            }
         }
     }
     // A nested binding in the authored default resolves recursively
@@ -712,15 +780,11 @@ fn resolve_json_binding_depth(
     // Multi-key failure-unwrap: only when the primary parse of the
     // single-key-unwrapped `user` fails does a multi-key
     // `{"value": …, "extra": …}` wrapper's `value` member retry.
-    let spec: Option<UserConditionSpec> = {
-        let primary = unwrap_value_wrapper(obj["user"].clone());
-        match serde_json::from_value(primary.clone()) {
-            Ok(spec) => Some(spec),
-            Err(_) => serde_json::from_value(sole_array_unwrap(primary.clone()))
-                .ok()
-                .or_else(|| serde_json::from_value(failure_value_member_unwrap(primary)).ok()),
-        }
-    };
+    // Sole-array-of-value-wrapped specs compose here too (shared
+    // with `parse_bound` via `parse_user_condition_spec`).
+    let spec: Option<UserConditionSpec> = obj
+        .get("user")
+        .and_then(|u| parse_user_condition_spec(u.clone()));
     match spec {
         Some(UserConditionSpec::PropertyName(key))
         | Some(UserConditionSpec::Conditional {
@@ -3486,6 +3550,63 @@ mod tests {
             panic!("sole-array script spec must parse as Bound");
         };
         assert_eq!(script.as_deref(), Some("opacity()"));
+    }
+
+    #[test]
+    fn round52_sole_array_of_value_wrapped_user_and_script() {
+        let props = parse_user_properties(r#"{ "k": 0.25 }"#).unwrap();
+        // Sole-array-of-value-wrapped user spec (parse_bound leg).
+        let bound: UserBoundValue<f32> =
+            serde_json::from_value(json!({ "user": [{ "value": "k" }], "value": 0.5 })).unwrap();
+        let UserBoundValue::Bound { user, .. } = &bound else {
+            panic!("sole-array-of-value-wrapped user spec must parse as Bound");
+        };
+        assert!(matches!(user, Some(UserConditionSpec::PropertyName(n)) if n == "k"));
+        assert_eq!(resolve_bound_value(&bound, &props), 0.25);
+
+        // Sole-array-of-value-wrapped script spec.
+        let bound: UserBoundValue<f32> =
+            serde_json::from_value(json!({ "script": [{ "value": "opacity()" }], "value": 0.5 }))
+                .unwrap();
+        let UserBoundValue::Bound { script, .. } = &bound else {
+            panic!("sole-array-of-value-wrapped script spec must parse as Bound");
+        };
+        assert_eq!(script.as_deref(), Some("opacity()"));
+
+        // Scalar failure paths: sole-array authored scalars recover
+        // in bound_value_or_depth (plain + authored-value legs) and
+        // in authored_convertible (bound_option leg).
+        let bound: UserBoundValue<f32> = serde_json::from_value(json!(["0.75"])).unwrap();
+        assert_eq!(*bound.default_value(), 0.75);
+        let bound: UserBoundValue<f32> =
+            serde_json::from_value(json!({ "user": "k", "value": [[0.75]] })).unwrap();
+        assert_eq!(*bound.default_value(), 0.75);
+        let opt: Option<UserBoundValue<f32>> =
+            serde_json::from_value(json!({ "user": "k", "value": [{ "value": 0.75 }] })).unwrap();
+        assert!(opt.is_some_and(|b| *b.default_value() == 0.75));
+
+        // resolve_json_binding_depth: sole-array entries unwrap to
+        // the binding, sole-array defaults unwrap to the scalar,
+        // and a sole-array-of-value-wrapped user spec resolves.
+        assert_eq!(
+            resolve_json_binding(&json!([{ "user": "k", "value": 0.5 }]), &props),
+            json!(0.25)
+        );
+        assert_eq!(
+            resolve_json_binding(&json!({ "user": [{ "value": "k" }], "value": 0.5 }), &props),
+            json!(0.25)
+        );
+        assert_eq!(
+            resolve_json_binding(&json!({ "user": "missing", "value": [[0.5]] }), &props),
+            json!(0.5)
+        );
+        assert_eq!(
+            resolve_json_binding(
+                &json!({ "user": "missing", "value": [{ "user": "k", "value": 0.5 }] }),
+                &props,
+            ),
+            json!(0.25)
+        );
     }
 
     #[test]

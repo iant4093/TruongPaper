@@ -1666,13 +1666,26 @@ fn spawn_desktop_lifecycle_watcher_impl(
 /// the primary display's GPU first. Drawing on another GPU costs a copy across the PCIe bus
 /// every frame. Only `DXGI_ERROR_NOT_FOUND` ends enumeration normally; a transient
 /// enumeration error stops it and returns the names collected so far (logged), and a
-/// per-adapter description failure skips only that adapter (round-49).
+/// per-adapter description failure skips only that adapter (round-49), and a
+/// factory-creation failure returns no names (logged, round-52).
 pub fn display_gpu_names() -> Vec<String> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
     // SAFETY: plain DXGI enumeration; every interface is released when dropped.
     unsafe {
-        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
-            return Vec::new();
+        let factory = match CreateDXGIFactory1::<IDXGIFactory1>() {
+            Ok(factory) => factory,
+            Err(err) => {
+                // Factory creation failure (round-52): warn like the
+                // enumeration/description failures below instead of
+                // silently returning no GPU names — an empty result here
+                // is indistinguishable from "no display GPUs" otherwise.
+                tracing::warn!(
+                    "DXGI factory creation failed ({err}, {:#010x}); \
+                     returning no display GPU names",
+                    err.code().0 as u32
+                );
+                return Vec::new();
+            }
         };
         let mut found: Vec<(String, u32)> = Vec::new();
         let mut i = 0;

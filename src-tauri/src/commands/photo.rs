@@ -1984,10 +1984,20 @@ async fn rotate_photo_targets(
             .as_ref()
             .map(|h| h.route_apply(mid, true))
             .unwrap_or_else(|| mid.clone());
+        // Pin-check covers the target's own runtime AND, when the
+        // routed entry is itself in this locked target set, that
+        // entry's runtime: a sibling routed onto a pinned span source
+        // that is part of this rotation would otherwise draw through
+        // the group (carrier = the routed entry) and clobber the
+        // source's pinned Web/video/application runtime.
+        let routed_in_locked_set = target_monitors.iter().any(|(id, _)| id == &routed);
         let pinned_elsewhere = routed != *mid
             && host.as_ref().is_some_and(|h| {
                 h.monitor(mid)
                     .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active))
+                    || (routed_in_locked_set
+                        && h.monitor(&routed)
+                            .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active)))
             });
         if pinned_elsewhere {
             if first_recording_error.is_none() {
@@ -3546,11 +3556,16 @@ pub async fn photo_add_album(
                         cover_blurhash = existing.cover_blurhash.clone();
                     }
                 }
-            } else if cover_blurhash.is_none() {
+            } else if cover_blurhash.is_none()
+                && existing.cover_thumbnail_url.as_deref() == cover_thumb.as_deref()
+            {
                 // Catalog cover used but its blurhash was empty/absent:
                 // preserve the stored blurhash rather than overwriting
-                // it with `None`/`""` (the re-added album's cover is the
-                // stored cover's image in the normal re-add flow).
+                // it with `None`/`""` — but ONLY when the stored cover
+                // IS the catalog cover: a blurhash belongs to its own
+                // image, and pairing the stored blurhash with a
+                // different catalog cover would render one image's
+                // placeholder under another.
                 cover_blurhash = existing
                     .cover_blurhash
                     .clone()
@@ -4447,6 +4462,82 @@ pub async fn photo_blacklist_and_skip(
     }
 }
 
+/// Restores `file_present = 1` for candidate rows this eviction
+/// flipped to `file_present = 0` whose files are still on disk
+/// (locked/failed removal), mirroring `photo_clear_cache`, instead
+/// of leaving orphaned bytes the row claims are gone. The final's
+/// `exists()` alone misses a surviving preview/kept sibling (final
+/// removed, sibling locked): restore when ANY sibling survives
+/// (`cached_photo_any_file_present`), so the bytes stay accounted
+/// for and retryable.
+///
+/// The caller holds the DB lock across this call, and presence is
+/// RE-PROBED at flip time under that lock (the scan, the probe and
+/// the UPDATE are one locked span): a file removed between an
+/// unlocked probe and the UPDATE must not be restored to
+/// `file_present = 1`. `candidate_ids` scopes the restore to rows
+/// this eviction claimed (see `photo_set_cache_limit`). Returns how
+/// many rows were restored; a scan failure is an `Err` (the caller
+/// surfaces it before any eviction error, as before).
+fn restore_cache_eviction_survivors(
+    conn: &Connection,
+    app_data_dir: &Path,
+    candidate_ids: &std::collections::HashSet<String>,
+) -> Result<usize, String> {
+    let flipped_after: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, file_path FROM photos_cache WHERE file_present = 0")
+            .map_err(e)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(e)?;
+        let mut flipped = Vec::new();
+        for row in rows {
+            match row {
+                Ok((id, rel)) if candidate_ids.contains(&id) => flipped.push((id, rel)),
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        "photo_set_cache_limit: could not read an evicted row while restoring survivors ({err})"
+                    );
+                }
+            }
+        }
+        flipped
+    };
+    let mut restored = 0usize;
+    for (id, rel) in &flipped_after {
+        // Flip-time re-probe under the caller's DB lock: a file that
+        // vanished after the scan (removed by a concurrent pass
+        // whose candidate this is not, or the evictor's own delayed
+        // removal landing) must not be flipped back to present.
+        if !cached_photo_any_file_present(&app_data_dir.join(rel)) {
+            continue;
+        }
+        match conn.execute(
+            "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
+            rusqlite::params![id],
+        ) {
+            Ok(0) => tracing::warn!(
+                "photo_set_cache_limit: could not remove evicted photo file {rel}; \
+                 its cache row was not in the evicted state, so nothing was restored"
+            ),
+            Ok(_) => {
+                restored += 1;
+                tracing::warn!(
+                    "photo_set_cache_limit: could not remove evicted photo file {rel}; restored its cache row"
+                );
+            }
+            Err(err) => tracing::warn!(
+                "photo_set_cache_limit: could not remove evicted photo file {rel} \
+                 and restoring its cache row also failed ({err}); bytes remain on \
+                 disk with the row claiming them gone, retained for a later retry"
+            ),
+        }
+    }
+    Ok(restored)
+}
+
 /// 11. `photo_set_cache_limit`
 #[tauri::command]
 pub async fn photo_set_cache_limit(
@@ -4462,7 +4553,7 @@ pub async fn photo_set_cache_limit(
     // concurrent settings update cannot re-mirror a stale value between
     // the save and the mirror assignment, and mirror readers never see
     // the new DB value paired with the old mirror (or vice versa).
-    let displayed_ids = {
+    let (displayed_ids, pre_eviction_ids) = {
         let mut settings = state.settings.lock();
         let conn = state.db.lock();
         // Read the displayed ids BEFORE committing the new limit: the
@@ -4471,10 +4562,26 @@ pub async fn photo_set_cache_limit(
         // the old limit when the read failed (DB and mirror diverged).
         // Reading first keeps a failure here side-effect free; once the
         // save lands, the mirror assignment below cannot fail.
+        // The pre-eviction present-row snapshot is taken HERE too,
+        // before the commit: the restore pass derives its part-failed
+        // candidates from rows present before this eviction, and a
+        // snapshot taken after the commit could already include rows
+        // a racing eviction under the old limit claimed.
         let displayed_ids = list_displayed_photo_ids(&conn).map_err(e)?;
+        let pre_eviction_ids: std::collections::HashSet<String> = {
+            let mut stmt = conn
+                .prepare("SELECT id FROM photos_cache WHERE file_present = 1")
+                .map_err(e)?;
+            let ids = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(e)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(e)?;
+            ids.into_iter().collect()
+        };
         save_max_cache_bytes(&conn, max_bytes).map_err(e)?;
         settings.max_photo_cache_bytes = max_bytes;
-        displayed_ids
+        (displayed_ids, pre_eviction_ids)
     };
 
     // Command-side confinement before delegating to the core evictor: the
@@ -4495,108 +4602,40 @@ pub async fn photo_set_cache_limit(
         displayed_ids.extend(unconfined);
     }
 
-    // Snapshot the present rows before eviction (brief DB lock, no
-    // filesystem work): the restore pass below derives its candidates
-    // from this set, so it can run even when the eviction task fails
-    // or panics (join error / inner error), where the evicted-id list
-    // is no longer available — rows claimed `file_present = 0` by a
-    // part-failed eviction must still be restored before the error
-    // propagates, instead of orphaning their surviving bytes.
-    let pre_eviction_ids: std::collections::HashSet<String> = {
-        let conn = state.db.lock();
-        let mut stmt = conn
-            .prepare("SELECT id FROM photos_cache WHERE file_present = 1")
-            .map_err(e)?;
-        let ids = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(e)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(e)?;
-        ids.into_iter().collect()
-    };
-
     let db = Arc::clone(&state.db);
     let dir = state.app_data_dir.clone();
     let evict_outcome = tokio::task::spawn_blocking(move || {
         evict_old_cached_files_preserving_history_unlocked(&db, &dir, 0, max_bytes, &displayed_ids)
     })
     .await;
-    let mut candidate_ids = pre_eviction_ids;
-    let evict_error: Option<String> = match &evict_outcome {
-        Ok(Ok(evicted)) => {
-            candidate_ids.extend(evicted.iter().cloned());
-            None
-        }
-        Ok(Err(err)) => Some(e(err)),
-        Err(join_err) => Some(e(join_err)),
-    };
-    // Restore pass — runs on every outcome, before propagating any
-    // eviction error. Batched and outside the DB lock: one brief
-    // locked scan for rows this pass flipped to `file_present = 0`,
-    // the sibling-presence filesystem probes with no lock held, then
-    // one brief locked UPDATE batch. The core eviction claims
-    // `file_present = 0` before removing files: restore the flag for
-    // any such photo whose file is still on disk (locked/failed
-    // removal), mirroring `photo_clear_cache`, instead of leaving
-    // orphaned bytes the row claims are gone. The final's `exists()`
-    // alone misses a surviving preview/kept sibling (final removed,
-    // sibling locked): restore when ANY sibling survives
-    // (`cached_photo_any_file_present`), so the bytes stay accounted
-    // for and retryable.
-    let flipped_after: Vec<(String, String)> = {
-        let conn = state.db.lock();
-        let mut stmt = match conn
-            .prepare("SELECT id, file_path FROM photos_cache WHERE file_present = 0")
-        {
-            Ok(stmt) => stmt,
-            Err(err) => {
-                tracing::warn!(
-                    "photo_set_cache_limit: could not scan evicted rows to restore survivors ({err})"
-                );
-                return Err(e(err));
-            }
+    // Restore candidates are ONLY rows this eviction claimed: on
+    // success exactly the evictor's claimed set; on a part-failed
+    // eviction (where that list is unavailable) the pre-limit
+    // present-row snapshot above, intersected with the flipped rows
+    // the restore scan finds. Rows a concurrent pass claimed in the
+    // window are never restored here.
+    let (candidate_ids, evict_error): (std::collections::HashSet<String>, Option<String>) =
+        match &evict_outcome {
+            Ok(Ok(evicted)) => (evicted.iter().cloned().collect(), None),
+            Ok(Err(err)) => (pre_eviction_ids, Some(e(err))),
+            Err(join_err) => (pre_eviction_ids, Some(e(join_err))),
         };
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .map_err(e)?;
-        let mut flipped = Vec::new();
-        for row in rows {
-            match row {
-                Ok((id, rel)) if candidate_ids.contains(&id) => flipped.push((id, rel)),
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        "photo_set_cache_limit: could not read an evicted row while restoring survivors ({err})"
-                    );
-                }
-            }
-        }
-        flipped
-    };
-    let present_after: Vec<(String, String)> = flipped_after
-        .into_iter()
-        .filter(|(_id, rel)| cached_photo_any_file_present(&state.app_data_dir.join(rel)))
-        .collect();
-    if !present_after.is_empty() {
+    // Restore pass — runs on every outcome, before propagating any
+    // eviction error (see `restore_cache_eviction_survivors`): rows
+    // this eviction claimed whose files survived a locked/failed
+    // removal get their `file_present = 1` back instead of orphaning
+    // their bytes. The caller holds the DB lock across the whole
+    // restore, so the flip-time presence re-probe and the UPDATE are
+    // atomic against this pass's own candidates.
+    {
         let conn = state.db.lock();
-        for (id, rel) in &present_after {
-            match conn.execute(
-                "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
-                rusqlite::params![id],
-            ) {
-                Ok(0) => tracing::warn!(
-                    "photo_set_cache_limit: could not remove evicted photo file {rel}; \
-                     its cache row was not in the evicted state, so nothing was restored"
-                ),
-                Ok(_) => tracing::warn!(
-                    "photo_set_cache_limit: could not remove evicted photo file {rel}; restored its cache row"
-                ),
-                Err(err) => tracing::warn!(
-                    "photo_set_cache_limit: could not remove evicted photo file {rel} \
-                     and restoring its cache row also failed ({err}); bytes remain on \
-                     disk with the row claiming them gone, retained for a later retry"
-                ),
-            }
+        if let Err(err) =
+            restore_cache_eviction_survivors(&conn, &state.app_data_dir, &candidate_ids)
+        {
+            tracing::warn!(
+                "photo_set_cache_limit: could not scan evicted rows to restore survivors ({err})"
+            );
+            return Err(err);
         }
     }
     if let Some(err) = evict_error {
@@ -4791,6 +4830,61 @@ mod tests {
             unconfined_evictable_photo_ids(&db, &dir),
             vec!["outside".to_string()]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eviction_survivor_restore_only_touches_claimed_candidates() {
+        // Slice-97 leg: the extracted restore core runs before any
+        // eviction error propagates in the command; here it is
+        // exercised directly — a claimed candidate with surviving
+        // bytes is restored, a claimed candidate whose file is gone
+        // stays evicted, and an unclaimed flipped row (another
+        // pass's claim) is never touched.
+        let dir =
+            std::env::temp_dir().join(format!("truongpaper-photo-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let photos = dir.join("wallpapers/photos");
+        std::fs::create_dir_all(&photos).unwrap();
+        std::fs::write(photos.join("survives.jpg"), b"x").unwrap();
+
+        let conn = test_db();
+        let insert = |id: &str, rel: &str, present: i64| {
+            conn.execute(
+                "INSERT INTO photos_cache (id, file_path, file_present, album_slug, \
+                 album_url, featured, width, height, orientation, bytes, downloaded_at, \
+                 last_shown_at, is_favorite) VALUES (?1, ?2, ?3, 'a', 'u', 0, 10, 10, 'l', 1, 1, 1, 0)",
+                rusqlite::params![id, rel, present],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO photos_history (photo_id, album_slug, featured, orientation, \
+                 first_shown_at, last_shown_at) VALUES (?1, 'a', 0, 'l', 1, 1)",
+                rusqlite::params![id],
+            )
+            .unwrap();
+        };
+        insert("survives", "wallpapers/photos/survives.jpg", 0);
+        insert("gone", "wallpapers/photos/gone.jpg", 0);
+        insert("other-pass", "wallpapers/photos/survives.jpg", 0);
+
+        let candidates: std::collections::HashSet<String> =
+            ["survives".to_string(), "gone".to_string()]
+                .into_iter()
+                .collect();
+        let restored = restore_cache_eviction_survivors(&conn, &dir, &candidates).unwrap();
+        assert_eq!(restored, 1);
+        let present = |id: &str| -> i64 {
+            conn.query_row(
+                "SELECT file_present FROM photos_cache WHERE id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(present("survives"), 1, "claimed survivor restored");
+        assert_eq!(present("gone"), 0, "claimed but file gone stays evicted");
+        assert_eq!(present("other-pass"), 0, "unclaimed row is never restored");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

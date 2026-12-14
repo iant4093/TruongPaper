@@ -126,7 +126,11 @@ pub fn title_from_slug(slug: &str) -> String {
 }
 
 /// Trims a stored title, treating whitespace-only values as absent.
+/// Control characters are stripped first: a title carrying only
+/// controls (or controls around padding) is absent, never a
+/// control-only string handed to the overlay renderer.
 fn clean_title(title: String) -> Option<String> {
+    let title: String = title.chars().filter(|c| !c.is_control()).collect();
     let title = title.trim().to_string();
     (!title.is_empty()).then_some(title)
 }
@@ -527,6 +531,21 @@ pub struct CameraSettings {
 }
 
 impl CameraSettings {
+    /// Whether any field carries a usable reading: a TIFF block that
+    /// parsed to all-defaults (readable IFD0, no known tags) is NOT
+    /// usable — the JPEG walks continue past it to a later APP1 that
+    /// may carry the real EXIF instead of returning the empty block.
+    fn has_usable_setting(&self) -> bool {
+        self.make.is_some()
+            || self.model.is_some()
+            || self.focal_length_mm.is_some_and(|f| f > 0.0)
+            || self.f_number.is_some_and(|f| f > 0.0)
+            || self.exposure_s.is_some_and(|t| t > 0.0)
+            || self.iso.is_some_and(|iso| iso > 0)
+            || self.f_number_rational.is_some_and(|(n, d)| n > 0 && d > 0)
+            || self.exposure_rational.is_some_and(|(n, d)| n > 0 && d > 0)
+    }
+
     /// `Canon EOS R7 · 12mm · f/6.3 · 1/125s · ISO 100`; `None` when nothing is known.
     pub fn line(&self) -> Option<String> {
         let mut parts = Vec::new();
@@ -937,10 +956,14 @@ fn exif_settings_from_jpeg<R: Read + Seek>(reader: &mut R) -> Option<CameraSetti
             let mut body = vec![0u8; body_len as usize];
             reader.read_exact(&mut body).ok()?;
             if body.starts_with(b"Exif\0\0") {
-                // A first APP1 whose TIFF payload does not parse must not
-                // end the walk: a later APP1 may carry the real EXIF.
+                // A first APP1 whose TIFF payload does not parse — or
+                // parses to an all-defaults block with no usable
+                // setting — must not end the walk: a later APP1 may
+                // carry the real EXIF.
                 if let Some(settings) = parse_tiff(&body[6..]) {
-                    return Some(settings);
+                    if settings.has_usable_setting() {
+                        return Some(settings);
+                    }
                 }
             }
         } else {
@@ -993,9 +1016,12 @@ pub fn parse_jpeg_exif(jpeg: &[u8]) -> Option<CameraSettings> {
         let body = jpeg.get(body_start..body_end)?;
         if marker == 0xE1 && body.starts_with(b"Exif\0\0") {
             // Continue to a later APP1 when this one's TIFF payload does
-            // not parse (see the streaming reader above).
+            // not parse (or yields no usable setting — see the
+            // streaming reader above).
             if let Some(settings) = parse_tiff(&body[6..]) {
-                return Some(settings);
+                if settings.has_usable_setting() {
+                    return Some(settings);
+                }
             }
         }
         pos = marker_at + 1 + len;
@@ -1189,11 +1215,13 @@ fn parse_tiff(data: &[u8]) -> Option<CameraSettings> {
             }
             0x8769 => {
                 // An out-of-bounds (or zero) pointer does not lock:
-                // only a pointer whose IFD entry count is readable
-                // claims the slot, so a later valid duplicate wins.
+                // only a pointer with at least one READABLE entry
+                // claims the slot (a readable count of zero, or a
+                // count whose first entry is truncated, does not),
+                // so a later valid duplicate wins.
                 if exif_ifd.is_none() {
                     if let Some(ifd) = tiff.integer(typ, count, entry) {
-                        if ifd != 0 && tiff.u16(ifd as usize).is_some() {
+                        if ifd != 0 && !tiff.entries(ifd as usize).is_empty() {
                             exif_ifd = Some(ifd);
                         }
                     }
@@ -1844,6 +1872,44 @@ pub(crate) mod tests {
         );
         assert_eq!(caption.album_slug, "foo-bar");
         assert_eq!(caption.album.as_deref(), Some("Foo Bar"));
+    }
+
+    #[test]
+    fn clean_title_strips_controls_and_treats_control_only_as_absent() {
+        assert_eq!(
+            clean_title("\u{1}hi\u{7} there\u{1b}".into()),
+            Some("hi there".into())
+        );
+        assert_eq!(clean_title("\u{0}\u{1}\u{2}".into()), None);
+        assert_eq!(clean_title(" \u{85} ".into()), None);
+        assert_eq!(clean_title("  Plain  ".into()), Some("Plain".into()));
+    }
+
+    #[test]
+    fn exif_walk_continues_past_an_all_defaults_app1() {
+        // First APP1: valid TIFF header + readable IFD0 with zero
+        // entries (parses to all-defaults). The walk must continue
+        // to the second APP1 carrying the real settings.
+        let mut jpeg: Vec<u8> = vec![0xFF, 0xD8];
+        let mut empty_tiff: Vec<u8> = b"II*\0".to_vec();
+        empty_tiff.extend_from_slice(&8u32.to_le_bytes());
+        empty_tiff.extend_from_slice(&0u16.to_le_bytes());
+        empty_tiff.extend_from_slice(&0u32.to_le_bytes());
+        let mut body: Vec<u8> = b"Exif\0\0".to_vec();
+        body.extend_from_slice(&empty_tiff);
+        jpeg.extend_from_slice(&[0xFF, 0xE1]);
+        jpeg.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(&body);
+        // Second APP1: the shared sample (Make/Model + EXIF IFD).
+        let sample = sample_exif();
+        jpeg.extend_from_slice(&sample);
+        let settings = parse_jpeg_exif(&jpeg).expect("second APP1 parses");
+        assert_eq!(settings.make.as_deref(), Some("Canon"));
+        // Streaming walk agrees.
+        let mut cursor = std::io::Cursor::new(jpeg);
+        let streamed =
+            exif_settings_from_jpeg(&mut cursor).expect("second APP1 parses (stream walk)");
+        assert_eq!(streamed.make.as_deref(), Some("Canon"));
     }
 
     #[test]

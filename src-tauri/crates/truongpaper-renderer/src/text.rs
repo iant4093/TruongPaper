@@ -432,6 +432,19 @@ fn glyph_delta_set_work_at(
 ) -> (u64, Option<(usize, usize)>, u64) {
     let (_, dir_work) = gvar_table_ranges_with_work(data);
     let ranges = gvar_ranges_for_face_at(data, face_index);
+    glyph_delta_set_work_ranges(data, &ranges, dir_work, glyph_id)
+}
+
+/// [`glyph_delta_set_work_at`] over precomputed per-face `gvar` ranges
+/// and their directory-walk charge: the per-instance caller memoizes
+/// the ranges (and the walk) per face instead of re-walking the face
+/// directory (`font_face_bases` + every table record) for every glyph.
+fn glyph_delta_set_work_ranges(
+    data: &[u8],
+    ranges: &[(usize, usize)],
+    dir_work: u64,
+    glyph_id: u32,
+) -> (u64, Option<(usize, usize)>, u64) {
     let mut result: (u64, Option<(usize, usize)>) = (0, None);
     for &(off, len) in ranges.iter() {
         let Some(gvar) = data.get(off..off + len) else {
@@ -775,6 +788,13 @@ pub struct FontMetrics<'a> {
     /// on a variable font re-evaluates the glyph's delta set, and
     /// glyphs sharing a delta set are charged once per instance.
     delta_set_charged: std::cell::RefCell<std::collections::HashSet<(usize, usize, usize, usize)>>,
+    /// Per-face `gvar` ranges memoised per instance (keyed by buffer
+    /// pointer + length + face index, with the directory-walk charge
+    /// the ranges cost to find): `glyph_delta_set_work_at` otherwise
+    /// re-walked `font_face_bases` and the whole face directory for
+    /// every glyph's delta-set charge.
+    gvar_face_ranges_cache:
+        std::cell::RefCell<HashMap<(usize, usize, usize), (Vec<(usize, usize)>, u64)>>,
     /// Shared CFF INDEX memo across this instance's gvar-gate verdicts:
     /// a fresh memo per glyph re-parsed the CharStrings directory for
     /// every miss; the shared memo parses it once per instance and its
@@ -823,6 +843,7 @@ impl<'a> FontMetrics<'a> {
             scan_cost: cmap_scan_cost(font.font_data()),
             gvar_contents_hashes: std::cell::RefCell::new(HashMap::new()),
             delta_set_charged: std::cell::RefCell::new(std::collections::HashSet::new()),
+            gvar_face_ranges_cache: std::cell::RefCell::new(HashMap::new()),
             cff_memo: std::cell::RefCell::new(CffIndexMemo::default()),
             kern_subtable_cache: std::cell::Cell::new(None),
             h_scale_factor_cache: std::cell::Cell::new(None),
@@ -861,6 +882,7 @@ impl<'a> FontMetrics<'a> {
             scan_cost: cmap_scan_cost(font.font_data()),
             gvar_contents_hashes: std::cell::RefCell::new(HashMap::new()),
             delta_set_charged: std::cell::RefCell::new(std::collections::HashSet::new()),
+            gvar_face_ranges_cache: std::cell::RefCell::new(HashMap::new()),
             cff_memo: std::cell::RefCell::new(CffIndexMemo::default()),
             kern_subtable_cache: std::cell::Cell::new(None),
             h_scale_factor_cache: std::cell::Cell::new(None),
@@ -1097,6 +1119,28 @@ impl<'a> FontMetrics<'a> {
         verdict
     }
 
+    /// Per-face `gvar` ranges (+ directory-walk charge) memoised on
+    /// this instance: the face directory walk runs once per face per
+    /// instance instead of per glyph. Keyed by buffer pointer +
+    /// length + face index like the other per-face caches (faces of
+    /// one `.ttc` share the buffer identity, so the face index must
+    /// be part of the key).
+    fn gvar_face_ranges(&self, data: &[u8], face_index: usize) -> (Vec<(usize, usize)>, u64) {
+        let key = (data.as_ptr() as usize, data.len(), face_index);
+        if let Some(hit) = self.gvar_face_ranges_cache.borrow().get(&key) {
+            return hit.clone();
+        }
+        let (_, dir_work) = gvar_table_ranges_with_work(data);
+        let ranges = gvar_ranges_for_face_at(data, face_index);
+        let value = (ranges, dir_work);
+        cache_insert_bounded(
+            &mut self.gvar_face_ranges_cache.borrow_mut(),
+            key,
+            value.clone(),
+        );
+        value
+    }
+
     /// Charges the delta-set evaluation work `h_advance` is about to
     /// pay for `glyph_id` (regions × axes: the tuple parse is cached
     /// per delta-set id, but the phantom-point evaluation itself runs
@@ -1112,14 +1156,20 @@ impl<'a> FontMetrics<'a> {
             self.charge_scan(64);
             return;
         }
-        let (work, set_id, ranges_scanned) = glyph_delta_set_work_at(data, face_index, glyph_id);
+        let (ranges, dir_work) = self.gvar_face_ranges(data, face_index);
+        let (work, set_id, ranges_scanned) =
+            glyph_delta_set_work_ranges(data, &ranges, dir_work, glyph_id);
         // The range walk itself (one directory record + header parse
         // per `gvar` range) is charged per glyph at 16/record (the
         // `kern` subtable unit) on top of the evaluated work — a
         // crafted multi-record directory previously walked it free.
         let scan_cost = ranges_scanned.saturating_mul(16);
         let Some((table_off, range_start)) = set_id.filter(|_| work > 0) else {
-            self.charge_scan(64u64.saturating_add(scan_cost));
+            // Flat charge: the directory walk that produced no delta
+            // set (`dir_work` is already inside `work` on the evaluated
+            // path below, but the flat branch discarded it and walked
+            // the directory free).
+            self.charge_scan(64u64.saturating_add(scan_cost).saturating_add(dir_work));
             return;
         };
         let key = (data.as_ptr() as usize, data.len(), table_off, range_start);
@@ -5651,14 +5701,32 @@ fn cjk_fallback_fonts(idx: usize) -> &'static [FontRef<'static>] {
 /// Face index of a fallback `FontRef` within its collection: the
 /// static faces slice holds the faces in `try_from_slice_and_index`
 /// order (sequential from 0, stopping at the first failure), so the
-/// slice position IS the face index `font_face_bases` enumerates.
-/// `ab_glyph` exposes no index accessor; pointer identity against
-/// the shared static slices is the threading available. Unknown
-/// faces (not from the fallback statics) read as face 0.
+/// slice position is the RAW collection index — but `font_face_bases`
+/// enumerates DEDUPED base offsets (a `.ttc` listing the same face
+/// offset twice contributes it once), so the slice position must be
+/// mapped through the raw offset table to the deduped base index the
+/// `*_at` metric helpers enumerate, or a duplicated face read past
+/// the bases list (or landed on the wrong face). `ab_glyph` exposes
+/// no index accessor; pointer identity against the shared static
+/// slices is the threading available. Unknown faces (not from the
+/// fallback statics) read as face 0.
 fn fallback_face_index(fb: &FontRef<'static>) -> usize {
     for i in 0..CJK_FALLBACK_FONTS.len() {
         for (pos, face) in cjk_fallback_fonts(i).iter().enumerate() {
             if std::ptr::eq(face, fb) {
+                let data = face.font_data();
+                if data.get(..4) == Some(b"ttcf".as_slice()) {
+                    // Raw offset-table entry for this slice position,
+                    // mapped to its first occurrence in the deduped
+                    // bases `font_face_bases` returns.
+                    if let Some(raw_off) = sfnt_be_u32(data, 12 + 4 * pos).map(|o| o as usize) {
+                        if let Some(deduped) =
+                            font_face_bases(data).iter().position(|&b| b == raw_off)
+                        {
+                            return deduped;
+                        }
+                    }
+                }
                 return pos;
             }
         }

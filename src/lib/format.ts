@@ -119,18 +119,53 @@ export function formatOfflinePhotoCount(count: number): string {
   return `${count} ${count === 1 ? 'photo' : 'photos'} ready offline`;
 }
 
+/** Plain-object shape probe for a queue row: a non-null, non-array object
+ *  whose prototype is `Object.prototype` or `null`. Primitives, arrays,
+ *  functions, class instances and hostile proxies (whose probe throws)
+ *  are not plain rows. */
+const isPlainPhotoEntry = (entry: unknown): entry is PhotoItem => {
+  try {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+    const proto: unknown = Object.getPrototypeOf(entry);
+    return proto === Object.prototype || proto === null;
+  } catch { return false; }
+};
+
 export function offlinePhotosForDisplay(
   status: PhotoStatus | null,
   monitor: MonitorInfo | undefined,
   matchOrientation: boolean,
 ): PhotoItem[] {
-  const queue = status?.unusedQueue ?? [];
+  // Guarded queue read: `status`/`unusedQueue` must be an array of
+  // plain-object entries — a non-array queue reads as empty, and hostile
+  // rows (null/primitive/array/non-plain entries, a throwing probe or a
+  // hostile iteration step) are skipped instead of escaping or posing
+  // as displayable photos. Entries read before a hostile step are kept.
+  let rawQueue: unknown;
+  try { rawQueue = status?.unusedQueue; } catch { rawQueue = undefined; }
+  const queue: PhotoItem[] = [];
+  try {
+    if (Array.isArray(rawQueue)) {
+      for (const entry of rawQueue) {
+        try {
+          if (isPlainPhotoEntry(entry)) queue.push(entry);
+        } catch { /* skip hostile row */ }
+      }
+    }
+  } catch { /* hostile iteration: keep the entries read so far */ }
   if (!monitor || !matchOrientation) return queue;
+  let isPortrait: unknown;
+  try { isPortrait = monitor.isPortrait; } catch { return queue; }
   // Unknown dimensions (null, non-positive, or unreadable NaN) pass for
   // BOTH orientations: only a KNOWN size can fail the monitor's orientation.
-  return queue.filter(({ width, height }) => {
-    if (typeof width !== 'number' || typeof height !== 'number' || !(width > 0) || !(height > 0)) return true;
-    return (height > width) === monitor.isPortrait;
+  // A row whose width/height read throws is hostile: skip that row.
+  return queue.filter((entry) => {
+    try {
+      const width: unknown = entry.width;
+      const height: unknown = entry.height;
+      if (typeof width !== 'number' || typeof height !== 'number' || !(width > 0) || !(height > 0)) return true;
+      return (height > width) === isPortrait;
+    } catch { return false; }
   });
 }
 

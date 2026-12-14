@@ -527,7 +527,18 @@ fn hoist_sampler_declarations(source: &str) -> String {
         // sampler2D g_Texture0;`, `void m(){} uniform sampler2D …`): the
         // whole-line parse misses it, so hoist only the sampler
         // segment(s) and leave the preceding statement(s) in place.
-        if depth == 0 && sampler2d_declarator_names(masked_line).is_none() {
+        // The chunk branch must ALSO run when a first sampler terminates
+        // on the line and a later one wraps (`uniform sampler2D g_A;
+        // uniform sampler2D g_B,\n g_C;`): the whole-line declarator scan
+        // returns names across the `;` boundary there, so an `is_none`
+        // gate alone made this branch unreachable and the continuation
+        // line fell to `rest` (severed at the `#include`). A mid-line
+        // `;`/`}` with code after it is the chunk signal either way.
+        let has_midline_boundary = masked_line.char_indices().any(|(i, c)| {
+            (c == ';' || c == '}') && !masked_line[i + c.len_utf8()..].trim().is_empty()
+        });
+        if depth == 0 && (has_midline_boundary || sampler2d_declarator_names(masked_line).is_none())
+        {
             // Chunk boundaries from the masked line (separators inside
             // comments/strings are blanked there), sliced from the raw
             // line at the same byte offsets (the mask is byte-preserving):
@@ -2731,6 +2742,12 @@ fn widening_rhs_width_depth(
     if recursion_depth > MAX_EXPR_RECURSION_DEPTH {
         return None;
     }
+    // Block comments blanked first (`/*cx*/ vec3(x)`, `vec3(/*cx*/ x)`,
+    // trailing `/*cx*/`): a comment-led RHS read `/*` as its head token
+    // and fell to the unknown width; the mask is byte-preserving, so
+    // offsets below still index the cleaned text the recursion sees.
+    let cleaned_rhs = strip_comments(rhs);
+    let rhs: &str = &cleaned_rhs;
     // Normalise the spellings a constructor can hide behind: outer parens
     // (`(vec4(...))`), a unary sign (`-vec4(...)`), and whitespace before the
     // constructor's `(` (`vec4 (...)`). A ternary whose branches are wide
@@ -6200,20 +6217,106 @@ pub fn apply_truncating_assignment_compatibility(src: &str) -> String {
                 i = j;
                 continue;
             }
-            if spans.iter().any(|&(a, b)| ns >= a && ns < b) {
-                i = j;
-                continue;
-            }
-            match seen.entry(name.to_string()) {
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(w);
+            // Grouped continuators (`vec4 a, b;`, `vec4 a[2], b = …;`)
+            // declare at this type's width too: the first-name-only scan
+            // missed `b` entirely, so a global `vec4 a, b;` shadowed by a
+            // local `vec2 b;` resurfaced the global width below. Walk
+            // the declarator list (skipping array brackets and
+            // initializers at depth 0) and record every continuator.
+            let mut decl_names: Vec<(usize, usize)> = vec![(ns, j)];
+            {
+                let mut pos = j;
+                'outer: loop {
+                    let mut p = pos;
+                    // Skip the current declarator's array suffixes and
+                    // initializer up to its terminating top-level comma.
+                    loop {
+                        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                            p += 1;
+                        }
+                        if p < bytes.len() && bytes[p] == b'[' {
+                            let mut d = 0i32;
+                            while p < bytes.len() {
+                                match bytes[p] {
+                                    b'[' => d += 1,
+                                    b']' => {
+                                        d -= 1;
+                                        p += 1;
+                                        if d <= 0 {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+                                p += 1;
+                            }
+                            continue;
+                        }
+                        if p < bytes.len() && bytes[p] == b'=' {
+                            p += 1;
+                            let mut d = 0i32;
+                            while p < bytes.len() {
+                                match bytes[p] {
+                                    b'(' | b'[' | b'{' => d += 1,
+                                    b')' | b']' | b'}' => {
+                                        if d <= 0 {
+                                            break;
+                                        }
+                                        d -= 1;
+                                    }
+                                    b',' | b';' if d <= 0 => break,
+                                    _ => {}
+                                }
+                                p += 1;
+                            }
+                        }
+                        break;
+                    }
+                    if p >= bytes.len() || bytes[p] != b',' {
+                        break;
+                    }
+                    p += 1;
+                    while p < bytes.len() && (bytes[p].is_ascii_whitespace() || bytes[p] == b'*') {
+                        p += 1;
+                    }
+                    if p >= bytes.len() || !(bytes[p].is_ascii_alphabetic() || bytes[p] == b'_') {
+                        break;
+                    }
+                    let cns = p;
+                    while p < bytes.len() && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_')
+                    {
+                        p += 1;
+                    }
+                    // A function declarator continuator declares no variable.
+                    let mut k2 = p;
+                    while k2 < bytes.len() && bytes[k2].is_ascii_whitespace() {
+                        k2 += 1;
+                    }
+                    if k2 < bytes.len() && bytes[k2] == b'(' {
+                        break 'outer;
+                    }
+                    decl_names.push((cns, p));
+                    pos = p;
                 }
-                std::collections::hash_map::Entry::Occupied(e) => {
-                    if *e.get() != w {
-                        ambiguous.insert(name.to_string());
+            }
+            for (cns, cne) in decl_names {
+                if spans.iter().any(|&(a, b)| cns >= a && cns < b) {
+                    continue;
+                }
+                let cname = &cleaned[cns..cne];
+                match seen.entry(cname.to_string()) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(w);
+                    }
+                    std::collections::hash_map::Entry::Occupied(e) => {
+                        if *e.get() != w {
+                            ambiguous.insert(cname.to_string());
+                        }
                     }
                 }
             }
+            let _ = name;
             i = j;
         }
         ambiguous
@@ -8460,10 +8563,20 @@ fn operand_is_integer_typed(op: &str, int_names: &HashSet<String>) -> bool {
                     j += 1;
                 }
                 // `int (x)` / `uint(x)` casts (whitespace-flexible) are not
-                // calls and not variables: skip the type word itself; the
-                // cast operand's own identifiers decide below.
+                // calls and not variables: skip the type word itself AND
+                // its whole interior. The cast result is integer-typed
+                // whatever the interior holds (`int(floatVar) + i`), so
+                // scanning the interior counted the float operand and
+                // read a nested cast subexpression as non-integer.
                 let is_int_cast =
                     (word == "int" || word == "uint") && j < bytes.len() && bytes[j] == b'(';
+                if is_int_cast {
+                    if let Some(close) = matching_close_after(bytes, j, b'(', b')') {
+                        has_int_call = true;
+                        i = close + 1;
+                        continue;
+                    }
+                }
                 if j < bytes.len() && bytes[j] == b'(' && !is_int_cast {
                     // Int-returning calls are integer-typed operands:
                     // declared int functions (merged into `int_names`
@@ -9955,13 +10068,14 @@ fn decl_keyword_rest<'a>(trimmed: &'a str, keyword: &str) -> Option<&'a str> {
 /// (`flat\n in vec4 …`). Complete declarations (containing `;`) never
 /// start a wrap.
 fn wrapped_decl_starter(code: &str, keywords: &[&str]) -> bool {
-    let code = skip_layout_prefix(code.trim());
-    if code.is_empty() || code.contains(';') {
-        return false;
-    }
-    let mut first_non_qualifier: Option<&str> = None;
-    for tok in code.split_whitespace() {
-        if matches!(
+    // `layout(…)` may sit AFTER a qualifier too (`flat layout(location = 0)
+    // in vec4 …`, `highp layout(…) attribute …`): strip layout and
+    // qualifiers alternately until neither moves, or the layout token
+    // read as the first non-qualifier and the wrap never joined. `static`
+    // is a qualifier here as well, so `static const int …` (the
+    // `collect_global_const_ints` head) joins its continuation lines.
+    fn is_wrap_qualifier(tok: &str) -> bool {
+        matches!(
             tok,
             "highp"
                 | "mediump"
@@ -9972,16 +10086,37 @@ fn wrapped_decl_starter(code: &str, keywords: &[&str]) -> bool {
                 | "noperspective"
                 | "sample"
                 | "invariant"
-        ) {
+                | "static"
+        )
+    }
+    let original_empty = code.trim().is_empty();
+    let mut code = code.trim();
+    let mut consumed_qualifier = false;
+    loop {
+        let after_layout = skip_layout_prefix(code);
+        if after_layout.len() < code.len() {
+            code = after_layout;
             continue;
         }
-        first_non_qualifier = Some(tok);
+        let first = code.split_whitespace().next().unwrap_or("");
+        if is_wrap_qualifier(first) {
+            consumed_qualifier = true;
+            code = code[first.len()..].trim_start();
+            continue;
+        }
         break;
     }
-    match first_non_qualifier {
-        None => true,
-        Some(tok) => keywords.contains(&tok),
+    if original_empty || code.contains(';') {
+        return false;
     }
+    if code.is_empty() {
+        // Qualifier-only line (`flat`, `static`): the wrapped declaration
+        // follows on the next line, so it still starts a wrap. A truly
+        // empty (or layout-only) line does not.
+        return consumed_qualifier;
+    }
+    let tok = code.split_whitespace().next().unwrap_or("");
+    keywords.contains(&tok)
 }
 
 /// Text after a `#keyword` directive on a trimmed line, allowing
@@ -10031,7 +10166,10 @@ fn uniform_sampler_declarators(line: &str) -> Option<(String, Vec<String>)> {
         return None;
     }
     let decl = rest.split("//").next().unwrap_or(rest).trim();
-    let decl = decl.trim_end_matches(';').trim();
+    // Stop at the first statement boundary: names past a `;`/`}` belong
+    // to the next same-line declaration, not this one (the scan used to
+    // return garbage/empty across the boundary).
+    let decl = decl.split([';', '}']).next().unwrap_or(decl).trim();
     if decl.is_empty() {
         return None;
     }
@@ -11313,18 +11451,29 @@ fn resumed_decl_prefix(masked_acc: &str) -> Option<String> {
             return t;
         }
     }
+    // The qualifier-only early returns must end with a separating space
+    // like the normal return below: callers splice the prefix directly
+    // onto the resumed line (`format!("{prefix}{line}")`), so a bare
+    // `uniform`/`flat` prefix glued the first declarator onto the keyword.
+    fn with_trailing_space(s: &str) -> String {
+        let mut out = s.to_string();
+        if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+            out.push(' ');
+        }
+        out
+    }
     let seg_start = masked_acc.rfind([';', '}']).map(|i| i + 1).unwrap_or(0);
     let seg = &masked_acc[seg_start..];
     let rest = skip_decl_quals(seg);
     if rest.is_empty() {
-        return Some(masked_acc.to_string());
+        return Some(with_trailing_space(masked_acc));
     }
     let kw_end = rest
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(rest.len());
     let after_kw = skip_decl_quals(&rest[kw_end..]);
     if after_kw.is_empty() {
-        return Some(masked_acc.to_string());
+        return Some(with_trailing_space(masked_acc));
     }
     let ty_end_rel = after_kw.find(char::is_whitespace).unwrap_or(after_kw.len());
     let ty_end_in_seg =
@@ -16948,5 +17097,75 @@ mod compat_tests {
         let get = |n: &str| meta.iter().find(|m| m.name == n).map(|m| m.default.clone());
         assert_eq!(get("g_A"), Some(Some(Value::parse("2.5").unwrap())));
         assert_eq!(get("g_B"), Some(Some(Value::parse("1.0").unwrap())));
+    }
+}
+
+#[cfg(test)]
+mod round52_tests {
+    use super::*;
+
+    #[test]
+    fn round52_sampler_chunk_terminated_plus_wrapped_and_decl_scan_boundary() {
+        // Terminated first sampler + wrapped second on the same line:
+        // the chunk branch hoists the continuation with the block.
+        let src = "#include \"hdr.h\"\nuniform sampler2D g_A; uniform sampler2D g_B,\ng_C;\nvoid main() {}\n";
+        let out = hoist_sampler_declarations(src);
+        let include_at = out.find("#include").expect("include");
+        for name in ["g_A;", "g_B,", "g_C;"] {
+            assert!(
+                out.find(name).expect(name) < include_at,
+                "{name} not hoisted: {out}"
+            );
+        }
+        // Declarator scan stops at the statement boundary.
+        assert_eq!(
+            sampler2d_declarator_names("uniform sampler2D g_A; uniform sampler2D g_B;"),
+            Some(vec!["g_A".to_string()])
+        );
+    }
+
+    #[test]
+    fn round52_wrapped_starter_layout_after_qualifier_and_static_const() {
+        assert!(wrapped_decl_starter(
+            "flat layout(location = 0) in vec4 v",
+            &["in"]
+        ));
+        assert!(wrapped_decl_starter("static const int A", &["const"]));
+        assert!(wrapped_decl_starter("static", &["const"]));
+        let (consts, _) =
+            collect_global_const_ints(&["static const int A = 1,\nB = 2;\n"], &HashMap::new());
+        assert_eq!(consts.get("A"), Some(&1), "{consts:?}");
+        assert_eq!(consts.get("B"), Some(&2), "{consts:?}");
+    }
+
+    #[test]
+    fn round52_widening_rhs_skips_block_comments() {
+        let empty: HashMap<String, usize> = HashMap::new();
+        assert_eq!(
+            widening_rhs_width("/*cx*/ vec3(x)", "v", &empty, &empty, &empty),
+            Some(3)
+        );
+        assert_eq!(
+            widening_rhs_width("vec3(/*cx*/ x) /*tail*/", "v", &empty, &empty, &empty),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn round52_integer_typed_excludes_nested_cast_interiors() {
+        let ints: HashSet<String> = ["i".to_string()].into_iter().collect();
+        assert!(operand_is_integer_typed("int(f) + i", &ints));
+        assert!(operand_is_integer_typed("i + int(f)", &ints));
+        assert!(!operand_is_integer_typed("f + int(f)", &ints));
+    }
+
+    #[test]
+    fn round52_resumed_decl_prefix_trailing_space() {
+        assert_eq!(resumed_decl_prefix("uniform"), Some("uniform ".to_string()));
+        assert_eq!(resumed_decl_prefix("flat"), Some("flat ".to_string()));
+        assert_eq!(
+            resumed_decl_prefix("float g; uniform"),
+            Some("float g; uniform ".to_string())
+        );
     }
 }

@@ -596,9 +596,18 @@ export const PlaybackBar: React.FC = () => {
     let unlisten: (() => void) | undefined;
     let cancelled = false;
     try {
-      void listen<WallpaperChangedPayload>('wallpaper://changed', ({ payload }) => {
-        if (payload?.source?.kind !== 'none' || typeof payload.monitorId !== 'string') return;
-        changedNoneSeqByMonitorRef.current.set(payload.monitorId, ++changedNoneSeqRef.current);
+      void listen<WallpaperChangedPayload>('wallpaper://changed', (event) => {
+        // Per-field safe reads: payload/source/kind/monitorId are each
+        // read once under its own guard, so a hostile payload (throwing
+        // getter on any one field) degrades that field to "not a 'none'
+        // receipt for a known monitor" instead of throwing out of the
+        // event handler into the bridge.
+        const payload = safeRead(() => event?.payload, undefined);
+        const source = safeRead(() => payload?.source, undefined);
+        const kind = safeRead(() => source?.kind, undefined);
+        const monitorId = safeRead(() => payload?.monitorId, undefined);
+        if (kind !== 'none' || typeof monitorId !== 'string') return;
+        safeRead(() => { changedNoneSeqByMonitorRef.current.set(monitorId, ++changedNoneSeqRef.current); return true; }, false);
       }).then((fn) => {
         if (cancelled) fn();
         else unlisten = fn;

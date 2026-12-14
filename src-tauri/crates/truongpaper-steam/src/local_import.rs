@@ -477,6 +477,27 @@ fn remove_dangling_link(path: &Path) -> bool {
 /// device name: `CON`/`PRN`/`AUX`/`NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`,
 /// or the NT aliases `CONIN$`/`CONOUT$`/`CLOCK$`/`CONFIG$`.
 fn is_windows_reserved_device_stem(stem_upper: &str) -> bool {
+    // Unicode superscript/subscript digit stems (`COM²`, `COM₁`,
+    // `LPT⁴`) fold to their ASCII digits before the COMn/LPTn check:
+    // other layers fold them, so an unfolded check let `COM²` through
+    // as a folder name here while resolving as the COM2 device there.
+    let normalized: String = stem_upper
+        .chars()
+        .map(|c| match c {
+            '\u{2070}' | '\u{2080}' => '0',
+            '\u{00B9}' | '\u{2081}' => '1',
+            '\u{00B2}' | '\u{2082}' => '2',
+            '\u{00B3}' | '\u{2083}' => '3',
+            '\u{2074}' | '\u{2084}' => '4',
+            '\u{2075}' | '\u{2085}' => '5',
+            '\u{2076}' | '\u{2086}' => '6',
+            '\u{2077}' | '\u{2087}' => '7',
+            '\u{2078}' | '\u{2088}' => '8',
+            '\u{2079}' | '\u{2089}' => '9',
+            other => other,
+        })
+        .collect();
+    let stem_upper = normalized.as_str();
     matches!(
         stem_upper,
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$" | "CONFIG$"
@@ -498,6 +519,13 @@ fn validated_import_dest(local_root: &Path, folder: &str) -> Option<PathBuf> {
     // ending in `.`/` ` (or reducing to empty/`.`/`..` once the trailing
     // dots/spaces are stripped) before the host-component check below.
     for component in folder.split(['/', '\\']) {
+        // Any colon in a component aliases a Windows drive/device/ADS
+        // stream (`CON:`, `COM1:foo`, `foo:bar` all resolve to the
+        // device or a named stream instead of a folder): reject the
+        // whole component, mirroring the VFS segment colon reject.
+        if component.contains(':') {
+            return None;
+        }
         if component.ends_with(['.', ' ']) {
             return None;
         }
@@ -676,6 +704,11 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
     // Valid temp-slot copies preserved untouched until the new dest
     // validates (or a rollback consumes them).
     let mut preserved_asides: Vec<PathBuf> = Vec::new();
+    // Dest-absent + marker+aside pair (below): the preserved temp
+    // copies are the NEWER stranded predecessors there (a crashed
+    // later swap preserved them over the canonical aside), so the
+    // rollback pool orders temp-before-canonical for tie-breaking.
+    let mut rollback_temp_first = false;
     let previous = if dest.exists() {
         // Whether a marker already stood here BEFORE this install
         // wrote its own: a pre-existing marker is crash evidence
@@ -791,6 +824,7 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
             marker_written = true;
         }
         if pair_present {
+            rollback_temp_first = true;
             Some(aside)
         } else {
             None
@@ -798,16 +832,26 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
     };
     // Validity-first rollback pool: the copy this swap moved aside
     // (primary), the stranded `.previous`, and any preserved valid
-    // temp-slot copies — in that input order for tie-breaking.
+    // temp-slot copies — in that input order for tie-breaking. In
+    // the dest-absent+marker branch the temp copies come FIRST
+    // (temp-before-canonical): they are the newer stranded
+    // predecessors a crashed later swap preserved over the
+    // canonical aside, so an equally-valid tie restores the temp
+    // copy instead of the older canonical one.
     let rollback_vec = || {
         let mut cands: Vec<PathBuf> = Vec::new();
+        if rollback_temp_first {
+            cands.extend(preserved_asides.iter().cloned());
+        }
         if let Some(p) = &previous {
             cands.push(p.clone());
         }
         if let Some(s) = &stranded_aside {
             cands.push(s.clone());
         }
-        cands.extend(preserved_asides.iter().cloned());
+        if !rollback_temp_first {
+            cands.extend(preserved_asides.iter().cloned());
+        }
         cands
     };
     if let Err(err) = fs::rename(staging, &dest) {
@@ -2042,6 +2086,47 @@ mod tests {
         assert!(!tmp_slot.exists(), "restored temp copy consumed");
         assert!(!marker.exists(), "marker cleared after successful restore");
         let _ = fs::remove_dir_all(&base);
+
+        // Dest-absent + marker pair with BOTH a valid canonical aside
+        // and a valid temp copy: rollback order is
+        // temp-before-canonical, so the temp copy (the newer stranded
+        // predecessor) is restored first on a failing install.
+        let base = tmp("pairtmpfirst");
+        let root = base.join("local");
+        fs::create_dir_all(&root).unwrap();
+        let aside = root.join(".item-p.previous");
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(
+            aside.join("project.json"),
+            r#"{"title":"CanonicalOld","type":"scene"}"#,
+        )
+        .unwrap();
+        let tmp_slot = root.join(".item-p.previous.new");
+        fs::create_dir_all(&tmp_slot).unwrap();
+        fs::write(
+            tmp_slot.join("project.json"),
+            r#"{"title":"TempOld","type":"scene"}"#,
+        )
+        .unwrap();
+        let marker = root.join(".item-p.installing");
+        fs::write(&marker, b"installing").unwrap();
+        let staging = base.join("staging").join("item");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("project.json"), "not json").unwrap();
+        assert!(install(&staging, &root, "item-p").is_err());
+        let restored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(root.join("item-p/project.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            restored["title"], "TempOld",
+            "temp copy restored before canonical"
+        );
+        assert!(!tmp_slot.exists(), "restored temp copy consumed");
+        assert!(
+            !aside.exists(),
+            "canonical aside deleted behind the restored temp"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]
@@ -2627,6 +2712,19 @@ mod tests {
             "LONGFI~12",
             "longfi~2.txt",
             "~1",
+            // Colon components alias devices/ADS streams on Windows.
+            "CON:",
+            "COM1:foo",
+            "LPT1:bar",
+            "foo:bar",
+            "con.txt:stream",
+            // Unicode superscript/subscript digit device stems.
+            "COM\u{00B2}",
+            "COM\u{00B3}.txt",
+            "COM\u{2074}",
+            "LPT\u{2079}",
+            "COM\u{2081}",
+            "com\u{2082}.txt",
         ] {
             assert_eq!(
                 validated_import_dest(root, folder),
@@ -2641,6 +2739,7 @@ mod tests {
             "1234567890",
             "com0",
             "lpt0",
+            "LPT\u{2080}", // subscript zero folds to LPT0: not a device
             "console",
             "a~b1",
             "~x",

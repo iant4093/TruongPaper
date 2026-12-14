@@ -130,11 +130,42 @@ fn read_marker(new_dir: &Path) -> MarkerRead {
             // first-line spelling (back-compat with markers written
             // before the encoding).
             let decoded;
+            #[cfg(not(unix))]
+            let decoded_bytes;
             let line = if line.starts_with('"') {
                 match serde_json::from_str::<String>(line) {
                     Ok(value) => {
                         decoded = value;
                         decoded.as_str()
+                    }
+                    Err(_) => line,
+                }
+            } else if line.starts_with('[') {
+                // Byte-encoded non-UTF-8 spelling (see `write_marker`):
+                // a JSON array of the path's encoded bytes, restored
+                // losslessly. A parse failure keeps the legacy plain
+                // interpretation below.
+                match serde_json::from_str::<Vec<u8>>(line) {
+                    Ok(bytes) => {
+                        // The lossless path returns directly below.
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::ffi::OsStringExt as _;
+                            let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+                            return if path.is_absolute() {
+                                MarkerRead::Present(path)
+                            } else {
+                                MarkerRead::Unreadable(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "migration marker does not name an absolute folder",
+                                ))
+                            };
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            decoded_bytes = bytes;
+                            String::from_utf8_lossy(&decoded_bytes).into_owned().leak()
+                        }
                     }
                     Err(_) => line,
                 }
@@ -196,9 +227,16 @@ fn write_marker(new_dir: &Path, old_dir: &Path) -> std::io::Result<()> {
     // JSON-encoded single line: a folder name containing a newline (or
     // other control chars) round-trips through `read_marker` instead
     // of being truncated at the first line break. `read_marker` still
-    // accepts the legacy plain spelling.
-    let encoded = serde_json::to_string(&old_dir.display().to_string())
-        .unwrap_or_else(|_| format!("{:?}", old_dir.display().to_string()));
+    // accepts the legacy plain spelling. A non-UTF-8 folder name is
+    // persisted LOSSLESSLY as a JSON byte array (its encoded bytes)
+    // instead of the lossy `display()` spelling, whose replacement
+    // characters would point the resumed migration at a folder that
+    // does not exist.
+    let encoded = match old_dir.to_str() {
+        Some(text) => serde_json::to_string(text).unwrap_or_else(|_| format!("{text:?}")),
+        None => serde_json::to_string(&old_dir.as_os_str().as_encoded_bytes())
+            .unwrap_or_else(|_| format!("{:?}", old_dir.display())),
+    };
     let written = file
         .write_all(format!("{encoded}\n").as_bytes())
         .and_then(|()| file.sync_all());
@@ -653,10 +691,31 @@ fn append_components_physically(mut out: PathBuf, rest: &Path) -> PathBuf {
                 substitutions += 1;
                 out.pop();
                 depth -= 1;
-                if target.is_absolute() {
+                // Absolute targets reset to their root/prefix. Rooted
+                // (`\foo`) and drive-relative (`C:foo`) targets are
+                // NOT absolute, but still replace the current path:
+                // rooted keeps the current drive's prefix (extracted
+                // from `out`), drive-relative takes its own prefix
+                // with no root (its drive-cwd remainder cannot be
+                // resolved physically here). Only a plain relative
+                // target resolves against the link's parent below.
+                let target_has_prefix = target
+                    .components()
+                    .any(|c| matches!(c, Component::Prefix(_)));
+                if target.is_absolute() || target.has_root() || target_has_prefix {
                     // Reset to the target's root/prefix, then requeue
                     // its remaining components at the front.
                     let mut new_out = PathBuf::new();
+                    if target.has_root() && !target_has_prefix {
+                        // Rooted without a prefix: keep `out`'s drive
+                        // prefix so the root anchors on the same drive.
+                        for component in out.components() {
+                            if matches!(component, Component::Prefix(_)) {
+                                new_out.push(component.as_os_str());
+                                break;
+                            }
+                        }
+                    }
                     let mut tcomps: Vec<Comp> = Vec::new();
                     for component in target.components() {
                         match component {
@@ -2304,6 +2363,14 @@ fn capture_interior_links(root: &Path) -> Vec<(PathBuf, PathBuf)> {
             continue;
         };
         for entry in entries.flatten() {
+            // Entries count against the SAME global budget as
+            // directories: a single directory with a huge entry
+            // count must not let the capture walk unboundedly past
+            // the cap just because the budget only ticked per pop.
+            visited_total += 1;
+            if visited_total > GLOBAL_BUDGET {
+                break;
+            }
             let path = entry.path();
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
@@ -2403,11 +2470,14 @@ fn persist_premove_link_manifest(root: &Path, new_dir: &Path) -> std::io::Result
             resumed_existing = Some(existing);
         }
     }
+    // HashSet dedupe (order preserved in `rels`): the linear
+    // `contains` scan made the union quadratic in the link count.
+    let mut seen_rels: std::collections::HashSet<Vec<String>> = rels.iter().cloned().collect();
     for (link, _) in capture_interior_links(root) {
         let Some(rel) = link_rel_segments(root, &link) else {
             continue;
         };
-        if rels.contains(&rel) {
+        if !seen_rels.insert(rel.clone()) {
             continue;
         }
         let rel_bytes = rel_bytes_of(&rel);
@@ -2529,9 +2599,12 @@ fn rewrite_link_rels(old_dir: &Path, new_dir: &Path) -> Vec<Vec<String>> {
     // pre-move snapshot: `persist_premove_link_manifest` writes it
     // before any entry is renamed.
     let persisted_snapshot = read_valid_persisted_link_manifest(new_dir);
+    // HashSet dedupe (order preserved in `snapshot`): the linear
+    // `contains` scans made the merge quadratic in the rel count.
+    let mut seen_rels: std::collections::HashSet<Vec<String>> = snapshot.iter().cloned().collect();
     if let Some(persisted) = &persisted_snapshot {
         for rel in persisted {
-            if !snapshot.contains(rel) {
+            if seen_rels.insert(rel.clone()) {
                 snapshot.push(rel.clone());
             }
         }
@@ -2550,7 +2623,7 @@ fn rewrite_link_rels(old_dir: &Path, new_dir: &Path) -> Vec<Vec<String>> {
     let mut rels: Vec<Vec<String>> = snapshot;
     for (link, _) in capture_interior_links(old_dir) {
         if let Some(rel) = link_rel_segments(old_dir, &link) {
-            if !rels.contains(&rel) {
+            if seen_rels.insert(rel.clone()) {
                 rels.push(rel);
             }
         }
@@ -4330,6 +4403,32 @@ mod tests {
         let conn = Connection::open(&copy).unwrap();
         let v: String = conn.query_row("SELECT v FROM t", [], |r| r.get(0)).unwrap();
         assert_eq!(v, "row");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn marker_round_trips_a_non_utf8_old_dir_losslessly() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let root = temp("marker-bytes");
+        let new = root.join("new");
+        std::fs::create_dir_all(&new).unwrap();
+        // 0xFF is not valid UTF-8: the lossy display spelling would
+        // replace it and resume the migration at a nonexistent folder.
+        let mut old_bytes = root.as_os_str().as_encoded_bytes().to_vec();
+        old_bytes.push(b'/');
+        old_bytes.extend_from_slice(b"bad-\xff-name");
+        let old = PathBuf::from(std::ffi::OsString::from_vec(old_bytes));
+        write_marker(&new, &old).unwrap();
+        match read_marker(&new) {
+            MarkerRead::Present(read_back) => {
+                assert_eq!(
+                    read_back.as_os_str().as_encoded_bytes(),
+                    old.as_os_str().as_encoded_bytes()
+                );
+            }
+            other => panic!("expected Present, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -4,7 +4,7 @@ import { compareWallpapers, isApplicationWallpaperType, isCancelMessage, useAppS
 import { toast } from '../../store/feedback';
 import { WALLPAPER_TYPE_LABEL, OFFLINE_NOTICE, offlinePhotosForDisplay, photoPreviewSrc, plural, rustTrim, wallpaperPreviewSrc } from '../../lib/format';
 import { useSlashToFocus } from '../../lib/hooks';
-import type { PhotoItem, Playlist, WallpaperItem, WallpaperSource, WallpaperType } from '../../types/ipc';
+import type { MonitorInfo, PhotoItem, Playlist, WallpaperItem, WallpaperSource, WallpaperType } from '../../types/ipc';
 import { Dropdown } from '../Dropdown';
 import { LocalImport } from '../LocalImport';
 import { ViewHeader, SegmentedControl } from '../ui';
@@ -102,6 +102,85 @@ export const escapeCssAttributeValue = (value: unknown): string => {
  *  the caller (flight begins, away tracking, focus recovery). */
 export const safeQuerySelector = (selector: string): Element | null => {
   try { return document.querySelector(selector); } catch { return null; }
+};
+
+/** Guarded focus helpers: a throwing `document.activeElement`/`body` read
+ *  or a throwing `focus()` (hostile element stub) reads as "not provably
+ *  stranded on <body>" / a failed focus instead of escaping the settle,
+ *  reclaim effect, or rAF frame that consulted it. Recovery only fires
+ *  on a POSITIVE body verdict, and a failed retry-button focus falls
+ *  back at the call site. */
+const safeFocusIsBody = (): boolean => {
+  try { return document.activeElement === document.body; } catch { return false; }
+};
+const safeFocusElement = (el: unknown): boolean => {
+  try {
+    if (!el || typeof (el as { focus?: unknown }).focus !== 'function') return false;
+    (el as HTMLElement).focus();
+    return true;
+  } catch { return false; }
+};
+const safeIsConnectedEnabled = (el: unknown): boolean => {
+  try {
+    return !!el && !!(el as { isConnected?: unknown }).isConnected && !(el as { disabled?: unknown }).disabled;
+  } catch { return false; }
+};
+
+/** Sanitized downloads-by-id snapshot: each map key → a plain `{ state }`
+ *  read ONCE (guarded per entry), or `null` for a null/foreign/array
+ *  entry. A non-object/array map (or a throwing `Object.keys`) snapshots
+ *  as empty. The settle/cancelling effects and the empty-library count
+ *  read ONLY this snapshot, so a hostile map/entry (throwing state
+ *  getter, changing value between reads) can neither throw the effect
+ *  nor abort the scan for the remaining ids. */
+const sanitizedDownloadStates = (map: unknown): Map<string, { state: unknown } | null> => {
+  const out = new Map<string, { state: unknown } | null>();
+  try {
+    if (!map || typeof map !== 'object' || Array.isArray(map)) return out;
+    let keys: string[] = [];
+    try { keys = Object.keys(map as Record<string, unknown>); } catch { return out; }
+    for (const id of keys) {
+      try {
+        const entry: unknown = (map as Record<string, unknown>)[id];
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) { out.set(id, null); continue; }
+        let state: unknown;
+        try { state = (entry as { state?: unknown }).state; } catch { state = undefined; }
+        out.set(id, { state });
+      } catch { out.set(id, null); }
+    }
+  } catch { /* keep the collected prefix */ }
+  return out;
+};
+
+/** Playlist preview snapshot: `playlistId`, `mode`, `name` and the
+ *  workshop item ids are each read ONCE, guarded. A hostile playlist —
+ *  any of those reads throwing, a non-object/array row, a missing/
+ *  non-string id or name — is skipped wholesale (`null`); a non-array
+ *  `items` reads as no item ids (the mode fallback still applies). */
+const playlistPreviewSnapshot = (playlist: unknown): { playlistId: string; mode: unknown; workshopItemIds: string[] } | null => {
+  try {
+    if (!playlist || typeof playlist !== 'object' || Array.isArray(playlist)) return null;
+    const entry = playlist as Record<string, unknown>;
+    const playlistId: unknown = entry.playlistId;
+    if (typeof playlistId !== 'string' || !playlistId) return null;
+    const name: unknown = entry.name;
+    if (typeof name !== 'string') return null;
+    const mode: unknown = entry.mode;
+    const rawItems: unknown = entry.items;
+    const workshopItemIds: string[] = [];
+    if (Array.isArray(rawItems)) {
+      for (const i of rawItems) {
+        try {
+          if (!i || typeof i !== 'object' || Array.isArray(i)) continue;
+          const kind: unknown = (i as { kind?: unknown }).kind;
+          if (kind !== 'workshop') continue;
+          const wid: unknown = (i as { wallpaperId?: unknown }).wallpaperId;
+          if (typeof wid === 'string') workshopItemIds.push(wid);
+        } catch { /* skip this item */ }
+      }
+    }
+    return { playlistId, mode, workshopItemIds };
+  } catch { return null; }
 };
 
 /** A photo row usable for a preview: a plain record (non-null, non-array
@@ -224,9 +303,30 @@ export const AllWallpapersView: React.FC<{
   }, [selectedFilter, sort]);
 
   const deferredQuery = useDeferredValue(query);
-  const activeMonitor = monitors.find((m) => m.monitorId === selectedMonitorId) ?? monitors[0];
+  // Guarded collections for the first-render derivations below: a
+  // non-array wallpapers/playlists/monitors list (or a hostile proxy
+  // whose Array.isArray throws) snapshots as empty instead of throwing
+  // `.find`/`.map`/`.length` in render. Array values pass through by
+  // reference, so memo dependencies below are unchanged.
+  const safeWallpapersList: WallpaperItem[] = (() => {
+    try { return Array.isArray(wallpapers) ? wallpapers : []; } catch { return []; }
+  })();
+  const safePlaylistsList: Playlist[] = (() => {
+    try { return Array.isArray(playlists) ? playlists : []; } catch { return []; }
+  })();
+  const activeMonitor = ((): MonitorInfo | undefined => {
+    try {
+      const list: unknown = monitors;
+      if (!Array.isArray(list)) return undefined;
+      return list.find((m) => {
+        try { return !!m && typeof m === 'object' && (m as { monitorId?: unknown }).monitorId === selectedMonitorId; } catch { return false; }
+      }) ?? list[0];
+    } catch { return undefined; }
+  })();
   const activeMonitorId = activeMonitor?.monitorId;
-  const activeSource = activeMonitor?.activeSource;
+  const activeSource = ((): WallpaperSource | undefined => {
+    try { return activeMonitor?.activeSource; } catch { return undefined; }
+  })();
   const currentPhoto = (() => {
     try {
       const byMonitor = photoStatus?.currentPhotoByMonitor;
@@ -262,26 +362,47 @@ export const AllWallpapersView: React.FC<{
     const map = new Map<string, string | undefined>();
     // One id→item index for the whole memo (was a `wallpapers.find` per
     // playlist item: O(playlists × items × wallpapers) on every change).
-    const byId = new Map(wallpapers.map((w) => [w.wallpaperId, w] as const));
-    for (const playlist of playlists) {
-      // Shape-guard malformed rows: a null playlist, a non-array `items`,
-      // or null/non-object entries are skipped, never thrown on.
-      if (!playlist || typeof playlist !== 'object') continue;
-      // First usable workshop item: skip missing wallpapers and ones with no preview.
+    // Guarded build: a non-array list snapshots as empty, and each
+    // entry's wallpaperId is read once per entry — a null/throwing entry
+    // is skipped instead of throwing the memo.
+    const byId = new Map<string, WallpaperItem>();
+    for (const w of safeWallpapersList) {
+      try {
+        if (!w || typeof w !== 'object') continue;
+        const wid: unknown = (w as { wallpaperId?: unknown }).wallpaperId;
+        if (typeof wid === 'string') byId.set(wid, w);
+      } catch { /* skip this entry */ }
+    }
+    for (const playlist of safePlaylistsList) {
+      // Snapshot guard: items/mode/id/name/item ids read once; a hostile
+      // playlist (any throwing read) is skipped wholesale.
+      const snap = playlistPreviewSnapshot(playlist);
+      if (!snap) continue;
+      // First usable workshop item: skip missing wallpapers and ones with
+      // no preview (a throwing preview read skips that item only).
       let preview: string | null | undefined;
-      for (const i of (Array.isArray(playlist.items) ? playlist.items : [])) {
-        if (!i || typeof i !== 'object' || i.kind !== 'workshop') continue;
-        const item = byId.get(i.wallpaperId);
-        preview = wallpaperPreviewSrc(item);
+      for (const wid of snap.workshopItemIds) {
+        try {
+          preview = wallpaperPreviewSrc(byId.get(wid));
+        } catch { preview = undefined; }
         if (preview) break;
       }
       // The photo fallback is only for photo-only playlists: a workshop or
       // mixed playlist whose items are missing shows the placeholder.
-      map.set(playlist.playlistId, preview ?? (playlist.mode === 'photos_only' ? photoPreview : undefined));
+      map.set(snap.playlistId, preview ?? (snap.mode === 'photos_only' ? photoPreview : undefined));
     }
     return map;
   }, [playlists, wallpapers, photoPreview]);
-  const installedTypes = useMemo(() => new Set(wallpapers.map((w) => canonicalWallpaperType(w.type))), [wallpapers]);
+  const installedTypes = useMemo(() => {
+    const out = new Set<string>();
+    for (const w of safeWallpapersList) {
+      try {
+        const type: unknown = (w as { type?: unknown } | null | undefined)?.type;
+        out.add(canonicalWallpaperType(type));
+      } catch { /* skip this entry */ }
+    }
+    return out;
+  }, [wallpapers]);
   // Segmented options include the STORED filter value even when no entry
   // matches it right now (a type not installed yet, playlists not loaded):
   // a missing option would leave NO button pressed while the stored
@@ -290,7 +411,7 @@ export const AllWallpapersView: React.FC<{
   // Selection normalized through the same canonical key as installed types,
   // so a padded/cased stored selection still matches its installed entries.
   const normalizedSelectedFilter = canonicalWallpaperType(selectedFilter) as LibraryFilter;
-  const filter = normalizedSelectedFilter === 'all' || normalizedSelectedFilter === 'favorites' || (normalizedSelectedFilter === 'playlists' && playlists.length > 0) || installedTypes.has(normalizedSelectedFilter as WallpaperType) ? normalizedSelectedFilter : 'all';
+  const filter = normalizedSelectedFilter === 'all' || normalizedSelectedFilter === 'favorites' || (normalizedSelectedFilter === 'playlists' && safePlaylistsList.length > 0) || installedTypes.has(normalizedSelectedFilter as WallpaperType) ? normalizedSelectedFilter : 'all';
   // Mirror for async settles: a favorite write settling after a filter
   // switch must judge the CURRENT filter, not the click-time one.
   const filterRef = useRef(filter);
@@ -468,22 +589,54 @@ export const AllWallpapersView: React.FC<{
     };
   }, []);
   const search = deferredQuery.trim().toLowerCase();
-  const favoriteCount = useMemo(() => wallpapers.filter((w) => w.isFavorite).length, [wallpapers]);
+  const favoriteCount = useMemo(() => {
+    let count = 0;
+    for (const w of safeWallpapersList) {
+      try {
+        if ((w as { isFavorite?: unknown } | null | undefined)?.isFavorite) count += 1;
+      } catch { /* skip this entry */ }
+    }
+    return count;
+  }, [wallpapers]);
 
   // The sorted wallpaper/playlist/photos entries do not depend on download progress, so
   // they are memoized separately from the downloads overlay (which changes every percent).
   const baseEntries = useMemo<Entry[]>(() => {
-    const matching = filter === 'playlists' ? [] : wallpapers.filter((w) =>
-      (filter === 'all' || (filter === 'favorites' ? w.isFavorite : canonicalWallpaperType(w.type) === filter)) && matchesLibrarySearch(w, search));
-    const list: Entry[] = sortLibrary(matching, sort).map((item) => ({ id: item.wallpaperId, kind: 'wallpaper', item }));
+    // Per-entry guarded predicate on the guarded collection: a
+    // null/foreign entry or a throwing field getter in the filter/search
+    // reads skips that entry instead of throwing the whole derivation.
+    const matching = filter === 'playlists' ? [] : safeWallpapersList.filter((w) => {
+      try {
+        if (!w || typeof w !== 'object' || Array.isArray(w)) return false;
+        const isFav: unknown = (w as { isFavorite?: unknown }).isFavorite;
+        const wtype: unknown = (w as { type?: unknown }).type;
+        return (filter === 'all' || (filter === 'favorites' ? !!isFav : canonicalWallpaperType(wtype) === filter)) && matchesLibrarySearch(w, search);
+      } catch { return false; }
+    });
+    let sorted: WallpaperItem[];
+    try { sorted = sortLibrary(matching, sort); } catch { sorted = matching; }
+    const list: Entry[] = sorted.flatMap((item) => {
+      try {
+        const wid: unknown = (item as { wallpaperId?: unknown }).wallpaperId;
+        return [{ id: wid as string, kind: 'wallpaper' as const, item }];
+      } catch { return []; }
+    });
     // Playlists sit right after Photography, so they are easy to set like any wallpaper.
     if (filter === 'all' || filter === 'playlists') {
-      const lists = playlists
-        // Shape-guard malformed rows: a null/non-object playlist or a
-        // non-string `name` is skipped (never `.toLowerCase()`d blindly).
-        .filter((p) => !!p && typeof p === 'object' && typeof p.name === 'string'
-          && (!search || p.name.toLowerCase().includes(search) || 'playlist'.includes(search) || 'playlists'.includes(search)))
-        .map((playlist): Entry => ({ id: PLAYLIST_PREFIX + playlist.playlistId, kind: 'playlist', playlist }));
+      // Shape-guard malformed rows: a null/non-object playlist, a
+      // non-string `name`, or any throwing read is skipped (never
+      // `.toLowerCase()`d blindly); name/id are snapshotted once each.
+      const lists: Entry[] = [];
+      for (const playlist of safePlaylistsList) {
+        try {
+          if (!playlist || typeof playlist !== 'object' || Array.isArray(playlist)) continue;
+          const pname: unknown = (playlist as { name?: unknown }).name;
+          if (typeof pname !== 'string') continue;
+          if (search && !(pname.toLowerCase().includes(search) || 'playlist'.includes(search) || 'playlists'.includes(search))) continue;
+          const pid: unknown = (playlist as { playlistId?: unknown }).playlistId;
+          lists.push({ id: PLAYLIST_PREFIX + String(pid ?? ''), kind: 'playlist', playlist });
+        } catch { /* skip this playlist */ }
+      }
       list.unshift(...lists);
     }
     if (filter === 'all' && 'ian truong photography photos'.includes(search)) list.unshift({ id: PHOTOS_ID, kind: 'photos' });
@@ -554,7 +707,7 @@ export const AllWallpapersView: React.FC<{
   // flips (downloading→failed swaps in Retry/Dismiss; retry→downloading swaps
   // back to Cancel): that unmount drops focus to <body>. Recover to search,
   // like Dismiss does, when a tracked download transitions or disappears.
-  const prevDownloadsRef = useRef<Record<string, SteamDownloadProgress>>({});
+  const prevDownloadsRef = useRef<Map<string, { state: unknown } | null>>(new Map());
   // Whether focus was last inside a DownloadCard (tracked on root focus
   // capture below): the transition recovery may only reclaim focus lost
   // from a download card, never steal it back from wherever the user went.
@@ -865,11 +1018,14 @@ export const AllWallpapersView: React.FC<{
   }, []);
   useEffect(() => {
     const prev = prevDownloadsRef.current;
-    // Null-entry/missing-map guards: a corrupt downloadsById (null map or
-    // null entry, current or previous) reads as a state of undefined —
-    // `prev[id].state` on a null previous entry must not throw here.
-    const settlingIds = Object.keys(prev ?? {}).filter((id) => downloadsById?.[id]?.state !== prev?.[id]?.state);
-    prevDownloadsRef.current = downloadsById;
+    // Sanitized snapshot states only: a corrupt downloadsById (null/non-
+    // object map, null/foreign entries, throwing state getters) reads as
+    // undefined state per entry through ONE guarded snapshot of the
+    // current map (the previous run's snapshot is retained in the ref),
+    // never a live re-read of the hostile map.
+    const currentStates = sanitizedDownloadStates(downloadsById);
+    const settlingIds = [...prev.keys()].filter((id) => currentStates.get(id)?.state !== prev.get(id)?.state);
+    prevDownloadsRef.current = currentStates;
     // Per-id settle recovery: only the settling download's own away record
     // and focus identity count — another card's in-flight cancel/retry the
     // user is still with blocks this settle's reclaim (its own settle owns
@@ -881,7 +1037,8 @@ export const AllWallpapersView: React.FC<{
       // gone) downloads have no card (the DownloadCard unmount clear below
       // normally handles this, but a settle in the same commit as the
       // unmount must not let the stale id block another card's recovery).
-      if (focusedId && focusedId !== id && (!downloadsById?.[focusedId] || downloadsById?.[focusedId]?.state === 'completed'
+      const focusedEntry = focusedId ? currentStates.get(focusedId) : undefined;
+      if (focusedId && focusedId !== id && (!focusedEntry || focusedEntry.state === 'completed'
         || !safeQuerySelector(`.wallpaper-card[data-workshop-id="${escapeCssAttributeValue(focusedId)}"]`))) {
         focusedDownloadIdRef.current = null;
         focusedId = null;
@@ -892,17 +1049,24 @@ export const AllWallpapersView: React.FC<{
       }
       return true;
     });
-    if (eligible && downloadCardHadFocusRef.current && document.activeElement === document.body) {
+    if (eligible && downloadCardHadFocusRef.current && safeFocusIsBody()) {
       downloadCardHadFocusRef.current = false;
       focusedDownloadIdRef.current = null;
-      searchRef.current?.focus();
+      safeFocusElement(searchRef.current);
     }
   }, [downloadsById]);
   // A finished or cancelled download forgets its "Cancelling…" mark (in the
   // shared registry, so a remounted view converges on the same marks).
+  // State comes from the same sanitized snapshot (one guarded read per
+  // entry), never a live map re-read.
   useEffect(() => {
-    for (const id of getCancellingDownloadsSnapshot()) {
-      if ((downloadsById ?? {})[id]?.state !== 'downloading') clearDownloadCancelling(id);
+    const currentStates = sanitizedDownloadStates(downloadsById);
+    let cancellingIds: string[] = [];
+    try { cancellingIds = [...getCancellingDownloadsSnapshot()]; } catch { cancellingIds = []; }
+    for (const id of cancellingIds) {
+      let state: unknown;
+      try { state = currentStates.get(id)?.state; } catch { state = undefined; }
+      if (state !== 'downloading') clearDownloadCancelling(id);
     }
   }, [downloadsById]);
   // Disabling a focused Cancel/Retry button (cancelling/retrying marks) drops
@@ -1217,9 +1381,11 @@ export const AllWallpapersView: React.FC<{
     void retryPromise
       .catch((e) => {
         const genNow = downloadFlightGenRef.current.get(workshopId) ?? 0;
-        const dismissHandled = genNow !== flightGen
-          && genNow === downloadDismissHandledGenRef.current.get(workshopId);
-        if (!dismissHandled && !isCancelMessage(e)) toast.error(e, 'Download failed');
+        // ANY generation change supersedes this settle (a dismiss-handled
+        // generation, or a newer flight begun after it): a superseded
+        // retry must never toast over the flight that replaced it.
+        const superseded = genNow !== flightGen;
+        if (!superseded && !isCancelMessage(e)) toast.error(e, 'Download failed');
       })
       .finally(() => {
         const genNow = downloadFlightGenRef.current.get(workshopId) ?? 0;
@@ -1368,7 +1534,7 @@ export const AllWallpapersView: React.FC<{
             if (favoriteFlightSeqByIdRef.current.get(id) !== flightSeq) return;
             const away = favoriteAwayRef.current.get(id);
             settleCleanup();
-            if (document.activeElement === document.body && !away) searchRef.current?.focus();
+            if (safeFocusIsBody() && !away) safeFocusElement(searchRef.current);
           });
         } else {
           settleCleanup();
@@ -1385,7 +1551,7 @@ export const AllWallpapersView: React.FC<{
             if (favoriteFlightSeqByIdRef.current.get(id) !== flightSeq) return;
             const away = favoriteAwayRef.current.get(id);
             settleCleanup();
-            if (document.activeElement === document.body && !away) searchRef.current?.focus();
+            if (safeFocusIsBody() && !away) safeFocusElement(searchRef.current);
           });
         } else {
           settleCleanup();
@@ -1645,8 +1811,11 @@ export const AllWallpapersView: React.FC<{
   // Not "empty besides Photography" when playlists exist, and not when the
   // playlist list is still unknown (playlistsLoaded false — soft failure
   // or not yet landed): both would assert an emptiness we cannot know.
-  const emptyLibrary = loaded && !loadFailed && playlistsLoaded && wallpapers.length === 0 && playlists.length === 0
-    && !Object.values(downloadsById ?? {}).some((d) => !!d && d.state !== 'completed');
+  // Only LIVE downloads (downloading/error, from the sanitized snapshot)
+  // keep the library non-empty: a completed/cancelled/unknown entry is
+  // terminal and must not suppress the empty state.
+  const emptyLibrary = loaded && !loadFailed && playlistsLoaded && safeWallpapersList.length === 0 && safePlaylistsList.length === 0
+    && ![...sanitizedDownloadStates(downloadsById).values()].some((d) => d?.state === 'downloading' || d?.state === 'error');
   // When the empty state unmounts (e.g. after an import from it), focus would fall to
   // <body>; move it to the search box instead.
   const wasEmptyLibrary = useRef(false);
@@ -1729,9 +1898,9 @@ export const AllWallpapersView: React.FC<{
           loadFailedInitiationHadFocusRef.current = false;
           loadFailedHadFocusRef.current = false;
           if (!stillOwed) return;
-          if (document.activeElement !== document.body) return;
-          if (retryButton && retryButton.isConnected && !retryButton.disabled) retryButton.focus();
-          else searchRef.current?.focus();
+          if (!safeFocusIsBody()) return;
+          if (safeIsConnectedEnabled(retryButton) && safeFocusElement(retryButton)) { /* handed back to Retry */ }
+          else safeFocusElement(searchRef.current);
         });
       });
   };
@@ -1782,9 +1951,9 @@ export const AllWallpapersView: React.FC<{
           softFailedInitiationHadFocusRef.current = false;
           softFailedHadFocusRef.current = false;
           if (!stillOwed) return;
-          if (document.activeElement !== document.body) return;
-          if (retryButton && retryButton.isConnected && !retryButton.disabled) retryButton.focus();
-          else searchRef.current?.focus();
+          if (!safeFocusIsBody()) return;
+          if (safeIsConnectedEnabled(retryButton) && safeFocusElement(retryButton)) { /* handed back to Retry */ }
+          else safeFocusElement(searchRef.current);
         });
       });
   };
@@ -1857,7 +2026,7 @@ export const AllWallpapersView: React.FC<{
     // Only reclaim focus actually lost to <body> FROM the empty state (its
     // control held focus) — never steal it from wherever the user moved since.
     if (wasEmptyLibrary.current && !emptyLibrary) {
-      if (emptyHadFocusRef.current && document.activeElement === document.body) searchRef.current?.focus();
+      if (emptyHadFocusRef.current && safeFocusIsBody()) safeFocusElement(searchRef.current);
       emptyHadFocusRef.current = false;
     }
     wasEmptyLibrary.current = emptyLibrary;
@@ -1867,7 +2036,7 @@ export const AllWallpapersView: React.FC<{
   const wasLoadFailed = useRef(false);
   useEffect(() => {
     if (wasLoadFailed.current && !loadFailed) {
-      if ((loadFailedInitiationHadFocusRef.current || loadFailedHadFocusRef.current) && document.activeElement === document.body) searchRef.current?.focus();
+      if ((loadFailedInitiationHadFocusRef.current || loadFailedHadFocusRef.current) && safeFocusIsBody()) safeFocusElement(searchRef.current);
       loadFailedHadFocusRef.current = false;
       loadFailedInitiationHadFocusRef.current = false;
     }
@@ -1883,7 +2052,7 @@ export const AllWallpapersView: React.FC<{
   const wasSoftPlaylistsFailed = useRef(false);
   useEffect(() => {
     if (wasSoftPlaylistsFailed.current && !softPlaylistsFailed) {
-      if ((softFailedInitiationHadFocusRef.current || softFailedHadFocusRef.current) && document.activeElement === document.body) searchRef.current?.focus();
+      if ((softFailedInitiationHadFocusRef.current || softFailedHadFocusRef.current) && safeFocusIsBody()) safeFocusElement(searchRef.current);
       softFailedHadFocusRef.current = false;
       softFailedInitiationHadFocusRef.current = false;
     }
@@ -2005,12 +2174,12 @@ export const AllWallpapersView: React.FC<{
                     // pointerdown/focusin only clears this ref (the away
                     // flag, gated on the flight, never sees it).
                     if (!offlineRetryHadFocusRef.current) return;
-                    if (document.activeElement !== document.body || offlineRetryAwayRef.current) return;
+                    if (!safeFocusIsBody() || offlineRetryAwayRef.current) return;
                     const stillOffline = ((): boolean => {
                       try { return useAppStore.getState().photoStatus?.offline === true; } catch { return false; }
                     })();
-                    if ((rejected || stillOffline) && retryButton?.isConnected && !retryButton.disabled) retryButton.focus();
-                    else searchRef.current?.focus();
+                    if ((rejected || stillOffline) && safeIsConnectedEnabled(retryButton) && safeFocusElement(retryButton)) { /* handed back to Retry */ }
+                    else safeFocusElement(searchRef.current);
                   });
                 });
             }}>Retry now</button>

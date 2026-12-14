@@ -1358,7 +1358,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         pid = src && src.kind === 'playlist' ? src.playlistId : undefined;
       } catch { return false; }
       let wantId: unknown;
-      try { wantId = playlist.playlistId; } catch { return false; }
+      try { wantId = playlistIdSnapshot; } catch { return false; }
       // Trim-match (Rust trim BOTH sides): a padded stored playlist id on
       // either side still counts as playing here.
       const trimmedPid = typeof pid === 'string' ? rustTrim(pid) : null;
@@ -1612,6 +1612,13 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   }, [panelDisabled]);
   const playlistRef = useRef(playlist);
   playlistRef.current = playlist;
+  // Latest RENDER snapshot of the playlist id (round-52): the unmount
+  // park cleanup and the save/delete finally blocks read this plain
+  // string instead of re-reading `playlistRef.current.playlistId` off
+  // the (possibly throwing/per-read-varying) playlist object at
+  // settle/park time — the string was captured at the last render.
+  const playlistIdSnapshotRef = useRef(playlistIdSnapshot);
+  playlistIdSnapshotRef.current = playlistIdSnapshot;
   // Mounted flag for the delete settle: a mid-delete switch UNMOUNTS this
   // panel (selection moves to a wallpaper/photo), freezing playlistRef at
   // the deleted id — the ref check alone would then call onClose over the
@@ -1690,16 +1697,20 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // park) is never resurrected.
   useEffect(() => () => {
     const current = draftRef.current;
+    // Snapshot captured at park time (round-52): the last-render string
+    // snapshot, never a `playlistRef.current.playlistId` re-read off the
+    // playlist object here at unmount.
+    const parkSnapshotId = playlistIdSnapshotRef.current;
     // Existence/tombstone check at park time: a playlist deleted while
     // this panel was mounted (or by this panel's own delete completing
     // into this unmount) must NOT park its draft — a later recreate
     // under the same id would reseed the deleted playlist's edits as a
     // resurrection. Fail-closed exists (unreadable list) still parks.
-    if (current && trimmedPlaylistIdsEqual(current.playlistId, playlistRef.current.playlistId) && !playlistStillExistsInStore(current)) {
+    if (current && trimmedPlaylistIdsEqual(current.playlistId, parkSnapshotId) && !playlistStillExistsInStore(current)) {
       deleteParkedPlaylistDraftFor(current.playlistId);
       return;
     }
-    if (current && trimmedPlaylistIdsEqual(current.playlistId, playlistRef.current.playlistId)) {
+    if (current && trimmedPlaylistIdsEqual(current.playlistId, parkSnapshotId)) {
       const stash = editorStashRef.current;
       // Never downgrade a repaired (save-landing) park written during this
       // instance's life (a mid-flight save landing from a replaced instance
@@ -1745,7 +1756,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     lastPlaylistRef.current = playlist;
     // Deferral also while DELETING: a publish landing mid-delete must not
     // reset the form (the delete's own completion owns what happens next).
-    if (savingRef.current || deletingRef.current) { pendingResetRef.current = playlist.playlistId; return; }
+    if (savingRef.current || deletingRef.current) { pendingResetRef.current = playlistIdSnapshot; return; }
     const currentDraft = draftRef.current;
     const draftJson = playlistJson(currentDraft);
     // Own normalized publish counts as a reset: the landing EQUALS the draft
@@ -1755,7 +1766,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       pendingResetRef.current = null;
       // Own-publish recognition spends any save park for this base: it is
       // consumed here so it can never replay as own-save proof later.
-      expireSaveParkOnRecognition(playlist.playlistId, json);
+      expireSaveParkOnRecognition(playlistIdSnapshot, json);
       advanceBaseJson(json);
       setDraft(sanitizePlaylistDraft(playlist));
       return;
@@ -1768,7 +1779,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // repaired park written at save landing already carries the incoming
     // copy as its base. Adopt the incoming base (keeping any edits made
     // after the remount) instead of the false changed-elsewhere warning.
-    if (trimmedPlaylistIdsEqual(prevPlaylist.playlistId, playlist.playlistId) && trimmedPlaylistIdsEqual(currentDraft.playlistId, playlist.playlistId)) {
+    if (trimmedPlaylistIdsEqual(prevPlaylist.playlistId, playlistIdSnapshot) && trimmedPlaylistIdsEqual(currentDraft.playlistId, playlistIdSnapshot)) {
       // Guarded trimmed-draft JSON: a non-string/throwing name (foreign
       // draft) reads as '' instead of throwing out of the effect.
       let trimmedDraftJson = '';
@@ -1779,7 +1790,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         pendingResetRef.current = null;
         // Own-save landing recognized by trimmed-draft equality: spend the
         // save park for this base on first recognition (never replayable).
-        expireSaveParkOnRecognition(playlist.playlistId, json);
+        expireSaveParkOnRecognition(playlistIdSnapshot, json);
         advanceBaseJson(json);
         setDraft(sanitizePlaylistDraft(playlist));
         return;
@@ -1789,7 +1800,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // and it is consumed on this first recognition either way — a
       // never-expiring park would let the store legitimately returning to
       // that earlier content rebase silently past the guard below.
-      if (expireSaveParkOnRecognition(playlist.playlistId, json)) {
+      if (expireSaveParkOnRecognition(playlistIdSnapshot, json)) {
         pendingResetRef.current = null;
         advanceBaseJson(json);
         return;
@@ -1805,30 +1816,30 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     const dirtyVsPrev = parkIsDirty({ draft: currentDraft, baseJson: prevJson, stash: editorStashRef.current });
     const dirtyVsIncoming = draftJson !== json
       || stashDiffersFromDerivedJson(editorStashRef.current, json);
-    const samePlaylist = trimmedPlaylistIdsEqual(prevPlaylist.playlistId, playlist.playlistId) && trimmedPlaylistIdsEqual(currentDraft.playlistId, playlist.playlistId);
+    const samePlaylist = trimmedPlaylistIdsEqual(prevPlaylist.playlistId, playlistIdSnapshot) && trimmedPlaylistIdsEqual(currentDraft.playlistId, playlistIdSnapshot);
     // Different-playlist switch on a REUSED instance (no key/remount —
     // the drawer now keys by id, but a direct prop switch reuses):
     // reseed from the INCOMING playlist's parked dirty draft+stash
     // instead of resetting to its stored copy and ignoring the park
     // (which the old draft's unmount park would then overwrite).
-    if (!samePlaylist && !trimmedPlaylistIdsEqual(prevPlaylist.playlistId, playlist.playlistId)) {
-      const incomingParkRaw = parkedDraftFor(playlist.playlistId);
+    if (!samePlaylist && !trimmedPlaylistIdsEqual(prevPlaylist.playlistId, playlistIdSnapshot)) {
+      const incomingParkRaw = parkedDraftFor(playlistIdSnapshot);
       // Stale-incarnation parks (deleted+recreated while away) are
       // discarded, never reseeded onto the new incarnation.
-      if (incomingParkRaw && parkIncarnationStale(incomingParkRaw, playlist.playlistId)) {
-        deleteParkedPlaylistDraftFor(playlist.playlistId);
+      if (incomingParkRaw && parkIncarnationStale(incomingParkRaw, playlistIdSnapshot)) {
+        deleteParkedPlaylistDraftFor(playlistIdSnapshot);
       }
-      const incomingPark = incomingParkRaw && !parkIncarnationStale(incomingParkRaw, playlist.playlistId) ? incomingParkRaw : null;
-      if (incomingPark && trimmedPlaylistIdsEqual(incomingPark.draft.playlistId, playlist.playlistId)
+      const incomingPark = incomingParkRaw && !parkIncarnationStale(incomingParkRaw, playlistIdSnapshot) ? incomingParkRaw : null;
+      if (incomingPark && trimmedPlaylistIdsEqual(incomingPark.draft.playlistId, playlistIdSnapshot)
         && parkIsDirty(incomingPark)) {
         if (dirtyVsPrev && dirtyVsIncoming) {
           toast.error(new Error(`Your unsaved edits to “${currentDraft.name}” were discarded because a different playlist is now shown.`), 'Playlist changed');
           deleteParkedPlaylistDraftFor(currentDraft.playlistId);
         }
-        deleteParkedPlaylistDraftFor(playlist.playlistId);
+        deleteParkedPlaylistDraftFor(playlistIdSnapshot);
         pendingResetRef.current = null;
         advanceBaseJson(incomingPark.baseJson);
-        setEditorStashBoth(sanitizeStashForPlaylist(incomingPark.stash ?? null, playlist.playlistId));
+        setEditorStashBoth(sanitizeStashForPlaylist(incomingPark.stash ?? null, playlistIdSnapshot));
         setDraft(clonePlaylistDraft(incomingPark.draft, playlist));
         return;
       }
@@ -1859,10 +1870,10 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // copy at save time, not when it passed through it and edited on.
   useEffect(() => {
     const playlistJsonStr = playlistJson(playlist);
-    if (trimmedPlaylistIdsEqual(draft.playlistId, playlist.playlistId) && playlistJson(draft) === playlistJsonStr) {
+    if (trimmedPlaylistIdsEqual(draft.playlistId, playlistIdSnapshot) && playlistJson(draft) === playlistJsonStr) {
       // The draft reaching the store copy is also a recognition of that
       // base: spend any save park for it so it cannot replay later.
-      expireSaveParkOnRecognition(playlist.playlistId, playlistJsonStr);
+      expireSaveParkOnRecognition(playlistIdSnapshot, playlistJsonStr);
       advanceBaseJson(playlistJsonStr);
     }
   }, [draft, playlist]);
@@ -2090,17 +2101,23 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // silently discard the edits they were trying (and failing) to save.
       // The pending reset is cleared only together with applying it.
       const pendingFor = pendingResetRef.current;
-      if (pendingFor !== null && trimmedPlaylistIdsEqual(pendingFor, playlistRef.current.playlistId)
+      // Snapshot captured at settle time (round-52): the last-render
+      // string snapshot + ONE playlistRef object read for the JSON/
+      // sanitize below — never repeated `playlistRef.current.playlistId`
+      // re-reads off the playlist object in this finally.
+      const settleSnapshotId = playlistIdSnapshotRef.current;
+      const settlePlaylist = playlistRef.current;
+      if (pendingFor !== null && trimmedPlaylistIdsEqual(pendingFor, settleSnapshotId)
         && (succeeded || !trimmedPlaylistIdsEqual(pendingFor, savingFor))) {
         // Failed save after a mid-flight switch: applying the reset throws
         // the failed save's edits away, so warn instead of discarding silently.
-        if (!succeeded && playlistJson(draftRef.current) !== playlistJson(playlistRef.current)) {
+        if (!succeeded && playlistJson(draftRef.current) !== playlistJson(settlePlaylist)) {
           toast.error(new Error(`Your unsaved edits to “${submittedNameSnapshot}” were discarded because a different playlist is now shown.`), 'Playlist changed');
         }
         pendingResetRef.current = null;
-        advanceBaseJson(playlistJson(playlistRef.current), playlistRef.current.playlistId);
+        advanceBaseJson(playlistJson(settlePlaylist), settleSnapshotId);
         if (!trimmedPlaylistIdsEqual(pendingFor, savingFor)) setEditorStashBoth(null);
-        setDraft(sanitizePlaylistDraft(playlistRef.current));
+        setDraft(sanitizePlaylistDraft(settlePlaylist));
       }
     }
   };
@@ -2121,7 +2138,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // had switched to (and back) while the confirm was up, and the
     // own-scrub clause below could then fire for a selection this delete
     // never owned.
-    const deletingFor = playlist.playlistId;
+    const deletingFor = playlistIdSnapshot;
     // Snapshot of the DELETED playlist as shown at delete time: the
     // failed-delete-after-switch warning below compares the draft against
     // THIS (what would actually be discarded), not against the playlist the
@@ -2273,10 +2290,10 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       } finally { setPlaylistsBusy({ deletingPlaylist: false }); }
     };
     try {
-      await deletePlaylist(playlist.playlistId);
+      await deletePlaylist(playlistIdSnapshot);
       deletedOk = true;
       deleteParkedPlaylistDraftFor(deletingFor);
-      onPlaylistDeleted?.(playlist.playlistId);
+      onPlaylistDeleted?.(playlistIdSnapshot);
       // Close only if the panel still shows the deleted playlist: switching
       // selection mid-delete must not close the drawer on the new playlist.
       // The mounted check matters when the switch unmounted this panel
@@ -2301,7 +2318,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       if (message.startsWith('Playlist deleted, but') && rowGone) {
         deletedOk = true;
         deleteParkedPlaylistDraftFor(deletingFor);
-        onPlaylistDeleted?.(playlist.playlistId);
+        onPlaylistDeleted?.(playlistIdSnapshot);
         if (shouldCloseAfterDelete()) onClose();
         toast.info(message, undoDelete);
       } else {
@@ -2325,15 +2342,20 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // with a deferred publish must not resync over stash-only edits.
       const draftClean = playlistJson(draftRef.current) === baseJsonRef.current
         && !stashDiffersFromDerivedJson(editorStashRef.current, baseJsonRef.current);
-      if (pendingFor !== null && trimmedPlaylistIdsEqual(pendingFor, playlistRef.current.playlistId)
+      // Snapshot captured at settle time (round-52): the last-render
+      // string snapshot + ONE playlistRef object read — never repeated
+      // `playlistRef.current.playlistId` re-reads in this finally.
+      const settleSnapshotId = playlistIdSnapshotRef.current;
+      const settlePlaylist = playlistRef.current;
+      if (pendingFor !== null && trimmedPlaylistIdsEqual(pendingFor, settleSnapshotId)
         && (deletedOk || !trimmedPlaylistIdsEqual(pendingFor, deletingFor) || draftClean)) {
         if (!deletedOk && !trimmedPlaylistIdsEqual(pendingFor, deletingFor) && playlistJson(draftRef.current) !== playlistJson(deletingSnapshot)) {
           toast.error(new Error(`Your unsaved edits to “${deletingName}” were discarded because a different playlist is now shown.`), 'Playlist changed');
         }
         pendingResetRef.current = null;
-        advanceBaseJson(playlistJson(playlistRef.current), playlistRef.current.playlistId);
+        advanceBaseJson(playlistJson(settlePlaylist), settleSnapshotId);
         if (!trimmedPlaylistIdsEqual(pendingFor, deletingFor) || draftClean) setEditorStashBoth(null);
-        setDraft(sanitizePlaylistDraft(playlistRef.current));
+        setDraft(sanitizePlaylistDraft(settlePlaylist));
       }
     }
   };
@@ -2348,7 +2370,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       }}>
       {playingHere && monitorId && (
         <button type="button" ref={nextBtnRef} className="button" disabled={nextPending || saving || deleting || sharedBusy} aria-busy={nextPending}
-          onFocus={() => { nextHadFocusRef.current = true; nextFocusPlaylistIdRef.current = playlist.playlistId; }}
+          onFocus={() => { nextHadFocusRef.current = true; nextFocusPlaylistIdRef.current = playlistIdSnapshot; }}
           onBlur={(event) => {
             if (nextDisabledRenderRef.current) return;
             // Blur to <body> (relatedTarget null) is focus LOST to the

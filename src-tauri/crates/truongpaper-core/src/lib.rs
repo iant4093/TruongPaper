@@ -1690,7 +1690,7 @@ fn declared_column_collation(
         let mut chars = trimmed.chars();
         match chars.next()? {
             '[' => trimmed[1..].split(']').next().map(str::to_string),
-            q @ ('"' | '`') => {
+            q @ ('"' | '`' | '\'') => {
                 let mut name = String::new();
                 let mut iter = chars.peekable();
                 while let Some(c) = iter.next() {
@@ -1706,96 +1706,155 @@ fn declared_column_collation(
                 }
                 Some(name)
             }
-            _ => trimmed.split_whitespace().next().map(|tok| {
-                tok.trim_matches(|c| matches!(c, ',' | '(' | ')' | ';' | '"' | '`' | '[' | ']'))
-                    .to_string()
-            }),
+            _ => {
+                // Attached quoted/parenthesized type names are
+                // delimiters, not part of the name (`title"TEXT"`,
+                // `title(VARCHAR(10))`, `title[T]`): stop the token
+                // at the first delimiter instead of trimming only
+                // the token's ends.
+                Some(
+                    trimmed
+                        .chars()
+                        .take_while(|c| {
+                            !c.is_whitespace()
+                                && !matches!(
+                                    c,
+                                    ',' | '(' | ')' | ';' | '"' | '`' | '\'' | '[' | ']'
+                                )
+                        })
+                        .collect::<String>(),
+                )
+                .filter(|name| !name.is_empty())
+            }
         }
     }
     // The collation name following a bare `COLLATE` word outside any
-    // quoted run, in every spelling: separated (`COLLATE NOCASE`),
-    // attached (`COLLATE[NOCASE]`, `COLLATE"NOCASE"`,
-    // `` COLLATE`NOCASE` ``), each name spelling quoted or bare.
+    // quoted run or string literal, in every spelling: separated
+    // (`COLLATE NOCASE`), attached (`COLLATE[NOCASE]`,
+    // `COLLATE"NOCASE"`, `` COLLATE`NOCASE` ``, `COLLATE'NOCASE'`),
+    // each name spelling quoted or bare. LAST wins: a column carrying
+    // several COLLATE clauses takes its final one. A COLLATE inside
+    // a DEFAULT expression (`DEFAULT ('x' COLLATE NOCASE)`) is an
+    // expression collation, not the column's, and is skipped.
+    // Operates on the chunk itself (single-quoted runs are skipped
+    // as literals, except directly after COLLATE where the quoted
+    // spelling names the collation).
     fn collate_name(cleaned: &str) -> Option<String> {
         let chars: Vec<char> = cleaned.chars().collect();
+        let mut last: Option<String> = None;
         let mut i = 0usize;
+        let mut depth = 0i32;
+        let mut in_default = false;
+        let mut default_depth = 0i32;
+        // Consumes a quoted run starting at `i` (quote char `q`, close
+        // `q` except `[` closes at `]`); doubled quotes escape inside
+        // `"`/`` ` ``/`'` runs. Returns the quoted content.
+        fn quoted_content(chars: &[char], i: &mut usize) -> String {
+            let q = chars[*i];
+            let close = if q == '[' { ']' } else { q };
+            *i += 1;
+            let mut name = String::new();
+            while *i < chars.len() {
+                let ch = chars[*i];
+                *i += 1;
+                if ch == close {
+                    if close != ']' && chars.get(*i) == Some(&close) {
+                        name.push(close);
+                        *i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                name.push(ch);
+            }
+            name
+        }
         while i < chars.len() {
             let c = chars[i];
-            if c == '"' || c == '`' || c == '[' {
-                let close = if c == '[' { ']' } else { c };
+            match c {
+                '"' | '`' | '[' | '\'' => {
+                    let _ = quoted_content(&chars, &mut i);
+                    continue;
+                }
+                '(' => {
+                    depth += 1;
+                    i += 1;
+                    continue;
+                }
+                ')' => {
+                    depth -= 1;
+                    if in_default && depth < default_depth {
+                        in_default = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                _ if c.is_ascii_alphabetic() || c == '_' => {}
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            }
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
                 i += 1;
-                while i < chars.len() {
-                    let ch = chars[i];
-                    i += 1;
-                    if ch == close {
-                        if close != ']' && chars.get(i) == Some(&close) {
-                            i += 1;
-                            continue;
-                        }
-                        break;
-                    }
-                }
+            }
+            let word: String = chars[start..i].iter().collect();
+            if word.eq_ignore_ascii_case("DEFAULT") {
+                in_default = true;
+                default_depth = depth;
                 continue;
             }
-            if c.is_ascii_alphabetic() || c == '_' {
-                let start = i;
-                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
-                    i += 1;
-                }
-                let word: String = chars[start..i].iter().collect();
-                if !word.eq_ignore_ascii_case("COLLATE") {
-                    continue;
-                }
-                while i < chars.len() && chars[i].is_whitespace() {
-                    i += 1;
-                }
-                if i >= chars.len() {
-                    continue;
-                }
-                match chars[i] {
-                    '[' => {
-                        i += 1;
-                        let name_start = i;
-                        while i < chars.len() && chars[i] != ']' {
-                            i += 1;
-                        }
-                        return Some(chars[name_start..i].iter().collect());
-                    }
-                    q @ ('"' | '`') => {
-                        i += 1;
-                        let mut name = String::new();
-                        while i < chars.len() {
-                            let ch = chars[i];
-                            i += 1;
-                            if ch == q {
-                                if chars.get(i) == Some(&q) {
-                                    name.push(q);
-                                    i += 1;
-                                    continue;
-                                }
-                                break;
-                            }
-                            name.push(ch);
-                        }
-                        return Some(name);
-                    }
-                    _ => {
-                        let name_start = i;
-                        while i < chars.len()
-                            && (chars[i].is_ascii_alphanumeric() || chars[i] == '_')
-                        {
-                            i += 1;
-                        }
-                        if name_start < i {
-                            return Some(chars[name_start..i].iter().collect());
-                        }
-                    }
-                }
+            if in_default
+                && depth == default_depth
+                && [
+                    "PRIMARY",
+                    "NOT",
+                    "NULL",
+                    "UNIQUE",
+                    "CHECK",
+                    "REFERENCES",
+                    "CONSTRAINT",
+                    "GENERATED",
+                    "AUTOINCREMENT",
+                ]
+                .iter()
+                .any(|kw| word.eq_ignore_ascii_case(kw))
+            {
+                // The default expression ended at the next constraint.
+                in_default = false;
                 continue;
             }
-            i += 1;
+            if !word.eq_ignore_ascii_case("COLLATE") {
+                continue;
+            }
+            if in_default && depth > default_depth {
+                // Expression collation inside the DEFAULT expression:
+                // not the column's declared collation.
+                continue;
+            }
+            while i < chars.len() && chars[i].is_whitespace() {
+                i += 1;
+            }
+            if i >= chars.len() {
+                continue;
+            }
+            match chars[i] {
+                '[' | '"' | '`' | '\'' => {
+                    last = Some(quoted_content(&chars, &mut i));
+                }
+                _ => {
+                    let name_start = i;
+                    while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                        i += 1;
+                    }
+                    if name_start < i {
+                        last = Some(chars[name_start..i].iter().collect());
+                    }
+                }
+            }
         }
-        None
+        last
     }
     for chunk in create_table_chunks(&sql, table) {
         let Some(name) = first_identifier(&chunk) else {
@@ -1804,31 +1863,11 @@ fn declared_column_collation(
         if !name.eq_ignore_ascii_case(column) {
             continue;
         }
-        // Strip single-quoted literals so a `COLLATE` word inside a
-        // default string never reads as a clause.
-        let mut cleaned = String::with_capacity(chunk.len());
-        let mut in_literal = false;
-        let mut lit_chars = chunk.chars().peekable();
-        while let Some(c) = lit_chars.next() {
-            if in_literal {
-                if c == '\'' {
-                    if lit_chars.peek() == Some(&'\'') {
-                        lit_chars.next();
-                    } else {
-                        in_literal = false;
-                    }
-                }
-                cleaned.push(' ');
-                continue;
-            }
-            if c == '\'' {
-                in_literal = true;
-                cleaned.push(' ');
-            } else {
-                cleaned.push(c);
-            }
-        }
-        return Ok(collate_name(&cleaned));
+        // `collate_name` skips string literals itself (a `COLLATE`
+        // word inside a default string never reads as a clause),
+        // while still accepting the single-quoted collation-name
+        // spelling after a bare COLLATE.
+        return Ok(collate_name(&chunk));
     }
     Ok(None)
 }
@@ -3402,6 +3441,59 @@ mod tests {
         );
         drop(conn);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn declared_collation_last_wins_and_skips_default_expressions() {
+        // Round-52: LAST COLLATE wins, COLLATE inside a DEFAULT
+        // expression is not the column's, single-quoted names and
+        // attached quoted types parse.
+        let declared = |ddl: &str| -> Option<String> {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(&format!("CREATE TABLE t ({ddl});"))
+                .unwrap();
+            declared_column_collation(&conn, "t", "title").unwrap()
+        };
+        assert_eq!(
+            declared("title TEXT COLLATE NOCASE COLLATE BINARY").as_deref(),
+            Some("BINARY"),
+            "last COLLATE wins"
+        );
+        assert_eq!(
+            declared("title TEXT COLLATE BINARY COLLATE NOCASE").as_deref(),
+            Some("NOCASE")
+        );
+        assert_eq!(
+            declared("title TEXT DEFAULT ('x' COLLATE NOCASE)"),
+            None,
+            "DEFAULT-expression COLLATE is skipped"
+        );
+        assert_eq!(
+            declared("title TEXT DEFAULT ('x' COLLATE NOCASE) COLLATE NOCASE").as_deref(),
+            Some("NOCASE"),
+            "a column COLLATE after the DEFAULT expression still counts"
+        );
+        assert_eq!(
+            declared("title TEXT COLLATE 'NOCASE'").as_deref(),
+            Some("NOCASE"),
+            "single-quoted collation name"
+        );
+        assert_eq!(
+            declared("'title' TEXT COLLATE NOCASE").as_deref(),
+            Some("NOCASE"),
+            "single-quoted column name"
+        );
+        assert_eq!(
+            declared("title\"TEXT\" COLLATE NOCASE").as_deref(),
+            Some("NOCASE"),
+            "attached quoted type name"
+        );
+        assert_eq!(
+            declared("title TEXT COLLATE\"NOCASE\"").as_deref(),
+            Some("NOCASE"),
+            "attached quoted collation name"
+        );
+        assert_eq!(declared("title TEXT"), None);
     }
 
     #[test]

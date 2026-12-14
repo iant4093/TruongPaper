@@ -1832,6 +1832,13 @@ describe('round-50 #92 top-button drawer content identity', () => {
         try {
           await act(async () => { await useAppStore.getState().applyMonitorSource(monitorId!, originalSource); });
         } catch { /* the verify below (or the original failure) reports it */ }
+        // Round-52 #92: verify the restore INSIDE the finally too — the
+        // post-finally verify below is the backstop, but a restore that
+        // silently failed must be caught here even on the error path.
+        try {
+          const listedInFinally = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
+          expect(listedInFinally.find((m) => m.monitorId === monitorId)?.activeSource).toEqual(originalSource);
+        } catch { /* the post-finally verify (or original failure) reports it */ }
       }
     }
     // Verify the restore actually landed in the BACKEND (not just the
@@ -1941,4 +1948,96 @@ describe('round-51 #95 HOTKEY_SHIFT windows branch', () => {
     }
   });
 
+});
+
+describe('round-52 #92/#96 TrayApp hostile labels + failedTitle', () => {
+  it('playlist source + throwing activeWallpaperId: rotation label is EXACTLY "Next in playlist" (never Use photos/Next photo) and the title degrades exactly; healing to the photo source flips the label exactly', async () => {
+    const tray = await act(async () => render(<TrayApp />));
+    const trayUi = within(tray.container);
+    await trayUi.findByRole('button', { name: 'Next photo' });
+    // Capture the current photo title BEFORE poisoning: the exact
+    // draw depends on suite order (shared backend rotation), the
+    // invariant is that the throwing wallpaperId cannot change it.
+    const photoTitleBefore = tray.container.querySelector('.tray-wallpaper-title')?.textContent;
+    expect(photoTitleBefore).toBeTruthy();
+    const originalMonitors = useAppStore.getState().monitors;
+    const selectedId = useAppStore.getState().selectedMonitorId ?? originalMonitors[0].monitorId;
+    const hostile = originalMonitors.map((m) => ({ ...m }));
+    const target = hostile.find((m) => m.monitorId === selectedId)! as unknown as Record<string, unknown>;
+    target.activeSource = { kind: 'playlist', playlistId: 'demo-playlist-1' };
+    Object.defineProperty(target, 'activeWallpaperId', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('activeWallpaperId exploded52'); },
+    });
+    await act(async () => { useAppStore.setState({ monitors: hostile as never }); });
+    await act(async () => {});
+    expect(trayUi.getByRole('button', { name: 'Next in playlist' })).toBeTruthy();
+    expect(trayUi.queryByRole('button', { name: 'Use photos' })).toBeNull();
+    expect(trayUi.queryByRole('button', { name: 'Next photo' })).toBeNull();
+    // The playlist's current draw is a photo: the title line shows the
+    // exact current photo title (the throwing wallpaperId only degrades
+    // the wallpaper half, never the photo half).
+    expect(tray.container.querySelector('.tray-wallpaper-title')?.textContent).toBe(photoTitleBefore);
+    await act(async () => { useAppStore.setState({ monitors: originalMonitors }); });
+    await act(async () => {});
+    expect(trayUi.getByRole('button', { name: 'Next photo' })).toBeTruthy();
+    expect(trayUi.queryByRole('button', { name: 'Next in playlist' })).toBeNull();
+  });
+
+  it('failedTitle legs: a wallpaperErrors entry whose wallpaperId getter THROWS degrades the load-error card title to exactly "Wallpaper" (message shown, no render throw); a throwing wallpaper TITLE likewise; healing restores the real title', async () => {
+    const tray = await act(async () => render(<TrayApp />));
+    const trayUi = within(tray.container);
+    await trayUi.findByRole('button', { name: 'Next photo' });
+    const originalMonitors = useAppStore.getState().monitors;
+    const originalWallpapers = useAppStore.getState().wallpapers;
+    const originalErrors = useAppStore.getState().wallpaperErrors;
+    const selectedId = useAppStore.getState().selectedMonitorId ?? originalMonitors[0].monitorId;
+    const NEON52 = 'workshop:2841928371';
+    const monitors = originalMonitors.map((m) => (m.monitorId === selectedId
+      ? { ...m, activeSource: { kind: 'workshop', wallpaperId: NEON52 }, activeWallpaperId: NEON52 }
+      : { ...m }));
+    const cardTitle = () => tray.container.querySelector('.tray-load-error')?.querySelector('strong, [class*="title"]')?.textContent
+      ?? tray.container.querySelector('.tray-load-error')?.textContent ?? '';
+    const setFailure = async (failure: unknown, wallpapers: unknown = originalWallpapers) => {
+      await act(async () => {
+        useAppStore.setState({
+          monitors: monitors as never,
+          wallpapers: wallpapers as never,
+          wallpaperErrors: { [selectedId]: failure } as never,
+        });
+      });
+      await act(async () => {});
+    };
+    try {
+      // (A) Throwing failure-entry wallpaperId -> 'Wallpaper' exactly.
+      const hostileFailure: Record<string, unknown> = { message: 'shader52 exploded' };
+      Object.defineProperty(hostileFailure, 'wallpaperId', {
+        configurable: true, enumerable: true,
+        get() { throw new Error('failure wallpaperId exploded52'); },
+      });
+      await setFailure(hostileFailure);
+      expect(tray.container.querySelector('.tray-load-error')).toBeTruthy();
+      expect(cardTitle()).toContain('Wallpaper');
+      expect(tray.container.querySelector('.tray-load-error')?.textContent).toContain('shader52 exploded');
+      expect(trayUi.getByRole('button', { name: 'Use photos' })).toBeTruthy();
+      // (B) Readable id but the wallpaper's TITLE getter throws.
+      const hostileWallpapers = originalWallpapers.map((w) => ({ ...w }));
+      const neon = hostileWallpapers.find((w) => w.wallpaperId === NEON52)! as unknown as Record<string, unknown>;
+      Object.defineProperty(neon, 'title', {
+        configurable: true, enumerable: true,
+        get() { throw new Error('wallpaper title exploded52'); },
+      });
+      await setFailure({ wallpaperId: NEON52, message: 'texture52 exploded' }, hostileWallpapers);
+      expect(tray.container.querySelector('.tray-load-error')?.textContent).toContain('Wallpaper');
+      expect(tray.container.querySelector('.tray-load-error')?.textContent).not.toContain('Neon Rain City');
+      expect(tray.container.querySelector('.tray-load-error')?.textContent).toContain('texture52 exploded');
+      // Heal: plain title + readable failure id -> the real title lands.
+      await setFailure({ wallpaperId: NEON52, message: 'texture52 exploded' });
+      await vi.waitFor(() => expect(tray.container.querySelector('.tray-load-error')?.textContent).toContain('Neon Rain City'));
+    } finally {
+      await act(async () => {
+        useAppStore.setState({ monitors: originalMonitors, wallpapers: originalWallpapers, wallpaperErrors: originalErrors });
+      });
+    }
+  });
 });

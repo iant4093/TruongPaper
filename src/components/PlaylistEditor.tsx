@@ -332,6 +332,16 @@ export const PlaylistEditor: React.FC<{
   // held text) must be CONSUMED by this guard instead of committing the same
   // text a second time.
   const photosCommittingRef = useRef(false);
+  // Host Save/Cancel commit (round-52): WKWebView button clicks never
+  // blur the input, so a held photos text would otherwise still be
+  // uncommitted when the host's Save reads the draft (or its Cancel
+  // discards it). The document capture listener below mirrors the
+  // latest held text + commit fn through refs (registered once), and
+  // the editor root ref scopes it to presses OUTSIDE this editor.
+  const editorRootRef = useRef<HTMLDivElement | null>(null);
+  const heldPhotosTextRef = useRef<string | null>(null);
+  heldPhotosTextRef.current = photoDrawsText;
+  const commitPhotosDraftRef = useRef<() => boolean>(() => false);
   const itemsSignature = (items: PlaylistItem[]) => JSON.stringify(items.map((i) => (i.kind === 'workshop' ? i.wallpaperId : null)));
   // Signature of the items internal edits (toggle / mode switch / photos-per-round)
   // are about to push through onChange: those already commit the stash, so a
@@ -674,12 +684,16 @@ export const PlaylistEditor: React.FC<{
     const parsed = trimmed === '' ? NaN : Number(trimmed);
     // Fractional counts (2.5) are invalid intermediates like non-numbers:
     // committing them silently truncated via Array.from's length coercion.
-    // Out-of-range counts (<= 0 or > the 10 max) are invalid intermediates
+    // Out-of-range counts (< 0 or > the 10 max) are invalid intermediates
     // too (round-51): NEVER clamp-and-commit them — a typed negative used
     // to clamp to a destructive 0 that deleted every photo pick, and a
     // typed over-max silently committed 10. Blur reverts the text, Enter
-    // keeps it held for fixing (the non-number parity above).
-    if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed <= 0 || parsed > 10) {
+    // keeps it held for fixing (the non-number parity above). An explicit
+    // typed 0, by contrast, is a VALID commit (round-52): in mixed mode
+    // it is the explicit-zero pick (no photo draws this round), marked
+    // explicit below so a later mode switch keeps 0 — only negative and
+    // over-max values are invalid intermediates that revert.
+    if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0 || parsed > 10) {
       if (!fromEnter) setPhotoDrawsText(null);
       return false;
     }
@@ -694,12 +708,12 @@ export const PlaylistEditor: React.FC<{
     // room for any positive photo count: rebuilding to
     // n=0 would silently destroy the existing photo picks
     // on any commit. Refuse the commit while past-cap instead
-    // (revert + hint), preserving the picks — EXCEPT an explicit 0
-    // while the on-screen draw is the synthetic mixed-mode fallback
-    // (isMixedFallbackDraw): synthetic-only means the stash holds no
-    // real photo pick to destroy, so committing 0 (explicit-zero) is
-    // safe and must not be blocked by a >=1000 workshop stash.
-    if (workshop.length >= MAX_PLAYLIST_ITEMS && !(wanted === 0 && isMixedFallbackDraw)) { photosCapRefusalRef.current = { playlistId: draftPlaylistId, hit: true }; setLimitHit(true); setPhotoDrawsText(null); return false; }
+    // (revert + hint), preserving the picks — for every wanted
+    // count, explicit 0 included (round-52: the old wanted===0
+    // synthetic-fallback exception was dead while 0 could never
+    // reach this point, and is removed rather than kept as a
+    // second, mismatched past-cap rule).
+    if (workshop.length >= MAX_PLAYLIST_ITEMS) { photosCapRefusalRef.current = { playlistId: draftPlaylistId, hit: true }; setLimitHit(true); setPhotoDrawsText(null); return false; }
     // Cap the combined total at the backend limit, with the hint.
     const n = Math.min(wanted, Math.max(0, MAX_PLAYLIST_ITEMS - workshop.length));
     const photos = Array.from({ length: n }, () => ({ kind: 'photo_api_draw' as const }));
@@ -737,6 +751,35 @@ export const PlaylistEditor: React.FC<{
   const commitPhotosDraft = (): boolean => (
     photoDrawsText !== null ? commitPhotosPerRound(photoDrawsText, false) : false
   );
+  commitPhotosDraftRef.current = commitPhotosDraft;
+
+  // Commit held photos text on a host Save/Cancel (Undo) pointerdown,
+  // in CAPTURE phase — before the host button's own handlers run
+  // (round-52). The host buttons live OUTSIDE this editor's root, and
+  // a WKWebView mouse click on them never blurs the photos input, so
+  // without this the blur-commit below never fires and Save persists
+  // the pre-commit draft. Scoped to Save/Cancel/Undo-labelled buttons
+  // outside the editor root; presses inside the editor keep their
+  // existing blur/Enter/switch commits.
+  useEffect(() => {
+    const onHostPointerDown = (event: PointerEvent) => {
+      try {
+        if (heldPhotosTextRef.current === null) return;
+        const target: unknown = event.target;
+        if (!(target instanceof Node)) return;
+        try { if (editorRootRef.current?.contains(target)) return; } catch { return; }
+        let btn: Element | null = null;
+        try { btn = target instanceof Element ? target.closest('button') : null; } catch { btn = null; }
+        if (!btn) return;
+        let label = '';
+        try { label = `${btn.textContent ?? ''} ${btn.getAttribute?.('aria-label') ?? ''}`.toLowerCase(); } catch { return; }
+        if (!label.includes('save') && !label.includes('cancel') && !label.includes('undo')) return;
+        commitPhotosDraftRef.current();
+      } catch { /* held-text commit is best-effort */ }
+    };
+    try { document.addEventListener('pointerdown', onHostPointerDown, true); } catch { return; }
+    return () => { try { document.removeEventListener('pointerdown', onHostPointerDown, true); } catch { /* teardown guarded */ } };
+  }, []);
 
   // Legacy transition spellings the draft may still carry
   // (smooth_crossfade / liquid_glass_morph): include the draft's own
@@ -762,7 +805,7 @@ export const PlaylistEditor: React.FC<{
   ];
 
   return (
-    <div className={`playlist-editor${compact ? ' is-compact' : ''}`}>
+    <div ref={editorRootRef} className={`playlist-editor${compact ? ' is-compact' : ''}`}>
       <label className="settings-field">
         <span>Name</span>
         {/* No maxLength attribute: it counts UTF-16 units, while the limit (and the

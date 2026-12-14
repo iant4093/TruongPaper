@@ -539,20 +539,24 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
       : '';
   // Browse tiles deduped by workshopId (first occurrence wins): a page
   // carrying the same id twice would otherwise render two tiles with the
-  // same React key and the same description element id.
-  const browseTileItems: WorkshopBrowsePage['items'] = (() => {
+  // same React key and the same description element id. The deduped
+  // workshopId is snapshotted ALONGSIDE the item: the tile render reuses
+  // this one read instead of re-reading `item.workshopId`, so a changing
+  // getter cannot pair the dedupe verdict with a different (duplicate)
+  // id at render.
+  const browseTileItems: Array<{ workshopId: string; item: WorkshopBrowsePage['items'][number] }> = (() => {
     try {
       const rawItems: unknown = safeReadValue(() => data?.items, undefined);
       if (!Array.isArray(rawItems)) return [];
       const seen = new Set<string>();
-      const out: WorkshopBrowsePage['items'] = [];
+      const out: Array<{ workshopId: string; item: WorkshopBrowsePage['items'][number] }> = [];
       for (const item of rawItems) {
         try {
           if (!item || typeof item !== 'object') continue;
           const wid: unknown = safeReadValue(() => (item as { workshopId?: unknown }).workshopId, undefined);
           if (typeof wid !== 'string' || !wid || seen.has(wid)) continue;
           seen.add(wid);
-          out.push(item as WorkshopBrowsePage['items'][number]);
+          out.push({ workshopId: wid, item: item as WorkshopBrowsePage['items'][number] });
         } catch { /* skip this entry */ }
       }
       return out;
@@ -607,14 +611,15 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
       {/^(sign in to steam|steam login required)/i.test(previewError) && <button className="button" onClick={openAuth}>Sign in</button>}</div>}
     <div ref={gridRef} className="wallpaper-grid workshop-browse-grid" aria-busy={loading}
       style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
-      {!loading && !error && browseTileItems.map((item) => {
+      {!loading && !error && browseTileItems.map(({ workshopId: tileId, item }) => {
         // Tile shape guards: a null/foreign item is skipped (never a
         // throwing tile), a non-array tags reads as [] (the type falls
         // back to "Wallpaper"), and the other shown fields read once,
-        // safely, into plain values.
+        // safely, into plain values. The tile id is the deduped SNAPSHOT
+        // workshopId from browseTileItems — never a re-read of the live
+        // item (a changing getter could otherwise duplicate the key).
         if (!item || typeof item !== 'object') return null;
-        const tileId: unknown = safeReadValue(() => item.workshopId, undefined);
-        if (typeof tileId !== 'string' || !tileId) return null;
+        if (!tileId) return null;
         const rawTags: unknown = safeReadValue(() => item.tags, undefined);
         const tileTags: string[] = Array.isArray(rawTags) ? rawTags.filter((t): t is string => typeof t === 'string') : [];
         const tileTitleValue: unknown = safeReadValue(() => item.title, undefined);

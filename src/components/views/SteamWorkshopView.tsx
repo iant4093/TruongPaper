@@ -141,7 +141,9 @@ export function filterWorkshopItems(
           if (canonicalType !== filter) return false;
           break;
         case 'audio':
-          if (!readField('audioReactive')) return false;
+          // Boolean-exact: a truthy non-boolean audioReactive ('yes', 1,
+          // an object) is NOT audio-reactive — only literal true counts.
+          if (readField('audioReactive') !== true) return false;
           break;
         case 'local_steam':
         case 'downloaded': {
@@ -192,11 +194,20 @@ export const SteamStatusLine: React.FC = () => {
       return typeof value === 'string' && value ? value : null;
     } catch { return null; }
   });
-  const openSteamAuthModal = useAppStore((s) => s.openSteamAuthModal);
+  // Guarded select + invoke: a throwing `openSteamAuthModal` getter (or a
+  // non-function foreign value) reads as no opener instead of throwing
+  // the selector/render or the Sign-in click; a throwing opener itself is
+  // swallowed at invoke so the click never escapes.
+  const openSteamAuthModal = useAppStore((s) => {
+    try {
+      const opener: unknown = s.openSteamAuthModal;
+      return typeof opener === 'function' ? opener as () => void : null;
+    } catch { return null; }
+  });
   return (
     <div className="steam-status" role="status">
       {steamAccount ? <>Steam: signed in as {steamAccount}</> : <>Not signed in to Steam.</>}
-      {!steamAccount && <button type="button" className="button button-quiet" onClick={openSteamAuthModal}>Sign in</button>}
+      {!steamAccount && <button type="button" className="button button-quiet" onClick={() => { try { openSteamAuthModal?.(); } catch { /* guarded invoke */ } }}>Sign in</button>}
     </div>
   );
 };
@@ -642,7 +653,17 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   // validates against the post-unmount records.
   const prevDownloadIdsRef = useRef<ReadonlySet<string>>(new Set());
   useEffect(() => {
-    const ids = new Set(Object.keys(downloadsById ?? {}));
+    // Guarded map snapshot: only a plain non-array object map contributes
+    // keys (a null/primitive/array map, or a throwing Object.keys on a
+    // hostile proxy, snapshots as empty) instead of throwing the effect
+    // and stranding every other id's cleanup below.
+    const ids: ReadonlySet<string> = ((): ReadonlySet<string> => {
+      try {
+        const map: unknown = downloadsById;
+        if (!map || typeof map !== 'object' || Array.isArray(map)) return new Set<string>();
+        try { return new Set(Object.keys(map as Record<string, unknown>)); } catch { return new Set<string>(); }
+      } catch { return new Set<string>(); }
+    })();
     for (const id of prevDownloadIdsRef.current) {
       if (!ids.has(id)) {
         if (focusedDownloadIdRef.current === id) focusedDownloadIdRef.current = null;
@@ -1435,8 +1456,15 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
       let title = 'Wallpaper';
       try {
         seq = ++applySeqRef.current;
-        const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === id);
-        title = wallpaper?.title ?? 'Wallpaper';
+        // Sanitized RENDER snapshot (find + title), never a live store
+        // re-read: `renderItems` entries are plain snapshots whose
+        // wallpaperId/title were read once and string-guarded at render,
+        // so a hostile live entry (throwing/non-string title, changing
+        // getter) can neither throw the apply nor pair a different title
+        // with this apply's toasts/trust gate. An empty snapshot title
+        // reads as the generic 'Wallpaper' label.
+        const wallpaper = renderItems.find((w) => w.wallpaperId === id);
+        title = wallpaper?.title ? wallpaper.title : 'Wallpaper';
         applyingSeqByIdRef.current.set(id, seq);
         setApplyingId(id);
         if (wallpaper && isApplicationWallpaperType(wallpaper.type) && !await ensureApplicationTrusted(wallpaper)) {
@@ -1457,7 +1485,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
         setApplyingId((current) => (current === id ? null : current));
       }
     })();
-  }, [activeMonitorId, applyMonitorSource]);
+  }, [activeMonitorId, applyMonitorSource, renderItems]);
   const details = useCallback((id: string) => {
     // Guarded select: a synchronous throw from selectWallpaper must not
     // strand the click without its drawer — the drawer still opens.

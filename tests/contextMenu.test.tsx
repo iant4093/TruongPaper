@@ -2428,6 +2428,161 @@ describe('round-51 #95 ContextMenu caret-collapse focus + repeat swallower', () 
   });
 });
 
+describe('round-52 #95 ContextMenu Space swallower + expiry/re-arm + blur + throwing arm', () => {
+  afterEach(() => {
+    cleanup();
+    useAppStore.setState(initialStoreState, true);
+  });
+  const seedMenu52 = () => {
+    const playbackNext = vi.fn(async () => {});
+    const setPlaybackPaused = vi.fn(async () => {});
+    useAppStore.setState({
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' } }] as never,
+      selectedMonitorId: 'M1',
+      playbackNext,
+      setPlaybackPaused,
+    });
+    return { playbackNext, setPlaybackPaused };
+  };
+  const openMenu52 = async () => {
+    // Right-click a fresh button target (global menu path): a body
+    // target can be gated by state a prior describe leaves behind.
+    const target = document.createElement('button');
+    target.textContent = 'ctx52-target';
+    document.body.appendChild(target);
+    try {
+      await act(async () => { fireEvent.contextMenu(target); });
+      return screen.getByRole('menu');
+    } finally {
+      target.remove();
+    }
+  };
+  const activateWithSpace52 = async () => {
+    const menu = await openMenu52();
+    await act(async () => { fireEvent.keyDown(menu, { key: 'ArrowDown' }); });
+    await act(async () => { fireEvent.keyDown(menu, { key: ' ' }); });
+    return menu;
+  };
+
+  it('SPACE swallower: Space activation arms it — held Space repeats and the arming Space keyup are swallowed target-blind, other keys/non-repeats pass, keyup disarms', async () => {
+    const { playbackNext } = seedMenu52();
+    render(<ContextMenu onOpenSettings={vi.fn()} />);
+    try {
+      await activateWithSpace52();
+      expect(playbackNext).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(fireEvent.keyDown(document.body, { key: ' ', repeat: true })).toBe(false);
+      expect(fireEvent.keyDown(document.body, { key: ' ', repeat: true })).toBe(false);
+      // Other keys and fresh (non-repeat) Space presses pass untouched.
+      expect(fireEvent.keyDown(document.body, { key: 'Enter', repeat: true })).toBe(true);
+      expect(fireEvent.keyDown(document.body, { key: ' ', repeat: false })).toBe(true);
+      // The arming press's Space keyup: swallowed once, then disarmed.
+      expect(fireEvent.keyUp(document.body, { key: ' ' })).toBe(false);
+      expect(fireEvent.keyUp(document.body, { key: ' ' })).toBe(true);
+      expect(fireEvent.keyDown(document.body, { key: ' ', repeat: true })).toBe(true);
+    } finally {
+      await act(async () => { fireEvent.keyDown(document, { key: 'Escape' }); });
+    }
+  });
+
+  it('5s EXPIRY + RE-ARM: the safety deadline is re-armed on EACH swallowed repeat (clearing the prior timer) — firing the superseded timer is a no-op, firing the live one disarms', async () => {
+    seedMenu52();
+    render(<ContextMenu onOpenSettings={vi.fn()} />);
+    const realSetTimeout = window.setTimeout;
+    const realClearTimeout = window.clearTimeout;
+    // Registry stub for the 5000ms safety timers only (all other
+    // timers delegate): clearTimeout removes by id, like a browser.
+    const timers = new Map<number, () => void>();
+    const clearedIds: number[] = [];
+    let nextId = 0;
+    window.setTimeout = ((cb: () => void, delay?: number, ...rest: unknown[]) => {
+      if (delay === 5000) { const id = ++nextId; timers.set(id, cb); return id; }
+      return (realSetTimeout as (...a: unknown[]) => number)(cb, delay, ...rest);
+    }) as typeof window.setTimeout;
+    window.clearTimeout = ((id?: number) => {
+      if (id !== undefined && timers.has(id)) { timers.delete(id); clearedIds.push(id); return; }
+      return (realClearTimeout as (i?: number) => void)(id);
+    }) as typeof window.clearTimeout;
+    try {
+      await activateWithSpace52();
+      expect([...timers.keys()]).toEqual([1]); // initial 5s arm
+      // Each swallowed repeat clears the prior id and arms a fresh one.
+      expect(fireEvent.keyDown(document.body, { key: ' ', repeat: true })).toBe(false);
+      expect(clearedIds).toEqual([1]);
+      expect([...timers.keys()]).toEqual([2]);
+      expect(fireEvent.keyDown(document.body, { key: ' ', repeat: true })).toBe(false);
+      expect(clearedIds).toEqual([1, 2]);
+      expect([...timers.keys()]).toEqual([3]);
+      // The superseded timer id was cleared: firing it does nothing.
+      timers.get(1)?.();
+      expect(fireEvent.keyDown(document.body, { key: ' ', repeat: true })).toBe(false); // still armed (and re-arms to 4)
+      // Firing the LIVE deadline expires the swallow.
+      const liveId = [...timers.keys()][0];
+      timers.get(liveId)?.();
+      expect(fireEvent.keyDown(document.body, { key: ' ', repeat: true })).toBe(true);
+      expect(fireEvent.keyUp(document.body, { key: ' ' })).toBe(true);
+    } finally {
+      window.setTimeout = realSetTimeout;
+      window.clearTimeout = realClearTimeout;
+      await act(async () => { fireEvent.keyDown(document, { key: 'Escape' }); });
+    }
+  });
+
+  it('BLUR disarm: a window blur while armed disarms the swallower (missed-keyup safety) — repeats and keyup pass afterwards', async () => {
+    seedMenu52();
+    render(<ContextMenu onOpenSettings={vi.fn()} />);
+    try {
+      await activateWithSpace52();
+      expect(fireEvent.keyDown(document.body, { key: ' ', repeat: true })).toBe(false); // armed
+      await act(async () => { fireEvent.blur(window); });
+      expect(fireEvent.keyDown(document.body, { key: ' ', repeat: true })).toBe(true);
+      expect(fireEvent.keyUp(document.body, { key: ' ' })).toBe(true);
+    } finally {
+      await act(async () => { fireEvent.keyDown(document, { key: 'Escape' }); });
+    }
+  });
+
+  it('THROWING arm legs (Space): a throwing 5000ms setTimeout during the arm still activates + arms the listeners; a throwing clearTimeout during a repeat re-arm keeps the swallow armed until the keyup disarms', async () => {
+    const { playbackNext } = seedMenu52();
+    render(<ContextMenu onOpenSettings={vi.fn()} />);
+    const realSetTimeout = window.setTimeout;
+    const realClearTimeout = window.clearTimeout;
+    let armWindow = false;
+    window.setTimeout = ((...args: unknown[]) => {
+      if (armWindow && args[1] === 5000) throw new Error('arm setTimeout exploded52');
+      return (realSetTimeout as (...a: unknown[]) => number)(...args);
+    }) as typeof window.setTimeout;
+    try {
+      const menu = await openMenu52();
+      await act(async () => { fireEvent.keyDown(menu, { key: 'ArrowDown' }); });
+      try {
+        armWindow = true;
+        await act(async () => { fireEvent.keyDown(menu, { key: ' ' }); });
+      } finally { armWindow = false; }
+      expect(playbackNext).toHaveBeenCalledTimes(1); // activation ran despite the throwing arm
+      expect(fireEvent.keyDown(document.body, { key: ' ', repeat: true })).toBe(false); // armed anyway
+      // Throwing clearTimeout during the repeat re-arm: guarded, the
+      // repeat is still swallowed and the keyup still disarms.
+      let clearWindow = false;
+      window.clearTimeout = ((...args: unknown[]) => {
+        if (clearWindow) throw new Error('re-arm clearTimeout exploded52');
+        return (realClearTimeout as (...a: unknown[]) => void)(...(args as [number]));
+      }) as typeof window.clearTimeout;
+      try {
+        clearWindow = true;
+        expect(fireEvent.keyDown(document.body, { key: ' ', repeat: true })).toBe(false);
+      } finally { clearWindow = false; }
+      expect(fireEvent.keyUp(document.body, { key: ' ' })).toBe(false);
+      expect(fireEvent.keyUp(document.body, { key: ' ' })).toBe(true);
+      expect(fireEvent.keyDown(document.body, { key: ' ', repeat: true })).toBe(true);
+    } finally {
+      window.setTimeout = realSetTimeout;
+      window.clearTimeout = realClearTimeout;
+      await act(async () => { fireEvent.keyDown(document, { key: 'Escape' }); });
+    }
+  });
+});
+
 describe('round-46 #95 ContextMenu Next claim + field flips', () => {
   afterEach(() => {
     cleanup();
@@ -2708,3 +2863,4 @@ describe('round-46 #95 ContextMenu Next claim + field flips', () => {
   });
 
 });
+

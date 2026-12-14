@@ -599,7 +599,7 @@ for (let n = 1; n <= 3; n++) {
     // into licks of flame.
     const d = Math.abs(u + wobble) / (half + 0.001);
     const across = Math.pow(Math.max(0, 1 - d), 1.5);
-    const lick = 0.35 + 0.65 * noise[(y * 128 + Math.min(127, x * 2 + 17 * n)) % (128 * 128)];
+    const lick = 0.35 + 0.65 * noise[(y * 128 + ((x * 2 + 17 * n) % 128)) % (128 * 128)];
     return across * smooth(0, 0.25, t) * (1 - smooth(0.85, 1, t)) * (0.4 + 0.6 * t) * lick;
   });
 }

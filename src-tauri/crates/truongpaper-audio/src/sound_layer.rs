@@ -688,15 +688,16 @@ fn decoded_size_bound(bytes: &[u8]) -> u64 {
             ProbeKind::Mp3 => mp3_decoded_bound(sub)
                 .map(|b| b.saturating_add(charge))
                 .unwrap_or_else(|| {
-                    // No gate-valid header anywhere in the scan
-                    // window: the demuxer's resync still walks the
-                    // whole window byte-by-byte trying candidates,
-                    // so charge that resync CPU proportionally to
-                    // the window actually scanned (one frame-byte
-                    // charge per offset, mirroring the per-candidate
-                    // charging in `mp3_decoded_bound`) on top of the
+                    // No gate-valid header anywhere to EOF: the
+                    // demuxer's resync still walks the whole tail
+                    // byte-by-byte trying candidates (its scan is
+                    // not confined to the probe window), so charge
+                    // that resync CPU proportionally to the tail
+                    // actually scanned (one frame-byte charge per
+                    // offset, mirroring the per-candidate charging
+                    // in `mp3_decoded_bound`) on top of the
                     // encoded*8 fallback.
-                    let window = (PROBE_SEARCH_LIMIT.min(sub.len())) as u64;
+                    let window = sub.len() as u64;
                     fallback.saturating_add(window.saturating_mul(DECODED_FRAME_BYTES))
                 }),
             ProbeKind::Wav => {
@@ -3560,17 +3561,54 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
     const DECODED_RATIO_CAP: u64 = 100;
     let ratio_bound = (bytes.len() as u64).saturating_mul(DECODED_RATIO_CAP);
     let mut pos = 0usize;
-    let mut sample_rate: u64 = 0;
-    let mut max_granule: u64 = 0;
-    // Packet-count floor inputs: every terminated packet decodes to
-    // at least the format's minimum block output regardless of its
-    // granule claims (see the floor charge below).
-    let mut packet_count: u64 = 0;
-    let mut is_opus = false;
-    // Vorbis ident blocksize exponents (byte 28: low nibble bs0, high
-    // nibble bs1): the per-packet output floor below is charged at the
-    // LONG block (see the ident parse). 0 = not (validly) seen.
-    let mut vorbis_packet_block_frames: u64 = 0;
+    // Per-serial stream state: sample rate, granule maximum, packet
+    // count and ident blocksize floor are properties of ONE logical
+    // stream. Chained streams (a BOS page, possibly reusing a
+    // serial) each carry their own ident header, so the first
+    // stream's rate/blocksize must never govern later streams'
+    // packets — a chained second stream declaring long blocks was
+    // floored at the first stream's short-block rate. On BOS the
+    // serial's finished state folds into the totals and resets.
+    #[derive(Default)]
+    struct SerialBound {
+        sample_rate: u64,
+        max_granule: u64,
+        // Packet-count floor inputs: every terminated packet decodes
+        // to at least the format's minimum block output regardless
+        // of its granule claims (see the floor charge below).
+        packet_count: u64,
+        is_opus: bool,
+        // Vorbis ident blocksize exponents (byte 28: low nibble bs0,
+        // high nibble bs1): the per-packet output floor is charged
+        // at the LONG block (see the ident parse). 0 = not seen.
+        vorbis_packet_block_frames: u64,
+    }
+    impl SerialBound {
+        fn granule_bound(&self) -> u64 {
+            if self.sample_rate == 0 || self.max_granule == 0 {
+                0
+            } else {
+                self.max_granule
+                    .saturating_add(self.sample_rate)
+                    .saturating_mul(DECODED_FRAME_BYTES)
+            }
+        }
+        fn packet_floor(&self) -> u64 {
+            let min_block_frames: u64 = if self.is_opus {
+                120
+            } else if self.vorbis_packet_block_frames > 0 {
+                self.vorbis_packet_block_frames
+            } else {
+                32
+            };
+            self.packet_count
+                .saturating_mul(min_block_frames)
+                .saturating_mul(DECODED_FRAME_BYTES)
+        }
+    }
+    let mut serials: std::collections::HashMap<u32, SerialBound> = std::collections::HashMap::new();
+    let mut granule_total: u64 = 0;
+    let mut packet_floor_total: u64 = 0;
     // OggFLAC (`fLaC` native mapping or the legacy 0x7F+"FLAC" mapping):
     // frame headers inside the packets declare their block samples
     // exactly like a native FLAC stream, including constant-subframe
@@ -3578,17 +3616,35 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
     let mut is_flac = false;
     let mut scan_budget = OggScanBudget::new(bytes.len());
     while let Some(page) = ogg_next_valid_page_budgeted(bytes, &mut pos, &mut scan_budget) {
+        let serial = page.serial;
+        if !serials.contains_key(&serial) {
+            if serials.len() >= MAX_OGG_SERIALS {
+                return None;
+            }
+            serials.insert(serial, SerialBound::default());
+        }
+        let state = serials
+            .get_mut(&serial)
+            .expect("serial bound state just inserted");
+        if page.flags & 0x02 != 0 {
+            // BOS: a chained stream starts on this serial — fold the
+            // finished stream's charges into the totals and reset
+            // its ident/granule/packet state for the new stream.
+            granule_total = granule_total.saturating_add(state.granule_bound());
+            packet_floor_total = packet_floor_total.saturating_add(state.packet_floor());
+            *state = SerialBound::default();
+        }
         let granule = i64::from_le_bytes(
             bytes[page.pos + 6..page.pos + 14]
                 .try_into()
                 .expect("page header is 27 bytes"),
         );
         if granule > 0 {
-            max_granule = max_granule.max(granule as u64);
+            state.max_granule = state.max_granule.max(granule as u64);
         }
         let body_start = page.body_start;
         // Packet terminators (segment < 255) on this page.
-        packet_count = packet_count.saturating_add(
+        state.packet_count = state.packet_count.saturating_add(
             bytes[page.seg_start..body_start]
                 .iter()
                 .filter(|&&seg| seg < 255)
@@ -3598,10 +3654,10 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
         {
             is_flac = true;
         }
-        if sample_rate == 0 {
+        if state.sample_rate == 0 {
             let body = &bytes[body_start..];
             if body.starts_with(b"\x01vorbis") && body.len() >= 16 {
-                sample_rate = u64::from(le32(&body[12..16]));
+                state.sample_rate = u64::from(le32(&body[12..16]));
                 if body.len() >= 29 {
                     // Blocksize byte: exps 6..=13 are the valid ident
                     // range. The per-packet floor charges the LONG
@@ -3620,49 +3676,38 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
                     let bs1_exp = u32::from(body[28] >> 4);
                     let max_exp = bs0_exp.max(bs1_exp);
                     if (6..=13).contains(&bs0_exp) && (6..=13).contains(&bs1_exp) {
-                        vorbis_packet_block_frames = 1u64 << (max_exp - 1);
+                        state.vorbis_packet_block_frames = 1u64 << (max_exp - 1);
                     }
                 }
             } else if body.starts_with(b"OpusHead") && body.len() >= 16 {
                 let sr = u64::from(le32(&body[12..16]));
-                sample_rate = if sr == 0 { 48_000 } else { sr };
-                is_opus = true;
+                state.sample_rate = if sr == 0 { 48_000 } else { sr };
+                state.is_opus = true;
             }
         }
     }
-    // Last-page granule (+1s slack for the final partial page) at the
-    // stream's sample rate -- Opus granules are already at 48 kHz. The
-    // granule term is a floor the ratio charge can only raise: forged
-    // low granules cannot shrink the bound below the compressed-size
-    // charge, and a scan that stopped early (malformed page, trailing
-    // partial page) never yields a trusted partial granule bound.
-    let granule_bound = if sample_rate == 0 || max_granule == 0 {
-        0
-    } else {
-        max_granule
-            .saturating_add(sample_rate)
-            .saturating_mul(DECODED_FRAME_BYTES)
-    };
-    // Packet-count floor: the 100x ratio charge is not conservative
-    // for crafted silent blocks (many tiny packets, forged low
-    // granules): each packet is charged at the format's long-block
-    // output — Vorbis: half the ident's largest block
-    // (`(1 << max_bs_exp) >> 1` frames, up to 4096 for an 8192-sample
-    // long block; charging the smallest block instead undercharged
-    // long-block packets behind a tiny declared short block), Opus
-    // 2.5 ms (120 frames at 48 kHz) — at 8 B/frame regardless of
-    // channel count: the decoded-frame unit everywhere in this bound
-    // (and in kira's always-stereo `Frame`) is 8 B/frame, so a mono
-    // stream charged at channels×4 undercounted its floor by 2×.
-    // Header packets (ident/comment/setup) are counted too; there are
-    // only a handful per stream.
-    let min_block_frames: u64 = if is_opus {
-        120
-    } else if vorbis_packet_block_frames > 0 {
-        vorbis_packet_block_frames
-    } else {
-        32
-    };
+    // Fold the still-open per-serial states into the totals (the
+    // BOS-folded finished streams are already in there). Granule
+    // term per stream: last-page granule (+1s slack for the final
+    // partial page) at THAT stream's sample rate -- Opus granules
+    // are already at 48 kHz. The granule term is a floor the ratio
+    // charge can only raise: forged low granules cannot shrink the
+    // bound below the compressed-size charge, and a scan that
+    // stopped early (malformed page, trailing partial page) never
+    // yields a trusted partial granule bound. Chained streams sum:
+    // every stream in the file decodes fully.
+    for state in serials.values() {
+        granule_total = granule_total.saturating_add(state.granule_bound());
+        packet_floor_total = packet_floor_total.saturating_add(state.packet_floor());
+    }
+    let granule_bound = granule_total;
+    // Packet-count floor (per stream, at that stream's ident long
+    // block — see `SerialBound::packet_floor`): the 100x ratio
+    // charge is not conservative for crafted silent blocks (many
+    // tiny packets, forged low granules). Header packets
+    // (ident/comment/setup) are counted too; there are only a
+    // handful per stream.
+    let packet_floor = packet_floor_total;
     // OggFLAC frame scan (mirrors the native FLAC bound): sum the
     // block samples declared by every plausible FLAC frame header in
     // the stream. A constant-subframe frame declares its full block
@@ -3677,9 +3722,6 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
     } else {
         0
     };
-    let packet_floor = packet_count
-        .saturating_mul(min_block_frames)
-        .saturating_mul(DECODED_FRAME_BYTES);
     // Budget exhaustion is not a clean end-of-stream: a partial granule
     // scan is not a trusted bound — fail closed (`None` → cap at caller).
     if scan_budget.exhausted {
@@ -3824,9 +3866,14 @@ fn mp3_decoded_bound(bytes: &[u8]) -> Option<u64> {
             + (bytes[9] as usize & 0x7F);
         start = 10 + size;
     }
-    // Mirror the probe: the first sync may sit anywhere within the
-    // 1 MiB probe search window after the tag (junk prefix included).
-    let scan_end = start.saturating_add(PROBE_SEARCH_LIMIT).min(bytes.len());
+    // The first gate-valid header may sit anywhere to EOF (within
+    // the file bound), not only within the 1 MiB probe search
+    // window: the probe may select the MPA reader at a bare sync
+    // inside the window, and the demuxer's resync then scans past
+    // the window to the first parseable frame — frames after a
+    // >1 MiB junk stretch decode for real, so bounding only the
+    // window's candidates undercharged the tail they expand into.
+    let scan_end = bytes.len();
     let mut pos = start;
     while pos + 4 <= scan_end {
         if mp3_frame_header(bytes, pos).is_some() {
@@ -6369,6 +6416,81 @@ mod tests {
             Some(3 * 4096 * DECODED_FRAME_BYTES),
             "OggFLAC frames charge their declared block samples"
         );
+    }
+
+    #[test]
+    fn ogg_bound_charges_each_chained_stream_at_its_own_ident_floor() {
+        fn page(serial: u32, flags: u8, segments: &[u8], body: &[u8]) -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(b"OggS");
+            p.push(0);
+            p.push(flags);
+            p.extend_from_slice(&0i64.to_le_bytes()); // granule 0 (forged low)
+            p.extend_from_slice(&serial.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes()); // seq + crc placeholder
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p.push(segments.len() as u8);
+            p.extend_from_slice(segments);
+            p.extend_from_slice(body);
+            let crc = ogg_page_crc(&p, 0, p.len());
+            p[22..26].copy_from_slice(&crc.to_le_bytes());
+            p
+        }
+        fn ident(bs_byte: u8) -> Vec<u8> {
+            let mut id = b"\x01vorbis".to_vec();
+            id.extend_from_slice(&[0u8; 4]);
+            id.push(2);
+            id.extend_from_slice(&44_100u32.to_le_bytes());
+            id.extend_from_slice(&[0u8; 12]);
+            id.push(bs_byte);
+            id
+        }
+        // Stream 1 (serial 111, BOS): short blocks (exp 6 -> 32
+        // frames/packet), 2 packets. Stream 2 (serial 222, BOS):
+        // long blocks (exp 13 -> 4096 frames/packet), 3 packets.
+        // The packet floor must charge each stream at ITS ident:
+        // a single global floor from the first stream undercharged
+        // stream 2's packets 128x.
+        let mut stream = page(111, 0x02, &[29, 1], &[ident(0x66), vec![0u8; 1]].concat());
+        let page2 = page(
+            222,
+            0x02,
+            &[29, 1, 1],
+            &[ident(0xDD), vec![0u8; 2]].concat(),
+        );
+        stream.extend_from_slice(&page2);
+        assert_eq!(
+            ogg_decoded_bound(&stream),
+            Some((2 * 32 + 3 * 4096) * DECODED_FRAME_BYTES),
+            "each chained stream floored at its own ident blocksize"
+        );
+
+        // Chained stream reusing the SAME serial (BOS resets it).
+        let mut stream = page(111, 0x02, &[29, 1], &[ident(0x66), vec![0u8; 1]].concat());
+        let page2 = page(111, 0x02, &[29, 1], &[ident(0xDD), vec![0u8; 1]].concat());
+        stream.extend_from_slice(&page2);
+        assert_eq!(
+            ogg_decoded_bound(&stream),
+            Some((2 * 32 + 2 * 4096) * DECODED_FRAME_BYTES),
+            "same-serial chained stream floored at its own ident blocksize"
+        );
+    }
+
+    #[test]
+    fn mp3_bound_extends_header_search_beyond_probe_window() {
+        // Bare sync at 0 (probe-visible, gate-invalid header), then
+        // >1 MiB of junk, then valid frames: the demuxer resync
+        // scans past the probe window to EOF, so the bound must
+        // find and charge those frames.
+        let mut stream = vec![0xFF, 0xFB, 0x00, 0x00];
+        stream.extend(vec![0u8; 1024 * 1024 + 100]);
+        let mut frame = vec![0u8; 384];
+        frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x94, 0x00]);
+        for _ in 0..10 {
+            stream.extend_from_slice(&frame);
+        }
+        assert_eq!(mp3_decoded_bound(&stream), Some(10 * 1152 * 8));
+        assert_eq!(decoded_size_bound(&stream), 10 * 1152 * 8);
     }
 
     #[test]

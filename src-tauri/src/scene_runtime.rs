@@ -1698,6 +1698,25 @@ impl SceneRuntime {
                     }
                 }
             }
+            // Reserve EVERY scene object's literal name (not just group
+            // ancestors) plus every layer's id string: graph resolution
+            // also matches by bare object name and by layer id
+            // (`find_layer`'s name/id fallbacks, and the pseudo-layer
+            // name scan in `apply_layer_state`), so a group fallback
+            // `#p` must not alias a non-ancestor object named `#p`, an
+            // object literally named like the fallback, or a layer
+            // addressed by its decimal id string.
+            for object in &self.graph.scene.objects {
+                if !object.name.is_empty() {
+                    reserved.insert(object.name.clone());
+                }
+            }
+            for layer in &self.graph.layers {
+                reserved.insert(layer.name.clone());
+                if let Some(id) = layer.id {
+                    reserved.insert(id.to_string());
+                }
+            }
             let mut assigned: HashSet<String> = HashSet::new();
             let mut ordered: Vec<usize> = group_ancestors.iter().copied().collect();
             ordered.sort_unstable();
@@ -2578,7 +2597,25 @@ impl SceneRuntime {
                     self.group_objects.iter().find(|(_, key)| key == &s.name)
                 {
                     let canonical = format!("#{object_index}");
-                    if canonical != s.name && self.graph.find_layer(&canonical).is_none() {
+                    // Name-resolution guard (mirroring `apply_layer_state`'s
+                    // pseudo-layer resolution, which scans by bare object
+                    // NAME before the `#index` form): a literal `#p`
+                    // group/node — any OTHER scene object literally
+                    // named `#p` — would win that scan and receive this
+                    // group's write. `find_layer` alone only sees real
+                    // layers. The one object the canonical spelling may
+                    // land on by name is this group itself.
+                    let literal_name_collision = self
+                        .graph
+                        .scene
+                        .objects
+                        .iter()
+                        .enumerate()
+                        .any(|(i, object)| i != *object_index && object.name == canonical);
+                    if canonical != s.name
+                        && !literal_name_collision
+                        && self.graph.find_layer(&canonical).is_none()
+                    {
                         pulled_applied = self.graph.apply_layer_state(
                             &canonical,
                             s.origin.into(),
@@ -3172,6 +3209,62 @@ mod tests {
         );
         let st = rt.engine.layer_state("#0").unwrap().unwrap();
         assert_eq!(st.origin, [7.0, 8.0, 0.0]);
+    }
+
+    #[test]
+    fn canonical_retry_never_lands_on_a_literal_hash_named_group() {
+        // Slice-97 leg: object 0 is a group literally named `#1`;
+        // object 1 is an unnamed group whose `#1` primary collides with
+        // that literal name, so it registers under the fallback `#1#`.
+        // A script pull for `#1#` misses graph resolution and retries
+        // under the canonical `#1` — which the pseudo-layer NAME scan
+        // would land on object 0 (the literal group), not on object 1.
+        // The retry must be refused: neither node's transform moves.
+        let t = TempDir::new("grouplitname");
+        t.write(
+            "models/solid.json",
+            br#"{ "solidlayer": true, "width": 100, "height": 50 }"#,
+        );
+        t.write(
+            "scene.json",
+            br##"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+            "objects": [
+                { "id": 10, "name": "#1", "origin": "7 8 0" },
+                { "id": 11, "origin": "1 2 0" },
+                { "id": 12, "name": "InnerChild", "image": "models/solid.json", "parent": 11, "origin": "0 0 0" },
+                { "id": 13, "name": "LiteralChild", "image": "models/solid.json", "parent": 10, "origin": "0 0 0" }
+            ] }"##,
+        );
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        assert!(
+            rt.group_objects.contains(&(0usize, "#1".to_string())),
+            "literal group keeps its bare name: {:?}",
+            rt.group_objects
+        );
+        assert!(
+            rt.group_objects.contains(&(1usize, "#1#".to_string())),
+            "unnamed group falls back to #1#: {:?}",
+            rt.group_objects
+        );
+        let literal_before = rt.graph.object_node(0).unwrap().1.origin.to_array();
+        let unnamed_before = rt.graph.object_node(1).unwrap().1.origin.to_array();
+        assert_eq!(literal_before, [7.0, 8.0, 0.0]);
+        assert_eq!(unnamed_before, [1.0, 2.0, 0.0]);
+        // A script write to the fallback-keyed group.
+        let mut pulled = rt.engine.layer_state("#1#").unwrap().unwrap();
+        pulled.origin = [55.0, 66.0, 0.0];
+        let applied = rt.apply_pulled(vec![pulled]);
+        assert_eq!(applied, 0, "the misdirectable retry must not land anywhere");
+        assert_eq!(
+            rt.graph.object_node(0).unwrap().1.origin.to_array(),
+            literal_before,
+            "the literal `#1` group's node must not receive the write"
+        );
+        assert_eq!(
+            rt.graph.object_node(1).unwrap().1.origin.to_array(),
+            unnamed_before,
+            "the write is dropped rather than written through to the literal group"
+        );
     }
 
     #[test]

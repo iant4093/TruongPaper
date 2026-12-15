@@ -1276,6 +1276,115 @@ pub fn has_login_token_or_guard_data(account: &str) -> bool {
     scan_has_login_entry(account, true)
 }
 
+/// Account names in one parsed store: login-token keys (field
+/// [`LOGIN_TOKENS`]) and guard-data keys (field [`GUARD_DATA`]),
+/// deduped case-insensitively in first-seen order. `None` when the
+/// store does not parse or a token/guard entry's key cannot be read
+/// (that account cannot be named, so sole-account proofs fail closed).
+fn store_account_names_in(raw: &[u8]) -> Option<(Vec<String>, Vec<String>)> {
+    let parsed = fields(raw)?;
+    let push_unique = |names: &mut Vec<String>, key: String| {
+        if !names.iter().any(|n| ordinal_ignore_case_eq(n, &key)) {
+            names.push(key);
+        }
+    };
+    let mut tokens = Vec::new();
+    let mut guards = Vec::new();
+    for f in &parsed {
+        if f.number == LOGIN_TOKENS || f.number == GUARD_DATA {
+            let key = f.body.clone().and_then(|body| entry_key(&raw[body]))?;
+            if key.trim().is_empty() {
+                return None;
+            }
+            if f.number == LOGIN_TOKENS {
+                push_unique(&mut tokens, key);
+            } else {
+                push_unique(&mut guards, key);
+            }
+        }
+    }
+    Some((tokens, guards))
+}
+
+/// The sole stored account: the only login-token account when there
+/// is exactly one, else the only guard-data account when there are
+/// no token accounts and exactly one guard account. `None` on any
+/// ambiguity (zero or several candidates).
+fn sole_account_from_names(tokens: &[String], guards: &[String]) -> Option<String> {
+    let sole = |names: &[String]| (names.len() == 1).then(|| names[0].clone());
+    // Token accounts, when any exist, are the candidate set: several
+    // token accounts stay ambiguous even if guard data names only one
+    // of them (the just-authenticated account may be another).
+    if !tokens.is_empty() {
+        return sole(tokens);
+    }
+    sole(guards)
+}
+
+/// Scans every store for `(login-token accounts, guard-data
+/// accounts)`. `None` when the scan cannot prove completeness (no
+/// resolved roots, an incomplete directory scan, or any
+/// unreadable/oversized/unparseable store or unreadable entry key) —
+/// the same fail-closed posture as [`scan_has_login_entry`].
+fn scan_stored_account_names() -> Option<(Vec<String>, Vec<String>)> {
+    let roots = isolated_storage_roots();
+    if roots.is_empty() || missing_required_known_folder_root() {
+        return None;
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    let mut guards: Vec<String> = Vec::new();
+    for root in &roots {
+        let (files, complete) = store_files_scan(root);
+        if !complete {
+            return None;
+        }
+        for file in &files {
+            let compressed = match read_store_bounded(file) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) | Err(_) => return None,
+            };
+            let raw = inflate(&compressed)?;
+            let (file_tokens, file_guards) = store_account_names_in(&raw)?;
+            for key in file_tokens {
+                if !tokens.iter().any(|n| ordinal_ignore_case_eq(n, &key)) {
+                    tokens.push(key);
+                }
+            }
+            for key in file_guards {
+                if !guards.iter().any(|n| ordinal_ignore_case_eq(n, &key)) {
+                    guards.push(key);
+                }
+            }
+        }
+    }
+    Some((tokens, guards))
+}
+
+/// Every account name holding a remembered DepotDownloader login
+/// token, across all stores (first-seen spelling, case-insensitive
+/// dedup). Empty when no complete scan proves otherwise — see
+/// [`scan_stored_account_names`].
+pub fn stored_login_account_names() -> Vec<String> {
+    scan_stored_account_names()
+        .map(|(tokens, _)| tokens)
+        .unwrap_or_default()
+}
+
+/// The single account a successful sign-in must have acted as, when
+/// the store proves exactly one candidate: the sole login-token
+/// account, or (when no token account exists — e.g. guard data was
+/// saved without a token) the sole guard-data account. This is the
+/// QR-login fallback: DepotDownloader can finish a QR authentication
+/// without naming the account on its success line (the name token
+/// omitted, leaving only `-remember-password`), and the caller must
+/// not fail signed-out after that successful auth when the store
+/// unambiguously names the account. `None` on any ambiguity or
+/// incomplete scan.
+pub fn sole_stored_login_account() -> Option<String> {
+    let (tokens, guards) = scan_stored_account_names()?;
+    sole_account_from_names(&tokens, &guards)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1464,6 +1573,56 @@ mod tests {
         bytes_field(4, &[0xff], &mut unreadable_token);
         assert!(store_has_login_entry(&unreadable_token, "ian_t", false));
         assert!(store_has_login_entry(&unreadable_token, "ian_t", true));
+    }
+
+    #[test]
+    fn sole_account_from_names_prefers_single_token_then_single_guard() {
+        // store(): tokens Ian_T + other, guard ian_t.
+        let (tokens, guards) = store_account_names_in(&store()).unwrap();
+        assert_eq!(tokens, ["Ian_T", "other"]);
+        assert_eq!(guards, ["ian_t"]);
+        assert_eq!(
+            sole_account_from_names(&tokens, &guards),
+            None,
+            "two token accounts are ambiguous"
+        );
+        // Guard data omitted for the QR account, token present: the
+        // sole token account is the fallback name.
+        let mut token_only = Vec::new();
+        bytes_field(4, &string_entry("Ian_T", "token-ian"), &mut token_only);
+        let (tokens, guards) = store_account_names_in(&token_only).unwrap();
+        assert_eq!(
+            sole_account_from_names(&tokens, &guards).as_deref(),
+            Some("Ian_T")
+        );
+        // No token accounts, exactly one guard account: guard fallback.
+        let mut guard_only = Vec::new();
+        bytes_field(5, &string_entry("ian_t", "guard-ian"), &mut guard_only);
+        let (tokens, guards) = store_account_names_in(&guard_only).unwrap();
+        assert_eq!(
+            sole_account_from_names(&tokens, &guards).as_deref(),
+            Some("ian_t")
+        );
+        // Several guard accounts with no tokens: ambiguous.
+        let mut two_guards = Vec::new();
+        bytes_field(5, &string_entry("a", "ga"), &mut two_guards);
+        bytes_field(5, &string_entry("b", "gb"), &mut two_guards);
+        let (tokens, guards) = store_account_names_in(&two_guards).unwrap();
+        assert_eq!(sole_account_from_names(&tokens, &guards), None);
+        // Case-insensitive duplicates collapse to one candidate.
+        let mut dup = Vec::new();
+        bytes_field(4, &string_entry("Ian_T", "t1"), &mut dup);
+        bytes_field(4, &string_entry("IAN_t", "t2"), &mut dup);
+        let (tokens, guards) = store_account_names_in(&dup).unwrap();
+        assert_eq!(tokens, ["Ian_T"]);
+        assert_eq!(
+            sole_account_from_names(&tokens, &guards).as_deref(),
+            Some("Ian_T")
+        );
+        // An unreadable token entry key fails the whole proof closed.
+        let mut unreadable = Vec::new();
+        bytes_field(4, &[0xff], &mut unreadable);
+        assert!(store_account_names_in(&unreadable).is_none());
     }
 
     #[test]

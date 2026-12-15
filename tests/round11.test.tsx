@@ -3503,6 +3503,36 @@ describe('round-50 #94 export canonical numeric equivalence + sparse holes', () 
     expect(useFeedback.getState().toasts.some((t) => t.message.includes('Album entry #2') && t.message.includes('invalid'))).toBe(true);
   });
 
+  it('round-56 #94 export dup-presetId refusal legs: two SELECTED presets sharing a presetId under DIFFERENT names (the same-name refusal cannot see them) refuse the export up front (no dialog, no playlist_export) naming the second preset + trimmed id; the padded-id twin (whitespace-differing ids, same trimmed id) refuses identically; a different-id control exports both', async () => {
+    const named = (presetId: string, name: string) => ({
+      presetId, wallpaperId: 'workshop:1', name, properties: {}, adjustments: {},
+    });
+    // Exact dup id, different names.
+    seedExport([playlistWith('workshop:1')], {
+      'workshop:1': [named('pdup56', 'First56'), named('pdup56', 'Second56')],
+    });
+    const a = await runExport();
+    expect(a).toBeNull();
+    expect(saveMock).not.toHaveBeenCalled();
+    expect(useFeedback.getState().toasts.some((t) => t.tone === 'error'
+      && t.message === 'Could not save the playlists: Duplicate preset ids could not be saved to a file that can be loaded back (“Second56” (pdup56)): presets with the same id would be deduped on load, losing one. Remove or rename it first.')).toBe(true);
+    // Padded twin: ' pdup56 ' vs 'pdup56' — trimmed-id duplicate, same refusal.
+    seedExport([playlistWith('workshop:1')], {
+      'workshop:1': [named(' pdup56 ', 'First56'), named('pdup56', 'Second56')],
+    });
+    const b = await runExport();
+    expect(b).toBeNull();
+    expect(saveMock).not.toHaveBeenCalled();
+    expect(useFeedback.getState().toasts.some((t) => t.tone === 'error'
+      && t.message === 'Could not save the playlists: Duplicate preset ids could not be saved to a file that can be loaded back (“Second56” (pdup56)): presets with the same id would be deduped on load, losing one. Remove or rename it first.')).toBe(true);
+    // Control: distinct ids + distinct names export both presets.
+    seedExport([playlistWith('workshop:1')], {
+      'workshop:1': [named('pdup56a', 'First56'), named('pdup56b', 'Second56')],
+    });
+    const c = await runExport();
+    expect(c.presets.map((p: { presetId: string }) => p.presetId)).toEqual(['pdup56a', 'pdup56b']);
+  });
+
   it('PresetBar whitespace OPTION leg: a padded presetId is a verbatim option value (apply receives it EXACTLY as padded) with a verbatim padded label; whitespace-only id/name presets are skipped as options', async () => {
     useAppStore.setState({
       presetsByWallpaper: { 'workshop:1': [
@@ -4203,5 +4233,26 @@ describe('round-52 #94 legs', () => {
     expect(parsed.droppedPresets).toBe(1); // the cross-wallpaper duplicate only
     expect(parsed.albumSlugs).toEqual(['cape-horn-11-7', 'shared55']);
     expect(parsed.droppedAlbumSlugs).toBe(1);
+  });
+
+  it('round-56 #94: duplicatePresets=2 assert — THREE presets sharing one presetId (different names/wallpapers) keep the FIRST only and count BOTH later copies as duplicates (duplicatePresets=2, droppedPresets=2, never invalid); a fourth distinct preset still lands', () => {
+    const parsed = parsePlaylistExport(JSON.stringify({
+      format: 'truongpaper-playlists', version: 1, exportedAt: 0,
+      playlists: [{ playlistId: 'pl-dup2-56', name: 'Dup2-56', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] }],
+      presets: [
+        { presetId: 'p-dup2-56', wallpaperId: 'workshop:1', name: 'First56', properties: { a: 1 }, adjustments: {} },
+        { presetId: 'p-dup2-56', wallpaperId: 'workshop:2', name: 'Second56', properties: { b: 2 }, adjustments: {} },
+        { presetId: ' p-dup2-56 ', wallpaperId: 'workshop:1', name: 'Third56', properties: { c: 3 }, adjustments: {} },
+        { presetId: 'p-ok-56', wallpaperId: 'workshop:1', name: 'Kept56', properties: {}, adjustments: {} },
+      ],
+      albumSlugs: [],
+    }));
+    expect(parsed.presets.map((p) => [p.presetId, p.name])).toEqual([
+      ['p-dup2-56', 'First56'],
+      ['p-ok-56', 'Kept56'],
+    ]);
+    expect(parsed.duplicatePresets).toBe(2);
+    expect(parsed.droppedPresets).toBe(2);
+    expect(parsed.invalidPresets).toBe(0);
   });
 });

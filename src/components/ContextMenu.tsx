@@ -126,6 +126,17 @@ function fieldStillEditable(field: Editable): boolean {
   } catch { return false; }
 }
 
+/** Disabled for every field command (round-56, shared): the `disabled`
+ *  IDL reflects only the field's OWN attribute, so a field inside a
+ *  disabled <fieldset> (past its first legend) read enabled at every
+ *  recheck — `:disabled` matching accounts for fieldset disabling.
+ *  Guarded like the build-time read: a throwing `matches` falls back to
+ *  the IDL read, and an unreadable IDL fails CLOSED (disabled). */
+function fieldIsDisabled(field: Editable): boolean {
+  try { return field.matches(':disabled'); } catch { /* fall through to the IDL read */ }
+  try { return !!field.disabled; } catch { return true; }
+}
+
 /** Computed-style hidden test for one element: display:none or
  *  visibility:hidden/collapse. A throwing getComputedStyle (foreign
  *  element) reads as "not hidden by this leg" and falls through. */
@@ -341,7 +352,7 @@ function insertText(field: Editable, text: string) {
   // editing gates — a field flipped readOnly behind the menu (or by a
   // focus handler during focusField below) must never be written.
   const fieldStillWritable = (): boolean => {
-    try { return !field.readOnly && !field.disabled; } catch { return false; }
+    try { return !field.readOnly && !fieldIsDisabled(field); } catch { return false; }
   };
   if (!fieldStillWritable()) return;
   // Native paste respects maxLength; the fallbacks below do not, so
@@ -475,10 +486,7 @@ export function contextMenuItems(
     // disabled <fieldset> (past its first legend) read enabled here —
     // `:disabled` matching accounts for fieldset disabling. Guarded
     // fall back to the IDL read, then fail closed.
-    const buildFieldDisabled = ((): boolean => {
-      try { return field.matches(':disabled'); } catch { /* fall through to the IDL read */ }
-      try { return !!field.disabled; } catch { return true; }
-    })();
+    const buildFieldDisabled = fieldIsDisabled(field);
     const buildFieldReadOnly = ((): boolean => { try { return !!field.readOnly; } catch { return true; } })();
     const buildFieldType = ((): string => { try { return field.type ?? ''; } catch { return ''; } })();
     const readOnly = buildFieldReadOnly || buildFieldDisabled || inert;
@@ -522,7 +530,7 @@ export function contextMenuItems(
       // password fields at build/refresh time), and a flip to ANY
       // non-text type (checkbox/range/…) blocks every field command via
       // the editableTarget allowlist recheck.
-      if (!fieldStillEditable(field) || field.disabled || fieldIsInert(field) || field.type === 'password' || (command === 'cut' && field.readOnly)) return;
+      if (!fieldStillEditable(field) || fieldIsDisabled(field) || fieldIsInert(field) || field.type === 'password' || (command === 'cut' && field.readOnly)) return;
       // Verify focus LANDED before any execCommand/clipboard command: a
       // hidden/inert field's focus() no-ops, and execCommand('cut'|'copy')
       // would then act on whatever element actually holds focus.
@@ -548,7 +556,7 @@ export function contextMenuItems(
       } catch { selAtStart = null; }
       const intentLost = (): boolean => {
         if (!field.isConnected) return true;
-        if (!fieldStillEditable(field) || field.disabled || fieldIsInert(field) || field.type === 'password' || (command === 'cut' && field.readOnly)) return true;
+        if (!fieldStillEditable(field) || fieldIsDisabled(field) || fieldIsInert(field) || field.type === 'password' || (command === 'cut' && field.readOnly)) return true;
         if (valueAtStart !== null) {
           try { if (field.value !== valueAtStart) return true; } catch { /* unreadable: skip */ }
         }
@@ -600,7 +608,7 @@ export function contextMenuItems(
       {
         label: 'Paste', icon: <ClipboardPaste size={14} />, disabled: readOnly,
         run: async () => {
-          if (!field.isConnected || field.readOnly || field.disabled || fieldIsInert(field) || !fieldStillEditable(field)) return;
+          if (!field.isConnected || field.readOnly || fieldIsDisabled(field) || fieldIsInert(field) || !fieldStillEditable(field)) return;
           // Intent snapshot at start: paste only lands if the user has not
           // moved on during the clipboard await — a field that unmounted
           // (detached), stopped being editable, changed value/selection,
@@ -620,7 +628,7 @@ export function contextMenuItems(
             }
           } catch { selAtStart = null; }
           const intentLost = (): boolean => {
-            if (!field.isConnected || field.readOnly || field.disabled || fieldIsInert(field) || !fieldStillEditable(field)) return true;
+            if (!field.isConnected || field.readOnly || fieldIsDisabled(field) || fieldIsInert(field) || !fieldStillEditable(field)) return true;
             if (valueAtStart !== null) {
               try { if (field.value !== valueAtStart) return true; } catch { /* skip */ }
             }
@@ -652,7 +660,7 @@ export function contextMenuItems(
           }
         },
       },
-      { label: 'Select all', icon: <TextSelect size={14} />, disabled: buildFieldDisabled || inert || !fieldSupportsSelection(field), run: () => { if (!field.isConnected || field.disabled || fieldIsInert(field) || !fieldStillEditable(field) || !fieldSupportsSelection(field)) return; if (!focusField(field)) return; try { field.select(); } catch { /* selection API unavailable */ } } },
+      { label: 'Select all', icon: <TextSelect size={14} />, disabled: buildFieldDisabled || inert || !fieldSupportsSelection(field), run: () => { if (!field.isConnected || fieldIsDisabled(field) || fieldIsInert(field) || !fieldStillEditable(field) || !fieldSupportsSelection(field)) return; if (!focusField(field)) return; try { field.select(); } catch { /* selection API unavailable */ } } },
     );
   } else if (ceHost) {
     // contentEditable editing via the WINDOW selection APIs
@@ -945,11 +953,35 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       // foreign opener falls through to the heading fallback below
       // instead of escaping the close.
       const openerSelection = captureFieldSelection(opener);
+      // CE selection preservation (round-56, field parity): focusing a
+      // CE opener collapses the window selection to a caret at the host
+      // start, which would mute the very CE command this close is about
+      // to run (its build-snapshot drift check would abort). Snapshot
+      // the live range before focus and put it back after landing.
+      const openerCeSelection = ((): SelectionSnapshot | null => {
+        try {
+          if (!elementIsContentEditable(opener) && contentEditableHostOf(opener) === null) return null;
+          return snapshotWindowSelection();
+        } catch { return null; }
+      })();
       let openerFocused = false;
       try { opener.focus(); } catch { /* throwing focus: landed check below still judges */ }
       try { openerFocused = document.activeElement === opener; } catch { openerFocused = false; }
       if (openerFocused) {
         restoreFieldSelection(opener, openerSelection);
+        if (openerCeSelection?.startContainer && openerCeSelection.startOffset !== null
+          && openerCeSelection.endContainer && openerCeSelection.endOffset !== null) {
+          try {
+            const sel = window.getSelection();
+            if (sel) {
+              const range = document.createRange();
+              range.setStart(openerCeSelection.startContainer, openerCeSelection.startOffset);
+              range.setEnd(openerCeSelection.endContainer, openerCeSelection.endOffset);
+              sel.removeAllRanges();
+              sel.addRange(range);
+            }
+          } catch { /* selection restore best-effort */ }
+        }
         return;
       }
     }
@@ -1116,6 +1148,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       const selSnap = buildSelectionSnapshotRef.current;
       if (!selSnap) return false;
       const drifted = !windowSelectionMatches(selSnap);
+      let ceBuildHostStale = false;
       const currentSel = menuRef.current;
       if (currentSel) {
         // CE menus (a Cut item rides alongside Copy — round-53): Cut
@@ -1136,6 +1169,22 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
               if (liveHost) ceInertNow = fieldIsInert(liveHost as unknown as Editable);
             }
           } catch { ceSelectionEmpty = true; }
+          // Build host still editable (round-56): the LIVE-host check above
+          // only judges where the selection sits NOW — a build host flipped
+          // non-editable behind the menu (contenteditable removed/false)
+          // with the selection unmoved reads no drift and no inert, leaving
+          // Cut/Copy/Paste/Select-all enabled against a dead host. The
+          // build host must still BE the editable host (connected,
+          // contenteditable, its own editable host); stale folds into the
+          // inert leg (disables every CE item) and counts as drift.
+          const buildHost = buildCeHostRef.current;
+          if (buildHost) {
+            try {
+              ceBuildHostStale = !buildHost.isConnected || !elementIsContentEditable(buildHost)
+                || elementExplicitlyNonEditable(buildHost) || contentEditableHostOf(buildHost) !== buildHost;
+            } catch { ceBuildHostStale = true; }
+            if (ceBuildHostStale) ceInertNow = true;
+          }
         }
         let changed = false;
         const nextItems = currentSel.items.map((it) => {
@@ -1160,7 +1209,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
           if (h >= 0 && nextItems[h]?.disabled) setHighlight(-1);
         }
       }
-      return drifted;
+      return drifted || ceBuildHostStale;
     }
     const field = snap.field;
     // Guarded field snapshots (round-51, build-helper parity): connected /
@@ -1172,9 +1221,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     const fieldConnectedNow = ((): boolean => {
       try { return !!field.isConnected; } catch { return false; }
     })();
-    const fieldDisabledNow = ((): boolean => {
-      try { return !!field.disabled; } catch { return true; }
-    })();
+    const fieldDisabledNow = fieldIsDisabled(field);
     const fieldReadOnlyNow = ((): boolean => {
       try { return !!field.readOnly; } catch { return true; }
     })();
@@ -1194,7 +1241,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     // value/selection/connection changes. Inert is disabled-equivalent.
     let disabledDrift = false;
     let inertDrift = false;
-    try { disabledDrift = !!field.isConnected && !!field.disabled; } catch { disabledDrift = false; }
+    try { disabledDrift = fieldConnectedNow && fieldIsDisabled(field); } catch { disabledDrift = false; }
     try { inertDrift = !!field.isConnected && fieldIsInert(field); } catch { inertDrift = false; }
     // Type-flip drift: flipped to a non-text control behind the menu —
     // every field command must re-disable (and activation must abort).
@@ -1439,7 +1486,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       const field = fieldSnap.field;
       let stateBlocked = false;
       try {
-        stateBlocked = !field.isConnected || field.disabled || fieldIsInert(field) || !fieldStillEditable(field)
+        stateBlocked = !field.isConnected || fieldIsDisabled(field) || fieldIsInert(field) || !fieldStillEditable(field)
           || ((item.label === 'Paste' || item.label === 'Cut') && field.readOnly)
           // A password flip behind the menu blocks Cut/Copy at verify time
           // too (refreshMenuForFieldDrift re-disables them, but the item
@@ -1546,13 +1593,18 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       let fromTarget: HTMLElement | null = null;
       let searchFrom: Element | null = targetEl;
       while (searchFrom) {
-        const candidate = searchFrom.closest?.('button, input, textarea, select, a[href], [tabindex]') as HTMLElement | null | undefined;
+        const candidate = searchFrom.closest?.('button, input, textarea, select, a[href], [tabindex], [contenteditable]') as HTMLElement | null | undefined;
         if (!candidate) break;
         // Guarded disabled read (round-52): a throwing getter reads
         // as disabled (skip this candidate, keep walking) instead of
         // escaping the contextmenu handler.
         let candidateDisabled = true;
         try { candidateDisabled = (candidate as HTMLButtonElement).disabled === true; } catch { candidateDisabled = true; }
+        // [contenteditable] leg (round-56): a CE host is focusable, so
+        // the walk stops at it as the opener — but an explicit
+        // contenteditable=false island is not focusable and must skip
+        // like a disabled control instead of stranding the restore.
+        try { if (!candidateDisabled && elementExplicitlyNonEditable(candidate)) candidateDisabled = true; } catch { candidateDisabled = true; }
         if (!candidateDisabled) { fromTarget = candidate; break; }
         searchFrom = candidate.parentElement;
       }
@@ -1723,10 +1775,14 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       // (or editableTarget type) getter reads as not-editable here
       // instead of escaping the layout effect.
       const openerIsEditable = ((): boolean => {
-        try { return opener !== null && (editableTarget(opener) !== null || opener.isContentEditable === true); } catch { return false; }
+        try { return opener !== null && (editableTarget(opener) !== null || elementIsContentEditable(opener) || contentEditableHostOf(opener) !== null); } catch { return false; }
       })();
+      // Active-element leg (round-56): CE counts too, via the same
+      // helpers — the opener leg alone missed a keyboard open whose
+      // focus sat in a CE host the walk resolved to another opener,
+      // and list.focus() would blur-commit the field behind the menu.
       const editableOpener = openerIsEditable
-        || (activeEl !== null && ((): boolean => { try { return editableTarget(activeEl) !== null; } catch { return false; } })());
+        || (activeEl !== null && ((): boolean => { try { return editableTarget(activeEl) !== null || elementIsContentEditable(activeEl) || contentEditableHostOf(activeEl) !== null; } catch { return false; } })());
       // Focus-steal gate: this layout effect re-runs on EVERY menu-state
       // change (refresh flips included). If a newer escape layer (a
       // confirm/modal opened over the menu) now owns the top, refocusing

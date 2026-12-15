@@ -3244,5 +3244,98 @@ describe('round-53 #95 ContextMenu CE branch legs', () => {
       host.remove();
     }
   });
+
+  it('round-56 #95 CE valid-value variants: only the enumerated true states ("", "true", "plaintext-only", ASCII case/whitespace-insensitive) claim an editable host — "yes"/"1"/"tru"/"plaintext"/"truex" spellings fall through to the generic menu with NO editing items', async () => {
+    setClipboard({ writeText: vi.fn(async () => {}), readText: vi.fn(async () => '') });
+    const variants: Array<[string, boolean]> = [
+      ['', true],
+      ['true', true],
+      ['TRUE', true],
+      [' true ', true],
+      ['plaintext-only', true],
+      ['PlainText-Only', true],
+      ['yes', false],
+      ['1', false],
+      ['tru', false],
+      ['plaintext', false],
+      ['truex', false],
+    ];
+    for (const [attr, editable] of variants) {
+      const host = document.createElement('div');
+      host.setAttribute('contenteditable', attr);
+      const span = document.createElement('span');
+      span.textContent = 'variant text56';
+      host.appendChild(span);
+      document.body.appendChild(host);
+      try {
+        selectRange(span.firstChild!, 0, 7);
+        const items = contextMenuItems(span, actions());
+        const labels = items.map((i) => i.label);
+        if (editable) {
+          expect(labels, JSON.stringify(attr)).toEqual(['Cut', 'Copy', 'Paste', 'Select all', 'Next wallpaper', 'Pause all', 'Settings']);
+          expect(byLabel(items, 'Copy').disabled, JSON.stringify(attr)).toBe(false);
+        } else {
+          // Not an editable host: no CE editing items — only the generic
+          // selection-Copy entry (the selected text is still copyable).
+          expect(labels, JSON.stringify(attr)).toEqual(['Copy', 'Next wallpaper', 'Pause all', 'Settings']);
+        }
+      } finally {
+        host.remove();
+      }
+    }
+  });
+
+  it('round-56 #95 fieldset-disabled leg: an input inside a disabled <fieldset> (past its first legend) builds DISABLED editing items and its runs no-op, while a legend-contained input stays enabled; disabling the fieldset AFTER build also blocks the run (shared :disabled recheck)', async () => {
+    const writeText = vi.fn(async () => {});
+    setClipboard({ writeText, readText: vi.fn(async () => 'XX') });
+    const fieldset = document.createElement('fieldset');
+    fieldset.disabled = true;
+    const legend = document.createElement('legend');
+    const legendInput = document.createElement('input');
+    legendInput.value = 'legend56';
+    legend.appendChild(legendInput);
+    fieldset.appendChild(legend);
+    const bodyInput = document.createElement('input');
+    bodyInput.value = 'fieldset56';
+    fieldset.appendChild(bodyInput);
+    document.body.appendChild(fieldset);
+    try {
+      // Past-legend input: fieldset-disabled at build (its own IDL
+      // `disabled` is false — only :disabled matching sees it).
+      expect(bodyInput.disabled).toBe(false);
+      expect(bodyInput.matches(':disabled')).toBe(true);
+      bodyInput.focus();
+      bodyInput.setSelectionRange(0, 5);
+      const items = contextMenuItems(bodyInput, actions());
+      for (const label of ['Cut', 'Copy', 'Paste', 'Select all']) {
+        expect(byLabel(items, label).disabled, label).toBe(true);
+      }
+      await byLabel(items, 'Copy').run();
+      expect(writeText).not.toHaveBeenCalled();
+      expect(bodyInput.value).toBe('fieldset56');
+      // Legend-contained input: fieldset disabling does not reach it.
+      legendInput.focus();
+      legendInput.setSelectionRange(0, 6);
+      const legendItems = contextMenuItems(legendInput, actions());
+      expect(byLabel(legendItems, 'Copy').disabled).toBe(false);
+      expect(byLabel(legendItems, 'Cut').disabled).toBe(false);
+      await byLabel(legendItems, 'Copy').run();
+      expect(writeText).toHaveBeenCalledWith('legend');
+      // Post-build flip: built enabled, fieldset disabled behind the
+      // menu — the run recheck (shared fieldIsDisabled) blocks it.
+      fieldset.disabled = false;
+      bodyInput.focus();
+      bodyInput.setSelectionRange(0, 5);
+      const built = contextMenuItems(bodyInput, actions());
+      expect(byLabel(built, 'Cut').disabled).toBe(false);
+      fieldset.disabled = true;
+      writeText.mockClear();
+      await byLabel(built, 'Cut').run();
+      expect(writeText).not.toHaveBeenCalled();
+      expect(bodyInput.value).toBe('fieldset56');
+    } finally {
+      fieldset.remove();
+    }
+  });
 });
 

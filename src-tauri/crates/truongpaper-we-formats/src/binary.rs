@@ -3208,6 +3208,50 @@ fn embedded_png_keyword_string_peak(keyword_len: u64, high: u64) -> u64 {
 /// chunk whose keyword is not yet readable) the maximum
 /// valid-keyword peak net of its length (79 all-high: 237 − 79) is
 /// charged fail-closed.
+/// Peak retained bytes of vendored png's `UnfilteringBuffer` for an
+/// IHDR of `width`×`height` at the given bit depth / color type —
+/// twin of photo-api's `png_unfilter_buffer_peak`: the `data_stream`
+/// Vec peaks near `shift_back_limit + one row + one 8 KiB growth
+/// step` (and never past the whole raw frame), charged at the
+/// doubling-growth peak, plus one scratch row. An IHDR png itself
+/// rejects (zero dimensions, unknown bit depth/color type) never
+/// reaches the allocation (`parse_ihdr` validates before
+/// `Reader::read_info` constructs the buffer), so it charges 0 here
+/// rather than photo-api's fail-closed sentinel — the decode below
+/// still rejects it before constructing anything.
+fn embedded_png_unfilter_buffer_peak(
+    width: u32,
+    height: u32,
+    bit_depth: u64,
+    color_type: u64,
+) -> u64 {
+    let samples: u64 = match color_type {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => return 0,
+    };
+    if !matches!(bit_depth, 1 | 2 | 4 | 8 | 16) || width == 0 || height == 0 {
+        return 0;
+    }
+    let raw_row = 1u64.saturating_add(
+        u64::from(width)
+            .saturating_mul(samples)
+            .saturating_mul(bit_depth)
+            .div_ceil(8),
+    );
+    let total_raw = raw_row.saturating_mul(u64::from(height));
+    let align64 = |v: u64| v.saturating_add(63) / 64 * 64;
+    let shift_back_limit = (128 * 1024).max(align64(raw_row.saturating_mul(4)));
+    let peak_len = total_raw.min(
+        shift_back_limit
+            .saturating_add(raw_row)
+            .saturating_add(8 * 1024),
+    );
+    png_growth_peak(peak_len).saturating_add(raw_row)
+}
+
 fn embedded_png_keyword_growth(data: &[u8]) -> u64 {
     let scan = &data[..data.len().min(79)];
     match scan.iter().position(|&b| b == 0) {
@@ -3244,6 +3288,8 @@ fn embedded_png_keyword_growth(data: &[u8]) -> u64 {
 /// the chunk walk capped at 1<<20 chunks (fail closed past it) like
 /// photo-api. The reused raw chunk buffer's growth is charged ONCE
 /// telescopically ([`raw_growth_delta`]), not per chunk. The one
+/// plus the `UnfilteringBuffer` peak sized from the IHDR (twin of
+/// photo-api's `png_unfilter_bytes`). The one
 /// exception to walking to `IEND`: chunks after the FINAL IDAT are
 /// never read by a single-frame decode beyond peeking the first such
 /// chunk's header (the decoder stops there), so that first post-final
@@ -3275,7 +3321,24 @@ pub fn embedded_retained_bound_capped(raw: &[u8], cap: u64) -> u64 {
     if !raw.starts_with(b"\x89PNG\r\n\x1a\n") {
         return 0;
     }
-    let mut bound = 0u64;
+    // UnfilteringBuffer twin (photo-api's `png_unfilter_bytes`): the
+    // streaming decoder holds it alongside the output through decode.
+    // Charged from the IHDR at offset 16 when the first chunk really
+    // is a 13-byte IHDR; anything else never reaches the allocation
+    // (the decoder rejects it first) and charges 0.
+    let mut bound = if raw.len() >= 26
+        && u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]) == 13
+        && &raw[12..16] == b"IHDR"
+    {
+        embedded_png_unfilter_buffer_peak(
+            u32::from_be_bytes([raw[16], raw[17], raw[18], raw[19]]),
+            u32::from_be_bytes([raw[20], raw[21], raw[22], raw[23]]),
+            u64::from(raw[24]),
+            u64::from(raw[25]),
+        )
+    } else {
+        0
+    };
     let mut rel = 8usize;
     // iTXt entries are retained in a Vec<ITXtChunk>: its push-grown
     // capacity (next power of two at/above the entry count, up to 2x
@@ -3458,6 +3521,25 @@ pub fn embedded_retained_bound_capped(raw: &[u8], cap: u64) -> u64 {
                     raw_delta
                         .saturating_add(u64::from(chunk_len))
                         .saturating_add(embedded_png_keyword_growth(&raw[data_start..data_end]))
+                } else if chunk_fully_present && crc_ok {
+                    // Invalid compression method (valid keyword, method
+                    // byte present and non-zero): no entry retained,
+                    // but the keyword String is charged at its peak —
+                    // twin of photo-api's ZtxtInvalidMethod arm. A
+                    // missing method byte or invalid keyword charges
+                    // raw growth only.
+                    let data = &raw[data_start..data_end];
+                    match data.iter().position(|&b| b == 0) {
+                        Some(nul)
+                            if (1..=79).contains(&nul)
+                                && data.get(nul + 1).is_some_and(|&m| m != 0) =>
+                        {
+                            let high = data[..nul].iter().filter(|&&b| b >= 0x80).count() as u64;
+                            raw_delta
+                                .saturating_add(embedded_png_keyword_string_peak(nul as u64, high))
+                        }
+                        _ => raw_delta,
+                    }
                 } else {
                     raw_delta
                 }
@@ -5412,6 +5494,87 @@ mod tests {
         assert_eq!(
             png_growth_peak(170 * 1024 * 1024),
             256 * 1024 * 1024 * 3 / 2
+        );
+    }
+
+    #[test]
+    fn round56_embedded_png_unfilter_buffer_and_ztxt_invalid_method_twin_charges() {
+        fn chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(ty);
+            out.extend_from_slice(data);
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in ty.iter().chain(data.iter()) {
+                let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+                crc = PNG_CRC_TABLE[idx] ^ (crc >> 8);
+            }
+            out.extend_from_slice(&(crc ^ 0xFFFF_FFFF).to_be_bytes());
+        }
+        fn ihdr(width: u32, height: u32, bit_depth: u8, color_type: u8) -> Vec<u8> {
+            let mut d = Vec::with_capacity(13);
+            d.extend_from_slice(&width.to_be_bytes());
+            d.extend_from_slice(&height.to_be_bytes());
+            d.extend_from_slice(&[bit_depth, color_type, 0, 0, 0]);
+            d
+        }
+        // Valid IHDR: the UnfilteringBuffer peak (photo-api twin) is
+        // charged alongside the IHDR raw-buffer growth delta.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        chunk(&mut png, b"IHDR", &ihdr(800, 600, 8, 2));
+        chunk(&mut png, b"IDAT", &[]);
+        chunk(&mut png, b"IEND", &[]);
+        let mut max_raw: u64 = 0;
+        let d_ihdr = raw_growth_delta(&mut max_raw, 13);
+        assert_eq!(
+            embedded_retained_bound(&png),
+            d_ihdr + embedded_png_unfilter_buffer_peak(800, 600, 8, 2),
+            "valid IHDR charges the UnfilteringBuffer peak"
+        );
+        // The twin model itself (photo-api values): 800x600 RGB-8
+        // peaks at growth(141_665) + one 2401-byte scratch row.
+        assert_eq!(
+            embedded_png_unfilter_buffer_peak(800, 600, 8, 2),
+            png_growth_peak(141_665) + 2401
+        );
+        // Invalid IHDR (zero dims): png rejects it in `parse_ihdr`
+        // before allocating the buffer — no unfilter charge.
+        assert_eq!(embedded_png_unfilter_buffer_peak(0, 600, 8, 2), 0);
+        assert_eq!(embedded_png_unfilter_buffer_peak(800, 600, 3, 2), 0);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        chunk(&mut png, b"IHDR", &[0u8; 13]);
+        chunk(&mut png, b"IDAT", &[]);
+        chunk(&mut png, b"IEND", &[]);
+        assert_eq!(embedded_retained_bound(&png), d_ihdr);
+        // Invalid-method zTXt (CRC-valid): keyword String peak charged
+        // (photo-api ZtxtInvalidMethod twin); bad-CRC charges none.
+        let mut data = b"key\0".to_vec();
+        data.extend_from_slice(&[1]);
+        data.extend_from_slice(b"hello");
+        let make = |corrupt_crc: bool| {
+            let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+            chunk(&mut png, b"IHDR", &[0u8; 13]);
+            let mut c = Vec::new();
+            chunk(&mut c, b"zTXt", &data);
+            if corrupt_crc {
+                let last = c.len() - 1;
+                c[last] ^= 1;
+            }
+            png.extend_from_slice(&c);
+            chunk(&mut png, b"IDAT", &[]);
+            png
+        };
+        let mut max_raw: u64 = 0;
+        let d1 = raw_growth_delta(&mut max_raw, 13);
+        let d2 = raw_growth_delta(&mut max_raw, data.len() as u64);
+        assert_eq!(
+            embedded_retained_bound(&make(false)),
+            d1 + d2 + embedded_png_keyword_string_peak(3, 0),
+            "invalid-method zTXt charges the keyword peak"
+        );
+        assert_eq!(
+            embedded_retained_bound(&make(true)),
+            d1 + d2,
+            "bad-CRC zTXt never reaches the method gate"
         );
     }
 

@@ -55,6 +55,21 @@ const safeReadValue = <T,>(read: () => T, fallback: T): T => {
   try { return read(); } catch { return fallback; }
 };
 
+/** Guarded stranded-focus verdict: a throwing activeElement/body read
+ *  reads as not provably on <body> instead of escaping the settle. */
+const safeFocusIsBody = (): boolean => {
+  try { return document.body !== null && document.activeElement === document.body; } catch { return false; }
+};
+/** Guarded focus: a throwing/non-function focus() reads as not landed
+ *  so settle rights stay preserved for the next trigger. */
+const safeFocusElement = (el: unknown): boolean => {
+  try {
+    if (!el || typeof (el as { focus?: unknown }).focus !== 'function') return false;
+    (el as HTMLElement).focus();
+    return true;
+  } catch { return false; }
+};
+
 export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true }) => {
   const [query, setQuery] = useState(DEFAULT_QUERY);
   const [input, setInput] = useState('');
@@ -298,9 +313,11 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   useEffect(() => {
     const was = prevLoadingRef.current;
     prevLoadingRef.current = loading;
-    if (was && !loading && hadGridFocusRef.current && document.activeElement === document.body) {
-      hadGridFocusRef.current = false;
-      searchInputRef.current?.focus();
+    // Guarded settle: a throwing activeElement/body read reads as not
+    // stranded; a throwing search focus preserves the had-focus record
+    // for the next settle instead of consuming it before the throw.
+    if (was && !loading && hadGridFocusRef.current && safeFocusIsBody()) {
+      if (safeFocusElement(searchInputRef.current)) hadGridFocusRef.current = false;
     }
   }, [loading]);
 
@@ -351,8 +368,9 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
         try { ae = document.activeElement; } catch { ae = null; }
         let inDialog = false;
         try { inDialog = dialog !== null && ae instanceof Node && dialog.contains(ae); } catch { inDialog = false; }
-        if (active && ae === document.body && !dialog) { focusPreviewTile(id); return; }
-        if (attempts++ < 120 && (ae === document.body || inDialog)) requestAnimationFrame(tryRestore);
+        const onBody = ((): boolean => { try { return ae !== null && ae === document.body; } catch { return false; } })();
+        if (active && onBody && !dialog) { focusPreviewTile(id); return; }
+        if (attempts++ < 120 && (onBody || inDialog)) requestAnimationFrame(tryRestore);
       };
       requestAnimationFrame(tryRestore);
     }
@@ -715,9 +733,13 @@ export const PageJump: React.FC<{ page: number; totalPages: number; disabled?: b
   // Render-path positive-page display guard (fetch-guard parity): a
   // 0/negative/fractional/non-finite page prop displays (and resets) as 1.
   const displayPage = typeof page === 'number' && Number.isFinite(page) ? Math.max(1, Math.floor(page)) : 1;
+  // Positive/finite total guard: a NaN/Infinity/negative/fractional/
+  // non-number totalPages clamps to a usable >= 1 total — never a NaN
+  // clamp target (go() would navigate to NaN) or an "of NaN" label.
+  const safeTotalPages = typeof totalPages === 'number' && Number.isFinite(totalPages) ? Math.max(1, Math.floor(totalPages)) : 1;
   const [internalDraft, setInternalDraft] = useState(String(displayPage));
   useEffect(() => { if (value === undefined) setInternalDraft(String(displayPage)); }, [displayPage, value]);
-  const draft = value ?? internalDraft;
+  const draft = typeof (value ?? internalDraft) === 'string' ? (value ?? internalDraft) as string : '';
   const setDraft = (next: string) => {
     if (value === undefined) setInternalDraft(next);
     onValueChange?.(next);
@@ -725,7 +747,7 @@ export const PageJump: React.FC<{ page: number; totalPages: number; disabled?: b
   const go = () => {
     const wanted = Math.round(Number(draft));
     if (!draft.trim() || !Number.isFinite(wanted)) { setDraft(String(displayPage)); return; }
-    const next = Math.min(totalPages, Math.max(1, wanted));
+    const next = Math.min(safeTotalPages, Math.max(1, wanted));
     setDraft(String(next));
     // Only navigate when the value actually changed from the displayed page:
     // leaving the box (blur) with the same page must not refetch/navigate.
@@ -735,7 +757,7 @@ export const PageJump: React.FC<{ page: number; totalPages: number; disabled?: b
   return <form className="workshop-page-jump" onSubmit={(e) => { e.preventDefault(); go(); }}>
     <label className="workshop-page-label">Page
       <input type="text" inputMode="numeric" aria-label="Workshop page number" value={draft} disabled={disabled}
-        size={Math.max(2, String(totalPages).length)}
+        size={Math.max(2, String(safeTotalPages).length)}
         onChange={(e) => setDraft(e.target.value.replace(/[^0-9]/g, '').slice(0, 5))}
         onBlur={(e) => {
           // Disabled (loading/error): skip the commit entirely — this blur
@@ -753,7 +775,7 @@ export const PageJump: React.FC<{ page: number; totalPages: number; disabled?: b
           go();
         }}
         onFocus={(e) => e.target.select()} />
-      of {totalPages.toLocaleString()}
+      of {safeTotalPages.toLocaleString()}
     </label>
   </form>;
 };
@@ -763,10 +785,30 @@ export function columnsFor(width: number): number {
   return [6, 5, 3, 2].find((n) => width / n - 16 >= 200) ?? 1;
 }
 
-/** Scrolls the nearest scrolling container so the top of `node` is visible. */
+/** Scrolls the nearest scrolling container so the top of `node` is visible.
+ *  Every layout read/write is guarded: a throwing scrollHeight/
+ *  clientHeight/getComputedStyle/parentElement/scrollTop/scrollIntoView
+ *  on a hostile ancestor degrades that step instead of escaping the
+ *  page-change handler. */
 function scrollToTop(node: HTMLElement | null) {
-  let el = node?.parentElement ?? null;
-  while (el && !(el.scrollHeight > el.clientHeight && /(auto|scroll)/.test(getComputedStyle(el).overflowY))) el = el.parentElement;
-  if (el) el.scrollTop = 0;
-  else node?.scrollIntoView?.({ block: 'start' });
+  let el: HTMLElement | null = null;
+  try { el = node?.parentElement ?? null; } catch { el = null; }
+  while (el) {
+    let isScroller = false;
+    try {
+      const scrollHeight: unknown = el.scrollHeight;
+      const clientHeight: unknown = el.clientHeight;
+      isScroller = typeof scrollHeight === 'number' && Number.isFinite(scrollHeight)
+        && typeof clientHeight === 'number' && Number.isFinite(clientHeight)
+        && scrollHeight > clientHeight
+        && /(auto|scroll)/.test(getComputedStyle(el).overflowY);
+    } catch { isScroller = false; }
+    if (isScroller) break;
+    try { el = el.parentElement; } catch { el = null; break; }
+  }
+  if (el) {
+    try { el.scrollTop = 0; } catch { /* guarded scrollTop write */ }
+  } else {
+    try { node?.scrollIntoView?.({ block: 'start' }); } catch { /* guarded */ }
+  }
 }

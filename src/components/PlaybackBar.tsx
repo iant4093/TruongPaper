@@ -95,6 +95,12 @@ const safeFindWallpaperById = (list: unknown, wallpaperId: unknown): PlaybackSta
 const normalizeItemId = (value: unknown): string | null =>
   typeof value === 'string' && rustTrim(value) ? value : null;
 
+/** Non-empty-string gate key: only a non-empty string keys a shared
+ *  Next claim/read — ''/non-string ids fall back to the carrier key
+ *  instead of riding through a `??` verbatim and missing the claim. */
+const nonEmptyStringKey = (value: unknown): string | null =>
+  typeof value === 'string' && value ? value : null;
+
 /** Guarded source key for the routed-group recount: known kinds only
  *  (workshop/playlist need a non-empty string id; photo_api/none key by
  *  kind) — an unknown kind, a missing/non-string id, or a foreign source
@@ -534,14 +540,15 @@ const LoadErrorEntry: React.FC<{
   const drawnMonitorId = useAppStore((s) => {
     try { return drawnPlaybackFor(s, monitorId).monitor?.monitorId; } catch { return monitorId; }
   });
-  const targetNextPending = usePlaybackNextPending(drawnMonitorId ?? monitorId);
+  const targetNextKey = nonEmptyStringKey(drawnMonitorId) ?? nonEmptyStringKey(monitorId);
+  const targetNextPending = usePlaybackNextPending(targetNextKey);
   return <LoadErrorCard
     title={title}
     message={stringFieldOf(safeRead(() => failure.message, undefined)) ?? 'Wallpaper failed to load'}
     monitorName={monitorName}
     retrying={retrying}
     actionsDisabled={actionsDisabled || targetNextPending}
-    onRetry={() => onRetry(monitorId, drawnMonitorId ?? monitorId)} onDismiss={() => safeDismissWallpaperError(dismiss, monitorId)} />;
+    onRetry={() => onRetry(monitorId, targetNextKey ?? undefined)} onDismiss={() => safeDismissWallpaperError(dismiss, monitorId)} />;
 };
 
 const LoadErrors: React.FC<{
@@ -618,11 +625,17 @@ export const PlaybackBar: React.FC = () => {
         if (kind !== 'none' || typeof monitorId !== 'string') return;
         safeRead(() => { changedNoneSeqByMonitorRef.current.set(monitorId, ++changedNoneSeqRef.current); return true; }, false);
       }).then((fn) => {
-        if (cancelled) fn();
-        else unlisten = fn;
+        if (cancelled) {
+          try { if (typeof fn === 'function') fn(); } catch { /* guarded unlisten */ }
+        } else unlisten = fn;
       }).catch(() => { /* event bridge unavailable: tuple evidence still applies */ });
     } catch { /* event bridge unavailable: tuple evidence still applies */ }
-    return () => { cancelled = true; unlisten?.(); };
+    return () => {
+      cancelled = true;
+      // Guarded cleanup: a throwing/non-function unlisten must not
+      // escape unmount cleanup.
+      try { if (typeof unlisten === 'function') unlisten(); } catch { /* guarded unlisten */ }
+    };
   }, []);
   const nextPendingRef = useRef(false);
   // Synchronous in-flight mirrors: React state (pending/retryingIds) lags a
@@ -641,7 +654,7 @@ export const PlaybackBar: React.FC = () => {
   // fire past the drawn source's in-flight Next (and blocked on an
   // unrelated carrier claim). Declared before the guards below so every
   // one of them can gate on it.
-  const sharedNextPending = usePlaybackNextPending(info.drawnMonitorId ?? info.monitorId ?? null);
+  const sharedNextPending = usePlaybackNextPending(nonEmptyStringKey(info.drawnMonitorId) ?? nonEmptyStringKey(info.monitorId));
   // Click-time drawn resolution for the same gate: a routing/claim change
   // between the last render and the click must still gate pause/remove on
   // the DRAWN source's pending Next, resolved live via drawnPlaybackFor.
@@ -652,7 +665,7 @@ export const PlaybackBar: React.FC = () => {
     if (!info.monitorId) return false;
     try {
       const drawnId = drawnPlaybackFor(useAppStore.getState(), info.monitorId).monitor?.monitorId;
-      return isPlaybackNextPending(drawnId ?? info.monitorId);
+      return isPlaybackNextPending(nonEmptyStringKey(drawnId) ?? nonEmptyStringKey(info.monitorId));
     } catch { return true; }
   };
   // Backup-restore gate: while a backup import replaces settings/monitors
@@ -688,8 +701,8 @@ export const PlaybackBar: React.FC = () => {
     let drawnMonitorIdForRetry = capturedClaimKey;
     if (!drawnMonitorIdForRetry) {
       try {
-        drawnMonitorIdForRetry = drawnPlaybackFor(stateNow, monitorId).monitor?.monitorId ?? monitorId;
-      } catch { drawnMonitorIdForRetry = monitorId; }
+        drawnMonitorIdForRetry = nonEmptyStringKey(drawnPlaybackFor(stateNow, monitorId).monitor?.monitorId) ?? nonEmptyStringKey(monitorId) ?? undefined;
+      } catch { drawnMonitorIdForRetry = nonEmptyStringKey(monitorId) ?? undefined; }
     }
     if (isPlaybackNextPending(drawnMonitorIdForRetry)) return;
     const failure = wallpaperErrorFor(stateNow, monitorId);
@@ -787,8 +800,13 @@ export const PlaybackBar: React.FC = () => {
     const stateNow = safeRead(() => useAppStore.getState(), null);
     if (!stateNow) return;
     const monitorsNow = safeRead(() => (stateNow as { monitors?: unknown }).monitors, undefined);
-    const drawnGone = !!snap.drawnMonitorId && safeIsArray(monitorsNow) && !findMonitorById(monitorsNow, snap.drawnMonitorId);
-    if (drawnGone || capturedDrawnItemId(stateNow, snap) !== snap.itemId) {
+    // Conclusive-array parity with the subscription clearance below:
+    // a non-array monitors snapshot is INCONCLUSIVE (keep the pending
+    // Next) — capturedDrawnItemId reads null there, which would
+    // falsely clear a captured non-null itemId.
+    const conclusiveMonitors = safeIsArray(monitorsNow);
+    const drawnGone = !!snap.drawnMonitorId && conclusiveMonitors && !findMonitorById(monitorsNow, snap.drawnMonitorId);
+    if (drawnGone || (conclusiveMonitors && capturedDrawnItemId(stateNow, snap) !== snap.itemId)) {
       nextSnapshotRef.current = null;
       setNextPending(false);
       releaseNextClaim();
@@ -1149,7 +1167,12 @@ export const PlaybackBar: React.FC = () => {
       document.removeEventListener('pointerdown', onPointerDown, true);
     };
   }, []);
-  const busy = pending || nextPending || sharedNextPending || retryingIds.size > 0;
+  // Busy covers EVERY cause that disables the footer (pending/next/
+  // retry flights, a backup import, the 'none' source, no display):
+  // the settle-focus effect below keys its recovery cycle off this
+  // flag, so a disable-drop from backup/none/no-monitor must read as
+  // busy or its settle never hands focus back.
+  const busy = pending || nextPending || sharedNextPending || retryingIds.size > 0 || backupImportingNow || none || !info.monitorId;
   busyRef.current = busy;
   useEffect(() => {
     const wasBusy = prevBusyRef.current;

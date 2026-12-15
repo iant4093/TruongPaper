@@ -890,6 +890,23 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
             // The re-derivation above awaits again: an updater shutdown
             // may have begun meanwhile.
             crate::commands::updater::ensure_not_updater_shutdown()?;
+            // That second await spans disconnects and source/playlist
+            // changes just like the first simulation did, so recheck
+            // connected/source once more before queueing: a display that
+            // disconnected (or moved to another source) during the
+            // re-derivation must not receive a forced Next validated for
+            // a playlist it no longer shows.
+            let connected = live_monitors(app).iter().any(|m| m.id == monitor_id);
+            if !connected {
+                return Err(format!("Monitor '{monitor_id}' is not connected"));
+            }
+            let current_source = crate::db::monitor_sources(&state.db.lock())?
+                .remove(monitor_id)
+                .unwrap_or_default();
+            if !playlist_next_target_still_current(connected, &current_source, playlist_id.as_str())
+            {
+                return Err("This playlist has nothing to advance".into());
+            }
             crate::scheduler::request_next(monitor_id);
             Ok(())
         }
@@ -2211,6 +2228,159 @@ mod tests {
             },
             "p1"
         ));
+    }
+
+    #[test]
+    fn pending_reset_and_effective_index_derives_from_the_snapshot() {
+        // Direct derivation pin (slice 97): `pending_reset_and_effective_index`
+        // is the single pure mapping both `can_advance` simulations in
+        // `next_on_monitor` start from, so each snapshot shape's reset kind
+        // and effective index are asserted here without the scheduler.
+        fn live(
+            playlist_index: usize,
+            source_changed: bool,
+            restart_playlist_pending: bool,
+            restore_pending: bool,
+        ) -> crate::scheduler::LiveScheduleState {
+            crate::scheduler::LiveScheduleState {
+                playlist_index,
+                source_changed,
+                restart_playlist_pending,
+                restore_pending,
+            }
+        }
+        fn snap(
+            live: Option<crate::scheduler::LiveScheduleState>,
+            entryless_playlist_restart_pending: bool,
+            queued_playlist_restart_pending: bool,
+            drained_playlist_restart_pending: bool,
+            manual_revert_index: Option<usize>,
+        ) -> crate::scheduler::LiveResetSnapshot {
+            crate::scheduler::LiveResetSnapshot {
+                live,
+                entryless_playlist_restart_pending,
+                queued_playlist_restart_pending,
+                drained_playlist_restart_pending,
+                manual_revert_index,
+            }
+        }
+        let clean = |index: usize| live(index, false, false, false);
+
+        // No live entry, no restart flags, no revert: nothing pending and
+        // no effective index (the simulation seeds from the persisted slot).
+        assert_eq!(
+            pending_reset_and_effective_index(&snap(None, false, false, false, None)),
+            (PendingReset::None, None)
+        );
+        // Live entry, no flags, no revert: simulate from the live index.
+        assert_eq!(
+            pending_reset_and_effective_index(&snap(Some(clean(3)), false, false, false, None)),
+            (PendingReset::None, Some(3))
+        );
+        // A queued non-restart manual note reverts the simulation start to
+        // the rollback base, not the live mirror's advanced index — with
+        // or without a live entry.
+        assert_eq!(
+            pending_reset_and_effective_index(&snap(Some(clean(3)), false, false, false, Some(1))),
+            (PendingReset::None, Some(1)),
+            "revert index wins over the live index when no reset is pending"
+        );
+        assert_eq!(
+            pending_reset_and_effective_index(&snap(None, false, false, false, Some(2))),
+            (PendingReset::None, Some(2))
+        );
+        // Source change and playlist restart both reseed to the first item;
+        // a first-item reset overwrites the manual revert, so the effective
+        // index stays the live one even when a revert index is present.
+        for pending in [
+            live(4, true, false, false),
+            live(4, false, true, false),
+            live(4, true, true, false),
+        ] {
+            assert_eq!(
+                pending_reset_and_effective_index(&snap(
+                    Some(pending),
+                    false,
+                    false,
+                    false,
+                    Some(1)
+                )),
+                (PendingReset::FirstItem, Some(4)),
+                "first-item reset keeps the live index and ignores the revert"
+            );
+        }
+        // Source change outranks a restore pending on the same entry.
+        assert_eq!(
+            pending_reset_and_effective_index(&snap(
+                Some(live(4, true, false, true)),
+                false,
+                false,
+                false,
+                None
+            )),
+            (PendingReset::FirstItem, Some(4))
+        );
+        // Restore resumes the current item: the live index unless a manual
+        // revert note overrides the start (a non-FirstItem reset).
+        assert_eq!(
+            pending_reset_and_effective_index(&snap(
+                Some(live(5, false, false, true)),
+                false,
+                false,
+                false,
+                None
+            )),
+            (PendingReset::RestoreCurrent, Some(5))
+        );
+        assert_eq!(
+            pending_reset_and_effective_index(&snap(
+                Some(live(5, false, false, true)),
+                false,
+                false,
+                false,
+                Some(2)
+            )),
+            (PendingReset::RestoreCurrent, Some(2))
+        );
+        // A live restore outranks the entry-less restart flag (the live
+        // match arms run before the flag arms).
+        assert_eq!(
+            pending_reset_and_effective_index(&snap(
+                Some(live(5, false, false, true)),
+                true,
+                false,
+                false,
+                None
+            )),
+            (PendingReset::RestoreCurrent, Some(5))
+        );
+        // Each restart flag on its own (entry-less, queued, drained) is a
+        // first-item reset; with no live entry the effective index is None
+        // (and a revert index does not leak through a first-item reset).
+        for flags in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert_eq!(
+                pending_reset_and_effective_index(&snap(None, flags.0, flags.1, flags.2, Some(1))),
+                (PendingReset::FirstItem, None),
+                "entry-less/queued/drained restart flags={flags:?} reset to first item"
+            );
+            // With a live entry carrying no flags of its own, the flag arms
+            // still fire and the live index is the effective start.
+            assert_eq!(
+                pending_reset_and_effective_index(&snap(
+                    Some(clean(6)),
+                    flags.0,
+                    flags.1,
+                    flags.2,
+                    None
+                )),
+                (PendingReset::FirstItem, Some(6)),
+                "restart flags={flags:?} over a clean live entry reset to first item"
+            );
+        }
     }
 
     #[test]

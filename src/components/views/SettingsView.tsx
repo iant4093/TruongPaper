@@ -136,8 +136,22 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
   // Settings tab mid-edit or mid-save must not lose the typed values or the
   // in-flight/failure state (a null draft simply follows the saved props).
   const registry = useSettingsBusy();
-  const next = registry.hotkeyDraft?.next ?? nextHotkey;
-  const pause = registry.hotkeyDraft?.pause ?? pauseHotkey;
+  // Typeof-guarded input values: a non-string saved prop or a hostile
+  // registry draft (non-string/throwing field) reads as the saved
+  // string (or ''), never a non-string input value. Each draft field
+  // degrades independently.
+  const safeNextHotkey = typeof nextHotkey === 'string' ? nextHotkey : '';
+  const safePauseHotkey = typeof pauseHotkey === 'string' ? pauseHotkey : '';
+  const draftField = (field: 'next' | 'pause'): string | null => {
+    try {
+      const draft: unknown = registry.hotkeyDraft;
+      if (!draft || typeof draft !== 'object') return null;
+      const value: unknown = (draft as Record<string, unknown>)[field];
+      return typeof value === 'string' ? value : null;
+    } catch { return null; }
+  };
+  const next = draftField('next') ?? safeNextHotkey;
+  const pause = draftField('pause') ?? safePauseHotkey;
   const status = registry.hotkeyStatus;
   const saving = registry.hotkeySaving;
   const dirty = rustTrim(next) !== rustTrim(nextHotkey) || rustTrim(pause) !== rustTrim(pauseHotkey);
@@ -440,21 +454,28 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
   // offerable, named/ofKind matching, in-use label) reads the snapshots, so
   // a throwing/changing getter on the foreign entry can neither throw a
   // later derivation nor make two derivations disagree about one adapter.
-  const usableList: GpuAdapterInfo[] = (Array.isArray(list) ? list : []).flatMap((a) => {
+  const usableList: GpuAdapterInfo[] = ((): GpuAdapterInfo[] => {
+    const out: GpuAdapterInfo[] = [];
     try {
-      if (!a || typeof a !== 'object') return [];
-      let name: unknown;
-      try { name = (a as { name?: unknown }).name; } catch { return []; }
-      if (typeof name !== 'string') return [];
-      let kind: unknown;
-      try { kind = (a as { kind?: unknown }).kind; } catch { kind = undefined; }
-      let recommended = false;
-      try { recommended = !!(a as { recommended?: unknown }).recommended; } catch { recommended = false; }
-      let inUse = false;
-      try { inUse = !!(a as { inUse?: unknown }).inUse; } catch { inUse = false; }
-      return [{ name, kind, recommended, inUse } as GpuAdapterInfo];
-    } catch { return []; }
-  });
+      const rawList: unknown[] = (() => { try { return Array.isArray(list) ? list : []; } catch { return []; } })();
+      for (const a of rawList) {
+        try {
+          if (!a || typeof a !== 'object') continue;
+          let name: unknown;
+          try { name = (a as { name?: unknown }).name; } catch { continue; }
+          if (typeof name !== 'string') continue;
+          let kind: unknown;
+          try { kind = (a as { kind?: unknown }).kind; } catch { kind = undefined; }
+          let recommended = false;
+          try { recommended = !!(a as { recommended?: unknown }).recommended; } catch { recommended = false; }
+          let inUse = false;
+          try { inUse = !!(a as { inUse?: unknown }).inUse; } catch { inUse = false; }
+          out.push({ name, kind, recommended, inUse } as GpuAdapterInfo);
+        } catch { /* skip this entry */ }
+      }
+    } catch { /* whole-iteration guard: keep the collected prefix */ }
+    return out;
+  })();
   const findUsable = (pred: (a: GpuAdapterInfo) => boolean): GpuAdapterInfo | undefined => {
     try { return usableList.find((a) => { try { return pred(a); } catch { return false; } }); }
     catch { return undefined; }

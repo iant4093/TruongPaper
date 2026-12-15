@@ -1817,16 +1817,22 @@ export function createMockBackend(
     };
   };
 
-  /** Canonical numeric-twin key: an optional `workshop:` prefix stripped
-   *  and leading zeros dropped, so `workshop:00123`, `00123` and `123` are
-   *  one wallpaper. Non-numeric ids have no canonical key (null). */
+  /** Canonical numeric-twin key — exact Rust `canonical_workshop_wallpaper_id`
+   *  parity (db.rs): Rust-trim the OUTER spelling, then require the exact
+   *  LOWERCASE `workshop:` prefix (`strip_prefix`, case-sensitive) followed
+   *  by ASCII digits ONLY (no second trim: `workshop: 123` rejects; bare
+   *  digits and `Workshop:`/`WORKSHOP:` spellings reject). Leading zeros
+   *  stripped (all-zero -> `workshop:0`). Anything else has no canonical
+   *  key (null), so only true numeric workshop twins compare equal. */
   const canonicalNumericWallpaperKey = (value: unknown): string | null => {
     try {
       if (typeof value !== 'string') return null;
-      let bare = rustTrim(value);
-      if (/^workshop:/i.test(bare)) bare = rustTrim(bare.slice('workshop:'.length));
-      if (!/^\d+$/.test(bare)) return null;
-      return bare.replace(/^0+(?=\d)/, '');
+      const trimmed = rustTrim(value);
+      if (!trimmed.startsWith('workshop:')) return null;
+      const digits = trimmed.slice('workshop:'.length);
+      if (!/^[0-9]+$/.test(digits)) return null;
+      const canonicalDigits = digits.replace(/^0+/, '');
+      return `workshop:${canonicalDigits === '' ? '0' : canonicalDigits}`;
     } catch { return null; }
   };
 
@@ -5088,7 +5094,11 @@ function installBrowserPreviewMocksSync(currentLabel: string, invokeProbeState: 
                     const labelValue: unknown = (metadata as { currentWindow?: { label?: unknown } } | undefined)?.currentWindow?.label
                       ?? (metadata as { currentWebview?: { label?: unknown } } | undefined)?.currentWebview?.label
                       ?? (metadata as { currentWebview?: { windowLabel?: unknown } } | undefined)?.currentWebview?.windowLabel;
-                    liveLabel = typeof labelValue === 'string' ? labelValue : null;
+                    // An empty-string label is UNREADABLE, exactly like a
+                    // missing/non-string one (`''` = null parity): it must
+                    // take the null reinstall leg below, not abort it as a
+                    // "different window" label.
+                    liveLabel = typeof labelValue === 'string' && labelValue.length > 0 ? labelValue : null;
                   } catch { liveLabel = null; }
                   // Reinstall on a dead invoke even when the live label is
                   // UNREADABLE (`null`: missing/throwing/non-string metadata)
@@ -5889,10 +5899,28 @@ function installBrowserPreviewMocksSync(currentLabel: string, invokeProbeState: 
       const unregisterListener = (_event: unknown, id: unknown): void => { unregisterCallback(id); };
       repairInternalsField('invoke', invokeFn);
       repairInternalsField('transformCallback', registerCallback);
-      repairInternalsField('unregisterCallback', unregisterCallback);
-      repairInternalsField('runCallback', runCallback);
-      repairInternalsField('callbacks', callbacksMap);
-      repairEventField('unregisterListener', unregisterListener);
+      // Readback-check `transformCallback` BEFORE swapping the registry:
+      // `registerCallback` writes into THIS install's `callbacksMap`, while
+      // `runCallback`/`unregisterCallback`/`callbacks` only stay consistent
+      // with it if the live transform actually IS `registerCallback`. If the
+      // transform field could not land (non-configurable field, hostile
+      // holder), the pre-existing transform still registers into the OLD
+      // registry — swapping `runCallback`/`callbacks` underneath it would
+      // strand every registration (runCallback would read an empty map).
+      // Only a landed transform (read back identical) earns the swap.
+      let transformCallbackLanded = false;
+      try {
+        const holder: unknown = (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+        transformCallbackLanded = !!holder
+          && (typeof holder === 'object' || typeof holder === 'function')
+          && (holder as { transformCallback?: unknown }).transformCallback === registerCallback;
+      } catch { transformCallbackLanded = false; }
+      if (transformCallbackLanded) {
+        repairInternalsField('unregisterCallback', unregisterCallback);
+        repairInternalsField('runCallback', runCallback);
+        repairInternalsField('callbacks', callbacksMap);
+        repairEventField('unregisterListener', unregisterListener);
+      }
     } catch { /* field repair is best-effort per field; never throw out */ }
   }
 }

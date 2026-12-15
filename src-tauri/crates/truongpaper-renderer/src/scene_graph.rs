@@ -1107,6 +1107,11 @@ pub struct SceneGraph {
     pub scene: SceneFile,
     /// Raw `scene.general` (fields the we-formats schema lacks).
     pub general_raw: Value,
+    /// Raw `scene.camera` subtree (eye/center/up live there, not in
+    /// `general`): user/script-bound camera fields re-resolve live
+    /// from this subtree in `resolve_general`, instead of freezing
+    /// at the schema-parsed defaults.
+    pub camera_raw: Value,
     pub user_props: UserPropertyMap,
     pub monitor_size: Vec2,
     /// Scene units (orthographic width/height, or the monitor size for `auto`/perspective).
@@ -1539,6 +1544,76 @@ fn sole_value_unwrapped<'a>(v: &'a Value) -> &'a Value {
     crate::scene_assets::unwrap_value(v)
 }
 
+/// Real data keys for the placeholder-gated failure unwraps below
+/// (scene root, `general`/`camera` sections, object entries): a
+/// wrapper carrying any of these is authored data at its position,
+/// not a placeholder around the authored entry. Mirrors the
+/// `WRAPPER_DATA_KEYS` list in `scene_camera` (eye/center/up included).
+const ENTRY_DATA_KEYS: &[&str] = &[
+    "general",
+    "objects",
+    "camera",
+    "orthogonalprojection",
+    "clearcolor",
+    "clearenabled",
+    "clearEnabled",
+    "center",
+    "eye",
+    "up",
+    "fov",
+    "nearz",
+    "farz",
+    "camerashake",
+    "camerashakeamplitude",
+    "camerashakeroughness",
+    "camerashakespeed",
+    "cameraparallax",
+    "cameraparallaxamount",
+    "cameraparallaxdelay",
+    "cameraparallaxmouseinfluence",
+    "bloom",
+    "bloomstrength",
+    "bloomthreshold",
+    "ambientcolor",
+    "skylightcolor",
+    "zoom",
+    "id",
+    "parent",
+    "name",
+    "visible",
+    "origin",
+    "scale",
+    "angles",
+    "size",
+    "alignment",
+    "copybackground",
+    "alpha",
+    "brightness",
+    "color",
+    "image",
+    "model",
+    "particle",
+    "sound",
+    "playbackmode",
+    "volume",
+    "mintime",
+    "maxtime",
+    "text",
+    "pointsize",
+    "font",
+    "horizontalalign",
+    "verticalalign",
+    "anchor",
+    "padding",
+    "effects",
+    "animation",
+    "animationlayers",
+    "instanceoverride",
+    "parallaxDepth",
+    "colorBlendMode",
+    "attachment",
+];
+
 /// [`sole_value_unwrapped`] plus sole-element ARRAY unwrapping, mirroring
 /// `collect_camera_objects`' entry-level unwrap in `scene_camera`
 /// (`[{…}]` held as a one-element array unwraps to the entry): raw
@@ -1562,67 +1637,6 @@ fn sole_entry_unwrapped<'a>(mut v: &'a Value) -> &'a Value {
             // data at that position and is kept — only a wrapper that
             // parses as a placeholder there (no real keys, just
             // `value` plus filler) unwraps to its `value` member.
-            const ENTRY_DATA_KEYS: &[&str] = &[
-                "general",
-                "objects",
-                "camera",
-                "orthogonalprojection",
-                "clearcolor",
-                "clearenabled",
-                "clearEnabled",
-                "fov",
-                "nearz",
-                "farz",
-                "camerashake",
-                "camerashakeamplitude",
-                "camerashakeroughness",
-                "camerashakespeed",
-                "cameraparallax",
-                "cameraparallaxamount",
-                "cameraparallaxdelay",
-                "cameraparallaxmouseinfluence",
-                "bloom",
-                "bloomstrength",
-                "bloomthreshold",
-                "ambientcolor",
-                "skylightcolor",
-                "zoom",
-                "id",
-                "parent",
-                "name",
-                "visible",
-                "origin",
-                "scale",
-                "angles",
-                "size",
-                "alignment",
-                "copybackground",
-                "alpha",
-                "brightness",
-                "color",
-                "image",
-                "model",
-                "particle",
-                "sound",
-                "playbackmode",
-                "volume",
-                "mintime",
-                "maxtime",
-                "text",
-                "pointsize",
-                "font",
-                "horizontalalign",
-                "verticalalign",
-                "anchor",
-                "padding",
-                "effects",
-                "animation",
-                "animationlayers",
-                "instanceoverride",
-                "parallaxDepth",
-                "colorBlendMode",
-                "attachment",
-            ];
             let failed = crate::scene_assets::failure_unwrap_gated(v, ENTRY_DATA_KEYS);
             if !std::ptr::eq(failed, v) && matches!(failed, Value::Object(_) | Value::Array(_)) {
                 v = failed;
@@ -1660,8 +1674,14 @@ fn sole_objects_array<'a>(v: &'a Value) -> Option<Cow<'a, Vec<Value>>> {
                     // multi-key wrapper holding the array flattens
                     // when the candidate actually is an array
                     // (mirroring the schema `tolerant_list`).
-                    let inner = crate::scene_assets::failure_value_member_unwrap(
+                    // Placeholder/data-key gated like
+                    // `sole_entry_unwrapped`: a sole genuine entry
+                    // carrying real entry keys (`id`/`name`/…) plus a
+                    // `value` member is data at this position, not a
+                    // wrapper around the objects array.
+                    let inner = crate::scene_assets::failure_unwrap_gated(
                         sole_value_unwrapped(&a[0]),
+                        ENTRY_DATA_KEYS,
                     );
                     if inner.as_array().is_some() {
                         v = inner;
@@ -1673,9 +1693,11 @@ fn sole_objects_array<'a>(v: &'a Value) -> Option<Cow<'a, Vec<Value>>> {
             // Multi-key whole-field failure-unwrap: `objects` held as
             // `{"value":[…objects…],"extra":…}` unwraps to its
             // authored list (a raw object cannot be the objects
-            // array, so its `value` member is).
+            // array, so its `value` member is). Placeholder/data-key
+            // gated like `sole_entry_unwrapped`: a bare entry object
+            // carrying real entry keys keeps its own `value` member.
             _ => {
-                let failed = crate::scene_assets::failure_value_member_unwrap(v);
+                let failed = crate::scene_assets::failure_unwrap_gated(v, ENTRY_DATA_KEYS);
                 if failed.as_array().is_some() {
                     v = failed;
                     continue;
@@ -2442,6 +2464,15 @@ impl SceneGraph {
             .and_then(|r| sole_entry_unwrapped(r).get("general"))
             .map(|g| sole_entry_unwrapped(g).clone())
             .unwrap_or_default();
+        // Raw `camera` subtree, stored like `general_raw`: eye/center/up
+        // resolve (live, user-bound forms included) from here in
+        // `resolve_general` — reading them from `general_raw` missed
+        // every top-level `camera` binding.
+        let camera_raw = raw
+            .as_ref()
+            .and_then(|r| sole_entry_unwrapped(r).get("camera"))
+            .map(|c| sole_entry_unwrapped(c).clone())
+            .unwrap_or_default();
         let animated_objects: HashSet<usize> = raw
             .as_ref()
             .and_then(|r| sole_entry_unwrapped(r).get("objects"))
@@ -2591,6 +2622,7 @@ impl SceneGraph {
             scene_path: scene_path.to_string(),
             scene,
             general_raw,
+            camera_raw,
             user_props,
             monitor_size,
             scene_size: DEFAULT_SCENE_SIZE,
@@ -2725,6 +2757,7 @@ impl SceneGraph {
         let props = &self.user_props;
         let general = &self.scene.general;
         let raw = &self.general_raw;
+        let camera_raw = &self.camera_raw;
         let monitor_ok = self.monitor_size.x.is_finite()
             && self.monitor_size.y.is_finite()
             && self.monitor_size.x > 0.0
@@ -2795,14 +2828,16 @@ impl SceneGraph {
                     .filter(|v| *v > nearz)
                     .unwrap_or_else(|| farz_fallback(nearz)),
                 view_matrix: asset.and_then(|a| a.view_matrix),
-                // Live raw resolution first (user-bound eye/center/up
+                // Live raw resolution first, from the stored raw
+                // `camera` subtree (user-bound eye/center/up
                 // re-resolve on every `apply_user_properties`, like
-                // fov/nearz above); the schema-parsed strings are the
-                // authored fallback when the raw field is absent.
+                // fov/nearz above); the general subtree is the legacy
+                // fallback, then the schema-parsed strings.
                 eye: finite_or_vec3(
                     asset.map_or_else(
                         || {
-                            raw_string(raw, "eye", props)
+                            raw_string(camera_raw, "eye", props)
+                                .or_else(|| raw_string(raw, "eye", props))
                                 .map(|s| parse_vec3_or(&s, Vec3::new(0.0, 0.0, 1.0)))
                                 .unwrap_or_else(|| {
                                     parse_vec3_or(&cam.eye, Vec3::new(0.0, 0.0, 1.0))
@@ -2815,7 +2850,8 @@ impl SceneGraph {
                 center: finite_or_vec3(
                     asset.map_or_else(
                         || {
-                            raw_string(raw, "center", props)
+                            raw_string(camera_raw, "center", props)
+                                .or_else(|| raw_string(raw, "center", props))
                                 .map(|s| parse_vec3_or(&s, Vec3::ZERO))
                                 .unwrap_or_else(|| parse_vec3_or(&cam.center, Vec3::ZERO))
                         },
@@ -2826,7 +2862,8 @@ impl SceneGraph {
                 up: finite_or_vec3(
                     asset.map_or_else(
                         || {
-                            raw_string(raw, "up", props)
+                            raw_string(camera_raw, "up", props)
+                                .or_else(|| raw_string(raw, "up", props))
                                 .map(|s| parse_vec3_or(&s, Vec3::Y))
                                 .unwrap_or_else(|| parse_vec3_or(&cam.up, Vec3::Y))
                         },
@@ -5698,6 +5735,7 @@ mod round2_tests {
             scene_path: String::new(),
             scene,
             general_raw: Value::Null,
+            camera_raw: Value::Null,
             user_props: UserPropertyMap::new(),
             monitor_size: Vec2::ZERO,
             scene_size: Vec2::new(100.0, 100.0),
@@ -5924,6 +5962,7 @@ mod round55_tests {
             scene_path: String::new(),
             scene,
             general_raw: Value::Null,
+            camera_raw: Value::Null,
             user_props: UserPropertyMap::new(),
             monitor_size: Vec2::ZERO,
             scene_size: Vec2::new(100.0, 100.0),

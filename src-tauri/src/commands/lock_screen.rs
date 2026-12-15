@@ -767,19 +767,49 @@ type CapturedStill = (
     PathBuf,
 );
 
+/// Bounded routing retries for [`capture_source`]: a span source flapping
+/// on every lock acquisition (rapid span toggles / hotplug churn) must not
+/// spin the capture loop — or hold the attempt's apply locks in a hot
+/// retry — forever. After the last attempt the capture fails and the
+/// callers' own retry/backoff (the sync loop's exponential wait, the
+/// manual command's error return) takes over.
+const CAPTURE_ROUTE_MAX_ATTEMPTS: usize = 8;
+
+/// Backoff between capture routing retries: 5 ms doubling per attempt,
+/// capped at 80 ms, slept *after* the attempt's apply locks are dropped
+/// so a flapping route never holds them across the wait. Pure; unit tested.
+fn capture_route_retry_delay(attempt: usize) -> std::time::Duration {
+    const BASE_MS: u64 = 5;
+    const CAP_MS: u64 = 80;
+    let shifted = BASE_MS
+        .checked_shl(attempt.min(16) as u32)
+        .unwrap_or(CAP_MS);
+    std::time::Duration::from_millis(shifted.min(CAP_MS))
+}
+
 async fn capture_source(
     state: &AppState,
     monitor_id: &str,
 ) -> Result<Option<CapturedStill>, String> {
-    loop {
+    for attempt in 0..CAPTURE_ROUTE_MAX_ATTEMPTS {
         let routed = capture_route(state, monitor_id);
         let _locks = lock_monitor_applies([monitor_id, routed.as_str()]).await;
-        if capture_route(state, monitor_id) != routed {
-            // Span source changed while locking: retry with the new routing.
-            continue;
+        if capture_route(state, monitor_id) == routed {
+            return capture_source_locked(state, routed);
         }
-        return capture_source_locked(state, routed);
+        // Span source changed while locking: drop this attempt's locks
+        // before backing off, then retry with the new routing — bounded
+        // (see `CAPTURE_ROUTE_MAX_ATTEMPTS`) instead of an unbounded spin.
+        drop(_locks);
+        if attempt + 1 >= CAPTURE_ROUTE_MAX_ATTEMPTS {
+            return Err(
+                "The display routing kept changing while the still was being captured; try again"
+                    .into(),
+            );
+        }
+        tokio::time::sleep(capture_route_retry_delay(attempt)).await;
     }
+    Err("The display routing kept changing while the still was being captured; try again".into())
 }
 
 fn capture_source_locked(
@@ -1144,6 +1174,40 @@ mod tests {
         ] {
             assert!(!is_generated_still(Path::new(bad)), "{bad}");
         }
+    }
+
+    #[test]
+    fn capture_route_retry_is_bounded_with_capped_backoff() {
+        use std::time::Duration;
+        // The attempt budget is finite and small: a flapping span route
+        // exhausts it and fails the capture instead of spinning forever.
+        assert!((1..=16).contains(&CAPTURE_ROUTE_MAX_ATTEMPTS));
+        // Backoff doubles per attempt from a small base and is capped, so
+        // the bounded loop's total wait stays well under a second.
+        assert_eq!(capture_route_retry_delay(0), Duration::from_millis(5));
+        assert_eq!(capture_route_retry_delay(1), Duration::from_millis(10));
+        assert_eq!(capture_route_retry_delay(2), Duration::from_millis(20));
+        assert_eq!(capture_route_retry_delay(3), Duration::from_millis(40));
+        assert_eq!(capture_route_retry_delay(4), Duration::from_millis(80));
+        for attempt in 5..CAPTURE_ROUTE_MAX_ATTEMPTS {
+            assert_eq!(
+                capture_route_retry_delay(attempt),
+                Duration::from_millis(80),
+                "attempt {attempt} stays at the cap"
+            );
+        }
+        // Huge attempt indices cannot overflow the shift into a long sleep.
+        assert_eq!(
+            capture_route_retry_delay(usize::MAX),
+            Duration::from_millis(80)
+        );
+        let total: Duration = (0..CAPTURE_ROUTE_MAX_ATTEMPTS)
+            .map(capture_route_retry_delay)
+            .sum();
+        assert!(
+            total < Duration::from_secs(1),
+            "bounded total wait: {total:?}"
+        );
     }
 
     #[test]

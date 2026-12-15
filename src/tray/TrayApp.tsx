@@ -538,6 +538,11 @@ export const TrayApp: React.FC = () => {
       if (!activeMonitorId) return undefined;
       const map: unknown = wallpaperErrors;
       if (!map || typeof map !== 'object') return undefined;
+      // OWN-property only: an inherited entry (Object.prototype pollution,
+      // a prototype-carried error for this monitor id) must not pose as
+      // this display's live load failure. `hasOwn` is guarded by the
+      // surrounding try (a hostile map/proxy degrades to no failure).
+      if (!Object.hasOwn(map as Record<string, unknown>, activeMonitorId)) return undefined;
       return (map as Record<string, typeof wallpaperErrors[string] | undefined>)[activeMonitorId];
     } catch { return undefined; }
   })();
@@ -655,7 +660,13 @@ export const TrayApp: React.FC = () => {
       // would re-enable Next before wallpaper://changed lands and invite
       // a double-advance. A rejection clears it in the catch instead.
       const attemptToken = ++switchAttemptSeqRef.current;
-      pendingSwitchTuplesRef.current.set(monitorId, { token: attemptToken, tuple: beforeTuple });
+      // Guarded set leg: a hostile/replaced pending map (throwing `set` or
+      // ref read) must not escape `showPhotos` before the failsafe and the
+      // `playbackNext` advance run — the catch/failsafe legs below treat a
+      // missing entry as this attempt's to clear.
+      try {
+        pendingSwitchTuplesRef.current.set(monitorId, { token: attemptToken, tuple: beforeTuple });
+      } catch { /* no watcher entry: failsafe/catch still clear the mark */ }
       // Failsafe: if the item never changes (identical next item, backend
       // no-op), the watcher can never fire — clear the mark after a bound
       // instead of stranding Next disabled forever (mirrors PlaybackBar).
@@ -672,20 +683,48 @@ export const TrayApp: React.FC = () => {
         switchFailsafeTimersRef.current.set(monitorId, window.setTimeout(() => {
           try {
             try { switchFailsafeTimersRef.current.delete(monitorId); } catch { /* map gone */ }
-            let token: number | undefined;
-            try { token = pendingSwitchTuplesRef.current.get(monitorId)?.token; } catch { token = undefined; }
-            if (token === attemptToken) {
+            // Per-leg guarded pending read: an entry READABLE with a
+            // different token is a newer attempt's (never clear it); a
+            // matching token, an absent entry (the guarded `set` above
+            // failed), or an unreadable get/token leg all mean THIS
+            // attempt's mark is the one to clear — each leg isolated so a
+            // throwing `delete` cannot skip the mark clear (or vice versa).
+            let clearOwed = true;
+            try {
+              const entry: unknown = pendingSwitchTuplesRef.current.get(monitorId);
+              if (entry !== undefined && entry !== null) {
+                let token: unknown;
+                let tokenReadOk = true;
+                try { token = (entry as { token?: unknown }).token; } catch { tokenReadOk = false; }
+                if (tokenReadOk && token !== attemptToken) clearOwed = false;
+              }
+            } catch { clearOwed = true; }
+            if (clearOwed) {
               try { pendingSwitchTuplesRef.current.delete(monitorId); } catch { /* map gone */ }
-              setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
+              try { setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; }); } catch { /* mark clear best-effort */ }
             }
           } catch { /* a failsafe callback never escapes the timer */ }
         }, 8000));
       } catch { /* no failsafe armed: the watcher/catch below still clear the mark */ }
       const clearSwitchMark = () => {
-        if (pendingSwitchTuplesRef.current.get(monitorId)?.token === attemptToken) {
-          pendingSwitchTuplesRef.current.delete(monitorId);
-          setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
-        }
+        // Per-leg guarded (get/token/delete each isolated): only a readable
+        // FOREIGN token blocks the clear; a matching token, an absent entry
+        // (guarded `set` failed / watcher already spent it), or an
+        // unreadable read leg clears this attempt's mark. A throwing
+        // `delete` never skips the switching-mark clear.
+        let clearOwed = true;
+        try {
+          const entry: unknown = pendingSwitchTuplesRef.current.get(monitorId);
+          if (entry !== undefined && entry !== null) {
+            let token: unknown;
+            let tokenReadOk = true;
+            try { token = (entry as { token?: unknown }).token; } catch { tokenReadOk = false; }
+            if (tokenReadOk && token !== attemptToken) clearOwed = false;
+          }
+        } catch { clearOwed = true; }
+        if (!clearOwed) return;
+        try { pendingSwitchTuplesRef.current.delete(monitorId); } catch { /* map gone */ }
+        try { setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; }); } catch { /* mark clear best-effort */ }
       };
       try {
         await playbackNext(monitorId);
@@ -750,24 +789,51 @@ export const TrayApp: React.FC = () => {
   // the store update behind wallpaper://changed — or when the monitor
   // goes away.
   useEffect(() => {
-    const pending = pendingSwitchTuplesRef.current;
-    if (pending.size === 0) return;
+    // Per-leg guarded pending-map ops: the ref read, `size`, `forEach`
+    // (and the per-entry `tuple` read inside it), and each `delete` are
+    // isolated — a hostile/replaced map leg degrades only that leg (an
+    // unreadable `size` still attempts the scan; a throwing entry is
+    // skipped, not aborting the remaining monitors; a throwing `delete`
+    // keeps that monitor's switching mark for the next pass).
+    let pending: Map<string, { token: number; tuple: string }>;
+    try {
+      const raw: unknown = pendingSwitchTuplesRef.current;
+      if (!raw || (typeof raw !== 'object' && typeof raw !== 'function')) return;
+      pending = raw as Map<string, { token: number; tuple: string }>;
+    } catch { return; }
+    let pendingSize: unknown;
+    try { pendingSize = pending.size; } catch { pendingSize = undefined; }
+    if (pendingSize === 0) return;
     const cleared: string[] = [];
-    pending.forEach((before, monitorId) => {
-      const monitor = ((): MonitorInfo | undefined => {
+    try {
+      pending.forEach((before, monitorId) => {
         try {
-          return Array.isArray(monitors)
-            ? monitors.find((m) => { try { return m?.monitorId === monitorId; } catch { return false; } })
-            : undefined;
-        } catch { return undefined; }
-      })();
-      if (!monitor || itemTuple(monitor, photoStatus) !== before.tuple) cleared.push(monitorId);
-    });
+          const monitor = ((): MonitorInfo | undefined => {
+            try {
+              return Array.isArray(monitors)
+                ? monitors.find((m) => { try { return m?.monitorId === monitorId; } catch { return false; } })
+                : undefined;
+            } catch { return undefined; }
+          })();
+          if (!monitor) { cleared.push(monitorId); return; }
+          let beforeTuple: unknown;
+          try { beforeTuple = (before as { tuple?: unknown } | null | undefined)?.tuple; } catch { return; }
+          if (itemTuple(monitor, photoStatus) !== beforeTuple) cleared.push(monitorId);
+        } catch { /* this entry only: keep its pending mark */ }
+      });
+    } catch { /* hostile forEach: keep the clears collected so far */ }
     if (cleared.length === 0) return;
-    cleared.forEach((monitorId) => pending.delete(monitorId));
+    const deleted: string[] = [];
+    for (const monitorId of cleared) {
+      try {
+        pending.delete(monitorId);
+        deleted.push(monitorId);
+      } catch { /* this monitor only: its mark clears on a later pass */ }
+    }
+    if (deleted.length === 0) return;
     setSwitchingMonitorIds((set) => {
       const next = new Set(set);
-      cleared.forEach((monitorId) => next.delete(monitorId));
+      deleted.forEach((monitorId) => next.delete(monitorId));
       return next;
     });
     // itemTuple is a pure function of monitors/photoStatus (recreated each

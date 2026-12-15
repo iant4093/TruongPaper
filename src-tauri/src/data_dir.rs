@@ -500,10 +500,19 @@ fn path_with_new_prefix(value: &str, old: &str, new: &str) -> String {
     let Some(rest_folded) = folded_value.strip_prefix(&folded_old) else {
         return value.to_string();
     };
-    // Separator boundary on the *folded* remainder (separators were unified).
-    if let Some(boundary) = rest_folded.chars().next() {
-        if boundary != '\\' {
-            return value.to_string();
+    // Separator boundary on the *folded* remainder (separators were unified):
+    // the matched prefix must end at a segment boundary, so a remainder
+    // starting mid-segment (`old-root2`) never matches. An old root that
+    // itself ends with a separator — above all an all-separator root (`\`,
+    // `C:\`) — already ends at a boundary: its remainder is the next
+    // segment's first characters, and demanding a separator there rejected
+    // every value under such a root.
+    let old_ends_with_separator = folded_old.ends_with('\\');
+    if !old_ends_with_separator {
+        if let Some(boundary) = rest_folded.chars().next() {
+            if boundary != '\\' {
+                return value.to_string();
+            }
         }
     }
     let consumed = folded_old.chars().count();
@@ -513,7 +522,20 @@ fn path_with_new_prefix(value: &str, old: &str, new: &str) -> String {
         folded_origins[consumed - 1] + 1
     };
     let rest: String = normalized.chars().skip(rest_start).collect();
-    format!("{new_normalized}{rest}")
+    // When the old root carried the boundary separator itself, the
+    // remainder has none: re-supply it between `new` and the first rest
+    // segment (`C:\old\` + `w.jpg` under new root `D:\new` must splice to
+    // `D:\new\w.jpg`, not a fused segment).
+    let needs_separator = old_ends_with_separator
+        && !rest.is_empty()
+        && !rest.starts_with('\\')
+        && !new_normalized.is_empty()
+        && !new_normalized.ends_with('\\');
+    if needs_separator {
+        format!("{new_normalized}\\{rest}")
+    } else {
+        format!("{new_normalized}{rest}")
+    }
 }
 
 /// Splits a settings key of the form `[<any prefix>:]<marker>:<dir>` into
@@ -3436,7 +3458,19 @@ fn mapped_link_target(target: &Path, old_root: &Path, new_root: &Path) -> Option
     // lexically.
     let canon_target = canonical_dir_string(target);
     if canon_target != target_text {
-        if let Some(mapped) = map_inside(Path::new(&canon_target), &canon_target) {
+        // Byte-preserving from the target's own canonical bytes, not from
+        // the lossy canonical string: `canon_target` is a lossy spelling,
+        // so building the byte source from it collapsed a non-UTF-8 tail
+        // segment to U+FFFD. `canonical_dir_bytes(target)` carries the
+        // original tail bytes (the OS canonicalization / longest-existing-
+        // ancestor resolution preserves them), so the rebuild can splice
+        // them after the new root exactly like the lexical branch does
+        // from `target` itself.
+        let canon_source = path_from_encoded_bytes(canonical_dir_bytes(target));
+        let source = canon_source
+            .as_deref()
+            .unwrap_or_else(|| Path::new(&canon_target));
+        if let Some(mapped) = map_inside(source, &canon_target) {
             return Some(mapped);
         }
     }
@@ -6445,6 +6479,41 @@ mod tests {
         assert!(
             mapped.to_string_lossy().contains("wall\u{fffd}paper"),
             "only the lossy display spelling replaces the byte: {mapped:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mapped_link_target_canonical_branch_preserves_non_utf8_tail_bytes() {
+        // Slice-97 leg: the target reaches the old root only through a
+        // symlinked ancestor (`alias -> root`, target `alias/old/<tail>`),
+        // so no lexical variant matches and only the canonicalized branch
+        // can map it. That branch must splice the ORIGINAL tail bytes —
+        // building its byte source from the lossy canonical string would
+        // collapse the invalid byte to U+FFFD.
+        use std::os::unix::ffi::OsStringExt as _;
+        let root = temp("mapped-link-canon-nonutf8");
+        let old = root.join("old");
+        let new = root.join("new");
+        std::fs::create_dir_all(&old).unwrap();
+        std::os::unix::fs::symlink(&root, root.join("alias")).unwrap();
+        let tail = b"wall\xffpaper".to_vec();
+        let mut target_os = root
+            .join("alias")
+            .join("old")
+            .as_os_str()
+            .as_encoded_bytes()
+            .to_vec();
+        target_os.push(b'/');
+        target_os.extend_from_slice(&tail);
+        let target = PathBuf::from(std::ffi::OsString::from_vec(target_os));
+        let mapped = mapped_link_target(&target, &old, &new)
+            .expect("canonical branch maps the aliased interior target");
+        let mapped_bytes = mapped.as_os_str().as_encoded_bytes();
+        assert!(
+            mapped_bytes.ends_with(&tail),
+            "non-UTF-8 tail preserved byte-exactly via the canonical branch: {mapped_bytes:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

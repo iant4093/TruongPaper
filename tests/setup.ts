@@ -263,6 +263,11 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       if (typeof prop === 'symbol' && symbolAccessorShadows.has(prop)
         && symbolAccessorShadows.get(prop)!.get === undefined) return undefined;
       if (typeof prop === 'symbol' && symbolData.has(prop)) return symbolData.get(prop);
+      // Round-56 #98: a writable:true cf symbol shadow whose side entry
+      // was dropped by deleteProperty reads undefined (the stale target
+      // backing must not resurface as the read); writable:false shadows
+      // keep their side entry (delete leg below), so they never land here.
+      if (typeof prop === 'symbol' && symbolShadows.has(prop) && !symbolData.has(prop)) return undefined;
       // Round-48 #98: reserved names read the INTERFACE member even
       // when a non-configurable shadow backing exists on the target
       // (a cf:false define of 'length'/'getItem' must not shadow the
@@ -360,9 +365,15 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
           : (symbolShadows.has(prop) ? symbolShadows.get(prop)?.writable !== false : undefined);
         if (receiver !== null && (typeof receiver === 'object' || typeof receiver === 'function')
           && (isAccessorShadow || dataShadowWritable === false)) {
-          Object.defineProperty(receiver as object, prop, {
-            value, writable: true, enumerable: true, configurable: true,
-          });
+          // Round-56 #98: guard the receiver-side define — a
+          // non-extensible/frozen receiver makes defineProperty THROW,
+          // which must surface as an honest trap failure (false), not
+          // escape the set trap as a define error.
+          try {
+            Object.defineProperty(receiver as object, prop, {
+              value, writable: true, enumerable: true, configurable: true,
+            });
+          } catch { return false; }
           // Accessor backing (setter installed): a truish report is
           // invariant-legal. Writable:false DATA backing: returning true
           // would trip the [[Set]] invariant (target value unchanged), so
@@ -410,8 +421,14 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       // Round-52 #98: a cf:false-shadowed symbol cannot be deleted
       // through the proxy (invariant) — drop the side-map entry and
       // report failure honestly, like the string shadow below.
+      // Round-56 #98: a writable:false symbol shadow instead KEEPS its
+      // side entry (the frozen-backing twin of the string leg): dropping
+      // it desynced the descriptor report (undefined) from the
+      // non-writable target backing ('one56'), and every later
+      // descriptor read threw the Proxy invariant. Writable shadows
+      // drop the entry (reads suppress to undefined in the get trap).
       if (typeof prop === 'symbol' && symbolShadows.has(prop)) {
-        symbolData.delete(prop);
+        if (symbolShadows.get(prop)?.writable !== false) symbolData.delete(prop);
         return false;
       }
       // Round-53 #98: a cf:false symbol-ACCESSOR shadow likewise cannot be
@@ -461,10 +478,32 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
         // of the string guard below): landing first desynced the side
         // entry from the non-writable backing, and every later read /
         // descriptor then threw the Proxy invariant.
-        if (descriptor && 'value' in descriptor
-          && symbolShadows.get(prop)?.writable === false
-          && descriptor.value !== symbolData.get(prop)) {
-          throw new TypeError('Cannot redefine property');
+        // Round-56 #95/#98: the shape-change twins — GENERIC and
+        // ACCESSOR redefines (and same-value data redefines carrying
+        // shape-change flags) over the wf-cf symbol shadow likewise
+        // REFUSE before the side map moves: the trap's generic/accessor
+        // arm stored `undefined` on the side map, desyncing it from the
+        // frozen backing so every later read/descriptor threw. A
+        // no-change generic {writable:false} redefine (same enumerable,
+        // no configurable:true, no accessors) succeeds as a true no-op
+        // with the side entry untouched.
+        if (descriptor && symbolShadows.get(prop)?.writable === false) {
+          const wfShadow = symbolShadows.get(prop)!;
+          if ('value' in descriptor) {
+            if (descriptor.value !== symbolData.get(prop)
+              || (descriptor.writable !== undefined && descriptor.writable !== false)
+              || (descriptor.enumerable !== undefined && descriptor.enumerable !== wfShadow.enumerable)
+              || descriptor.configurable === true) {
+              throw new TypeError('Cannot redefine property');
+            }
+          } else {
+            const genericNoChange = !('get' in descriptor) && !('set' in descriptor)
+              && (descriptor.writable === undefined || descriptor.writable === false)
+              && (descriptor.enumerable === undefined || descriptor.enumerable === wfShadow.enumerable)
+              && descriptor.configurable !== true;
+            if (!genericNoChange) throw new TypeError('Cannot redefine property');
+            return true; // no-change generic: side entry + backing untouched
+          }
         }
         if (descriptor && 'value' in descriptor) symbolData.set(prop, descriptor.value);
         // Round-48 #98: a symbol ACCESSOR/generic descriptor defines

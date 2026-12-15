@@ -630,7 +630,17 @@ pub async fn playlist_delete(
     // dropped, so the drain's own apply-lock acquisition on the drawn
     // entry cannot deadlock against this delete's held locks.
     if queued_successor_refresh {
-        crate::commands::backup::drain_pending_monitor_refresh(&app, &state, &[]).await;
+        // A failed successor drain surfaces (the entry stays queued
+        // for a later drain, but this delete must not report success
+        // while the drawn entry still shows the deleted playlist).
+        if let Err(err) =
+            crate::commands::backup::drain_pending_monitor_refresh(&app, &state, &[]).await
+        {
+            let msg =
+                format!("the successor source queued by the delete could not be shown: {err}");
+            first_error.get_or_insert_with(|| msg.clone());
+            tracing::warn!("playlist_delete: {msg}");
+        }
     }
     // Final claim-check (the backstop for applies landing during the
     // last pass's install window, after its candidate scan): under one
@@ -640,8 +650,13 @@ pub async fn playlist_delete(
     // REWRITTEN to the PhotoApi fallback under this same lock hold
     // (still-dangling at this point means an apply raced the passes;
     // leaving it persisted would wedge every later apply on the dead
-    // playlist) — a failed rewrite surfaces as a failure instead.
-    if first_error.is_none() {
+    // playlist) — a failed rewrite surfaces as a failure instead. The
+    // claim-check runs even when an earlier pass already recorded a
+    // failure: skipping it left a resurrected dangling source persisted
+    // (wedging every later apply on the dead playlist) behind the
+    // first error.
+    let mut claim_rewritten: Vec<String> = Vec::new();
+    {
         let conn = state.db.lock();
         let dangling = db::monitor_sources(&conn).and_then(|sources| {
             let ids: Vec<String> = sources
@@ -660,6 +675,7 @@ pub async fn playlist_delete(
                                 "playlist_delete: rewrote the dangling deleted-playlist \
                                  source on {monitor_id} to the photo fallback"
                             );
+                            claim_rewritten.push(monitor_id.clone());
                         }
                         Err(err) => {
                             let msg = format!(
@@ -678,6 +694,72 @@ pub async fn playlist_delete(
                 let msg = format!(
                     "could not verify no display source still names the deleted playlist: {err}"
                 );
+                first_error.get_or_insert_with(|| msg.clone());
+                tracing::warn!("playlist_delete: {msg}");
+            }
+        }
+    }
+    // The claim rewrite above is DB-only: a live display whose dangling
+    // source was rewritten still DRAWS the deleted playlist from its
+    // host runtime. Live-fallback each rewritten monitor now (under
+    // its apply lock, with the persisted-still-ours recheck inside the
+    // fallback's own persist, mirroring the passes' live branch) and
+    // replan its rotation on success. Disconnected and span-shadowed
+    // monitors stay DB-only: the former restores on reconnect, the
+    // latter draws the span source's entry, whose own visit/apply
+    // owns what is drawn.
+    for monitor_id in &claim_rewritten {
+        let _apply = lock_monitor_apply(monitor_id).await;
+        if crate::commands::updater::ensure_not_updater_shutdown().is_err() {
+            first_error.get_or_insert_with(|| {
+                "the updater shutdown began before a rewritten display could switch to photos"
+                    .to_string()
+            });
+            continue;
+        }
+        let is_live = crate::commands::monitor::live_monitors(&app)
+            .iter()
+            .any(|m| &m.id == monitor_id);
+        let span_shadowed = state.host.routed_entry_id(monitor_id) != *monitor_id;
+        if !is_live || span_shadowed {
+            continue;
+        }
+        let applied_res = crate::commands::monitor::apply_photo_fallback_checked(
+            &app,
+            &state,
+            &photo,
+            monitor_id,
+            |conn| {
+                let verified = db::monitor_sources(conn).and_then(|sources| {
+                    let cur = sources.get(monitor_id);
+                    let is_fallback = crate::scheduler::planned_source_is_current(
+                        cur,
+                        &WallpaperSource::PhotoApi,
+                    );
+                    let is_deleted = cur.is_some_and(|s| {
+                        source_is_deleted_playlist(s, &deleted_source)
+                    });
+                    db::get_playlist(conn, &playlist_id)
+                        .map(|p| (is_fallback, is_deleted, p.is_none()))
+                });
+                match verified {
+                    Err(err) => Err(format!(
+                        "could not verify the persisted source before the photo fallback for {monitor_id}: {err}"
+                    )),
+                    Ok((is_fallback, is_deleted, playlist_gone)) => {
+                        Ok(is_fallback || (is_deleted && playlist_gone))
+                    }
+                }
+            },
+        )
+        .await;
+        match applied_res {
+            Ok(true) => {
+                crate::scheduler::note_manual_rotation(Some(monitor_id), true);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                let msg = format!("a rewritten display could not switch to photos: {err}");
                 first_error.get_or_insert_with(|| msg.clone());
                 tracing::warn!("playlist_delete: {msg}");
             }

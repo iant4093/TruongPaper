@@ -369,7 +369,12 @@ fn subdir_files_complete(sub: &Path) -> bool {
 /// closes that. All-zero files are treated as the placeholders they are
 /// (see [`file_has_nonzero_byte`]).
 pub fn core_assets_bootstrapped(dir: &Path) -> bool {
-    if dir.join(CORE_ASSETS_COMPLETE_MARKER).is_file() {
+    // Regular-file check WITHOUT following links: a symlink planted
+    // at the marker path must not make an unbootstrapped dir read as
+    // bootstrapped through its target (`Path::is_file` follows).
+    if std::fs::symlink_metadata(dir.join(CORE_ASSETS_COMPLETE_MARKER))
+        .is_ok_and(|meta| meta.is_file())
+    {
         return true;
     }
     let assets = dir.join("assets");
@@ -595,5 +600,23 @@ mod tests {
             .is_symlink());
         assert_eq!(std::fs::read(&marker).unwrap(), b"complete");
         let _ = std::fs::remove_dir_all(&dir);
+        // A symlink planted at the marker path (pointing at a real
+        // file) must NOT read as bootstrapped: the marker check uses
+        // `symlink_metadata`, so the link does not count through its
+        // target — only a regular file written by
+        // `mark_core_assets_bootstrapped` does.
+        let dir4 =
+            std::env::temp_dir().join(format!("truongpaper-steam-test4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir4);
+        std::fs::create_dir_all(&dir4).unwrap();
+        let victim4 = dir4.join("victim.txt");
+        std::fs::write(&victim4, b"complete").unwrap();
+        let marker4 = dir4.join(CORE_ASSETS_COMPLETE_MARKER);
+        plant(&marker4);
+        assert!(
+            !core_assets_bootstrapped(&dir4),
+            "symlinked completion marker must not count as bootstrapped"
+        );
+        let _ = std::fs::remove_dir_all(&dir4);
     }
 }

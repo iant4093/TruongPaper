@@ -78,7 +78,10 @@ export function currentWallpaperForMonitor(
     capturedActiveWallpaperId = undefined;
   }
   let wallpaper: WallpaperItem | undefined;
-  if (activeWallpaperIdReadOk && typeof capturedActiveWallpaperId === 'string' && capturedActiveWallpaperId) {
+  // Whitespace-only ids read as ABSENT (rustTrim parity with the claim
+  // snapshot/clearance normalization): they name no wallpaper, so the
+  // wallpaper half stays empty and the photo half below is not suppressed.
+  if (activeWallpaperIdReadOk && typeof capturedActiveWallpaperId === 'string' && rustTrim(capturedActiveWallpaperId) !== '') {
     try {
       wallpaper = wallpapers.find((item) => { try { return item.wallpaperId === capturedActiveWallpaperId; } catch { return false; } });
     } catch { wallpaper = undefined; }
@@ -94,10 +97,10 @@ export function currentWallpaperForMonitor(
     try { capturedMonitorId = monitor?.monitorId; } catch { monitorIdReadOk = false; capturedMonitorId = undefined; }
     photo = monitor && sourceReadOk && monitorIdReadOk
       && typeof capturedMonitorId === 'string' && capturedMonitorId.length > 0
-      // Only a non-empty STRING active id suppresses the photo half: a
-      // non-string (number/object/…) or unreadable id names no wallpaper,
-      // so it must not discard a valid photo either.
-      && !(typeof capturedActiveWallpaperId === 'string' && capturedActiveWallpaperId)
+      // Only a non-blank STRING active id suppresses the photo half: a
+      // non-string (number/object/…), whitespace-only, or unreadable id
+      // names no wallpaper, so it must not discard a valid photo either.
+      && !(typeof capturedActiveWallpaperId === 'string' && rustTrim(capturedActiveWallpaperId) !== '')
       && sourceKind !== 'workshop' && sourceKind !== 'none'
       && byMonitor && typeof byMonitor === 'object'
       && Object.hasOwn(byMonitor, capturedMonitorId as string)
@@ -449,6 +452,26 @@ function safeWallpaperId(entry: unknown): unknown {
 const wallpaperEntryMatchesId = (entry: unknown, id: unknown): boolean => {
   try { return safeWallpaperId(entry) === id; } catch { return false; }
 };
+
+/** Per-field safe shallow copy: each own enumerable field is read under its
+ *  OWN guard, so a hostile entry (one throwing field getter, a proxy whose
+ *  spread would abort) still yields a copy carrying every READABLE field
+ *  instead of aborting the caller's landing/optimistic write. Unreadable
+ *  fields are dropped from the copy; a non-object entry copies to `{}`.
+ *  Each field is read ONCE, so per-read-varying getters cannot pair a
+ *  verdict read with a different value read. */
+function safeShallowCopy(entry: unknown): Record<string, unknown> {
+  const snap: Record<string, unknown> = {};
+  try {
+    if (!entry || (typeof entry !== 'object' && typeof entry !== 'function')) return snap;
+    let keys: string[] = [];
+    try { keys = Object.keys(entry as Record<string, unknown>); } catch { keys = []; }
+    for (const key of keys) {
+      try { snap[key] = (entry as Record<string, unknown>)[key]; } catch { /* drop the unreadable field */ }
+    }
+  } catch { /* the partial copy stands */ }
+  return snap;
+}
 
 /** Property name from a write key sliced at its `prop:<id>:` prefix:
  *  `propertyWriteKey` keys are separator-terminated, so the trailing `:`
@@ -1064,9 +1087,36 @@ export const useAppStore = create<AppState>((set, get) => {
    *  discard this display's own apply result. Bumped at every monitors landing. */
   const monitorsLandedSeqByMonitor = new Map<string, number>();
   const bumpMonitorsLanded = (monitorIds: Iterable<string>) => {
-    for (const id of monitorIds) {
-      monitorsLandedSeqByMonitor.set(id, (monitorsLandedSeqByMonitor.get(id) ?? 0) + 1);
-    }
+    // Guarded iteration/bump: a hostile iterable (throwing step) or a
+    // throwing map leg keeps the ids bumped so far instead of escaping the
+    // caller's landing (which would abort its publish `set`).
+    try {
+      for (const id of monitorIds) {
+        try {
+          if (typeof id !== 'string') continue;
+          monitorsLandedSeqByMonitor.set(id, (monitorsLandedSeqByMonitor.get(id) ?? 0) + 1);
+        } catch { /* this id only */ }
+      }
+    } catch { /* keep the bumps captured so far */ }
+  };
+  /** Guarded live monitor ids for `bumpMonitorsLanded` call sites: a
+   *  non-array live list reads as no ids, and each entry's `monitorId` is
+   *  read once under its own guard (a throwing getter skips that entry)
+   *  instead of `get().monitors.map((m) => m.monitorId)` aborting the
+   *  caller's landing before its publish. */
+  const currentMonitorIds = (): string[] => {
+    const ids: string[] = [];
+    try {
+      const list: unknown = get().monitors;
+      if (!Array.isArray(list)) return ids;
+      for (const entry of list) {
+        try {
+          const id: unknown = (entry as { monitorId?: unknown } | null | undefined)?.monitorId;
+          if (typeof id === 'string' && id) ids.push(id);
+        } catch { /* hostile entry: skip it */ }
+      }
+    } catch { /* keep the ids captured so far */ }
+    return ids;
   };
   let livePhotoLandedSeq = 0;
   let liveWallpapersLandedSeq = 0;
@@ -1175,10 +1225,25 @@ export const useAppStore = create<AppState>((set, get) => {
     epochAtSnapshot: FavoriteEpochSnapshot,
   ): WallpaperItem => {
     if (!local) return candidate;
-    const now = favoriteEpochsFor(candidate.wallpaperId);
-    return now.seq > epochAtSnapshot.seq || now.settled > epochAtSnapshot.settled
-      ? { ...candidate, isFavorite: local.isFavorite }
-      : candidate;
+    // Guarded candidate id read (single read): a candidate whose
+    // `wallpaperId` getter throws (or reads non-string) degrades to the
+    // candidate unchanged instead of escaping the caller's landing `set`.
+    let candidateId: unknown;
+    try { candidateId = safeWallpaperId(candidate); } catch { candidateId = undefined; }
+    if (typeof candidateId !== 'string' || !candidateId) return candidate;
+    const now = favoriteEpochsFor(candidateId);
+    if (!(now.seq > epochAtSnapshot.seq || now.settled > epochAtSnapshot.settled)) return candidate;
+    // Guarded local `isFavorite` read (single read) + per-field safe copy
+    // of the candidate: a throwing favorite getter, or a hostile candidate
+    // whose spread would abort, must not escape — the readable fields
+    // still land with the preserved favorite overlaid.
+    let localFavorite: unknown;
+    try { localFavorite = (local as { isFavorite?: unknown }).isFavorite; } catch { return candidate; }
+    const preserved = safeShallowCopy(candidate);
+    preserved.isFavorite = localFavorite;
+    // Re-assert the captured id over whatever the copy read for it.
+    preserved.wallpaperId = candidateId;
+    return preserved as unknown as WallpaperItem;
   };
   /** Per-playlist save counters + delete tombstones: a slow `playlist_save` ack must
    *  not upsert over a newer save (or resurrect a playlist deleted while it flew). */
@@ -1520,22 +1585,39 @@ export const useAppStore = create<AppState>((set, get) => {
       return { items, ids };
     } catch { return null; }
   };
-  const isValidPlaylistList = (value: unknown): value is Playlist[] => {
+  /** Validated playlist SNAPSHOT for the full-load publish: plain copies
+   *  captured in ONE pass at validation (captured `playlistId`/`name`
+   *  re-asserted over the copy, every other own field read under its own
+   *  guard), or `null` when malformed. The publish consumes THESE copies —
+   *  it never re-reads (or publishes) the raw resolution: a per-read-varying
+   *  `playlistId`/`name` getter could otherwise pair the validation verdict
+   *  with different values inside the `set`, and a hostile entry landing
+   *  verbatim would throw in views that render it unguarded. */
+  const snapshotValidPlaylists = (value: unknown): Playlist[] | null => {
     try {
-      if (!Array.isArray(value)) return false;
+      if (!Array.isArray(value)) return null;
+      const copies: Playlist[] = [];
       for (const entry of value) {
-        if (!isPlainObjectValue(entry)) return false;
-        const playlistId: unknown = entry.playlistId;
-        if (typeof playlistId !== 'string' || playlistId.length === 0) return false;
-        // `name` is a required string field of every landed playlist
-        // (views render it unguarded): a missing/non-string name is a
-        // malformed entry, so the whole list soft-fails like a bad id
-        // instead of landing a playlist the UI then stringifies blindly.
-        const name: unknown = entry.name;
-        if (typeof name !== 'string') return false;
+        if (!isPlainObjectValue(entry)) return null;
+        let playlistId: unknown;
+        let name: unknown;
+        try {
+          playlistId = entry.playlistId;
+          if (typeof playlistId !== 'string' || playlistId.length === 0) return null;
+          // `name` is a required string field of every landed playlist
+          // (views render it unguarded): a missing/non-string name is a
+          // malformed entry, so the whole list soft-fails like a bad id
+          // instead of landing a playlist the UI then stringifies blindly.
+          name = entry.name;
+          if (typeof name !== 'string') return null;
+        } catch { return null; }
+        const snap = safeShallowCopy(entry);
+        snap.playlistId = playlistId;
+        snap.name = name;
+        copies.push(snap as unknown as Playlist);
       }
-      return true;
-    } catch { return false; }
+      return copies;
+    } catch { return null; }
   };
   // `wallpaper_list_presets` returns the GROUPED map
   // (`Record<wallpaperId, WallpaperPreset[]>`): every value must be an
@@ -2364,28 +2446,50 @@ export const useAppStore = create<AppState>((set, get) => {
       p.mode === 'photos_only' ? kind !== 'workshop'
         : p.mode === 'workshop_only' ? kind === 'workshop'
           : true;
-    const playlists = state.playlists.flatMap((p) => {
-      // Guarded items read: non-array `items`, a null/non-object entry, or
-      // any throwing entry/`mode` read skips THIS playlist unchanged
-      // instead of escaping the scrub (and aborting every other
-      // playlist's scrub + the rest of the deletion landing).
-      try {
-        const rawItems: unknown = (p as { items?: unknown } | null | undefined)?.items;
-        if (!Array.isArray(rawItems)) return [p];
-        for (const entry of rawItems) {
-          if (!entry || typeof entry !== 'object') return [p];
-        }
-        const items = rawItems as Playlist['items'];
-        const contained = items.some((i) => i.kind === 'workshop' && i.wallpaperId === wallpaperId);
-        if (!contained) return [p];
-        const nextItems = items.filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId));
-        // Only a playlist that CONTAINED the deleted wallpaper and is now left
-        // with no mode-allowed item is dropped (backend scrub invariant);
-        // an unrelated playlist that was already empty/mode-invalid locally
-        // is not this deletion's to drop or tombstone.
-        return nextItems.some((i) => modeAllows(p, i.kind)) ? [{ ...p, items: nextItems }] : [];
-      } catch { return [p]; }
-    });
+    // Guarded list leg (no bare `.flatMap`): a non-array live list keeps
+    // its prior value verbatim, and a hostile ITERATION step discards the
+    // partial accumulator and keeps the prior list — publishing a prefix
+    // would silently drop every playlist after the throw. Per-entry reads
+    // stay individually guarded inside the loop.
+    let playlists: Playlist[];
+    {
+      const rawPlaylists: unknown = state.playlists;
+      if (!Array.isArray(rawPlaylists)) {
+        playlists = rawPlaylists as Playlist[];
+      } else {
+        const scrubbed: Playlist[] = [];
+        let iterationFailed = false;
+        try {
+          for (const p of rawPlaylists as Playlist[]) {
+            // Guarded items read: non-array `items`, a null/non-object entry, or
+            // any throwing entry/`mode` read skips THIS playlist unchanged
+            // instead of escaping the scrub (and aborting every other
+            // playlist's scrub + the rest of the deletion landing).
+            try {
+              const rawItems: unknown = (p as { items?: unknown } | null | undefined)?.items;
+              if (!Array.isArray(rawItems)) { scrubbed.push(p); continue; }
+              let badEntry = false;
+              for (const entry of rawItems) {
+                if (!entry || typeof entry !== 'object') { badEntry = true; break; }
+              }
+              if (badEntry) { scrubbed.push(p); continue; }
+              const items = rawItems as Playlist['items'];
+              const contained = items.some((i) => i.kind === 'workshop' && i.wallpaperId === wallpaperId);
+              if (!contained) { scrubbed.push(p); continue; }
+              const nextItems = items.filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId));
+              // Only a playlist that CONTAINED the deleted wallpaper and is now left
+              // with no mode-allowed item is dropped (backend scrub invariant);
+              // an unrelated playlist that was already empty/mode-invalid locally
+              // is not this deletion's to drop or tombstone.
+              if (nextItems.some((i) => modeAllows(p, i.kind))) {
+                scrubbed.push({ ...p, items: nextItems });
+              }
+            } catch { scrubbed.push(p); }
+          }
+        } catch { iterationFailed = true; }
+        playlists = iterationFailed ? (rawPlaylists as Playlist[]) : scrubbed;
+      }
+    }
     // Guarded dropped-compute: every `playlistId` read (original AND
     // surviving lists) is captured once under its own guard — a throwing
     // getter skips that entry instead of escaping the scrub and aborting
@@ -2435,6 +2539,54 @@ export const useAppStore = create<AppState>((set, get) => {
     const diagnosticsByWallpaper = Object.fromEntries(
       Object.entries(state.diagnosticsByWallpaper ?? {}).filter(([id]) => survivingIds.has(id)),
     );
+    // Guarded monitors leg (no bare `.map`): a non-array live list keeps
+    // its prior value verbatim, a hostile iteration step discards the
+    // partial accumulator and keeps the prior list, and per-monitor
+    // `activeSource`/`activeWallpaperId` reads are captured once under
+    // their own guards — a hostile monitor is kept unchanged instead of
+    // aborting the whole scrub (and every other display's fallback).
+    let monitors: MonitorInfo[];
+    {
+      const rawMonitors: unknown = state.monitors;
+      if (!Array.isArray(rawMonitors)) {
+        monitors = rawMonitors as MonitorInfo[];
+      } else {
+        const scrubbed: MonitorInfo[] = [];
+        let iterationFailed = false;
+        try {
+          for (const m of rawMonitors as MonitorInfo[]) {
+            try {
+              let source: unknown;
+              try { source = (m as { activeSource?: unknown } | null | undefined)?.activeSource; } catch { scrubbed.push(m); continue; }
+              let sourceKind: unknown;
+              try { sourceKind = (source as { kind?: unknown } | null | undefined)?.kind; } catch { scrubbed.push(m); continue; }
+              // Source id fields read LAZILY per kind (mirroring the original
+              // short-circuit): a playlist source whose unrelated
+              // `wallpaperId` getter throws still falls back via its
+              // playlist leg, and vice versa.
+              let referencesDeleted = false;
+              if (sourceKind === 'playlist') {
+                let sourcePlaylistId: unknown;
+                try { sourcePlaylistId = (source as { playlistId?: unknown }).playlistId; } catch { scrubbed.push(m); continue; }
+                referencesDeleted = typeof sourcePlaylistId === 'string' && dropped.has(sourcePlaylistId);
+              }
+              let activeWallpaperId: unknown;
+              try { activeWallpaperId = (m as { activeWallpaperId?: unknown } | null | undefined)?.activeWallpaperId; } catch { scrubbed.push(m); continue; }
+              referencesDeleted = referencesDeleted || activeWallpaperId === wallpaperId;
+              if (!referencesDeleted && sourceKind === 'workshop') {
+                let sourceWallpaperId: unknown;
+                try { sourceWallpaperId = (source as { wallpaperId?: unknown }).wallpaperId; } catch { scrubbed.push(m); continue; }
+                referencesDeleted = sourceWallpaperId === wallpaperId;
+              }
+              scrubbed.push(referencesDeleted
+                ? { ...(safeShallowCopy(m) as unknown as MonitorInfo), activeSource: { kind: 'photo_api' } as WallpaperSource, activeWallpaperId: null }
+                : m);
+            } catch { scrubbed.push(m); }
+          }
+        } catch { iterationFailed = true; }
+        monitors = iterationFailed ? (rawMonitors as MonitorInfo[]) : scrubbed;
+      }
+    }
     return {
       presetsByWallpaper,
       diagnosticsByWallpaper,
@@ -2449,13 +2601,7 @@ export const useAppStore = create<AppState>((set, get) => {
       // backend switch: direct workshop displays, displays whose playlist was
       // dropped by the scrub, and displays still sourced to a surviving playlist
       // while showing the deleted item (their next refresh re-advances them).
-      monitors: state.monitors.map((m) =>
-        (m.activeSource?.kind === 'playlist' && dropped.has(m.activeSource.playlistId))
-        || m.activeWallpaperId === wallpaperId
-        || (m.activeSource?.kind === 'workshop' && m.activeSource.wallpaperId === wallpaperId)
-          ? { ...m, activeSource: { kind: 'photo_api' } as WallpaperSource, activeWallpaperId: null }
-          : m
-      ),
+      monitors,
       pendingUntrustedApplication:
         state.pendingUntrustedApplication?.wallpaperId === wallpaperId
           ? null
@@ -3418,6 +3564,11 @@ export const useAppStore = create<AppState>((set, get) => {
       // `presetsLoadFailed` settles), never the whole load.
       const presetsSnapshotEntries = presets !== null ? snapshotValidPresets(presets) : null;
       const presetsValid = presetsSnapshotEntries !== null;
+      // Playlists snapshot validated ONCE (same rule): the publish below
+      // lands these plain copies, never the raw `playlist_list` resolution
+      // re-read inside the `set`.
+      const playlistsSnapshot = playlists !== null ? snapshotValidPlaylists(playlists) : null;
+      const playlistsValid = playlistsSnapshot !== null;
       const removedMonitorIds = ((): string[] => {
         if (monitorsStale || !monitorsValid) return [];
         try {
@@ -3461,8 +3612,7 @@ export const useAppStore = create<AppState>((set, get) => {
         const effectiveWallpapers = wallpapersStale || !wallpapersValid
           ? state.wallpapers
           : mergeListedWallpapers(state.wallpapers, wallpapersForMerge, pendingWrites);
-        const playlistsValid = playlists !== null && isValidPlaylistList(playlists);
-        const effectivePlaylists = playlistsStale || !playlistsValid ? state.playlists : playlists;
+        const effectivePlaylists = playlistsStale || !playlistsValid ? state.playlists : (playlistsSnapshot as Playlist[]);
         // Prune presets to the effective wallpaper set either way: snapshot presets
         // for wallpapers this landing drops are orphans, and a stale-presets landing
         // keeps the live map only for ids the effective list still contains.
@@ -3712,47 +3862,71 @@ export const useAppStore = create<AppState>((set, get) => {
             // during the flight (tombstoned by `deleteWallpaper`, or present at
             // fetch start and gone now) must not come back from this snapshot.
             // A still-shown failed item keeps its targeted recovery above all.
-            const resurrectsDeleted = (item: WallpaperItem) =>
-              wasDeletedDuringFlight(item.wallpaperId, deleteGenerationsAtCapture, deleteInFlightAtStart)
-              || (presentAtStart.has(item.wallpaperId)
-                && !state.wallpapers.some((w) => w.wallpaperId === item.wallpaperId));
-            const fresh = wallpaperId ? listed.find((w) => w.wallpaperId === wallpaperId) : undefined;
+            // Guarded id reads throughout (mirroring the sync stale branch):
+            // every id is captured ONCE per entry via `safeWallpaperId`, a
+            // hostile snapshot/live entry (throwing `wallpaperId` getter,
+            // null/primitive, non-string id) reads as no-match/excluded
+            // instead of aborting this landing `set`.
+            const liveWallpapers: WallpaperItem[] = Array.isArray(state.wallpapers) ? state.wallpapers : [];
+            const resurrectsDeleted = (item: WallpaperItem): boolean => {
+              const itemId: unknown = safeWallpaperId(item);
+              if (typeof itemId !== 'string' || !itemId) return true;
+              return wasDeletedDuringFlight(itemId, deleteGenerationsAtCapture, deleteInFlightAtStart)
+                || (presentAtStart.has(itemId)
+                  && !liveWallpapers.some((w) => wallpaperEntryMatchesId(w, itemId)));
+            };
+            const fresh = wallpaperId ? listed.find((w) => wallpaperEntryMatchesId(w, wallpaperId)) : undefined;
+            const freshId: unknown = fresh ? safeWallpaperId(fresh) : undefined;
             // `mergeListedWallpapers` preserves only pending property/adjustment
             // fields: a favorite toggle that landed/settled during this recovery
             // re-list is fresher than the snapshot's stale `isFavorite` (the
             // backend read predates that toggle's commit), so preserve the
             // locally-settled value over it — the same guard as the import landing.
             const mergedFresh = fresh
-              ? (mergeListedWallpapers(state.wallpapers, [fresh], pendingWrites)[0] ?? fresh)
+              ? (mergeListedWallpapers(liveWallpapers, [fresh], pendingWrites)[0] ?? fresh)
               : undefined;
-            const preservedFresh = mergedFresh
+            const mergedFreshId: unknown = mergedFresh ? safeWallpaperId(mergedFresh) : undefined;
+            const preservedFresh = mergedFresh && typeof mergedFreshId === 'string' && mergedFreshId
               ? preserveLocalFavoriteIfChangedSince(
-                state.wallpapers.find((w) => w.wallpaperId === mergedFresh.wallpaperId),
+                liveWallpapers.find((w) => wallpaperEntryMatchesId(w, mergedFreshId)),
                 mergedFresh,
                 {
-                  seq: favoriteSeqAtRecoveryStart.get(mergedFresh.wallpaperId) ?? 0,
-                  settled: favoriteSettledSeqAtRecoveryStart.get(mergedFresh.wallpaperId) ?? 0,
+                  seq: favoriteSeqAtRecoveryStart.get(mergedFreshId) ?? 0,
+                  settled: favoriteSettledSeqAtRecoveryStart.get(mergedFreshId) ?? 0,
                 },
               )
               : undefined;
-            wallpapers = fresh && !resurrectsDeleted(fresh) && preservedFresh
-              ? replaceWallpaper(state.wallpapers, [preservedFresh], fresh.wallpaperId)
-              : mergeNewWallpapers(state.wallpapers, listed.filter((item) => !resurrectsDeleted(item)));
+            const freshResurrects = !fresh || typeof freshId !== 'string' || !freshId || resurrectsDeleted(fresh);
+            const candidates = listed.filter((item) => !resurrectsDeleted(item));
+            wallpapers = fresh && !freshResurrects && preservedFresh && typeof freshId === 'string'
+              ? replaceWallpaper(liveWallpapers, [preservedFresh], freshId)
+              : mergeNewWallpapers(liveWallpapers, candidates);
             // Items this stale snapshot actually re-adds spend their tombstones.
             spendDeletedWallpaperTombstones(
-              fresh && !resurrectsDeleted(fresh)
-                ? [fresh.wallpaperId]
-                : listed.filter((item) => !resurrectsDeleted(item)).map((item) => item.wallpaperId),
+              fresh && !freshResurrects && typeof freshId === 'string'
+                ? [freshId]
+                : candidates.map((item) => safeWallpaperId(item)).filter((id): id is string => typeof id === 'string'),
               deleteInFlightAtStart,
             );
           } else {
             wallpapers = mergeListedWallpapers(state.wallpapers, listed, pendingWrites);
-            spendDeletedWallpaperTombstones(listed.map((item) => item.wallpaperId), deleteInFlightAtStart);
+            spendDeletedWallpaperTombstones(
+              listed.map((item) => safeWallpaperId(item)).filter((id): id is string => typeof id === 'string'),
+              deleteInFlightAtStart,
+            );
           }
           // The landed set owns the keyed-by-wallpaper maps: presets/diagnostics for
           // ids the landed list dropped (the failed item and any non-target drops
           // in this re-list) are stale and pruned with the landing.
-          const landedIds = new Set(wallpapers.map((w) => w.wallpaperId));
+          const landedIds = new Set<string>();
+          try {
+            if (Array.isArray(wallpapers)) {
+              for (const w of wallpapers) {
+                const wid: unknown = safeWallpaperId(w);
+                if (typeof wid === 'string') landedIds.add(wid);
+              }
+            }
+          } catch { /* keep the ids captured so far */ }
           return {
             wallpapers,
             presetsByWallpaper: Object.fromEntries(
@@ -3764,7 +3938,7 @@ export const useAppStore = create<AppState>((set, get) => {
                 || (diagnosticsArrivalSeqById.get(id) ?? 0) > startDiagnosticsSeq
                 || !diagnosticsAtRecoveryStart.has(id)),
             ),
-            selectedWallpaperId: wallpapers.some((w) => w.wallpaperId === state.selectedWallpaperId)
+            selectedWallpaperId: Array.isArray(wallpapers) && wallpapers.some((w) => wallpaperEntryMatchesId(w, state.selectedWallpaperId))
               ? state.selectedWallpaperId
               : null,
           };
@@ -4399,44 +4573,97 @@ export const useAppStore = create<AppState>((set, get) => {
               // re-added id as deleted.
               spendDeletedWallpaperTombstones([eventWallpaperId]);
             }
-            set((state) => ({
+            // Per-leg guarded landing: each slice (errors/monitors/
+            // wallpapers/photo) reads and builds under its OWN guard, so a
+            // hostile live value in one leg (a throwing `monitorId`/
+            // `currentPhotoByMonitor` getter, a non-array monitors list, a
+            // wallpaperErrors map whose entries cannot be read) keeps that
+            // leg's prior value instead of aborting the whole landing.
+            set((state) => {
+              const result: Partial<AppState> = {};
               // An error newer than this (queued) change survives the flush.
-              wallpaperErrors: (wallpaperErrorSeqByMonitor.get(monitorId) ?? 0) > changedSeq
-                ? state.wallpaperErrors
-                : Object.fromEntries(
-                    Object.entries(state.wallpaperErrors).filter(([id]) => id !== monitorId),
-                  ),
+              try {
+                const rawErrors: unknown = state.wallpaperErrors;
+                let newerError = false;
+                try { newerError = (wallpaperErrorSeqByMonitor.get(monitorId) ?? 0) > changedSeq; } catch { newerError = false; }
+                if (newerError) {
+                  result.wallpaperErrors = rawErrors as AppState['wallpaperErrors'];
+                } else {
+                  try {
+                    result.wallpaperErrors = Object.fromEntries(
+                      Object.entries((rawErrors ?? {}) as Record<string, unknown>).filter(([id]) => id !== monitorId),
+                    ) as AppState['wallpaperErrors'];
+                  } catch { result.wallpaperErrors = rawErrors as AppState['wallpaperErrors']; }
+                }
+              } catch { /* keep the prior errors leg */ }
               // A tombstone-blocked stale event must not revert the monitor
               // (or its photo half below) to the deleted wallpaper: the
               // delete scrub already fell this display back, and this
               // stale event carries the pre-delete source/item.
-              monitors: wallpaperBlocked ? state.monitors : state.monitors.map((m) =>
-                m.monitorId === monitorId
-                  ? { ...m, activeSource: source, activeWallpaperId: eventWallpaperId }
-                  : m
-              ),
+              try {
+                const rawMonitors: unknown = state.monitors;
+                if (wallpaperBlocked || !Array.isArray(rawMonitors)) {
+                  result.monitors = rawMonitors as MonitorInfo[];
+                } else {
+                  const nextMonitors: MonitorInfo[] = [];
+                  let iterationFailed = false;
+                  try {
+                    for (const m of rawMonitors as MonitorInfo[]) {
+                      try {
+                        const mid: unknown = (m as { monitorId?: unknown } | null | undefined)?.monitorId;
+                        nextMonitors.push(mid === monitorId
+                          ? { ...(safeShallowCopy(m) as unknown as MonitorInfo), activeSource: source, activeWallpaperId: eventWallpaperId }
+                          : m);
+                      } catch { nextMonitors.push(m); }
+                    }
+                  } catch { iterationFailed = true; }
+                  result.monitors = iterationFailed ? (rawMonitors as MonitorInfo[]) : nextMonitors;
+                }
+              } catch { /* keep the prior monitors leg */ }
               // Insert in backend (title) order; an item with pending edits keeps its local value.
               // Tombstone-blocked/deferred wallpapers (above) never upsert here.
               // A favorite that landed/settled after this payload arrived (but
               // before a deferred flush landed it) keeps its local value over
               // the payload's stale `isFavorite`.
-              wallpapers: wallpaper && eventWallpaperId && !wallpaperBlocked && !wallpaperDeferred
-                ? (localWallpaperPresentAtLanding && (hasPendingWrites(eventWallpaperId) || writeScheduledSinceArrival)
-                    ? state.wallpapers
-                    : upsertWallpaper(state.wallpapers, preserveLocalFavoriteIfChangedSince(
-                        localWallpaperAtLanding,
-                        wallpaper,
-                        favoriteEpochAtArrival,
-                      )))
-                : state.wallpapers,
-              photoStatus: wallpaperBlocked || photoLandedSinceArrival ? state.photoStatus : state.photoStatus && {
-                ...state.photoStatus,
-                currentPhotoByMonitor: {
-                  ...state.photoStatus.currentPhotoByMonitor,
-                  [monitorId]: photo,
-                },
-              },
-            }));
+              try {
+                result.wallpapers = wallpaper && eventWallpaperId && !wallpaperBlocked && !wallpaperDeferred
+                  ? (localWallpaperPresentAtLanding && (hasPendingWrites(eventWallpaperId) || writeScheduledSinceArrival)
+                      ? state.wallpapers
+                      : upsertWallpaper(state.wallpapers, preserveLocalFavoriteIfChangedSince(
+                          localWallpaperAtLanding,
+                          wallpaper,
+                          favoriteEpochAtArrival,
+                        )))
+                  : state.wallpapers;
+              } catch {
+                try { result.wallpapers = state.wallpapers; } catch { /* keep the prior wallpapers leg */ }
+              }
+              try {
+                const rawPhotoStatus: unknown = state.photoStatus;
+                if (wallpaperBlocked || photoLandedSinceArrival || !rawPhotoStatus) {
+                  result.photoStatus = rawPhotoStatus as PhotoStatus | null;
+                } else {
+                  let rawByMonitor: unknown;
+                  let byMonitorReadOk = true;
+                  try { rawByMonitor = (rawPhotoStatus as { currentPhotoByMonitor?: unknown }).currentPhotoByMonitor; } catch { byMonitorReadOk = false; }
+                  if (!byMonitorReadOk) {
+                    result.photoStatus = rawPhotoStatus as PhotoStatus;
+                  } else {
+                    const byMonitorCopy = safeShallowCopy(
+                      rawByMonitor && (typeof rawByMonitor === 'object' || typeof rawByMonitor === 'function') ? rawByMonitor : {},
+                    );
+                    result.photoStatus = {
+                      ...(safeShallowCopy(rawPhotoStatus) as unknown as PhotoStatus),
+                      currentPhotoByMonitor: {
+                        ...byMonitorCopy,
+                        [monitorId]: photo,
+                      } as PhotoStatus['currentPhotoByMonitor'],
+                    };
+                  }
+                }
+              } catch { /* keep the prior photo leg */ }
+              return result;
+            });
           });
         }),
 
@@ -4679,7 +4906,45 @@ export const useAppStore = create<AppState>((set, get) => {
         }),
 
         listen<SteamDownloadProgress>('steam-download://progress', (event) => {
-          const prog = event.payload;
+          // Guarded payload capture: a null/non-object payload, a missing/
+          // non-string `workshopId`, a missing/non-string `state`, or a
+          // missing/non-finite `progressPercent` drops the event BEFORE any
+          // read of it can escape the listener (the old `event.payload`
+          // destructure + field reads threw on all of those). Critical
+          // fields are read ONCE into a sanitized plain copy (extra fields
+          // per-field safe-copied); a throwing `title`/`error`/`previewUrl`
+          // getter degrades only that field.
+          let prog: SteamDownloadProgress;
+          try {
+            const payload: unknown = (event as { payload?: unknown } | null | undefined)?.payload;
+            if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+            const record = payload as Record<string, unknown>;
+            let workshopId: unknown;
+            try { workshopId = record.workshopId; } catch { return; }
+            if (typeof workshopId !== 'string' || !workshopId) return;
+            let stateValue: unknown;
+            try { stateValue = record.state; } catch { return; }
+            if (typeof stateValue !== 'string' || !stateValue) return;
+            let progressPercent: unknown;
+            try { progressPercent = record.progressPercent; } catch { return; }
+            if (typeof progressPercent !== 'number' || !Number.isFinite(progressPercent)) return;
+            let titleValue: unknown;
+            try { titleValue = record.title; } catch { titleValue = undefined; }
+            let errorValue: unknown;
+            try { errorValue = record.error; } catch { errorValue = undefined; }
+            let payloadPreviewUrl: unknown;
+            try { payloadPreviewUrl = record.previewUrl; } catch { payloadPreviewUrl = undefined; }
+            const copy = safeShallowCopy(payload);
+            copy.workshopId = workshopId;
+            copy.state = stateValue;
+            copy.progressPercent = progressPercent;
+            copy.title = typeof titleValue === 'string' ? titleValue : '';
+            if (typeof errorValue === 'string') copy.error = errorValue;
+            else delete copy.error;
+            if (typeof payloadPreviewUrl === 'string' || payloadPreviewUrl === null) copy.previewUrl = payloadPreviewUrl;
+            else delete copy.previewUrl;
+            prog = copy as unknown as SteamDownloadProgress;
+          } catch { return; }
           if (isCancelledDownload(prog)) {
             // The user stopped it: forget the card instead of showing a failure.
             // Drop the cached preview too (like the completed/error path
@@ -4687,19 +4952,48 @@ export const useAppStore = create<AppState>((set, get) => {
             // preview-less download reusing this workshop id.
             downloadPreviews.delete(prog.workshopId);
             set((state) => {
-              const { [prog.workshopId]: _gone, ...rest } = state.downloadsById;
-              return { downloadsById: rest };
+              try {
+                const rest = safeShallowCopy(state.downloadsById);
+                delete rest[prog.workshopId];
+                return { downloadsById: rest as Record<string, SteamDownloadProgress> };
+              } catch { return {}; }
             });
             return;
           }
-          const previous = get().downloadsById[prog.workshopId];
-          // Whole-percent steps are enough for the bar; skipping the rest avoids re-rendering on every chunk.
-          if (previous && previous.state === prog.state && Math.floor(previous.progressPercent) === Math.floor(prog.progressPercent)) return;
-          const previewUrl = prog.previewUrl ?? previous?.previewUrl ?? downloadPreviews.get(prog.workshopId) ?? null;
+          // Guarded previous-card reads: a hostile stored card (throwing
+          // `state`/`progressPercent`/`previewUrl` getter) reads as no
+          // previous card instead of escaping the listener.
+          let previousPreviewUrl: string | null | undefined;
+          {
+            let previous: SteamDownloadProgress | undefined;
+            try {
+              const byId: unknown = get().downloadsById;
+              previous = byId && typeof byId === 'object'
+                ? (byId as Record<string, SteamDownloadProgress>)[prog.workshopId]
+                : undefined;
+            } catch { previous = undefined; }
+            let previousState: unknown;
+            let previousPercent: unknown;
+            try { previousState = previous?.state; } catch { previousState = undefined; }
+            try { previousPercent = previous?.progressPercent; } catch { previousPercent = undefined; }
+            try {
+              const pv: unknown = previous?.previewUrl;
+              previousPreviewUrl = typeof pv === 'string' || pv === null ? pv : undefined;
+            } catch { previousPreviewUrl = undefined; }
+            // Whole-percent steps are enough for the bar; skipping the rest avoids re-rendering on every chunk.
+            if (previous && previousState === prog.state
+              && typeof previousPercent === 'number' && Number.isFinite(previousPercent)
+              && Math.floor(previousPercent) === Math.floor(prog.progressPercent)) return;
+          }
+          const previewUrl = prog.previewUrl ?? previousPreviewUrl ?? downloadPreviews.get(prog.workshopId) ?? null;
           if (prog.state !== 'downloading') downloadPreviews.delete(prog.workshopId);
-          set((state) => ({
-            downloadsById: { ...state.downloadsById, [prog.workshopId]: { ...prog, previewUrl } },
-          }));
+          set((state) => {
+            try {
+              const base = safeShallowCopy(state.downloadsById);
+              base[prog.workshopId] = { ...prog, previewUrl };
+              return { downloadsById: base as Record<string, SteamDownloadProgress> };
+            } catch { return {}; }
+          });
           if (prog.state === 'completed') {
             // Add new items and refresh this one (a re-download); other edits in flight stay.
             // Pending-aware merge (not a wholesale replace): a debounced edit for the
@@ -5702,7 +5996,7 @@ export const useAppStore = create<AppState>((set, get) => {
         // snapshot would otherwise resurrect the scrubbed monitors.
         refreshLiveSeq += 1;
         liveMonitorsLandedSeq += 1;
-        bumpMonitorsLanded(get().monitors.map((m) => m.monitorId));
+        bumpMonitorsLanded(currentMonitorIds());
         playlistsSeq += 1;
         presetsSeq += 1;
         set((state) => {
@@ -5775,7 +6069,7 @@ export const useAppStore = create<AppState>((set, get) => {
       // `wallpaper://changed` cover is guaranteed for the scrub itself).
       refreshLiveSeq += 1;
       liveMonitorsLandedSeq += 1;
-      bumpMonitorsLanded(get().monitors.map((m) => m.monitorId));
+      bumpMonitorsLanded(currentMonitorIds());
       playlistsSeq += 1;
       presetsSeq += 1;
       set((state) => scrubDeletedWallpaper(state, wallpaperId));
@@ -6480,23 +6774,62 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     setLocalWallpaperProperty: (wallpaperId, propKey, propValue) => {
-      set((state) => ({
+      set((state) => {
         // Guarded id read per entry: a hostile sibling (throwing
-        // `wallpaperId` getter) must not abort the optimistic write.
-        wallpapers: state.wallpapers.map((w) =>
-          wallpaperEntryMatchesId(w, wallpaperId)
-            ? { ...w, userProperties: { ...w.userProperties, [propKey]: propValue } }
-            : w
-        ),
-      }));
+        // `wallpaperId` getter) must not abort the optimistic write. The
+        // MATCHED entry is copied per-field (`safeShallowCopy`): a bare
+        // `{ ...w, userProperties: { ...w.userProperties, ... } }` spread
+        // aborts on any one throwing field getter, losing the optimistic
+        // value entirely — the safe copy keeps every readable field, drops
+        // only the unreadable one, and overlays the new property.
+        try {
+          const raw: unknown = state.wallpapers;
+          if (!Array.isArray(raw)) return { wallpapers: raw as WallpaperItem[] };
+          const next: WallpaperItem[] = [];
+          let iterationFailed = false;
+          try {
+            for (const w of raw as WallpaperItem[]) {
+              try {
+                if (!wallpaperEntryMatchesId(w, wallpaperId)) { next.push(w); continue; }
+                let currentProps: unknown;
+                try { currentProps = (w as { userProperties?: unknown }).userProperties; } catch { currentProps = undefined; }
+                const propsCopy = safeShallowCopy(
+                  currentProps && (typeof currentProps === 'object' || typeof currentProps === 'function') ? currentProps : {},
+                );
+                const copy = safeShallowCopy(w) as unknown as WallpaperItem;
+                copy.userProperties = { ...propsCopy, [propKey]: propValue } as unknown as WallpaperItem['userProperties'];
+                copy.wallpaperId = wallpaperId;
+                next.push(copy);
+              } catch { next.push(w); }
+            }
+          } catch { iterationFailed = true; }
+          return { wallpapers: iterationFailed ? (raw as WallpaperItem[]) : next };
+        } catch { return {}; }
+      });
     },
 
     setLocalWallpaperAdjustments: (wallpaperId, adjustments) => {
-      set((state) => ({
-        wallpapers: state.wallpapers.map((w) =>
-          wallpaperEntryMatchesId(w, wallpaperId) ? { ...w, adjustments } : w
-        ),
-      }));
+      set((state) => {
+        // Same guarded/per-field-safe-copy rule as the property writer.
+        try {
+          const raw: unknown = state.wallpapers;
+          if (!Array.isArray(raw)) return { wallpapers: raw as WallpaperItem[] };
+          const next: WallpaperItem[] = [];
+          let iterationFailed = false;
+          try {
+            for (const w of raw as WallpaperItem[]) {
+              try {
+                if (!wallpaperEntryMatchesId(w, wallpaperId)) { next.push(w); continue; }
+                const copy = safeShallowCopy(w) as unknown as WallpaperItem;
+                copy.adjustments = adjustments;
+                copy.wallpaperId = wallpaperId;
+                next.push(copy);
+              } catch { next.push(w); }
+            }
+          } catch { iterationFailed = true; }
+          return { wallpapers: iterationFailed ? (raw as WallpaperItem[]) : next };
+        } catch { return {}; }
+      });
     },
 
     savePreset: async (wallpaperId, presetName) => {
@@ -6558,26 +6891,93 @@ export const useAppStore = create<AppState>((set, get) => {
       const scheduleAfterDrain = wallpaperWrites.scheduleGeneration();
       const pendingAtDrain = capturePendingWrites(get().wallpapers);
       await invoke('wallpaper_apply_preset', { wallpaperId, presetId });
-      const preset = get().presetsByWallpaper[wallpaperId]?.find((p) => p.presetId === presetId);
+      // Guarded preset capture (single reads): a hostile presets map/list/
+      // entry (throwing `presetId`/`properties`/`adjustments` getter) reads
+      // as "no local preset" (the re-list branch below) or a degraded
+      // properties copy instead of escaping this landing.
+      const preset = ((): WallpaperPreset | undefined => {
+        try {
+          const byId: unknown = get().presetsByWallpaper;
+          if (!byId || typeof byId !== 'object') return undefined;
+          const list: unknown = (byId as Record<string, unknown>)[wallpaperId];
+          if (!Array.isArray(list)) return undefined;
+          return list.find((p) => {
+            try { return (p as { presetId?: unknown } | null | undefined)?.presetId === presetId; } catch { return false; }
+          }) as WallpaperPreset | undefined;
+        } catch { return undefined; }
+      })();
       // Landed-data epoch (both branches): a loadAll snapshot read before this preset
       // landing must not overwrite the applied values with its older ones.
       liveWallpapersLandedSeq += 1;
       if (preset) {
-        set((state) => ({
-          wallpapers: state.wallpapers.map((w) => {
-            if (w.wallpaperId !== wallpaperId) return w;
-            const propPrefix = `prop:${wallpaperId}:`;
-            const userProperties = { ...preset.properties };
-            for (const key of wallpaperWrites.keysScheduledSince(propPrefix, scheduleAfterDrain)) {
-              const propKey = propKeyFromSlicedWriteKey(key.slice(propPrefix.length));
-              if (Object.hasOwn(w.userProperties ?? {}, propKey)) userProperties[propKey] = (w.userProperties ?? {})[propKey];
-            }
-            const adjustments = wallpaperWrites.scheduledSince(adjustmentWriteKey(wallpaperId), scheduleAfterDrain)
-              ? w.adjustments
-              : preset.adjustments;
-            return { ...w, userProperties, adjustments };
-          }),
-        }));
+        // Capture the preset's properties/adjustments ONCE (guarded): the
+        // landing below never re-reads the preset entry per wallpaper.
+        let presetPropertiesCopy: Record<string, unknown> = {};
+        try {
+          const props: unknown = (preset as { properties?: unknown }).properties;
+          presetPropertiesCopy = safeShallowCopy(
+            props && (typeof props === 'object' || typeof props === 'function') ? props : {},
+          );
+        } catch { presetPropertiesCopy = {}; }
+        let presetAdjustments: unknown;
+        let presetAdjustmentsReadOk = true;
+        try { presetAdjustments = (preset as { adjustments?: unknown }).adjustments; } catch { presetAdjustmentsReadOk = false; }
+        set((state) => {
+          try {
+            const raw: unknown = state.wallpapers;
+            if (!Array.isArray(raw)) return { wallpapers: raw as WallpaperItem[] };
+            const next: WallpaperItem[] = [];
+            let iterationFailed = false;
+            try {
+              for (const w of raw as WallpaperItem[]) {
+                try {
+                  // Guarded id read per entry: a hostile sibling (throwing
+                  // `wallpaperId` getter) is kept unchanged instead of
+                  // aborting the preset landing for every other entry.
+                  if (!wallpaperEntryMatchesId(w, wallpaperId)) { next.push(w); continue; }
+                  const propPrefix = `prop:${wallpaperId}:`;
+                  const userProperties: Record<string, unknown> = { ...presetPropertiesCopy };
+                  // Local properties captured ONCE under their own guard.
+                  let localProps: Record<string, unknown> | null = null;
+                  try {
+                    const lp: unknown = (w as { userProperties?: unknown }).userProperties;
+                    localProps = lp && (typeof lp === 'object' || typeof lp === 'function')
+                      ? lp as Record<string, unknown>
+                      : null;
+                  } catch { localProps = null; }
+                  let scheduledKeys: string[] = [];
+                  try { scheduledKeys = wallpaperWrites.keysScheduledSince(propPrefix, scheduleAfterDrain); } catch { scheduledKeys = []; }
+                  for (const key of scheduledKeys) {
+                    try {
+                      const propKey = propKeyFromSlicedWriteKey(key.slice(propPrefix.length));
+                      if (localProps && Object.hasOwn(localProps, propKey)) {
+                        userProperties[propKey] = localProps[propKey];
+                      }
+                    } catch { /* this key only */ }
+                  }
+                  let scheduledAdjustments = false;
+                  try { scheduledAdjustments = wallpaperWrites.scheduledSince(adjustmentWriteKey(wallpaperId), scheduleAfterDrain); } catch { scheduledAdjustments = false; }
+                  let adjustments: unknown;
+                  if (scheduledAdjustments) {
+                    try { adjustments = (w as { adjustments?: unknown }).adjustments; } catch { adjustments = undefined; }
+                  } else if (presetAdjustmentsReadOk) {
+                    adjustments = presetAdjustments;
+                  } else {
+                    try { adjustments = (w as { adjustments?: unknown }).adjustments; } catch { adjustments = undefined; }
+                  }
+                  // Per-field safe copy of the matched entry (never a bare
+                  // spread, which one throwing getter would abort).
+                  const copy = safeShallowCopy(w) as unknown as WallpaperItem;
+                  copy.userProperties = userProperties as WallpaperItem['userProperties'];
+                  copy.adjustments = adjustments as WallpaperItem['adjustments'];
+                  copy.wallpaperId = wallpaperId;
+                  next.push(copy);
+                } catch { next.push(w); }
+              }
+            } catch { iterationFailed = true; }
+            return { wallpapers: iterationFailed ? (raw as WallpaperItem[]) : next };
+          } catch { return {}; }
+        });
       } else {
         // Not in the local list: take the applied values from the backend instead,
         // pending-aware against the after-drain capture so fields written since the
@@ -6619,7 +7019,7 @@ export const useAppStore = create<AppState>((set, get) => {
           // already landed this preset).
           const deletedDuringFlight = wasDeletedDuringFlight(wallpaperId, deleteGenerationsAtCapture, deleteInFlightAtStart);
           const goneNow = presentAtStart.has(wallpaperId)
-            && !state.wallpapers.some((w) => w.wallpaperId === wallpaperId);
+            && !(Array.isArray(state.wallpapers) && state.wallpapers.some((w) => wallpaperEntryMatchesId(w, wallpaperId)));
           if (deletedDuringFlight || goneNow) {
             return state;
           }
@@ -6634,11 +7034,11 @@ export const useAppStore = create<AppState>((set, get) => {
           // fields settled during the flight) and with a favorite toggled
           // since the re-list started preserved from local state.
           if (liveWallpapersLandedSeq !== startWallpapersLandedSeq) {
-            const fresh = listed.find((w) => w.wallpaperId === wallpaperId);
+            const fresh = listed.find((w) => wallpaperEntryMatchesId(w, wallpaperId));
             if (!fresh) return state;
             const mergedFresh = mergeListedWallpapers(state.wallpapers, [fresh], pendingAtDrain)[0] ?? fresh;
             const preservedFresh = preserveLocalFavoriteIfChangedSince(
-              state.wallpapers.find((w) => w.wallpaperId === wallpaperId),
+              Array.isArray(state.wallpapers) ? state.wallpapers.find((w) => wallpaperEntryMatchesId(w, wallpaperId)) : undefined,
               mergedFresh,
               {
                 seq: favoriteSeqAtListStart.get(wallpaperId) ?? 0,
@@ -6650,7 +7050,7 @@ export const useAppStore = create<AppState>((set, get) => {
               wallpapers: replaceWallpaper(state.wallpapers, [preservedFresh], wallpaperId),
             };
           }
-          if (listed.some((w) => w.wallpaperId === wallpaperId)) {
+          if (listed.some((w) => wallpaperEntryMatchesId(w, wallpaperId))) {
             spendDeletedWallpaperTombstones([wallpaperId], deleteInFlightAtStart);
           }
           return {

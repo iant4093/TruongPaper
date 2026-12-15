@@ -262,7 +262,7 @@ export function parseImportLink(raw: string): ImportTarget | null {
     || nonEmptyGuardSegments.some((seg, i) => seg === 'workshop' && nonEmptyGuardSegments[i + 1] === 'filedetails')
     || normalizedGuardSegments.slice(0, -1).includes('communityfilepage')
     || (asciiLowerPath.includes('steam:') && normalizedGuardSegments.includes('communityfilepage'))
-    || (lastSeg === 'communityfilepage' && guardPath.includes('/') && !asciiLowerPath.includes('/album/'));
+    || (lastSeg === 'communityfilepage' && guardPath.includes('/') && !normalizedGuardSegments.slice(0, -1).includes('album'));
   if (hasWorkshopPathMarker && (lastSeg === 'filedetails' || lastSeg === 'communityfilepage')) return null;
 
   const albumSlug = parseAlbumSlug(raw);

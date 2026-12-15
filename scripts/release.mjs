@@ -1735,9 +1735,13 @@ function cargoPackageVersion() {
         }
         if (keys.length === 1 && keys[0] === 'version') {
           // Inline-table form, scanned quote/depth-aware from the
-          // value start (it may span lines and nest tables).
-          const rest = valueText.trimStart();
-          if (!rest.startsWith('{')) continue;
+          // value start IN THE BODY (it may span lines and nest
+          // tables — scanning only the first line's remainder missed
+          // a table whose closing brace lands on a later line).
+          let valuePos = start + eq + 1;
+          while (body[valuePos] === ' ' || body[valuePos] === '\t') valuePos += 1;
+          if (body[valuePos] !== '{') continue;
+          const rest = body.slice(valuePos);
           let braceDepth = 0;
           let quote = '';
           let end = -1;

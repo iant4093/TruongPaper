@@ -7,8 +7,8 @@ use crate::db;
 use crate::host::{ActiveRuntime, RenderEvent, SceneDescriptor, WebviewKind};
 use crate::models::{
     validate_property_update, IpcFitMode, IpcTransitionType, MonitorInfo, PlaybackPauseChanged,
-    Playlist, PlaylistItem, UniversalAdjustments, WallpaperChangedPayload, WallpaperItem,
-    WallpaperSource, EVENT_PLAYBACK_PAUSE_CHANGED, EVENT_WALLPAPER_CHANGED,
+    Playlist, PlaylistItem, PlaylistMode, UniversalAdjustments, WallpaperChangedPayload,
+    WallpaperItem, WallpaperSource, EVENT_PLAYBACK_PAUSE_CHANGED, EVENT_WALLPAPER_CHANGED,
 };
 use crate::state::AppState;
 use crate::wallpaper_webview::{self, WebviewSpec};
@@ -848,6 +848,23 @@ pub(crate) fn source_still_exists(
 pub(crate) const PERSIST_SOURCE_CHANGED: &str =
     "persisted monitor source changed since it was read";
 
+/// Playlist items/mode snapshot a playlist apply scanned against: the
+/// persist points reachable from a Workshop item re-verify it under
+/// their own DB-lock hold, so an edit landing during the Workshop
+/// awaits (playability scan, runtime startup) cannot be persisted /
+/// shown from the stale snapshot the scan recheck already passed.
+#[derive(Debug, Clone, PartialEq)]
+struct PlaylistApplySnapshot {
+    items: Vec<PlaylistItem>,
+    mode: PlaylistMode,
+}
+
+/// The edited-while-applying abort shared by the scan recheck and the
+/// persist-point rechecks.
+fn playlist_edited_while_applying(playlist_id: &str) -> String {
+    format!("Playlist '{playlist_id}' was edited while it was being applied; please try again")
+}
+
 /// Persists `source` for `monitor_id`, rechecking its backing row exists
 /// under the same DB-lock hold (the single choke point for the
 /// playlist/workshop persist paths: a row deleted while this apply was
@@ -877,6 +894,23 @@ pub(crate) fn persist_monitor_source_checked_expected(
     source: &WallpaperSource,
     expected: Option<&WallpaperSource>,
 ) -> Result<(), String> {
+    persist_monitor_source_checked_expected_snapshot(state, monitor_id, source, expected, None)
+}
+
+/// [`persist_monitor_source_checked_expected`] with a playlist
+/// edit-snapshot guard: when `snapshot` is present (a Playlist-source
+/// apply), the persist aborts unless the live playlist row still has
+/// exactly the snapshotted items/mode — checked inside this persist's
+/// own DB-lock hold, so an edit landing during the Workshop awaits
+/// before this persist point is caught here, not only at the earlier
+/// post-scan recheck.
+fn persist_monitor_source_checked_expected_snapshot(
+    state: &AppState,
+    monitor_id: &str,
+    source: &WallpaperSource,
+    expected: Option<&WallpaperSource>,
+    snapshot: Option<&PlaylistApplySnapshot>,
+) -> Result<(), String> {
     let conn = state.db.lock();
     if let Some(expected) = expected {
         let current = db::monitor_sources(&conn)?
@@ -891,8 +925,16 @@ pub(crate) fn persist_monitor_source_checked_expected(
     }
     match source {
         WallpaperSource::Playlist { playlist_id } => {
-            if db::get_playlist(&conn, playlist_id)?.is_none() {
+            let current = db::get_playlist(&conn, playlist_id)?;
+            if current.is_none() {
                 return Err(format!("Playlist '{playlist_id}' not found"));
+            }
+            if let Some(snapshot) = snapshot {
+                if current.as_ref().is_some_and(|current| {
+                    current.items != snapshot.items || current.mode != snapshot.mode
+                }) {
+                    return Err(playlist_edited_while_applying(playlist_id));
+                }
             }
         }
         WallpaperSource::Workshop { wallpaper_id } => {
@@ -1056,6 +1098,26 @@ fn persist_playlist_source_preserving_photo_expected(
     playlist_id: &str,
     expected: Option<&WallpaperSource>,
 ) -> Result<(), String> {
+    persist_playlist_source_preserving_photo_snapshot(
+        state,
+        monitor_id,
+        playlist_id,
+        expected,
+        None,
+    )
+}
+
+/// [`persist_playlist_source_preserving_photo_expected`] with the same
+/// playlist edit-snapshot guard as
+/// [`persist_monitor_source_checked_expected_snapshot`], checked
+/// inside this persist's own transaction.
+fn persist_playlist_source_preserving_photo_snapshot(
+    state: &AppState,
+    monitor_id: &str,
+    playlist_id: &str,
+    expected: Option<&WallpaperSource>,
+    snapshot: Option<&PlaylistApplySnapshot>,
+) -> Result<(), String> {
     use rusqlite::OptionalExtension as _;
     let source = WallpaperSource::Playlist {
         playlist_id: playlist_id.to_string(),
@@ -1073,8 +1135,17 @@ fn persist_playlist_source_preserving_photo_expected(
             ));
         }
     }
-    if db::get_playlist(&tx, playlist_id)?.is_none() {
+    let current_playlist = db::get_playlist(&tx, playlist_id)?;
+    if current_playlist.is_none() {
         return Err(format!("Playlist '{playlist_id}' not found"));
+    }
+    if let Some(snapshot) = snapshot {
+        if current_playlist
+            .as_ref()
+            .is_some_and(|current| current.items != snapshot.items || current.mode != snapshot.mode)
+        {
+            return Err(playlist_edited_while_applying(playlist_id));
+        }
     }
     let previous_photo_id: Option<String> = tx
         .query_row(
@@ -4437,6 +4508,7 @@ async fn start_wallpaper_runtime(
     core_assets_dir: PathBuf,
     vfs: WeVirtualFileSystem,
     expected_source: Option<WallpaperSource>,
+    playlist_snapshot: Option<PlaylistApplySnapshot>,
 ) -> Result<IpcTransitionType, String> {
     let project_file = item
         .project_json
@@ -4475,11 +4547,12 @@ async fn start_wallpaper_runtime(
         // Compare-at-persist: a candidate read before this (possibly
         // long) startup began must not overwrite a newer persisted
         // choice that landed during it.
-        persist_monitor_source_checked_expected(
+        persist_monitor_source_checked_expected_snapshot(
             state,
             monitor_id,
             source,
             expected_source.as_ref(),
+            playlist_snapshot.as_ref(),
         )?;
         Ok(())
     };
@@ -4953,6 +5026,32 @@ pub(crate) async fn show_library_wallpaper_expected(
     source: WallpaperSource,
     expected_source: Option<WallpaperSource>,
 ) -> Result<(), String> {
+    show_library_wallpaper_expected_snapshot(
+        app,
+        state,
+        monitor_id,
+        wallpaper_id,
+        source,
+        expected_source,
+        None,
+    )
+    .await
+}
+
+/// [`show_library_wallpaper_expected`] with a playlist edit snapshot:
+/// the activation persist inside `start_wallpaper_runtime` re-verifies
+/// the snapshot, so a playlist edit landing during this show's
+/// Workshop awaits (trust hashing, runtime startup) aborts the apply
+/// instead of persisting/showing the stale choice.
+pub(crate) async fn show_library_wallpaper_expected_snapshot(
+    app: &AppHandle,
+    state: &AppState,
+    monitor_id: &str,
+    wallpaper_id: &str,
+    source: WallpaperSource,
+    expected_source: Option<WallpaperSource>,
+    playlist_snapshot: Option<PlaylistApplySnapshot>,
+) -> Result<(), String> {
     // Counted as an in-flight non-photo apply from entry: a WebView window built by
     // this span is not in the hosts' `WINDOWS` registry until `activate` runs inside
     // its show callback, so the updater drain must count the whole build span (the
@@ -4974,17 +5073,40 @@ pub(crate) async fn show_library_wallpaper_expected(
     }
     let kind = crate::host::runtime_kind_for(&row.wallpaper_type);
     let (default_fit, _) = settings_modes(state);
-    let core_fallback = state.core_assets_root().join("assets");
+    let core_root = state.core_assets_root();
+    let core_fallback = core_root.join("assets");
     let install_dir = PathBuf::from(&row.install_dir);
     let mount_dir = install_dir.clone();
-    let (item, vfs, core_dir) = tokio::task::spawn_blocking(move || {
+    let (item, vfs, core_dir, core_assets_ready) = tokio::task::spawn_blocking(move || {
         let item = row.to_item(default_fit);
-        let core_dir = truongpaper_steam::find_local_we_core_assets_dir().unwrap_or(core_fallback);
+        // The app-data core-assets fallback is trusted only when the
+        // bootstrap actually completed (`core_assets_bootstrapped`):
+        // mounting an interrupted bootstrap's partial tree as if it
+        // were the core assets silently shapes the scene, and nobody
+        // retried the bootstrap. A local WE install is complete by
+        // construction (`find_local_we_core_assets_dir` applies the
+        // same completeness gate). When neither is ready the fallback
+        // path is still handed to the VFS (its lookups miss cleanly,
+        // and wallpapers that need no core assets still show), but
+        // the bootstrap is triggered best-effort below so the next
+        // apply finds a complete tree.
+        let local_core_dir = truongpaper_steam::find_local_we_core_assets_dir();
+        let fallback_ready =
+            local_core_dir.is_none() && truongpaper_steam::core_assets_bootstrapped(&core_root);
+        let core_assets_ready = local_core_dir.is_some() || fallback_ready;
+        let core_dir = local_core_dir.unwrap_or(core_fallback);
         let vfs = WeVirtualFileSystem::mount(mount_dir, core_dir.clone());
-        (item, vfs, core_dir)
+        (item, vfs, core_dir, core_assets_ready)
     })
     .await
     .map_err(|e| e.to_string())?;
+    if !core_assets_ready {
+        tracing::warn!(
+            "core assets are not bootstrapped yet; triggering the bootstrap \
+             in the background (the wallpaper may miss core-asset files until it finishes)"
+        );
+        crate::commands::steam::trigger_core_assets_bootstrap_best_effort(state);
+    }
     let item = item.ok_or_else(|| {
         format!("Wallpaper '{wallpaper_id}' has no readable project.json; re-sync the library")
     })?;
@@ -5034,6 +5156,7 @@ pub(crate) async fn show_library_wallpaper_expected(
         core_dir,
         vfs,
         expected_source,
+        playlist_snapshot,
     )
     .await?;
     crate::accent::wallpaper_applied(app, monitor_id, &item);
@@ -5783,6 +5906,16 @@ pub(crate) async fn show_photo(
                                 path: Some(path.clone()),
                             }
                     });
+                    // Set when the routed-install loop below gives up
+                    // WITHOUT installing (lock timeout, exhausted
+                    // routing retries): the fallback was not restored,
+                    // so the changed/restored emit and the
+                    // `fallback_restored` success below must not fire —
+                    // the previous-source DB rollback further down runs
+                    // and the rotate error surfaces instead. On-screen
+                    // breaks and the successful install leave this
+                    // false.
+                    let mut fallback_install_skipped = false;
                     if !on_screen_now && !undecodable {
                         // Routed install under the span source's apply
                         // lock (mirroring the resume branch above): in
@@ -5819,6 +5952,7 @@ pub(crate) async fn show_photo(
                                         "photo routing for {monitor_id} kept changing; \
                                          fallback restore skipped"
                                     );
+                                    fallback_install_skipped = true;
                                     break;
                                 }
                                 match tokio::time::timeout(
@@ -5839,6 +5973,7 @@ pub(crate) async fn show_photo(
                                             "display {routed_locked} stayed busy; \
                                              fallback photo restore for {monitor_id} skipped"
                                         );
+                                        fallback_install_skipped = true;
                                         break;
                                     }
                                 }
@@ -5877,6 +6012,7 @@ pub(crate) async fn show_photo(
                                         "photo routing for {monitor_id} kept changing; \
                                          fallback restore skipped"
                                     );
+                                    fallback_install_skipped = true;
                                     break;
                                 }
                                 continue;
@@ -5986,6 +6122,17 @@ pub(crate) async fn show_photo(
                                 }
                             }
                         }
+                    } else if fallback_install_skipped {
+                        // The routed install never landed (timeout /
+                        // exhausted routing retries): do NOT emit
+                        // changed/restored for a photo that is not on
+                        // screen. `fallback_restored` stays false, so
+                        // the previous-source DB rollback below runs
+                        // and the rotate error surfaces to the caller.
+                        tracing::warn!(
+                            "fallback photo restore for {monitor_id} was skipped; \
+                             not emitting a restored change"
+                        );
                     } else {
                         // Like every other apply path: tell listeners what is on screen now.
                         let _ = app.emit(
@@ -6141,6 +6288,35 @@ pub(crate) async fn show_playlist_item_expected(
     draw_new_photo: bool,
     expected_source: Option<WallpaperSource>,
 ) -> Result<(), String> {
+    show_playlist_item_expected_snapshot(
+        app,
+        state,
+        photo,
+        monitor_id,
+        playlist_id,
+        item,
+        draw_new_photo,
+        expected_source,
+        None,
+    )
+    .await
+}
+
+/// [`show_playlist_item_expected`] with a playlist edit snapshot: both
+/// persist points reachable from here (the workshop `activate`
+/// persist and the PhotoApiDraw preserving persist) re-verify the
+/// snapshot inside their own DB-lock holds.
+pub(crate) async fn show_playlist_item_expected_snapshot(
+    app: &AppHandle,
+    state: &AppState,
+    photo: &PhotoServiceState,
+    monitor_id: &str,
+    playlist_id: &str,
+    item: &PlaylistItem,
+    draw_new_photo: bool,
+    expected_source: Option<WallpaperSource>,
+    playlist_snapshot: Option<PlaylistApplySnapshot>,
+) -> Result<(), String> {
     // Registered at show start (all item kinds): a playlist delete's
     // second pass must see this in-flight apply even before anything is
     // persisted/installed (see `PENDING_PLAYLIST_APPLIES`).
@@ -6150,13 +6326,14 @@ pub(crate) async fn show_playlist_item_expected(
     };
     match item {
         PlaylistItem::Workshop { wallpaper_id } => {
-            show_library_wallpaper_expected(
+            show_library_wallpaper_expected_snapshot(
                 app,
                 state,
                 monitor_id,
                 wallpaper_id,
                 source,
                 expected_source,
+                playlist_snapshot,
             )
             .await
         }
@@ -6172,11 +6349,12 @@ pub(crate) async fn show_playlist_item_expected(
             // re-show the persisted photo and drew fresh instead. The
             // scheduler's PhotoApiDraw path delegates here
             // (`show_playlist_item`), so this one arm covers it too.
-            persist_playlist_source_preserving_photo_expected(
+            persist_playlist_source_preserving_photo_snapshot(
                 state,
                 monitor_id,
                 playlist_id,
                 expected_source.as_ref(),
+                playlist_snapshot.as_ref(),
             )?;
             show_photo(app, state, photo, monitor_id, draw_new_photo).await
         }
@@ -6339,15 +6517,22 @@ pub(crate) async fn apply_source_expected(
                     Some(current)
                         if current.items != scanned_items || current.mode != scanned_mode =>
                     {
-                        return Err(format!(
-                            "Playlist '{playlist_id}' was edited while it was being \
-                             applied; please try again"
-                        ));
+                        return Err(playlist_edited_while_applying(playlist_id));
                     }
                     Some(_) => {}
                 }
             }
-            show_playlist_item_expected(
+            // Persist-point snapshot: the scan recheck above closes the
+            // scan window, but the Workshop show below awaits again
+            // (trust hashing, runtime startup) before its persist —
+            // the snapshot is re-verified there under the persist's
+            // own DB lock so an edit in that second window aborts
+            // instead of persisting/showing the stale choice.
+            let playlist_snapshot = PlaylistApplySnapshot {
+                items: scanned_items,
+                mode: scanned_mode,
+            };
+            show_playlist_item_expected_snapshot(
                 app,
                 state,
                 photo,
@@ -6356,6 +6541,7 @@ pub(crate) async fn apply_source_expected(
                 &playlist.items[index],
                 false,
                 expected_source,
+                Some(playlist_snapshot),
             )
             .await
         }

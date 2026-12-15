@@ -14,7 +14,7 @@ use kira::tween::Tween;
 use kira::Frame;
 use rand::seq::SliceRandom;
 use rand::Rng;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use truongpaper_we_formats::scene_schema::{
     resolve_bound_bool, resolve_bound_value, resolve_json_binding, SceneObject, UserPropertyMap,
@@ -493,13 +493,14 @@ fn wav_any_fmt_zero_rate(bytes: &[u8]) -> bool {
                         // ones, i.e. the mask's top bit is set. Every
                         // other mismatch is shift-safe: `popcount >=
                         // n_channels` only clears top bits one by one
-                        // (shifts <= 31) — except the all-ones mask,
-                        // whose complement has 32 leading ones and
-                        // underflows that branch's `31 - leading_ones`
-                        // (see the guard below) — mask 0 with a small
-                        // channel count shifts by 0, and a too-few mask
-                        // without the top bit shifts by (highest set
-                        // bit + 1).
+                        // (shifts <= 31) — the all-ones mask included:
+                        // its complement is 0, so `31 - leading_ones`
+                        // is 31 and the stripping loop ends at the low
+                        // `n_channels` bits (symphonia's own test pins
+                        // `fix_channel_mask(0xFFFF_FFFF, 8) == 0xFF`) —
+                        // mask 0 with a small channel count shifts by
+                        // 0, and a too-few mask without the top bit
+                        // shifts by (highest set bit + 1).
                         let channels = bytes.get(pos + 8 + 2..pos + 8 + 4).map(le16);
                         let mask = bytes.get(pos + 8 + 20..pos + 8 + 24).map(le32);
                         if let (Some(ch), Some(mask)) = (channels, mask) {
@@ -507,18 +508,11 @@ fn wav_any_fmt_zero_rate(bytes: &[u8]) -> bool {
                             if channel_diff > 0 && (channel_diff >= 32 || mask & 0x8000_0000 != 0) {
                                 return true;
                             }
-                            // All-ones mask with fewer channels: the
-                            // too-many branch computes
-                            // `31 - (!mask).leading_ones()` = 31 - 32,
-                            // which underflows (panic in debug builds,
-                            // wraps to a nonsense shift in release) on
-                            // its first stripping iteration. Refuse it
-                            // pre-probe too. (channel_diff == 0 — 32
-                            // channels, all ones — never enters the loop:
-                            // shift-safe, kept.)
-                            if mask == 0xFFFF_FFFF && channel_diff != 0 {
-                                return true;
-                            }
+                            // The all-ones mask with fewer channels is
+                            // shift-safe in the too-many branch (see the
+                            // derivation above): symphonia strips it to
+                            // the low `n_channels` bits, so it is accepted
+                            // here like every other too-many mismatch.
                         }
                     }
                     // A-law / µ-law: symphonia requires declared length
@@ -924,6 +918,17 @@ struct FlacFrameHeaderInfo {
     bits_enc: u32,
     /// Header length in bytes, sync through the CRC-8 byte.
     header_len: usize,
+    /// Resolved channel count (side assignments count as 2).
+    channels: u32,
+    /// Resolved bits per sample (`None` = STREAMINFO decides).
+    bits_per_sample: Option<u64>,
+    /// Resolved sample rate (`None` = STREAMINFO decides).
+    sample_rate: Option<u64>,
+    /// Coded sequence number (frame number, or sample number for
+    /// variable-blocksize streams).
+    sequence: u64,
+    /// Variable-blocksize strategy (sequence is a sample number).
+    variable_blocksize: bool,
 }
 
 /// Samples in the FLAC frame whose header starts at `pos`, mirroring
@@ -1034,6 +1039,23 @@ fn flac_frame_header_info(bytes: &[u8], pos: usize) -> Option<FlacFrameHeaderInf
         channels_enc: u32::from(channels_enc),
         bits_enc: u32::from(bits_enc),
         header_len: cursor + 1 - pos,
+        channels: match channels_enc {
+            0x0..=0x7 => u32::from(channels_enc) + 1,
+            // LeftSide / RightSide / MidSide all code two channels;
+            // encodings above 0xA were rejected before this point.
+            _ => 2,
+        },
+        bits_per_sample: match bits_enc {
+            0x1 => Some(8),
+            0x2 => Some(12),
+            0x4 => Some(16),
+            0x5 => Some(20),
+            0x6 => Some(24),
+            _ => None,
+        },
+        sample_rate: (sample_rate_enc != 0).then_some(sample_rate),
+        sequence,
+        variable_blocksize,
     })
 }
 
@@ -3524,6 +3546,87 @@ fn flac_frames_start(bytes: &[u8]) -> usize {
     }
 }
 
+/// STREAMINFO fields symphonia's `strict_frame_header_check` compares
+/// frame headers against (parsed like `StreamInfo::read`).
+struct FlacStreamInfoStrict {
+    sample_rate: u64,
+    channels: u32,
+    bits_per_sample: u64,
+    block_len_min: u64,
+    block_len_max: u64,
+}
+
+/// The first STREAMINFO block's strict-check fields, or `None` when
+/// there is none usable — the demuxer errors on a missing/invalid
+/// STREAMINFO before any packet exists, so the clamp check below has
+/// no fragment boundary to reason about then.
+fn flac_streaminfo_strict_params(slice: &[u8]) -> Option<FlacStreamInfoStrict> {
+    let mut pos = 4usize;
+    loop {
+        let header = slice.get(pos..pos + 4)?;
+        let is_last = header[0] & 0x80 != 0;
+        let block_type = header[0] & 0x7F;
+        let block_len = u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
+        let data = slice.get(pos + 4..pos + 4 + block_len)?;
+        if block_type == 0 {
+            if block_len != 34 {
+                return None;
+            }
+            let block_len_min = u64::from(u16::from_be_bytes([data[0], data[1]]));
+            let block_len_max = u64::from(u16::from_be_bytes([data[2], data[3]]));
+            if block_len_min < 16 || block_len_max < 16 || block_len_max < block_len_min {
+                return None;
+            }
+            let frame_min = u32::from_be_bytes([0, data[4], data[5], data[6]]);
+            let frame_max = u32::from_be_bytes([0, data[7], data[8], data[9]]);
+            if frame_min > 0 && frame_max > 0 && frame_max < frame_min {
+                return None;
+            }
+            // Sample rate (20 bits), channels-1 (3), bits-per-sample-1
+            // (5) packed at bytes 10..18, mirroring `StreamInfo::read`.
+            let word = u64::from_be_bytes(data[10..18].try_into().ok()?);
+            let sample_rate = (word >> 44) & 0xF_FFFF;
+            if !(1..=655_350).contains(&sample_rate) {
+                return None;
+            }
+            let bits_per_sample = ((word >> 36) & 0x1F) + 1;
+            if !(4..=32).contains(&bits_per_sample) {
+                return None;
+            }
+            return Some(FlacStreamInfoStrict {
+                sample_rate,
+                channels: (((word >> 41) & 0x7) + 1) as u32,
+                bits_per_sample,
+                block_len_min,
+                block_len_max,
+            });
+        }
+        if is_last {
+            return None;
+        }
+        pos = pos.saturating_add(4).saturating_add(block_len);
+    }
+}
+
+/// Whether `info` could pass symphonia's `strict_frame_header_check`
+/// against `si` (the fragment-boundary test `try_read_fragment`
+/// applies): explicit header rate/bits must equal STREAMINFO's,
+/// channel count must match, block samples must fit the declared
+/// maximum, and the blocking strategy must match the stream's
+/// fixed/variable shape. Monotonicity against the last built packet
+/// is not reproduced (the previous packet's sequence is not known
+/// here), so a header that would fail only there still counts as a
+/// possible boundary — the safe direction for the gate below.
+fn flac_header_strict_matches(info: &FlacFrameHeaderInfo, si: &FlacStreamInfoStrict) -> bool {
+    info.sample_rate.is_none_or(|rate| rate == si.sample_rate)
+        && info
+            .bits_per_sample
+            .is_none_or(|bps| bps == si.bits_per_sample)
+        && info.channels == si.channels
+        && info.samples <= si.block_len_max
+        && info.variable_blocksize != (si.block_len_min == si.block_len_max)
+}
+
 /// Native-FLAC fragment pre-validation for the slice starting at
 /// `fLaC`: symphonia's FLAC demuxer (`PacketBuilder::try_build`)
 /// calls `Fragment::parse_header().unwrap()` on packet-start
@@ -3536,8 +3639,12 @@ fn flac_frames_start(bytes: &[u8]) -> usize {
 /// metadata blocks) for CRC-valid frame headers: the first
 /// fragment must start with a parseable header at the region
 /// start, no header may start inside another header's bytes
-/// (overlap), and every header must fit in the remaining stream
-/// (truncation). Valid streams (frame headers at frame starts,
+/// (overlap), every header must fit in the remaining stream
+/// (truncation), and no strict-valid boundary may follow a fragment
+/// shorter than 16 bytes unless every seek-back-clamped landing
+/// inside that boundary's header still parses as a header within
+/// the fragment that would start there (see the clamp check at the
+/// end of the scan). Valid streams (frame headers at frame starts,
 /// headers >=6 bytes, next frame after the whole frame) pass;
 /// false syncs in compressed data that pass the header CRC-8 only
 /// over-count toward a rejection that needs a second CRC-valid
@@ -3553,6 +3660,7 @@ fn flac_fragments_dangerous_in_slice(slice: &[u8]) -> bool {
     }
     let mut prev: Option<(usize, usize)> = None;
     let mut seen_any = false;
+    let mut headers: Vec<usize> = Vec::new();
     for pos in start..slice.len().saturating_sub(1) {
         if slice[pos] != 0xFF || slice[pos + 1] & 0xFC != 0xF8 {
             continue;
@@ -3560,6 +3668,7 @@ fn flac_fragments_dangerous_in_slice(slice: &[u8]) -> bool {
         let Some(info) = flac_frame_header_info(slice, pos) else {
             continue;
         };
+        headers.push(pos);
         if !seen_any {
             seen_any = true;
             // The first fragment starts at the region start whether
@@ -3586,7 +3695,60 @@ fn flac_fragments_dangerous_in_slice(slice: &[u8]) -> bool {
     // No parseable header anywhere in a non-empty frame region:
     // the first fragment's zero/invalid header is what
     // `parse_header().unwrap()` would meet.
-    !seen_any
+    if !seen_any {
+        return true;
+    }
+    // Seek-back clamp: `try_read_fragment` ends each fragment by
+    // `seek_buffered_rev(end - size)` back to the next strict-valid
+    // header, but that seek clamps to the bytes the reader still
+    // holds buffered (`SeekBuffered` clamps the backward delta to
+    // `read_buffer_len`, at least 32 KiB of a fully-wrapped 64 KiB
+    // ring; the initial read is at most the 32768-byte average clamp
+    // + 16). With a maximal average the overshoot past the intended
+    // boundary is at most 15 bytes, so a fragment whose length is
+    // under 16 can leave the NEXT fragment starting mid-header (or
+    // in the following payload) instead of at the boundary header —
+    // and `parse_header().unwrap()` then panics when that fragment's
+    // attacker-controlled CRC-16 footer matches. Such a clamped
+    // start is safe only if a parseable header actually sits there
+    // AND fits inside the fragment that would start there (which
+    // ends at the following boundary); anything else is dangerous.
+    // Boundaries are the headers passing the strict check against
+    // STREAMINFO (the test the demuxer applies when it picks them).
+    if let Some(si) = flac_streaminfo_strict_params(slice) {
+        let boundaries: Vec<usize> = headers
+            .iter()
+            .copied()
+            .filter(|&pos| {
+                flac_frame_header_info(slice, pos)
+                    .is_some_and(|info| flac_header_strict_matches(&info, &si))
+            })
+            .collect();
+        for pair in boundaries.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let gap = b - a;
+            if gap >= 16 {
+                continue;
+            }
+            // The fragment that would start at the clamped landing
+            // ends at the next boundary after `b` (or at EOF).
+            let frag_end = boundaries
+                .iter()
+                .copied()
+                .find(|&p| p > b)
+                .unwrap_or(slice.len());
+            for k in 1..=(16 - gap) {
+                let landing = b + k;
+                let parses = landing < frag_end
+                    && flac_frame_header_info(slice, landing)
+                        .is_some_and(|info| landing + info.header_len <= frag_end);
+                if !parses {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Whole-file dispatch mirroring `metadata_lengths_dangerous`'s
@@ -4309,6 +4471,15 @@ pub struct SceneSoundPlayer<B: Backend = DefaultBackend> {
     /// entries are evicted on sight (and pruned when the map grows).
     decoded_by_ptr: HashMap<usize, (std::sync::Weak<[u8]>, DecodedKey)>,
     decoded_cache_bytes: u64,
+    /// Deterministic decode failures (content-keyed): a sound whose
+    /// bytes always fail the same way (pre-decode bound over cap,
+    /// capped decode error, decoded size over cap) is not re-decoded
+    /// on every replan/advance — the failure is remembered and
+    /// replayed as `None`. Aggregate-budget refusals are NOT recorded
+    /// here: they depend on what else the cache currently holds, and
+    /// a later eviction may make room. Cleared with the decoded cache
+    /// at [`SceneSoundPlayer::stop_all`].
+    decoded_failures: HashSet<DecodedKey>,
     master_volume: f32,
     paused: bool,
     /// When the current pause began (inter-delay `next_at` deadlines shift by the
@@ -4595,6 +4766,7 @@ impl<B: Backend> SceneSoundPlayer<B> {
             decoded_lru_free: Vec::new(),
             decoded_by_ptr: HashMap::new(),
             decoded_cache_bytes: 0,
+            decoded_failures: HashSet::new(),
             master_volume: 1.0,
             paused: false,
             paused_since: None,
@@ -4940,6 +5112,18 @@ impl<B: Backend> SceneSoundPlayer<B> {
             .insert(ptr_key, (std::sync::Arc::downgrade(bytes), key));
     }
 
+    /// Records one deterministic decode failure (see
+    /// `decoded_failures`). Bounded like the pointer map: past the
+    /// cap the set is cleared wholesale — a forgotten failure only
+    /// costs one re-decode, while an unbounded set would retain a
+    /// key per distinct bad file forever.
+    fn remember_decoded_failure(&mut self, key: DecodedKey) {
+        if self.decoded_failures.len() >= 1024 {
+            self.decoded_failures.clear();
+        }
+        self.decoded_failures.insert(key);
+    }
+
     fn lru_unlink(&mut self, idx: usize) {
         let prev = self.decoded_lru_nodes[idx].prev;
         let next = self.decoded_lru_nodes[idx].next;
@@ -5044,6 +5228,10 @@ impl<B: Backend> SceneSoundPlayer<B> {
     /// player's aggregate decoded budget once per distinct sound. The
     /// post-decode size is re-checked against the per-sound cap so an
     /// estimate that undershot still cannot be retained.
+    /// Deterministic failures (bound/decode/over-cap) are negative-
+    /// cached by content key so replans do not re-decode (and
+    /// re-warn) the same broken file forever; aggregate-budget
+    /// refusals are not (see `decoded_failures`).
     fn decoded_sound(
         &mut self,
         object_name: &str,
@@ -5067,17 +5255,28 @@ impl<B: Backend> SceneSoundPlayer<B> {
                     self.touch_decoded_cache(&key);
                     return Some(data);
                 }
+                if self.decoded_failures.contains(&key) {
+                    // Deterministic failure remembered for this exact
+                    // arc: replay it without re-decoding (or re-warning).
+                    return None;
+                }
             }
             self.decoded_by_ptr.remove(&ptr_key);
+        }
+        let key: DecodedKey = (path.to_string(), bytes.len() as u64, fnv1a64(bytes));
+        if self.decoded_failures.contains(&key) {
+            self.remember_decoded_ptr(ptr_key, bytes, key);
+            return None;
         }
         let bound = decoded_size_bound(bytes);
         if bound > MAX_DECODED_SOUND_BYTES {
             tracing::warn!(
                 "Sound layer '{object_name}': {path} would decode to over {MAX_DECODED_SOUND_BYTES} bytes (pre-decode estimate {bound}); skipping"
             );
+            self.remember_decoded_failure(key.clone());
+            self.remember_decoded_ptr(ptr_key, bytes, key);
             return None;
         }
-        let key: DecodedKey = (path.to_string(), bytes.len() as u64, fnv1a64(bytes));
         if let Some((data, _)) = self.decoded_cache.get(&key) {
             let data = data.clone();
             self.touch_decoded_cache(&key);
@@ -5092,6 +5291,8 @@ impl<B: Backend> SceneSoundPlayer<B> {
             Ok(d) => d,
             Err(e) => {
                 tracing::warn!("Sound layer '{object_name}': cannot decode {path}: {e}");
+                self.remember_decoded_failure(key.clone());
+                self.remember_decoded_ptr(ptr_key, bytes, key);
                 return None;
             }
         };
@@ -5104,6 +5305,8 @@ impl<B: Backend> SceneSoundPlayer<B> {
             tracing::warn!(
                 "Sound layer '{object_name}': {path} decodes to {decoded_bytes} bytes, over the {MAX_DECODED_SOUND_BYTES}-byte decoded cap; skipping"
             );
+            self.remember_decoded_failure(key.clone());
+            self.remember_decoded_ptr(ptr_key, bytes, key);
             return None;
         }
         // Reclaim least-recent unreferenced entries first: cumulative
@@ -5111,11 +5314,16 @@ impl<B: Backend> SceneSoundPlayer<B> {
         // sounds while idle cache entries hold the budget.
         self.evict_decoded_cache_for(decoded_bytes);
         if self.decoded_cache_bytes.saturating_add(decoded_bytes) > MAX_DECODED_PLAN_BYTES {
+            // NOT a deterministic failure: admission depends on what
+            // the cache currently holds (referenced entries cannot be
+            // evicted), so a later attempt after eviction may succeed.
+            // Deliberately not negative-cached.
             tracing::warn!(
                 "Sound layer '{object_name}': {path} would exceed the aggregate decoded budget ({MAX_DECODED_PLAN_BYTES} bytes); skipping"
             );
             return None;
         }
+        self.decoded_failures.remove(&key);
         self.decoded_cache_bytes = self.decoded_cache_bytes.saturating_add(decoded_bytes);
         self.decoded_cache
             .insert(key.clone(), (sound_data.clone(), decoded_bytes));
@@ -5389,6 +5597,7 @@ impl<B: Backend> SceneSoundPlayer<B> {
         self.decoded_lru_free.clear();
         self.decoded_by_ptr.clear();
         self.decoded_cache_bytes = 0;
+        self.decoded_failures.clear();
     }
 
     pub fn active_sound_count(&self) -> usize {
@@ -6295,6 +6504,58 @@ mod tests {
         }
         let overlap = overlap.expect("a header whose CRC-8 byte is 0xFF exists");
         assert!(flac_fragments_dangerous(&native(&overlap)));
+    }
+
+    #[test]
+    fn flac_fragment_gate_rejects_seek_back_clamped_tiny_fragments() {
+        // Seek-back clamp: symphonia's `try_read_fragment` rewinds to
+        // the next strict-valid header with a buffered seek that
+        // clamps to the retained ring window. After a fragment
+        // shorter than 16 bytes the clamped landing can sit inside
+        // the boundary header (or just past it), and the fragment
+        // starting there meets `parse_header().unwrap()` with bytes
+        // that are not a header — dangerous unless a parseable
+        // header fits at the actual (clamped) start. Frames here are
+        // strict-valid against a real STREAMINFO (4096-sample fixed
+        // blocks, 44100 Hz, mono, 16 bps — matching the frame
+        // headers below), so they are genuine demuxer boundaries.
+        fn frame_padded(sequence: u8, total_len: usize) -> Vec<u8> {
+            let mut f = vec![0xFF, 0xF8, 0xC9, 0x08, sequence];
+            let crc = flac_crc8(&f);
+            f.push(crc);
+            f.resize(total_len, 0xAA);
+            f
+        }
+        fn native_valid(region: &[u8]) -> Vec<u8> {
+            let mut flac = b"fLaC".to_vec();
+            flac.extend_from_slice(&[0x80, 0, 0, 34]);
+            let mut streaminfo = vec![0u8; 34];
+            streaminfo[0..2].copy_from_slice(&4096u16.to_be_bytes());
+            streaminfo[2..4].copy_from_slice(&4096u16.to_be_bytes());
+            let word: u64 = (44_100u64 << 44) | (15u64 << 36);
+            streaminfo[10..18].copy_from_slice(&word.to_be_bytes());
+            flac.extend_from_slice(&streaminfo);
+            flac.extend_from_slice(region);
+            flac
+        }
+        // Tiny (10-byte) fragments between strict boundaries: a
+        // clamped seek-back can land inside the next header — the
+        // header suffix there does not parse, so this is dangerous.
+        let mut tiny = frame_padded(0, 10);
+        tiny.extend(frame_padded(1, 10));
+        tiny.extend(frame_padded(2, 20));
+        assert!(flac_fragments_dangerous(&native_valid(&tiny)));
+        // Fragments of 20 bytes: the clamp overshoot (at most 15)
+        // cannot reach into the boundary header — safe.
+        let mut ok = frame_padded(0, 20);
+        ok.extend(frame_padded(1, 20));
+        ok.extend(frame_padded(2, 20));
+        assert!(!flac_fragments_dangerous(&native_valid(&ok)));
+        // A later tiny fragment is dangerous even after safe ones.
+        let mut mixed = frame_padded(0, 20);
+        mixed.extend(frame_padded(1, 10));
+        mixed.extend(frame_padded(2, 20));
+        assert!(flac_fragments_dangerous(&native_valid(&mixed)));
     }
 
     #[test]
@@ -7961,17 +8222,18 @@ mod tests {
             declared_zero_sample_rate(&wav_extensible(40, 0)),
             "mask 0 with channel_diff 40 >= 32 (fix_channel_mask shift-overflow shape)"
         );
-        // All-ones mask with popcount > channels: the too-many branch's
-        // `31 - (!mask).leading_ones()` underflows (32 leading ones in
-        // the complement) — refused pre-probe at any channel count
-        // below 32, while exactly 32 channels never enters the loop.
+        // All-ones mask with popcount > channels: the too-many branch
+        // strips top bits one by one — `!0xFFFF_FFFF` is 0, so
+        // `31 - leading_ones` is 31 (no underflow) — leaving the low
+        // `n_channels` bits (symphonia's own `fix_channel_mask` test
+        // pins the 8-channel result to `0xFF`). Accepted pre-probe.
         assert!(
-            declared_zero_sample_rate(&wav_extensible(8, 0xFFFF_FFFF)),
-            "all-ones mask, popcount 32 > 8 (fix_channel_mask underflow shape)"
+            !declared_zero_sample_rate(&wav_extensible(8, 0xFFFF_FFFF)),
+            "all-ones mask, popcount 32 > 8: stripped to the low 8 bits"
         );
         assert!(
-            declared_zero_sample_rate(&wav_extensible(0, 0xFFFF_FFFF)),
-            "all-ones mask, popcount 32 > 0 (fix_channel_mask underflow shape)"
+            !declared_zero_sample_rate(&wav_extensible(0, 0xFFFF_FFFF)),
+            "all-ones mask, popcount 32 > 0: stripped to 0"
         );
         assert!(
             !declared_zero_sample_rate(&wav_extensible(32, 0xFFFF_FFFF)),
@@ -8459,5 +8721,41 @@ mod tests {
             !player.decoded_cache.contains_key(&old_key),
             "least-recent unreferenced entry evicted"
         );
+    }
+
+    #[test]
+    fn decoded_sound_negative_caches_deterministic_failures_only() {
+        let mut player = mock_player();
+        // Undecodable bytes: the same deterministic failure must be
+        // remembered (content-keyed) instead of re-decoding on every
+        // replan/advance.
+        let bad: std::sync::Arc<[u8]> = std::sync::Arc::from(vec![7u8; 4096]);
+        let bad_key: DecodedKey = ("bad.wav".to_string(), bad.len() as u64, fnv1a64(&bad));
+        assert!(player.decoded_sound("Bad", "bad.wav", &bad).is_none());
+        assert!(
+            player.decoded_failures.contains(&bad_key),
+            "deterministic decode failure is negative-cached"
+        );
+        assert!(player.decoded_sound("Bad", "bad.wav", &bad).is_none());
+        assert_eq!(player.decoded_failures.len(), 1);
+        // Same bytes under a recycled Arc (content key, not pointer):
+        let bad2: std::sync::Arc<[u8]> = std::sync::Arc::from(vec![7u8; 4096]);
+        assert!(player.decoded_sound("Bad", "bad.wav", &bad2).is_none());
+        assert_eq!(player.decoded_failures.len(), 1, "same content, one entry");
+        // An aggregate-budget refusal is NOT deterministic: it must
+        // not be negative-cached, because a later eviction may admit
+        // the same sound. Fake an exhausted budget with no evictable
+        // entry (the bad key's bytes charge nothing).
+        player.decoded_cache_bytes = MAX_DECODED_PLAN_BYTES;
+        let fresh: std::sync::Arc<[u8]> = std::sync::Arc::from(wav_bytes(32));
+        let fresh_key: DecodedKey = ("fresh.wav".to_string(), fresh.len() as u64, fnv1a64(&fresh));
+        assert!(player.decoded_sound("Fresh", "fresh.wav", &fresh).is_none());
+        assert!(
+            !player.decoded_failures.contains(&fresh_key),
+            "aggregate-budget refusal is not negative-cached"
+        );
+        // stop_all resets the negative cache with the decoded cache.
+        player.stop_all();
+        assert!(player.decoded_failures.is_empty());
     }
 }

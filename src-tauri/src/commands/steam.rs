@@ -273,6 +273,37 @@ fn newest_guest_tempdir(candidates: &[PathBuf]) -> Option<PathBuf> {
         .cloned()
 }
 
+/// Claims this download's guest tempdir as soon as it appears in the
+/// staging root: the newest `.guest-*` dir that was not already there
+/// when the download started (see [`newest_guest_tempdir`] for why
+/// newest-only). Polled on a short interval from the guest branch, so
+/// the claim lands at tempdir CREATION — the guest installer creates
+/// it right after its lookup, potentially long before its first
+/// progress tick (slow CDN headers) — instead of leaving the fresh
+/// tempdir unclaimed (sweepable by a concurrent recovery pass) until
+/// that first tick. Idempotent: a claimed guard scans no further.
+fn claim_newest_guest_tempdir(
+    guard: &DownloadGuard<'_>,
+    guest_scan_root: &Path,
+    preexisting_guest_tempdirs: &HashSet<PathBuf>,
+) {
+    if guard.has_claimed_guest_tempdir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(guest_scan_root) else {
+        return;
+    };
+    let candidates: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".guest-"))
+        .map(|entry| entry.path())
+        .filter(|path| !preexisting_guest_tempdirs.contains(path))
+        .collect();
+    if let Some(path) = newest_guest_tempdir(&candidates) {
+        guard.record_guest_tempdir(path);
+    }
+}
+
 /// Whether a silent sidecar is proven stalled by comparing the activity
 /// snapshot at loop start (`previous`) with the one taken after an
 /// inactivity timeout (`now`): only a *complete* walk that is unchanged
@@ -832,10 +863,23 @@ impl SteamSession {
         // the old `drain()` + unconditional `two_fa_tx = None` cleared
         // the successor's 2FA channel when it landed during the await
         // below. Snapshot ids are removed from the registry up front
-        // (as before); later registrations remain.
+        // (as before); later registrations remain. The snapshot is
+        // additionally filtered by the `next_id` watermark and the
+        // account generation captured with it: a successor registering
+        // after the watermark load (its monotonic id is at/past the
+        // watermark — defense in depth alongside the login gate its
+        // registration normally serializes on) is never in `ids`, and
+        // a generation bump landing during the awaits below keeps the
+        // successor's 2FA channel (checked again at the clear).
+        let generation_snapshot = self.account_generation.load(Ordering::SeqCst);
+        let id_watermark = self.next_id.load(Ordering::SeqCst);
         let ids: Vec<u64> = {
             let mut logins = self.logins.lock();
-            let ids: Vec<u64> = logins.iter().copied().collect();
+            let ids: Vec<u64> = logins
+                .iter()
+                .copied()
+                .filter(|id| *id < id_watermark)
+                .collect();
             for id in &ids {
                 logins.remove(id);
             }
@@ -870,11 +914,13 @@ impl SteamSession {
             );
         }
         // Clear the 2FA channel only when its owner is one of this
-        // drain's snapshot ids; a successor's channel stays live.
+        // drain's snapshot ids AND the account generation has not
+        // moved since the snapshot; a successor's channel stays live.
         let mut two_fa_tx = self.two_fa_tx.lock();
-        if two_fa_tx
-            .as_ref()
-            .is_some_and(|(owner, _)| ids.contains(owner))
+        if self.account_generation.load(Ordering::SeqCst) == generation_snapshot
+            && two_fa_tx
+                .as_ref()
+                .is_some_and(|(owner, _)| ids.contains(owner))
         {
             *two_fa_tx = None;
         }
@@ -2873,9 +2919,19 @@ fn restore_blocked_by_delete(
         return true;
     }
     let conn = db.lock();
-    db::pending_delete_dirs(&conn)
-        .map(|pending| crate::commands::library::tombstone_covers(&pending, target_str))
-        .unwrap_or(false)
+    // Fail closed on a read error: an unreadable tombstone list must
+    // block the rename-back (the kept backup is discarded instead),
+    // never read as "no delete owns this folder" and resurrect it.
+    match db::pending_delete_dirs(&conn) {
+        Ok(pending) => crate::commands::library::tombstone_covers(&pending, target_str),
+        Err(err) => {
+            tracing::warn!(
+                "could not read the pending deletes before restoring {target_str} ({err}); \
+                 treating the restore as blocked by a delete"
+            );
+            true
+        }
+    }
 }
 
 /// Whether a previous copy is verifiably in place at `target` after a failed
@@ -3238,6 +3294,26 @@ async fn core_assets_needed(root: &Path) -> bool {
     .unwrap_or(false)
 }
 
+/// Best-effort core-assets bootstrap trigger for apply paths outside
+/// the download flow (the monitor's fallback gate): when a Steam
+/// account is signed in, register the tracked, single-flight
+/// bootstrap task for it; signed-out / shutting-down sessions are a
+/// no-op (`bootstrap_core_assets_if_needed` rechecks the needed-ness,
+/// the account, and the shutdown/quiesce gates itself). Tracked via
+/// `spawn_bootstrap_task`, so shutdown drains it like every other
+/// bootstrap — never a detached spawn.
+pub(crate) fn trigger_core_assets_bootstrap_best_effort(state: &AppState) {
+    if let Some(username) = state.steam.account() {
+        state
+            .steam
+            .spawn_bootstrap_task(bootstrap_core_assets_if_needed(
+                Arc::clone(&state.steam),
+                state.core_assets_root(),
+                username,
+            ));
+    }
+}
+
 /// First-run Wallpaper Engine core `assets/` bootstrap (skipped when a local WE install exists).
 async fn bootstrap_core_assets_if_needed(session: Arc<SteamSession>, root: PathBuf, user: String) {
     if !core_assets_needed(&root).await {
@@ -3412,10 +3488,20 @@ pub async fn steam_download_workshop_item(
     // The preview fetch only supplies a cosmetic title: a preview error
     // falls back to the workshop id for GG downloads too (mirroring the
     // Steam path), instead of hard-failing a download the mirror itself
-    // could have served.
-    let title = match fetch_workshop_preview(&state.http, &workshop_id).await {
-        Ok(preview) => preview.title,
-        Err(_) => workshop_id.clone(),
+    // could have served. The fetch races the download's sticky cancel
+    // signal (biased: a cancel ready in the same poll wins): a cancel
+    // requested during the fetch stops the download here instead of
+    // being noticed only after the fetch returns and the sidecar /
+    // guest download has already been started.
+    let title = tokio::select! {
+        biased;
+        () = download_guard.cancel.wait() => {
+            return Err(DOWNLOAD_CANCELLED.to_string());
+        }
+        preview = fetch_workshop_preview(&state.http, &workshop_id) => match preview {
+            Ok(preview) => preview.title,
+            Err(_) => workshop_id.clone(),
+        },
     };
     // Files land in a staging folder outside the library root and replace `out_dir` only once
     // complete, so a failed or cancelled (re)download never leaves a half-written item.
@@ -3479,10 +3565,10 @@ pub async fn steam_download_workshop_item(
             // the final rename, so cancelling stops it instead of racing the cleanup below.
             // Record this download's guest tempdir path at claim time:
             // snapshot the `.guest-*` dirs already in the staging root,
-            // then on progress ticks claim the first new one the guest
-            // installer creates (it creates the tempdir before the
-            // first download tick), so leftover recovery's guest sweep
-            // skips it while this download is tracked.
+            // then claim the first new one the guest installer creates
+            // as soon as the interval poll below sees it (at creation,
+            // not at the first progress tick), so leftover recovery's
+            // guest sweep skips it while this download is tracked.
             let guest_scan_root: PathBuf = staging_dir
                 .parent()
                 .map(Path::to_path_buf)
@@ -3506,64 +3592,53 @@ pub async fn steam_download_workshop_item(
                 &staging_dir,
                 Arc::clone(&download_cancelled),
                 |pct| {
-                    if !download_guard.has_claimed_guest_tempdir() {
-                        if let Ok(entries) = std::fs::read_dir(&guest_scan_root) {
-                            // Claim ONLY this download's own tempdir:
-                            // the guest installer creates exactly one,
-                            // and it is the newest new `.guest-*` dir
-                            // (see `newest_guest_tempdir`) — claiming
-                            // any other new dir in the same scan would
-                            // release-protect a stranger's tempdir
-                            // under this guard and leave this
-                            // download's own unclaimed.
-                            let candidates: Vec<PathBuf> = entries
-                                .flatten()
-                                .filter(|entry| {
-                                    entry
-                                        .file_name()
-                                        .to_string_lossy()
-                                        .starts_with(".guest-")
-                                })
-                                .map(|entry| entry.path())
-                                .filter(|path| !preexisting_guest_tempdirs.contains(path))
-                                .collect();
-                            if let Some(path) = newest_guest_tempdir(&candidates) {
-                                download_guard.record_guest_tempdir(path);
-                            }
-                        }
-                    }
                     emit_progress(&app, &workshop_id, &title, pct, "downloading", None);
                 },
             );
             let mut guest = Box::pin(guest);
+            // Claim this download's guest tempdir at CREATION (see
+            // `claim_newest_guest_tempdir`), not at the first progress
+            // tick: poll the staging root on a short interval alongside
+            // the guest future for the whole download.
+            let mut guest_claim_tick = tokio::time::interval(std::time::Duration::from_millis(25));
             // Biased cancel-first (see the sidecar select): a cancel ready
             // in the same poll as guest completion wins instead of racing
             // it, and the sticky signal would survive losing anyway.
-            tokio::select! {
-                biased;
-                () = download_guard.cancel.wait() => {
-                    download_cancelled.store(true, Ordering::SeqCst);
-                    // Drain the guest future instead of dropping it: dropping detaches its
-                    // `spawn_blocking` unpack/install, which would keep writing into the
-                    // staging folder while the cleanup below removes it. The flag makes it
-                    // bail at its next poll (per CDN chunk / archive entry / pre-install
-                    // check); bounded because the lookup phase does not poll the flag.
-                    match tokio::time::timeout(
-                        std::time::Duration::from_secs(35),
-                        &mut guest,
-                    )
-                    .await
-                    {
-                        Ok(_) => {}
-                        Err(_) => tracing::warn!(
-                            "guest download for {workshop_id} did not stop within 35s of \
-                             cancellation; its detached unpack will bail at the next poll"
-                        ),
+            let guest_result = loop {
+                tokio::select! {
+                    biased;
+                    () = download_guard.cancel.wait() => {
+                        download_cancelled.store(true, Ordering::SeqCst);
+                        // Drain the guest future instead of dropping it: dropping detaches its
+                        // `spawn_blocking` unpack/install, which would keep writing into the
+                        // staging folder while the cleanup below removes it. The flag makes it
+                        // bail at its next poll (per CDN chunk / archive entry / pre-install
+                        // check); bounded because the lookup phase does not poll the flag.
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(35),
+                            &mut guest,
+                        )
+                        .await
+                        {
+                            Ok(_) => {}
+                            Err(_) => tracing::warn!(
+                                "guest download for {workshop_id} did not stop within 35s of \
+                                 cancellation; its detached unpack will bail at the next poll"
+                            ),
+                        }
+                        return Err(DOWNLOAD_CANCELLED.to_string());
                     }
-                    return Err(DOWNLOAD_CANCELLED.to_string());
+                    _ = guest_claim_tick.tick() => {
+                        claim_newest_guest_tempdir(
+                            &download_guard,
+                            &guest_scan_root,
+                            &preexisting_guest_tempdirs,
+                        );
+                    }
+                    res = &mut guest => break res,
                 }
-                res = &mut guest => res.map_err(|e| e.to_string())?,
-            }
+            };
+            guest_result.map_err(|e| e.to_string())?;
         }
 
         let wallpaper_id = format!("workshop:{workshop_id}");
@@ -4182,7 +4257,26 @@ pub async fn steam_login_qr(app: AppHandle, state: State<'_, AppState>) -> Resul
         }
     };
     result?;
-    let account = account.ok_or_else(|| "Steam signed in, but the downloader did not report the account name. Try Username & 2FA.".to_string())?;
+    let account = match account {
+        Some(account) => account,
+        None => {
+            // DepotDownloader omits the account name on its QR success
+            // line when Steam returns no guard data, even though auth
+            // succeeded and the token was saved upstream. Fall back to
+            // the store's sole login account (fail-closed on ambiguity)
+            // instead of failing signed-out after a successful auth.
+            let stored = tokio::task::spawn_blocking(
+                truongpaper_steam::account_store::sole_stored_login_account,
+            )
+            .await
+            .ok()
+            .flatten();
+            stored.ok_or_else(|| {
+                "Steam signed in, but the downloader did not report the account name. Try Username & 2FA."
+                    .to_string()
+            })?
+        }
+    };
     save_signed_in_account(&state, &account, login_generation).await?;
     Ok(account)
 }
@@ -5646,6 +5740,49 @@ mod tests {
         assert!(session.two_fa_sender().is_none());
         assert_eq!(session.running_count(), 1);
         assert!(!download_h.is_finished());
+        session.abort_all();
+    }
+
+    #[tokio::test]
+    async fn cancel_logins_inner_leaves_a_successor_past_the_watermark() {
+        // Generation/id filter: a successor login whose monotonic id is
+        // at/past the snapshot watermark (registered after the
+        // watermark load) is never aborted and keeps its 2FA channel,
+        // while the snapshotted login is stopped as before.
+        let session = SteamSession::default();
+        let sleep = || {
+            tokio::spawn(async {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                Ok::<(), String>(())
+            })
+        };
+        let (tx, _rx) = mpsc::channel(1);
+        let login = sleep();
+        let login_h = login.abort_handle();
+        session.register(login, Some(tx)).unwrap();
+        // A successor registered "after" the watermark: its id (999) is
+        // past `next_id`'s current value, with its own task + channel.
+        let successor = sleep();
+        let successor_h = successor.abort_handle();
+        let (succ_tx, _succ_rx) = mpsc::channel(1);
+        session.tasks.lock().insert(999, successor);
+        session.logins.lock().insert(999);
+        *session.two_fa_tx.lock() = Some((999, succ_tx));
+        session.cancel_logins_inner().await;
+        assert!(login_h.is_finished(), "snapshotted login was stopped");
+        assert!(
+            !successor_h.is_finished(),
+            "successor past the watermark must stay untouched"
+        );
+        assert!(
+            session
+                .two_fa_tx
+                .lock()
+                .as_ref()
+                .is_some_and(|(owner, _)| *owner == 999),
+            "successor's 2FA channel stays live"
+        );
+        assert!(session.logins.lock().contains(&999));
         session.abort_all();
     }
 }

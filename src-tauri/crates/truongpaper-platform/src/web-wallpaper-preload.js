@@ -694,6 +694,16 @@
   // `called`: see `recordDelivery` (round-45).
   const recordWatcherReplay = (listener, name, payload, called = true) => {
     try {
+      // Sequence captured BEFORE the registry reads below (round-56,
+      // mirroring `recordDelivery` round-55): those reads can run page
+      // code (a replaced WeakMap primitive, a hostile listener) that
+      // reentrantly replays this same payload and records it called.
+      // Splicing every payload-identical entry afterwards deleted that
+      // nested record and replaced it with this call's (possibly
+      // never-called in-flight) entry. The splice below therefore
+      // only removes entries recorded up to the capture, and any
+      // nested record made during the reads survives alongside.
+      const seqAtRecord = deliverySeq;
       let rec = watcherReplayed.get(listener);
       if (!rec) {
         rec = {};
@@ -704,8 +714,10 @@
         recorded = [];
         rec[name] = recorded;
       }
-      const at = recorded.findIndex((e) => e && e.payload === payload);
-      if (at >= 0) recorded.splice(at, 1);
+      for (let i = recorded.length - 1; i >= 0; i--) {
+        if (recorded[i] && recorded[i].payload === payload
+          && ((recorded[i].seq ?? 0) <= seqAtRecord)) recorded.splice(i, 1);
+      }
       recorded.push({ payload, seq: ++deliverySeq, gen: payloadGeneration(name), called: !!called });
       while (recorded.length > DELIVERED_SET_LIMIT) recorded.shift();
     } catch (err) { /* best-effort, as above */ }
@@ -1609,17 +1621,44 @@
         if (attempt === 7) return false;
         continue;
       }
-      try { recordDelivery(listener, 'setPaused', effectiveFn, value); } catch (err) { /* best-effort */ }
-      try { recordWatcherReplay(listener, 'setPaused', value); } catch (err) { /* best-effort */ }
+      // In-flight attempt only (round-56, mirroring the round-52
+      // post-record recheck in `deliverProperties`): record
+      // never-called first, so the post-record recheck below can tell
+      // a nested delivery made *during* recording (called, seq after
+      // `seqAtRecord`) from this attempt — recording called-by-default
+      // here made the two indistinguishable, and a nested delivery
+      // during the fallback-identity read was then duplicated by the
+      // outer invoke below. Flipped to called at the marking step
+      // further down, after the listener/generation rechecks.
+      const seqAtRecord = deliverySeq;
+      try { recordDelivery(listener, 'setPaused', effectiveFn, value, false); } catch (err) { /* best-effort */ }
+      try { recordWatcherReplay(listener, 'setPaused', value, false); } catch (err) { /* best-effort */ }
+      // Post-record already-delivered recheck (round-56, as in
+      // `deliverProperties`): recording runs page getters
+      // (fallback-wrapper identity reads, exotic listener/fn traps)
+      // that can trigger a nested delivery of this same value at this
+      // generation to this fn, recorded called with seq after
+      // `seqAtRecord` without moving the generation. Our in-flight
+      // records are still never-called, so the called-only matchers
+      // see only the nested delivery. It already invoked the fn —
+      // skip this outer invocation instead of delivering twice. The
+      // nested records stay called (they are the delivery); our
+      // never-called records stay as-is; unmark nothing.
+      if (payloadGeneration('setPaused') === generationAtResolve
+          && (deliveredMatchesSince(listener, 'setPaused', effectiveFn, value, seqAtRecord)
+            || watcherReplayMatchesSince(listener, 'setPaused', value, seqAtRecord))) {
+        return false;
+      }
       // Listener-identity recheck after recording (round-48): the
       // records above can run page getters that reassign the current
       // listener (its sync/setter initial delivery already delivered
       // this pause state to the new listener) without bumping the
       // pause generation — invoking `listener` now would resurrect
       // the state on the superseded listener. Skip this delivery
-      // and unmark the records just written (called by default
-      // above): the fn was never invoked, so a later return of this
-      // listener must not read them as delivered for this generation.
+      // and unmark the records just written (still never-called
+      // in-flight records, round-56): the fn was never invoked, so a
+      // later return of this listener must not read them as
+      // delivered for this generation.
       if (propertyListener !== listener) {
         markDeliveryCalled(listener, 'setPaused', effectiveFn, value, false);
         markWatcherReplayCalled(listener, 'setPaused', value, false);
@@ -1632,12 +1671,12 @@
       // invoking with the now-stale `value` would resurrect the old
       // state. Recapture and retry in the bounded loop (its dedupe
       // suppresses when the fresh state already reached this fn).
-      // Unmark the called-by-default records from 1503-1504 first
-      // (round-50, mirroring the round-49 generation-move rollback in
-      // `deliverProperties`): this fn was never invoked with the stale
-      // `value`, so leaving them called would claim a delivery it
-      // never received (and suppress the fresh replay that checks
-      // them at the new generation).
+      // Unmark the in-flight records first (round-50, mirroring the
+      // round-49 generation-move rollback in `deliverProperties`):
+      // this fn was never invoked with the stale `value`, so leaving
+      // them marked would claim a delivery it never received (and
+      // suppress the fresh replay that checks them at the new
+      // generation).
       if (payloadGeneration('setPaused') !== generationAtResolve) {
         markDeliveryCalled(listener, 'setPaused', effectiveFn, value, false);
         markWatcherReplayCalled(listener, 'setPaused', value, false);
@@ -1645,6 +1684,29 @@
         if (!value && !force) return false;
         if (attempt === 7) return false;
         continue;
+      }
+      // Flip the in-flight attempt to called now (round-56, as in
+      // `deliverProperties`): the listener/generation rechecks above
+      // passed, so from here a reentrant replay during the callback
+      // (or during the method-identity re-resolves below) dedupes
+      // against this attempt. Marking reads the fallback-wrapper
+      // identity, so it can itself run a page getter — hence the
+      // post-marking recheck keyed on `seqAtMark` (captured before
+      // marking, so our own flipped records, whose seq is at/before
+      // it, never match): a nested delivery made *during* marking
+      // already invoked the fn, so skip this outer invocation
+      // instead of delivering twice, leaving the nested records
+      // called (they are the delivery) and unmarking nothing. A
+      // listener switch or generation move during marking is caught
+      // by the rechecks after the method-identity recheck below,
+      // which unmark as before.
+      const seqAtMark = deliverySeq;
+      markDeliveryCalled(listener, 'setPaused', effectiveFn, value);
+      markWatcherReplayCalled(listener, 'setPaused', value);
+      if (payloadGeneration('setPaused') === generationAtResolve
+          && (deliveredMatchesSince(listener, 'setPaused', effectiveFn, value, seqAtMark)
+            || watcherReplayMatchesSince(listener, 'setPaused', value, seqAtMark))) {
+        return false;
       }
       // Method-identity recheck before invoking (round-50, mirroring
       // the directory stale-handler recheck and the apply delivery
@@ -1972,6 +2034,14 @@
           // adoption. Abort the stale pass before either mutation.
           if (reconciliationStale()) return false;
           if (clearDelivered) delivered.clear();
+          // Staleness recheck AFTER the clear (round-56): `clear()`
+          // itself can run page code (a replaced Map primitive),
+          // which can switch the listener or assign a newer snapshot
+          // whose reconcile already adopted state — recording
+          // `addedFnNow` now would clobber that fresh adoption.
+          // Abort the stale pass before recording (the nested
+          // reconcile already delivered its diffs).
+          if (reconciliationStale()) return false;
           directoryAddedFnByListener.set(listener, { fn: addedFnNow });
         } else if (reresolveKnown && freshPerAccess) {
           // Bound-getter first adoption (round-50): a fresh-per-access
@@ -2003,6 +2073,13 @@
           // now would clobber that fresh state. Abort stale.
           if (reconciliationStale()) return false;
           if (!alreadyBoundAdopted) delivered.clear();
+          // Staleness recheck AFTER the clear (round-56, twin of the
+          // stable branch above): `clear()` can run page code (a
+          // replaced Map primitive) that switches the
+          // listener/snapshot, whose reconcile already recorded its
+          // own adoption — recording the bound adoption now would
+          // clobber it. Abort the stale pass before recording.
+          if (reconciliationStale()) return false;
           directoryAddedFnByListener.set(listener, {
             fn: directoryAddedFnBound, boundAdopted: true,
           });

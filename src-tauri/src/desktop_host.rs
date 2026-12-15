@@ -3366,6 +3366,15 @@ fn discard<T: Send + 'static>(value: T) {
             .spawn(move || {
                 while let Ok(item) = rx.recv() {
                     drop(item);
+                    // The freed pages are only back with the allocator
+                    // once the drop above actually ran (here, not at the
+                    // caller's enqueue): trim on this thread so the heap
+                    // relief lands after the discard instead of racing it.
+                    // Discards with a previous scene still installed rely
+                    // on this too — that scene's own later drop trims
+                    // again, but nothing else would trim for a discard
+                    // observed while no previous scene was installed.
+                    release_free_memory();
                 }
             })
             .ok()
@@ -5299,11 +5308,22 @@ impl MonitorRenderer {
             done.generation,
         ) {
             discard(done);
+            // No previous scene installed: nothing else drops/trims for
+            // this discard (a previous scene's later swap/failure would),
+            // so hand the freed pages back here (the reaper trims again
+            // after its actual drop; a sync-drop fallback already freed).
+            if !matches!(self.content, Content::Scene(_)) {
+                release_free_memory();
+            }
             return;
         }
         if self.generation != Some(done.generation) || self.awaiting_photo != Some(done.generation)
         {
             discard(done);
+            if !matches!(self.content, Content::Scene(_)) {
+                // No previous scene: trim for this discard (see above).
+                release_free_memory();
+            }
             return;
         }
         // Size-keyed acceptance: a resize rebuild resubmits this same host
@@ -5319,6 +5339,11 @@ impl MonitorRenderer {
             .is_some_and(|size| size != done.monitor_size)
         {
             discard(done);
+            if !matches!(self.content, Content::Scene(_)) {
+                // No previous scene: trim for this discard (see the
+                // entry discards above).
+                release_free_memory();
+            }
             return;
         }
         self.awaiting_photo = None;
@@ -5326,6 +5351,14 @@ impl MonitorRenderer {
         self.dirty = true;
         if scene_blocked(&done.desc) {
             discard(done);
+            // Pre-GPU blocked arm: `fail_scene` below trims only when a
+            // previous scene was installed (its drop polls + trims). With
+            // no previous scene, this discard is the only heap drop on
+            // the path, so trim for it explicitly like the post-GPU
+            // blocked arm does after its sync drop.
+            if !matches!(self.content, Content::Scene(_)) {
+                release_free_memory();
+            }
             self.fail_scene(device, rt, SCENE_BLOCKED_MESSAGE.into());
             return;
         }

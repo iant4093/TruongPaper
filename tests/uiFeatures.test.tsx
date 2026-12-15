@@ -1582,10 +1582,16 @@ describe('VirtualGrid windowing', () => {
       expect(tileEls()).toHaveLength(25);
       expect(parseFloat(grid.style.paddingBottom)).toBeCloseTo(35 * 266.5);
     } finally {
-      restoreSize();
+      // Round-56 #92: per-op own tries in ORDER (restoreSize first so no
+      // later stub read sees the narrow size, then each global restore
+      // judged by identity/value LAST — a throwing restoreSize must not
+      // skip the matchMedia/innerWidth restores behind it).
+      try { restoreSize(); } catch { /* keep restoring */ }
       sizes.w = prevW;
-      window.matchMedia = realMatchMedia;
-      Object.defineProperty(window, 'innerWidth', { value: realInnerWidth, configurable: true });
+      try { window.matchMedia = realMatchMedia; } catch { /* keep restoring */ }
+      try { Object.defineProperty(window, 'innerWidth', { value: realInnerWidth, configurable: true }); } catch { /* keep restoring */ }
+      expect(window.matchMedia).toBe(realMatchMedia);
+      expect(window.innerWidth).toBe(realInnerWidth);
     }
   });
 
@@ -1920,6 +1926,14 @@ describe('Application trust declines (round-27 #18)', () => {
       try { await act(async () => { await realApply('DISPLAY-1', before[0]); }); } catch { /* keep cleaning up */ }
       const listed = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
       expect(listed.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(before[0]);
+      // Round-56 #92: identity verifies LAST — invoke back by identity,
+      // and the landing stub GONE by identity. (Not === realApply:
+      // DetailsDrawer's module subscription re-wraps ANY new
+      // applyMonitorSource identity, so the post-restore value is a
+      // fresh wrapper delegating the restored action — the stub itself
+      // is the identity that must not survive.)
+      expect(internals.invoke).toBe(realInvoke);
+      expect(useAppStore.getState().applyMonitorSource).not.toBe(landingApply);
     }
   });
 
@@ -2049,6 +2063,7 @@ describe('Displays: clone to all displays and lock screen', () => {
     const before1 = useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-1')!.activeSource;
     const before2 = useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource;
     const realApply = useAppStore.getState().applyMonitorSource;
+    let cloneLandingApply: unknown = null;
     try {
       // --- Routing/success: origin DISPLAY-1 on LOFI clones onto DISPLAY-2.
       await act(async () => { await realApply('DISPLAY-1', { kind: 'workshop', wallpaperId: LOFI }); });
@@ -2189,6 +2204,7 @@ describe('Displays: clone to all displays and lock screen', () => {
       // application_is_trusted true afterwards).
       const reviewedFingerprint = await invoke<string>('application_fingerprint', { wallpaperId: APP });
       const trustInternals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+      const realTrustInvoke = trustInternals.invoke;
       const invokeSpy = vi.spyOn(trustInternals, 'invoke');
       // Round-50 #92: the spy install lives INSIDE try/finally — an
       // arrange failure below (landing stub install, prompt never
@@ -2204,6 +2220,7 @@ describe('Displays: clone to all displays and lock screen', () => {
         }
         return realApply(monitorId, source);
       });
+      cloneLandingApply = landingApply;
       await act(async () => { useAppStore.setState({ applyMonitorSource: landingApply }); });
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Show the same on all displays/ })); });
       const prompt2 = await screen.findByRole('alertdialog', { name: /Run “Desktop Aquarium \(EXE\)”\?/ });
@@ -2219,7 +2236,11 @@ describe('Displays: clone to all displays and lock screen', () => {
         expect(setTrustedCalls[0][1]).toEqual({ wallpaperId: APP, expectedFingerprint: reviewedFingerprint });
         expect(invokeSpy.mock.calls.filter(([cmd]) => cmd === 'application_is_trusted').length).toBeGreaterThanOrEqual(1);
       } finally {
-        invokeSpy.mockRestore();
+        // Round-56 #92: spy restore in its OWN try + invoke identity
+        // verify (was a naked mockRestore — a throwing/swallowed
+        // restore would strand the spy into the phase asserts below).
+        try { invokeSpy.mockRestore(); } catch { /* keep cleaning up */ }
+        expect(trustInternals.invoke).toBe(realTrustInvoke);
       }
       await expect(invoke<boolean>('application_is_trusted', { wallpaperId: APP })).resolves.toBe(true);
     } finally {
@@ -2232,6 +2253,11 @@ describe('Displays: clone to all displays and lock screen', () => {
       const listed = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
       expect(listed.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(before1);
       expect(listed.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource).toEqual(before2);
+      // Round-56 #92: landing-stub identity verify LAST (phase verify).
+      // Not === realApply: DetailsDrawer's subscription re-wraps any new
+      // applyMonitorSource identity (see the Shows-picker twin above) —
+      // the stub identity is what must be gone.
+      expect(useAppStore.getState().applyMonitorSource).not.toBe(cloneLandingApply);
     }
   });
 
@@ -2444,6 +2470,7 @@ describe('Settings: backup & restore', () => {
     // (or called with a wrong/blank path the mock then rejects silently
     // into a different toast).
     const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const realInvoke = internals.invoke;
     const invokeSpy = vi.spyOn(internals, 'invoke');
     try {
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save backup/ })); });
@@ -2452,7 +2479,9 @@ describe('Settings: backup & restore', () => {
       expect(exportCalls).toHaveLength(1);
       expect(exportCalls[0][1]).toEqual({ path: '/mock/truongpaper-backup.json' });
     } finally {
-      invokeSpy.mockRestore();
+      // Round-56 #92: own-try restore + invoke identity verify (was naked).
+      try { invokeSpy.mockRestore(); } catch { /* keep cleaning up */ }
+      expect(internals.invoke).toBe(realInvoke);
     }
   });
 
@@ -2619,7 +2648,9 @@ describe('Settings: backup & restore', () => {
       expect(useFeedback.getState().toasts).toEqual([]);
       expect(invokeSpy.mock.calls.some(([cmd]) => cmd === 'backup_export')).toBe(false);
     } finally {
-      invokeSpy.mockRestore();
+      // Round-56 #92: own-try restore + invoke identity verify (was naked).
+      try { invokeSpy.mockRestore(); } catch { /* keep cleaning up */ }
+      expect(internals.invoke).toBe(realInvoke);
     }
   });
 
@@ -2672,7 +2703,9 @@ describe('Settings: backup & restore', () => {
       expect(screen.queryByText('Backup saved')).toBeNull();
       await waitFor(() => expect((screen.getByRole('button', { name: /Save backup/ }) as HTMLButtonElement).disabled).toBe(false));
     } finally {
-      invokeSpy.mockRestore();
+      // Round-56 #92: own-try restore + invoke identity verify (was naked).
+      try { invokeSpy.mockRestore(); } catch { /* keep cleaning up */ }
+      expect(internals.invoke).toBe(realInvoke);
     }
   });
 
@@ -2696,7 +2729,9 @@ describe('Settings: backup & restore', () => {
       expect(screen.queryByText(/Restored/)?.textContent ?? null).toBe(summaryBefore);
       await waitFor(() => expect((screen.getByRole('button', { name: /Restore from backup/ }) as HTMLButtonElement).disabled).toBe(false));
     } finally {
-      invokeSpy.mockRestore();
+      // Round-56 #92: own-try restore + invoke identity verify (was naked).
+      try { invokeSpy.mockRestore(); } catch { /* keep cleaning up */ }
+      expect(internals.invoke).toBe(realInvoke);
     }
   });
 
@@ -2766,20 +2801,23 @@ describe('Settings: backup & restore', () => {
         downloadWorkshopItem: async (id: string) => { attempts.push(id); await downloadImpl(id); },
       });
     });
+    // Round-56 #92: restoreReal CAPTURES identity (no expect inside) so
+    // call-site finallys can run it in its own try and judge identity
+    // LAST, after every other cleanup op — an expect inside the helper
+    // threw out of the finally and masked the leg failure behind it.
+    const restoreIdentity = { importBackup: false, downloadWorkshopItem: false };
     const restoreReal = async () => {
-      // Round-48 #92: act-wrapped in its OWN try (a throwing restore
-      // must not mask the leg failure), then identity-verified.
       try {
         await act(async () => {
           useAppStore.setState({ importBackup: realImportBackup, downloadWorkshopItem: realDownload });
         });
       } catch { /* keep cleaning up */ }
-      expect(useAppStore.getState().importBackup).toBe(realImportBackup);
-      expect(useAppStore.getState().downloadWorkshopItem).toBe(realDownload);
+      restoreIdentity.importBackup = useAppStore.getState().importBackup === realImportBackup;
+      restoreIdentity.downloadWorkshopItem = useAppStore.getState().downloadWorkshopItem === realDownload;
     };
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
     await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Restore' })); });
-    return { attempts, restoreReal };
+    return { attempts, restoreReal, restoreIdentity };
   };
 
   it('round-35: backup missing RECONCILIATION — an already-in-library id in missingWorkshopIds is neither offered nor downloaded', async () => {
@@ -2790,7 +2828,7 @@ describe('Settings: backup & restore', () => {
     const inLibrary = useAppStore.getState().wallpapers.find((w) => w.workshopId || w.wallpaperId.startsWith('workshop:'))!;
     const inLibraryId = inLibrary.workshopId ?? inLibrary.wallpaperId.replace(/^workshop:/, '');
     expect(inLibraryId).toBeTruthy();
-    const { attempts, restoreReal } = await restoreWithMissingIds([inLibraryId, '3800000009'], async () => {});
+    const { attempts, restoreReal, restoreIdentity } = await restoreWithMissingIds([inLibraryId, '3800000009'], async () => {});
     try {
       // Offered count EXCLUDES the in-library id: (1), never (2) — the
       // summary's raw list still carries both, so the reconciliation
@@ -2804,14 +2842,17 @@ describe('Settings: backup & restore', () => {
       await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
         t.tone === 'success' && t.message === 'Downloaded 1 wallpaper')).toBe(true));
     } finally {
-      await restoreReal();
+      // Round-56 #92: restore in its OWN try, identities judged LAST.
+      try { await restoreReal(); } catch { /* keep cleaning up */ }
+      expect(restoreIdentity.importBackup).toBe(true);
+      expect(restoreIdentity.downloadWorkshopItem).toBe(true);
     }
   });
 
   it('round-35: Download-missing CANCEL leg — every id rejecting with a cancel message shows NO error toast and NO success toast; ids stay missing', async () => {
     await openApp();
     await goto('Settings', /^Settings$/);
-    const { attempts, restoreReal } = await restoreWithMissingIds(
+    const { attempts, restoreReal, restoreIdentity } = await restoreWithMissingIds(
       ['3800000001', '3800000002'],
       async () => { throw new Error('Download cancelled by user'); },
     );
@@ -2833,7 +2874,10 @@ describe('Settings: backup & restore', () => {
       // Nothing downloaded: both ids stay offered as missing.
       expect(screen.getByRole('button', { name: 'Download missing (2)' })).toBeTruthy();
     } finally {
-      await restoreReal();
+      // Round-56 #92: restore in its OWN try, identities judged LAST.
+      try { await restoreReal(); } catch { /* keep cleaning up */ }
+      expect(restoreIdentity.importBackup).toBe(true);
+      expect(restoreIdentity.downloadWorkshopItem).toBe(true);
     }
   });
 
@@ -2848,7 +2892,7 @@ describe('Settings: backup & restore', () => {
     let maxInFlight = 0;
     let releaseGate!: () => void;
     const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
-    const { attempts, restoreReal } = await restoreWithMissingIds(ids, async () => {
+    const { attempts, restoreReal, restoreIdentity } = await restoreWithMissingIds(ids, async () => {
       inFlight += 1;
       maxInFlight = Math.max(maxInFlight, inFlight);
       await gate;
@@ -2878,6 +2922,9 @@ describe('Settings: backup & restore', () => {
       // restore (and vice versa).
       try { releaseGate(); } catch { /* keep restoring */ }
       try { await restoreReal(); } catch { /* keep restoring */ }
+      // Round-56 #92: identities judged LAST, after release + restore.
+      expect(restoreIdentity.importBackup).toBe(true);
+      expect(restoreIdentity.downloadWorkshopItem).toBe(true);
     }
   });
 
@@ -2903,16 +2950,17 @@ describe('Settings: backup & restore', () => {
         downloadWorkshopItem: async (id: string) => { attempts.push(id); await gate; },
       });
     });
+    // Round-56 #92: capture identity (no expect inside) — judged LAST in
+    // the finally after release + restore, like the shared helper above.
+    const restoreIdentity = { importBackup: false, downloadWorkshopItem: false };
     const restoreReal = async () => {
-      // Round-48 #92: act-wrapped in its OWN try (a throwing restore
-      // must not mask the leg failure), then identity-verified.
       try {
         await act(async () => {
           useAppStore.setState({ importBackup: realImportBackup, downloadWorkshopItem: realDownload });
         });
       } catch { /* keep cleaning up */ }
-      expect(useAppStore.getState().importBackup).toBe(realImportBackup);
-      expect(useAppStore.getState().downloadWorkshopItem).toBe(realDownload);
+      restoreIdentity.importBackup = useAppStore.getState().importBackup === realImportBackup;
+      restoreIdentity.downloadWorkshopItem = useAppStore.getState().downloadWorkshopItem === realDownload;
     };
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
     const confirmDialog = await screen.findByRole('alertdialog', {}, { timeout: 10000 });
@@ -2939,8 +2987,11 @@ describe('Settings: backup & restore', () => {
       // Round-41 #24 (slice96) twin: the same-tick leg's gate releases in
       // finally too, never stranding the batch (and its busy gate).
       // Round-55 #92: per-op tries (twin above).
+      // Round-56 #92: identities judged LAST after release + restore.
       try { releaseGate(); } catch { /* keep restoring */ }
       try { await restoreReal(); } catch { /* keep restoring */ }
+      expect(restoreIdentity.importBackup).toBe(true);
+      expect(restoreIdentity.downloadWorkshopItem).toBe(true);
     }
   });
 
@@ -3038,7 +3089,7 @@ describe('Settings: backup & restore', () => {
   it('round-35: Download-missing ALL-FAILED leg — the per-id error toast shows but NO success toast fires (done guard)', async () => {
     await openApp();
     await goto('Settings', /^Settings$/);
-    const { attempts, restoreReal } = await restoreWithMissingIds(
+    const { attempts, restoreReal, restoreIdentity } = await restoreWithMissingIds(
       ['3800000001', '3800000002'],
       async () => { throw new Error('download exploded both'); },
     );
@@ -3056,7 +3107,10 @@ describe('Settings: backup & restore', () => {
       // All failed: both ids stay offered.
       expect(await screen.findByRole('button', { name: 'Download missing (2)' })).toBeTruthy();
     } finally {
-      await restoreReal();
+      // Round-56 #92: restore in its OWN try, identities judged LAST.
+      try { await restoreReal(); } catch { /* keep cleaning up */ }
+      expect(restoreIdentity.importBackup).toBe(true);
+      expect(restoreIdentity.downloadWorkshopItem).toBe(true);
     }
   });
 
@@ -5390,6 +5444,8 @@ describe('round-42 dialog-cancel + double-click legs (slice 92)', () => {
         await vi.waitFor(() => expect((screen.queryByRole('button', { name: /Save backup/ }) as HTMLButtonElement | null)?.disabled).toBe(false));
       } catch { /* settle best-effort: the release above already fired */ }
       try { invokeSpy.mockRestore(); } catch { /* keep cleaning up */ }
+      // Round-56 #92: invoke identity verified LAST.
+      expect(internalsOf().invoke).toBe(realInvoke);
     }
   });
 
@@ -5427,6 +5483,8 @@ describe('round-42 dialog-cancel + double-click legs (slice 92)', () => {
         await vi.waitFor(() => expect((screen.queryByRole('button', { name: /Restore from backup/ }) as HTMLButtonElement | null)?.disabled).toBe(false));
       } catch { /* settle best-effort: the release above already fired */ }
       try { invokeSpy.mockRestore(); } catch { /* keep cleaning up */ }
+      // Round-56 #92: invoke identity verified LAST.
+      expect(internalsOf().invoke).toBe(realInvoke);
     }
   });
 
@@ -5823,6 +5881,84 @@ describe('round-50 #92 flight-record legs', () => {
       try { releaseCancel(); } catch { /* keep restoring */ }
       try { releaseSecond(); } catch { /* keep restoring */ }
       try { await act(async () => { useAppStore.setState({ cancelWorkshopDownload: realCancel }); }); } catch { /* keep restoring */ }
+      expect(useAppStore.getState().cancelWorkshopDownload).toBe(realCancel);
+    }
+  });
+
+  it('round-56 #96 RETRY-during-cancel-flight leg (reverse order): a cancel flight is GATED pending when the card flips to error and Retry begins — the retry mints a NEW generation (ownerGen==newGen, handled cleared); the late cancel settle (found) must NOT end the retry flight or clear its Retrying mark; the retry settle then ends the flight cleanly', async () => {
+    await openApp();
+    await goto('Workshop', /^Workshop$/);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Installed' })); });
+    const ID = '99900156';
+    let releaseCancel!: () => void;
+    const cancelGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+    let releaseRetry!: () => void;
+    const retryGate = new Promise<void>((resolve) => { releaseRetry = resolve; });
+    const cancelStub = vi.fn(async () => { await cancelGate; return true; });
+    const retryStub = vi.fn(async () => { await retryGate; });
+    const realDownload = useAppStore.getState().downloadWorkshopItem;
+    const realCancel = useAppStore.getState().cancelWorkshopDownload;
+    await act(async () => {
+      useAppStore.setState({
+        downloadWorkshopItem: retryStub as never,
+        cancelWorkshopDownload: cancelStub as never,
+        downloadsById: { [ID]: { workshopId: ID, title: 'Retry During Cancel56', progressPercent: 40, state: 'downloading' } },
+      });
+    });
+    try {
+      const card = (await screen.findByText('Retry During Cancel56')).closest('.download-card')! as HTMLElement;
+      const withinCard = within(card);
+      // Cancel begins (gated): flight registered at gen N, Cancelling mark.
+      await act(async () => { fireEvent.click(withinCard.getByRole('button', { name: 'Cancel download: Retry During Cancel56' })); });
+      expect(cancelStub).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(withinCard.getByRole('button', { name: 'Cancel download: Retry During Cancel56' }).textContent).toContain('Cancelling…'));
+      const cancelGen = sharedDownloadFlightGen.get(ID);
+      expect(sharedDownloadInFlight.has(ID)).toBe(true);
+      expect(isDownloadCancelling(ID)).toBe(true);
+      // The download fails underneath the pending cancel: error flip keeps
+      // the flight RECORD (mark clears), Retry appears.
+      await act(async () => {
+        useAppStore.setState((s) => ({
+          downloadsById: { ...s.downloadsById, [ID]: { ...s.downloadsById[ID], state: 'error', error: 'Disk full56' } },
+        }));
+      });
+      expect(sharedDownloadInFlight.has(ID)).toBe(true);
+      expect(sharedDownloadFlightGen.get(ID)).toBe(cancelGen);
+      // Retry DURING the still-pending cancel flight: new generation,
+      // retry owns it, handled-gen cleared, Retrying mark set.
+      await act(async () => { fireEvent.click(withinCard.getByRole('button', { name: 'Retry download: Retry During Cancel56' })); });
+      expect(retryStub).toHaveBeenCalledTimes(1);
+      const retryGen = sharedDownloadFlightGen.get(ID);
+      expect(retryGen).toBe((cancelGen ?? 0) + 1);
+      expect(sharedDownloadRetryOwnerGen.get(ID)).toBe(retryGen);
+      expect(sharedDownloadDismissHandledGen.get(ID)).toBeUndefined();
+      expect(sharedDownloadInFlight.has(ID)).toBe(true);
+      expect(isDownloadRetrying(ID)).toBe(true);
+      // Late cancel settle (found=true): must NOT end the retry flight,
+      // clear its mark, or bump its generation — and no spurious toast.
+      await act(async () => { useFeedback.setState({ toasts: [] }); });
+      await act(async () => { releaseCancel(); });
+      await act(async () => {});
+      await act(async () => {});
+      expect(sharedDownloadInFlight.has(ID)).toBe(true);
+      expect(sharedDownloadFlightGen.get(ID)).toBe(retryGen);
+      expect(isDownloadRetrying(ID)).toBe(true);
+      expect(useFeedback.getState().toasts.some((t) => t.message.includes('not running yet'))).toBe(false);
+      // Retry settle ends the shared flight (owner cleared, gen retained).
+      await act(async () => { releaseRetry(); });
+      await act(async () => {});
+      await act(async () => {});
+      expect(isDownloadRetrying(ID)).toBe(false);
+      expect(sharedDownloadInFlight.has(ID)).toBe(false);
+      expect(sharedDownloadRetryOwnerGen.get(ID)).toBeUndefined();
+      expect(sharedDownloadFlightGen.get(ID)).toBe(retryGen);
+    } finally {
+      try { releaseCancel(); } catch { /* keep restoring */ }
+      try { releaseRetry(); } catch { /* keep restoring */ }
+      try { await act(async () => {}); } catch { /* keep restoring */ }
+      try { await act(async () => {}); } catch { /* keep restoring */ }
+      try { await act(async () => { useAppStore.setState({ downloadWorkshopItem: realDownload, cancelWorkshopDownload: realCancel }); }); } catch { /* keep restoring */ }
+      expect(useAppStore.getState().downloadWorkshopItem).toBe(realDownload);
       expect(useAppStore.getState().cancelWorkshopDownload).toBe(realCancel);
     }
   });

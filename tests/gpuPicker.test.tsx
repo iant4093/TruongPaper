@@ -2493,4 +2493,26 @@ describe('GpuPicker', () => {
       }
     }
   });
+
+  it('round-56 #96: SYNC-THROW invoke leg — a synchronously throwing gpu_list_adapters invoke (bridge down before any promise exists) brands (couldn\'t load list) exactly like a rejection, then the backoff retry lands the list', async () => {
+    vi.useFakeTimers();
+    try {
+      invokeMock.mockImplementationOnce(() => { throw new Error('sync enumeration boom56'); }).mockResolvedValue(twoGpus);
+      await act(async () => { render(<GpuPicker value="adapter:Old GPU" onChange={vi.fn()} />); });
+      await act(async () => {});
+      const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+      expect(combo.textContent).toContain("Old GPU (couldn't load list)");
+      expect(combo.textContent).not.toContain('(not found)');
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters')).toHaveLength(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(499); });
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters')).toHaveLength(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      await act(async () => {});
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters')).toHaveLength(2);
+      expect(combo.textContent).toContain('Old GPU (not found)');
+      expect(combo.textContent).not.toContain("couldn't load list");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

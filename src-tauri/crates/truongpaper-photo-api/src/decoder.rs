@@ -487,6 +487,15 @@ enum PngTextValidity {
         text_len: u64,
         stage: ItxtRejectStage,
     },
+    /// A zTXt chunk whose keyword is valid but whose compression
+    /// method byte is not 0: benignly dropped like `Invalid`, but
+    /// the keyword-string allocation is charged by the caller (the
+    /// discrete keyword `String` peak for the already-scanned
+    /// keyword, mirroring the iTXt `KeywordOnly` rejected stage).
+    ZtxtInvalidMethod {
+        keyword_len: u64,
+        keyword_high: u64,
+    },
 }
 
 /// Furthest string allocation an iTXt chunk reached inside
@@ -655,7 +664,13 @@ fn png_text_chunk_validity<R: BufRead + Seek>(
             ByteOutcome::ChunkEnded => PngTextValidity::Invalid,
             ByteOutcome::Truncated => PngTextValidity::Unknown,
             ByteOutcome::Byte(0) => PngTextValidity::Valid,
-            ByteOutcome::Byte(_) => PngTextValidity::Invalid,
+            // Invalid compression method: the chunk is dropped, but
+            // the keyword already scanned above is charged at its
+            // keyword-String peak by the caller (see the variant doc).
+            ByteOutcome::Byte(_) => PngTextValidity::ZtxtInvalidMethod {
+                keyword_len,
+                keyword_high,
+            },
         },
         b"iTXt" => {
             // Slice gates first, in png's `parse_itxt` order (flag byte,
@@ -1096,6 +1111,19 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                 };
                 let extra = if validity == PngTextValidity::Invalid {
                     raw_delta
+                } else if let PngTextValidity::ZtxtInvalidMethod {
+                    keyword_len,
+                    keyword_high,
+                } = validity
+                {
+                    // Invalid compression method: no entry is retained,
+                    // but the keyword String for the already-scanned
+                    // keyword is charged at its full doubling-growth
+                    // peak (its Latin-1 bytes sit in the reused raw
+                    // buffer, whose growth delta is charged above).
+                    // A bad-CRC chunk never reaches here (downgraded to
+                    // `Invalid` above), so it charges none of this.
+                    raw_delta.saturating_add(png_keyword_string_peak(keyword_len, keyword_high))
                 } else if let PngTextValidity::ItxtRejected {
                     keyword_len,
                     keyword_high,
@@ -4760,6 +4788,63 @@ mod tests {
             png_ancillary_retained_bound(&mut cursor, 0, Some(png.len() as u64)),
             png_growth_peak(13),
             "bad-CRC iTXt never reaches decode"
+        );
+    }
+
+    #[test]
+    fn round56_ztxt_invalid_method_charges_keyword_string() {
+        // A zTXt chunk with a valid keyword but a non-zero compression
+        // method byte is dropped — but its keyword String is charged
+        // at the keyword peak on top of the reused raw-buffer growth
+        // (IHDR 13 B is again the running raw maximum: peak(13) = 24).
+        let bound_of = |data: &[u8]| {
+            let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+            png.extend(png_chunk(b"IHDR", &[0u8; 13]));
+            png.extend(png_chunk(b"zTXt", data));
+            png.extend(png_chunk(b"IDAT", &[]));
+            let mut cursor = Cursor::new(&png);
+            png_ancillary_retained_bound(&mut cursor, 0, Some(png.len() as u64))
+        };
+        // Keyword "key" (3 B, no high bytes): peak 8.
+        let mut data = b"key\0".to_vec();
+        data.extend_from_slice(&[1]);
+        data.extend_from_slice(b"hello");
+        assert_eq!(
+            bound_of(&data),
+            png_growth_peak(13) + png_keyword_string_peak(3, 0),
+            "invalid-method zTXt still charges the keyword String"
+        );
+        // High keyword byte: [E9 E9 k] (len 3, high 2) also peaks at 8.
+        let mut data = vec![0xE9, 0xE9, b'k', 0];
+        data.extend_from_slice(&[9]);
+        data.extend_from_slice(b"hello");
+        assert_eq!(
+            bound_of(&data),
+            png_growth_peak(13) + png_keyword_string_peak(3, 2),
+            "invalid-method zTXt charges the expanded keyword peak"
+        );
+        // Bad CRC: png skips the parse entirely — raw growth only.
+        let mut data = b"key\0".to_vec();
+        data.extend_from_slice(&[1]);
+        data.extend_from_slice(b"hello");
+        let mut chunk = png_chunk(b"zTXt", &data);
+        *chunk.last_mut().unwrap() ^= 1;
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(png_chunk(b"IHDR", &[0u8; 13]));
+        png.extend(&chunk);
+        png.extend(png_chunk(b"IDAT", &[]));
+        let mut cursor = Cursor::new(&png);
+        assert_eq!(
+            png_ancillary_retained_bound(&mut cursor, 0, Some(png.len() as u64)),
+            png_growth_peak(13),
+            "bad-CRC zTXt never reaches the method gate"
+        );
+        // No method byte at all (chunk ends after the keyword NUL):
+        // `parse_ztxt` errors before decode — raw growth only.
+        assert_eq!(
+            bound_of(b"key\0"),
+            png_growth_peak(13),
+            "method-less zTXt allocates no keyword String"
         );
     }
 

@@ -10309,3 +10309,267 @@ describe('round-55 #91 store legs', () => {
     }
   });
 });
+
+describe('round-56 #91 store legs', () => {
+  it('malformed settings_get loadFailed asserts (full + light): a resolved-malformed settings slice (array/null/string/number) soft-fails loadFailed=true with the prior settings kept BY IDENTITY and the load resolving; a healed re-load clears loadFailed and lands the valid settings', async () => {
+    for (const light of [false, true] as const) {
+      for (const garbage of [[], null, 'not-settings56', 42] as const) {
+        const prior = { fpsCap: 30, transitionType: 'prior56' } as never;
+        useAppStore.setState({ settings: prior, loadFailed: false, loaded: false });
+        responses.settings_get = garbage;
+        await expect(useAppStore.getState().refreshAll(light ? { light: true } : {})).resolves.toBeUndefined();
+        const failed = useAppStore.getState();
+        expect(failed.loadFailed, `${light ? 'light' : 'full'} ${JSON.stringify(garbage)}`).toBe(true);
+        expect(failed.settings, `${light ? 'light' : 'full'} ${JSON.stringify(garbage)}`).toBe(prior); // identity kept
+        expect(failed.loaded).toBe(true);
+        // Recovery: a valid settings_get on the next load clears the flag
+        // and lands the new settings (seeded loadFailed=true above proves
+        // the clear is a real transition, not a vacuous false).
+        responses.settings_get = { fpsCap: 66, transitionType: 'recovered56' };
+        await expect(useAppStore.getState().refreshAll(light ? { light: true } : {})).resolves.toBeUndefined();
+        const healed = useAppStore.getState();
+        expect(healed.loadFailed, `${light ? 'light' : 'full'} recovery`).toBe(false);
+        expect(healed.settings).toMatchObject({ fpsCap: 66, transitionType: 'recovered56' });
+      }
+    }
+    delete responses.settings_get;
+  });
+
+  it('updateSettings landed-epoch twin: a fresher NON-WRITE landing (backup-import commit bumps settingsLandedSeq) during the GATED verify read suppresses the publish in all three arms — success read, rollback re-read, and both-reads-fail synthesis resolve without overwriting the fresher local settings with the stale snapshot', async () => {
+    const summary = {
+      settings: true, hotkeysSkipped: false, autostartSkipped: false, refreshFailures: [],
+      playlists: 0, favorites: 0, wallpapers: 0, missingWorkshopIds: [],
+    };
+    // Phase A — SUCCESS read gated; import commit lands during it; the
+    // gated read resolves a STALE snapshot: write resolves, no publish.
+    {
+      useAppStore.setState({ settings: { fpsCap: 30, transitionType: 'keep-trans56' } as never, loaded: true, loadFailed: false });
+      let gets = 0;
+      let releaseVerify!: (v: unknown) => void;
+      const verifyGate = new Promise<unknown>((resolve) => { releaseVerify = resolve; });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'settings_update') return null;
+        if (cmd === 'backup_import') return summary;
+        if (cmd === 'settings_get') {
+          gets += 1;
+          if (gets === 1) return verifyGate; // the write's verify read
+          return { fpsCap: 120, transitionType: 'restored-trans56' }; // import refresh read
+        }
+        return responses[cmd] ?? null;
+      });
+      const write = useAppStore.getState().updateSettings({ fpsCap: 60 } as never);
+      await vi.waitFor(() => expect(gets).toBe(1));
+      await useAppStore.getState().importBackup('/tmp/restore56.json'); // NON-WRITE landing (landedSeq bump at commit)
+      releaseVerify({ fpsCap: 60, transitionType: 'stale-trans56' });
+      await expect(write).resolves.toBeUndefined();
+      // The stale verify snapshot must NOT publish over the fresher local
+      // settings: transitionType stays the pre-write 'keep-trans56' (the
+      // optimistic spread), never 'stale-trans56' from the gated read.
+      expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, transitionType: 'keep-trans56' });
+    }
+    // Phase B — ROLLBACK re-read gated (verify rejects first); import
+    // commit lands during the rollback read; the stale intended re-read
+    // resolves the write but publishes nothing.
+    {
+      useAppStore.setState({ settings: { fpsCap: 30, transitionType: 'keep-trans56' } as never, loaded: true, loadFailed: false });
+      let gets = 0;
+      let releaseRollback!: (v: unknown) => void;
+      const rollbackGate = new Promise<unknown>((resolve) => { releaseRollback = resolve; });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'settings_update') return null;
+        if (cmd === 'backup_import') return summary;
+        if (cmd === 'settings_get') {
+          gets += 1;
+          if (gets === 1) throw new Error('verify down56-B');
+          if (gets === 2) return rollbackGate; // the rollback re-read
+          return { fpsCap: 120, transitionType: 'restored-trans56' };
+        }
+        return responses[cmd] ?? null;
+      });
+      const write = useAppStore.getState().updateSettings({ fpsCap: 60 } as never);
+      await vi.waitFor(() => expect(gets).toBe(2));
+      await useAppStore.getState().importBackup('/tmp/restore56.json');
+      releaseRollback({ fpsCap: 60, transitionType: 'stale-trans56' });
+      await expect(write).resolves.toBeUndefined();
+      expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, transitionType: 'keep-trans56' });
+    }
+    // Phase C — SYNTHESIS arm: both reads fail; the import commit lands
+    // during the gated rollback read, so the synthesized intended value
+    // must NOT publish over the fresher local settings either.
+    {
+      useAppStore.setState({ settings: { fpsCap: 30, transitionType: 'keep-trans56' } as never, loaded: true, loadFailed: false });
+      let gets = 0;
+      let rejectRollback!: (e: unknown) => void;
+      const rollbackGate = new Promise<unknown>((_resolve, reject) => { rejectRollback = reject; });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'settings_update') return null;
+        if (cmd === 'backup_import') return summary;
+        if (cmd === 'settings_get') {
+          gets += 1;
+          if (gets === 1) throw new Error('verify down56-C');
+          if (gets === 2) return rollbackGate;
+          return { fpsCap: 120, transitionType: 'restored-trans56' };
+        }
+        return responses[cmd] ?? null;
+      });
+      const write = useAppStore.getState().updateSettings({ fpsCap: 60 } as never);
+      await vi.waitFor(() => expect(gets).toBe(2));
+      await useAppStore.getState().importBackup('/tmp/restore56.json');
+      rejectRollback(new Error('rollback down56-C'));
+      await expect(write).resolves.toBeUndefined(); // landed write synthesizes + resolves
+      expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, transitionType: 'keep-trans56' });
+    }
+  });
+
+  it('pendingDisplayUpdates two-update throwing-first flush leg: TWO wallpaper://changed queued during the gated initial load — the FIRST flush update throws (subscriber) and the SECOND still lands; init resolves (no unlisten teardown), and a post-init event lands immediately (queue flushed, not stranded)', async () => {
+    let libCalls = 0;
+    let releaseLoad!: () => void;
+    const loadGate = new Promise<void>((resolve) => { releaseLoad = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_list_wallpapers') {
+        libCalls += 1;
+        if (libCalls === 1) await loadGate;
+        return responses.library_list_wallpapers;
+      }
+      return responses[cmd] ?? null;
+    });
+    const initPromise = useAppStore.getState().initAppListeners();
+    await vi.waitFor(() => expect(listeners.has('wallpaper://changed')).toBe(true));
+    await vi.waitFor(() => expect(libCalls).toBe(1)); // initial load in flight, updates queue
+    const changed = listeners.get('wallpaper://changed')!;
+    changed({ payload: { monitorId: 'M1', source: { kind: 'workshop', wallpaperId: 'workshop:w56a' }, currentItem: { wallpaperId: 'workshop:w56a', title: 'A56' }, transitionUsed: 'crossfade' } as never });
+    changed({ payload: { monitorId: 'M1', source: { kind: 'workshop', wallpaperId: 'workshop:w56b' }, currentItem: { wallpaperId: 'workshop:w56b', title: 'B56' }, transitionUsed: 'crossfade' } as never });
+    // One-shot throwing subscriber: fires only on the FIRST update's landing.
+    let thrown = false;
+    const unsubscribe = useAppStore.subscribe((state) => {
+      if (thrown) return;
+      const src = (state.monitors?.[0] as { activeSource?: { wallpaperId?: unknown } } | undefined)?.activeSource;
+      if (src?.wallpaperId === 'workshop:w56a') {
+        thrown = true;
+        throw new Error('flush subscriber exploded56');
+      }
+    });
+    try {
+      releaseLoad();
+      await expect(initPromise).resolves.toBeTypeOf('function'); // cleanup fn, no teardown
+      expect(thrown).toBe(true); // the first update really threw at flush
+      // The SECOND queued update still landed after the throw.
+      expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: 'workshop:w56b' });
+      expect(unlistenSpies.some((un) => un.mock.calls.length > 0)).toBe(false);
+      // Queue flushed (pendingDisplayUpdates = null): a later event lands NOW.
+      changed({ payload: { monitorId: 'M1', source: { kind: 'workshop', wallpaperId: 'workshop:w56c' }, currentItem: { wallpaperId: 'workshop:w56c', title: 'C56' }, transitionUsed: 'crossfade' } as never });
+      expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: 'workshop:w56c' });
+    } finally {
+      unsubscribe();
+      releaseLoad();
+    }
+  });
+
+  it('deferred-flush source-mutation leg: mutating the wallpaper://changed SOURCE object after arrival (kind + wallpaperId rewritten while the landing waits behind a delete flight) cannot rewrite the flush — it lands the arrival snapshot source/internal item verbatim', async () => {
+    await useAppStore.getState().initAppListeners();
+    const target = 'workshop:srcmut56';
+    useAppStore.setState({
+      wallpapers: [
+        { wallpaperId: target, title: 'Original56', type: 'scene', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: 'workshop:other56', title: 'Other56', userProperties: {}, adjustments: {} } as never,
+      ],
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'workshop', wallpaperId: target }, activeWallpaperId: target } as never],
+      playlists: [],
+    });
+    let rejectDelete!: (error: Error) => void;
+    const deleteGate = new Promise<never>((_resolve, reject) => { rejectDelete = reject; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_delete_wallpaper') return deleteGate;
+      if (cmd === 'library_list_wallpapers') {
+        return [{ wallpaperId: 'workshop:other56', title: 'Other56' }, null];
+      }
+      return responses[cmd] ?? null;
+    });
+    invokeMock.mockClear();
+    const deleting = useAppStore.getState().deleteWallpaper(target);
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_delete_wallpaper')).toBe(true));
+    const source: Record<string, unknown> = { kind: 'workshop', wallpaperId: target };
+    listeners.get('wallpaper://changed')!({
+      payload: {
+        monitorId: 'M1',
+        source,
+        currentItem: { wallpaperId: target, title: 'Deferred56', type: 'video' },
+        transitionUsed: 'crossfade',
+      } as never,
+    });
+    // Mutate the SOURCE object after capture: a flush re-reading it would
+    // land kind 'none' / the mutated id instead of the arrival snapshot.
+    source.kind = 'none';
+    source.wallpaperId = 'workshop:mutated56';
+    expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: target }); // still deferred
+    rejectDelete(new Error('delete exploded56'));
+    await expect(deleting).rejects.toThrow('delete exploded56');
+    const landedMonitor = useAppStore.getState().monitors[0] as unknown as Record<string, unknown>;
+    expect(landedMonitor.activeSource).toEqual({ kind: 'workshop', wallpaperId: target }); // arrival snapshot, not mutated
+    expect(landedMonitor.activeWallpaperId).toBe(target);
+    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === target)?.title).toBe('Deferred56');
+  });
+
+  it('adjustments hostile-sibling leg: a throwing-wallpaperId sibling entry (before AND after the target) cannot abort setLocalWallpaperAdjustments — the target entry updates, hostile/sibling entries keep identity', () => {
+    const hostileBefore: Record<string, unknown> = { title: 'HostileBefore56' };
+    Object.defineProperty(hostileBefore, 'wallpaperId', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('hostile id getter exploded56'); },
+    });
+    const hostileAfter: Record<string, unknown> = { title: 'HostileAfter56' };
+    Object.defineProperty(hostileAfter, 'wallpaperId', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('hostile id getter exploded56'); },
+    });
+    const target = { wallpaperId: 'workshop:adj56', title: 'Target56', userProperties: {}, adjustments: { volume: 0.1 } };
+    const sibling = { wallpaperId: 'workshop:sib56', title: 'Sibling56', userProperties: {}, adjustments: { volume: 0.2 } };
+    useAppStore.setState({ wallpapers: [hostileBefore, target, sibling, hostileAfter] as never });
+    const adj = { volume: 0.9, muted: true } as never;
+    expect(() => useAppStore.getState().setLocalWallpaperAdjustments('workshop:adj56', adj)).not.toThrow();
+    const landed = useAppStore.getState().wallpapers as unknown[];
+    expect(landed[0]).toBe(hostileBefore);
+    expect(landed[2]).toBe(sibling);
+    expect(landed[3]).toBe(hostileAfter);
+    const landedTarget = landed[1] as { adjustments: unknown };
+    expect(landedTarget).not.toBe(target);
+    expect(landedTarget.adjustments).toBe(adj);
+  });
+
+  it('round-56 #94 nameless playlist PAYLOAD legs (full + light): a playlist_list resolution carrying a nameless entry (missing / non-string name) is malformed as a WHOLE slice — prior playlists kept BY IDENTITY, playlistsLoaded stays false, the load still resolves and every other slice lands; the healed list then lands clean', async () => {
+    const good = { playlistId: 'pl-good56', name: 'Good56', mode: 'mixed', intervalSeconds: 60, items: [] };
+    for (const light of [false, true] as const) {
+      for (const badEntry of [
+        { playlistId: 'pl-noname56', mode: 'mixed', intervalSeconds: 60, items: [] },
+        { playlistId: 'pl-noname56', name: 42, mode: 'mixed', intervalSeconds: 60, items: [] },
+        { playlistId: 'pl-noname56', name: null, mode: 'mixed', intervalSeconds: 60, items: [] },
+      ] as const) {
+        const prior = [{ playlistId: 'pl-prior56', name: 'Prior56', mode: 'mixed', intervalSeconds: 60, items: [] }] as never;
+        useAppStore.setState({ playlists: prior, playlistsLoaded: true, settings: { fpsCap: 30 } as never, loaded: false, loadFailed: false });
+        responses.playlist_list = [good, badEntry];
+        responses.settings_get = { fpsCap: 66, transitionType: 'landed56' };
+        await expect(useAppStore.getState().refreshAll(light ? { light: true } : {})).resolves.toBeUndefined();
+        const failed = useAppStore.getState();
+        expect(failed.playlists, `${light ? 'light' : 'full'} nameless`).toBe(prior); // identity kept, good entry never lands either
+        // Full: the malformed slice settles loaded=false. Light never
+        // fetches playlists at all — the gate is simply untouched.
+        expect(failed.playlistsLoaded, light ? 'light untouched' : 'full soft-fail').toBe(light ? true : false);
+        expect(failed.loaded).toBe(true);
+        // Other slices still land around the soft-failed playlists slice.
+        expect(failed.settings).toMatchObject({ fpsCap: 66 });
+        // Heal: the valid list lands (snapshot copies) and the gate sets.
+        responses.playlist_list = [good];
+        await expect(useAppStore.getState().refreshAll(light ? { light: true } : {})).resolves.toBeUndefined();
+        const healed = useAppStore.getState();
+        if (!light) {
+          expect(healed.playlistsLoaded).toBe(true);
+          expect(healed.playlists.map((p) => p.playlistId)).toEqual(['pl-good56']);
+        } else {
+          expect(healed.playlists).toBe(prior); // light heal never touches the slice
+          expect(healed.settings).toMatchObject({ fpsCap: 66 });
+        }
+      }
+    }
+    delete responses.playlist_list;
+    delete responses.settings_get;
+  });
+});

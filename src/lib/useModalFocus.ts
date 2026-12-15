@@ -1319,13 +1319,13 @@ function hasAuthorRuleForProperty(el: Element, property: string): boolean {
     }
     ancestorFp = parts.length > 0 ? parts.join('>') : '-';
   } catch { ancestorFp = '?'; }
-  // Cheap cache lookup BEFORE the full sibling signature (round-49):
-  // sheets+viewport+el+ancestor (with sibling indices) plus the
-  // cheap sibling part (identity index/total + first/last/prev/next
-  // shallow fingerprints) is computed first; a cached verdict keyed
-  // by exactly that cheap string returns WITHOUT walking and
-  // fingerprinting every sibling. Only a cheap miss pays for the
-  // full all-siblings walk below.
+  // Cheap key prefix BEFORE the full sibling signature (round-49,
+  // amended round-56): sheets+viewport+el+ancestor (with sibling
+  // indices) plus the cheap sibling part (identity index/total +
+  // first/last/prev/next shallow fingerprints) rides inside the full
+  // signature below — but a cheap-only MATCH no longer returns early:
+  // the cheap sample misses middle siblings, so every hit must first
+  // match the full all-siblings signature.
   const cheapKey = ((): string => {
     let cheapSib = '?';
     try {
@@ -1375,10 +1375,11 @@ function hasAuthorRuleForProperty(el: Element, property: string): boolean {
     } catch { cheapSib = '?'; }
     return `${signature}|el:${elFp}|anc:${ancestorFp}|cheap:${cheapSib}`;
   })();
-  try {
-    const cheapHit = authorRulePropertyCache.get(el)?.get(property);
-    if (cheapHit && cheapHit.cheapKey !== undefined && cheapHit.cheapKey === cheapKey) return cheapHit.value;
-  } catch { /* cache unreadable: fall through to the full signature */ }
+  // NO cheap-hit early return (round-56): the cheap key samples only
+  // idx/total/first/last/prev/next, so a change to any other sibling
+  // (a general-sibling/pseudo-class match further out) returned the
+  // stale verdict. A cheap hit now still pays for — and must match —
+  // the FULL sibling signature computed below before it can return.
   let siblingFp = '?';
   try {
     const prevSib = (el as Element).previousElementSibling;
@@ -1421,28 +1422,14 @@ function hasAuthorRuleForProperty(el: Element, property: string): boolean {
       }
       totalPart = String(idx + 1 + nextCount);
       const allSiblingsText = [...prevParts.reverse(), nodeFingerprint(el, 0, false), ...nextParts].join('|');
-      // Length + SAMPLED WINDOWS hash (round-49): hashing only the
-      // first 8192 chars made a tail-only sibling change (same total
-      // length) invisible. The sampled windows cover the head, the
-      // TAIL, and strided quarter windows, so a change in any region
-      // of a long sibling text moves the hash (length already pins
-      // the total size) without hashing the whole joined string.
+      // COMPLETE-set hash (round-56): hashing sampled windows (head,
+      // tail, strided quarters) left inter-window gaps where a sibling
+      // change stayed invisible at the same total length. The joined
+      // text is already built in full above, so hash EVERY character —
+      // no window gaps: any sibling difference moves the hash.
       let allHash = 5381;
-      const hashWindow = (from: number, to: number): void => {
-        const start = Math.max(0, from);
-        const end = Math.min(allSiblingsText.length, to);
-        for (let i = start; i < end; i += 1) allHash = ((allHash * 33) ^ allSiblingsText.charCodeAt(i)) >>> 0;
-        // Window separator: mixing the boundary keeps a window shift
-        // from aliasing with the neighbouring window's content.
-        allHash = ((allHash * 33) ^ 35) >>> 0;
-      };
-      hashWindow(0, 8192);
-      if (allSiblingsText.length > 8192) {
-        hashWindow(allSiblingsText.length - 8192, allSiblingsText.length);
-        for (const fraction of [0.25, 0.5, 0.75]) {
-          const center = Math.floor(allSiblingsText.length * fraction);
-          hashWindow(center - 1024, center + 1024);
-        }
+      for (let i = 0; i < allSiblingsText.length; i += 1) {
+        allHash = ((allHash * 33) ^ allSiblingsText.charCodeAt(i)) >>> 0;
       }
       allHashPart = `${allSiblingsText.length}:${allHash.toString(36)}`;
       try {

@@ -6632,6 +6632,215 @@ mod tests {
     }
 
     #[test]
+    fn transition_secs_direct_breaks_snapshot_equality_and_is_copied_by_of() {
+        // Slice 97 provenance pin: `transition_secs_direct` is part of the
+        // snapshot identity, not a sidecar. Two runtimes equal in every
+        // field except provenance must NOT match — a restore guard keyed on
+        // the snapshot would otherwise reinstall a routed transition over
+        // a direct set on the span source (or vice versa).
+        let mut direct = MonitorRuntime::default();
+        direct.transition_secs = Some(2.0);
+        direct.transition_secs_direct = true;
+        let mut routed = direct.clone();
+        routed.transition_secs_direct = false;
+
+        let direct_snap = SpanSourceSnapshot::of(&direct);
+        assert_eq!(
+            direct_snap.transition_secs, direct.transition_secs,
+            "`of` copies the transition value"
+        );
+        assert!(
+            direct_snap.transition_secs_direct,
+            "`of` copies the direct provenance"
+        );
+        assert!(direct_snap.matches(&direct));
+        assert!(direct_snap.matches_snapshot(&SpanSourceSnapshot::of(&direct)));
+
+        let routed_snap = SpanSourceSnapshot::of(&routed);
+        assert!(
+            !routed_snap.transition_secs_direct,
+            "`of` copies routed provenance"
+        );
+        assert!(
+            !direct_snap.matches(&routed),
+            "direct vs routed provenance breaks `matches`"
+        );
+        assert!(
+            !direct_snap.matches_snapshot(&routed_snap),
+            "direct vs routed provenance breaks `matches_snapshot`"
+        );
+        assert!(!routed_snap.matches_snapshot(&direct_snap));
+
+        // The bits-equal NaN case: equal transition bits still do not match
+        // across provenance.
+        let mut nan_direct = MonitorRuntime::default();
+        nan_direct.transition_secs = Some(f32::NAN);
+        nan_direct.transition_secs_direct = true;
+        let mut nan_routed = nan_direct.clone();
+        nan_routed.transition_secs_direct = false;
+        assert!(SpanSourceSnapshot::of(&nan_direct).matches(&nan_direct));
+        assert!(!SpanSourceSnapshot::of(&nan_direct).matches(&nan_routed));
+    }
+
+    #[test]
+    fn restore_clobbered_entry_copies_transition_provenance() {
+        // Slice 97: a restore reinstalls provenance together with the
+        // value. With a `previous` snapshot both come from it; entry-less
+        // (`previous: None`) a direct set survives with its value while a
+        // routed transition resets to the global default.
+        fn entry(
+            previous: Option<SpanSourceSnapshot>,
+            written: SpanSourceSnapshot,
+        ) -> ClobberedSpanSource {
+            ClobberedSpanSource {
+                previous,
+                written,
+                paired_uniforms: None,
+                landed: false,
+                seq: 1,
+            }
+        }
+
+        // previous: Some — routed written (3.0, not direct) restores to the
+        // previous direct set (1.5, direct): value and flag both copy.
+        let mut written_rt = MonitorRuntime::default();
+        written_rt.transition_secs = Some(3.0);
+        written_rt.transition_secs_direct = false;
+        let written = SpanSourceSnapshot::of(&written_rt);
+        let mut previous = written.clone();
+        previous.transition_secs = Some(1.5);
+        previous.transition_secs_direct = true;
+        let mut monitors = HashMap::from([("A".to_string(), written_rt)]);
+        assert!(restore_clobbered_entry(
+            &mut monitors,
+            "A",
+            entry(Some(previous), written)
+        ));
+        let restored = &monitors["A"];
+        assert_eq!(restored.transition_secs, Some(1.5));
+        assert!(
+            restored.transition_secs_direct,
+            "the previous snapshot's direct provenance is installed"
+        );
+
+        // previous: None + direct live value — preserved verbatim (it had
+        // no snapshot to carry it), while routed source fields still reset.
+        let mut direct_rt = MonitorRuntime::default();
+        direct_rt.source = WallpaperSource::Workshop {
+            wallpaper_id: "routed".into(),
+        };
+        direct_rt.transition_secs = Some(4.0);
+        direct_rt.transition_secs_direct = true;
+        let written = SpanSourceSnapshot::of(&direct_rt);
+        let mut monitors = HashMap::from([("A".to_string(), direct_rt)]);
+        assert!(restore_clobbered_entry(
+            &mut monitors,
+            "A",
+            entry(None, written)
+        ));
+        let restored = &monitors["A"];
+        assert_eq!(
+            restored.transition_secs,
+            Some(4.0),
+            "direct value preserved"
+        );
+        assert!(
+            restored.transition_secs_direct,
+            "direct provenance preserved"
+        );
+        assert_eq!(restored.source, MonitorRuntime::default().source);
+
+        // previous: None + routed live value — resets to the default
+        // (`None` = global setting) instead of leaking onto the source.
+        let mut routed_rt = MonitorRuntime::default();
+        routed_rt.transition_secs = Some(4.0);
+        routed_rt.transition_secs_direct = false;
+        let written = SpanSourceSnapshot::of(&routed_rt);
+        let mut monitors = HashMap::from([("A".to_string(), routed_rt)]);
+        assert!(restore_clobbered_entry(
+            &mut monitors,
+            "A",
+            entry(None, written)
+        ));
+        let restored = &monitors["A"];
+        assert_eq!(
+            restored.transition_secs,
+            MonitorRuntime::default().transition_secs
+        );
+        assert!(!restored.transition_secs_direct);
+    }
+
+    #[test]
+    fn direct_routed_and_materialized_transitions_carry_provenance() {
+        // Slice 97: provenance follows the write path, through the public
+        // host API. Direct (unrouted) sets stamp `true`; routed writes for
+        // a span target stamp `false` on the span source — including when
+        // they overwrite an earlier direct set, and a later direct set
+        // overwriting a routed one (latest write wins).
+        let host = WallpaperHost::new();
+        host.set_transition_secs("B", Some(3.25));
+        let b = host.monitor("B").unwrap();
+        assert_eq!(b.transition_secs, Some(3.25));
+        assert!(b.transition_secs_direct, "unrouted set is direct");
+
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        host.set_source(
+            "B",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene".into(),
+            },
+            Some("scene".into()),
+            CompositorUniforms::default(),
+        );
+        host.set_transition_secs("B", Some(2.5));
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.transition_secs, Some(2.5));
+        assert!(
+            !a.transition_secs_direct,
+            "routed set installs routed provenance on the span source"
+        );
+        // Direct overwrite on the source itself flips provenance back...
+        host.set_transition_secs("A", Some(4.0));
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.transition_secs, Some(4.0));
+        assert!(
+            a.transition_secs_direct,
+            "direct set on the source is direct"
+        );
+        // ...and a routed write after it flips it routed again.
+        host.set_transition_secs("B", Some(2.5));
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.transition_secs, Some(2.5));
+        assert!(
+            !a.transition_secs_direct,
+            "latest write (routed) wins provenance"
+        );
+
+        // Materialization onto a target always installs routed provenance,
+        // even when the snapshot it materializes carries a direct flag:
+        // the value reaching the target came through a routed write.
+        let mut written_rt = MonitorRuntime::default();
+        written_rt.transition_secs = Some(9.0);
+        written_rt.transition_secs_direct = true;
+        let written = SpanSourceSnapshot::of(&written_rt);
+        let mut monitors: HashMap<String, MonitorRuntime> = HashMap::new();
+        assert!(WallpaperHost::materialize_written(
+            &mut monitors,
+            false,
+            &[],
+            &("A".to_string(), "B".to_string()),
+            &written,
+        ));
+        let b = &monitors["B"];
+        assert_eq!(b.transition_secs, Some(9.0));
+        assert!(
+            !b.transition_secs_direct,
+            "materialized transition is routed on the target, not direct"
+        );
+    }
+
+    #[test]
     fn direct_transition_secs_survives_a_pending_routed_restore() {
         let host = WallpaperHost::new();
         host.set_span_source(Some("A".to_string()));

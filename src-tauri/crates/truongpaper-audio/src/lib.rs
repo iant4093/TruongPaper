@@ -676,6 +676,8 @@ mod cpal_backend {
     use parking_lot::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    #[cfg(target_os = "windows")]
+    use std::time::{Duration, Instant};
 
     /// Whether the device started on (identified by the name stored
     /// at `start`) is definitively absent from the current candidate
@@ -698,6 +700,33 @@ mod cpal_backend {
             }
         }
         saw_known
+    }
+
+    /// Whether the just-played stream's start already failed via its
+    /// error callback. On WASAPI, `cpal`'s `Stream::play` only QUEUES
+    /// the play command: the actual `IAudioClient::Start()` runs on
+    /// the stream thread, and a failure there surfaces asynchronously
+    /// through the error callback (which sets `failed`) while `play`
+    /// itself returned `Ok`. Give that thread a brief grace window to
+    /// report before the candidate is trusted — otherwise `start`
+    /// returns success on a dead stream and every restart re-picks
+    /// the same failing candidate first. On other platforms `play`
+    /// starts synchronously, so the flag is already final. A failure
+    /// landing after the grace window still sets `failed` for
+    /// `needs_restart` to act on; the window only decides whether
+    /// THIS candidate is accepted or the loop falls through.
+    #[cfg(target_os = "windows")]
+    fn async_start_failed(failed: &AtomicBool) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(50);
+        while !failed.load(Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        failed.load(Ordering::Relaxed)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn async_start_failed(failed: &AtomicBool) -> bool {
+        failed.load(Ordering::Relaxed)
     }
 
     /// Holds the live `cpal::Stream` (kept alive until [`LoopbackBackend::stop`]).
@@ -728,6 +757,11 @@ mod cpal_backend {
             let mut last_error = String::from("unsupported loopback sample format");
             for (device, configs) in &candidates {
                 for config in configs {
+                    // Fresh failure flag per candidate: a previous
+                    // candidate's asynchronous error (or a synchronous
+                    // play/build failure's callback) must not poison
+                    // this attempt's verdict.
+                    self.failed.store(false, Ordering::Relaxed);
                     let sample_rate = config.sample_rate().0 as f32;
                     let Some(stream) = build_capture_stream(
                         device,
@@ -746,6 +780,31 @@ mod cpal_backend {
                     };
                     match stream.play() {
                         Ok(()) => {
+                            // WASAPI: `play()` returning `Ok` only means
+                            // the start command was queued — a failed
+                            // `Start()` reports through the error
+                            // callback instead. Treat that like a play
+                            // failure and fall through to the next
+                            // candidate (the dropped stream's thread is
+                            // joined by its `Drop`, so its callback
+                            // cannot fire into the next attempt).
+                            if async_start_failed(&self.failed) {
+                                last_error = format!(
+                                    "start failed for {} @ {} Hz (stream error during start)",
+                                    device.name().unwrap_or_default(),
+                                    config.sample_rate().0
+                                );
+                                tracing::warn!(
+                                    "Audio loopback start failed ({last_error}); trying next candidate"
+                                );
+                                continue;
+                            }
+                            // Success: clear any stale failure (e.g. a
+                            // rejected earlier candidate's callback that
+                            // landed after its attempt) so
+                            // `needs_restart` does not restart-loop on a
+                            // healthy stream.
+                            self.failed.store(false, Ordering::Relaxed);
                             self.device_name = device.name().ok();
                             self.stream = Some(stream);
                             return Ok(sample_rate);
@@ -1005,7 +1064,8 @@ mod cpal_backend {
 
     #[cfg(test)]
     mod tests {
-        use super::started_device_missing;
+        use super::{async_start_failed, started_device_missing};
+        use std::sync::atomic::AtomicBool;
 
         fn names(list: &[&str]) -> Vec<Option<String>> {
             list.iter().map(|s| Some(s.to_string())).collect()
@@ -1038,6 +1098,16 @@ mod cpal_backend {
                 Some("BlackHole 2ch"),
                 &[None, Some("Loopback".into())]
             ));
+        }
+
+        #[test]
+        fn async_start_failed_mirrors_the_failed_flag() {
+            // The error callback is the only channel a failed WASAPI
+            // `Start()` reports on (play only queues the command), so
+            // the verdict is exactly the flag: set means this
+            // candidate must fall through to the next one.
+            assert!(async_start_failed(&AtomicBool::new(true)));
+            assert!(!async_start_failed(&AtomicBool::new(false)));
         }
     }
 }

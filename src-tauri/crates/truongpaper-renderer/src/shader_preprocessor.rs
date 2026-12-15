@@ -1265,15 +1265,18 @@ fn joined_varying_decl_lines(src: &str) -> Vec<String> {
     out
 }
 
-/// Rule 4: Upgrades `varying vec2 <name>;` in the vertex shader to `varying vec4 <name>;`
-/// whenever the fragment shader declares `varying vec4 <name>;`, and wraps bare assignments
-/// `<name> = <rhs>;` into `<name> = vec4(<rhs>, 0.0, 1.0);`.
+/// Rule 4: Upgrades a vertex varying to the fragment shader's wider
+/// declared width (`vec2`→`vec4`, `vec3`→`vec4`, `vec2`→`vec3`, …)
+/// whenever the fragment declares the same name wider, and wraps bare
+/// assignments `<name> = <rhs>;` into the target-width constructor
+/// (`vec4(<rhs>, 0.0, 1.0)`, `vec3(<rhs>, 1.0)`, …).
 #[allow(clippy::never_loop)] // single-iteration loop preserving the old prefix-loop breaks
 pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> String {
-    // Fragment varyings declared vec4, grouped declarators included; comments ignored.
+    // Fragment varying widths by name (widest declaration wins for a
+    // repeated name), grouped declarators included; comments ignored.
     // Joined logical lines: a wrapped grouped declaration's continuation
     // declarators (`varying vec4 v_A,\n v_B;`) are on the list too.
-    let mut frag_vec4_varyings: Vec<String> = Vec::new();
+    let mut frag_widths: HashMap<String, usize> = HashMap::new();
     // Whole-source masked twin of the joined lines (aligned 1:1):
     // block-comment state carried across pass-through lines blanks a
     // declaration sitting on a continuation line of a multi-line
@@ -1294,8 +1297,8 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
         // boundary (offsets are irrelevant here — names come from the
         // masked segments themselves).
         for seg in masked_line.split([';', '{', '}']) {
-            if let Some((_, _, rest)) = parse_varying_decl(seg.trim())
-                .filter(|decl| decl.1 == 4 && matches!(decl.0, "varying" | "in"))
+            if let Some((_, frag_width, rest)) =
+                parse_varying_decl(seg.trim()).filter(|decl| matches!(decl.0, "varying" | "in"))
             {
                 for segment in split_top_level_commas(rest.trim()) {
                     // Comment-led declarator (`varying vec4 a, /*c*/ v_B;`):
@@ -1308,8 +1311,11 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
                             .next()
                             .unwrap_or(token)
                             .trim();
-                        if is_ident(base) && !frag_vec4_varyings.iter().any(|n| n == base) {
-                            frag_vec4_varyings.push(base.to_string());
+                        if is_ident(base) {
+                            let entry = frag_widths.entry(base.to_string()).or_insert(frag_width);
+                            if frag_width > *entry {
+                                *entry = frag_width;
+                            }
                         }
                     }
                 }
@@ -1317,11 +1323,12 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
         }
     }
 
-    if frag_vec4_varyings.is_empty() {
+    if frag_widths.is_empty() {
         return vert_src.to_string();
     }
 
     let mut upgraded_names: Vec<String> = Vec::new();
+    let mut upgraded_targets: HashMap<String, usize> = HashMap::new();
     let mut out_lines = Vec::new();
 
     // Joined logical lines (both stages): upgrading a wrapped grouped
@@ -1393,9 +1400,10 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
                 .to_string()
         };
 
-        // First statement-boundary segment holding a linked vec2
-        // declaration needing the upgrade: `(seg_start, seg_end,
-        // kind, declarator segments, upgraded names)` in `core`
+        // First statement-boundary segment holding a linked declaration
+        // narrower than its fragment width needing the upgrade:
+        // `(seg_start, seg_end, lead_end, kind, declarator segments,
+        // upgraded names, interp prefix, vert width)` in `core`
         // offsets (`core` aligns with `trimmed` at its start).
         let mut found: Option<(
             usize,
@@ -1405,6 +1413,7 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
             Vec<String>,
             Vec<String>,
             String,
+            usize,
         )> = None;
         {
             // Masked boundary scan (byte-length preserving, so offsets
@@ -1419,8 +1428,8 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
                 if boundary {
                     let _seg = core[seg_start..idx].trim();
                     let masked_seg_text = masked_core[seg_start..idx].trim();
-                    if let Some((kind, _, rest)) = parse_varying_decl(masked_seg_text)
-                        .filter(|decl| decl.1 == 2 && matches!(decl.0, "varying" | "out"))
+                    if let Some((kind, vert_width, rest)) = parse_varying_decl(masked_seg_text)
+                        .filter(|decl| matches!(decl.0, "varying" | "out"))
                     {
                         let segments: Vec<String> = split_top_level_commas(rest.trim())
                             .into_iter()
@@ -1430,7 +1439,10 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
                         let upgraded_here: Vec<String> = segments
                             .iter()
                             .map(|s| base_of(s))
-                            .filter(|b| !b.is_empty() && frag_vec4_varyings.contains(b))
+                            .filter(|b| {
+                                !b.is_empty()
+                                    && frag_widths.get(b).is_some_and(|&fw| fw > vert_width)
+                            })
                             .collect();
                         if !upgraded_here.is_empty() {
                             // Preserve interpolation qualifiers
@@ -1499,6 +1511,7 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
                                 segments,
                                 upgraded_here,
                                 interp_prefix,
+                                vert_width,
                             ));
                             break;
                         }
@@ -1508,8 +1521,16 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
                 idx += 1;
             }
         }
-        let Some((seg_start, seg_end, lead_end, kind, segments, upgraded_here, interp_prefix)) =
-            found
+        let Some((
+            seg_start,
+            seg_end,
+            lead_end,
+            kind,
+            segments,
+            upgraded_here,
+            interp_prefix,
+            vert_width,
+        )) = found
         else {
             // Bare (compound) assignments to an upgraded varying are
             // rewritten in a second pass below, once every declaration
@@ -1537,10 +1558,18 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
         let suffix = core[suffix_start.min(core.len())..].trim();
         let last = segments.len().saturating_sub(1);
         for (idx, seg) in segments.iter().enumerate() {
-            let ty = if upgraded_here.contains(&base_of(seg)) {
-                "vec4"
+            let base = base_of(seg);
+            let ty = if upgraded_here.contains(&base) {
+                let target = frag_widths.get(&base).copied().unwrap_or(4);
+                if target == 1 {
+                    "float".to_string()
+                } else {
+                    format!("vec{target}")
+                }
+            } else if vert_width == 1 {
+                "float".to_string()
             } else {
-                "vec2"
+                format!("vec{vert_width}")
             };
             out_lines.push(format!(
                 "{indent}{interp_prefix}{kind} {ty} {seg};{}",
@@ -1554,6 +1583,9 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
         for name in &upgraded_here {
             if !upgraded_names.contains(name) {
                 upgraded_names.push(name.clone());
+            }
+            if let Some(&target) = frag_widths.get(name) {
+                upgraded_targets.insert(name.clone(), target);
             }
         }
         if !suffix.is_empty() {
@@ -1586,8 +1618,8 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
     // `vec4(a, 0.0, 1.0)` — too many components).
     let upgraded_src = out_lines.join("\n");
     let mut widths = declared_vector_widths(&upgraded_src);
-    for name in &upgraded_names {
-        widths.insert(name.clone(), 4);
+    for (name, &target) in &upgraded_targets {
+        widths.insert(name.clone(), target);
     }
     let array_dims = declared_array_names(&upgraded_src);
     let fn_returns = declared_function_return_widths(&upgraded_src);
@@ -1598,7 +1630,13 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
     logical_line_chunks(&upgraded_src)
         .iter()
         .map(|(_, chunk)| {
-            rewrite_linked_assignments(chunk, &upgraded_names, &widths, &array_dims, &fn_returns)
+            rewrite_linked_assignments_to(
+                chunk,
+                &upgraded_targets,
+                &widths,
+                &array_dims,
+                &fn_returns,
+            )
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -1676,8 +1714,36 @@ fn joined_declaration_code(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
     let mut i = 0usize;
+    // `#…` directive lines are stripped (newline kept): the segment
+    // scans split the joined code at `;`/`{`/`}` and read the first
+    // token of each segment as the declaration type, so a directive
+    // line directly ahead of a declaration glued onto it
+    // (`#define N 2\nvec4 v;` read type `#define` and dropped `v`).
+    let mut at_line_start = true;
     while i < bytes.len() {
         match bytes[i] {
+            b'#' if at_line_start => {
+                // Skip to the terminating newline (left for the
+                // generic arm, which emits it); a `\` continuation
+                // keeps the directive (and the skip) on the next
+                // physical line.
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\n' => break,
+                        b'\\' => {
+                            i += 1;
+                            if bytes.get(i) == Some(&b'\r') {
+                                i += 1;
+                            }
+                            if bytes.get(i) == Some(&b'\n') {
+                                out.push('\n');
+                                i += 1;
+                            }
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
             b'"' => {
                 // Copy the string literal verbatim (escapes honoured).
                 let start = i;
@@ -1701,6 +1767,7 @@ fn joined_declaration_code(src: &str) -> String {
                     }
                 }
                 out.push_str(&src[start..i]);
+                at_line_start = false;
             }
             b'/' if bytes.get(i + 1) == Some(&b'/') => {
                 // Line comment: skip to (but keep) the newline.
@@ -1722,12 +1789,19 @@ fn joined_declaration_code(src: &str) -> String {
                         i += 1;
                     }
                 }
+                at_line_start = false;
             }
             b if b < 0x80 => {
+                if bytes[i] == b'\n' {
+                    at_line_start = true;
+                } else if !matches!(bytes[i], b' ' | b'\t' | b'\r') {
+                    at_line_start = false;
+                }
                 out.push(b as char);
                 i += 1;
             }
             _ => {
+                at_line_start = false;
                 let ch_len = src[i..].chars().next().map(char::len_utf8).unwrap_or(1);
                 out.push_str(&src[i..i + ch_len]);
                 i += ch_len;
@@ -3471,6 +3545,7 @@ fn top_level_ternary_bounds(expr: &str) -> Option<(usize, usize)> {
     None
 }
 
+#[allow(dead_code)] // vec4-target compat wrapper (tests)
 fn widen_narrow_binary_operand(
     rhs: &str,
     var_name: &str,
@@ -3478,7 +3553,7 @@ fn widen_narrow_binary_operand(
     array_dims: &HashMap<String, usize>,
     fn_returns: &HashMap<String, usize>,
 ) -> Option<String> {
-    widen_narrow_binary_operand_depth(rhs, var_name, widths, array_dims, fn_returns, 0)
+    widen_narrow_binary_operand_depth(rhs, var_name, widths, array_dims, fn_returns, 0, 4)
 }
 
 fn widen_narrow_binary_operand_depth(
@@ -3488,6 +3563,7 @@ fn widen_narrow_binary_operand_depth(
     array_dims: &HashMap<String, usize>,
     fn_returns: &HashMap<String, usize>,
     depth: usize,
+    target_width: usize,
 ) -> Option<String> {
     if depth > MAX_EXPR_RECURSION_DEPTH {
         return None;
@@ -3505,6 +3581,7 @@ fn widen_narrow_binary_operand_depth(
                     array_dims,
                     fn_returns,
                     depth + 1,
+                    target_width,
                 )?;
                 return Some(format!("({changed})"));
             }
@@ -3528,6 +3605,7 @@ fn widen_narrow_binary_operand_depth(
             array_dims,
             fn_returns,
             depth + 1,
+            target_width,
         );
         let else_changed = widen_narrow_binary_operand_depth(
             else_b,
@@ -3536,6 +3614,7 @@ fn widen_narrow_binary_operand_depth(
             array_dims,
             fn_returns,
             depth + 1,
+            target_width,
         );
         if then_changed.is_some() || else_changed.is_some() {
             return Some(format!(
@@ -3691,6 +3770,7 @@ fn widen_narrow_binary_operand_depth(
             array_dims,
             fn_returns,
             depth + 1,
+            target_width,
         );
         let right_changed = widen_narrow_binary_operand_depth(
             right,
@@ -3699,6 +3779,7 @@ fn widen_narrow_binary_operand_depth(
             array_dims,
             fn_returns,
             depth + 1,
+            target_width,
         );
         if left_changed.is_some() || right_changed.is_some() {
             return Some(format!(
@@ -3712,13 +3793,17 @@ fn widen_narrow_binary_operand_depth(
         }
         let lw = widening_rhs_width(left, var_name, widths, array_dims, fn_returns);
         let rw = widening_rhs_width(right, var_name, widths, array_dims, fn_returns);
-        let widen =
-            |side: &str, w: usize| format!("vec4({side}, {})", vec!["0.0"; 4 - w].join(", "));
+        let widen = |side: &str, w: usize| {
+            format!(
+                "vec{target_width}({side}, {})",
+                vec!["0.0"; target_width - w].join(", ")
+            )
+        };
         return match (lw, rw) {
-            (Some(4), Some(w)) if (2..=3).contains(&w) => {
+            (Some(t), Some(w)) if t == target_width && (2..target_width).contains(&w) => {
                 Some(format!("{left} {op_text} {}", widen(right, w)))
             }
-            (Some(w), Some(4)) if (2..=3).contains(&w) => {
+            (Some(w), Some(t)) if t == target_width && (2..target_width).contains(&w) => {
                 Some(format!("{} {op_text} {right}", widen(left, w)))
             }
             _ => None,
@@ -3784,6 +3869,7 @@ fn widen_narrow_binary_operand_depth(
                         array_dims,
                         fn_returns,
                         depth + 1,
+                        target_width,
                     ) {
                         Some(changed) => {
                             any = true;
@@ -3807,6 +3893,7 @@ fn widen_narrow_binary_operand_depth(
                 array_dims,
                 fn_returns,
                 depth + 1,
+                target_width,
             ) {
                 // `open`/`close` are byte indices of ASCII delimiters.
                 return Some(format!("{}{changed}{}", &expr[..=open], &expr[close..]));
@@ -3828,7 +3915,22 @@ fn rewrite_linked_assignments(
     array_dims: &HashMap<String, usize>,
     fn_returns: &HashMap<String, usize>,
 ) -> String {
-    if names.is_empty() {
+    // Legacy entry: every named varying upgrades to vec4.
+    let targets: HashMap<String, usize> = names.iter().map(|n| (n.clone(), 4)).collect();
+    rewrite_linked_assignments_to(line, &targets, widths, array_dims, fn_returns)
+}
+
+/// [`rewrite_linked_assignments`] with a per-name target width (the
+/// fragment width the vertex varying was upgraded to): a vec3 target
+/// wraps with one filler through `vec3(…)`, a vec2 target with two.
+fn rewrite_linked_assignments_to(
+    line: &str,
+    targets: &HashMap<String, usize>,
+    widths: &HashMap<String, usize>,
+    array_dims: &HashMap<String, usize>,
+    fn_returns: &HashMap<String, usize>,
+) -> String {
+    if targets.is_empty() {
         return line.to_string();
     }
     let (mut code, comment) = strip_chunk_comments(line, false);
@@ -3839,7 +3941,14 @@ fn rewrite_linked_assignments(
     // every splice below (offsets into `code` stay valid).
     let mut masked_code = strip_comments(&code);
     let mut changed = false;
-    for var_name in names {
+    // Sorted for determinism (map iteration order is unspecified).
+    let mut ordered_names: Vec<&String> = targets.keys().collect();
+    ordered_names.sort();
+    for var_name in ordered_names {
+        let target_width = targets[var_name.as_str()];
+        if target_width < 2 {
+            continue;
+        }
         let mut search_from = 0usize;
         while let Some(rel) = masked_code[search_from..].find(var_name.as_str()) {
             let idx = search_from + rel;
@@ -3989,14 +4098,21 @@ fn rewrite_linked_assignments(
             else {
                 continue;
             };
-            if rhs_width >= 4 {
-                // Width-4 RHS through the upgraded LHS itself with a
+            if rhs_width >= target_width {
+                // Target-width RHS through the upgraded LHS itself with a
                 // narrower vector operand (`v_X = v_X + uv`): skipping
                 // left a GLSL-invalid vec4+vec2 mix. Widen the narrow
-                // operand to vec4 instead of wrapping the whole RHS.
-                if let Some(widened) =
-                    widen_narrow_binary_operand(rhs, var_name, widths, array_dims, fn_returns)
-                {
+                // operand to the target width instead of wrapping the
+                // whole RHS.
+                if let Some(widened) = widen_narrow_binary_operand_depth(
+                    rhs,
+                    var_name,
+                    widths,
+                    array_dims,
+                    fn_returns,
+                    0,
+                    target_width,
+                ) {
                     let lhs = &code[idx..idx + target_len];
                     let replacement = format!("{lhs} {op} {widened}");
                     code = format!("{}{}{}", &code[..idx], replacement, &code[semi..]);
@@ -4006,7 +4122,7 @@ fn rewrite_linked_assignments(
                 }
                 continue;
             }
-            let fillers = 4 - rhs_width;
+            let fillers = target_width - rhs_width;
             let suffix = match op {
                 "=" => {
                     let mut parts = vec!["0.0"; fillers];
@@ -4026,12 +4142,20 @@ fn rewrite_linked_assignments(
             // widest branch first (the whole-RHS vec4 wrap below cannot
             // repair a mismatched-branch ternary inside it).
             let rhs_repaired = if top_level_ternary_bounds(rhs).is_some() {
-                widen_narrow_binary_operand(rhs, var_name, widths, array_dims, fn_returns)
-                    .unwrap_or_else(|| rhs.to_string())
+                widen_narrow_binary_operand_depth(
+                    rhs,
+                    var_name,
+                    widths,
+                    array_dims,
+                    fn_returns,
+                    0,
+                    target_width,
+                )
+                .unwrap_or_else(|| rhs.to_string())
             } else {
                 rhs.to_string()
             };
-            let replacement = format!("{lhs} {op} vec4({rhs_repaired}{suffix})");
+            let replacement = format!("{lhs} {op} vec{target_width}({rhs_repaired}{suffix})");
             code = format!("{}{}{}", &code[..idx], replacement, &code[semi..]);
             masked_code = strip_comments(&code);
             search_from = idx + replacement.len();
@@ -10984,7 +11108,12 @@ impl CondActivity {
             }
             i += 1;
         }
-        simple_preproc_cond(arg, &self.defined, &self.int_values)
+        simple_preproc_cond_with_undefined(
+            arg,
+            &self.defined,
+            &self.int_values,
+            &self.known_undefined,
+        )
     }
 
     fn begin_conditional(&mut self, kw: &str, arg: &str) {
@@ -12558,6 +12687,7 @@ struct PreprocCondParser<'a> {
     pos: usize,
     defined: &'a HashSet<String>,
     int_defines: &'a HashMap<String, i64>,
+    known_undefined: &'a HashSet<String>,
     depth: usize,
 }
 
@@ -12854,6 +12984,12 @@ impl<'a> PreprocCondParser<'a> {
                     // Bare defined name (no int value tracked): truthy
                     // in boolean position, as before.
                     Some(1)
+                } else if self.known_undefined.contains(&name) {
+                    // Bare name provably `#undef`ed upstream: its
+                    // preprocessor value is 0, so `#if NAME` is
+                    // provably false (and `#if !NAME` / `#if NAME == 0`
+                    // provably true) instead of unknown.
+                    Some(0)
                 } else {
                     None
                 }
@@ -12877,6 +13013,18 @@ fn simple_preproc_cond(
     defined: &HashSet<String>,
     int_defines: &HashMap<String, i64>,
 ) -> Option<bool> {
+    simple_preproc_cond_with_undefined(expr, defined, int_defines, &HashSet::new())
+}
+
+/// [`simple_preproc_cond`] with the caller's known-undefined set:
+/// bare names in it evaluate to 0 (provable), while names in neither
+/// set stay unknown (`None`).
+fn simple_preproc_cond_with_undefined(
+    expr: &str,
+    defined: &HashSet<String>,
+    int_defines: &HashMap<String, i64>,
+    known_undefined: &HashSet<String>,
+) -> Option<bool> {
     let expr = split_real_line_comment(expr, false).0.trim();
     if expr.is_empty() {
         return None;
@@ -12886,6 +13034,7 @@ fn simple_preproc_cond(
         pos: 0,
         defined,
         int_defines,
+        known_undefined,
         depth: 0,
     };
     let value = parser.parse_or()?;
@@ -12945,7 +13094,61 @@ fn upgrade_to_naga_glsl450(
     let mut sizing_overflow = false;
 
     for (src, stage_int_defines) in [(vert_src, &vert_int_defines), (frag_src, &frag_int_defines)] {
+        // Provable branch activity (like the define/const collectors):
+        // a uniform in a provably-dead branch (`#if 0`, `#ifdef X`
+        // after a definite `#undef X`, bare `#if X` with X known
+        // undefined, …) contributes nothing, instead of winning the
+        // first-wins dedupe below ahead of the live declaration of
+        // the same name. Unknown conditions keep the legacy
+        // collect-both-branches behaviour.
+        let mut activity = CondActivity::new();
         for line in joined_uniform_lines(src) {
+            let trimmed = line.trim();
+            if let Some(kw) = directive_keyword(trimmed) {
+                if matches!(kw, "if" | "ifdef" | "ifndef" | "elif" | "else" | "endif") {
+                    let arg = directive_rest(trimmed, kw).unwrap_or("");
+                    activity.begin_conditional(kw, arg);
+                    continue;
+                }
+                if activity.possibly_active() {
+                    if kw == "define" {
+                        if let Some(rest) = directive_rest(trimmed, "define") {
+                            let rest = rest.trim_start();
+                            let ident_end = rest
+                                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                                .unwrap_or(rest.len());
+                            let name = &rest[..ident_end];
+                            if is_valid_define_name(name) {
+                                let function_like = rest.as_bytes().get(ident_end) == Some(&b'(');
+                                let expr = if function_like {
+                                    None
+                                } else {
+                                    let e = strip_comments(rest[ident_end..].trim()).to_string();
+                                    (!e.is_empty()).then_some(e)
+                                };
+                                activity.note_define(
+                                    name,
+                                    expr.as_deref(),
+                                    activity.definitely_active(),
+                                );
+                            }
+                        }
+                    } else if kw == "undef" {
+                        if let Some(rest) = directive_rest(trimmed, "undef") {
+                            if let Some(name) = rest.trim().split_whitespace().next() {
+                                if is_valid_define_name(name) {
+                                    let definite = activity.definitely_active();
+                                    activity.note_undef(name, definite);
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if !activity.possibly_active() {
+                continue;
+            }
             // Strip `/* … */` (and `//`) comments before any statement
             // split or name read: a `;`/`[`/`/` inside a block comment
             // otherwise split the statement or corrupted the declarator
@@ -13063,6 +13266,19 @@ fn upgrade_to_naga_glsl450(
     // convert back to `bool`/`bvecN` in the private copy at `main`
     // (see the `array_init` conversion below). Byte layout is the
     // same 16-byte stride either way.
+    // Bool matrices (`bmatCxR`/`boolCxR`, square and non-square) pack
+    // the same way: the block carries the `umatCxR` spelling (one u32
+    // per bool component, same std140 column stride) and the private
+    // global is the `bmatCxR` matrix, converted at `main`.
+    let bool_matrix_dims = |ty: &str| -> Option<(usize, usize)> {
+        let normalized = normalize_glsl_type(ty);
+        normalized
+            .starts_with("bmat")
+            .then(|| parse_matrix_dims(normalized))
+            .flatten()
+    };
+    let bool_matrix_backing =
+        |normalized: &str| -> String { format!("umat{}", &normalized["bmat".len()..]) };
     let scalar_arrays: Vec<(String, String, String, Vec<String>)> = uniform_fields
         .iter()
         .filter_map(|f| {
@@ -13074,21 +13290,25 @@ fn upgrade_to_naga_glsl450(
             if dims.is_empty() {
                 return None;
             }
-            let (vec, scalar) = match normalize_glsl_type(&f.glsl_type) {
-                "float" => ("vec4", "float"),
-                "int" => ("ivec4", "int"),
+            let normalized = normalize_glsl_type(&f.glsl_type);
+            let (vec, scalar): (String, String) = match normalized {
+                "float" => ("vec4".into(), "float".into()),
+                "int" => ("ivec4".into(), "int".into()),
                 // `uint` scalar arrays hit the same naga std140 stride rejection
                 // as float/int ones, so they pack into `uvec4` slots too.
-                "uint" => ("uvec4", "uint"),
+                "uint" => ("uvec4".into(), "uint".into()),
                 // Bool scalar/vector arrays: u32-backed `uvec4` slots
                 // (a bool component is one u32 in std140).
-                "bool" => ("uvec4", "bool"),
-                "bvec2" => ("uvec4", "bvec2"),
-                "bvec3" => ("uvec4", "bvec3"),
-                "bvec4" => ("uvec4", "bvec4"),
-                _ => return None,
+                "bool" => ("uvec4".into(), "bool".into()),
+                "bvec2" => ("uvec4".into(), "bvec2".into()),
+                "bvec3" => ("uvec4".into(), "bvec3".into()),
+                "bvec4" => ("uvec4".into(), "bvec4".into()),
+                _ => match bool_matrix_dims(normalized) {
+                    Some(_) => (bool_matrix_backing(normalized), normalized.to_string()),
+                    None => return None,
+                },
             };
-            Some((name.to_string(), vec.to_string(), scalar.to_string(), dims))
+            Some((name.to_string(), vec, scalar, dims))
         })
         .collect();
 
@@ -13106,14 +13326,19 @@ fn upgrade_to_naga_glsl450(
             if f.name.contains('[') {
                 return None;
             }
-            let (backing, private) = match normalize_glsl_type(&f.glsl_type) {
-                "bool" => ("uint", "bool"),
-                "bvec2" => ("uvec2", "bvec2"),
-                "bvec3" => ("uvec3", "bvec3"),
-                "bvec4" => ("uvec4", "bvec4"),
-                _ => return None,
+            let normalized = normalize_glsl_type(&f.glsl_type);
+            let (backing, private): (String, String) = match normalized {
+                "bool" => ("uint".into(), "bool".into()),
+                "bvec2" => ("uvec2".into(), "bvec2".into()),
+                "bvec3" => ("uvec3".into(), "bvec3".into()),
+                "bvec4" => ("uvec4".into(), "bvec4".into()),
+                // Bool matrices: `umatCxR` backing, `bmatCxR` private.
+                _ => match bool_matrix_dims(normalized) {
+                    Some(_) => (bool_matrix_backing(normalized), normalized.to_string()),
+                    None => return None,
+                },
             };
-            Some((f.name.clone(), backing.to_string(), private.to_string()))
+            Some((f.name.clone(), backing, private))
         })
         .collect();
 
@@ -13371,6 +13596,22 @@ fn upgrade_to_naga_glsl450(
                 "bvec2" => format!("({slot}.xy != uvec2(0u))"),
                 "bvec3" => format!("({slot}.xyz != uvec3(0u))"),
                 "bvec4" => format!("({slot} != uvec4(0u))"),
+                // Bool matrix element: build the private `bmatCxR`
+                // from per-column zero comparisons against the
+                // `umatCxR` backing slot.
+                _ if bool_matrix_dims(scalar).is_some() => {
+                    let (cols, rows) = bool_matrix_dims(scalar).unwrap_or((0, 0));
+                    let columns: Vec<String> = (0..cols)
+                        .map(|c| {
+                            if rows == 1 {
+                                format!("({slot}[{c}] != 0u)")
+                            } else {
+                                format!("({slot}[{c}] != uvec{rows}(0u))")
+                            }
+                        })
+                        .collect();
+                    format!("{scalar}({})", columns.join(", "))
+                }
                 _ => format!("{slot}.x"),
             }
         };
@@ -13410,14 +13651,29 @@ fn upgrade_to_naga_glsl450(
             .iter()
             .map(|(name, _, private)| {
                 let slot = format!("{name}_WePack");
-                let conv = match private.as_str() {
-                    "bool" => format!("bool({slot})"),
-                    "bvec2" => format!("({slot} != uvec2(0u))"),
-                    "bvec3" => format!("({slot} != uvec3(0u))"),
-                    "bvec4" => format!("({slot} != uvec4(0u))"),
-                    _ => slot,
-                };
-                format!("{name} = {conv};\n")
+                // Bool matrix: assign per column (a `bmatCxR` column
+                // is a `bvecR`, or a scalar bool when R == 1).
+                if let Some((cols, rows)) = bool_matrix_dims(private) {
+                    let assigns: Vec<String> = (0..cols)
+                        .map(|c| {
+                            if rows == 1 {
+                                format!("{name}[{c}] = ({slot}[{c}] != 0u);\n")
+                            } else {
+                                format!("{name}[{c}] = ({slot}[{c}] != uvec{rows}(0u));\n")
+                            }
+                        })
+                        .collect();
+                    assigns.concat()
+                } else {
+                    let conv = match private.as_str() {
+                        "bool" => format!("bool({slot})"),
+                        "bvec2" => format!("({slot} != uvec2(0u))"),
+                        "bvec3" => format!("({slot} != uvec3(0u))"),
+                        "bvec4" => format!("({slot} != uvec4(0u))"),
+                        _ => slot,
+                    };
+                    format!("{name} = {conv};\n")
+                }
             })
             .collect();
         let array_init = format!("{array_init}{scalar_bool_init}");
@@ -16961,6 +17217,7 @@ mod compat_tests {
                 &no_dims,
                 &no_dims,
                 0,
+                4,
             ),
             None
         );
@@ -16971,6 +17228,7 @@ mod compat_tests {
             &no_dims,
             &no_dims,
             0,
+            4,
         )
         .is_some());
         // (32) Preseeded texcoord rewrite is identifier-boundary aware.
@@ -18056,5 +18314,144 @@ mod round54_tests {
             &HashMap::new(),
         );
         assert!(out.contains("mod(float(- /*c*/ -x)"), "{out}");
+    }
+
+    #[test]
+    fn round56_declared_scans_strip_directive_lines() {
+        // A directive line ahead of a declaration must not glue onto
+        // it (`#define` read as the type token dropped the decl).
+        let widths = declared_vector_widths("#define N 2\nvec4 v_X;\nvec3 v_Y;\n");
+        assert_eq!(widths.get("v_X"), Some(&4), "{widths:?}");
+        assert_eq!(widths.get("v_Y"), Some(&3), "{widths:?}");
+        let widths = declared_vector_widths("#ifdef FOO\nvec2 v_Z;\n#endif\n");
+        assert_eq!(widths.get("v_Z"), Some(&2), "{widths:?}");
+        // Backslash-continued directive lines strip whole.
+        let joined = joined_declaration_code("#define BIG \\\nvec4 fake;\nvec2 real;\n");
+        assert!(!joined.contains("fake"), "{joined}");
+        assert!(joined.contains("real"), "{joined}");
+        let types = declared_scalar_types("#define N 2\nvec4 v_X;\n");
+        assert_eq!(
+            types.get("v_X").map(String::as_str),
+            Some("vec4"),
+            "{types:?}"
+        );
+        let dims = declared_array_names("#define N 2\nvec4 v_A[3];\n");
+        assert_eq!(dims.get("v_A"), Some(&1), "{dims:?}");
+    }
+
+    #[test]
+    fn round56_linked_varying_vec3_to_vec4_and_vec2_to_vec3() {
+        // vec3 (vert) -> vec4 (frag): one filler through vec4(…).
+        let out = apply_linked_varying_compatibility(
+            "varying vec3 v_X;\nvec3 pos3;\nvoid main() { v_X = pos3; }\n",
+            "varying vec4 v_X;\n",
+        );
+        assert!(out.contains("varying vec4 v_X;"), "{out}");
+        assert!(out.contains("v_X = vec4(pos3, 1.0);"), "{out}");
+        // vec2 (vert) -> vec3 (frag): one filler through vec3(…),
+        // compound assignment zero-fills.
+        let out = apply_linked_varying_compatibility(
+            "varying vec2 v_Y;\nvec2 pos2;\nvec2 uv2;\nvoid main() { v_Y = pos2; v_Y += uv2; }\n",
+            "varying vec3 v_Y;\n",
+        );
+        assert!(out.contains("varying vec3 v_Y;"), "{out}");
+        assert!(out.contains("v_Y = vec3(pos2, 1.0);"), "{out}");
+        assert!(out.contains("v_Y += vec3(uv2, 0.0);"), "{out}");
+        // Equal widths are not upgraded.
+        let out = apply_linked_varying_compatibility(
+            "varying vec3 v_Z;\nvoid main() { v_Z = pos3; }\n",
+            "varying vec3 v_Z;\n",
+        );
+        assert!(out.contains("varying vec3 v_Z;"), "{out}");
+        assert!(!out.contains("vec3(pos3"), "{out}");
+        // Narrow binary operand widens to the vec3 target.
+        let out = apply_linked_varying_compatibility(
+            "varying vec2 v_W;\nvec2 uv;\nvoid main() { v_W = v_W + uv; }\n",
+            "varying vec3 v_W;\n",
+        );
+        assert!(out.contains("v_W = v_W + vec3(uv, 0.0);"), "{out}");
+    }
+
+    #[test]
+    fn round56_cond_activity_bare_name_after_undef() {
+        // `#undef` makes a later bare-name `#if` provably false.
+        let d = collect_int_defines(&[
+            "#undef FLAG\n#if FLAG\n#define N 4\n#else\n#define N 8\n#endif\n",
+        ]);
+        assert_eq!(d.get("N"), Some(&8), "{d:?}");
+        // …and `#if !FLAG` / `#if FLAG == 0` provably true.
+        let d = collect_int_defines(&[
+            "#undef FLAG\n#if !FLAG\n#define N 4\n#else\n#define N 8\n#endif\n",
+        ]);
+        assert_eq!(d.get("N"), Some(&4), "{d:?}");
+        let d = collect_int_defines(&[
+            "#undef FLAG\n#if FLAG == 0\n#define N 4\n#else\n#define N 8\n#endif\n",
+        ]);
+        assert_eq!(d.get("N"), Some(&4), "{d:?}");
+    }
+
+    #[test]
+    fn round56_upgrade_uniform_collection_respects_dead_branches() {
+        // The dead `#if 0` vec4 must not win the dedupe over the
+        // live vec2 declaration of the same uniform.
+        let src = "#if 0\nuniform vec4 g_X;\n#else\nuniform vec2 g_X;\n#endif\nvoid main() {}\n";
+        let (_, _, fields, _) = upgrade_to_naga_glsl450(src, src);
+        let f = fields.iter().find(|f| f.name == "g_X").expect("g_X field");
+        assert_eq!(
+            (f.glsl_type.as_str(), f.byte_size),
+            ("vec2", 8),
+            "{fields:?}"
+        );
+        // `#undef`-dead branch likewise (bare-name tri-state).
+        let src = "#undef NOPE\n#if NOPE\nuniform vec4 g_Y;\n#else\nuniform float g_Y;\n#endif\nvoid main() {}\n";
+        let (_, _, fields, _) = upgrade_to_naga_glsl450(src, src);
+        let f = fields.iter().find(|f| f.name == "g_Y").expect("g_Y field");
+        assert_eq!(
+            (f.glsl_type.as_str(), f.byte_size),
+            ("float", 4),
+            "{fields:?}"
+        );
+    }
+
+    #[test]
+    fn round56_bool_matrix_std140_packing() {
+        let src = "uniform bmat3 g_M;\nuniform bool2x3 g_N;\nuniform bmat2 g_A[3];\nuniform bool3x2 g_B[2];\nvoid main() {}\n";
+        let (v450, f450, fields, _) = upgrade_to_naga_glsl450(src, src);
+        for out in [&v450, &f450] {
+            let block_start = out.find("layout(std140").expect("ubo block");
+            let block_end = out.find("};").expect("ubo block end");
+            let block = &out[block_start..block_end];
+            assert!(block.contains("umat3 g_M_WePack;"), "{block}");
+            assert!(block.contains("umat2x3 g_N_WePack;"), "{block}");
+            assert!(block.contains("umat2 g_A_WeArr[3];"), "{block}");
+            assert!(block.contains("umat3x2 g_B_WeArr[2];"), "{block}");
+            assert!(!block.contains("bmat3 g_M;"), "{block}");
+            assert!(!block.contains("bmat2x3"), "{block}");
+            assert!(out.contains("bmat3 g_M;"), "{out}");
+            assert!(out.contains("bmat2x3 g_N;"), "{out}");
+            assert!(out.contains("bmat2 g_A[3];"), "{out}");
+            assert!(
+                out.contains("g_M[0] = (g_M_WePack[0] != uvec3(0u));"),
+                "{out}"
+            );
+            assert!(
+                out.contains("g_N[1] = (g_N_WePack[1] != uvec3(0u));"),
+                "{out}"
+            );
+            assert!(
+                out.contains("g_A[we_i] = bmat2((g_A_WeArr[we_i][0] != uvec2(0u)), (g_A_WeArr[we_i][1] != uvec2(0u)));"),
+                "{out}"
+            );
+        }
+        // Layout unchanged: bmat3 = 3 cols x 12B = 36 -> stride 48? std140
+        // matrix size is cols * round_up(rows*4,16) = 3*16=48.
+        let off = |name: &str| {
+            fields
+                .iter()
+                .find(|f| f.name == name)
+                .map(|f| (f.byte_offset, f.byte_size))
+        };
+        assert_eq!(off("g_M"), Some((0, 48)), "{fields:?}");
+        assert_eq!(off("g_A[3]"), Some((80, 96)), "{fields:?}");
     }
 }

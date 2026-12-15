@@ -1545,4 +1545,96 @@ describe('round-52 #95/#96 updates legs', () => {
     expect(heard2).toEqual([null]);
     expect(m2.availableUpdate()).toBeNull();
   });
+
+  it('round-56 #95 replay asserts: a live pending update replays to a LATE subscriber exactly once (own clone — mutation cannot poison availableUpdate or a second replay); a notified null replays null; a fresh module replays NOTHING; throwing/rejecting replay listeners neither break subscribing nor later notifies', async () => {
+    // Fresh module: no replay before any notify.
+    const m = await freshModule();
+    const early: Array<string | null> = [];
+    m.onUpdateChange((u) => early.push(u?.version ?? null));
+    expect(early).toEqual([]); // nothing to replay on a never-notified module
+    const update = fakeUpdate();
+    checkMock.mockResolvedValueOnce(update);
+    await m.checkForUpdate();
+    expect(early).toEqual(['1.1.0']);
+    // Late subscriber: immediate replay of the live value, once.
+    const late: Array<{ version: string }> = [];
+    m.onUpdateChange((u) => { if (u) late.push(u); });
+    expect(late).toHaveLength(1);
+    expect(late[0]).toMatchObject({ version: '1.1.0' });
+    // Clone isolation: mutating the replayed object poisons nothing.
+    late[0].version = 'MUTATED56';
+    expect(m.availableUpdate()?.version).toBe('1.1.0');
+    const later: Array<string | null> = [];
+    m.onUpdateChange((u) => later.push(u?.version ?? null));
+    expect(later).toEqual(['1.1.0']); // second replay still pristine
+    // Throwing + rejecting replay listeners: subscribing must not throw,
+    // and the next notify still reaches healthy listeners.
+    const rejecter = vi.fn(async () => { throw new Error('replay reject56'); });
+    expect(() => m.onUpdateChange(() => { throw new Error('replay boom56'); })).not.toThrow();
+    expect(() => m.onUpdateChange(rejecter)).not.toThrow();
+    expect(rejecter).toHaveBeenCalledTimes(1); // the replay reached it (then swallowed)
+    checkMock.mockResolvedValueOnce(null);
+    await expect(m.checkForUpdate()).resolves.toBeNull();
+    expect(early).toEqual(['1.1.0', null]);
+    expect(later).toEqual(['1.1.0', null]);
+    expect(rejecter).toHaveBeenCalledTimes(2); // still subscribed, rejection swallowed
+    // Notified-null replay: a subscriber after the null lands replays null once.
+    const afterNull: Array<string | null> = [];
+    m.onUpdateChange((u) => afterNull.push(u?.version ?? null));
+    expect(afterNull).toEqual([null]);
+  });
+
+  it('round-56 #95 notify supersession two-listener leg: listener 1 synchronously supersedes the outer notify (install gate drops pending → nested notify(null) reaches BOTH listeners) — the outer loop must STOP: listener 2 never receives the stale outer summary after the newer null', async () => {
+    const m = await freshModule();
+    const update = fakeUpdate();
+    checkMock.mockResolvedValueOnce(update);
+    const heard1: Array<string | null> = [];
+    const heard2: Array<string | null> = [];
+    let superseded = false;
+    m.onUpdateChange((u) => {
+      heard1.push(u?.version ?? null);
+      if (u && !superseded) {
+        superseded = true;
+        // Synchronous supersession from inside listener 1's turn: remove
+        // the install path so the gate drops pending + nested-notifies null.
+        delete (update as unknown as Record<string, unknown>).install;
+        void m.installUpdate(() => {}).catch(() => {});
+      }
+    });
+    m.onUpdateChange((u) => heard2.push(u?.version ?? null));
+    await m.checkForUpdate();
+    // Outer notify(v1): L1 hears v1, supersedes (nested null to both);
+    // the outer loop must not then deliver v1 to L2 after its null.
+    expect(heard1).toEqual(['1.1.0', null]);
+    expect(heard2).toEqual([null]); // NEVER the stale '1.1.0' after null
+    expect(m.availableUpdate()).toBeNull();
+    expect(update.close).toHaveBeenCalledTimes(1); // gate closed it exactly once
+  });
+
+  it('round-56 #95 publish-tail close()-reentrancy leg: replacing pending U1 with U2 closes U1 synchronously, and U1.close() reentrantly drops U2 via the install gate (pending=null + nested notify) — the publish tail must REVALIDATE: the check resolves the CURRENT null (never the stale U2 summary), listeners never hear U2, and both closes land exactly once', async () => {
+    const m = await freshModule();
+    const u1 = fakeUpdate();
+    const u2 = fakeUpdate();
+    (u2 as unknown as Record<string, unknown>).version = '2.2.0';
+    // U1's close reentrantly removes U2's install + runs the gate.
+    u1.close = vi.fn(async () => {
+      delete (u2 as unknown as Record<string, unknown>).install;
+      void m.installUpdate(() => {}).catch(() => {});
+    });
+    const heard: Array<string | null> = [];
+    m.onUpdateChange((u) => heard.push(u?.version ?? null));
+    checkMock.mockResolvedValueOnce(u1);
+    await expect(m.checkForUpdate()).resolves.toMatchObject({ version: '1.1.0' });
+    expect(heard).toEqual(['1.1.0']);
+    heard.length = 0;
+    checkMock.mockResolvedValueOnce(u2);
+    // The second check lands U2, closes U1 (reentrant gate drops U2 +
+    // nested-notifies null): publish-tail revalidation returns the
+    // CURRENT pending (null), spending no U2 publish on U2's behalf.
+    await expect(m.checkForUpdate()).resolves.toBeNull();
+    expect(heard).toEqual([null]); // only the gate's null — never '2.2.0'
+    expect(m.availableUpdate()).toBeNull();
+    expect(u1.close).toHaveBeenCalledTimes(1);
+    expect(u2.close).toHaveBeenCalledTimes(1); // exactly-once despite gate + tail paths
+  });
 });

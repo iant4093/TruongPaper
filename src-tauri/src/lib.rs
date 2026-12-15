@@ -483,6 +483,26 @@ fn startup_fail_with_handle(
     }
 }
 
+/// Bounded wait for the consumer below to resolve managed `AppState`: the
+/// consumer task is spawned from `spawn_workshop_watcher`, which `setup_app`
+/// calls immediately *before* `app.manage(state)`, so a workshop change
+/// burst landing in that window (or while setup is still finishing) finds
+/// `try_state` empty. Dropping such a burst outright (as the previous
+/// `if let Some(state)` did) lost the sync until the next file change;
+/// polling briefly for the managed state queues the burst into the sync it
+/// was coalesced for instead. The bound keeps a never-managed state (a
+/// setup path that returns before `manage`) from parking the consumer
+/// forever: after the timeout the burst is logged and dropped, and the
+/// next change re-triggers a sync.
+const WATCHER_STATE_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const WATCHER_STATE_RESOLVE_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Whether the bounded `AppState` resolve wait has run out (see
+/// [`WATCHER_STATE_RESOLVE_TIMEOUT`]). Pure; unit tested.
+fn watcher_state_wait_expired(elapsed: std::time::Duration, timeout: std::time::Duration) -> bool {
+    elapsed >= timeout
+}
+
 /// Starts the Steam workshop watcher (`truongpaper-steam`) and drains its
 /// changed-`project.json` notifications into the manual sync
 /// (`commands::steam::sync_library`, the `steam_sync_local_folders` entry),
@@ -506,9 +526,10 @@ fn startup_fail_with_handle(
 /// join) when the consumer exits on the shutdown-cancellation poll or
 /// the channel closes: the slot is assigned before `app.manage(state)`
 /// in `setup_app`, since managed state is immutable afterwards. The
-/// consumer coalesces a burst of changed paths into one sync — the
-/// watchers already debounce per path, and a Steam download rewrites
-/// many files.
+/// consumer coalesces a burst of changed paths into one sync (resolving
+/// managed state with the bounded retry above when a burst beats
+/// `manage`) — the watchers already debounce per path, and a Steam
+/// download rewrites many files.
 fn spawn_workshop_watcher(
     app: &tauri::AppHandle,
     workshop_dir: std::path::PathBuf,
@@ -578,7 +599,23 @@ fn spawn_workshop_watcher(
                     Err(_) => break,
                 }
             }
-            if let Some(state) = app.try_state::<AppState>() {
+            // Resolve managed state with a bounded retry: this consumer is
+            // spawned before `app.manage(state)` in `setup_app`, so a burst
+            // arriving in that window must queue into its sync instead of
+            // being dropped on an empty `try_state`. Further changes keep
+            // accumulating in the channel during the wait and coalesce into
+            // the next loop iteration's sync.
+            let mut state = app.try_state::<AppState>();
+            if state.is_none() {
+                let started = std::time::Instant::now();
+                while state.is_none()
+                    && !watcher_state_wait_expired(started.elapsed(), WATCHER_STATE_RESOLVE_TIMEOUT)
+                {
+                    tokio::time::sleep(WATCHER_STATE_RESOLVE_POLL).await;
+                    state = app.try_state::<AppState>();
+                }
+            }
+            if let Some(state) = state {
                 let Some(_sync_guard) = state.begin_watcher_consumer_sync() else {
                     break;
                 };
@@ -586,6 +623,12 @@ fn spawn_workshop_watcher(
                     tracing::warn!("workshop watcher sync failed: {err}");
                 }
                 drop(_sync_guard);
+            } else {
+                tracing::warn!(
+                    "workshop watcher sync burst dropped: AppState was not managed \
+                     within {WATCHER_STATE_RESOLVE_TIMEOUT:?}; the next workshop \
+                     change will sync again"
+                );
             }
             if closed {
                 break;
@@ -1257,6 +1300,47 @@ mod tests {
     }
 
     #[test]
+    fn watcher_state_wait_is_bounded_and_expires_at_the_timeout() {
+        use std::time::Duration;
+        // Not yet expired below the timeout; expired exactly at it (the
+        // consumer stops polling and logs the dropped burst instead of
+        // parking forever on a state that was never managed).
+        assert!(!super::watcher_state_wait_expired(
+            Duration::ZERO,
+            super::WATCHER_STATE_RESOLVE_TIMEOUT
+        ));
+        assert!(!super::watcher_state_wait_expired(
+            super::WATCHER_STATE_RESOLVE_TIMEOUT - Duration::from_millis(1),
+            super::WATCHER_STATE_RESOLVE_TIMEOUT
+        ));
+        assert!(super::watcher_state_wait_expired(
+            super::WATCHER_STATE_RESOLVE_TIMEOUT,
+            super::WATCHER_STATE_RESOLVE_TIMEOUT
+        ));
+        assert!(super::watcher_state_wait_expired(
+            super::WATCHER_STATE_RESOLVE_TIMEOUT * 2,
+            super::WATCHER_STATE_RESOLVE_TIMEOUT
+        ));
+        // The poll cadence fits inside the bound (at least one retry lands
+        // before expiry) and the bound is a real wait, not an instant give-up.
+        assert!(super::WATCHER_STATE_RESOLVE_POLL < super::WATCHER_STATE_RESOLVE_TIMEOUT);
+        assert!(super::WATCHER_STATE_RESOLVE_TIMEOUT >= Duration::from_millis(100));
+        // Wired into the consumer: a burst that finds no managed state yet
+        // waits on the bounded poll instead of falling through the old
+        // drop-on-`None` arm.
+        let src = include_str!("lib.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        assert!(
+            prod.contains("watcher_state_wait_expired("),
+            "the watcher consumer resolves state through the bounded wait"
+        );
+        assert!(
+            prod.contains("tokio::time::sleep(WATCHER_STATE_RESOLVE_POLL)"),
+            "the resolve wait sleeps between try_state polls"
+        );
+    }
+
+    #[test]
     fn linux_close_to_hide_needs_a_status_notifier_desktop() {
         for yes in [
             "KDE",
@@ -1314,30 +1398,70 @@ mod tests {
 
     #[test]
     fn event_names_match_the_frontend_registry() {
-        // Exact set equality in both directions: every Rust EVENT_* constant (models +
-        // desktop_host + controls) and nothing else.
+        // Exact set equality in both directions between the frontend registry
+        // and the Rust EVENT_* constants. The expected set is *derived from
+        // the defining sources* (models + desktop_host + controls) by
+        // scanning their `pub const EVENT_*: &str = "..."` declarations, not
+        // hand-listed here: a hand list silently misses a newly added Rust
+        // constant (the test kept passing against the stale list while the
+        // frontend lacked the event), whereas the scan ripples a new
+        // constant into this comparison automatically and fails until the
+        // frontend registers it. The per-file declaration count is pinned
+        // against the scan yield, so a declaration whose shape drifts away
+        // from the single-line `= "..."` form fails loudly instead of
+        // quietly dropping out of the expected set.
+        fn scan_event_constants(src: &str) -> BTreeSet<String> {
+            let declared = src
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("pub const EVENT_"))
+                .count();
+            let scanned: BTreeSet<String> = src
+                .lines()
+                .map(str::trim)
+                .filter_map(|line| {
+                    let rest = line.strip_prefix("pub const EVENT_")?;
+                    let (_, quoted) = rest.split_once("= \"")?;
+                    let (value, _) = quoted.split_once('"')?;
+                    Some(value.to_string())
+                })
+                .collect();
+            assert_eq!(
+                scanned.len(),
+                declared,
+                "every EVENT_* declaration must scan to exactly one value \
+                 (single-line `pub const EVENT_*: &str = \"...\"` form)"
+            );
+            assert!(
+                !scanned.is_empty(),
+                "an EVENT_*-defining source must yield at least one constant"
+            );
+            scanned
+        }
         let listed = ipc_ts_list("IPC_EVENTS");
         let expected: BTreeSet<String> = [
-            crate::models::EVENT_WALLPAPER_CHANGED,
-            crate::models::EVENT_PHOTO_QUEUE_UPDATED,
-            crate::models::EVENT_SETTINGS_CHANGED,
-            crate::models::EVENT_STEAM_DOWNLOAD_PROGRESS,
-            crate::models::EVENT_STEAM_QR_MATRIX,
-            crate::models::EVENT_STEAM_NEED_2FA,
-            crate::models::EVENT_POLICY_STATE_CHANGED,
-            crate::models::EVENT_PLAYBACK_PAUSE_CHANGED,
-            crate::models::EVENT_SYSTEM_POWER,
-            crate::desktop_host::EVENT_WALLPAPER_ERROR,
-            crate::desktop_host::EVENT_WALLPAPER_DIAGNOSTICS,
-            crate::desktop_host::EVENT_WALLPAPER_LOADED,
-            crate::desktop_host::EVENT_SPAN_UNSUPPORTED,
-            crate::desktop_host::EVENT_MONITORS_CHANGED,
-            crate::controls::EVENT_SELECTED_MONITOR,
+            scan_event_constants(include_str!("models.rs")),
+            scan_event_constants(include_str!("desktop_host.rs")),
+            scan_event_constants(include_str!("controls.rs")),
         ]
         .into_iter()
-        .map(str::to_string)
+        .flatten()
         .collect();
         assert_eq!(listed, expected);
+        // The scan must agree with the live constants too: every scanned
+        // value is asserted by the equality above, and these sentinels (one
+        // per defining source) pin that the files scanned are the ones the
+        // constants actually live in.
+        for sentinel in [
+            crate::models::EVENT_SYSTEM_POWER,
+            crate::desktop_host::EVENT_MONITORS_CHANGED,
+            crate::controls::EVENT_SELECTED_MONITOR,
+        ] {
+            assert!(
+                expected.contains(sentinel),
+                "{sentinel} must come out of the source scan"
+            );
+        }
     }
 
     #[test]

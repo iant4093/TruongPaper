@@ -592,8 +592,12 @@ fn remove_path_healing(path: &Path) -> std::io::Result<()> {
 /// recursively (with permission repair when planted non-removable);
 /// anything else (symlinks included — never followed, removed as the
 /// link itself) goes through `remove_file`.
-fn remove_stale_backup_temp(path: &Path) {
-    let _ = remove_path_healing(path);
+fn remove_stale_backup_temp(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => remove_path_healing(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 fn sweep_stale_backup_temps(db_path: &Path) {
@@ -623,7 +627,7 @@ fn sweep_stale_backup_temps(db_path: &Path) {
         if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) || pid == own_pid {
             continue;
         }
-        remove_stale_backup_temp(&entry.path());
+        let _ = remove_stale_backup_temp(&entry.path());
     }
 }
 
@@ -683,6 +687,30 @@ fn paths_are_distinct_files(backup: &Path, other: &Path) -> bool {
         }
     }
     true
+}
+
+/// Stable file identity of `path` for the publication-temp revalidation
+/// in [`backup_before_migration`]: `(device, inode)` on Unix, the
+/// `(volume, file index)` pair on Windows, packed into two `u64`s.
+/// `None` when the platform/metadata cannot name the file (the caller
+/// then relies on the distinctness + validity rechecks alone).
+fn backup_file_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let (volume, index) = windows_file_identity(path)?;
+        Some((u64::from(volume), index))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// `(volume serial, file index)` for `path` via
@@ -803,7 +831,13 @@ fn backup_before_migration(
         && paths_are_distinct_files(&backup, &tmp)
         && backup_is_valid(&backup, old_version)
     {
-        return Ok(()); // Keep the first (oldest) valid snapshot.
+        // Distinctness rechecked immediately before the keep return: a
+        // backup name swapped onto the live DB (or the temp) after the
+        // gate above must not be kept as the snapshot.
+        if backup_is_distinct_from_live(&backup, db_path) && paths_are_distinct_files(&backup, &tmp)
+        {
+            return Ok(()); // Keep the first (oldest) valid snapshot.
+        }
     }
     // No complete snapshot yet: fold the WAL into the main file so a plain
     // file copy is a complete snapshot. (Checked AFTER the valid-backup
@@ -832,7 +866,16 @@ fn backup_before_migration(
     // a backup, and the rename publishes the snapshot atomically.
     // Heal a directory planted at the temp name before copying into it
     // (a plain `remove_file` fails on directories and wedged the backup).
-    remove_stale_backup_temp(&tmp);
+    // A removal failure aborts BEFORE the copy: copying onto a surviving
+    // temp name would follow a planted symlink/hard link at that name
+    // and overwrite its target (possibly the live DB itself) instead of
+    // writing a fresh temp file.
+    if let Err(err) = remove_stale_backup_temp(&tmp) {
+        tracing::warn!(
+            "could not remove stale database backup temp before migration backup: {err}"
+        );
+        return Err(sqlite_io_error(err));
+    }
     if let Err(err) = std::fs::copy(db_path, &tmp) {
         tracing::warn!("could not back up database before migration: {err}");
         let _ = std::fs::remove_file(&tmp);
@@ -863,13 +906,26 @@ fn backup_before_migration(
             Some("copied migration backup failed quick_check".to_string()),
         ));
     }
+    // Identity of the validated temp copy, captured now so the rename at
+    // the end can revalidate that the temp still IS this file (a swap to
+    // a symlink/hard link onto the live DB after validation must not be
+    // rename-published as the backup).
+    let tmp_identity = backup_file_identity(&tmp);
     if backup.exists()
         && backup_is_distinct_from_live(&backup, db_path)
         && paths_are_distinct_files(&backup, &tmp)
         && backup_is_valid(&backup, old_version)
     {
-        let _ = std::fs::remove_file(&tmp);
-        return Ok(());
+        // Distinctness rechecked immediately before removing the temp
+        // and returning: a backup name swapped onto the temp after the
+        // gate above would make `remove_file(&tmp)` delete the very
+        // file the kept backup resolves to. On a failed recheck, fall
+        // through to publication instead (no removal, no keep return).
+        if backup_is_distinct_from_live(&backup, db_path) && paths_are_distinct_files(&backup, &tmp)
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(());
+        }
     }
     // Replacing an invalid pre-existing backup: remove it first (a rename
     // onto an existing destination is not portable to Windows). A failure
@@ -913,8 +969,21 @@ fn backup_before_migration(
                         // name hard/symlinked to the live DB (or to the
                         // temp about to be removed) is never kept as the
                         // snapshot while the migration proceeds over it).
-                        let _ = std::fs::remove_file(&tmp);
-                        return Ok(());
+                        // Distinctness is rechecked immediately before
+                        // removing the temp and returning, mirroring the
+                        // primary-name keep sites: a swapped candidate
+                        // aliasing the temp/live DB instead falls through
+                        // to the removal/alternate handling below.
+                        if backup_is_distinct_from_live(&candidate, db_path)
+                            && paths_are_distinct_files(&candidate, &tmp)
+                        {
+                            let _ = std::fs::remove_file(&tmp);
+                            return Ok(());
+                        }
+                        if remove_path_healing(&candidate).is_ok() {
+                            alternate = Some(candidate);
+                            break;
+                        }
                     }
                     Ok(_) => {
                         if remove_path_healing(&candidate).is_ok() {
@@ -932,6 +1001,29 @@ fn backup_before_migration(
                 }
             }
         }
+    }
+    // Revalidate the temp after every removal above, immediately before
+    // the rename: it must still be the validated copy (same file
+    // identity, still a regular file — never a swapped-in symlink whose
+    // rename would publish a link onto the live DB), still distinct
+    // from the live DB and from the publish target, and still valid. A
+    // failed revalidation leaves no published backup (next open retries
+    // the preparation) instead of publishing the swapped file.
+    let tmp_revalidated = std::fs::symlink_metadata(&tmp)
+        .is_ok_and(|meta| meta.file_type().is_file())
+        && backup_file_identity(&tmp)
+            .zip(tmp_identity)
+            .is_none_or(|(now, captured)| now == captured)
+        && backup_is_distinct_from_live(&tmp, db_path)
+        && paths_are_distinct_files(&tmp, &publish_target)
+        && backup_is_valid(&tmp, old_version);
+    if !tmp_revalidated {
+        tracing::warn!("database backup temp changed before publication; not publishing it");
+        let _ = std::fs::remove_file(&tmp);
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            Some("copied migration backup changed before publication".to_string()),
+        ));
     }
     if let Err(err) = std::fs::rename(&tmp, &publish_target) {
         tracing::warn!("could not publish database backup before migration: {err}");
@@ -3327,6 +3419,71 @@ mod tests {
         let old = Connection::open(&backup).unwrap();
         assert_eq!(user_version(&old).unwrap(), 1);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_backup_to_temp_is_not_kept_as_the_snapshot() {
+        // Slice-97 leg: the backup name is a symlink onto the publication
+        // temp (`<db>.bak-v1.tmp-<pid>`) holding a valid stale v1
+        // snapshot. The tmp-distinct gates must not keep it: keeping it
+        // would report a snapshot that temp cleanup/rename then destroys
+        // (and the keep-site `remove_file(&tmp)` would delete the very
+        // file the backup resolves to). The publication below replaces
+        // the alias with a distinct regular snapshot of the live v1 DB.
+        let path = temp_db_path("linktmpbak");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE marker (x TEXT);
+                 INSERT INTO marker VALUES ('live-v1');
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let dir = path.parent().unwrap();
+        let tmp = dir.join(format!("truongpaper.db.bak-v1.tmp-{}", std::process::id()));
+        {
+            // A valid v1 snapshot planted at the temp name (stale).
+            let stale = Connection::open(&tmp).unwrap();
+            stale
+                .execute_batch(
+                    "CREATE TABLE marker (x TEXT);
+                 INSERT INTO marker VALUES ('stale-tmp');
+                 PRAGMA user_version = 1;",
+                )
+                .unwrap();
+        }
+        let backup = path.with_file_name("truongpaper.db.bak-v1");
+        std::os::unix::fs::symlink(&tmp, &backup).unwrap();
+        assert!(
+            backup_is_valid(&backup, 1),
+            "the alias resolves to the valid stale temp snapshot"
+        );
+        assert!(
+            !paths_are_distinct_files(&backup, &tmp),
+            "the backup alias resolves onto the temp itself"
+        );
+        let conn = open_and_initialize_db(&path).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), SCHEMA_VERSION);
+        // The backup path is now a distinct regular file holding the
+        // snapshot copied from the live DB — not the alias, not the
+        // stale temp content, and the temp itself is gone (renamed).
+        assert!(!backup.is_symlink());
+        assert!(backup_is_distinct_from_live(&backup, &path));
+        assert!(paths_are_distinct_files(&backup, &tmp));
+        assert!(backup_is_valid(&backup, 1));
+        assert!(!tmp.exists(), "publication temp was renamed, not kept");
+        let old = Connection::open(&backup).unwrap();
+        assert_eq!(user_version(&old).unwrap(), 1);
+        let marker: String = old
+            .query_row("SELECT x FROM marker", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            marker, "live-v1",
+            "the kept snapshot is the live copy, not the stale temp the alias pointed at"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -1405,6 +1405,9 @@ describe('Tray popover', () => {
           async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-2', display2SourceBeforeCopy); },
         ] : []),
       ]);
+      // Round-56 #92: playbackNext spy identity — the DISPLAY-2 Next spy
+      // must be gone by identity after its own-try restore.
+      expect(useAppStore.getState().playbackNext).toBe(realNext);
       // Verified restore: DISPLAY-2 back on its original source/photo.
       // Round-46 #92: favorite-flag backend assert (for the original
       // DISPLAY-2 photo, whose flag the finally's set-favorite-back op
@@ -1604,6 +1607,7 @@ describe('Tray popover', () => {
     const before = useAppStore.getState().monitors[0].activeSource;
     const realApply = useAppStore.getState().applyMonitorSource;
     const lofiId = 'workshop:1966389027';
+    let landedThenThrowApply: typeof realApply | null = null;
     try {
       // Put the VIDEO on the backend for real, so refreshLive's re-read is
       // distinguishing: it must come back workshop until an apply lands.
@@ -1643,9 +1647,7 @@ describe('Tray popover', () => {
       // landed / local not stale) behind a passing-looking leg.
       let observedBackendKindAtThrow: string | null = null;
       let observedLocalSourceAtThrow: unknown = null;
-      await act(async () => {
-        useAppStore.setState({
-          applyMonitorSource: async (monitorId, source) => {
+      landedThenThrowApply = async (monitorId: string, source: Parameters<typeof realApply>[1]) => {
             await realApply(monitorId, source);
             // Let any wallpaper://changed-driven refresh settle, then
             // force the local snapshot stale while the backend stays
@@ -1661,9 +1663,8 @@ describe('Tray popover', () => {
             // At throw time: local stale (workshop), backend landed (photo_api).
             observedLocalSourceAtThrow = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? null;
             throw new Error('apply landed but follow-up failed');
-          },
-        });
-      });
+      };
+      await act(async () => { useAppStore.setState({ applyMonitorSource: landedThenThrowApply as typeof realApply }); });
       await act(async () => { fireEvent.click(trayUi.getByRole('button', { name: 'Use photos' })); });
       await vi.waitFor(() => expect(trayUi.getByRole('button', { name: 'Next photo' })).toBeTruthy());
       // The recorded preconditions, asserted only now that the swallowed-
@@ -1692,6 +1693,11 @@ describe('Tray popover', () => {
         const restored = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
         expect(restored.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(before);
       });
+      // Round-56 #92: apply-stub identity — the landed-then-throw stub
+      // must be gone by identity. (Not === realApply: DetailsDrawer's
+      // subscription re-wraps any new applyMonitorSource identity, so
+      // the restored value is a fresh wrapper delegating realApply.)
+      expect(useAppStore.getState().applyMonitorSource).not.toBe(landedThenThrowApply);
     }
   });
 });
@@ -2072,6 +2078,142 @@ describe('round-52 #92/#96 TrayApp hostile labels + failedTitle', () => {
       expect(useAppStore.getState().monitors).toBe(originalMonitors);
       expect(useAppStore.getState().wallpapers).toBe(originalWallpapers);
       expect(useAppStore.getState().wallpaperErrors).toBe(originalErrors);
+    }
+  });
+});
+
+describe('round-56 #94/#96 Tray light loadFailed + App IME Escape + landed-suppression true sides', () => {
+  it('round-56 #94 Tray LIGHT malformed settings_get: the tray light load soft-fails loadFailed=true (prior settings kept) while monitors/photo still land and the popover renders; healing settings_get + a light reload clears loadFailed and lands settings', async () => {
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const realInvoke = internals.invoke;
+    const priorSettings = useAppStore.getState().settings;
+    const invokeSpy = vi.spyOn(internals, 'invoke').mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'settings_get') return []; // resolved-malformed
+      return realInvoke(cmd, args);
+    });
+    try {
+      const tray = await act(async () => render(<TrayApp />));
+      const trayUi = within(tray.container);
+      // Light slices still land around the malformed settings slice.
+      await trayUi.findByRole('button', { name: 'Next photo' });
+      await vi.waitFor(() => expect(useAppStore.getState().loadFailed).toBe(true));
+      expect(useAppStore.getState().settings).toBe(priorSettings);
+    } finally {
+      try { invokeSpy.mockRestore(); } catch { /* keep cleaning up */ }
+      expect(internals.invoke).toBe(realInvoke);
+    }
+    // Recovery: healed backend + light reload clears the flag, lands settings.
+    await act(async () => { await useAppStore.getState().refreshAll({ light: true }); });
+    expect(useAppStore.getState().loadFailed).toBe(false);
+    expect(useAppStore.getState().settings).toBeTruthy();
+  });
+
+  it('round-56 #94 App IME Escape leg: Escape with isComposing=true does NOT close the details drawer (IME owns the press); keyCode 229 (IME processing) likewise; a plain Escape closes it', async () => {
+    await act(async () => { render(<App />); });
+    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Details for Neon Rain City' })); });
+    const drawer = () => screen.queryByRole('complementary', { name: 'Wallpaper details' });
+    await vi.waitFor(() => expect(drawer()).toBeTruthy());
+    // IME composition in flight: Escape confirms the composition, drawer stays.
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true }));
+    });
+    expect(drawer()).toBeTruthy();
+    // Legacy IME keyCode 229 (processing) also never closes.
+    await act(async () => { fireEvent.keyDown(document, { key: 'Escape', keyCode: 229 }); });
+    expect(drawer()).toBeTruthy();
+    // Plain Escape (no composition) closes the drawer.
+    await act(async () => { fireEvent.keyDown(document, { key: 'Escape' }); });
+    await vi.waitFor(() => expect(drawer()).toBeNull());
+  });
+
+  it('round-56 #96 landed-suppression TRUE sides: Next / Favorite / Hide actions that THROW after landing backend-side show NO action error (landed re-read suppresses), each with backend-landed preconditions pinned first', async () => {
+    const tray = await act(async () => render(<TrayApp />));
+    const trayUi = within(tray.container);
+    await trayUi.findByRole('button', { name: 'Next photo' });
+    const realNext = useAppStore.getState().playbackNext;
+    const realFavorite = useAppStore.getState().setPhotoFavorite;
+    const realHide = useAppStore.getState().blacklistAndSkipPhoto;
+    const backendCurrentId = async () => {
+      const status = await invoke<{ currentPhotoByMonitor: Record<string, { id: string } | null> }>('photo_get_status');
+      return status.currentPhotoByMonitor['DISPLAY-1']?.id ?? null;
+    };
+    const backendIsFavorite = async (photoId: string) => {
+      const status = await invoke<{ favoritePhotos?: Array<{ id: string }> }>('photo_get_status');
+      return (status.favoritePhotos ?? []).some((p) => p.id === photoId);
+    };
+    const restorePhoto = async (photoId: string, wasFavorite: boolean) => {
+      await restoreEachInOwnTry([
+        async () => { await invoke('photo_set_favorite', { photoId, favorite: true }); },
+        async () => { await invoke('photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId }); },
+        async () => { await invoke('photo_set_favorite', { photoId, favorite: wasFavorite }); },
+      ]);
+      await vi.waitFor(async () => expect(await backendCurrentId()).toBe(photoId));
+    };
+    const noError = () => expect(tray.container.querySelector('.tray-wallpaper-error')).toBeNull();
+    // Phase Next-true: advance lands, follow-up throw suppressed.
+    {
+      const beforeId = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']!.id;
+      const wasFavorite = (useAppStore.getState().photoStatus!.favoritePhotos ?? []).some((p) => p.id === beforeId);
+      const nextStub = vi.fn(async (monitorId: string) => { await realNext(monitorId); throw new Error('next landed then exploded56'); });
+      try {
+        await act(async () => { useAppStore.setState({ playbackNext: nextStub }); });
+        await act(async () => { fireEvent.click(trayUi.getByRole('button', { name: 'Next photo' })); });
+        await vi.waitFor(() => expect(nextStub).toHaveBeenCalledTimes(1));
+        // Landed precondition (backend truth), then suppression.
+        await vi.waitFor(async () => expect(await backendCurrentId()).not.toBe(beforeId));
+        await act(async () => {});
+        await act(async () => {});
+        noError();
+      } finally {
+        await restoreEachInOwnTry([
+          async () => { useAppStore.setState({ playbackNext: realNext }); },
+        ]);
+        expect(useAppStore.getState().playbackNext).toBe(realNext);
+        await restorePhoto(beforeId, wasFavorite);
+      }
+    }
+    // Phase Favorite-true: favorite lands, throw suppressed.
+    {
+      const beforeId = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']!.id;
+      const wasFavorite = await backendIsFavorite(beforeId);
+      const favStub = vi.fn(async (photoId: string, target: boolean) => { await realFavorite(photoId, target); throw new Error('favorite landed then exploded56'); });
+      try {
+        await act(async () => { useAppStore.setState({ setPhotoFavorite: favStub }); });
+        await act(async () => { fireEvent.click(trayUi.getByRole('button', { name: /Favorite|Favorited/ })); });
+        await vi.waitFor(() => expect(favStub).toHaveBeenCalledTimes(1));
+        await vi.waitFor(async () => expect(await backendIsFavorite(beforeId)).toBe(!wasFavorite));
+        await act(async () => {});
+        await act(async () => {});
+        noError();
+      } finally {
+        await restoreEachInOwnTry([
+          async () => { useAppStore.setState({ setPhotoFavorite: realFavorite }); },
+          async () => { await invoke('photo_set_favorite', { photoId: beforeId, favorite: wasFavorite }); },
+        ]);
+        expect(useAppStore.getState().setPhotoFavorite).toBe(realFavorite);
+        await vi.waitFor(async () => expect(await backendIsFavorite(beforeId)).toBe(wasFavorite));
+      }
+    }
+    // Phase Hide-true: skip lands (photo advances), throw suppressed.
+    {
+      const beforeId = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']!.id;
+      const wasFavorite = await backendIsFavorite(beforeId);
+      const hideStub = vi.fn(async (_photoId: string) => { await realNext('DISPLAY-1'); throw new Error('hide landed then exploded56'); });
+      try {
+        await act(async () => { useAppStore.setState({ blacklistAndSkipPhoto: hideStub }); });
+        await act(async () => { fireEvent.click(trayUi.getByRole('button', { name: 'Hide' })); });
+        await vi.waitFor(() => expect(hideStub).toHaveBeenCalledTimes(1));
+        await vi.waitFor(async () => expect(await backendCurrentId()).not.toBe(beforeId));
+        await act(async () => {});
+        await act(async () => {});
+        noError();
+      } finally {
+        await restoreEachInOwnTry([
+          async () => { useAppStore.setState({ blacklistAndSkipPhoto: realHide }); },
+        ]);
+        expect(useAppStore.getState().blacklistAndSkipPhoto).toBe(realHide);
+        await restorePhoto(beforeId, wasFavorite);
+      }
     }
   });
 });

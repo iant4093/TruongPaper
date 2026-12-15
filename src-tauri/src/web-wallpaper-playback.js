@@ -692,6 +692,22 @@
     return Boolean(force) !== attributePresence(element, name, null, false);
   }
   const runningAnimations = new Set();
+  // Pause-generation stamps (round-56, mirroring the suspended-context
+  // stamps above): every host-pause recording of an animation
+  // advances its stamp. The thaw captures the stamp before replaying
+  // an animation and drops its record only if unchanged — a re-pause
+  // landing while `play()` ran re-recorded the animation (new
+  // stamp), and the stale replay must not delete that fresh record
+  // (the old unconditional `runningAnimations.clear()` at thaw end
+  // wiped it along with records for animations added mid-thaw).
+  const runningAnimationGenerations = new WeakMap();
+  let nextAnimationPauseGeneration = 0;
+  function animationPauseGenerationOf(animation) {
+    try { return runningAnimationGenerations.get(animation); } catch { return undefined; }
+  }
+  function stampAnimationPause(animation) {
+    try { runningAnimationGenerations.set(animation, ++nextAnimationPauseGeneration); } catch {}
+  }
   const activeMedia = new Set();
   const trackedMedia = new WeakSet();
   const mediaLevels = new WeakMap();
@@ -839,6 +855,16 @@
     for (const ref of [...suspendedContexts]) {
       if (derefMasterContext(ref) === context) suspendedContexts.delete(ref);
     }
+  }
+  // Whether the host-suspended set currently holds this context
+  // (round-56): records are retained until a thaw resume settles, so
+  // presence also marks a context whose resume is still in flight
+  // (its `state` still reads suspended) or whose last resume failed.
+  function isSuspendedContext(context) {
+    for (const ref of suspendedContexts) {
+      if (derefMasterContext(ref) === context) return true;
+    }
+    return false;
   }
   function isPageSuspendedContext(context) {
     for (const ref of pageSuspendedContexts) {
@@ -1951,12 +1977,20 @@
     // play recorded since this call (stamp advanced, element
     // re-tracked and now paused awaiting the thaw) must not be
     // dropped by this stale rejection.
-    result?.catch(() => {
-      try {
-        if (this.paused
-          && ((mediaIntentStates.get(this))?.playGen || 0) === playGenAtPlay) activeMedia.delete(this);
-      } catch {}
-    });
+    // Guarded attach (round-56): `result` need not be a native
+    // promise — an own-property/hostile thenable whose `catch`
+    // getter (or `catch` call) throws must not escape the page's
+    // successful `play()` as a synchronous throw after the native
+    // call already landed. The optional chain alone only covered a
+    // nullish result; a missing/non-function `catch` threw too.
+    try {
+      result?.catch(() => {
+        try {
+          if (this.paused
+            && ((mediaIntentStates.get(this))?.playGen || 0) === playGenAtPlay) activeMedia.delete(this);
+        } catch {}
+      });
+    } catch {}
     return result;
   };
 
@@ -2838,6 +2872,10 @@
     // replay `play()` on an already-paused animation is harmless,
     // while an unrecorded running one sounds through the pause
     // forever). Mirrors the SMIL record-before-pause below.
+    // Stamp first (round-56): every recording — including a dedupe
+    // re-add of an already-recorded animation — advances the stamp,
+    // so a thaw replay already in flight knows its record is stale.
+    stampAnimationPause(animation);
     runningAnimations.add(animation);
     wrapAnimationPause(animation);
     const record = wrappedAnimations.get(animation);
@@ -2858,6 +2896,22 @@
   // Only timelines the host itself paused are recorded (a page-paused SVG is
   // left alone), mirroring `runningAnimations`.
   const hostPausedSmil = new Map();
+  // Pause-generation stamps (round-56, mirroring the suspended-context
+  // stamps above): every host-pause recording of a timeline advances
+  // its stamp. `resumeSmilAnimations` captures the stamp before
+  // seeking/unpausing and drops the record only if unchanged — a
+  // re-pause landing while the seek/unpause ran re-recorded the
+  // timeline (new stamp), and the stale resume success must not
+  // delete that fresh record.
+  const hostPausedSmilGenerations = new WeakMap();
+  let nextSmilPauseGeneration = 0;
+  function smilPauseGenerationOf(svg) {
+    try { return hostPausedSmilGenerations.get(svg); } catch { return undefined; }
+  }
+  function setHostPausedSmil(svg, time) {
+    try { hostPausedSmilGenerations.set(svg, ++nextSmilPauseGeneration); } catch {}
+    hostPausedSmil.set(svg, time);
+  }
   // Internal token for host-initiated SMIL pauses (mirrors the AudioContext
   // host-suspend token): `pauseSmilAnimations` calls the (wrapped)
   // `svg.pauseAnimations()` while host-paused, and the wrap below must not
@@ -2927,7 +2981,7 @@
         if (!isPaused) {
           try {
             const cur = typeof svg.getCurrentTime === 'function' ? svg.getCurrentTime() : undefined;
-            if (typeof cur === 'number' && Number.isFinite(cur)) hostPausedSmil.set(svg, cur);
+            if (typeof cur === 'number' && Number.isFinite(cur)) setHostPausedSmil(svg, cur);
           } catch {}
           try { callHostPauseAnimations(svg); } catch {}
         }
@@ -2962,7 +3016,7 @@
         // host-pause token keeps this call from clearing the record
         // through the prototype wrap). Mirrors the already-recorded
         // branch above, which already records first.
-        hostPausedSmil.set(svg, svgTime);
+        setHostPausedSmil(svg, svgTime);
         callHostPauseAnimations(svg);
       } catch {}
     }
@@ -2973,6 +3027,13 @@
       // deleting it up front lost it forever when `setCurrentTime` /
       // `unpauseAnimations` threw, leaving the timeline paused with no
       // record for a later thaw to retry.
+      // Pause-generation stamp at resume time (round-56): captured
+      // before any page code below (the seek/unpause reads and calls
+      // can re-pause the host, re-recording this timeline with a new
+      // stamp). The success delete below drops the record only if
+      // the stamp is unchanged — a stale resume must not delete the
+      // fresh re-pause record (the next thaw would never resume it).
+      const generationAtResume = smilPauseGenerationOf(svg);
       try {
         // Respect a page seek made while paused: the timeline's current
         // time is authoritative (the recorded pre-pause time is only the
@@ -2988,7 +3049,14 @@
         } catch {}
         if (typeof svg.setCurrentTime === 'function') svg.setCurrentTime(targetTime);
         if (typeof svg.unpauseAnimations === 'function') svg.unpauseAnimations();
-        hostPausedSmil.delete(svg);
+        // Stamp-checked delete (round-56, above): a re-record during
+        // the seek/unpause (host re-pause re-stamps via
+        // `setHostPausedSmil`, and may also rewrite the recorded
+        // time) owns the record now — leave it for the next thaw.
+        try {
+          if (smilPauseGenerationOf(svg) === generationAtResume
+              && hostPausedSmil.get(svg) === svgTime) hostPausedSmil.delete(svg);
+        } catch {}
       } catch {}
     }
     try { syncSmilRateStepper(); } catch {}
@@ -3026,9 +3094,9 @@
               if (typeof nativePauseAnimations === 'function') nativePauseAnimations.apply(this);
               else if (typeof this.pauseAnimations === 'function') callHostPauseAnimations(this);
               if (typeof currentTime === 'number' && Number.isFinite(currentTime)) {
-                hostPausedSmil.set(this, currentTime);
+                setHostPausedSmil(this, currentTime);
               } else if (!hostPausedSmil.has(this)) {
-                hostPausedSmil.set(this, 0);
+                setHostPausedSmil(this, 0);
               }
             } catch {}
           }
@@ -3055,7 +3123,7 @@
           const result = nativeSetCurrentTime.apply(this, args);
           if (paused && hostPausedSmil.has(this)
               && typeof args[0] === 'number' && Number.isFinite(args[0])) {
-            hostPausedSmil.set(this, args[0]);
+            setHostPausedSmil(this, args[0]);
           }
           return result;
         };
@@ -3388,6 +3456,12 @@
       let sign = 1;
       try {
         const current = setRate?.get ? setRate.get.call(element) : element.playbackRate;
+        // Preserve a genuine 0 rate (round-56): `playbackRate === 0`
+        // is the page's freeze intent for this element, and writing
+        // `sign * rate` over it would unfreeze it at the host rate.
+        // Only a readable 0 is preserved — a throwing read falls
+        // through to the write below, as before.
+        if (current === 0) return;
         if (current < 0) sign = -1;
       } catch {}
       if (setRate?.set) setRate.set.call(element, sign * rate);
@@ -4349,6 +4423,22 @@
           if (running && typeof context.suspend === 'function') {
             addSuspendedContext(context);
             callHostSuspend(context).catch(() => {});
+          } else if (typeof context.suspend === 'function' && isSuspendedContext(context)) {
+            // Suspended-pending re-record (round-56): a thaw resume
+            // is still in flight (or the last one failed) — the host
+            // record is retained and `state` still reads suspended,
+            // so the running leg above skipped this context. Left
+            // alone, the pending resume's success would land while
+            // host-paused again: its stamp was unchanged (nothing
+            // re-recorded), so it dropped the record while the
+            // context resumed to running and sounded through the
+            // pause, with no record left for any later thaw.
+            // Re-record it here (advancing the stamp, so the stale
+            // success is stamp-guarded and keeps the fresh record)
+            // and re-issue the host suspend, which queues behind
+            // the pending resume in a real engine.
+            addSuspendedContext(context);
+            callHostSuspend(context).catch(() => {});
           }
         } catch {}
       }
@@ -4425,20 +4515,38 @@
         // resume started re-stamped the context, and this stale
         // success must not delete that fresh record.
         const suspendGenerationAtResume = suspendGenerationOf(context);
+        // Resume-success settlement (round-56): the stamp covers a
+        // re-pause that re-recorded this context while the resume
+        // was in flight (the pause sweep's suspended-pending leg
+        // re-records it, advancing the stamp) — the stale success
+        // then leaves the fresh record alone. If the host is paused
+        // again at settle time but the stamp never moved (the sweep
+        // could not reach this context), the just-resumed context
+        // must not simply drop its record and sound through the
+        // pause: re-record and re-suspend it for the next thaw
+        // instead. Only an unpaused, stamp-unchanged success drops
+        // the record.
+        const settleResumeSuccess = () => {
+          try {
+            if (suspendGenerationOf(context) !== suspendGenerationAtResume) return;
+            if (paused) {
+              addSuspendedContext(context);
+              try { callHostSuspend(context).catch(() => {}); } catch {}
+              return;
+            }
+            removeSuspendedContext(context);
+          } catch {}
+        };
         let resumeResult;
         try { resumeResult = context.resume(); } catch { continue; }
         try {
           if (resumeResult && typeof resumeResult.then === 'function') {
             resumeResult.then(
-              () => {
-                try {
-                  if (suspendGenerationOf(context) === suspendGenerationAtResume) removeSuspendedContext(context);
-                } catch {}
-              },
+              settleResumeSuccess,
               () => { /* failed resume: retained for the next thaw */ },
             );
-          } else if (suspendGenerationOf(context) === suspendGenerationAtResume) {
-            removeSuspendedContext(context);
+          } else {
+            settleResumeSuccess();
           }
         } catch { /* hostile thenable: retained */ }
       }
@@ -4482,6 +4590,18 @@
       // recorded after such a leg has bumped its generation and survives.
       flushAllAsyncResetClears();
       for (const element of [...playingMedia]) {
+        // Intent stamps at iteration entry (round-56): captured
+        // before any page-code-running read in the replay below, for
+        // the per-element catch — the replay's own mid-body stamps
+        // (round-54/55) are scoped inside the try and cannot be
+        // consulted there.
+        let genAtThaw = 0;
+        let playGenAtThaw = 0;
+        try {
+          const entryState = mediaIntentStates.get(element);
+          genAtThaw = entryState?.gen || 0;
+          playGenAtThaw = entryState?.playGen || 0;
+        } catch {}
         try {
           // Ended-deferred restart (round-45): the deferred intent
           // was recorded by a `play()` issued while ended, and the
@@ -4568,7 +4688,19 @@
             removeReplayedIntentIfCurrent();
           }
         } catch {
-          clearDeferredPlay(element);
+          // Stamp-checked clear (round-56, mirroring the success
+          // removal in the loop above): only drop the deferred
+          // intent when BOTH entry stamps are unchanged — a fresh
+          // intent recorded while this replay was throwing (a
+          // re-pause sweep's `pauseMedia` bumps `gen`; a deferred
+          // page `play()` bumps both) supersedes it and must survive
+          // for the next thaw. The old unconditional clear wiped the
+          // fresh intent along with the spent one.
+          try {
+            const current = mediaIntentStates.get(element);
+            if ((((current?.gen) || 0) === genAtThaw)
+                && (((current?.playGen) || 0) === playGenAtThaw)) clearDeferredPlay(element);
+          } catch {}
         }
       }
       // No unconditional `playingMedia.clear()` (round-55): each
@@ -4582,6 +4714,20 @@
       // trap unwrapping below still have to run, and the stale entry is
       // dropped so every later thaw does not re-throw it.
       for (const animation of [...runningAnimations]) {
+        // Pause-generation stamp at replay time (round-56): captured
+        // before the `playState` read and `play()` below, both of
+        // which can run page code that re-pauses the host and
+        // re-records this animation (new stamp). The record is
+        // dropped only if the stamp is unchanged — and there is no
+        // unconditional clear after this loop anymore, so records
+        // for animations re-paused or newly recorded DURING the
+        // thaw survive for the next thaw instead of being wiped.
+        const generationAtReplay = animationPauseGenerationOf(animation);
+        const dropReplayedAnimationIfCurrent = () => {
+          try {
+            if (animationPauseGenerationOf(animation) === generationAtReplay) runningAnimations.delete(animation);
+          } catch {}
+        };
         // Guarded `playState` read (round-50): a throwing getter used
         // to fall into the catch below, dropping the animation without
         // resuming it. Membership in `runningAnimations` at thaw is
@@ -4589,17 +4735,29 @@
         // host paused it, so an UNKNOWN (throwing) read resumes with
         // `play()` exactly like a known `'paused'` — only a readable
         // non-paused state skips the resume. A throwing `play()`
-        // still drops only this entry.
+        // still drops only this entry (stamp-checked, round-56).
         let playState;
         let playStateKnown = true;
         try { playState = animation.playState; } catch { playStateKnown = false; }
         if (!playStateKnown || playState === 'paused') {
-          try { animation.play(); } catch {
-            runningAnimations.delete(animation);
+          try {
+            animation.play();
+            dropReplayedAnimationIfCurrent();
+          } catch {
+            dropReplayedAnimationIfCurrent();
           }
+        } else {
+          // Already running (or finished/idle): no replay needed and
+          // the spent record is dropped — stamp-checked, so a
+          // re-pause during the `playState` read above keeps its
+          // fresh record for the next thaw.
+          dropReplayedAnimationIfCurrent();
         }
       }
-      runningAnimations.clear();
+      // No unconditional `runningAnimations.clear()` (round-56): each
+      // replayed animation's record was dropped stamp-checked inside
+      // the loop above, so records (re-)created during this thaw
+      // survive for the next one.
       // SMIL timelines the host paused (not WAAPI `Animation`s): restore
       // each timeline's frozen clock, unpause, and re-arm rate-stepping.
       try { resumeSmilAnimations(); } catch {}

@@ -53,18 +53,54 @@ const safeClosestElement = (el: unknown, selector: string): Element | null => {
 const safeContains = (container: unknown, node: unknown): boolean => {
   try { return container instanceof Node && node instanceof Node && container.contains(node); } catch { return false; }
 };
+const safeMatchesElement = (el: unknown, selector: string): boolean => {
+  try { return el instanceof Element ? !!el.matches?.(selector) : false; } catch { return false; }
+};
+/** Guarded layout number: a throwing/non-finite/non-number read
+ *  (scroll/client sizes, scrollTop, rect tops) reads as the fallback
+ *  instead of escaping measure()/move(). */
+const safeLayoutNumber = (read: () => unknown, fallback = 0): number => {
+  try {
+    const value: unknown = read();
+    return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+  } catch { return fallback; }
+};
+const safeRectTop = (el: unknown): number =>
+  safeLayoutNumber(() => (el as HTMLElement | null)?.getBoundingClientRect?.()?.top, 0);
+/** Guarded focus: a throwing/non-function focus() reads as not landed
+ *  so callers preserve their pending/had-focus rights on failure. */
+const safeFocusElement = (el: unknown): boolean => {
+  try {
+    if (!el || typeof (el as { focus?: unknown }).focus !== 'function') return false;
+    (el as HTMLElement).focus();
+    return true;
+  } catch { return false; }
+};
 
 function scrollParent(node: HTMLElement | null): HTMLElement | null {
-  for (let el = node?.parentElement ?? null; el; el = el.parentElement) {
+  let el: HTMLElement | null = null;
+  try { el = node?.parentElement ?? null; } catch { el = null; }
+  while (el) {
     // Guarded computed-style read: getComputedStyle can throw on a hostile/
     // detached ancestor — that ancestor reads as a non-scroller and the
     // walk continues instead of escaping measure()/move().
     let overflowY = '';
     try { overflowY = getComputedStyle(el).overflowY; } catch { overflowY = ''; }
+    // Guarded scroll/client sizes: a throwing/non-finite read reads as
+    // not-scrollable for this ancestor and the walk continues.
+    let canScroll = false;
+    try {
+      const scrollHeight: unknown = el.scrollHeight;
+      const clientHeight: unknown = el.clientHeight;
+      canScroll = typeof scrollHeight === 'number' && Number.isFinite(scrollHeight)
+        && typeof clientHeight === 'number' && Number.isFinite(clientHeight)
+        && scrollHeight > clientHeight;
+    } catch { canScroll = false; }
     // An overflow:auto/scroll ancestor that cannot actually scroll right
     // now (content fits) is not the scroller — keep walking to an ancestor
     // that is scrollable, or the window-scroll fallback.
-    if ((overflowY === 'auto' || overflowY === 'scroll') && el.scrollHeight > el.clientHeight) return el;
+    if ((overflowY === 'auto' || overflowY === 'scroll') && canScroll) return el;
+    try { el = el.parentElement; } catch { return null; }
   }
   return null;
 }
@@ -83,8 +119,11 @@ function isRootScroller(el: HTMLElement): boolean {
  *  already IS the document offset (both rects shifted by the same
  *  scroll), so adding scrollTop would double-count it. */
 function scrollerContentOffsetTop(node: HTMLElement, scroller: HTMLElement): number {
-  const delta = node.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
-  return isRootScroller(scroller) ? delta : delta + scroller.scrollTop;
+  // Guarded rects/scrollTop: a throwing getBoundingClientRect (or a
+  // non-finite rect top / scrollTop) reads as 0 for that term instead
+  // of escaping measure()/move().
+  const delta = safeRectTop(node) - safeRectTop(scroller);
+  return isRootScroller(scroller) ? delta : delta + safeLayoutNumber(() => scroller.scrollTop, 0);
 }
 
 export interface GridCell { index: number; tabIndex: 0 | -1 }
@@ -164,13 +203,16 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
   const measure = useCallback(() => {
     const node = ref.current;
     if (!node) return;
-    setWidth(node.clientWidth);
+    // Guarded layout reads: a throwing/non-finite clientWidth/rect/
+    // scrollTop/clientHeight reads as 0 for that term instead of
+    // escaping the measure pass.
+    setWidth(safeLayoutNumber(() => node.clientWidth, 0));
     const scroller = scrollParent(node);
     if (!scroller) {
       // No scroller element (document/window scrolls instead): derive the in-grid top
       // from the window position — unless a keyboard jump is pending, which wins and
       // must survive this measure instead of being reset to the top.
-      const windowTop = Math.floor(Math.max(0, -node.getBoundingClientRect().top) / SCROLL_STEP) * SCROLL_STEP;
+      const windowTop = Math.floor(Math.max(0, -safeRectTop(node)) / SCROLL_STEP) * SCROLL_STEP;
       const top = jumpTopRef.current ?? windowTop;
       // Include height in the change comparison (the window height, which
       // resize can change): bailing on top alone would strand a stale
@@ -180,8 +222,8 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
       return;
     }
     const offset = scrollerContentOffsetTop(node, scroller);
-    const top = Math.floor(Math.max(0, scroller.scrollTop - offset) / SCROLL_STEP) * SCROLL_STEP;
-    const next = { top, height: scroller.clientHeight };
+    const top = Math.floor(Math.max(0, safeLayoutNumber(() => scroller.scrollTop, 0) - offset) / SCROLL_STEP) * SCROLL_STEP;
+    const next = { top, height: safeLayoutNumber(() => scroller.clientHeight, 0) };
     setViewport((v) => (v.top === next.top && v.height === next.height ? v : next));
   }, []);
 
@@ -359,7 +401,11 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
       // grid: a pending jump whose focus was already abandoned (blur to
       // <body> cleared hadFocus) must expire, not steal focus back.
       if (focusOnBody && !hadFocusInGridRef.current) { clearPendingFocus(); setFocusKey(null); measure(); return; }
-      clearPendingFocus(); target.focus(); return;
+      // Guarded restore with rights preserved on throw: only a landed
+      // focus consumes the pending jump — a throwing focus() keeps it
+      // queued for the next window change instead of stranding focus.
+      if (safeFocusElement(target)) clearPendingFocus();
+      return;
     }
     // The wanted tile was filtered out of the list: forget it instead of pending forever.
     // Measure after the clear (other expiry branches parity): jumpTopRef is
@@ -435,7 +481,7 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
         const scroller = scrollParent(node);
         if (node && scroller) {
           const offset = scrollerContentOffsetTop(node, scroller);
-          scroller.scrollTop = offset + Math.floor(index / cols) * rowHeight - 24;
+          try { scroller.scrollTop = offset + Math.floor(index / cols) * rowHeight - 24; } catch { /* guarded scrollTop write */ }
         } else {
           jumpTopRef.current = Math.floor(index / cols) * rowHeight;
           setViewport((v) => ({ ...v, top: jumpTopRef.current ?? 0 }));
@@ -453,13 +499,22 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     const key = getKey(item);
     setFocusKey(key);
     const target = tileForKey(key);
-    if (target) { clearPendingFocus(); target.focus(); target.scrollIntoView?.({ block: 'nearest' }); return; }
+    if (target) {
+      // Guarded focus with rights preserved on throw: a landed focus
+      // clears the pending jump; a throwing focus() queues this key
+      // as pending instead (the pending effect retries on the next
+      // window change) and scrollIntoView is likewise contained.
+      if (safeFocusElement(target)) clearPendingFocus();
+      else setPendingFocus(key);
+      try { target.scrollIntoView?.({ block: 'nearest' }); } catch { /* guarded */ }
+      return;
+    }
     setPendingFocus(key);
     const node = ref.current;
     const scroller = scrollParent(node);
     if (node && scroller && windowed) {
       const offset = scrollerContentOffsetTop(node, scroller);
-      scroller.scrollTop = offset + Math.floor(index / cols) * rowHeight - 24;
+      try { scroller.scrollTop = offset + Math.floor(index / cols) * rowHeight - 24; } catch { /* guarded scrollTop write */ }
     } else if (windowed) {
       // No scroller to scroll: move the window itself so the target row renders. The
       // offset lives in jumpTopRef too, so measure() preserves it across passes.
@@ -469,10 +524,14 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
   };
 
   const onKeyDown = (event: React.KeyboardEvent) => {
-    const select = (event.target as HTMLElement).closest?.('[data-grid-select]');
-    const cell = select?.closest<HTMLElement>('[data-grid-index]');
+    // Guarded closest/dataset: a throwing closest (hostile target) or
+    // dataset read reads as no select/cell instead of escaping the
+    // grid's keydown handler.
+    const select = safeClosestElement(event.target, '[data-grid-select]');
+    const cell = safeClosestElement(select, '[data-grid-index]');
     if (!select || !cell || event.altKey || event.ctrlKey || event.metaKey) return;
-    const index = Number(cell.dataset.gridIndex);
+    const rawIndex: unknown = (() => { try { return (cell as HTMLElement).dataset?.gridIndex; } catch { return undefined; } })();
+    const index = Number(rawIndex);
     const delta: Record<string, number> = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -cols, ArrowDown: cols };
     if (Object.hasOwn(delta, event.key)) { event.preventDefault(); move(index + delta[event.key]); }
     else if (event.key === 'Home') { event.preventDefault(); move(0); }
@@ -498,10 +557,13 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     <div ref={ref} role="group" aria-label={label} className={`wallpaper-grid ${className}`} style={style}
       onKeyDown={onKeyDown}
       onFocusCapture={(event) => {
-        const target = event.target as HTMLElement;
-        const cell = target.closest?.<HTMLElement>('[data-grid-index]');
-        if (target.matches?.('[data-grid-select]') && cell) {
-          const item = items[Number(cell.dataset.gridIndex)];
+        // Guarded closest/matches/dataset: a throwing read on a hostile
+        // target reads as no select/cell instead of escaping capture.
+        const target: unknown = event.target;
+        const cell = safeClosestElement(target, '[data-grid-index]');
+        if (safeMatchesElement(target, '[data-grid-select]') && cell) {
+          const rawIndex: unknown = (() => { try { return (cell as HTMLElement).dataset?.gridIndex; } catch { return undefined; } })();
+          const item = items[Number(rawIndex)];
           if (item) { clearPendingFocus(); hadFocusInGridRef.current = true; setFocusKey(getKey(item)); }
         } else if (cell) {
           // Focus on a non-select control in the grid (star, Apply, …):

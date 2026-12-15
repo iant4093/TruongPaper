@@ -1784,44 +1784,69 @@ fn font_key_tables_hash_with_work(data: &[u8]) -> (u64, u64) {
             }
             let mut range_budget = per_range;
             let table = &data[*off..*off + *len];
-            let head = HEAD_SAMPLE_BYTES.min(*len).min(range_budget).min(budget);
+            // Reserve head/middle/tail shares up front: the old
+            // sequential head-then-middle spend let a small per-range
+            // share (or the middle blocks) consume everything, so the
+            // tail was sampled only when the share happened to exceed
+            // the head+middle spend — fonts differing only in a tail
+            // then collided on the memo key. Each end reserves a
+            // third of the share (capped at the head/tail sample
+            // size); the middle spends only what the ends leave.
+            if *len <= range_budget && *len <= budget {
+                fnv1a_update(&mut fp, table);
+                budget -= *len;
+                read += *len as u64;
+                continue;
+            }
+            let end_reserve = (range_budget / 3).max(1).min(HEAD_SAMPLE_BYTES);
+            let head = HEAD_SAMPLE_BYTES
+                .min(*len)
+                .min(end_reserve)
+                .min(range_budget)
+                .min(budget);
             fnv1a_update(&mut fp, &table[..head]);
             budget -= head;
             range_budget -= head;
             read += head as u64;
             let tail_len = HEAD_SAMPLE_BYTES
                 .min(len.saturating_sub(head))
-                .min(range_budget)
-                .min(budget);
-            // Strided middle blocks between head and tail.
+                .min(end_reserve)
+                .min(range_budget);
+            let mut middle_budget = range_budget.saturating_sub(tail_len);
+            // Strided middle blocks between head and tail, spending
+            // only the reserved middle share (global-budget takes are
+            // additionally capped so the tail reserve survives in the
+            // shared budget too).
             let middle_end = len.saturating_sub(tail_len);
-            if middle_end > head && range_budget > 0 && budget > 0 {
+            if middle_end > head && middle_budget > 0 && budget > 0 {
                 let blocks = 16usize;
                 let stride = (((middle_end - head) / blocks).max(1)).max(BLOCK_SAMPLE_BYTES);
                 let mut at = head;
                 for _ in 0..blocks {
-                    if at >= middle_end || range_budget == 0 || budget == 0 {
+                    if at >= middle_end || middle_budget == 0 || budget == 0 {
                         break;
                     }
                     let take = BLOCK_SAMPLE_BYTES
                         .min(middle_end - at)
-                        .min(range_budget)
-                        .min(budget);
+                        .min(middle_budget)
+                        .min(budget.saturating_sub(tail_len.min(budget)));
+                    if take == 0 {
+                        break;
+                    }
                     fnv1a_update(&mut fp, &(at as u64).to_le_bytes());
                     fnv1a_update(&mut fp, &table[at..at + take]);
                     budget -= take;
-                    range_budget -= take;
+                    middle_budget -= take;
                     read += take as u64;
                     at += stride;
                 }
             }
-            if tail_len > 0 && range_budget > 0 && budget > 0 {
-                let take = tail_len.min(range_budget).min(budget);
+            if tail_len > 0 && budget > 0 {
+                let take = tail_len.min(budget);
                 let start = len - tail_len;
                 fnv1a_update(&mut fp, &(start as u64).to_le_bytes());
                 fnv1a_update(&mut fp, &table[start..start + take]);
                 budget -= take;
-                range_budget -= take;
                 read += take as u64;
             }
         }
@@ -8240,5 +8265,35 @@ mod tests {
         let b = build_sfnt(&[(b"glyf", vec![9u8; 300_000]), (b"head", vec![1u8; 64])]);
         assert_ne!(font_key_tables_hash(&b), h1);
         assert_eq!(font_key_tables_hash(&a), h1);
+    }
+
+    #[test]
+    fn round56_key_tables_fingerprint_reserves_tail() {
+        // 2000 key-table ranges share the 1 MiB fingerprint budget
+        // (~524 bytes each): the head must not consume the whole
+        // share. Mutating the LAST byte of the last range in the
+        // SAME buffer (same pointer/length/directory) must miss the
+        // memo — with no tail reserve the fingerprint collided and
+        // the stale memo hash was returned.
+        let base = 40_000usize;
+        let mut data = vec![0u8; base + 1999 * 1000 + 2000];
+        data[4..6].copy_from_slice(&2000u16.to_be_bytes());
+        for rec in 0..2000usize {
+            let at = 12 + rec * 16;
+            data[at..at + 4].copy_from_slice(b"glyf");
+            data[at + 8..at + 12].copy_from_slice(&((base + rec * 1000) as u32).to_be_bytes());
+            data[at + 12..at + 16].copy_from_slice(&2000u32.to_be_bytes());
+        }
+        let h1 = font_key_tables_hash(&data);
+        let last = base + 1999 * 1000 + 1999;
+        data[last] = 0xff;
+        let h2 = font_key_tables_hash(&data);
+        assert_ne!(h1, h2, "tail-only difference must change the fingerprint");
+        // And a middle-block byte likewise (middle reserve intact):
+        // offset 300 lies in the first strided middle block of the
+        // first range (head 174 + middle spend).
+        data[last] = 0;
+        data[base + 300] = 0xff;
+        assert_ne!(font_key_tables_hash(&data), h1);
     }
 }

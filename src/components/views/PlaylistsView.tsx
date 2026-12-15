@@ -2,7 +2,7 @@
 // View 3: "Unified Playlists & Rotation" View
 import React, { useRef, useState, useSyncExternalStore } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { adjustmentWriteKey, wallpaperWrites } from '../../lib/writeQueue';
+import { adjustmentWriteKey, propertyWriteKey, wallpaperWrites } from '../../lib/writeQueue';
 import { isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylistsBusy } from '../playlistsBusy';
 import { save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { Download, Pencil, Plus, Save, Trash2, Upload } from 'lucide-react';
@@ -107,8 +107,15 @@ const isValidIntervalSeconds = (v: unknown): boolean =>
  *  the backend would persist it instead of round-tripping a raw value. */
 const clampIntervalSeconds = (v: number): number => (v === 0 ? 0 : Math.min(86400, Math.max(10, v)));
 
-/** Backend transition-duration sanitize: finite values clamp to 0.3..3.0. */
-const clampTransitionDurationSeconds = (v: number): number => Math.min(3.0, Math.max(0.3, v));
+/** Backend transition-duration sanitize: finite values clamp to 0.3..3.0.
+ *  The backend field is f32 (`duration_seconds: f32`), so a double in the
+ *  f32-overflow window (>= f32::MAX + 2^103, where round-to-nearest-even
+ *  yields infinity) deserializes there as non-finite and takes the 1.2
+ *  fallback — check the f32 rounding, not just double finiteness, so a
+ *  huge finite double reads 1.2 here exactly as the backend persists it
+ *  instead of clamping to 3.0. */
+const clampTransitionDurationSeconds = (v: number): number =>
+  Number.isFinite(Math.fround(v)) ? Math.min(3.0, Math.max(0.3, v)) : 1.2;
 
 /** Backend transition canonicalization (`IpcTransitionType::from_setting`):
  *  legacy spellings alias to their canonical names, and any other string
@@ -621,6 +628,11 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
       }
     }
     if (itemsInvalid) continue;
+    // Item cap rechecked on the REWRITTEN list (round-56): the count the
+    // backend save path judges is the rewritten items', so a rewritten
+    // list past the cap drops here (counted with the other drops below)
+    // instead of reaching import only to be refused at save.
+    if (mappedItems.length === 0 || mappedItems.length > MAX_PLAYLIST_ITEMS) continue;
     playlists.push({
       ...p,
       playlistId,
@@ -2339,7 +2351,9 @@ export const PlaylistsView: React.FC<{
       let failed = false;
       for (const [propKey, propValue] of Object.entries(props)) {
         try {
-          await invoke('monitor_update_property', { wallpaperId: preset.wallpaperId, propKey, propValue });
+          // Installed-row spelling (round-56): a bare/padded file spelling
+          // would miss the stored row on this backend raw-id write.
+          await invoke('monitor_update_property', { wallpaperId: installedWallpaperId(), propKey, propValue });
           writtenImportedKeys.add(propKey);
         } catch (err) {
           // Rollback attempts every key even when one fails, instead of
@@ -2542,7 +2556,7 @@ export const PlaylistsView: React.FC<{
           let failed = false;
           const noteError = (err: unknown): void => { if (!failed) { failed = true; firstError = err; } };
           for (const propKey of Object.keys(effectiveRollback)) {
-            const fullKey = `prop:${rollbackQueueWallpaperId}:${propKey}`;
+            const fullKey = propertyWriteKey(rollbackQueueWallpaperId, propKey);
             let target = effectiveRollback[propKey];
             let keyFailed = false;
             let quiescent = false;
@@ -2594,11 +2608,13 @@ export const PlaylistsView: React.FC<{
               }
               const generationBeforeInvoke = wallpaperWrites.scheduleGeneration();
               try {
-                await invoke('monitor_update_property', { wallpaperId: preset.wallpaperId, propKey, propValue: target });
+                await invoke('monitor_update_property', { wallpaperId: rollbackQueueWallpaperId, propKey, propValue: target });
               } catch (err) { noteError(err); keyFailed = true; break; }
-              // EXACT-key checks only: the prefix APIs on `fullKey` (no
-              // trailing separator) would count a sibling property key
-              // (`rain` vs `rainIntensity`) as scheduled for THIS key.
+              // EXACT-key checks only: `fullKey` is the separator-terminated
+              // `propertyWriteKey`, so prefix APIs on it match only THIS
+              // property's writes, never a sibling property key (`rain` vs
+              // `rainIntensity`) — and the pending leg's `includes(fullKey)`
+              // can actually match the terminated key pending writes carry.
               const scheduledDuringInvoke = wallpaperWrites.scheduledSince(fullKey, generationBeforeInvoke)
                 || wallpaperWrites.pendingKeys(fullKey).includes(fullKey);
               if (!scheduledDuringInvoke) quiescent = true;
@@ -2631,7 +2647,7 @@ export const PlaylistsView: React.FC<{
             // adjustments can be read, mergeAdjustments(undefined) still
             // applies the captured during-restore adjustment edits over
             // the snapshot instead of silently dropping them.
-            await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: mergeAdjustments(readFreshAdjustments()) });
+            await invoke('monitor_update_adjustments', { wallpaperId: rollbackQueueWallpaperId, adjustments: mergeAdjustments(readFreshAdjustments()) });
             const scheduledDuringInvoke = wallpaperWrites.keysScheduledSince(adjustmentWriteKey(rollbackQueueWallpaperId), generationBeforeInvoke).length > 0
               || wallpaperWrites.hasPending(adjustmentWriteKey(rollbackQueueWallpaperId));
             if (!scheduledDuringInvoke) adjustmentsQuiescent = true;
@@ -2651,7 +2667,7 @@ export const PlaylistsView: React.FC<{
       // it by the time the rewrite-loop capture runs).
       capturePreservedEdits();
       await writeProps(importedProps);
-      await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: filledAdjustments });
+      await invoke('monitor_update_adjustments', { wallpaperId: installedWallpaperId(), adjustments: filledAdjustments });
       // Drawer edits made DURING the restore are debounced writes that
       // savePreset's own flush would land (and snapshot) after the imported
       // writes. Drain them first, then re-write the file's values so the
@@ -2684,7 +2700,7 @@ export const PlaylistsView: React.FC<{
         // scheduled for this wallpaper during the rewrite.
         const generationBeforeRewrite = wallpaperWrites.scheduleGeneration();
         await writeProps(importedProps);
-        await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: filledAdjustments });
+        await invoke('monitor_update_adjustments', { wallpaperId: installedWallpaperId(), adjustments: filledAdjustments });
         // Installed-row spelling for the queue checks (round-52, drain
         // parity above): snapshot once for this attempt.
         const rewriteQueueWallpaperId = installedWallpaperId();

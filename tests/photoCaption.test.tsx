@@ -892,6 +892,47 @@ describe('round-46 #95 PhotosApiView Next claim + null status', () => {
     }
   });
 
+  it('round-56 #95 blank/non-string active-id twin: a BLANK ("") then non-string (42) then whitespace ("   ") activeWallpaperId all normalize to ABSENT — the claim snapshot keys on the photo id, so swapping between blank spellings does NOT release the held claim; only a real photo identity change releases it', async () => {
+    seedHost();
+    const realRotate = useAppStore.getState().rotateNextPhoto;
+    const rotateCalls: string[] = [];
+    const rotateStub = vi.fn(async (monitorId?: string) => { rotateCalls.push(monitorId ?? ''); });
+    useAppStore.setState({ rotateNextPhoto: rotateStub });
+    const setActiveId = async (value: unknown) => {
+      await act(async () => {
+        useAppStore.setState({
+          monitors: two.map((m) => (m.monitorId === 'A' ? { ...m, activeWallpaperId: value as never } : m)) as never,
+        });
+      });
+    };
+    try {
+      await setActiveId('');
+      render(<PhotosApiView />);
+      const nextBtn = () => screen.getByRole('button', { name: 'Next photo' }) as HTMLButtonElement;
+      await waitFor(() => expect(nextBtn().disabled).toBe(false));
+      await act(async () => { fireEvent.click(nextBtn()); });
+      await waitFor(() => expect(rotateCalls).toEqual(['A']));
+      await act(async () => {});
+      expect(nextBtn().disabled).toBe(true); // held on the photo-id snapshot
+      // Blank-spelling swaps: identity unchanged (all normalize absent).
+      await setActiveId(42 as never);
+      await act(async () => {});
+      expect(nextBtn().disabled).toBe(true);
+      await act(async () => { fireEvent.click(nextBtn()); });
+      expect(rotateCalls).toEqual(['A']); // still held: no double-advance
+      await setActiveId('   ');
+      await act(async () => {});
+      expect(nextBtn().disabled).toBe(true);
+      // A real identity change (the photo itself) releases.
+      await act(async () => { useAppStore.setState({ photoStatus: seedStatus('photo-after56') }); });
+      await waitFor(() => expect(nextBtn().disabled).toBe(false));
+      await act(async () => { fireEvent.click(nextBtn()); });
+      expect(rotateCalls).toEqual(['A', 'A']);
+    } finally {
+      await act(async () => { useAppStore.setState({ rotateNextPhoto: realRotate }); });
+    }
+  });
+
   it('null-status no-segment leg: while photoStatus is null no pool segment poses as selected (all aria-pressed false, all disabled); landing status presses exactly its segment', async () => {
     const seed = settings();
     backendSettings = structuredClone(seed) as unknown as Record<string, unknown>;
@@ -1228,5 +1269,48 @@ describe('round-51 #96 photoAlbumTitle whitespace / non-string / throwing legs',
       get() { throw new Error('albumSlug getter exploded96'); },
     });
     expect(() => photoAlbumTitle(hostilePhoto as never, {})).toThrow('albumSlug getter exploded96');
+  });
+});
+
+describe('round-56 #95 CaptionControls hostile-settings legs', () => {
+  const checked = (name: string | RegExp) => (screen.getByRole('checkbox', { name }) as HTMLInputElement).checked;
+  it('throwing overrides-map getter: render never throws; the All-displays scope never reads the overrides map, so toggles show the DEFAULT parts (time from photoShowTime) and no own-caption pose appears', () => {
+    const hostile = settings();
+    Object.defineProperty(hostile, 'photoCaptionByMonitor', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('caption overrides getter exploded56'); },
+    });
+    expect(() => render(<CaptionControls settings={hostile} monitors={two} onChange={vi.fn()} />)).not.toThrow();
+    expect(checked('Time and date')).toBe(true); // settings() seeds photoShowTime: true
+    expect(checked('Album name')).toBe(false);
+    expect(checked(/^Camera settings/)).toBe(false);
+    expect(screen.queryByRole('button', { name: 'Use All displays setting' })).toBeNull();
+    cleanup();
+  });
+
+  it('non-boolean override parts never pose as checked: string/number/object parts read unchecked (literal true only)', () => {
+    const s = settings({
+      photoShowTime: true, photoShowAlbum: true, photoShowExif: true,
+      photoCaptionByMonitor: { B: { time: 'yes', album: 1, exif: {} } as never },
+    });
+    render(<CaptionControls settings={s} monitors={[monitor('B', 'Right')]} onChange={vi.fn()} />);
+    expect(checked('Time and date')).toBe(false);
+    expect(checked('Album name')).toBe(false);
+    expect(checked(/^Camera settings/)).toBe(false);
+    // The override itself IS own (hasOwnCaption), so the reset affordance shows.
+    expect(screen.getByRole('button', { name: 'Use All displays setting' })).toBeTruthy();
+  });
+
+  it('one throwing part degrades ONLY itself: time/exif literal values still land, the throwing album part reads unchecked', () => {
+    const parts: Record<string, unknown> = { time: true, exif: true };
+    Object.defineProperty(parts, 'album', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('album part getter exploded56'); },
+    });
+    const s = settings({ photoCaptionByMonitor: { B: parts as never } });
+    expect(() => render(<CaptionControls settings={s} monitors={[monitor('B', 'Right')]} onChange={vi.fn()} />)).not.toThrow();
+    expect(checked('Time and date')).toBe(true);
+    expect(checked('Album name')).toBe(false);
+    expect(checked(/^Camera settings/)).toBe(true);
   });
 });

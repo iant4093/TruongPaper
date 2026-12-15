@@ -12854,3 +12854,238 @@ it('round-55 #93: thaw OWN-PROPERTY play SYNC-THROW cleanup — an own play() th
   }
   expect(playing.playbackRate).toBe(7); // DROPPED from activeMedia by the sync-throw clear
 });
+
+it('round-56 #93: WRAPPED play() stale-REJECTION playGen leg — a native rejection landing AFTER a deferred play() recorded mid-flight (re-pause + page play bumps playGen) must NOT drop the freshly tracked element; the control without the mid-flight record drops on rejection', async () => {
+  const p = page();
+  const { win } = p;
+  const MediaCtor = p.playing.constructor as unknown as new () => typeof p.playing;
+  // Control: plain rejection drops from activeMedia (volume probe).
+  const control = new MediaCtor();
+  win.__truongpaper_set_volume(0.5);
+  control.failPlay = true;
+  await expect(control.play()).rejects.toThrow('play() was rejected');
+  win.__truongpaper_set_volume(0.25);
+  expect(control.outputLevel()).toBeCloseTo(0.5); // DROPPED: not synced
+  // Kept: rejection lands after a mid-flight deferred record.
+  const extra = new MediaCtor();
+  win.__truongpaper_set_volume(0.5);
+  extra.failPlay = true;
+  const first = extra.play(); // native rejects; handler queued as microtask
+  win.__truongpaper_set_paused(true); // re-pause SYNCHRONOUSLY (handler not yet run)
+  const deferred = extra.play(); // paused branch: playGen bump + re-track
+  await expect(deferred).resolves.toBeUndefined();
+  await expect(first).rejects.toThrow('play() was rejected');
+  await Promise.resolve();
+  await Promise.resolve();
+  // KEPT: the stale rejection must not drop it — volume sweep still syncs.
+  win.__truongpaper_set_volume(0.25);
+  expect(extra.outputLevel()).toBeCloseTo(0.25);
+  // Heal + thaw: the deferred intent replays through the wrap.
+  extra.failPlay = false;
+  win.__truongpaper_set_paused(false);
+  expect(extra.paused).toBe(false);
+});
+
+it('round-56 #93: WRAPPED play() SYNC-THROW playGen leg — a synchronously throwing native play() whose throw happens AFTER a mid-call re-pause + deferred play() re-record (currentTime getter reentry bumps playGen) keeps the element tracked (throw still surfaces to the page); the stamp-unmoved twin drops', async () => {
+  const p = page();
+  const { win } = p;
+  const MediaCtor = p.playing.constructor as unknown as new () => typeof p.playing;
+  // Control: sync throw with no mid-flight record drops from activeMedia.
+  const control = new MediaCtor();
+  win.__truongpaper_set_volume(0.5);
+  control.failPlaySync = true;
+  expect(() => control.play()).toThrow('threw synchronously');
+  win.__truongpaper_set_volume(0.25);
+  expect(control.outputLevel()).toBeCloseTo(0.5); // DROPPED
+  // Kept: the fake native play reads currentTime FIRST — poison that ONE
+  // read to re-pause + record a deferred play (playGen bump) mid-call,
+  // then let the native throw proceed.
+  const extra = new MediaCtor();
+  win.__truongpaper_set_volume(0.5);
+  extra.failPlaySync = true;
+  let reentered = false;
+  Object.defineProperty(extra, 'currentTime', {
+    configurable: true, enumerable: true,
+    get() {
+      if (!reentered) {
+        reentered = true;
+        win.__truongpaper_set_paused(true);
+        void extra.play(); // deferred branch while paused: bumps playGen
+      }
+      return 0;
+    },
+    set() { /* thaw seek lands nowhere visible in this leg */ },
+  });
+  expect(() => extra.play()).toThrow('threw synchronously'); // page still sees the throw
+  expect(reentered).toBe(true);
+  await Promise.resolve();
+  // KEPT: stamp moved during the throwing call, so the catch must not drop it.
+  win.__truongpaper_set_volume(0.25);
+  expect(extra.outputLevel()).toBeCloseTo(0.25);
+  delete (extra as unknown as Record<string, unknown>).currentTime;
+  extra.failPlaySync = false;
+  win.__truongpaper_set_paused(false);
+  expect(extra.paused).toBe(false); // deferred intent survived + replayed at thaw
+});
+
+it('round-56 #93: REATTACH rejection/sync-throw legs (ended + plain, own-property play) — the reattach replay calls the element OWN play(); a rejection or sync throw with the playGen stamp unmoved drops the element from activeMedia (rate probe unreachable), the ended branch still seeks to 0 BEFORE the own play call, and no throw escapes the observer callback', async () => {
+  const setup = (ended: boolean) => {
+    const p = page();
+    const { win } = p;
+    const observer = p.mutationObservers[0];
+    const el = new p.Media();
+    el.tagName = 'VIDEO';
+    el.ended = ended;
+    el.currentTime = 77;
+    win.__truongpaper_set_paused(true);
+    return { p, win, observer, el };
+  };
+  // Drive helper with the correct observer target (p.root like the r47 leg).
+  const drive = async (ended: boolean, ownPlay: (el: InstanceType<ReturnType<typeof page>['Media']>) => void) => {
+    const { p, win, observer, el } = setup(ended);
+    await el.play();
+    el.isConnected = false;
+    observer.cb([{ target: p.root, addedNodes: [], removedNodes: [el] }] as never);
+    win.__truongpaper_set_paused(false);
+    expect(el.paused).toBe(true);
+    expect(el.playCurrentTimes).toEqual([]); // native play never reached the fake yet
+    ownPlay(el);
+    el.isConnected = true;
+    expect(() => observer.cb([{ target: p.root, addedNodes: [el], removedNodes: [] }] as never)).not.toThrow();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    return { p, win, el };
+  };
+  // Plain + rejection.
+  {
+    let calls = 0;
+    const { p, win, el } = await drive(false, (target) => {
+      (target as unknown as Record<string, unknown>).play = () => { calls += 1; return Promise.reject(new Error('reattach plain rejected56')); };
+    });
+    expect(calls).toBe(1);
+    expect(el.paused).toBe(true);
+    expect(el.currentTime).toBe(77); // plain branch never seeks
+    (el as unknown as { rateLevel: number }).rateLevel = 7;
+    win.__truongpaper_apply_web_adjustments({ playbackSpeed: 3 });
+    expect(el.playbackRate).toBe(7); // DROPPED
+    void p;
+  }
+  // Plain + sync-throw.
+  {
+    let calls = 0;
+    const { win, el } = await drive(false, (target) => {
+      (target as unknown as Record<string, unknown>).play = () => { calls += 1; throw new Error('reattach plain sync56'); };
+    });
+    expect(calls).toBe(1);
+    expect(el.paused).toBe(true);
+    (el as unknown as { rateLevel: number }).rateLevel = 7;
+    win.__truongpaper_apply_web_adjustments({ playbackSpeed: 3 });
+    expect(el.playbackRate).toBe(7); // DROPPED via the catch leg
+  }
+  // Ended + rejection: seek-to-0 happens BEFORE the own play call.
+  {
+    const seenAtCall: number[] = [];
+    const { win, el } = await drive(true, (target) => {
+      (target as unknown as Record<string, unknown>).play = () => { seenAtCall.push(target.currentTime); return Promise.reject(new Error('reattach ended rejected56')); };
+    });
+    expect(seenAtCall).toEqual([0]); // seek ordered before play
+    expect(el.currentTime).toBe(0);
+    (el as unknown as { rateLevel: number }).rateLevel = 7;
+    win.__truongpaper_apply_web_adjustments({ playbackSpeed: 3 });
+    expect(el.playbackRate).toBe(7); // DROPPED
+  }
+  // Ended + sync-throw: seek still ordered before the throwing own play.
+  {
+    const seenAtCall: number[] = [];
+    const { win, el } = await drive(true, (target) => {
+      (target as unknown as Record<string, unknown>).play = () => { seenAtCall.push(target.currentTime); throw new Error('reattach ended sync56'); };
+    });
+    expect(seenAtCall).toEqual([0]);
+    (el as unknown as { rateLevel: number }).rateLevel = 7;
+    win.__truongpaper_apply_web_adjustments({ playbackSpeed: 3 });
+    expect(el.playbackRate).toBe(7); // DROPPED via the catch leg
+  }
+});
+
+it('round-56 #93: thaw IN-REPLAY synchronous intent leg — a replay play() that SYNCHRONOUSLY re-pauses and records a fresh deferred intent mid-replay (gen+playGen bump) survives the stamp-checked success removal: the next thaw replays it', async () => {
+  const p = page();
+  const { win, playing } = p;
+  await playing.play();
+  win.__truongpaper_set_paused(true);
+  expect(playing.paused).toBe(true);
+  let ownCalls = 0;
+  (playing as unknown as Record<string, unknown>).play = () => {
+    ownCalls += 1;
+    // Synchronous in-replay intent: re-pause + record a fresh deferred
+    // play through the wrap (own removed first so the wrap runs).
+    win.__truongpaper_set_paused(true);
+    delete (playing as unknown as Record<string, unknown>).play;
+    void playing.play();
+    return Promise.resolve();
+  };
+  expect(() => win.__truongpaper_set_paused(false)).not.toThrow();
+  expect(ownCalls).toBe(1);
+  expect(playing.paused).toBe(true); // the nested pause stands after the outer thaw
+  // The fresh intent survived the outer replay's success removal: the
+  // next thaw replays it through the (restored) wrap.
+  win.__truongpaper_set_paused(false);
+  expect(playing.paused).toBe(false);
+});
+
+it('round-56 #93: fireTimer STALE-AFTER-REARM leg — a native callback captured from the pre-freeze arm, fired AFTER the thaw re-armed the entry (generation moved, now unpaused), must not run the handler or null the LIVE handle; the live arm still fires exactly once (timeout + interval twins)', () => {
+  const p = page();
+  const { win } = p;
+  // Timeout twin.
+  const tick = vi.fn();
+  win.setTimeout(tick, 1000);
+  const armed = p.latestTimer()!;
+  const staleCb = armed[1].cb as () => void;
+  win.__truongpaper_set_paused(true);
+  expect(p.timerHandles.has(armed[0])).toBe(false); // frozen arm cancelled
+  win.__truongpaper_set_paused(false); // thaw REARMS (new generation + handle)
+  const rearmed = p.latestTimer()!;
+  expect(rearmed[0]).not.toBe(armed[0]);
+  staleCb(); // stale generation firing while UNPAUSED
+  expect(tick).not.toHaveBeenCalled();
+  expect(p.timerHandles.has(rearmed[0])).toBe(true); // live handle NOT nulled by the stale fire
+  p.fireTimerHandle(rearmed[0]);
+  expect(tick).toHaveBeenCalledTimes(1);
+  // Interval twin: stale fire after rearm neither runs the handler nor
+  // rearms a duplicate (exactly one live handle afterwards).
+  const itick = vi.fn();
+  win.setInterval(itick, 50);
+  const iArmed = p.latestTimer()!;
+  const iStaleCb = iArmed[1].cb as () => void;
+  win.__truongpaper_set_paused(true);
+  win.__truongpaper_set_paused(false);
+  const iRearmed = p.latestTimer()!;
+  expect(iRearmed[0]).not.toBe(iArmed[0]);
+  iStaleCb();
+  expect(itick).not.toHaveBeenCalled();
+  expect(p.timerHandles.has(iRearmed[0])).toBe(true);
+  expect([...p.timerHandles.keys()].filter((h) => h === iRearmed[0])).toHaveLength(1);
+  p.fireTimerHandle(iRearmed[0]);
+  expect(itick).toHaveBeenCalledTimes(1);
+  expect(p.latestTimer()![0]).not.toBe(iRearmed[0]); // re-armed exactly once by the live fire
+});
+
+it('round-56 #93: stage .call(window) receiver legs — timer handlers (timeout + interval) and the idle FALLBACK callback are invoked with `this` === window (the native callback receiver), never undefined/entry', () => {
+  const p = page();
+  const { win } = p;
+  const receivers: unknown[] = [];
+  win.setTimeout(function (this: unknown) { receivers.push(this); }, 10);
+  p.fireTimerHandle(p.latestTimer()![0]);
+  win.setInterval(function (this: unknown) { receivers.push(this); }, 10);
+  p.fireTimerHandle(p.latestTimer()![0]);
+  expect(receivers).toEqual([win, win]);
+  // Idle fallback (no native pair): delivered on a frame with window receiver.
+  const p2 = page();
+  const ric = (p2.win as unknown as Record<string, unknown>).requestIdleCallback as (cb: (d: unknown) => void, o?: unknown) => number;
+  const idleReceivers: unknown[] = [];
+  const idleDeadlines: Array<{ didTimeout: boolean }> = [];
+  ric(function (this: unknown, deadline: unknown) { idleReceivers.push(this); idleDeadlines.push(deadline as { didTimeout: boolean }); }, { timeout: 30 });
+  p2.frame(100);
+  expect(idleReceivers).toEqual([p2.win]);
+  expect(idleDeadlines).toEqual([{ didTimeout: false, timeStamp: 100, timeRemaining: expect.any(Function) }]);
+});

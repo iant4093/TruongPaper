@@ -232,6 +232,12 @@ pub struct ParticleEmitterSpec {
     /// raw JSON values on every spawn before this.
     distancemin_vec3_cache: std::sync::OnceLock<Vec3>,
     distancemax_vec3_cache: std::sync::OnceLock<Vec3>,
+    /// Memoised vec3-shaped classification of the distance bounds
+    /// (string with >1 token / array with >1 element): the sphererandom
+    /// spawn path classified them per spawn, scanning the whole
+    /// bound string on every particle.
+    distancemin_vec3_shaped_cache: std::sync::OnceLock<bool>,
+    distancemax_vec3_shaped_cache: std::sync::OnceLock<bool>,
 }
 
 impl ParticleEmitterSpec {
@@ -261,6 +267,30 @@ impl ParticleEmitterSpec {
             .get_or_init(|| {
                 parse_vec3_json_saturating(Some(&self.distancemax), Vec3::new(256.0, 256.0, 0.0))
             })
+    }
+
+    fn distancemin_vec3_shaped(&self) -> bool {
+        *self
+            .distancemin_vec3_shaped_cache
+            .get_or_init(|| vec3_shaped_bound(&self.distancemin))
+    }
+
+    fn distancemax_vec3_shaped(&self) -> bool {
+        *self
+            .distancemax_vec3_shaped_cache
+            .get_or_init(|| vec3_shaped_bound(&self.distancemax))
+    }
+}
+
+/// Whether a distance bound carries a vec3 spelling (string with more
+/// than one token, array with more than one element). Bounded: a
+/// string reads only up to its SECOND token (`nth(1)`), never a
+/// full-scan token count — and callers memoise the result per spec.
+fn vec3_shaped_bound(v: &Value) -> bool {
+    match crate::scene_assets::scalar_unwrapped(v) {
+        Value::String(s) => s.split_whitespace().nth(1).is_some(),
+        Value::Array(items) => items.len() > 1,
+        _ => false,
     }
 }
 
@@ -448,6 +478,8 @@ impl Default for ParticleEmitterSpec {
             directions_vec3_cache: std::sync::OnceLock::new(),
             distancemin_vec3_cache: std::sync::OnceLock::new(),
             distancemax_vec3_cache: std::sync::OnceLock::new(),
+            distancemin_vec3_shaped_cache: std::sync::OnceLock::new(),
+            distancemax_vec3_shaped_cache: std::sync::OnceLock::new(),
         }
     }
 }
@@ -485,6 +517,8 @@ impl ParticleEmitterSpec {
             directions_vec3_cache: std::sync::OnceLock::new(),
             distancemin_vec3_cache: std::sync::OnceLock::new(),
             distancemax_vec3_cache: std::sync::OnceLock::new(),
+            distancemin_vec3_shaped_cache: std::sync::OnceLock::new(),
+            distancemax_vec3_shaped_cache: std::sync::OnceLock::new(),
         })
     }
 }
@@ -2051,7 +2085,14 @@ impl ParticleSystemInstance {
                 && p.color.is_finite()
                 && p.age.is_finite()
                 && p.lifetime.is_finite();
-            if !finite {
+            // Post-operator alive/lifetime recheck: an operator may
+            // have killed the particle (`alive = false`), aged it past
+            // its lifetime, or shrunk the lifetime under its age this
+            // step — the pre-operator check above cannot see any of
+            // those, and the particle otherwise drew one extra frame
+            // (and its death event fired a frame late).
+            let exhausted = !p.alive || p.age >= p.lifetime as f64;
+            if !finite || exhausted {
                 // Non-finite removal is a death like any other: emit the
                 // death event (position sanitised per component, since
                 // the raw position is exactly what went non-finite).
@@ -2254,14 +2295,11 @@ impl ParticleSystemInstance {
             // every string/array spelling to the 0/100 defaults.
             let min_val = crate::scene_assets::scalar_unwrapped(&emitter.distancemin);
             let max_val = crate::scene_assets::scalar_unwrapped(&emitter.distancemax);
-            let vec3_shaped = |v: &Value| -> bool {
-                match v {
-                    Value::String(s) => s.split_whitespace().count() > 1,
-                    Value::Array(items) => items.len() > 1,
-                    _ => false,
-                }
-            };
-            let use_vec3 = vec3_shaped(min_val) || vec3_shaped(max_val);
+            // Memoised per spec (bounded classification): no per-spawn
+            // string scans, however long the authored bound string is.
+            let min_vec3_shaped = emitter.distancemin_vec3_shaped();
+            let max_vec3_shaped = emitter.distancemax_vec3_shaped();
+            let use_vec3 = min_vec3_shaped || max_vec3_shaped;
             let r_min = min_val
                 .as_f64()
                 .unwrap_or_else(|| emitter.distancemin_vec3().x as f64);
@@ -2288,12 +2326,12 @@ impl ParticleSystemInstance {
                 // kept the f64 value.
                 let mn = emitter.distancemin_vec3();
                 let mx = emitter.distancemax_vec3();
-                let mins = if vec3_shaped(min_val) {
+                let mins = if min_vec3_shaped {
                     [mn.x as f64, mn.y as f64, mn.z as f64]
                 } else {
                     [r_min; 3]
                 };
-                let maxs = if vec3_shaped(max_val) {
+                let maxs = if max_vec3_shaped {
                     [mx.x as f64, mx.y as f64, mx.z as f64]
                 } else {
                     [r_max; 3]
@@ -4573,13 +4611,19 @@ impl CompiledInitializer {
                     .map(crate::scene_assets::scalar_unwrapped)
                     .and_then(|v| match v {
                         Value::String(s) => {
-                            let nums: Vec<f64> = s
+                            // Bounded parse: only the first two finite
+                            // numbers are read — a hostile bound string
+                            // with millions of tokens must not allocate
+                            // a million-entry vector at spec parse.
+                            let mut nums = s
                                 .split(|c: char| c.is_whitespace() || c == ',')
                                 .filter(|t| !t.is_empty())
                                 .filter_map(|t| t.trim().parse::<f64>().ok())
-                                .filter(|n| n.is_finite())
-                                .collect();
-                            (nums.len() >= 2).then_some((nums[0], nums[1]))
+                                .filter(|n| n.is_finite());
+                            match (nums.next(), nums.next()) {
+                                (Some(lo), Some(hi)) => Some((lo, hi)),
+                                _ => None,
+                            }
                         }
                         Value::Array(items) if items.len() >= 2 => {
                             let a = crate::scene_assets::scalar_unwrapped(&items[0])
@@ -7610,5 +7654,58 @@ mod round54_tests {
             }
             other => panic!("expected MapSequenceAround, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn round56_particles_bounded_shapes_and_post_operator_recheck() {
+        // Bounded vec3-shape classification: only the second token
+        // matters, however long the string is.
+        assert!(vec3_shaped_bound(&Value::String("10 ".repeat(100_000))));
+        assert!(!vec3_shaped_bound(&Value::String("10".into())));
+        assert!(!vec3_shaped_bound(&Value::String(String::new())));
+        assert!(vec3_shaped_bound(&Value::parse("[1,2]").unwrap()));
+        assert!(!vec3_shaped_bound(&Value::parse("[1]").unwrap()));
+        // Memoised on the spec: repeated reads agree.
+        let file = ParticleFile::from_json_str(
+            r#"{"maxcount":10,"emitter":[{"name":"sphererandom","instantaneous":1,"distancemax":"1 2 3"}]}"#,
+        )
+        .unwrap();
+        assert!(file.emitter[0].distancemax_vec3_shaped());
+        assert!(file.emitter[0].distancemax_vec3_shaped());
+        assert!(!file.emitter[0].distancemin_vec3_shaped());
+        // Post-operator recheck: the attract operator kills a
+        // particle at the control point (flags bit 0) during the
+        // step — it must be retained out in that same step, not
+        // drawn for one extra frame.
+        let mut sys = system(
+            r#"{"maxcount":10,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":1,"distancemax":"0 0 0"}],
+                "initializer":[{"name":"lifetimerandom","min":10,"max":10}],
+                "operator":[{"name":"controlpointattract","flags":1,"deletethreshold":15,"threshold":512}]}"#,
+        );
+        sys.step(0.01, Vec3::ZERO);
+        assert_eq!(
+            sys.particles.len(),
+            0,
+            "operator-killed particle must die in the same step"
+        );
+        sys.step(0.01, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 0, "dead particle stays gone");
+        // Bounded bounds-pair parse: extra numbers past the first
+        // two are ignored, mapping stays on the 0..1 segment.
+        let mut sys = system(
+            r#"{"maxcount":4,"controlpoint":[{"id":0,"offset":"0 0 0"},{"id":1,"offset":"100 0 0"}],"emitter":[{"name":"boxrandom","rate":0,"instantaneous":4,"distancemax":"0 0 0"}],"initializer":[{"name":"mapsequencebetweencontrolpoints","controlpointstart":0,"controlpointend":1,"count":4,"bounds":"0 1 999 999","speedmin":"10 0 0","speedmax":"10 0 0","offset":"0 5 0"}]}"#,
+        );
+        sys.step(0.016, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 4);
+        assert!(
+            sys.particles
+                .iter()
+                .all(|p| (0.0..=100.001).contains(&p.initial_position.x)),
+            "bounds pair must read only the first two numbers: {:?}",
+            sys.particles
+                .iter()
+                .map(|p| p.initial_position)
+                .collect::<Vec<_>>()
+        );
     }
 }

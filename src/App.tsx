@@ -1065,15 +1065,21 @@ export const App: React.FC = () => {
       const monitors = Array.isArray(list) ? list : [];
       const selectedMonitorId: unknown = s.selectedMonitorId;
       let m: unknown;
-      for (const x of monitors) {
-        try {
-          const entryId: unknown = x?.monitorId;
-          // String-id guard: only a non-empty STRING entry id equal to the
-          // captured selection matches — a missing/foreign (null/undefined/
-          // number) id on both sides must never pair up as "selected".
-          if (typeof entryId === 'string' && entryId.length > 0 && entryId === selectedMonitorId) { m = x; break; }
-        } catch { /* keep scanning: a hostile entry is simply not the match */ }
-      }
+      // Outer guard around the ITERATION itself: the per-entry reads are
+      // guarded individually, but a hostile iterator step between entries
+      // throws outside any per-entry try — that must fall through to the
+      // first-usable fallback below, not abort the selector to `false`.
+      try {
+        for (const x of monitors) {
+          try {
+            const entryId: unknown = x?.monitorId;
+            // String-id guard: only a non-empty STRING entry id equal to the
+            // captured selection matches — a missing/foreign (null/undefined/
+            // number) id on both sides must never pair up as "selected".
+            if (typeof entryId === 'string' && entryId.length > 0 && entryId === selectedMonitorId) { m = x; break; }
+          } catch { /* keep scanning: a hostile entry is simply not the match */ }
+        }
+      } catch { /* iteration failure: fall through to the first-valid fallback */ }
       if (m === undefined) {
         // First usable entry (non-empty string id) is the fallback: a
         // null/primitive/id-less head entry is missing, not the display.
@@ -1467,6 +1473,7 @@ export const App: React.FC = () => {
   // focus on <body> after the view came back.
   const drawerHideRestorePendingRef = useRef(false);
   const prevDormantForDrawerHideRef = useRef(effectiveDormant);
+  const prevShowInspectorForDrawerHideRef = useRef(showInspector);
   // One verified drawer-hide restore attempt: returns true when focus has
   // landed (opener, or the heading fallback verified off <body>/the
   // inspector) or is no longer stranded (nothing left to restore), false
@@ -1527,16 +1534,25 @@ export const App: React.FC = () => {
     }
   }, [showInspector, attemptDrawerHideRestore]);
   // Drawer-hide restore on remount (mirrors the boot-retry success landing):
-  // re-attempt ONLY on the dormant→visible transition (the view-mount
-  // transition; the prev ref gates every other rerun, so a mid-flight render
-  // can never consume the retained restore early) and consume it once it
-  // lands — or when focus is no longer stranded (the user, a reopened
-  // drawer, or a pending drawer navigation owns focus by then).
+  // re-attempt on the dormant→visible transition (the view-mount transition)
+  // AND on a drawer open-state change (the effect re-runs on `showInspector`,
+  // so a heading that mounted after the first hide attempt is retried when
+  // the drawer state next flips) — and consume it once it lands, or when
+  // focus is no longer stranded (the user, a reopened drawer, or a pending
+  // drawer navigation owns focus by then). While still stranded because the
+  // heading has not mounted yet, a mutation observer retries the attempt
+  // when the heading actually mounts later, instead of waiting for a
+  // dormant→visible remount that may never come.
   useEffect(() => {
     let wasDormant = false;
     try { wasDormant = !!prevDormantForDrawerHideRef.current; } catch { wasDormant = effectiveDormant; }
     try { prevDormantForDrawerHideRef.current = effectiveDormant; } catch { /* ref write guarded */ }
-    if (!wasDormant || effectiveDormant) return;
+    let wasShowInspector = showInspector;
+    try { wasShowInspector = !!prevShowInspectorForDrawerHideRef.current; } catch { wasShowInspector = showInspector; }
+    try { prevShowInspectorForDrawerHideRef.current = showInspector; } catch { /* ref write guarded */ }
+    if (effectiveDormant) return;
+    const dormantBecameVisible = wasDormant && !effectiveDormant;
+    const drawerStateChanged = wasShowInspector !== showInspector;
     let pendingHide = false;
     try { pendingHide = !!drawerHideRestorePendingRef.current; } catch { pendingHide = false; }
     if (!pendingHide) return;
@@ -1550,13 +1566,63 @@ export const App: React.FC = () => {
       try { drawerHideRestorePendingRef.current = false; } catch { /* ref write guarded */ }
       return;
     }
-    let landed = false;
-    try { landed = attemptDrawerHideRestore(); } catch { landed = false; }
-    if (landed) {
-      try { drawerHideRestorePendingRef.current = false; } catch { /* ref write guarded */ }
+    if (dormantBecameVisible || drawerStateChanged) {
+      let landed = false;
+      try { landed = attemptDrawerHideRestore(); } catch { landed = false; }
+      if (landed) {
+        try { drawerHideRestorePendingRef.current = false; } catch { /* ref write guarded */ }
+        return;
+      }
     }
-    // Still stranded (heading not mounted yet): the ref stays set for the
-    // next dormant→visible remount, exactly like the boot-retry refs.
+    // Still stranded (heading not mounted yet): the ref stays set. Retry on
+    // the next dormant→visible remount, on the next drawer open-state
+    // change (deps above), and when the heading mounts later (observer).
+    let cancelled = false;
+    let observer: MutationObserver | null = null;
+    const retryOnMount = (): void => {
+      try {
+        if (cancelled) return;
+        let stillPending = false;
+        try { stillPending = !!drawerHideRestorePendingRef.current; } catch { stillPending = false; }
+        if (!stillPending) {
+          try { observer?.disconnect(); } catch { /* already gone */ }
+          return;
+        }
+        let navNow = false;
+        try { navNow = !!pendingNavFocusRef.current; } catch { navNow = false; }
+        if (navNow) {
+          try { drawerHideRestorePendingRef.current = false; } catch { /* ref write guarded */ }
+          try { observer?.disconnect(); } catch { /* already gone */ }
+          return;
+        }
+        let landedNow = false;
+        try { landedNow = attemptDrawerHideRestore(); } catch { landedNow = false; }
+        if (landedNow) {
+          try { drawerHideRestorePendingRef.current = false; } catch { /* ref write guarded */ }
+          try { observer?.disconnect(); } catch { /* already gone */ }
+        }
+      } catch { /* an observer callback never escapes the effect */ }
+    };
+    try {
+      if (typeof MutationObserver !== 'undefined') {
+        let target: Node | null = null;
+        try { target = document.body; } catch { target = null; }
+        if (!target) {
+          try { target = viewContentRef.current; } catch { target = null; }
+        }
+        if (!target) {
+          try { target = document.documentElement; } catch { target = null; }
+        }
+        if (target) {
+          observer = new MutationObserver(() => { retryOnMount(); });
+          observer.observe(target, { childList: true, subtree: true });
+        }
+      }
+    } catch { observer = null; }
+    return () => {
+      cancelled = true;
+      try { observer?.disconnect(); } catch { /* already gone */ }
+    };
   }, [effectiveDormant, showInspector, attemptDrawerHideRestore]);
   // A drawer navigation (e.g. "All playlists…") switches views: the outgoing
   // opener is in the old view and may unmount, so focus lands on the
@@ -1763,15 +1829,20 @@ export const App: React.FC = () => {
       const monitors = Array.isArray(list) ? list : [];
       const selectedMonitorId: unknown = s.selectedMonitorId;
       let m: unknown;
-      for (const x of monitors) {
-        try {
-          const entryId: unknown = x?.monitorId;
-          // String-id guard (like `showingCurrent` above): only a non-empty
-          // STRING entry id equal to the captured selection matches — a
-          // missing/foreign id on both sides must never pair up.
-          if (typeof entryId === 'string' && entryId.length > 0 && entryId === selectedMonitorId) { m = x; break; }
-        } catch { /* keep scanning */ }
-      }
+      // Outer iteration guard (like `showingCurrent`/`openCurrentDetails`):
+      // a hostile iterator step between entries must fall through to the
+      // first-usable fallback below instead of aborting the selector.
+      try {
+        for (const x of monitors) {
+          try {
+            const entryId: unknown = x?.monitorId;
+            // String-id guard (like `showingCurrent` above): only a non-empty
+            // STRING entry id equal to the captured selection matches — a
+            // missing/foreign id on both sides must never pair up.
+            if (typeof entryId === 'string' && entryId.length > 0 && entryId === selectedMonitorId) { m = x; break; }
+          } catch { /* keep scanning */ }
+        }
+      } catch { /* iteration failure: fall through to the first-valid fallback */ }
       if (m === undefined) {
         // First usable entry (non-empty string id) is the fallback: a
         // null/primitive/id-less head entry is missing, not the display.

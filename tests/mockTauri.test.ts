@@ -5616,15 +5616,21 @@ describe('round-51 #91 mockTauri legs', () => {
     (backend.handle('library_list_wallpapers') as Array<{ wallpaperId: string; userProperties: Record<string, unknown>; adjustments: Record<string, unknown> }>)
       .find((w) => w.wallpaperId === id);
 
-  it('canonical numeric TWIN resolver: zero-padded / bare / upper-prefix spellings all resolve to the stored NEON row (property + adjustments land on it, preset save returns the canonical id); a different numeric id still misses', () => {
+  it('canonical numeric TWIN resolver (round-56 Rust parity): zero-padded lowercase-prefix spelling resolves to the stored NEON row (property + adjustments land on it, preset save returns the canonical id); bare-digit and uppercase-prefix spellings the Rust resolver rejects miss; a different numeric id still misses', () => {
     const backend = createMockBackend(() => {}, () => {});
     expect(backend.handle('monitor_update_property', { wallpaperId: 'workshop:02841928371', propKey: 'twin51_a', propValue: 'padded-prefix' })).toBeNull();
     expect(libraryRow51(backend, NEON51)?.userProperties.twin51_a).toBe('padded-prefix');
-    expect(backend.handle('monitor_update_adjustments', { wallpaperId: '02841928371', adjustments: { ...ADJ51, volume: 0.45 } })).toBeNull();
+    expect(() => backend.handle('monitor_update_adjustments', { wallpaperId: '02841928371', adjustments: { ...ADJ51, volume: 0.45 } }))
+      .toThrow(/not in the library/);
+    expect(libraryRow51(backend, NEON51)?.adjustments.volume).not.toBeCloseTo(0.45);
+    expect(backend.handle('monitor_update_adjustments', { wallpaperId: 'workshop:0002841928371', adjustments: { ...ADJ51, volume: 0.45 } })).toBeNull();
     expect(libraryRow51(backend, NEON51)?.adjustments.volume).toBeCloseTo(0.45);
-    expect(backend.handle('monitor_update_property', { wallpaperId: '2841928371', propKey: 'twin51_b', propValue: 7 })).toBeNull();
-    expect(libraryRow51(backend, NEON51)?.userProperties.twin51_b).toBe(7);
-    const saved = backend.handle('wallpaper_save_preset', { wallpaperId: 'WORKSHOP:02841928371', presetName: 'Twin51' }) as { wallpaperId: string };
+    expect(() => backend.handle('monitor_update_property', { wallpaperId: '2841928371', propKey: 'twin51_b', propValue: 7 }))
+      .toThrow(/not in the library/);
+    expect(libraryRow51(backend, NEON51)?.userProperties.twin51_b).toBeUndefined();
+    expect(() => backend.handle('wallpaper_save_preset', { wallpaperId: 'WORKSHOP:02841928371', presetName: 'Twin51' }))
+      .toThrow(/not in the library/);
+    const saved = backend.handle('wallpaper_save_preset', { wallpaperId: 'workshop:02841928371', presetName: 'Twin51' }) as { wallpaperId: string };
     expect(saved.wallpaperId).toBe(NEON51);
     // A DIFFERENT numeric id (…372) is not a twin: throws, row untouched.
     expect(() => backend.handle('monitor_update_property', { wallpaperId: 'workshop:02841928372', propKey: 'twin51_a', propValue: 'nope' }))
@@ -6505,5 +6511,132 @@ describe('round-55 #91 mockTauri legs (span delete-scrub twin + failed-draw inde
     backend.handle('playback_next', { monitorId: 'DISPLAY-1' });
     expect(monitorOf(backend, 'DISPLAY-1').activeWallpaperId).not.toBe(NEON);
     expect(currentOf(backend)).not.toBeNull();
+  });
+});
+
+describe('round-56 #91 mockTauri legs (playlist name malformed + photo_api failed-apply restore + span index mirror)', () => {
+  const NEON56 = 'workshop:2841928371';
+  const ORB56 = 'workshop:2504133121';
+  const mons56 = (backend: ReturnType<typeof createMockBackend>) =>
+    backend.handle('monitors_list') as Array<Record<string, unknown>>;
+  const mon56 = (backend: ReturnType<typeof createMockBackend>, id: string) =>
+    mons56(backend).find((m) => m.monitorId === id)!;
+  const status56 = (backend: ReturnType<typeof createMockBackend>) =>
+    backend.handle('photo_get_status') as {
+      currentPhotoByMonitor: Record<string, { id: string } | null>;
+      unusedQueue?: Array<{ id: string }>;
+    };
+  const makeNoDrawable56 = (backend: ReturnType<typeof createMockBackend>) => {
+    for (const album of backend.handle('photo_list_albums') as Array<{ albumSlug: string; isEnabled: boolean }>) {
+      if (album.isEnabled) backend.handle('photo_toggle_album', { albumSlug: album.albumSlug, enabled: false });
+    }
+    const favs = (backend.handle('photo_get_status') as { favoritePhotos: Array<{ id: string }> }).favoritePhotos;
+    for (const fav of [...favs]) backend.handle('photo_set_favorite', { photoId: fav.id, favorite: false });
+    backend.handle('photo_set_filter', { mode: 'albums', featuredOnly: false });
+  };
+
+  it('round-56 #91 resolved-malformed playlist NAME leg: map-form missing/null/number/array/object/function names and seq-form null/missing name elements all throw "Playlist name must be a string" with NOTHING stored; empty-after-trim name throws the length body error; a padded valid name saves trimmed', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const save = (playlist: unknown) => backend.handle('playlist_save', { playlist });
+    const base = { playlistId: 'pl-name56', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] };
+    const before = (backend.handle('playlist_list') as unknown[]).length;
+    const badNames: Array<[string, unknown]> = [
+      ['missing', undefined],
+      ['null', null],
+      ['number', 42],
+      ['array', ['Name56']],
+      ['object', { toString: () => 'Name56' }],
+      ['function', () => 'Name56'],
+    ];
+    for (const [label, name] of badNames) {
+      expect(() => save({ ...base, name }), label).toThrow('Playlist name must be a string');
+    }
+    // Seq-form: [id, name, ...] with null / number / missing name element.
+    expect(() => backend.handle('playlist_save', { playlist: ['pl-name56', null, 'mixed', 60, [['photo_api_draw']]] })).toThrow('Playlist name must be a string');
+    expect(() => backend.handle('playlist_save', { playlist: ['pl-name56', 42, 'mixed', 60, [['photo_api_draw']]] })).toThrow('Playlist name must be a string');
+    expect(() => backend.handle('playlist_save', { playlist: ['pl-name56'] })).toThrow('Playlist name must be a string');
+    // Nothing stored by any malformed save.
+    expect((backend.handle('playlist_list') as unknown[]).length).toBe(before);
+    // Empty-after-trim is a string (passes the type arm) but fails length.
+    expect(() => save({ ...base, name: '   ' })).toThrow('Playlist name must be 1-128 characters');
+    expect((backend.handle('playlist_list') as unknown[]).length).toBe(before);
+    // Padded valid name saves trimmed (Rust-trim), returned + listed.
+    const saved = save({ ...base, name: '  Trimmed56  ' }) as { name: string; playlistId: string };
+    expect(saved.name).toBe('Trimmed56');
+    const listed = backend.handle('playlist_list') as Array<{ playlistId: string; name: string }>;
+    expect(listed.find((p) => p.playlistId === 'pl-name56')?.name).toBe('Trimmed56');
+  });
+
+  it('round-56 #91 mock photo_api failed-apply index-restore leg: a photo_api apply whose draw fails (no drawable photo over the still-showing NEON runtime) THROWS, restores the pre-apply source, and consumes NOTHING from the queue — the healed retry draws the same queue head recorded before the failed attempt', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'workshop', wallpaperId: NEON56 } });
+    expect(mon56(backend, 'DISPLAY-1').activeWallpaperId).toBe(NEON56);
+    // Record the queue head under the DEFAULT (all) filter BEFORE making
+    // the pool undrawable (the albums-filtered status queue reads empty).
+    const queueHeadBefore = status56(backend).unusedQueue?.[0]?.id;
+    expect(queueHeadBefore).toBeTruthy();
+    makeNoDrawable56(backend);
+    expect(() => backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'photo_api' } })).toThrow();
+    // Source rollback: still on the workshop runtime, nothing drawn.
+    expect(mon56(backend, 'DISPLAY-1').activeSource).toEqual({ kind: 'workshop', wallpaperId: NEON56 });
+    expect(mon56(backend, 'DISPLAY-1').activeWallpaperId).toBe(NEON56);
+    expect(status56(backend).currentPhotoByMonitor['DISPLAY-1']).toBeNull();
+    // Heal the filter: the (unfiltered) queue head is untouched by the
+    // failed draw — it consumed no index.
+    backend.handle('photo_set_filter', { mode: 'all', featuredOnly: false });
+    expect(status56(backend).unusedQueue?.[0]?.id).toBe(queueHeadBefore);
+    // Retry: draws exactly the pre-failure queue head.
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'photo_api' } });
+    expect(status56(backend).currentPhotoByMonitor['DISPLAY-1']?.id).toBe(queueHeadBefore);
+    expect(mon56(backend, 'DISPLAY-1').activeSource).toEqual({ kind: 'photo_api' });
+  });
+
+  it('round-56 #91 mock span scrub SECONDARY index-mirror + healed next leg: deleting the span-routed playlist wallpaper scrubs the item and mirrors the drawn entry AND its index onto the shadowed secondary — a healed playback_next issued from the SECONDARY advances from the MIRRORED index to ORB, never from the stale pre-delete index', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    backend.handle('playlist_save', {
+      playlist: {
+        playlistId: 'pl-spanidx56', name: 'SpanIdx56', mode: 'mixed', intervalSeconds: 60,
+        items: [
+          { kind: 'photo_api_draw' },
+          { kind: 'workshop', wallpaperId: NEON56 },
+          { kind: 'workshop', wallpaperId: ORB56 },
+          { kind: 'photo_api_draw' },
+        ],
+      },
+    });
+    backend.handle('settings_update', { settings: { multiMonitorMode: 'span' } });
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-2', source: { kind: 'playlist', playlistId: 'pl-spanidx56' } });
+    // Photo item drawn on both span entries; NEON is next.
+    for (const id of ['DISPLAY-1', 'DISPLAY-2']) {
+      expect(mon56(backend, id).activeWallpaperId, id).toBeNull();
+      expect(mon56(backend, id).activeSource, id).toEqual({ kind: 'playlist', playlistId: 'pl-spanidx56' });
+    }
+    // Advance FROM THE SECONDARY to NEON (scene routes onto both entries),
+    // leaving the secondary's stored index at 1 (NEON's pre-delete slot).
+    backend.handle('playback_next', { monitorId: 'DISPLAY-2' });
+    expect(mon56(backend, 'DISPLAY-1').activeWallpaperId).toBe(NEON56);
+    expect(mon56(backend, 'DISPLAY-2').activeWallpaperId).toBe(NEON56);
+    // Delete NEON: scrubbed; the drawn entry advances to the first
+    // playable survivor (photo at post-scrub index 0) and the shadowed
+    // secondary mirrors that entry AND its index (0, not the stale 1).
+    backend.handle('library_delete_wallpaper', { wallpaperId: NEON56 });
+    const playlists = backend.handle('playlist_list') as Array<{ playlistId: string; items: Array<Record<string, unknown>> }>;
+    expect(playlists.find((p) => p.playlistId === 'pl-spanidx56')?.items).toEqual([
+      { kind: 'photo_api_draw' },
+      { kind: 'workshop', wallpaperId: ORB56 },
+      { kind: 'photo_api_draw' },
+    ]);
+    for (const id of ['DISPLAY-1', 'DISPLAY-2']) {
+      expect(mon56(backend, id).activeWallpaperId, id).toBeNull(); // photo item drawn
+      expect(mon56(backend, id).activeSource, id).toEqual({ kind: 'playlist', playlistId: 'pl-spanidx56' });
+    }
+    expect(status56(backend).currentPhotoByMonitor['DISPLAY-1']).not.toBeNull();
+    // Healed next FROM THE SECONDARY: from the MIRRORED index (0) it lands
+    // on ORB (1); from the stale pre-delete index (1) it would land on the
+    // trailing photo item instead. ORB is web, so scene-only span routing
+    // installs it on the requested entry alone — primary keeps the photo.
+    backend.handle('playback_next', { monitorId: 'DISPLAY-2' });
+    expect(mon56(backend, 'DISPLAY-2').activeWallpaperId).toBe(ORB56);
+    expect(mon56(backend, 'DISPLAY-1').activeWallpaperId).toBeNull();
   });
 });

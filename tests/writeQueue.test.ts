@@ -738,4 +738,46 @@ describe('round-52 #96 writeQueue legs', () => {
       vi.useRealTimers();
     }
   });
+
+  it('round-56 #96 scheduledSince UNTERMINATED fallback: a write scheduled under the separator-terminated key (propertyWriteKey form) reads as scheduled-since for the unterminated exact-key lookup, at the strict boundary too; prefix-only spellings (rai, rainX) and sibling props never match; keysScheduledSince stays prefix-based', async () => {
+    vi.useFakeTimers();
+    try {
+      const q = new WriteQueue(100);
+      const gen0 = q.scheduleGeneration();
+      const w = vi.fn(async () => {});
+      const pending = q.schedule(propertyWriteKey('w56', 'rain'), w); // prop:w56:rain:
+      const gen1 = q.scheduleGeneration();
+      expect(gen1).toBeGreaterThan(gen0);
+      // Terminated exact key (the scheduled form).
+      expect(q.scheduledSince('prop:w56:rain:', gen0)).toBe(true);
+      expect(q.scheduledSince('prop:w56:rain:', gen1)).toBe(false); // AT boundary: excluded
+      // UNTERMINATED fallback: the legacy exact-key lookup without the
+      // trailing separator sees the terminated write (max of both forms).
+      expect(q.scheduledSince('prop:w56:rain', gen0)).toBe(true);
+      expect(q.scheduledSince('prop:w56:rain', gen1)).toBe(false);
+      // Prefix-only / sibling spellings never match the fallback.
+      expect(q.scheduledSince('prop:w56:rai', gen0)).toBe(false);
+      expect(q.scheduledSince('prop:w56:rainX', gen0)).toBe(false);
+      expect(q.scheduledSince('prop:w56:rainIntensity', gen0)).toBe(false);
+      expect(q.scheduledSince('prop:w56:rain:', gen0)).toBe(true);
+      // Settled writes keep their seq (the fallback survives settling).
+      q.flush('prop:w56:rain:');
+      await pending;
+      expect(q.scheduledSince('prop:w56:rain', gen0)).toBe(true);
+      expect(q.keysScheduledSince('prop:w56:rain', gen0)).toContain('prop:w56:rain:');
+      // A write under the UNTERMINATED spelling reads back through both forms.
+      const gen2 = q.scheduleGeneration();
+      const w2 = vi.fn(async () => {});
+      const pending2 = q.schedule('prop:w56:rain', w2);
+      // The fallback is one-directional: the unterminated lookup sees the
+      // unterminated write; the terminated lookup checks only its own
+      // (earlier) seq and the double-terminated form — still false here.
+      expect(q.scheduledSince('prop:w56:rain', gen2)).toBe(true);
+      expect(q.scheduledSince('prop:w56:rain:', gen2)).toBe(false);
+      q.flush('prop:w56:rain');
+      await pending2;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

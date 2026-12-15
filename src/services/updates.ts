@@ -68,6 +68,27 @@ const listeners = new Set<(u: AvailableUpdate | null) => void>();
  *  `null` when an install gate already dropped the pending update (and
  *  notified `null`) while this check was in flight. */
 let lastNotifiedUpdate: AvailableUpdate | null | undefined = undefined;
+/** Replay deliveries keyed by listener (weak): the info/pending a listener
+ *  was replayed at subscribe time, tagged with the in-flight check-landing
+ *  token when the subscribe happened inside that landing's `close()` window.
+ *  The landing's publish `notify` consults it to skip a listener it would
+ *  otherwise call a SECOND time with the same value (replay + publish). */
+const replayRecords = new WeakMap<
+  (u: AvailableUpdate | null) => void,
+  { token: object | null; pending: Update | null; info: AvailableUpdate | null }
+>();
+/** Token of the check landing currently inside its synchronous close/publish
+ *  window (`null` outside one): a subscribe replay fired from a `close()`
+ *  callback during that window records this token. */
+let replayLandingTokenInProgress: object | null = null;
+
+const sameAvailableUpdate = (a: AvailableUpdate | null, b: AvailableUpdate | null): boolean => {
+  try {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return a.version === b.version && a.currentVersion === b.currentVersion && a.date === b.date && a.notes === b.notes;
+  } catch { return false; }
+};
 
 /** One guarded field read: a throwing getter, a revoked proxy, or a value
  *  whose stringification throws degrades to the fallback instead of
@@ -166,6 +187,41 @@ export function availableUpdate(): AvailableUpdate | null {
   return pending ? summarize(pending) : null;
 }
 
+/** `availableUpdate()` revalidated AFTER summarizing: `summarize` reads
+ *  plugin getters, whose side effects can supersede `pending` (land a newer
+ *  update, drop it via an install gate, close it) while the summary is being
+ *  built — returning that summary verbatim would hand the caller a stale
+ *  update that is no longer pending. Re-read `pending` after computing: if
+ *  it changed, recompute against the new pending (bounded); if the SAME
+ *  pending is now closed, drop it (telling listeners `null` unless they
+ *  were just told) and return `null`. */
+const availableUpdateRevalidated = (): AvailableUpdate | null => {
+  let lastCurrent: AvailableUpdate | null = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    let pendingBefore: Update | null = null;
+    try { pendingBefore = pending; } catch { pendingBefore = null; }
+    let current: AvailableUpdate | null = null;
+    try { current = availableUpdate(); } catch { current = null; }
+    lastCurrent = current;
+    let pendingAfter: Update | null = null;
+    try { pendingAfter = pending; } catch { pendingAfter = null; }
+    if (pendingAfter !== pendingBefore) continue;
+    let isClosed = false;
+    try { isClosed = !!pendingBefore && closedUpdates.has(pendingBefore); } catch { isClosed = false; }
+    if (isClosed) {
+      try { pending = null; } catch { /* plain module state */ }
+      let lastNow: AvailableUpdate | null | undefined;
+      try { lastNow = lastNotifiedUpdate; } catch { lastNow = null; }
+      if (lastNow !== null) {
+        try { notify(null); } catch { /* listener isolation is notify's own job */ }
+      }
+      return null;
+    }
+    return current ? { ...current } : null;
+  }
+  return lastCurrent ? { ...lastCurrent } : null;
+};
+
 export function onUpdateChange(fn: (u: AvailableUpdate | null) => void) {
   listeners.add(fn);
   // Replay the current value on subscribe when there IS one to replay (a live
@@ -179,15 +235,47 @@ export function onUpdateChange(fn: (u: AvailableUpdate | null) => void) {
   let shouldReplay = false;
   try { shouldReplay = pending !== null || lastNotifiedUpdate !== undefined; } catch { shouldReplay = false; }
   if (shouldReplay) {
-    try {
-      let stillSubscribed = false;
-      try { stillSubscribed = listeners.has(fn); } catch { stillSubscribed = false; }
-      if (stillSubscribed) {
+    // Recheck AFTER computing `current`: `availableUpdate()` reads plugin
+    // getters, whose side effects can unsubscribe this listener or supersede
+    // `pending` (a nested landing/gate notify) while the summary is built.
+    // Delivering the computed value blindly would be a null-then-stale (or
+    // newer-then-stale) replay. So: capture pending/last-notified before
+    // computing, recheck subscription + both identities after — if a nested
+    // notify already delivered the newer value to this listener, suppress
+    // the replay entirely; if pending changed silently (its notify was
+    // suppressed as a duplicate), recompute against the new pending.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        let stillSubscribed = false;
+        try { stillSubscribed = listeners.has(fn); } catch { stillSubscribed = false; }
+        if (!stillSubscribed) break;
+        let pendingBefore: Update | null = null;
+        try { pendingBefore = pending; } catch { pendingBefore = null; }
+        let lastBefore: AvailableUpdate | null | undefined;
+        try { lastBefore = lastNotifiedUpdate; } catch { lastBefore = undefined; }
         let current: AvailableUpdate | null = null;
         try { current = availableUpdate(); } catch { current = null; }
-        swallowAsyncResult(fn(current ? { ...current } : null));
-      }
-    } catch { /* one broken listener must not break subscribing */ }
+        let stillSubscribedAfter = false;
+        try { stillSubscribedAfter = listeners.has(fn); } catch { stillSubscribedAfter = false; }
+        if (!stillSubscribedAfter) break;
+        let pendingAfter: Update | null = null;
+        try { pendingAfter = pending; } catch { pendingAfter = null; }
+        let lastAfter: AvailableUpdate | null | undefined;
+        try { lastAfter = lastNotifiedUpdate; } catch { lastAfter = undefined; }
+        if (pendingAfter !== pendingBefore || lastAfter !== lastBefore) {
+          if (lastAfter !== lastBefore) break;
+          continue;
+        }
+        const replayInfo: AvailableUpdate | null = current ? { ...current } : null;
+        try {
+          let token: object | null = null;
+          try { token = replayLandingTokenInProgress; } catch { token = null; }
+          replayRecords.set(fn, { token, pending: pendingBefore, info: replayInfo ? { ...replayInfo } : null });
+        } catch { /* dedupe tracking is best-effort */ }
+        swallowAsyncResult(fn(replayInfo ? { ...replayInfo } : null));
+        break;
+      } catch { /* one broken listener must not break subscribing */ }
+    }
   }
   return () => listeners.delete(fn);
 }
@@ -206,7 +294,7 @@ const swallowAsyncResult = (result: unknown): void => {
 /** Notify a snapshot of the listeners, each with its OWN clone of the
  *  summary: a listener mutating the object it received must not poison
  *  the object the next listener (or the check caller) receives. */
-function notify(info: AvailableUpdate | null): void {
+function notify(info: AvailableUpdate | null, excludeReplayToken: object | null = null): void {
   // Track the last notified value (a clone, so a listener mutating its
   // copy cannot rewrite history) before any listener runs.
   lastNotifiedUpdate = info ? { ...info } : null;
@@ -242,6 +330,26 @@ function notify(info: AvailableUpdate | null): void {
       try { lastNotifiedNow = lastNotifiedUpdate; } catch { lastNotifiedReadOk = false; }
       if ((pendingReadOk && currentPending !== pendingAtNotify)
         || (lastNotifiedReadOk && lastNotifiedNow !== notifiedCloneAtEntry)) { superseded = true; break; }
+      // Replay dedupe (check publish only): a listener that SUBSCRIBED during
+      // this landing's `close()` window already received this exact value as
+      // its subscribe replay (same landing token, same pending, same info) —
+      // calling it again from this publish snapshot would double-notify it.
+      // Consume the record and skip only that duplicate.
+      let skipAsReplayDuplicate = false;
+      try {
+        if (excludeReplayToken) {
+          const record = replayRecords.get(fn);
+          if (record && record.token === excludeReplayToken
+            && record.pending === pendingAtNotify
+            && sameAvailableUpdate(record.info, info)) {
+            skipAsReplayDuplicate = true;
+          }
+          try { replayRecords.delete(fn); } catch { /* best-effort */ }
+        }
+      } catch { skipAsReplayDuplicate = false; }
+      if (skipAsReplayDuplicate) continue;
+      // A genuine delivery spends any stale replay record for this listener.
+      try { replayRecords.delete(fn); } catch { /* best-effort */ }
       swallowAsyncResult(fn(info ? { ...info } : null));
     } catch {
       // One broken listener must not break the check or the other listeners.
@@ -309,6 +417,19 @@ async function checkForUpdateSnapshot(): Promise<AvailableUpdate | null> {
   // pending is replaced/closed and listeners are notified `null`) instead
   // of poisoning `pending` with an unusable object.
   const resolved = checked && hasUsableUpdateMethods(checked) ? checked : null;
+  // Landing token for subscribe-replay dedupe (see `replayRecords`): a
+  // listener subscribing from inside a `close()` callback below records
+  // this token with its replay, and the publish `notify` at the tail skips
+  // re-delivering the same value to it.
+  const landingReplayToken: object = {};
+  const closeWithReplayToken = (u: Update): void => {
+    let prevToken: object | null = null;
+    try { prevToken = replayLandingTokenInProgress; } catch { prevToken = null; }
+    try { replayLandingTokenInProgress = landingReplayToken; } catch { /* plain module state */ }
+    try { closeUpdate(u); } finally {
+      try { replayLandingTokenInProgress = prevToken; } catch { /* plain module state */ }
+    }
+  };
   // Release a dropped method-less result instead of leaking its plugin
   // resources — but only when it is DISTINCT from the previous pending
   // update: the same object is closed (or deferred while installing) by
@@ -323,7 +444,7 @@ async function checkForUpdateSnapshot(): Promise<AvailableUpdate | null> {
   try { checkedAlreadyClosed = !!checked && closedUpdates.has(checked as Update); } catch { checkedAlreadyClosed = false; }
   if (checked && !resolved && checked !== previous && !checkedAlreadyClosed) {
     if (installingUpdate === checked) deferredClose.add(checked);
-    else closeUpdate(checked);
+    else closeWithReplayToken(checked);
   }
   // A check that was in flight while an install's `finally` (or an
   // immediate replace) closed this very object must not resurrect it:
@@ -344,7 +465,10 @@ async function checkForUpdateSnapshot(): Promise<AvailableUpdate | null> {
       pending = null;
       if (hadPending) notify(null);
     }
-    return availableUpdate();
+    // Revalidated return: summarizing the kept pending update reads plugin
+    // getters that can themselves supersede pending — never hand back a
+    // summary computed against an object that is no longer pending.
+    return availableUpdateRevalidated();
   }
   // Summarize BEFORE assigning `pending`: `pending` is only ever set once
   // its summary succeeded, so even a hypothetically throwing summarize
@@ -363,7 +487,7 @@ async function checkForUpdateSnapshot(): Promise<AvailableUpdate | null> {
     try { previousAlreadyClosed = closedUpdates.has(previous); } catch { previousAlreadyClosed = false; }
     if (!previousAlreadyClosed) {
       if (installingUpdate === previous) deferredClose.add(previous);
-      else closeUpdate(previous);
+      else closeWithReplayToken(previous);
     }
   }
   // Publish-tail revalidation after a possible `closeUpdate` reentrancy: the
@@ -406,11 +530,26 @@ async function checkForUpdateSnapshot(): Promise<AvailableUpdate | null> {
   // an ordinary recheck-to-null (whose listeners have not heard `null`
   // for this pending update and must still be told).
   if (!(info === null && previous !== null && lastNotifiedUpdate === null)) {
-    notify(info);
+    notify(info, landingReplayToken);
   }
-  // Return a fresh clone: the caller mutating its result must not reach
-  // the summary the listeners were notified with (or a later caller).
-  return info ? { ...info } : null;
+  // Revalidate AFTER notify: a listener's synchronous turn can supersede
+  // this check (an install gate dropping `pending`, a reentrant landing
+  // replacing it — those nested notifies already told every listener the
+  // newer value) while `info` was being delivered. Only when pending still
+  // IS this check's resolved object (and it was not closed during notify)
+  // is `info` still current; otherwise return the CURRENT pending summary,
+  // never the stale `info` this check published with.
+  {
+    let pendingNow: Update | null = null;
+    let pendingNowReadOk = true;
+    try { pendingNow = pending; } catch { pendingNowReadOk = false; }
+    let resolvedClosedNow = false;
+    try { resolvedClosedNow = !!resolved && closedUpdates.has(resolved); } catch { resolvedClosedNow = false; }
+    if (pendingNowReadOk && pendingNow === resolved && !resolvedClosedNow) {
+      return info ? { ...info } : null;
+    }
+  }
+  return availableUpdateRevalidated();
 }
 
 /** Per-caller clone of a check result: concurrent callers sharing the

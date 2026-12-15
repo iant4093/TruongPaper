@@ -364,7 +364,11 @@ fn flatten_sole_array_items<'a>(mut items: Vec<&'a Value>) -> Vec<&'a Value> {
         let only = unwrap_value(items[0]);
         match only {
             Value::Array(inner) => items = inner.iter().collect(),
-            _ => match failure_value_member_unwrap(only) {
+            // Placeholder/data-key gated like the entry level below
+            // (and `entry_unwrapped`): a sole genuine spec object
+            // carrying real spec keys plus a `value` member is the
+            // one authored entry, not a wrapper around a list.
+            _ => match failure_unwrap_gated(only, ASSET_ENTRY_DATA_KEYS) {
                 Value::Array(inner) => items = inner.iter().collect(),
                 _ => break,
             },
@@ -2553,5 +2557,30 @@ mod round54_tests {
         assert!(c.contains_key("value"), "{c:?}");
         assert!(c.contains_key("g_Speed"), "{c:?}");
         assert!(!c.contains_key("nested"), "{c:?}");
+    }
+
+    #[test]
+    fn round56_flatten_sole_array_items_field_level_gate() {
+        // Sole genuine spec entry carrying a real spec key (`shader`)
+        // plus a `value` array member: the field-level failure
+        // unwrap is data-key gated, so the entry stands as the one
+        // item instead of flattening into its `value` payload.
+        let entry = Value::parse(r#"{"shader":"x","value":[1,2]}"#).unwrap();
+        let items = flatten_sole_array_items(vec![&entry]);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert!(std::ptr::eq(items[0], &entry));
+        // A bare multi-key wrapper (no spec keys) still flattens.
+        let wrapped = Value::parse(r#"{"value":[{"shader":"x"}],"extra":1}"#).unwrap();
+        let items = flatten_sole_array_items(vec![&wrapped]);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert!(items[0].get("shader").is_some(), "{items:?}");
+        // Sole nested array still flattens at the field level.
+        let nested = Value::parse(r#"[[{"shader":"x"},{"shader":"y"}]]"#).unwrap();
+        let nested_inner = match &nested {
+            Value::Array(outer) => &outer[0],
+            other => panic!("expected array, got {other:?}"),
+        };
+        let items = flatten_sole_array_items(vec![nested_inner]);
+        assert_eq!(items.len(), 2, "{items:?}");
     }
 }

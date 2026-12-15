@@ -132,13 +132,23 @@ pub struct TwoFaPrompt {
 /// newline; the colon may be the last byte of a chunk split mid-prompt,
 /// in which case the scanner's retained window coalesces the next read
 /// before this fires on a later pass — or fires on the colon itself,
-/// which is already the complete prompt text). The incorrect-code
-/// warning (`The previous 2-factor auth code you have provided is
-/// incorrect.`) has no `please enter` before its marker and no colon
-/// after it on the line, so it never qualifies — neither alone nor
-/// coalesced in one read with the real prompt that follows it (the real
-/// prompt's own occurrence qualifies and is used, unmangled).
-fn prompt_shaped_marker(lower: &str, markers: &[&str]) -> Option<(usize, usize)> {
+/// which is already the complete prompt text — but ONLY when
+/// `allow_buffer_end_colon`: for the email prompt the variable address
+/// between marker and terminator can itself contain a colon
+/// (`…email at a:b@host: `), and a buffer ending right after that inner
+/// colon must not fire — more address may follow, and the retained
+/// window coalesces the rest before the real terminator qualifies on a
+/// later pass). The incorrect-code warning (`The previous 2-factor auth
+/// code you have provided is incorrect.`) has no `please enter` before
+/// its marker and no colon after it on the line, so it never qualifies
+/// — neither alone nor coalesced in one read with the real prompt that
+/// follows it (the real prompt's own occurrence qualifies and is used,
+/// unmangled).
+fn prompt_shaped_marker(
+    lower: &str,
+    markers: &[&str],
+    allow_buffer_end_colon: bool,
+) -> Option<(usize, usize)> {
     // Prompt lines are short single lines; the email address between the
     // marker and its colon is the only variable part. Bound the search so
     // a colon far later in unrelated output cannot qualify a marker.
@@ -187,7 +197,12 @@ fn prompt_shaped_marker(lower: &str, markers: &[&str]) -> Option<(usize, usize)>
                 }
                 let colon_idx = after_start + colon_rel;
                 let after_colon = lower.get(colon_idx + 1..).unwrap_or("");
-                let shape_ok = after_colon.is_empty()
+                // A colon at the very end of the buffer qualifies only
+                // when no variable text can follow it (totp): for the
+                // email prompt it may be an address-internal colon
+                // split across reads, so the scanner must wait for the
+                // next chunk to coalesce in the retained window.
+                let shape_ok = (after_colon.is_empty() && allow_buffer_end_colon)
                     || after_colon.starts_with(' ')
                     || after_colon.starts_with('\n')
                     || after_colon.starts_with('\r');
@@ -220,8 +235,11 @@ fn prompt_shaped_marker(lower: &str, markers: &[&str]) -> Option<(usize, usize)>
 pub fn detect_2fa_prompt(buf: &[u8]) -> Option<TwoFaPrompt> {
     let text = String::from_utf8_lossy(buf).into_owned();
     let lower = text.to_ascii_lowercase();
-    let email = prompt_shaped_marker(&lower, &EMAIL_MARKERS);
-    let totp = prompt_shaped_marker(&lower, &TOTP_MARKERS);
+    // Totp prompt text is fixed up to its terminator colon, so a
+    // buffer-end colon is already the complete prompt; the email
+    // prompt's variable address may continue past an inner colon.
+    let email = prompt_shaped_marker(&lower, &EMAIL_MARKERS, false);
+    let totp = prompt_shaped_marker(&lower, &TOTP_MARKERS, true);
     let ((idx, colon_idx), kind) = match (email, totp) {
         (Some(e), _) => (e, "email"),
         (None, Some(t)) => (t, "totp"),
@@ -352,7 +370,16 @@ impl StdoutParser {
         const LOGIN_MARK: &str = "login with -username ";
         if let Some(idx) = line.find(LOGIN_MARK) {
             if let Some(user) = line[idx + LOGIN_MARK.len()..].split_whitespace().next() {
-                out.push(SidecarEvent::LoggedInUsername(user.to_string()));
+                // The account name can be OMITTED from this line (QR
+                // sessions DepotDownloader does not name): the next
+                // token is then the `-remember-password` flag itself.
+                // Never emit a flag-shaped token as the username —
+                // callers fall back to the account store for the name
+                // (`account_store::sole_stored_login_account`) instead
+                // of saving a bogus signed-in account.
+                if !user.starts_with('-') {
+                    out.push(SidecarEvent::LoggedInUsername(user.to_string()));
+                }
             }
         }
 
@@ -541,7 +568,7 @@ fn percent_token_is_numeric(trimmed: &str) -> bool {
 /// bytes seen so far (the partial is a prefix of a progress shape: a
 /// verb word cut mid-spelling, leading whitespace only, or a bare
 /// number that a `%` may yet follow).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PartialProgress {
     Progress,
     NotProgress,
@@ -576,8 +603,13 @@ fn partial_line_progress(bytes: &[u8]) -> PartialProgress {
     // optional sign and digits), and trailing whitespace (the `%` lands
     // after the token) are all still undecidable — buffer the partial
     // instead of feeding its untrusted tail to the prompt scanner as a
-    // non-progress line.
-    let number = trimmed.trim_end();
+    // non-progress line. The candidate token is the LAST whitespace
+    // token, not the whole partial: the complete-line classifier
+    // accepts any prefix before the numeric token (`[depot 1] 42.68%
+    // …` is progress-shaped because the token before `%` parses), so a
+    // prefixed partial ending in a bare number is equally undecidable
+    // and must be buffered, never fed verbatim.
+    let number = trimmed.split_whitespace().last().unwrap_or("");
     let unsigned = number
         .strip_prefix('-')
         .or_else(|| number.strip_prefix('+'))
@@ -608,9 +640,9 @@ fn partial_line_progress(bytes: &[u8]) -> PartialProgress {
     // bare token) is therefore still undecidable — buffer it instead of
     // feeding its untrusted path tail to the prompt scanner as a
     // non-progress line. Case-insensitive spellings, optional sign,
-    // and trailing whitespace (the `%` lands after the token) included;
-    // only a partial consisting solely of that token qualifies.
-    let bare = trimmed.trim_end().to_ascii_lowercase();
+    // trailing whitespace (the `%` lands after the token), and a
+    // prefix before the token (last-token rule above) all included.
+    let bare = number.to_ascii_lowercase();
     let unsigned = bare
         .strip_prefix('-')
         .or_else(|| bare.strip_prefix('+'))
@@ -4230,6 +4262,63 @@ mod tests {
         let mut joined = out1;
         joined.extend_from_slice(&out2);
         assert!(detect_2fa_prompt(&joined).is_some(), "{joined:?}");
+    }
+
+    #[test]
+    fn round56_sidecar_prompt_and_progress_edges() {
+        // Email prompt split right after an address-internal colon:
+        // the buffer-end colon is NOT the terminator (more address may
+        // follow), so nothing fires until the retained window
+        // coalesces the rest of the address and the real terminator.
+        let mut s = StderrPromptScanner::new();
+        assert_eq!(
+            s.push(b"STEAM GUARD! Please enter the auth code sent to the email at a:"),
+            None,
+            "address-internal colon at buffer end must not fire"
+        );
+        let p = s
+            .push(b"b@steam.example: ")
+            .expect("coalesced email prompt fires at the real terminator");
+        assert_eq!(p.kind, "email");
+        assert!(p.prompt.ends_with("b@steam.example:"), "{}", p.prompt);
+        // Totp text is fixed up to its colon: a buffer-end colon is
+        // already the complete prompt and still fires.
+        let p = detect_2fa_prompt(
+            b"STEAM GUARD! Please enter your 2-factor auth code from your authenticator app:",
+        )
+        .expect("totp buffer-end colon is the terminator");
+        assert_eq!(p.kind, "totp");
+
+        // Prefixed percent-progress split across chunks: the partial
+        // ending in a bare number after a prefix token is buffered,
+        // never fed verbatim to the scanner.
+        assert_eq!(
+            partial_line_progress(b"[depot 1] 42.6"),
+            PartialProgress::Inconclusive
+        );
+        assert_eq!(
+            partial_line_progress(b"[depot 1] Na"),
+            PartialProgress::Inconclusive
+        );
+        let mut filter = PromptScanFilter::new();
+        assert!(filter.push(b"[depot 1] 42.6").is_empty());
+        let out = filter.push(
+            b"8% depots/1/STEAM GUARD! Please enter your 2-factor auth code from your authenticator app: \n",
+        );
+        assert!(detect_2fa_prompt(&out).is_none(), "{out:?}");
+
+        // QR success line with the account name omitted: the next
+        // token is the `-remember-password` flag, never a username.
+        let mut parser = StdoutParser::new();
+        let events = parser.feed_line(
+            "Success! Next time you can login with -username  -remember-password instead of -qr.",
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, SidecarEvent::LoggedInUsername(_))),
+            "omitted account name must not emit the flag as a username: {events:?}"
+        );
     }
 
     #[test]

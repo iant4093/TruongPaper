@@ -5229,9 +5229,6 @@ impl SceneRenderer {
         if let Some(view) = base_copy_view {
             fx.base_copy = Some(self.make_simple_draw(device, view));
         }
-        // Consume the target-retry flag up front (see the rebuild below).
-        let targets_retried = fx.targets_retried;
-        fx.targets_retried = false;
         let GpuEffectLayer {
             plan,
             targets,
@@ -5240,8 +5237,15 @@ impl SceneRenderer {
             base_default_slots,
             direct,
             direct_base_pending,
+            targets_retried: targets_retried_flag,
             ..
         } = fx;
+        // Consume the target-retry flag up front (see the rebuild
+        // below); it is re-set at the end of the rebuild when any
+        // degraded step remains, so a failed rebuild retries on the
+        // next rebind instead of being lost.
+        let targets_retried = *targets_retried_flag;
+        *targets_retried_flag = false;
         // Direct-base rebuild (see `direct_base_pending`): rebuild
         // the load-time direct base pass for FboA now that the
         // retry allocated it, and only then clear `direct`. Any
@@ -5466,6 +5470,27 @@ impl SceneRenderer {
                         }
                     }
                 }
+            }
+        }
+        if targets_retried {
+            // Re-set the flag when any degraded step remains (a
+            // failed pass rebuild, a missing target format, or no
+            // shader VFS this rebind): consuming it unconditionally
+            // lost the retry — the next resize's recreate job is not
+            // a retry allocation, so nothing ever re-set it and the
+            // steps stayed degraded forever.
+            let still_degraded = steps.iter().zip(plan.steps.iter()).any(
+                |(gpu_step, plan_step)| match plan_step {
+                    EffectStep::Pass(_) => matches!(gpu_step, GpuStep::Pass(None)),
+                    EffectStep::Copy { source, .. } => {
+                        matches!(gpu_step, GpuStep::Pass(None))
+                            || matches!(gpu_step, GpuStep::Copy { source: s, .. } if s != source)
+                    }
+                    _ => false,
+                },
+            );
+            if still_degraded {
+                *targets_retried_flag = true;
             }
         }
         for (gpu_step, plan_step) in steps.iter_mut().zip(plan.steps.iter()) {
@@ -5707,7 +5732,18 @@ impl SceneRenderer {
         // and the retry joins pass 2 in plan order after shrinkers
         // refunded in pass 1.
         for desc in fx.plan.all_fbos() {
-            if fx.direct.is_some() || !plan_uses_target(&fx.plan, &desc.id) {
+            // Direct layers allocate no FBOs — except a pending
+            // direct-base rebuild (`direct_base_pending`): its FboA
+            // was allocated by the pending block below on an earlier
+            // resize, and skipping the job here DROPPED that target
+            // (taken into `old_targets` above, neither refunded —
+            // it is in-plan — nor reinserted: a budget leak) and
+            // stranded the pending rebuild with no FboA to retry
+            // against. Pending layers recreate/retry plan targets
+            // like non-direct ones until the rebind clears `direct`.
+            if (fx.direct.is_some() && !fx.direct_base_pending)
+                || !plan_uses_target(&fx.plan, &desc.id)
+            {
                 continue;
             }
             match old_targets.get(&desc.id) {
@@ -5815,7 +5851,12 @@ impl SceneRenderer {
         // into FboA. Mark pending and allocate the plan targets
         // the job build skipped under the direct gate; the rebind
         // rebuilds the base pass and clears `direct` on success.
-        if output_retry_populated && fx.direct.is_some() {
+        // Retryable: an already-pending layer whose FboA allocation
+        // or base rebuild failed last resize re-enters here on every
+        // resize (not only on the output-retry resize), allocating
+        // any still-missing target — budget failures charge nothing,
+        // so a failed retry leaks nothing and simply stays pending.
+        if (output_retry_populated || fx.direct_base_pending) && fx.direct.is_some() {
             fx.direct_base_pending = true;
             let missing: Vec<(RenderTargetId, u32, u32, wgpu::TextureFormat)> = fx
                 .plan
@@ -7356,11 +7397,15 @@ impl SceneRenderer {
                     terminal = Some(None);
                 }
             }
-            if let Some(res) = terminal {
-                *slot = res;
-                for v in visited {
-                    ancestor_of.insert(v, res);
-                }
+            // Hop-cap/cycle walks (terminal still `None`): the walk
+            // only exceeds the object count by revisiting objects,
+            // so no group ancestor exists along the explored chain —
+            // memoise that too, or every layer sharing a cyclic
+            // chain re-walks the full cap (O(n·objects) freeze).
+            let res = terminal.unwrap_or(None);
+            *slot = res;
+            for v in visited {
+                ancestor_of.insert(v, res);
             }
         }
         // Owner index built once (maintained on failed-group re-parenting

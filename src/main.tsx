@@ -27,7 +27,25 @@ function showBootError(error: unknown): void {
     try { return document.createElement(tag); } catch { return null; }
   };
   const box = createLeg('div');
-  if (!box) return;
+  if (!box) {
+    // No box can be built (createElement('div') itself failed): paint the
+    // message as bare text on the root/body/html host instead of returning
+    // to a white screen. Each host read/write is its own guarded leg.
+    const text = `TruongPaper could not start: ${message}`;
+    const hosts: Array<() => Element | null> = [
+      () => root,
+      () => { try { return document.body; } catch { return null; } },
+      () => { try { return document.documentElement; } catch { return null; } },
+    ];
+    for (const readHost of hosts) {
+      try {
+        const host = readHost();
+        if (!host) continue;
+        try { host.textContent = text; return; } catch { /* try the next host */ }
+      } catch { /* try the next host */ }
+    }
+    return;
+  }
   try { box.setAttribute('role', 'alert'); } catch { /* attribute leg only */ }
   try {
     box.style.cssText =

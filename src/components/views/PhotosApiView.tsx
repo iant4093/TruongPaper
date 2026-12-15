@@ -21,7 +21,7 @@ import { confirmAction, toast } from '../../store/feedback';
 import { parseImportLink } from '../../lib/importLinks';
 import { ALL_DISPLAYS, captionFor, captionOverrides, captionPatch, followDefaultCaptionPatch, hasOwnCaption } from '../../lib/photoCaption';
 import { FIT_MODE_HINT, FIT_MODE_LABEL, GB, MB, OFFLINE_NOTICE, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, formatBytes, formatOfflinePhotoCount, offlinePhotosForDisplay, photoAlbumTitle, photoPreviewSrc, plural, rustTrim, safeAlbumUrl } from '../../lib/format';
-import type { AppSettings, FilterMode, FitMode, MonitorInfo, PhotoCaptionParts, PhotoItem, PhotoStatus, SavedAlbum } from '../../types/ipc';
+import type { AppSettings, FilterMode, FitMode, MonitorInfo, PhotoCaptionParts, PhotoItem, PhotoStatus, SavedAlbum, WallpaperItem } from '../../types/ipc';
 import { Badge, SectionTitle, SegmentedControl, Thumb, ToggleRow, ViewHeader, cardGrid } from '../ui';
 import { Dropdown } from '../Dropdown';
 import { ColorPicker, normalizeHex } from '../ColorPicker';
@@ -265,7 +265,12 @@ const guardedSettingsScalars = (settings: unknown): {
  *  reads as all-false parts / no own caption instead of throwing render;
  *  part values count only literal `true` — a non-boolean part (string/
  *  number/object from a malformed settings shape) must never pose as a
- *  checked toggle, and one throwing part degrades only itself. */
+ *  checked toggle, and one throwing part degrades only itself.
+ *  `captionFor` constructs its result all-or-nothing (one throwing part
+ *  getter aborts it, a throwing overrides getter loses the readable
+ *  defaults), so the catch degrades to a DIRECT per-field snapshot:
+ *  the own entry's fields when an own override is readable, else the
+ *  `photoShow*` defaults — each field independently guarded. */
 const guardedCaptionParts = (s: AppSettings | null, monitorId: string): PhotoCaptionParts => {
   try {
     const raw: unknown = captionFor(s, monitorId);
@@ -274,10 +279,105 @@ const guardedCaptionParts = (s: AppSettings | null, monitorId: string): PhotoCap
       try { return (raw as Record<string, unknown>)[field] === true; } catch { return false; }
     };
     return { time: boolPart('time'), album: boolPart('album'), exif: boolPart('exif') };
-  } catch { return { time: false, album: false, exif: false }; }
+  } catch {
+    const boolField = (read: () => unknown): boolean => {
+      try { return read() === true; } catch { return false; }
+    };
+    let ownEntry: unknown;
+    let hasOwnEntry = false;
+    try {
+      const raw: unknown = (s as Record<string, unknown> | null | undefined)?.photoCaptionByMonitor;
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)
+        && typeof monitorId === 'string' && monitorId !== ALL_DISPLAYS
+        && Object.hasOwn(raw as Record<string, unknown>, monitorId)) {
+        hasOwnEntry = true;
+        try { ownEntry = (raw as Record<string, unknown>)[monitorId]; } catch { ownEntry = undefined; }
+      }
+    } catch { hasOwnEntry = false; ownEntry = undefined; }
+    if (hasOwnEntry) {
+      if (!ownEntry || typeof ownEntry !== 'object' || Array.isArray(ownEntry)) return { time: false, album: false, exif: false };
+      const entry = ownEntry as Record<string, unknown>;
+      return {
+        time: boolField(() => entry.time),
+        album: boolField(() => entry.album),
+        exif: boolField(() => entry.exif),
+      };
+    }
+    const rec = s as Record<string, unknown> | null | undefined;
+    return {
+      time: boolField(() => rec?.photoShowTime),
+      album: boolField(() => rec?.photoShowAlbum),
+      exif: boolField(() => rec?.photoShowExif),
+    };
+  }
 };
 const guardedHasOwnCaption = (s: AppSettings | null, monitorId: string): boolean => {
   try { return hasOwnCaption(s, monitorId) === true; } catch { return false; }
+};
+
+/** Sanitized caption-overrides snapshot for the guarded patch fallbacks
+ *  below: the map and each entry are read ONCE, per-field guarded (a
+ *  throwing/non-`true` part degrades to false, a non-object entry to
+ *  all-false parts, a throwing key/entry read drops only that entry);
+ *  a hostile/absent map reads as no entries. Entries are returned as
+ *  pairs so `__proto__`-style keys survive `Object.fromEntries`. */
+const sanitizedCaptionOverrides = (s: AppSettings | null): Array<[string, PhotoCaptionParts]> => {
+  try {
+    const raw: unknown = (s as Record<string, unknown> | null | undefined)?.photoCaptionByMonitor;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+    let keys: string[];
+    try { keys = Object.keys(raw as Record<string, unknown>); } catch { return []; }
+    const out: Array<[string, PhotoCaptionParts]> = [];
+    for (const key of keys) {
+      try {
+        const entry: unknown = (raw as Record<string, unknown>)[key];
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          out.push([key, { time: false, album: false, exif: false }]);
+          continue;
+        }
+        const part = (field: keyof PhotoCaptionParts): boolean => {
+          try { return (entry as Record<string, unknown>)[field] === true; } catch { return false; }
+        };
+        out.push([key, { time: part('time'), album: part('album'), exif: part('exif') }]);
+      } catch { /* skip hostile entry */ }
+    }
+    return out;
+  } catch { return []; }
+};
+
+/** Guarded caption patch: the lib patch verbatim on the happy path; a
+ *  hostile `photoCaptionByMonitor` (throwing getter, proxy that throws
+ *  on spread/keys, …) degrades to a plain patch built from the guarded
+ *  rendered parts + the sanitized overrides snapshot instead of
+ *  throwing the toggle. `null` only when no usable patch exists. */
+const guardedCaptionPatch = (s: AppSettings | null, monitorId: string, part: keyof PhotoCaptionParts, on: boolean): Partial<AppSettings> | null => {
+  try { return captionPatch(s, monitorId, part, on === true); } catch {
+    try {
+      if (typeof monitorId !== 'string') return null;
+      if (monitorId === ALL_DISPLAYS) {
+        const key = ({ time: 'photoShowTime', album: 'photoShowAlbum', exif: 'photoShowExif' } as const)[part];
+        return key ? { [key]: on === true } : null;
+      }
+      if (!monitorId) return null;
+      if (part !== 'time' && part !== 'album' && part !== 'exif') return null;
+      const parts: PhotoCaptionParts = { ...guardedCaptionParts(s, monitorId), [part]: on === true };
+      const entries = sanitizedCaptionOverrides(s).filter(([k]) => k !== monitorId);
+      return { photoCaptionByMonitor: Object.fromEntries([...entries, [monitorId, parts]]) as AppSettings['photoCaptionByMonitor'] };
+    } catch { return null; }
+  }
+};
+
+/** Guarded follow-default patch: the lib patch verbatim when it does
+ *  not throw; a hostile overrides map degrades to the sanitized
+ *  snapshot minus this display ({} when the map is unreadable). */
+const guardedFollowDefaultCaptionPatch = (s: AppSettings | null, monitorId: string): Partial<AppSettings> | null => {
+  try { return followDefaultCaptionPatch(s, monitorId); } catch {
+    try {
+      if (typeof monitorId !== 'string') return null;
+      const entries = sanitizedCaptionOverrides(s).filter(([k]) => k !== monitorId);
+      return { photoCaptionByMonitor: Object.fromEntries(entries) as AppSettings['photoCaptionByMonitor'] };
+    } catch { return null; }
+  }
 };
 
 /** Plain-record shape probe (format.ts `isPlainPhotoEntry` parity): a
@@ -470,7 +570,10 @@ export const CaptionControls: React.FC<{
   // the button unmounts when the landed patch clears the override, which
   // would otherwise strand its focus on <body>.
   onUseAllDisplaysActivate?: () => void;
-}> = ({ settings, monitors, onChange, onUseAllDisplaysActivate }) => {
+  // Clears that host record when onChange itself throws synchronously,
+  // so neither focus record outlives a refused activation.
+  onUseAllDisplaysAbort?: () => void;
+}> = ({ settings, monitors, onChange, onUseAllDisplaysActivate, onUseAllDisplaysAbort }) => {
   const [scope, setScope] = useState<string>(ALL_DISPLAYS);
   // Monitors snapshot guards: a non-array monitors prop (or null/foreign
   // entries, entries without a usable string monitorId, throwing getters)
@@ -527,7 +630,11 @@ export const CaptionControls: React.FC<{
       description={description}
       checked={parts[part]}
       disabled={settings === null}
-      onChange={(next) => onChange(captionPatch(settings, current, part, next))}
+      onChange={(next) => {
+        const patch = guardedCaptionPatch(settings, current, part, next);
+        if (!patch) return;
+        try { onChange(patch); } catch { /* guarded: a throwing host must not escape the toggle */ }
+      }}
     />
   );
   // "Use All displays setting" unmounts on activation (the landed patch
@@ -542,19 +649,42 @@ export const CaptionControls: React.FC<{
     const key = useAllDisplaysFocusKeyRef.current;
     if (!key) return;
     useAllDisplaysFocusKeyRef.current = null;
-    if (document.activeElement !== document.body) return;
-    const el = document.querySelector<HTMLElement>(`[data-settle-key="${key}"]`);
-    if (el && !('disabled' in el && (el as HTMLButtonElement).disabled)) el.focus();
-    else {
-      const heading = document.querySelector<HTMLElement>('h2[tabindex="-1"]');
-      if (heading) heading.focus();
-      else document.querySelector<HTMLElement>('input[type="checkbox"]:not(:disabled)')?.focus();
-    }
+    // Guarded reads/focus: a throwing activeElement/querySelector/focus
+    // must not escape the rescue effect (the ref is already consumed).
+    try {
+      let stranded = false;
+      try { stranded = document.activeElement === document.body; } catch { stranded = false; }
+      if (!stranded) return;
+      let el: HTMLElement | null = null;
+      try { el = document.querySelector<HTMLElement>(`[data-settle-key="${key}"]`); } catch { el = null; }
+      let focused = false;
+      try {
+        if (el && !('disabled' in el && (el as HTMLButtonElement).disabled)) { el.focus(); focused = true; }
+      } catch { focused = false; }
+      if (focused) return;
+      let heading: HTMLElement | null = null;
+      try { heading = document.querySelector<HTMLElement>('h2[tabindex="-1"]'); } catch { heading = null; }
+      if (heading) {
+        try { heading.focus(); } catch { /* guarded */ }
+        return;
+      }
+      try { document.querySelector<HTMLElement>('input[type="checkbox"]:not(:disabled)')?.focus(); } catch { /* guarded */ }
+    } catch { /* guarded */ }
   });
   const useAllDisplays = () => {
+    // Patch FIRST (a hostile map failing here leaves both focus records
+    // untouched), then records BEFORE onChange: the host's synchronous
+    // backup-gate refusal clears the settle record itself, so it must
+    // already be standing when onChange runs. A synchronously throwing
+    // onChange aborts BOTH records instead of orphaning them.
+    const patch = guardedFollowDefaultCaptionPatch(settings, current);
+    if (!patch) return;
     useAllDisplaysFocusKeyRef.current = 'use-all-displays';
-    onUseAllDisplaysActivate?.();
-    onChange(followDefaultCaptionPatch(settings, current));
+    try { onUseAllDisplaysActivate?.(); } catch { /* guarded: the local rescue record stands */ }
+    try { onChange(patch); } catch {
+      useAllDisplaysFocusKeyRef.current = null;
+      try { onUseAllDisplaysAbort?.(); } catch { /* guarded */ }
+    }
   };
   return (
     <>
@@ -1101,6 +1231,12 @@ export const PhotosApiView: React.FC = () => {
       .then((list) => {
         if (!alive || seq !== albumsSeq.current) return;
         albumsLoadInFlightRef.current = false;
+        // A non-array response is a FAILED load, not an empty list:
+        // soft-fail to the Retry banner instead of marking 'ready'
+        // (which would present "No saved albums yet" over a load that
+        // never actually landed).
+        const listIsArray = ((): boolean => { try { return Array.isArray(list); } catch { return false; } })();
+        if (!listIsArray) { setAlbumsLoadState('failed'); return; }
         // Functional merge: entries already in the store win (they may be newer than
         // this snapshot); only albums the store doesn't have yet (and that were not
         // removed during this flight) are added from it.
@@ -1147,8 +1283,13 @@ export const PhotosApiView: React.FC = () => {
           for (const a of snapshotRows) {
             const key = guardedSlugKeyOf(a);
             if (key === null || have.has(key) || tombstoned.has(key)) continue;
+            // Snapshot COPY via completeSavedAlbum (never the live row,
+            // whose getters could throw/change on a later read); an
+            // incomplete row is skipped per entry.
+            const valid = completeSavedAlbum(a);
+            if (!valid) continue;
             have.add(key);
-            accepted.push(a as SavedAlbum);
+            accepted.push(valid);
           }
           const merged = [...(existing as SavedAlbum[]), ...accepted];
           // Guarded sort: a hostile row already in the store (kept verbatim)
@@ -1896,13 +2037,26 @@ export const PhotosApiView: React.FC = () => {
       // discards a superseded apply's list landing silently, and a resolved
       // promise over a discarded landing must not toast "now on" over a
       // display showing something else.
-      const landedState = useAppStore.getState();
+      // Guarded landed snapshot: ONE guarded getState read, each consumed
+      // slice captured once (a throwing getState/slice getter reads as
+      // absent) instead of re-reading the live state object below.
+      const landedSnap = ((): { monitors: unknown; wallpapers: unknown; photoStatus: unknown; settings: unknown } => {
+        const absent = { monitors: undefined, wallpapers: undefined, photoStatus: undefined, settings: undefined };
+        try {
+          const state: unknown = useAppStore.getState();
+          if (!state || typeof state !== 'object') return absent;
+          const read = (field: string): unknown => {
+            try { return (state as Record<string, unknown>)[field]; } catch { return undefined; }
+          };
+          return { monitors: read('monitors'), wallpapers: read('wallpapers'), photoStatus: read('photoStatus'), settings: read('settings') };
+        } catch { return absent; }
+      })();
       // Guarded landed find: a non-array monitors list reads as not landed;
       // per-entry guarded ids (null/throwing entries skipped, never abort).
       const landed = ((): MonitorInfo | undefined => {
         try {
-          if (!Array.isArray(landedState.monitors)) return undefined;
-          for (const m of landedState.monitors) {
+          if (!Array.isArray(landedSnap.monitors)) return undefined;
+          for (const m of landedSnap.monitors) {
             if (guardedMonitorIdOf(m) === monitorId) return m as MonitorInfo;
           }
           return undefined;
@@ -1922,15 +2076,24 @@ export const PhotosApiView: React.FC = () => {
       // cannot make the guard and the eligibility check disagree.
       const landedInSpanMode = ((): boolean => {
         try {
-          const raw: unknown = (landedState.settings as { multiMonitorMode?: unknown } | null | undefined)?.multiMonitorMode;
+          const raw: unknown = (landedSnap.settings as { multiMonitorMode?: unknown } | null | undefined)?.multiMonitorMode;
           return raw === 'span';
         } catch { return false; }
       })();
+      // Guarded span/item resolution: a throwing helper (hostile
+      // slices) reads as no span source / no landed item instead of
+      // rejecting the whole landed verification.
       const spanSourceLanded = landedInSpanMode
-        ? spanSourceMonitor(landedState.monitors, landedState.wallpapers, landedState.photoStatus, landedInSpanMode)
+        ? ((): MonitorInfo | undefined => {
+          try { return spanSourceMonitor(landedSnap.monitors as MonitorInfo[], landedSnap.wallpapers as WallpaperItem[], landedSnap.photoStatus as PhotoStatus | null, landedInSpanMode) ?? undefined; }
+          catch { return undefined; }
+        })()
         : undefined;
-      const landedItem = landed
-        ? currentWallpaperForMonitor(landed, landedState.wallpapers, landedState.photoStatus).wallpaper
+      const landedItem: unknown = landed
+        ? ((): unknown => {
+          try { return currentWallpaperForMonitor(landed, landedSnap.wallpapers as WallpaperItem[], landedSnap.photoStatus as PhotoStatus | null).wallpaper; }
+          catch { return undefined; }
+        })()
         : undefined;
       // Guarded type read (once): a throwing `type` getter reads as absent
       // instead of throwing the landed verification.
@@ -1946,7 +2109,10 @@ export const PhotosApiView: React.FC = () => {
       // own entry, so verify this display's own source instead of the
       // span source's unrelated kind.
       const landedKind = spanSourceLanded && guardedMonitorIdOf(spanSourceLanded) !== monitorId && !pinnedNative
-        && isSpanEligibleMonitor(spanSourceLanded, landedState.monitors, landedState.wallpapers, landedState.photoStatus)
+        && ((): boolean => {
+          try { return isSpanEligibleMonitor(spanSourceLanded, landedSnap.monitors as MonitorInfo[], landedSnap.wallpapers as WallpaperItem[], landedSnap.photoStatus as PhotoStatus | null); }
+          catch { return false; }
+        })()
         ? guardedSourceKindOf(spanSourceLanded)
         : guardedSourceKindOf(landed);
       if (landedKind === 'photo_api') toast.success(`Photos are now on ${displayName}`);
@@ -1989,7 +2155,10 @@ export const PhotosApiView: React.FC = () => {
     // different amount now is not what they agreed to clear. Re-read it
     // and abort with a try-again message, like the rechecks above.
     const currentCached = liveStatus.cachedBytes;
-    if (Number.isFinite(currentCached) && currentCached !== confirmedCached) {
+    // !== semantics (incl. NaN): a non-finite live amount cannot prove
+    // it still equals the confirmed figure, so it aborts like any
+    // other change instead of clearing an unconfirmed amount.
+    if (currentCached !== confirmedCached) {
       clearSettleFocusKey('clear-cache');
       toast.info(`Cached photos changed from ${formatBytes(confirmedCached)} to ${formatBytes(currentCached)} while confirming — try clearing the cache again in a moment.`);
       return;
@@ -2429,6 +2598,7 @@ export const PhotosApiView: React.FC = () => {
           monitors={monitors}
           onChange={(patch) => void runPhotoAction(() => saveSettings(patch))}
           onUseAllDisplaysActivate={() => { settleFocusKeyRef.current = 'use-all-displays'; }}
+          onUseAllDisplaysAbort={() => clearSettleFocusKey('use-all-displays')}
         />
         {isWindowsPlatform() && (
           <PhotoSchemeColorControls

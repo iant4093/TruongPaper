@@ -158,6 +158,9 @@ export function filterWorkshopItems(
   const list: unknown[] = (() => {
     try { return Array.isArray(items) ? items : []; } catch { return []; }
   })();
+  // Whole-iteration guard: a hostile array (throwing filter/iterator)
+  // reads as no matches instead of throwing the Installed render.
+  try {
   return list.filter((raw) => {
     try {
       if (!raw || typeof raw !== 'object') return false;
@@ -226,6 +229,7 @@ export function filterWorkshopItems(
       return haystack.includes(q);
     } catch { return false; }
   }) as WallpaperItem[];
+  } catch { return []; }
 }
 
 /** The only Steam account hint on this page; the full controls live in Settings. */
@@ -296,7 +300,17 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       const cb: unknown = recoverRef.current;
       if (typeof cb !== 'function') return false;
       cb();
-      return true;
+      // Verify focus ACTUALLY landed before reporting success: the
+      // callback can no-op (inactive tab) or fail to focus its target
+      // (detached/disabled/throwing focus) while returning normally —
+      // reporting true then would skip the callers' search-box
+      // fallback and strand focus on <body>. Success = a guarded
+      // activeElement read landing on a real non-body element.
+      const after: unknown = safeActiveElement();
+      if (after === null || after === undefined) return false;
+      const body: unknown = safeDocumentBody();
+      // An unreadable/absent body is not a positive landed verdict.
+      return body !== null && body !== undefined && after !== body;
     } catch { return false; }
   };
   // Dismiss/Cancel/Retry unmount or disable their focused button: when focus is
@@ -1257,19 +1271,25 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     try { return Array.isArray(wallpapers) ? wallpapers : []; } catch { return []; }
   })();
   const items = useMemo(() => filterWorkshopItems(safeWallpapers, filter, query), [safeWallpapers, filter, query]);
-  const workshopCount = useMemo(() => safeWallpapers.filter((w) => {
+  const workshopCount = useMemo(() => {
+    // Whole-iteration guard: a hostile array (throwing filter/iterator)
+    // counts as 0 instead of throwing the render.
     try {
-      if (!w || typeof w !== 'object') return false;
-      const type: unknown = (w as { type?: unknown }).type;
-      const workshopId: unknown = (w as { workshopId?: unknown }).workshopId;
-      const wallpaperId: unknown = (w as { wallpaperId?: unknown }).wallpaperId;
-      // Renderable-valid only (renderItems parity): an entry with no usable
-      // string wallpaperId renders no card, so counting it would pose a
-      // summary/banner/empty-state count over an empty grid.
-      return canonicalWorkshopWallpaperType(type) !== 'photo' && typeof workshopId === 'string' && !!workshopId
-        && typeof wallpaperId === 'string' && !!wallpaperId;
-    } catch { return false; }
-  }).length, [safeWallpapers]);
+      return safeWallpapers.filter((w) => {
+        try {
+          if (!w || typeof w !== 'object') return false;
+          const type: unknown = (w as { type?: unknown }).type;
+          const workshopId: unknown = (w as { workshopId?: unknown }).workshopId;
+          const wallpaperId: unknown = (w as { wallpaperId?: unknown }).wallpaperId;
+          // Renderable-valid only (renderItems parity): an entry with no usable
+          // string wallpaperId renders no card, so counting it would pose a
+          // summary/banner/empty-state count over an empty grid.
+          return canonicalWorkshopWallpaperType(type) !== 'photo' && typeof workshopId === 'string' && !!workshopId
+            && typeof wallpaperId === 'string' && !!wallpaperId;
+        } catch { return false; }
+      }).length;
+    } catch { return 0; }
+  }, [safeWallpapers]);
   const safeMonitors: unknown[] = (() => {
     try { return Array.isArray(monitors) ? monitors : []; } catch { return []; }
   })();
@@ -1419,7 +1439,14 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
         // landed success (loadFailed cleared, block unmounted) leaves the
         // records for the successor effects above.
         const stillFailed = (() => {
-          try { return useAppStore.getState().loadFailed === true; } catch { return false; }
+          // Truthiness parity with the render (`loadFailed && …`): a
+          // truthy non-boolean loadFailed still shows the Retry block,
+          // so the settle must judge it failed too — === true would
+          // strand focus on <body> over the re-enabled Retry.
+          try {
+            const raw: unknown = useAppStore.getState().loadFailed;
+            return !!raw;
+          } catch { return false; }
         })();
         if (!rejected && !stillFailed) return;
         // Disabled-now focus recovery on rejection: disabling the focused

@@ -1451,4 +1451,97 @@ describe('round-52 #98 cf:false defineProperty matrix (BOTH providers)', () => {
       expect(Object.keys(s)).toContain('r55genwf');
     });
   });
+
+  it('round-56 #98 STUB symbol wf-cf DELETE leg: deleting a writable:false cf:false symbol shadow reports false honestly WITHOUT dropping the side entry — the frozen read + descriptor persist (reporting the dropped undefined against the non-writable backing threw the Proxy invariant on every later descriptor read); the writable:true cf symbol twin deletes the side entry (read undefined, descriptor undefined) while its shadow stands', async () => {
+    await withStub((s) => {
+      const sym = Symbol('r56symwfdel');
+      Object.defineProperty(s, sym, { value: 'one56', writable: false, configurable: false, enumerable: true });
+      expect(s[sym]).toBe('one56');
+      expect(Reflect.deleteProperty(s, sym)).toBe(false);
+      expect(s[sym]).toBe('one56'); // frozen read survives (must not throw)
+      expect(Object.getOwnPropertyDescriptor(s, sym))
+        .toMatchObject({ value: 'one56', writable: false, enumerable: true, configurable: false });
+      expect(() => { delete s[sym]; }).toThrow(TypeError);
+      expect(s[sym]).toBe('one56');
+      expect(() => Object.keys(s)).not.toThrow();
+      // Writable:true cf symbol twin: the side entry drops (read +
+      // descriptor go undefined) but the non-configurable shadow stands.
+      const symW = Symbol('r56symwdel');
+      Object.defineProperty(s, symW, { value: 'w56', writable: true, configurable: false, enumerable: true });
+      expect(s[symW]).toBe('w56');
+      expect(Reflect.deleteProperty(s, symW)).toBe(false);
+      expect(s[symW]).toBeUndefined();
+      expect(Object.getOwnPropertyDescriptor(s, symW)?.value).toBeUndefined();
+      expect(Object.getOwnPropertyDescriptor(s, symW)?.configurable).toBe(false);
+      expect(() => Object.keys(s)).not.toThrow();
+    });
+  });
+
+  it('round-56 #95/#98 STUB symbol wf-cf GENERIC shape-change redefines: writable:true / enumerable-change / configurable:true generic redefines over a writable:false cf:false symbol shadow REFUSE cleanly (ordinary TypeError BEFORE the side map moves — previously the trap stored undefined on the side map, desyncing it from the non-writable backing so every later read/descriptor threw the Proxy invariant); a no-change generic {writable:false} redefine succeeds without moving anything', async () => {
+    await withStub((s) => {
+      const sym = Symbol('r56symwfgen');
+      Object.defineProperty(s, sym, { value: 'one56', writable: false, configurable: false, enumerable: true });
+      expect(s[sym]).toBe('one56');
+      expect(() => Object.defineProperty(s, sym, { writable: true })).toThrow(TypeError);
+      expect(() => Object.defineProperty(s, sym, { enumerable: false })).toThrow(TypeError);
+      expect(() => Object.defineProperty(s, sym, { configurable: true })).toThrow(TypeError);
+      // Nothing landed: read + descriptor keep the frozen original.
+      expect(s[sym]).toBe('one56');
+      expect(Object.getOwnPropertyDescriptor(s, sym))
+        .toMatchObject({ value: 'one56', writable: false, enumerable: true, configurable: false });
+      expect(() => Object.keys(s)).not.toThrow();
+      // No-change generic redefine succeeds and moves nothing.
+      expect(() => Object.defineProperty(s, sym, { writable: false })).not.toThrow();
+      expect(s[sym]).toBe('one56');
+      expect(Object.getOwnPropertyDescriptor(s, sym))
+        .toMatchObject({ value: 'one56', writable: false, enumerable: true, configurable: false });
+      // Assignment still refuses without landing (frozen backing intact).
+      expect(() => { s[sym] = 'two56'; }).toThrow(TypeError);
+      expect(s[sym]).toBe('one56');
+    });
+  });
+
+  it('round-56 #95/#98 STUB symbol wf-cf ACCESSOR shape-change redefines: get/set accessor redefines (and same-value data redefines carrying shape-change flags) over a writable:false cf:false symbol shadow REFUSE cleanly before the side map moves — read/descriptor/enumeration stay consistent; a same-value no-change data redefine still succeeds', async () => {
+    await withStub((s) => {
+      const sym = Symbol('r56symwfacc');
+      let setterCalls = 0;
+      Object.defineProperty(s, sym, { value: 'one56', writable: false, configurable: false, enumerable: true });
+      expect(() => Object.defineProperty(s, sym, { get: () => 'ACC56' })).toThrow(TypeError);
+      expect(() => Object.defineProperty(s, sym, { set() { setterCalls += 1; } })).toThrow(TypeError);
+      expect(() => Object.defineProperty(s, sym, { value: 'one56', writable: true })).toThrow(TypeError);
+      expect(() => Object.defineProperty(s, sym, { value: 'one56', enumerable: false })).toThrow(TypeError);
+      expect(setterCalls).toBe(0);
+      expect(s[sym]).toBe('one56'); // side entry unmoved (must not read undefined/throw)
+      expect(Object.getOwnPropertyDescriptor(s, sym))
+        .toMatchObject({ value: 'one56', writable: false, enumerable: true, configurable: false });
+      expect(() => Object.keys(s)).not.toThrow();
+      // Same-value, same-shape redefine succeeds (the r55 leg's twin).
+      expect(() => Object.defineProperty(s, sym, { value: 'one56', writable: false, configurable: false, enumerable: true })).not.toThrow();
+      expect(s[sym]).toBe('one56');
+    });
+  });
+
+  it('round-56 #98 STUB receiver-child defineProperty guard: a write through a NON-EXTENSIBLE child inheriting from the stub reports false via Reflect.set (the receiver-side own-property define is guarded — a throwing define must not escape the set trap), for writable:false data shadows (string + symbol) and accessor shadows alike; storage + child stay untouched', async () => {
+    await withStub((s) => {
+      Object.defineProperty(s, 'r56wfchild', { value: 'one56', writable: false, configurable: false });
+      const frozenStringChild = Object.preventExtensions(Object.create(s) as Record<string, unknown>);
+      expect(Reflect.set(frozenStringChild, 'r56wfchild', 'two56', frozenStringChild)).toBe(false);
+      expect(Object.getOwnPropertyDescriptor(frozenStringChild, 'r56wfchild')).toBeUndefined();
+      expect(s.r56wfchild).toBe('one56');
+      expect(s.getItem('r56wfchild')).toBe('one56');
+      const sym = Symbol('r56symwfchild');
+      Object.defineProperty(s, sym, { value: 'symone56', writable: false, configurable: false, enumerable: true });
+      const frozenSymChild = Object.preventExtensions(Object.create(s) as Record<symbol, unknown>);
+      expect(Reflect.set(frozenSymChild, sym, 'symtwo56', frozenSymChild)).toBe(false);
+      expect(Object.getOwnPropertyDescriptor(frozenSymChild, sym)).toBeUndefined();
+      expect(s[sym]).toBe('symone56');
+      // Accessor-shadow twin: same guard (false, not a thrown define error).
+      Object.defineProperty(s, 'r56accchild', { configurable: false, enumerable: true, get() { return 'GET56'; } });
+      const frozenAccChild = Object.preventExtensions(Object.create(s) as Record<string, unknown>);
+      expect(Reflect.set(frozenAccChild, 'r56accchild', 'childval56', frozenAccChild)).toBe(false);
+      expect(Object.getOwnPropertyDescriptor(frozenAccChild, 'r56accchild')).toBeUndefined();
+      expect(s.getItem('r56accchild')).toBeNull();
+      expect(s.r56accchild).toBeUndefined();
+    });
+  });
 });

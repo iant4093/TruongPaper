@@ -1284,3 +1284,46 @@ fn round41_wrapped_null_ortho_solid_suffix_and_rotated_gif_fit() {
         g.scene_size.y
     );
 }
+
+#[test]
+fn round56_perspective_eye_center_resolve_from_camera_raw() {
+    // User-bound eye/center live in the top-level `camera` subtree:
+    // they resolve live from the stored raw subtree (initial props,
+    // then again on apply_user_properties), not from `general` and
+    // not frozen at the schema `value` defaults.
+    let t = TempDir::new("sg-round56-camraw");
+    let mut g = load(
+        &t,
+        r#"{ "camera": { "eye": { "user": "cam_eye", "value": "0 0 5" },
+                          "center": { "user": "cam_center", "value": "1 0 0" },
+                          "up": "0 1 0" },
+             "general": { "orthogonalprojection": null, "fov": 60 }, "objects": [] }"#,
+        Some(r#"{ "cam_eye": "0 0 9", "cam_center": "2 0 0" }"#),
+    );
+    match g.camera.projection {
+        SceneProjection::Perspective {
+            eye, center, up, ..
+        } => {
+            assert_eq!(eye, Vec3::new(0.0, 0.0, 9.0));
+            assert_eq!(center, Vec3::new(2.0, 0.0, 0.0));
+            assert_eq!(up, Vec3::Y);
+        }
+        other => panic!("expected perspective, got {other:?}"),
+    }
+    g.apply_user_properties(r#"{ "cam_eye": "0 3 10" }"#)
+        .expect("props apply");
+    match g.camera.projection {
+        SceneProjection::Perspective { eye, center, .. } => {
+            assert_eq!(eye, Vec3::new(0.0, 3.0, 10.0), "eye re-resolves live");
+            assert_eq!(center, Vec3::new(2.0, 0.0, 0.0), "merged props kept");
+        }
+        other => panic!("expected perspective, got {other:?}"),
+    }
+    assert_eq!(
+        g.camera_raw
+            .get("eye")
+            .and_then(|e| e.get("user"))
+            .and_then(|u| u.as_str()),
+        Some("cam_eye")
+    );
+}

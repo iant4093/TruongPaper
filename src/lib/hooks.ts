@@ -29,6 +29,30 @@ export function useSlashToFocus(ref: RefObject<HTMLInputElement | null>) {
           modalOpen = !!document.querySelector('dialog[open], [role="dialog"], [aria-modal="true"], [role="listbox"], [role="menu"]');
         } catch { return; }
         if (modalOpen) return;
+        // An OPEN inspector drawer is a modal-like surface too: "/" pressed
+        // with focus on <body> behind it must not steal focus to the search
+        // box under the drawer. The real drawer is always in the DOM (inert
+        // + aria-hidden while closed), so presence alone is not "open": it
+        // counts only outside an inert/aria-hidden subtree, in a
+        // `.with-inspector` workspace, or via its open-only scrim/slot.
+        try {
+          modalOpen = !!document.querySelector(
+            '.with-inspector .inspector-slot, .with-inspector .inspector-drawer, .inspector-scrim, .inspector-slot:not([inert]):not([aria-hidden="true"])',
+          );
+          if (!modalOpen) {
+            const drawer: unknown = document.querySelector('.inspector-drawer');
+            if (drawer && (typeof drawer === 'object' || typeof drawer === 'function')) {
+              const drawerEl = drawer as Element;
+              let hiddenDrawer = false;
+              try {
+                hiddenDrawer = typeof drawerEl.closest === 'function'
+                  && !!drawerEl.closest('[inert], [aria-hidden="true"]');
+              } catch { hiddenDrawer = false; }
+              modalOpen = !hiddenDrawer;
+            }
+          }
+        } catch { return; }
+        if (modalOpen) return;
         // Single ref read: the element checked is the element focused.
         let target: HTMLInputElement | null;
         try { target = ref.current; } catch { return; }

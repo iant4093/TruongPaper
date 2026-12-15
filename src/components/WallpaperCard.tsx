@@ -36,6 +36,22 @@ const safeFocusIsBody = (): boolean => {
 const safeContains = (container: unknown, node: unknown): boolean => {
   try { return container instanceof Node && node instanceof Node && container.contains(node); } catch { return false; }
 };
+const safeClosestElement = (el: unknown, selector: string): Element | null => {
+  try { return el instanceof Element ? el.closest?.(selector) ?? null : null; } catch { return null; }
+};
+/** Guarded focus restore: true when the rights may be CONSUMED — the
+ *  focus landed without throwing, or there is no element left to
+ *  restore to (rights spent). False only when a present element's
+ *  focus() threw (or is unusable): callers PRESERVE their had-focus
+ *  rights then instead of consuming them before a throwing restore. */
+const safeFocusConsumesRights = (el: unknown): boolean => {
+  try {
+    if (!el) return true;
+    if (typeof (el as { focus?: unknown }).focus !== 'function') return false;
+    (el as HTMLElement).focus();
+    return true;
+  } catch { return false; }
+};
 
 let retryingDownloadsSnapshot: ReadonlySet<string> = new Set();
 const retryingDownloadsListeners = new Set<() => void>();
@@ -111,7 +127,16 @@ try {
       if (cancellingDownloadsSnapshot.size === 0) return;
       const downloads = state.downloadsById as Record<string, { state?: unknown } | undefined> | null | undefined;
       for (const id of [...cancellingDownloadsSnapshot]) {
-        if (!downloads || downloads[id]?.state !== 'downloading') clearDownloadCancelling(id);
+        // Per-id guard: a throwing entry/state read for ONE id reads
+        // as not-downloading for that id only — it must not abort the
+        // loop and strand every other id's Cancelling mark.
+        let entryState: unknown;
+        try {
+          entryState = downloads ? (downloads[id] as { state?: unknown } | undefined)?.state : undefined;
+        } catch { entryState = undefined; }
+        if (entryState !== 'downloading') {
+          try { clearDownloadCancelling(id); } catch { /* guarded */ }
+        }
       }
     } catch { /* foreign store shape: mounted effects still converge */ }
   });
@@ -188,9 +213,13 @@ export const endWallpaperRemoving = (wallpaperId: string): void => {
   notifyWallpaperRemoving();
 };
 
-/** Whether any modal is open in the DOM right now (shared, observed once). */
-export const anyModalOpenInDom = (): boolean =>
-  typeof document !== 'undefined' && !!document.querySelector('[aria-modal="true"], .modal-backdrop');
+/** Whether any modal is open in the DOM right now (shared, observed once).
+ *  Guarded: a throwing querySelector (hostile document stub) reads as
+ *  no modal instead of escaping every card handler that probed it. */
+export const anyModalOpenInDom = (): boolean => {
+  try { return typeof document !== 'undefined' && !!document.querySelector('[aria-modal="true"], .modal-backdrop'); }
+  catch { return false; }
+};
 /** Per-tick cached modal query for per-card event handlers: dozens of cards
  *  each ran a full-document querySelector on every wheel/scroll/focus event.
  *  The first caller in a frame computes it; later callers in the same frame
@@ -204,7 +233,10 @@ let anyModalOpenCache: boolean | null = null;
 let anyModalCacheObserver: MutationObserver | null = null;
 const ensureAnyModalCacheObserver = (): void => {
   if (anyModalCacheObserver) return;
-  if (typeof MutationObserver === 'undefined' || typeof document === 'undefined' || !document.body) return;
+  // Guarded body read: a throwing document.body getter reads as no
+  // body (the per-frame cache+rAF fallback still applies) instead of
+  // escaping the card handler that probed the modal state.
+  if (typeof MutationObserver === 'undefined' || typeof document === 'undefined' || !safeDocumentBody()) return;
   // Latch only AFTER a successful observe: a throwing constructor or
   // observe() must leave the slot empty so the next caller retries,
   // instead of pinning a dead observer forever. Attribute watch mirrors
@@ -251,7 +283,12 @@ const subscribeAnyModalOpen = (listener: () => void): (() => void) => {
     anyModalOpenSnapshot = nextSnapshot;
     notifyListeners(anyModalListeners);
   }
-  if (!anyModalObserver && typeof MutationObserver !== 'undefined' && document.body) {
+  // Guarded body read: a throwing document.body getter must not break
+  // the subscription (React would lose the store entirely) — the
+  // subscribe FALLBACK is the snapshot computed above (and recomputed
+  // on the next subscribe), with no observer installed.
+  const subscribeBody: unknown = safeDocumentBody();
+  if (!anyModalObserver && typeof MutationObserver !== 'undefined' && subscribeBody) {
     // Guarded construction/observation, latched only after success: a
     // throwing MutationObserver constructor or observe() must not break
     // the subscription (React would lose the store entirely) nor pin a
@@ -265,7 +302,7 @@ const subscribeAnyModalOpen = (listener: () => void): (() => void) => {
           notifyListeners(anyModalListeners);
         }
       });
-      observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-modal', 'class'] });
+      observer.observe(subscribeBody as Node, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-modal', 'class'] });
       anyModalObserver = observer;
     } catch {
       try { observer?.disconnect(); } catch { /* guarded */ }
@@ -395,13 +432,16 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     // settle needs, since no onFocus will re-arm them while the star
     // simply stays focused.
     if (activeEl === starRef.current) return;
-    starHadFocusRef.current = false;
     if (!focusOnBody && activeEl !== starRef.current) {
+      starHadFocusRef.current = false;
       starAwayRef.current = false;
       return;
     }
-    if (starAwayRef.current) { starAwayRef.current = false; return; }
-    if (focusOnBody) starRef.current?.focus();
+    if (starAwayRef.current) { starHadFocusRef.current = false; starAwayRef.current = false; return; }
+    // Guarded restore with rights preserved on throw: only a landed
+    // focus (or a vanished star) consumes the had-focus record — a
+    // throwing focus keeps it for the next settle trigger.
+    if (focusOnBody && safeFocusConsumesRights(starRef.current)) starHadFocusRef.current = false;
   }, [favoritePending, removing, modalOpenPresent]);
   // Focus inside a modal (the Application trust prompt opened from Apply)
   // is modal-owned, not a user move away: recovery rights survive it and
@@ -590,9 +630,13 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
       return;
     }
     if ((applyDisabled || wasDisabled || modalSuppressedRecoveryRef.current) && !applying && focusOnBody) {
-      applyHadFocusRef.current = false;
-      modalSuppressedRecoveryRef.current = false;
-      tileRef.current?.focus();
+      // Guarded restore with rights preserved on throw: only a landed
+      // focus (or a vanished tile) consumes the had-focus +
+      // modal-suppressed records.
+      if (safeFocusConsumesRights(tileRef.current)) {
+        applyHadFocusRef.current = false;
+        modalSuppressedRecoveryRef.current = false;
+      }
     }
   }, [canApply, active, applying, removing, modalOpenPresent]);
   return (
@@ -657,7 +701,8 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
             onFocus={() => { starHadFocusRef.current = true; starAwayRef.current = false; applyHadFocusRef.current = false; }}
             onBlur={(event) => {
               if (favoritePendingRenderRef.current) return;
-              if (!(event.relatedTarget instanceof Node && event.currentTarget.closest('.wallpaper-card')?.contains(event.relatedTarget))) starHadFocusRef.current = false;
+              const card = safeClosestElement(event.currentTarget, '.wallpaper-card');
+              if (!(event.relatedTarget instanceof Node && safeContains(card, event.relatedTarget))) starHadFocusRef.current = false;
             }}
             onClick={async () => {
               if (removing || isWallpaperRemoving(id)) return;
@@ -685,10 +730,13 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
               // Moving focus to a real control outside this card ends recovery
               // rights; losing it to <body> (our own disable) keeps them.
               const next = event.relatedTarget as Node | null;
-              if (next && !event.currentTarget.closest('.wallpaper-card')?.contains(next) && !inModal(next)) applyHadFocusRef.current = false;
+              const card = safeClosestElement(event.currentTarget, '.wallpaper-card');
+              if (next && !safeContains(card, next) && !inModal(next)) applyHadFocusRef.current = false;
             }}
             onClick={() => {
-              if (removing || isWallpaperRemoving(id)) return;
+              // Full predicate (a dispatched click reaches a disabled
+              // button): refuse exactly what the disabled prop refuses.
+              if (removing || isWallpaperRemoving(id) || !canApply || active || applying) return;
               // Flight begin: clear this cycle's away record always.
               applyAwayRef.current = false;
               onApply(id);

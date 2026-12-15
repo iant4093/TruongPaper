@@ -2606,4 +2606,82 @@ describe('round-52 #95 PropertyInspector NON-fraction precision', () => {
       cleanup();
     }
   });
+
+  it('round-56 #95: Infinity combo CONDITION judgement — a stored Infinity/-Infinity combo value (non-finite scalar) sanitizes to the DEFINITION default for BOTH the picker display and condition judgement (dep == low shows, dep == Infinity hides), and an Infinity-VALUED option is dropped from the ruling so it can never legitimize the stored value', () => {
+    const infProject: ProjectJsonSchema = {
+      title: 'Infinity Combo',
+      type: 'scene',
+      file: 'scene.json',
+      general: {
+        properties: {
+          gate_combo: {
+            type: 'combo', text: 'Gate Combo', order: 0, value: 'low',
+            options: [{ label: 'Low', value: 'low' }, { label: 'High', value: 'high' }, { label: 'Infinite', value: Infinity }],
+          },
+          dep_combo_low: { type: 'textinput', text: 'Dep Combo Low', order: 1, condition: "gate_combo.value == 'low'" },
+          dep_combo_inf: { type: 'textinput', text: 'Dep Combo Inf', order: 2, condition: 'gate_combo.value == Infinity' },
+          dep_combo_high: { type: 'textinput', text: 'Dep Combo High', order: 3, condition: "gate_combo.value == 'high'" },
+        },
+      },
+    };
+    for (const bad of [Infinity, -Infinity] as never[]) {
+      renderInspector({ gate_combo: bad } as never, infProject);
+      // Display: the definition default 'Low', never 'Infinite'/'Infinity'.
+      expect(screen.getByRole('combobox', { name: 'Gate Combo' }).textContent, String(bad)).toContain('Low');
+      // Condition judgement sanitizes identically: == 'low' (the default) shows.
+      expect(screen.getByRole('textbox', { name: 'Dep Combo Low' }), String(bad)).toBeTruthy();
+      expect(screen.queryByRole('textbox', { name: 'Dep Combo Inf' }), String(bad)).toBeNull();
+      expect(screen.queryByRole('textbox', { name: 'Dep Combo High' }), String(bad)).toBeNull();
+      cleanup();
+    }
+    // Control: a stored VALID 'high' judges 'high' (the Infinity legs above
+    // are not a blanket hide).
+    renderInspector({ gate_combo: 'high' }, infProject);
+    expect(screen.getByRole('combobox', { name: 'Gate Combo' }).textContent).toContain('High');
+    expect(screen.getByRole('textbox', { name: 'Dep Combo High' })).toBeTruthy();
+    expect(screen.queryByRole('textbox', { name: 'Dep Combo Low' })).toBeNull();
+    expect(screen.queryByRole('textbox', { name: 'Dep Combo Inf' })).toBeNull();
+  });
+
+  it('round-56 #96: changing-getter combo SNAPSHOT — an options getter returning a DIFFERENT list per read: the picker renders its ONE snapshot (first read) and condition judgement sanitizes from that SAME snapshot (stored low displays Low + dep == low shows), never re-reading the mutated later spelling', async () => {
+    let optionsReads = 0;
+    const changingOptions = () => {
+      optionsReads += 1;
+      return optionsReads === 1
+        ? [{ label: 'Low', value: 'low' }, { label: 'High', value: 'high' }]
+        : [{ label: 'High', value: 'high' }];
+    };
+    const gateProp: Record<string, unknown> = {
+      type: 'combo', text: 'Gate Combo', order: 0, value: 'low',
+    };
+    Object.defineProperty(gateProp, 'options', {
+      configurable: true, enumerable: true,
+      get: changingOptions,
+    });
+    const changingProject = {
+      title: 'Changing Getter Combo',
+      type: 'scene',
+      file: 'scene.json',
+      general: {
+        properties: {
+          gate_combo: gateProp,
+          dep_combo_low: { type: 'textinput', text: 'Dep Combo Low', order: 1, condition: "gate_combo.value == 'low'" },
+          dep_combo_high: { type: 'textinput', text: 'Dep Combo High', order: 2, condition: "gate_combo.value == 'high'" },
+        },
+      },
+    } as unknown as ProjectJsonSchema;
+    renderInspector({ gate_combo: 'low' }, changingProject);
+    expect(optionsReads).toBeGreaterThanOrEqual(1); // the getter really was consulted
+    // Display + condition both judge the FIRST-read snapshot: 'low' is a
+    // ruling option there, so it displays AND shows its dependent. A
+    // condition re-read (second spelling: only 'high') would sanitize
+    // 'low' to the default... which is also 'low' — so the discriminating
+    // pin is the PICKER: opening it must offer BOTH first-read options,
+    // never just 'High' from a later re-read.
+    expect(screen.getByRole('combobox', { name: 'Gate Combo' }).textContent).toContain('Low');
+    expect(screen.getByRole('textbox', { name: 'Dep Combo Low' })).toBeTruthy();
+    expect(screen.queryByRole('textbox', { name: 'Dep Combo High' })).toBeNull();
+    await act(async () => { fireEvent.click(screen.getByRole('combobox', { name: 'Gate Combo' })); });
+    expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual(['Low', 'High']);
+  });
 });

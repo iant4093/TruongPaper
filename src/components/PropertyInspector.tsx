@@ -84,6 +84,11 @@ export function propertyBoolValue(value: string | number | boolean | undefined):
  *  foreign-seeded value must degrade to the caller's fallback instead
  *  of throwing out of render. Non-finite results also read fallback. */
 const safeNumber = (value: unknown, fallback: number): number => {
+  // Explicit null reads the CALLER's fallback, not 0 (round-56):
+  // Number(null) === 0 would pose a null min/max/order/step as a real
+  // zero conversion instead of the absent-value ruling the caller asked
+  // for (e.g. a null max must read the 100 fallback, not clamp to min).
+  if (value === null) return fallback;
   try {
     const n = Number(value);
     return Number.isFinite(n) ? n : fallback;
@@ -143,8 +148,13 @@ const isValidColorValue = (v: unknown): boolean => {
  *    so conditions judged the raw stored/default value while the
  *    controls displayed their normalized form.
  *  Other types return `undefined` ("no sanitation": keep the value). */
-type SanitizePropShape = { type?: unknown; min?: unknown; max?: unknown; value?: unknown };
-const sanitizeStoredValue = (prop: SanitizePropShape, value: unknown): string | number | boolean | undefined => {
+type SanitizePropShape = { type?: unknown; min?: unknown; max?: unknown; value?: unknown; options?: unknown };
+/** The picker's combo snapshot ruling (round-56): `undefined` = caller
+ *  supplied none (legacy guarded re-read of prop.options); `null` = the
+ *  snapshot read a non-array/unreadable options list ("no ruling"); an
+ *  array is the snapshot's backend-legal option values. */
+type ComboOptionValuesSnapshot = Array<string | number | boolean> | null;
+const sanitizeStoredValue = (prop: SanitizePropShape, value: unknown, comboOptionValues?: ComboOptionValuesSnapshot): string | number | boolean | undefined => {
   const type: unknown = safeFieldRead(prop, 'type');
   if (type === 'slider') {
     const min = safeNumber(safeFieldRead(prop, 'min'), 0);
@@ -169,16 +179,20 @@ const sanitizeStoredValue = (prop: SanitizePropShape, value: unknown): string | 
   if (type === 'combo') {
     const scalarOf = (v: unknown): string | number | boolean | undefined =>
       typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v)) ? v : undefined;
-    // Option values snapshot: guarded per option (index loop), each
-    // read once — an unreadable options list reads as "no options
-    // ruling" (null) and a scalar then passes verbatim.
-    const rawOptions: unknown = safeFieldRead(prop, 'options');
-    let optionValues: Array<string | number | boolean> | null = null;
+    // Option values: the caller may supply the picker's ONE snapshot
+    // (round-56 — conditions sanitize from the same single read the
+    // picker rendered, with label-throwing/function-valued options
+    // already dropped there). No snapshot supplied keeps the legacy
+    // guarded per-option read below: an unreadable options list reads
+    // as "no options ruling" (null) and a scalar then passes verbatim.
+    let optionValues: Array<string | number | boolean> | null =
+      comboOptionValues === undefined ? null : comboOptionValues === null ? null : [...comboOptionValues];
+    const rawOptions: unknown = comboOptionValues === undefined ? safeFieldRead(prop, 'options') : undefined;
     // Guarded Array.isArray (round-55): it THROWS on a revoked proxy,
     // which must read as "no options ruling" (null) here instead of
     // escaping sanitizeStoredValue into render/visibility checks.
     let rawOptionsIsArray = false;
-    try { rawOptionsIsArray = Array.isArray(rawOptions); } catch { rawOptionsIsArray = false; }
+    try { rawOptionsIsArray = comboOptionValues === undefined && Array.isArray(rawOptions); } catch { rawOptionsIsArray = false; }
     if (rawOptionsIsArray) {
       optionValues = [];
       const optionsList = rawOptions as unknown[];
@@ -199,10 +213,10 @@ const sanitizeStoredValue = (prop: SanitizePropShape, value: unknown): string | 
         const scalar = scalarOf(optValue);
         if (scalar === undefined) continue;
         // Backend-legal scalars only (round-55, picker parity): string
-        // options past the 4096-code-point cap and numbers outside
-        // finite f32 range (fround reads Infinity) are DROPPED from
-        // the ruling — a stored value matching only a dropped option
-        // must not sanitize as a picker/backend-legal option.
+        // options past the 4096-code-point cap and numbers past
+        // f32::MAX are DROPPED from the ruling — a stored value matching
+        // only a dropped option must not sanitize as a
+        // picker/backend-legal option.
         if (typeof scalar === 'string') {
           let codePoints = 0;
           let overCap = false;
@@ -212,7 +226,11 @@ const sanitizeStoredValue = (prop: SanitizePropShape, value: unknown): string | 
             if (codePoints > 4096) { overCap = true; break; }
           }
           if (overCap) continue;
-        } else if (typeof scalar === 'number' && !Number.isFinite(Math.fround(scalar))) {
+        } else if (typeof scalar === 'number' && Math.abs(scalar) > 3.4028234663852886e38) {
+          // f32::MAX band (round-56): the old fround-finiteness leg kept
+          // magnitudes in (f32::MAX, f32-overflow-threshold] — they round
+          // to a finite f32 but exceed f32::MAX as doubles, so the picker
+          // (abs <= f32::MAX) drops them while sanitize ruled them valid.
           continue;
         }
         optionValues.push(scalar);
@@ -242,6 +260,59 @@ const sanitizeStoredValue = (prop: SanitizePropShape, value: unknown): string | 
     return typeof def === 'string' && def !== '' ? def : '';
   }
   return undefined;
+};
+
+/** ONE combo-options snapshot per memo generation (round-56), shared by
+ *  the picker render and the conditions sanitize: value AND label are
+ *  each read ONCE into a plain copy — a throwing getter drops only that
+ *  option, a function/non-object option drops, and a label-throwing
+ *  option drops CONSISTENTLY (the old conditions re-read ruled such an
+ *  option valid while the picker dropped it). Only backend-legal scalar
+ *  values survive: strings past the 4096-code-point cap and numbers
+ *  non-finite or past f32::MAX are dropped. Index-looped over a guarded
+ *  snapshot (revoked-proxy arrays, hostile lengths) like the picker
+ *  always was. A non-array/unreadable options list reads `isArray:
+ *  false` ("no ruling") so a stored scalar keeps the verbatim semantics.
+ *  A per-read-varying getter can no longer pair one read's option set
+ *  (conditions) with another read's (picker) in the same render. */
+type ComboOptionSnapshot = { isArray: boolean; options: Array<{ value: string | number | boolean; label: unknown }> };
+const snapshotComboOptions = (prop: SanitizePropShape): ComboOptionSnapshot => {
+  const rawOptions: unknown = safeFieldRead(prop, 'options');
+  let isArray = false;
+  try { isArray = Array.isArray(rawOptions); } catch { isArray = false; }
+  if (!isArray) return { isArray: false, options: [] };
+  const list = rawOptions as unknown[];
+  let length = 0;
+  try {
+    const rawLength: unknown = list.length;
+    length = typeof rawLength === 'number' && !Number.isNaN(rawLength)
+      ? Math.min(10000, Math.max(0, Math.floor(rawLength)))
+      : 0;
+  } catch { length = 0; }
+  const options: ComboOptionSnapshot['options'] = [];
+  for (let index = 0; index < length; index += 1) {
+    try {
+      const option: unknown = list[index];
+      if (!option || typeof option !== 'object') continue;
+      const value: unknown = (option as { value?: unknown }).value;
+      let valueOk = false;
+      if (typeof value === 'string') {
+        let chars = 0;
+        valueOk = true;
+        for (let i = 0; i < value.length;) {
+          i += (value.codePointAt(i) ?? 0) > 0xffff ? 2 : 1;
+          chars += 1;
+          if (chars > 4096) { valueOk = false; break; }
+        }
+      } else if (typeof value === 'boolean') valueOk = true;
+      else if (typeof value === 'number') valueOk = Number.isFinite(value) && Math.abs(value) <= 3.4028234663852886e38;
+      if (!valueOk) continue;
+      let label: unknown;
+      try { label = (option as { label?: unknown }).label; } catch { continue; }
+      options.push({ value: value as string | number | boolean, label });
+    } catch { /* drop only this option */ }
+  }
+  return { isArray: true, options };
 };
 
 /** Validated scene fit mode: only the four known spellings pass;
@@ -2398,6 +2469,22 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
     return snapshot;
   }, [sortedProperties, values]);
 
+  // Single combo-options snapshot per properties generation (round-56):
+  // built ONCE here from the same sortedProperties the picker renders,
+  // and read by BOTH effectiveValues (conditions sanitize — the snapshot
+  // ruling rides along) and the combo picker below, so conditions and
+  // display can never judge different option sets in one render.
+  const comboOptionsByKey = useMemo(() => {
+    const byKey = new Map<string, ComboOptionSnapshot>();
+    for (const comboProp of sortedProperties) {
+      try {
+        if (comboProp.type !== 'combo') continue;
+      } catch { continue; }
+      byKey.set(comboProp.key, snapshotComboOptions(comboProp));
+    }
+    return byKey;
+  }, [sortedProperties]);
+
   const effectiveValues = useMemo(() => {
     // Build from PROP KEYS via the single snapshot above
     // (round-54) instead of re-reading `values` here: a null/
@@ -2406,6 +2493,14 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
     // absent entry falls through to the default substitution below.
     // `__proto__` keys land as own entries via defineProperty.
     const out: Record<string, string | number | boolean> = {};
+    // Conditions sanitize from the picker's ONE combo snapshot
+    // (round-56): the ruling values ride into every sanitize call below,
+    // so a label-throwing/function-valued option drops here exactly as
+    // the picker drops it (no per-read-varying re-read of prop.options).
+    const comboRulingFor = (p: (typeof sortedProperties)[number]): ComboOptionValuesSnapshot | undefined => {
+      const snap = comboOptionsByKey.get(p.key);
+      return snap ? (snap.isArray ? snap.options.map((o) => o.value) : null) : undefined;
+    };
     for (const buildProp of sortedProperties) {
       try {
         if (!Object.hasOwn(valuesSnapshot, buildProp.key)) continue;
@@ -2472,7 +2567,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           // invalid -> white '1 1 1', slider out-of-range -> clamped,
           // textinput scalar -> string); types sanitizeStoredValue
           // does not handle keep the raw default.
-          substitute = sanitizeStoredValue(prop, prop.value) ?? prop.value;
+          substitute = sanitizeStoredValue(prop, prop.value, comboRulingFor(prop)) ?? prop.value;
           hasSubstitute = true;
         } else if (prop.type === 'bool') {
           substitute = false;
@@ -2535,7 +2630,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
         // textinput stringified, combo/file/shortcut defaults-parity
         // — so conditions judge exactly the value on screen.
         // `undefined` means the type carries no sanitation (verbatim).
-        const sanitized = sanitizeStoredValue(prop, finalVal);
+        const sanitized = sanitizeStoredValue(prop, finalVal, comboRulingFor(prop));
         if (sanitized !== undefined) {
           Object.defineProperty(out, prop.key, {
             value: sanitized, enumerable: true, configurable: true, writable: true,
@@ -2544,7 +2639,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
       }
     }
     return out;
-  }, [sortedProperties, valuesSnapshot]);
+  }, [sortedProperties, valuesSnapshot, comboOptionsByKey]);
 
   const onWriteErrorRef = useRef(onWriteError);
   onWriteErrorRef.current = onWriteError;
@@ -3067,68 +3162,17 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           }
 
           if (prop.type === 'combo') {
-            // Malformed project.json can put anything in `options`: a
-            // non-array degrades to no options instead of throwing on .filter.
-            // Per-option guarded snapshot (round-51): value AND label are
-            // each read ONCE into a plain copy — a throwing getter drops
-            // only that option, and a per-read-varying getter can no longer
-            // pair one read's value (filter/key) with another read's label
-            // or onChange value.
-            const rawComboOptions: unknown = ((): unknown => {
-              try { return prop.options; } catch { return undefined; }
-            })();
-            const comboOptions: Array<{ value: string | number | boolean; label: unknown }> = [];
-            // Index-loop over a snapshot (round-52): a revoked-proxy
-            // options array throws on Array.isArray/length/iteration —
-            // for-of would escape the per-option try and take the
-            // render down. Snapshot the array + length in guarded legs
-            // (unreadable → no options), then read each index in its
-            // own guarded leg below.
-            let comboOptionsIsArray = false;
-            const comboSnapshot: unknown[] = ((): unknown[] => {
-              try {
-                comboOptionsIsArray = Array.isArray(rawComboOptions);
-                return comboOptionsIsArray ? rawComboOptions as unknown[] : [];
-              } catch { comboOptionsIsArray = false; return []; }
-            })();
-            // Clamped finite cap (round-53): a hostile length getter
-            // (huge / non-finite / negative / fractional) must not spin
-            // the index loop unbounded — at most the first 10000
-            // options are read; a non-number/NaN length reads as none.
-            let comboLength = 0;
-            try {
-              const rawComboLength: unknown = comboSnapshot.length;
-              comboLength = typeof rawComboLength === 'number' && !Number.isNaN(rawComboLength)
-                ? Math.min(10000, Math.max(0, Math.floor(rawComboLength)))
-                : 0;
-            } catch { comboLength = 0; }
-            for (let comboIndex = 0; comboIndex < comboLength; comboIndex += 1) {
-              try {
-                const option: unknown = comboSnapshot[comboIndex];
-                if (!option || typeof option !== 'object') continue;
-                const value: unknown = (option as { value?: unknown }).value;
-                // Only backend-legal scalar property values may reach the
-                // picker/backend write: object/array (and function/symbol/
-                // bigint) values, strings past the 4096-char backend cap, and
-                // numbers outside finite f32 range are dropped instead of
-                // being String()-ified into an option that can never save.
-                let valueOk = false;
-                if (typeof value === 'string') {
-                  let chars = 0;
-                  valueOk = true;
-                  for (let i = 0; i < value.length;) {
-                    i += (value.codePointAt(i) ?? 0) > 0xffff ? 2 : 1;
-                    chars += 1;
-                    if (chars > 4096) { valueOk = false; break; }
-                  }
-                } else if (typeof value === 'boolean') valueOk = true;
-                else if (typeof value === 'number') valueOk = Number.isFinite(value) && Math.abs(value) <= 3.4028234663852886e38;
-                if (!valueOk) continue;
-                let label: unknown;
-                try { label = (option as { label?: unknown }).label; } catch { continue; }
-                comboOptions.push({ value: value as string | number | boolean, label });
-              } catch { /* drop only this option */ }
-            }
+            // Shared single-read snapshot (round-56): the SAME memo the
+            // conditions sanitize judged — value+label read once per
+            // generation into plain copies, backend-legal scalars only,
+            // label-throwing/function-valued options dropped (see
+            // snapshotComboOptions). A non-array read keeps the no-ruling
+            // semantics below. (History: rounds 51-53 per-option guarded
+            // snapshot lived inline here; round-56 hoisted it so the
+            // picker and conditions share one read.)
+            const comboSnap = comboOptionsByKey.get(prop.key);
+            const comboOptions: Array<{ value: string | number | boolean; label: unknown }> = comboSnap?.options ?? [];
+            const comboOptionsIsArray = comboSnap?.isArray ?? false;
             // Typed identity for combo values: `1` and `'1'` stringify
             // identically, so keying the Dropdown by String(value)
             // collapsed them (duplicate keys, the later one unreachable,

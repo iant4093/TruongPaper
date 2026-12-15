@@ -479,6 +479,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // named effect-FBO format (`ensure_composite_pipeline`
             // per plan FBO at load): validate those format pairings
             // too, not only the HDR one.
+            // Format-name mapping asserts (the plan-side strings the
+            // FBO formats above are keyed by): canonical names, the
+            // half-float spellings, case/whitespace tolerance, and
+            // the unknown/empty fallbacks to Rgba8Unorm.
+            for (name, expected) in [
+                ("rgba8888", wgpu::TextureFormat::Rgba8Unorm),
+                ("rgba_backbuffer", wgpu::TextureFormat::Rgba8Unorm),
+                ("", wgpu::TextureFormat::Rgba8Unorm),
+                ("r8", wgpu::TextureFormat::R8Unorm),
+                ("rg88", wgpu::TextureFormat::Rg8Unorm),
+                ("r16f", wgpu::TextureFormat::R16Float),
+                ("rg1616f", wgpu::TextureFormat::Rg16Float),
+                ("rgba16161616f", wgpu::TextureFormat::Rgba16Float),
+                (" R16F ", wgpu::TextureFormat::R16Float),
+                ("RGBA16161616F", wgpu::TextureFormat::Rgba16Float),
+                ("no_such_format", wgpu::TextureFormat::Rgba8Unorm),
+            ] {
+                assert_eq!(
+                    truongpaper_renderer::effect_chain::fbo_texture_format(name),
+                    expected,
+                    "fbo_texture_format({name:?})"
+                );
+            }
+            assert_eq!(
+                truongpaper_renderer::scene_renderer::HDR_FORMAT,
+                wgpu::TextureFormat::Rgba16Float
+            );
+            assert_eq!(
+                truongpaper_renderer::scene_renderer::FBO_FORMAT,
+                wgpu::TextureFormat::Rgba8Unorm
+            );
             if matches!(blend, truongpaper_renderer::BlendMode::Normal) {
                 for (tag, format) in [
                     ("FBO", truongpaper_renderer::scene_renderer::FBO_FORMAT),
@@ -942,6 +973,282 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
+            // Fit modes at NONZERO aspect mismatch (monitor 2.0 vs
+            // image 1.0, ratio 2 pillarbox): at the all-1.0 aspects
+            // above every fit mode is identical, so FitBlur/FitBlack/
+            // Stretch shaders branches never diverged. Progress 0
+            // shows only the solid-red `from` layer: centre must be
+            // red in every mode; the left bar pixel (x=2) must be
+            // black (FitBlack), blurred red dimmed (FitBlur), or
+            // direct-mapped red (Stretch).
+            {
+                let mut draw_solids = |u: &truongpaper_renderer::CompositorUniforms| -> Vec<u8> {
+                    let mut enc = device.create_command_encoder(&Default::default());
+                    pipeline.precompute_kawase_blur(&device, &mut enc, &from_view, false);
+                    pipeline.precompute_kawase_blur(&device, &mut enc, &to_view, true);
+                    pipeline.render_frame(
+                        &device, &queue, &mut enc, &from_view, &to_view, &dest_view, u,
+                    );
+                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("smoke_compositor_fit_readback"),
+                        size: (64 * 4 * 64) as u64,
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    enc.copy_texture_to_buffer(
+                        wgpu::ImageCopyTexture {
+                            texture: &dest,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::ImageCopyBuffer {
+                            buffer: &buffer,
+                            layout: wgpu::ImageDataLayout {
+                                offset: 0,
+                                bytes_per_row: Some(64 * 4),
+                                rows_per_image: Some(64),
+                            },
+                        },
+                        wgpu::Extent3d {
+                            width: 64,
+                            height: 64,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    queue.submit(Some(enc.finish()));
+                    let slice = buffer.slice(..);
+                    slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
+                    device.poll(wgpu::Maintain::Wait);
+                    let data = slice.get_mapped_range().to_vec();
+                    drop(slice);
+                    data
+                };
+                let px = |data: &[u8], x: usize, y: usize| -> [u8; 4] {
+                    let i = (y * 64 + x) * 4;
+                    [data[i], data[i + 1], data[i + 2], data[i + 3]]
+                };
+                let fit_base = |mode: truongpaper_renderer::FitMode| {
+                    let mut u = uniforms;
+                    u.progress = 0.0;
+                    u.transition_mode = 0;
+                    u.from_fit_mode = mode as u32;
+                    u.to_fit_mode = mode as u32;
+                    u.monitor_aspect = 2.0;
+                    u.from_image_aspect = 1.0;
+                    u.to_image_aspect = 1.0;
+                    u
+                };
+                // FitBlack: black pillarbox bars, red centre.
+                let data = draw_solids(&fit_base(truongpaper_renderer::FitMode::FitBlack));
+                let (centre, bar) = (px(&data, 32, 32), px(&data, 2, 32));
+                if !(centre[0] > 200 && centre[1] < 64 && centre[2] < 64) {
+                    return Err(format!(
+                        "FitBlack centre must land the red from-image, got {centre:?}"
+                    )
+                    .into());
+                }
+                if !(bar[0] < 32 && bar[1] < 32 && bar[2] < 32) {
+                    return Err(format!(
+                        "FitBlack bar must be black at a nonzero aspect mismatch, got {bar:?}"
+                    )
+                    .into());
+                }
+                // FitBlur: dimmed blurred-red bars (not black, not
+                // the sharp red), red centre.
+                let data = draw_solids(&fit_base(truongpaper_renderer::FitMode::FitBlur));
+                let (centre, bar) = (px(&data, 32, 32), px(&data, 2, 32));
+                if !(centre[0] > 200 && centre[1] < 64 && centre[2] < 64) {
+                    return Err(format!(
+                        "FitBlur centre must land the red from-image, got {centre:?}"
+                    )
+                    .into());
+                }
+                if !(bar[0] > 120 && bar[1] < 80 && bar[2] < 80) {
+                    return Err(format!(
+                        "FitBlur bar must be the dimmed blurred backdrop (red-dominant, not black), got {bar:?}"
+                    )
+                    .into());
+                }
+                // Stretch: the bar pixel is direct-mapped red (no
+                // pillarbox), same as the centre.
+                let data = draw_solids(&fit_base(truongpaper_renderer::FitMode::Stretch));
+                let (centre, bar) = (px(&data, 32, 32), px(&data, 2, 32));
+                if !(centre[0] > 200 && bar[0] > 200 && bar[1] < 64 && bar[2] < 64) {
+                    return Err(format!(
+                        "Stretch must map the full frame (red bar pixel), got centre {centre:?} bar {bar:?}"
+                    )
+                    .into());
+                }
+                // LiquidGlass (mode 2) at progress 0.5 over the
+                // solids: the refractive mix is half red/half blue
+                // and the diagonal sweep adds a specular lift to
+                // every channel at the centre — a crossfade would
+                // leave green at ~0 there.
+                let mut glass = uniforms;
+                glass.transition_mode = truongpaper_renderer::TransitionMode::LiquidGlass as u32;
+                glass.progress = 0.5;
+                let data = draw_solids(&glass);
+                let centre = px(&data, 32, 32);
+                if !(centre[0] > 170
+                    && centre[2] > 170
+                    && centre[1] > 40
+                    && centre[1] < 190
+                    && centre[0] > centre[1] + 30
+                    && centre[2] > centre[1] + 30)
+                {
+                    return Err(format!(
+                        "LiquidGlass mode 2 at progress 0.5 must mix red/blue with a specular lift at the centre, got {centre:?}"
+                    )
+                    .into());
+                }
+            }
+            // Keyed variants: keyed blur runs once per content key,
+            // keyed render reuses the bind group per view-id pair,
+            // and release/invalidate force both to rebuild — every
+            // step pixel-checked against the unkeyed results above.
+            {
+                let pat_id = truongpaper_renderer::next_view_id();
+                let to_pat_id = truongpaper_renderer::next_view_id();
+                let mut ku = uniforms;
+                ku.progress = 0.5;
+                ku.transition_mode = 1;
+                let mut kenc = device.create_command_encoder(&Default::default());
+                if !pipeline
+                    .precompute_kawase_blur_keyed(&device, &mut kenc, &pat_view, false, 1001)
+                {
+                    return Err("keyed blur first call for a key must run".into());
+                }
+                if pipeline.precompute_kawase_blur_keyed(&device, &mut kenc, &pat_view, false, 1001)
+                {
+                    return Err("keyed blur same-key call must be skipped".into());
+                }
+                pipeline.render_frame_keyed(
+                    &device,
+                    &queue,
+                    &mut kenc,
+                    (&pat_view, pat_id),
+                    (&to_pat_view, to_pat_id),
+                    false,
+                    &dest_view,
+                    &ku,
+                );
+                let keyed_centre = read_centre_right(kenc);
+                if !(0..3).all(|c| keyed_centre[c].abs_diff(blur_centre[c]) <= 48) {
+                    return Err(format!(
+                        "keyed blur-dissolve must match the unkeyed draw {blur_centre:?}, got {keyed_centre:?}"
+                    )
+                    .into());
+                }
+                // Cache-hit redraw at progress 0 lands the sharp from.
+                ku.progress = 0.0;
+                ku.transition_mode = 0;
+                let mut kenc = device.create_command_encoder(&Default::default());
+                pipeline.render_frame_keyed(
+                    &device,
+                    &queue,
+                    &mut kenc,
+                    (&pat_view, pat_id),
+                    (&to_pat_view, to_pat_id),
+                    false,
+                    &dest_view,
+                    &ku,
+                );
+                let hit_centre = read_centre_right(kenc);
+                if !(hit_centre[0] > 240 && hit_centre[1] > 240 && hit_centre[2] > 240) {
+                    return Err(format!(
+                        "keyed cache-hit crossfade at progress 0 must land the sharp pattern, got {hit_centre:?}"
+                    )
+                    .into());
+                }
+                // release_bind_group forces a bind-group rebuild.
+                pipeline.release_bind_group();
+                ku.progress = 1.0;
+                ku.transition_mode = 1;
+                let mut kenc = device.create_command_encoder(&Default::default());
+                pipeline.render_frame_keyed(
+                    &device,
+                    &queue,
+                    &mut kenc,
+                    (&pat_view, pat_id),
+                    (&to_pat_view, to_pat_id),
+                    false,
+                    &dest_view,
+                    &ku,
+                );
+                let released_centre = read_centre_right(kenc);
+                if !(released_centre[0] < 100
+                    && released_centre[1] < 100
+                    && released_centre[2] < 100)
+                {
+                    return Err(format!(
+                        "keyed draw after release_bind_group at progress 1 must land the inverted to-pattern, got {released_centre:?}"
+                    )
+                    .into());
+                }
+                // invalidate_caches forgets blur keys + bind group:
+                // the same content key must run its blur again.
+                pipeline.invalidate_caches();
+                ku.progress = 0.5;
+                let mut kenc = device.create_command_encoder(&Default::default());
+                if !pipeline
+                    .precompute_kawase_blur_keyed(&device, &mut kenc, &pat_view, false, 1001)
+                {
+                    return Err("keyed blur after invalidate_caches must run again".into());
+                }
+                pipeline.render_frame_keyed(
+                    &device,
+                    &queue,
+                    &mut kenc,
+                    (&pat_view, pat_id),
+                    (&to_pat_view, to_pat_id),
+                    false,
+                    &dest_view,
+                    &ku,
+                );
+                let invalidated_centre = read_centre_right(kenc);
+                if !(0..3).all(|c| invalidated_centre[c].abs_diff(blur_centre[c]) <= 48) {
+                    return Err(format!(
+                        "keyed draw after invalidate_caches must match the unkeyed draw {blur_centre:?}, got {invalidated_centre:?}"
+                    )
+                    .into());
+                }
+                // Shared-blur keyed draw: the from-blur slot reads
+                // the TO blur. Blurring solid red (from) and solid
+                // blue (to) then dissolving at 0.5 must land blue at
+                // the centre (the from side itself mixes toward the
+                // blue shared blur); a non-shared from-blur would
+                // keep the centre red.
+                let from_id = truongpaper_renderer::next_view_id();
+                let to_id = truongpaper_renderer::next_view_id();
+                let mut kenc = device.create_command_encoder(&Default::default());
+                if !pipeline
+                    .precompute_kawase_blur_keyed(&device, &mut kenc, &from_view, false, 2001)
+                {
+                    return Err("shared-blur setup: from keyed blur must run".into());
+                }
+                if !pipeline.precompute_kawase_blur_keyed(&device, &mut kenc, &to_view, true, 2002)
+                {
+                    return Err("shared-blur setup: to keyed blur must run".into());
+                }
+                pipeline.render_frame_keyed(
+                    &device,
+                    &queue,
+                    &mut kenc,
+                    (&from_view, from_id),
+                    (&to_view, to_id),
+                    true,
+                    &dest_view,
+                    &ku,
+                );
+                let shared_centre = read_centre_right(kenc);
+                if !(shared_centre[2] > 180 && shared_centre[0] < 90 && shared_centre[1] < 90) {
+                    return Err(format!(
+                        "shared-blur keyed draw must mix toward the shared blue blur at the centre, got {shared_centre:?}"
+                    )
+                    .into());
+                }
+            }
         }
         // Model3d (production `ensure_pipeline`: bounded variant
         // module, explicit BGL, additive OVER blend — colour
@@ -1330,6 +1637,139 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .into());
                 }
             }
+            // `begin_frame` two-frame depth test on ONE colour
+            // identity: frame 1 draws the triangle near (z=0.1) and
+            // writes depth; a second draw in the SAME frame at
+            // z=0.9 must be depth-culled against it (the backdrop
+            // stays); after `begin_frame()` the far draw must clear
+            // depth on its first draw and land lit. The single-draw
+            // cases above never distinguish a missing/extra depth
+            // clear — both failure directions hide there.
+            {
+                let depth_material = truongpaper_renderer::model3d::ModelMaterial {
+                    lit: false,
+                    color: Vec3::ONE,
+                    brightness: 1.0,
+                    alpha: 1.0,
+                    emissive: Vec3::ZERO,
+                    blend: truongpaper_renderer::model3d::ModelBlend::Alpha,
+                    cull: truongpaper_renderer::model3d::ModelCull::Back,
+                    depth_test: true,
+                    depth_write: true,
+                };
+                let depth_model =
+                    res.create_model(&device, &mesh, depth_material, &white_view, &black_view);
+                let depth_target = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("smoke_model_depth_target"),
+                    size: wgpu::Extent3d {
+                        width: 64,
+                        height: 64,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: fmt,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let depth_view = depth_target.create_view(&Default::default());
+                let mut draw_at_z = |begin: bool, z: f32| -> [u8; 4] {
+                    if begin {
+                        res.begin_frame();
+                    }
+                    let mut depth_frame = frame;
+                    depth_frame.mvp = Mat4::from_translation(Vec3::new(0.0, 0.0, z));
+                    let mut enc = device.create_command_encoder(&Default::default());
+                    {
+                        let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: None,
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &depth_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                                        r: 1.0,
+                                        g: 0.0,
+                                        b: 0.0,
+                                        a: 1.0,
+                                    }),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                    }
+                    res.draw_sized_with_color_identity(
+                        &device,
+                        &queue,
+                        &mut enc,
+                        &depth_view,
+                        (64, 64),
+                        9001,
+                        &depth_model,
+                        &depth_frame,
+                    );
+                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("smoke_model_depth_readback"),
+                        size: (64 * 4 * 64) as u64,
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    enc.copy_texture_to_buffer(
+                        depth_target.as_image_copy(),
+                        wgpu::ImageCopyBuffer {
+                            buffer: &buffer,
+                            layout: wgpu::ImageDataLayout {
+                                offset: 0,
+                                bytes_per_row: Some(64 * 4),
+                                rows_per_image: Some(64),
+                            },
+                        },
+                        wgpu::Extent3d {
+                            width: 64,
+                            height: 64,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    queue.submit(Some(enc.finish()));
+                    let slice = buffer.slice(..);
+                    slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
+                    device.poll(wgpu::Maintain::Wait);
+                    let centre = {
+                        let data = slice.get_mapped_range();
+                        let i = (32 * 64 + 32) * 4;
+                        [data[i], data[i + 1], data[i + 2], data[i + 3]]
+                    };
+                    drop(slice);
+                    centre
+                };
+                let is_lit = |c: [u8; 4]| c[0] > 200 && c[1] > 200 && c[2] > 200;
+                let is_backdrop = |c: [u8; 4]| c[0] > 200 && c[1] < 100 && c[2] < 100;
+                let near_centre = draw_at_z(true, 0.1);
+                if !is_lit(near_centre) {
+                    return Err(format!(
+                        "depth frame 1 near draw must land lit, got {near_centre:?}"
+                    )
+                    .into());
+                }
+                let far_same_frame = draw_at_z(false, 0.9);
+                if !is_backdrop(far_same_frame) {
+                    return Err(format!(
+                        "far draw in the same frame must be depth-culled by the near draw (backdrop), got {far_same_frame:?}"
+                    )
+                    .into());
+                }
+                let far_new_frame = draw_at_z(true, 0.9);
+                if !is_lit(far_new_frame) {
+                    return Err(format!(
+                        "far draw after begin_frame must clear depth and land lit, got {far_new_frame:?}"
+                    )
+                    .into());
+                }
+            }
         }
 
         // Production WE-pass pipeline through the real load path: a
@@ -1580,9 +2020,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
                 }
             };
-            let (tinted_red, bloom_halo, max_red, halo_max, pic_first_dist) = {
+            let (tinted_red, far_tint_red, bloom_halo, max_red, halo_max, pic_first_dist) = {
                 let data = slice.get_mapped_range();
                 let mut tinted_red = false;
+                let mut far_tint_red = false;
                 let mut bloom_halo = false;
                 let mut max_red = 0.0f32;
                 let mut halo_max = 0.0f32;
@@ -1618,10 +2059,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if r.is_finite() && r > max_red {
                         max_red = r;
                     }
+                    let (x, y) = ((idx % 64) as i32, (idx / 64) as i32);
                     // Finite-positive only: a +Inf red channel passed
                     // the bare `>` comparisons and faked a tint hit.
-                    if r.is_finite() && r > 0.5 && g < 0.25 && b < 0.25 {
+                    // Bounded to the tinted child's rect (cols
+                    // 44..=51, rows 28..=35): the Pic layer's flat
+                    // orange fill (200, 100, 50) satisfies this same
+                    // tint signature in linear space (r~0.58), so an
+                    // unbounded whole-frame scan passed vacuously on
+                    // the Pic pixels even if the tint effect never
+                    // drew. Negative space (the four 4x4 corners,
+                    // clear colour only) must carry no tint signature
+                    // at all — bleed there means the tint pass leaked
+                    // outside its layer.
+                    let tint_signature = r.is_finite() && r > 0.5 && g < 0.25 && b < 0.25;
+                    let in_child = (44..52).contains(&x) && (28..36).contains(&y);
+                    if tint_signature && in_child {
                         tinted_red = true;
+                    }
+                    let in_corner_negative_space = (x < 4 || x >= 60) && (y < 4 || y >= 60);
+                    if tint_signature && in_corner_negative_space {
+                        far_tint_red = true;
                     }
                     // Bloom halo: red bleed OUTSIDE the child's rect
                     // (child is 8x8 centred near (48, 32): cols
@@ -1632,7 +2090,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // band) cannot fake a halo. A red-dominant pixel
                     // in the band can only come from the bloom
                     // blur/combine, not the tint pass itself.
-                    let (x, y) = ((idx % 64) as i32, (idx / 64) as i32);
                     let dx = if x < 44 {
                         44 - x
                     } else if x > 51 {
@@ -1675,13 +2132,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                (tinted_red, bloom_halo, max_red, halo_max, pic_first_dist)
+                (
+                    tinted_red,
+                    far_tint_red,
+                    bloom_halo,
+                    max_red,
+                    halo_max,
+                    pic_first_dist,
+                )
             };
             if !tinted_red {
                 return Err(format!(
-                    "production WE tint pixel not found in readback (max_red={max_red})"
+                    "production WE tint pixel not found in the child rect readback (max_red={max_red})"
                 )
                 .into());
+            }
+            if far_tint_red {
+                return Err(
+                    "production WE tint signature leaked into corner negative space".into(),
+                );
             }
             if !bloom_halo {
                 return Err(format!(
@@ -2473,7 +2942,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into());
             }
         }
-        // R8/RG88 effect-FBO formats through a passthrough effect:
+        // R8/RG88 and half-float (R16F/RG1616F/RGBA16161616F)
+        // effect-FBO formats through a passthrough effect:
         // a genericimage pass copies `previous` into a 1-channel /
         // 2-channel `_rt_` FBO, a second genericimage pass samples
         // that FBO back to the layer output. The pipeline-build loop
@@ -2481,8 +2951,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // formats (lazy — no draw ever validated the pairing); here
         // the production scene path draws through them and the full
         // centre tuple must show exactly the channels the FBO format
-        // carries: R8 keeps R only (G/B zero), RG88 keeps R+G (B zero).
-        for (fmt_tag, expect_g) in [("r8", false), ("rg88", true)] {
+        // carries: R8 keeps R only (G/B zero), RG88 keeps R+G (B zero),
+        // and likewise for the half-float spellings.
+        // Tuple: (format tag, G carries the source 100, B carries
+        // the source 50). Covers the 8-bit formats AND the
+        // half-float FBO formats whose pipelines were only CREATED
+        // above — the r16f/rg1616f/rgba16161616f draws must land the
+        // same channels through the production scene path.
+        for (fmt_tag, expect_g, expect_b) in [
+            ("r8", false, false),
+            ("rg88", true, false),
+            ("r16f", false, false),
+            ("rg1616f", true, false),
+            ("rgba16161616f", true, true),
+        ] {
             let smoke_dir = std::env::temp_dir().join(format!(
                 "truongpaper-smoke-fbo-{fmt_tag}-{}",
                 std::process::id()
@@ -2657,24 +3139,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 f16_to_f32(u16::from_le_bytes([data[i + 6], data[i + 7]])),
             ];
             // Full tuple: R carries the source 200 (200/255 raw on
-            // this path), G carries 100 (100/255) only for rg88, B is
-            // dropped by both formats, alpha stays opaque. All finite.
+            // this path), G carries 100 (100/255) only where the FBO
+            // format has a G channel, B carries 50 (50/255) only for
+            // rgba16161616f, alpha stays opaque. All finite.
             let g_ok = if expect_g {
                 center[1].is_finite() && (0.35..=0.44).contains(&center[1])
             } else {
                 center[1].is_finite() && center[1].abs() < 0.02
             };
+            let b_ok = if expect_b {
+                center[2].is_finite() && (0.16..=0.23).contains(&center[2])
+            } else {
+                center[2].is_finite() && center[2].abs() < 0.02
+            };
             if !center[0].is_finite()
                 || !(0.75..=0.82).contains(&center[0])
                 || !g_ok
-                || !center[2].is_finite()
-                || center[2].abs() >= 0.02
+                || !b_ok
                 || !center[3].is_finite()
                 || center[3] < 0.9
             {
                 return Err(format!(
-                    "{fmt_tag} passthrough centre tuple must be R~0.784 G{} B~0 A~1 finite, got {center:?}",
+                    "{fmt_tag} passthrough centre tuple must be R~0.784 G{} B{} A~1 finite, got {center:?}",
                     if expect_g { "~0.392" } else { "~0" },
+                    if expect_b { "~0.196" } else { "~0" },
                 )
                 .into());
             }

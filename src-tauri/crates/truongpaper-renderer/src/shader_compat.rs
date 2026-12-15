@@ -2010,11 +2010,34 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 Some(conv) => matches!(*conv, "bvec2" | "bvec3" | "bvec4"),
             }
         });
-        for c in re!(r"\bmat[234]\s+(\w+)").captures_iter(&comment_stripped_body) {
-            if c.get(1)
-                .is_some_and(|m| !in_struct_body(m.start(), &struct_body_ranges))
-            {
-                bools.remove(&c[1]);
+        // Matrix declarations cancel in every spelling: square and
+        // non-square `matCxR`, the `imat`/`umat`/`bmat` families,
+        // HLSL `floatCxR`/`intCxR`/`uintCxR`/`boolCxR`, and typedef
+        // aliases resolving to any of those — the old square-`matN`
+        // -only pattern left `mat2x3`/`bool2x3`/alias-typed matrix
+        // shadows bool-typed.
+        let matrix_alias_alt = alias_alt_suffix(&early_aliases, |r| {
+            crate::shader_preprocessor::parse_matrix_dims(r).is_some()
+        });
+        let mut matrix_pats: Vec<Regex> = vec![
+            re!(r"\b(?:mat|imat|umat|bmat)[234](?:x[234])?\s+(\w+)").clone(),
+            re!(r"\b(?:float|int|uint|bool)[234]x[234]\s+(\w+)").clone(),
+        ];
+        if !matrix_alias_alt.is_empty() {
+            if let Ok(re) = Regex::new(&format!(
+                r"\b(?:{})\s+(\w+)",
+                matrix_alias_alt.trim_start_matches('|')
+            )) {
+                matrix_pats.push(re);
+            }
+        }
+        for pat in &matrix_pats {
+            for c in pat.captures_iter(&comment_stripped_body) {
+                if c.get(1)
+                    .is_some_and(|m| !in_struct_body(m.start(), &struct_body_ranges))
+                {
+                    bools.remove(&c[1]);
+                }
             }
         }
     }
@@ -3282,6 +3305,97 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         }
         cur
     };
+    // Alias return types for the preamble-`#undef` scan below
+    // (`typedef float myf; myf log10(…)` defines a preamble name
+    // through its alias spelling just like `float log10(…)`).
+    let preamble_alias_alt = alias_alt_suffix(&type_aliases, |r| {
+        matches!(
+            r,
+            "float"
+                | "int"
+                | "uint"
+                | "bool"
+                | "void"
+                | "vec2"
+                | "vec3"
+                | "vec4"
+                | "ivec2"
+                | "ivec3"
+                | "ivec4"
+                | "uvec2"
+                | "uvec3"
+                | "uvec4"
+                | "bvec2"
+                | "bvec3"
+                | "bvec4"
+                | "float2"
+                | "float3"
+                | "float4"
+                | "int2"
+                | "int3"
+                | "int4"
+                | "uint2"
+                | "uint3"
+                | "uint4"
+                | "bool2"
+                | "bool3"
+                | "bool4"
+                | "mat2"
+                | "mat3"
+                | "mat4"
+        )
+    });
+    // Unsized-array alias pattern (built once): alias-typed
+    // declarators (`typedef float myf; myf w[] = u_arr;`) convert
+    // like their canonical spellings.
+    let unsized_alias_re = {
+        let alt = alias_alt_suffix(&type_aliases, |r| {
+            matches!(
+                r,
+                "float"
+                    | "float2"
+                    | "float3"
+                    | "float4"
+                    | "vec2"
+                    | "vec3"
+                    | "vec4"
+                    | "ivec2"
+                    | "ivec3"
+                    | "ivec4"
+                    | "uvec2"
+                    | "uvec3"
+                    | "uvec4"
+                    | "bvec2"
+                    | "bvec3"
+                    | "bvec4"
+                    | "int"
+                    | "int2"
+                    | "int3"
+                    | "int4"
+                    | "uint"
+                    | "uint2"
+                    | "uint3"
+                    | "uint4"
+                    | "bool"
+                    | "bool2"
+                    | "bool3"
+                    | "bool4"
+                    | "mat2"
+                    | "mat3"
+                    | "mat4"
+            )
+        });
+        if alt.is_empty() {
+            re!(r"^((?:.*?[;{})]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)??\s*)(float[234]?|vec[234]|ivec[234]|uvec[234]|bvec[234]|int[234]?|uint[234]?|bool[234]?|mat[234])\s+([^;]+);(.*)$").clone()
+        } else {
+            Regex::new(&format!(
+                r"^((?:.*?[;{{}})]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{{}}]*?:|\s*default\s*:)??\s*)(float[234]?|vec[234]|ivec[234]|uvec[234]|bvec[234]|int[234]?|uint[234]?|bool[234]?|mat[234]{alt})\s+([^;]+);(.*)$"
+            ))
+            .unwrap_or_else(|_| {
+                re!(r"^((?:.*?[;{})]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)??\s*)(float[234]?|vec[234]|ivec[234]|uvec[234]|bvec[234]|int[234]?|uint[234]?|bool[234]?|mat[234])\s+([^;]+);(.*)$").clone()
+            })
+        }
+    };
 
     let mut out_lines: Vec<String> = Vec::new();
     for name in PREAMBLE_NAMES {
@@ -3290,7 +3404,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         // the return type, `uint`-family return types, and definitions
         // not at line start (mid-line after a `;`/`{`/`}`) all count.
         let defines_function = Regex::new(&format!(
-            r"(?m)(?:^|[;{{}}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(?:float|int|uint|bool|void|vec[234]|ivec[234]|uvec[234]|bvec[234]|float[234]|int[234]|uint[234]|bool[234]|mat[234])\s+{name}\s*\("
+            r"(?m)(?:^|[;{{}}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(?:float|int|uint|bool|void|vec[234]|ivec[234]|uvec[234]|bvec[234]|float[234]|int[234]|uint[234]|bool[234]|mat[234]{preamble_alias_alt})\s+{name}\s*\("
         ))
         .map(|r| r.is_match(&comment_stripped_body))
         .unwrap_or(false);
@@ -3678,9 +3792,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 // when a single declarator stood alone — the old
                 // pattern demanded `;` right after the first RHS
                 // identifier and left grouped aliases unconverted.
-                let Some(c) = re!(r"^((?:.*?[;{})]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)??\s*)(float[234]?|vec[234]|ivec[234]|uvec[234]|bvec[234]|int[234]?|uint[234]?|bool[234]?|mat[234])\s+([^;]+);(.*)$")
-                    .captures(&rest)
-                else {
+                let Some(c) = unsized_alias_re.captures(&rest) else {
                     pieces.push(rest);
                     break;
                 };
@@ -4338,7 +4450,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 &struct_var_types,
                 &type_aliases);
             l = ternary_condition_bool(&l, &bools);
-            l = for_loop_int_bounds_typed(&l, &decl_types);
+            l = for_loop_int_bounds_typed(&l, &decl_types, &type_aliases);
             l = convert_vector_statement_typed(
                 &l,
                 &widths,
@@ -4348,6 +4460,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 &decl_types,
                 &struct_fields,
                 &struct_var_types,
+                &type_aliases,
             );
         }
                 l
@@ -9277,7 +9390,11 @@ fn ternary_condition_bool(line: &str, bools: &HashSet<String>) -> String {
 /// implicitly, GLSL does not, so the initialiser and the compared bound get an `int(...)`.
 #[allow(dead_code)]
 fn for_loop_int_bounds(line: &str) -> String {
-    for_loop_int_bounds_typed(line, &std::collections::HashMap::new())
+    for_loop_int_bounds_typed(
+        line,
+        &std::collections::HashMap::new(),
+        &std::collections::HashMap::new(),
+    )
 }
 
 /// Typed variant: `decl_types` (name -> conversion family) resolves
@@ -9287,14 +9404,16 @@ fn for_loop_int_bounds(line: &str) -> String {
 fn for_loop_int_bounds_typed(
     line: &str,
     decl_types: &std::collections::HashMap<String, &'static str>,
+    type_aliases: &HashMap<String, String>,
 ) -> String {
-    for_loop_int_bounds_typed_depth(line, decl_types, 0)
+    for_loop_int_bounds_typed_depth(line, decl_types, type_aliases, 0)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn for_loop_int_bounds_typed_depth(
     line: &str,
     decl_types: &std::collections::HashMap<String, &'static str>,
+    type_aliases: &HashMap<String, String>,
     depth: usize,
 ) -> String {
     // Fail-soft per-segment recursion cap (64): the per-`for` recursion
@@ -9323,7 +9442,7 @@ fn for_loop_int_bounds_typed_depth(
         return format!(
             "{}{}",
             &line[..fm.end()],
-            for_loop_int_bounds_typed_depth(&line[fm.end()..], decl_types, depth + 1)
+            for_loop_int_bounds_typed_depth(&line[fm.end()..], decl_types, type_aliases, depth + 1)
         );
     };
     let header = &line[open + 1..close];
@@ -9353,7 +9472,12 @@ fn for_loop_int_bounds_typed_depth(
         return format!(
             "{}{}",
             &line[..close + 1],
-            for_loop_int_bounds_typed_depth(&line[close + 1..], decl_types, depth + 1)
+            for_loop_int_bounds_typed_depth(
+                &line[close + 1..],
+                decl_types,
+                type_aliases,
+                depth + 1
+            )
         );
     }
     let (init_clause, condition_clause, incr_clause) = (clauses[0], clauses[1], clauses[2]);
@@ -9378,10 +9502,16 @@ fn for_loop_int_bounds_typed_depth(
                 return Some(conv);
             }
         }
-        // Same-line predeclaration (`int i; for (i = lo; …)`).
-        let pat = Regex::new(&format!(r"\b(int|uint)\s+{}\b", regex::escape(var))).ok()?;
+        // Same-line predeclaration (`int i; for (i = lo; …)`); an
+        // alias spelling (`myint i; …`) counts by its canonical type.
+        let alias_alt = alias_alt_suffix(type_aliases, |r| matches!(r, "int" | "uint"));
+        let pat = Regex::new(&format!(
+            r"\b(int|uint{alias_alt})\s+{}\b",
+            regex::escape(var)
+        ))
+        .ok()?;
         pat.captures_iter(&line[..fm.start()]).last().map(|c| {
-            if &c[1] == "uint" {
+            if resolve_typedef_alias(&c[1], type_aliases) == "uint" {
                 "uint"
             } else {
                 "int"
@@ -9412,19 +9542,34 @@ fn for_loop_int_bounds_typed_depth(
             }
         }
     };
-    if let Some(ty) = ["int", "uint"].into_iter().find(|ty| {
-        init_head
-            .strip_prefix(ty)
-            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-    }) {
+    // Initiating type token: canonical `int`/`uint`, or a typedef
+    // alias resolving to one (`for (myint i = lo; …)`); the authored
+    // token is kept in the rebuilt init, bounds convert through the
+    // canonical family.
+    let init_ty: Option<(&str, &'static str)> = leading_ident(init_head).and_then(|(tok, rest)| {
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        match resolve_typedef_alias(tok, type_aliases).as_str() {
+            "int" => Some((tok, "int")),
+            "uint" => Some((tok, "uint")),
+            _ => None,
+        }
+    });
+    if let Some((ty, ty_conv)) = init_ty {
         ty_tok = Some(ty);
-        conv = if ty == "uint" { "uint" } else { "int" };
+        conv = ty_conv;
         let after_ty = init_head[ty.len()..].trim_start();
         let Some((var, rest)) = leading_ident(after_ty) else {
             return format!(
                 "{}{}",
                 &line[..close + 1],
-                for_loop_int_bounds_typed_depth(&line[close + 1..], decl_types, depth + 1)
+                for_loop_int_bounds_typed_depth(
+                    &line[close + 1..],
+                    decl_types,
+                    type_aliases,
+                    depth + 1
+                )
             );
         };
         let rest = rest.trim_start();
@@ -9444,7 +9589,12 @@ fn for_loop_int_bounds_typed_depth(
             return format!(
                 "{}{}",
                 &line[..close + 1],
-                for_loop_int_bounds_typed_depth(&line[close + 1..], decl_types, depth + 1)
+                for_loop_int_bounds_typed_depth(
+                    &line[close + 1..],
+                    decl_types,
+                    type_aliases,
+                    depth + 1
+                )
             );
         }
     } else if let Some((var, rest)) = leading_ident(init_t) {
@@ -9457,7 +9607,12 @@ fn for_loop_int_bounds_typed_depth(
             return format!(
                 "{}{}",
                 &line[..close + 1],
-                for_loop_int_bounds_typed_depth(&line[close + 1..], decl_types, depth + 1)
+                for_loop_int_bounds_typed_depth(
+                    &line[close + 1..],
+                    decl_types,
+                    type_aliases,
+                    depth + 1
+                )
             );
         };
         conv = c;
@@ -9476,14 +9631,24 @@ fn for_loop_int_bounds_typed_depth(
             return format!(
                 "{}{}",
                 &line[..close + 1],
-                for_loop_int_bounds_typed_depth(&line[close + 1..], decl_types, depth + 1)
+                for_loop_int_bounds_typed_depth(
+                    &line[close + 1..],
+                    decl_types,
+                    type_aliases,
+                    depth + 1
+                )
             );
         }
     } else {
         return format!(
             "{}{}",
             &line[..close + 1],
-            for_loop_int_bounds_typed_depth(&line[close + 1..], decl_types, depth + 1)
+            for_loop_int_bounds_typed_depth(
+                &line[close + 1..],
+                decl_types,
+                type_aliases,
+                depth + 1
+            )
         );
     }
     let conv_prefix = format!("{conv}(");
@@ -9581,7 +9746,7 @@ fn for_loop_int_bounds_typed_depth(
         init_rebuilt,
         condition,
         incr_clause,
-        for_loop_int_bounds_typed_depth(&line[close + 1..], decl_types, depth + 1)
+        for_loop_int_bounds_typed_depth(&line[close + 1..], decl_types, type_aliases, depth + 1)
     )
 }
 
@@ -11891,6 +12056,7 @@ fn convert_vector_statement(
         decl_types,
         &HashMap::new(),
         &HashMap::new(),
+        &HashMap::new(),
     )
 }
 
@@ -11908,6 +12074,7 @@ fn convert_vector_statement_typed(
     decl_types: &HashMap<String, &'static str>,
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
+    type_aliases: &HashMap<String, String>,
 ) -> String {
     convert_vector_statement_typed_depth(
         line,
@@ -11918,6 +12085,7 @@ fn convert_vector_statement_typed(
         decl_types,
         struct_fields,
         var_structs,
+        type_aliases,
         0,
     )
 }
@@ -11932,6 +12100,7 @@ fn convert_vector_statement_typed_depth(
     decl_types: &HashMap<String, &'static str>,
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
+    type_aliases: &HashMap<String, String>,
     depth: usize,
 ) -> String {
     // Fail-soft depth cap: past 64 nested statement segments on one
@@ -11939,6 +12108,50 @@ fn convert_vector_statement_typed_depth(
     if depth >= 64 {
         return line.to_string();
     }
+    // Typedef-alias spellings for the declaration patterns below
+    // (`typedef vec3 MyV; MyV c = texture(…);`): an alias whose
+    // canonical type matches a pattern's type alternation joins it,
+    // and the matched token resolves back for width purposes.
+    let sampled_alias_alt = alias_alt_suffix(type_aliases, |r| {
+        matches!(
+            r,
+            "float" | "float2" | "float3" | "float4" | "vec2" | "vec3" | "vec4"
+        )
+    });
+    let int_alias_alt = alias_alt_suffix(type_aliases, |r| matches!(r, "int" | "uint"));
+    let decl_alias_alt = alias_alt_suffix(type_aliases, |r| {
+        matches!(
+            r,
+            "vec2"
+                | "vec3"
+                | "vec4"
+                | "float"
+                | "float2"
+                | "float3"
+                | "float4"
+                | "ivec2"
+                | "ivec3"
+                | "ivec4"
+                | "uvec2"
+                | "uvec3"
+                | "uvec4"
+                | "bvec2"
+                | "bvec3"
+                | "bvec4"
+                | "int"
+                | "int2"
+                | "int3"
+                | "int4"
+                | "uint"
+                | "uint2"
+                | "uint3"
+                | "uint4"
+                | "bool"
+                | "bool2"
+                | "bool3"
+                | "bool4"
+        )
+    });
     // `float v = texSample2D(...)` keeps the first channel; `int bar = step(...)` is a float in
     // HLSL terms (it later multiplies vectors).
     // Statements may start mid-line (after a `{`, `}` or `;` boundary), not
@@ -11951,19 +12164,37 @@ fn convert_vector_statement_typed_depth(
     // at a `;`/`{`/`}` boundary): a later statement's pattern would
     // otherwise swallow an earlier convertible one into its prefix
     // verbatim (`vec2 d = v4; vec3 c = texture(…);` kept `d` wide).
-    let sampled = re!(
-        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*(?:(?:const|static|lowp|mediump|highp)\s+)*)(float[234]?|vec[234])\s+(\w+)\s*=\s*((?:texSample2D|texture|texSample2DLod|textureLod)\s*\(.*?\))\s*;(.*)$"
-    );
+    let sampled = if sampled_alias_alt.is_empty() {
+        re!(
+            r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*(?:(?:const|static|lowp|mediump|highp)\s+)*)(float[234]?|vec[234])\s+(\w+)\s*=\s*((?:texSample2D|texture|texSample2DLod|textureLod)\s*\(.*?\))\s*;(.*)$"
+        )
+        .clone()
+    } else {
+        Regex::new(&format!(
+            r"^((?:.*?[;{{}}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{{}}]*?:|\s*default\s*:)?\s*(?:(?:const|static|lowp|mediump|highp)\s+)*)(float[234]?|vec[234]{sampled_alias_alt})\s+(\w+)\s*=\s*((?:texSample2D|texture|texSample2DLod|textureLod)\s*\(.*?\))\s*;(.*)$"
+        ))
+        .unwrap_or_else(|_| {
+            re!(
+                r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*(?:(?:const|static|lowp|mediump|highp)\s+)*)(float[234]?|vec[234])\s+(\w+)\s*=\s*((?:texSample2D|texture|texSample2DLod|textureLod)\s*\(.*?\))\s*;(.*)$"
+            )
+            .clone()
+        })
+    };
     if let Some(c) = sampled.captures(line) {
         if call_spans_whole_expression(&c[4]) {
-            // Target width from the declared type: `vec3 c = texture(..)`
-            // keeps only `.xyz` of the vec4 sample (a scalar keeps `.x`).
+            // Target width from the declared type (resolved through
+            // typedef aliases): `vec3 c = texture(..)` keeps only
+            // `.xyz` of the vec4 sample (a scalar keeps `.x`).
             let ty = &c[2];
-            let width = ty
-                .chars()
-                .last()
-                .and_then(|ch| ch.to_digit(10))
-                .unwrap_or(1) as usize;
+            let resolved_ty = resolve_typedef_alias(ty, type_aliases);
+            let width = match type_width(&resolved_ty) {
+                0 => ty
+                    .chars()
+                    .last()
+                    .and_then(|ch| ch.to_digit(10))
+                    .unwrap_or(1) as usize,
+                w => w,
+            };
             let call = truncate_texture_calls(&c[4], width);
             return format!(
                 "{}{} {} = {};{}",
@@ -11976,6 +12207,7 @@ fn convert_vector_statement_typed_depth(
                     decl_types,
                     struct_fields,
                     var_structs,
+                    type_aliases,
                     depth + 1
                 ),
                 ty,
@@ -11990,6 +12222,7 @@ fn convert_vector_statement_typed_depth(
                     decl_types,
                     struct_fields,
                     var_structs,
+                    type_aliases,
                     depth + 1
                 )
             );
@@ -12034,6 +12267,7 @@ fn convert_vector_statement_typed_depth(
                         decl_types,
                         struct_fields,
                         var_structs,
+                        type_aliases,
                         depth + 1
                     ),
                     c[2].trim_end(),
@@ -12047,6 +12281,7 @@ fn convert_vector_statement_typed_depth(
                         decl_types,
                         struct_fields,
                         var_structs,
+                        type_aliases,
                         depth + 1
                     )
                 );
@@ -12060,9 +12295,22 @@ fn convert_vector_statement_typed_depth(
     // for the same reason (their HLSL result type follows the float
     // arguments WE authors pass); an all-int `clamp` keeps its value
     // through the float declaration, matching the step/mix shapes.
-    let int_float = re!(
-        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)??\s*(?:(?:const|static|lowp|mediump|highp)\s+)*)((?:int|uint))(\s+.+)$"
-    );
+    let int_float = if int_alias_alt.is_empty() {
+        re!(
+            r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)??\s*(?:(?:const|static|lowp|mediump|highp)\s+)*)((?:int|uint))(\s+.+)$"
+        )
+        .clone()
+    } else {
+        Regex::new(&format!(
+            r"^((?:.*?[;{{}}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{{}}]*?:|\s*default\s*:)??\s*(?:(?:const|static|lowp|mediump|highp)\s+)*)((?:int|uint{int_alias_alt}))(\s+.+)$"
+        ))
+        .unwrap_or_else(|_| {
+            re!(
+                r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)??\s*(?:(?:const|static|lowp|mediump|highp)\s+)*)((?:int|uint))(\s+.+)$"
+            )
+            .clone()
+        })
+    };
     if let Some(c) = int_float.captures(line) {
         // Only a declaration whose first declarator initialises from a
         // float-returning builtin converts; the type token is only
@@ -12173,6 +12421,7 @@ fn convert_vector_statement_typed_depth(
                         decl_types,
                         struct_fields,
                         var_structs,
+                        type_aliases,
                         depth + 1
                     ),
                     &line[prefix_end..=brace],
@@ -12185,6 +12434,7 @@ fn convert_vector_statement_typed_depth(
                         decl_types,
                         struct_fields,
                         var_structs,
+                        type_aliases,
                         depth + 1
                     )
                 );
@@ -12239,6 +12489,7 @@ fn convert_vector_statement_typed_depth(
                         decl_types,
                         struct_fields,
                         var_structs,
+                        type_aliases,
                         depth + 1
                     )
                 );
@@ -12263,6 +12514,7 @@ fn convert_vector_statement_typed_depth(
                         decl_types,
                         struct_fields,
                         var_structs,
+                        type_aliases,
                         depth + 1
                     )
                 ),
@@ -12280,9 +12532,22 @@ fn convert_vector_statement_typed_depth(
     // sampled patterns above: a brace-less substatement (`else vec2 a = …`,
     // `if (c) x = wideVec;`, `for (…) vec4 d = …`) must not read its header
     // as the statement start and skip the conversion.
-    let decl = re!(
-        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*)((?:(?:const|static|lowp|mediump|highp)\s+)*)(vec[234]|float[234]?|ivec[234]|uvec[234]|bvec[234]|int[234]|uint[234]|bool[234]|int|uint|bool)\s+(.+?)\s*;(.*)$"
-    );
+    let decl = if decl_alias_alt.is_empty() {
+        re!(
+            r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*)((?:(?:const|static|lowp|mediump|highp)\s+)*)(vec[234]|float[234]?|ivec[234]|uvec[234]|bvec[234]|int[234]|uint[234]|bool[234]|int|uint|bool)\s+(.+?)\s*;(.*)$"
+        )
+        .clone()
+    } else {
+        Regex::new(&format!(
+            r"^((?:.*?[;{{}}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{{}}]*?:|\s*default\s*:)?\s*)((?:(?:const|static|lowp|mediump|highp)\s+)*)(vec[234]|float[234]?|ivec[234]|uvec[234]|bvec[234]|int[234]|uint[234]|bool[234]|int|uint|bool{decl_alias_alt})\s+(.+?)\s*;(.*)$"
+        ))
+        .unwrap_or_else(|_| {
+            re!(
+                r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*)((?:(?:const|static|lowp|mediump|highp)\s+)*)(vec[234]|float[234]?|ivec[234]|uvec[234]|bvec[234]|int[234]|uint[234]|bool[234]|int|uint|bool)\s+(.+?)\s*;(.*)$"
+            )
+            .clone()
+        })
+    };
     // LHS may be bare, indexed (`arr[i] = ...`, width from the array's declaration),
     // carry a 1–4 component swizzle (`da.x = ...` truncates to a scalar), or be a
     // struct-field member target (`s.pos`, `arr[i].color`, `s.pos.xy` — width from
@@ -12311,6 +12576,7 @@ fn convert_vector_statement_typed_depth(
                     decl_types,
                     struct_fields,
                     var_structs,
+                    type_aliases,
                     depth + 1
                 ),
                 &line[prefix_end..cut],
@@ -12323,6 +12589,7 @@ fn convert_vector_statement_typed_depth(
                     decl_types,
                     struct_fields,
                     var_structs,
+                    type_aliases,
                     depth + 1
                 )
             );
@@ -12361,6 +12628,7 @@ fn convert_vector_statement_typed_depth(
                         decl_types,
                         struct_fields,
                         var_structs,
+                        type_aliases,
                         depth + 1
                     ),
                     &line[prefix_end..=brace],
@@ -12373,6 +12641,7 @@ fn convert_vector_statement_typed_depth(
                         decl_types,
                         struct_fields,
                         var_structs,
+                        type_aliases,
                         depth + 1
                     )
                 );
@@ -12388,6 +12657,7 @@ fn convert_vector_statement_typed_depth(
                     decl_types,
                     struct_fields,
                     var_structs,
+                    type_aliases,
                     depth + 1
                 ),
                 &line[prefix_end..cut],
@@ -12400,23 +12670,37 @@ fn convert_vector_statement_typed_depth(
                     decl_types,
                     struct_fields,
                     var_structs,
+                    type_aliases,
                     depth + 1
                 )
             );
         }
         let ty = c[3].to_string();
-        let n: usize = ty
-            .chars()
-            .last()
-            .and_then(|ch| ch.to_digit(10))
-            .unwrap_or(1) as usize;
+        // Width/family from the canonical spelling (typedef aliases
+        // resolve through `type_aliases`); the declaration keeps the
+        // authored alias token.
+        let resolved_ty = resolve_typedef_alias(&ty, type_aliases);
+        let n: usize = match type_width(&resolved_ty) {
+            0 => ty
+                .chars()
+                .last()
+                .and_then(|ch| ch.to_digit(10))
+                .unwrap_or(1) as usize,
+            w => w,
+        };
         let vec_ty = if n == 1 {
             ty.clone()
-        } else if ty.starts_with("ivec") || (ty.starts_with("int") && ty.len() > 3) {
+        } else if resolved_ty.starts_with("ivec")
+            || (resolved_ty.starts_with("int") && resolved_ty.len() > 3)
+        {
             format!("ivec{n}")
-        } else if ty.starts_with("uvec") || (ty.starts_with("uint") && ty.len() > 4) {
+        } else if resolved_ty.starts_with("uvec")
+            || (resolved_ty.starts_with("uint") && resolved_ty.len() > 4)
+        {
             format!("uvec{n}")
-        } else if ty.starts_with("bvec") || (ty.starts_with("bool") && ty.len() > 4) {
+        } else if resolved_ty.starts_with("bvec")
+            || (resolved_ty.starts_with("bool") && resolved_ty.len() > 4)
+        {
             format!("bvec{n}")
         } else {
             format!("vec{n}")
@@ -12495,6 +12779,7 @@ fn convert_vector_statement_typed_depth(
                 decl_types,
                 struct_fields,
                 var_structs,
+                type_aliases,
                 depth + 1
             ),
             &c[2],
@@ -12509,6 +12794,7 @@ fn convert_vector_statement_typed_depth(
             decl_types,
             struct_fields,
             var_structs,
+            type_aliases,
             depth + 1,
         );
     }
@@ -12532,6 +12818,7 @@ fn convert_vector_statement_typed_depth(
                     decl_types,
                     struct_fields,
                     var_structs,
+                    type_aliases,
                     depth + 1
                 ),
                 &line[prefix_end..cut],
@@ -12544,6 +12831,7 @@ fn convert_vector_statement_typed_depth(
                     decl_types,
                     struct_fields,
                     var_structs,
+                    type_aliases,
                     depth + 1
                 )
             )
@@ -12726,6 +13014,7 @@ fn convert_vector_statement_typed_depth(
                 decl_types,
                 struct_fields,
                 var_structs,
+                type_aliases,
                 depth + 1
             ),
             c[2].trim_end(),
@@ -12739,6 +13028,7 @@ fn convert_vector_statement_typed_depth(
                 decl_types,
                 struct_fields,
                 var_structs,
+                type_aliases,
                 depth + 1
             )
         );
@@ -18426,5 +18716,62 @@ mod round54_tests {
             &typedef_type_aliases("typedef float myf;\n"),
         );
         assert!(sc.contains("getS"), "{sc:?}");
+    }
+
+    #[test]
+    fn round56_alias_threading_and_bool_matrix_cancel() {
+        // Alias-typed declaration truncates by its canonical width.
+        let out = fixup_hlsl_source("typedef vec3 MyV;\nvec4 wide;\nMyV c = wide;\n");
+        assert!(out.contains("wide.xyz"), "{out}");
+        // Alias-typed sampled declaration truncates the sample.
+        let out = fixup_hlsl_source("typedef vec3 MyV;\nMyV c = texture(s, uv);\n");
+        assert!(out.contains("texture(s, uv).xyz"), "{out}");
+        // Alias int declaration from a float builtin flips to float.
+        let out = fixup_hlsl_source("typedef int MyI;\nMyI x = step(a, b);\n");
+        assert!(out.contains("float x = step(a, b)"), "{out}");
+        // Unsized-array alias through an alias type becomes a define.
+        let out = fixup_hlsl_source("typedef float myf;\nfloat u_arr[4];\nmyf w[] = u_arr;\n");
+        assert!(out.contains("#define w u_arr"), "{out}");
+        assert!(!out.contains("myf w[]"), "{out}");
+        // Preamble-name function through an alias return gets #undef.
+        let out = fixup_hlsl_source("typedef float myf;\nmyf log10(float x) { return x; }\n");
+        assert!(out.contains("#undef log10"), "{out}");
+        // For-loop alias init types convert bounds (canonical conv,
+        // authored alias token kept).
+        let aliases: HashMap<String, String> = [("myint".to_string(), "int".to_string())]
+            .into_iter()
+            .collect();
+        let decl_types: HashMap<String, &'static str> = HashMap::new();
+        let out =
+            for_loop_int_bounds_typed("for (myint i = lo; i <= hi; i++) {}", &decl_types, &aliases);
+        assert!(out.contains("myint i = int(lo)"), "{out}");
+        assert!(out.contains("i <= int(hi)"), "{out}");
+        let out = for_loop_int_bounds_typed(
+            "myint i; for (i = lo; i <= hi; i++) {}",
+            &decl_types,
+            &aliases,
+        );
+        assert!(out.contains("i = int(lo)"), "{out}");
+        assert!(out.contains("i <= int(hi)"), "{out}");
+        // Bool-cancel: a matrix shadow in a non-square/alias spelling
+        // cancels bool typing (negation converts), a plain bool does
+        // not. Control first:
+        let out = fixup_hlsl_source("bool flag;\nfloat y = !flag;\n");
+        assert!(out.contains("float(!flag)"), "{out}");
+        for shadow in [
+            "bool2x3 flag;",
+            "mat2x3 flag;",
+            "float3x3 flag;",
+            "bmat3 flag;",
+        ] {
+            let src = format!("bool flag;\n{shadow}\nfloat y = !flag;\n");
+            let out = fixup_hlsl_source(&src);
+            assert!(
+                out.contains("float(!bool(flag))"),
+                "shadow {shadow} must cancel bool typing: {out}"
+            );
+        }
+        let out = fixup_hlsl_source("typedef mat3 MyM;\nbool flag;\nMyM flag;\nfloat y = !flag;\n");
+        assert!(out.contains("float(!bool(flag))"), "{out}");
     }
 }

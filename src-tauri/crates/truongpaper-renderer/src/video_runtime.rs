@@ -744,6 +744,13 @@ pub fn tightly_packed_rows(frame: &VideoFrame) -> Cow<'_, [u8]> {
     Cow::Owned(packed)
 }
 
+/// Checked tightly-packed row bytes (`width * 4`, 4 bytes per pixel)
+/// for [`wgpu::ImageDataLayout::bytes_per_row`]: `None` when the
+/// product overflows `u32` instead of wrapping.
+fn video_bytes_per_row(width: u32) -> Option<u32> {
+    width.checked_mul(4)
+}
+
 /// Platform video decoder producing CPU frames (macOS: `truongpaper_platform::mac_video`,
 /// Windows: `truongpaper_platform::win_video`).
 pub trait VideoFrameSource {
@@ -820,6 +827,14 @@ impl VideoTexture {
         if !frame.is_valid() {
             return false;
         }
+        // Checked `bytes_per_row`: `width * 4` in u32 panics (debug) /
+        // wraps (release) for width > u32::MAX/4 — such a frame can
+        // pass `is_valid` on 64-bit (its row math is `usize`) only
+        // with a multi-GiB payload, and must fail soft, not wrap into
+        // a bogus layout or recreate a texture for it.
+        let Some(bytes_per_row) = video_bytes_per_row(frame.width) else {
+            return false;
+        };
         let recreated = if (frame.width, frame.height) != (self.width, self.height)
             || frame.format != self.format
         {
@@ -839,7 +854,7 @@ impl VideoTexture {
             &pixels,
             wgpu::ImageDataLayout {
                 offset: 0,
-                bytes_per_row: Some(frame.width * 4),
+                bytes_per_row: Some(bytes_per_row),
                 rows_per_image: Some(frame.height),
             },
             wgpu::Extent3d {
@@ -872,7 +887,16 @@ impl VideoTexture {
 
 #[cfg(test)]
 mod tests {
-    use super::is_part_temp_name;
+    use super::{is_part_temp_name, video_bytes_per_row};
+
+    #[test]
+    fn round56_video_bytes_per_row_checked() {
+        assert_eq!(video_bytes_per_row(0), Some(0));
+        assert_eq!(video_bytes_per_row(1920), Some(7680));
+        assert_eq!(video_bytes_per_row(u32::MAX / 4), Some(u32::MAX - 3));
+        assert_eq!(video_bytes_per_row(u32::MAX / 4 + 1), None);
+        assert_eq!(video_bytes_per_row(u32::MAX), None);
+    }
 
     #[test]
     fn round19_part_temp_matching_is_exact() {

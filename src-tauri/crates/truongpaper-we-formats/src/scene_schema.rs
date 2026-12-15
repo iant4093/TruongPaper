@@ -1507,7 +1507,30 @@ where
         }
         if let serde_json::Value::Array(arr) = &v {
             if arr.len() == 1 {
-                let authored = unwrap_authored_value(arr[0].clone());
+                // Sole-value-map-is-data gate: when the sole element's
+                // sole-`value` strip would collapse a map that `T`
+                // itself consumes as data (its serialization still
+                // carries a `value` key — a map entry or struct field
+                // literally named `value`, mirroring the masking
+                // checks in `from_value_root`/`null_as_default`), the
+                // element IS the candidate: return it verbatim instead
+                // of unwrapping to its inner scalar/object (which the
+                // Object/Array guard below would reject anyway, losing
+                // the sole-array unwrap entirely).
+                let elem = arr[0].clone();
+                let authored = unwrap_authored_value(elem.clone());
+                if authored != elem
+                    && matches!(
+                        serde_json::from_value::<T>(elem.clone()),
+                        Ok(parsed)
+                            if serde_json::to_value(&parsed).is_ok_and(|serialized| matches!(
+                                serialized,
+                                serde_json::Value::Object(ref obj) if obj.contains_key("value")
+                            ))
+                    )
+                {
+                    return (elem, had_value_step);
+                }
                 // Failure-unwrap after the sole-array step: a sole
                 // element that is a multi-key `{"value": …, "extra": …}`
                 // wrapper unwraps to its `value` member (the authored
@@ -1909,12 +1932,36 @@ fn failure_value_member_unwrap(mut v: serde_json::Value) -> serde_json::Value {
 /// losing the entry (and, for index-addressed lists, shifting every
 /// following index). An empty object carries no entry and stays
 /// wrong-typed/empty, as do null and other scalars.
-fn unwrap_list_field(v: serde_json::Value) -> serde_json::Value {
+fn unwrap_list_field<T>(v: serde_json::Value, data_keys: &[&str]) -> serde_json::Value
+where
+    T: DeserializeOwned + Default + Serialize,
+{
     let v = unwrap_authored_value(v);
     let v = if v.is_array() {
         v
     } else {
-        failure_value_member_unwrap(v)
+        // Gate before the failure-unwrap: it is taken only when the
+        // extraction yields a list/entry-shaped (array/object) value
+        // AND the authored object passes the sole-flatten gate for
+        // entry type `T` (no real `data_keys`, placeholder-or-error
+        // parse). A bare-object single entry carrying a scalar/null
+        // `value` member beside its real keys keeps the whole object
+        // for the wrap below instead of collapsing to that member;
+        // a wrapper around a bare string entry likewise stays whole
+        // so the entry-level unwrap can recover the string.
+        let extracted = failure_value_member_unwrap(v.clone());
+        let default_json = serde_json::to_value(T::default()).ok();
+        let take = extracted != v
+            && matches!(
+                extracted,
+                serde_json::Value::Array(_) | serde_json::Value::Object(_)
+            )
+            && sole_wrapper_value_flattens::<T>(&v, &extracted, data_keys, &default_json);
+        if take {
+            extracted
+        } else {
+            v
+        }
     };
     match v {
         serde_json::Value::Object(obj) if !obj.is_empty() => {
@@ -2240,6 +2287,41 @@ where
     Ok(authored_convertible::<bool>(&v, 0).unwrap_or(false))
 }
 
+/// Sole-flatten gate shared by the list flatten sites
+/// (`tolerant_list`/`effects_or_empty`/`bind_slots` sole-nested-array
+/// flatten and `unwrap_list_field`'s whole-field wrapper): a
+/// multi-key `{"value": …, …}` sole element/wrapper flattens to its
+/// `value` member ONLY when that extraction is the sole reason the
+/// candidate differs (`extracted != authored`), the authored form
+/// carries none of the entry type's own `data_keys` (an entry that
+/// arrived with real data keys is data, however default-valued —
+/// mirror of `failure_unwrap_tolerant_entry`), and the authored form
+/// parses as `T` to exactly the placeholder default (or fails to
+/// parse at all). A plain nested array (no extraction) flattens
+/// unconditionally. `default_json` is `T::default()` serialized.
+fn sole_wrapper_value_flattens<T>(
+    authored: &serde_json::Value,
+    extracted: &serde_json::Value,
+    data_keys: &[&str],
+    default_json: &Option<serde_json::Value>,
+) -> bool
+where
+    T: DeserializeOwned + Serialize,
+{
+    if extracted == authored {
+        return true;
+    }
+    if let serde_json::Value::Object(obj) = authored {
+        if data_keys.iter().any(|k| obj.contains_key(*k)) {
+            return false;
+        }
+    }
+    match serde_json::from_value::<T>(authored.clone()) {
+        Ok(parsed) => default_json.is_some() && serde_json::to_value(&parsed).ok() == *default_json,
+        Err(_) => true,
+    }
+}
+
 /// Object `effects`: null/wrong-typed → empty; malformed entries become a
 /// placeholder default entry instead of aborting the scene (like a missing effect
 /// file) — dropping them would shift the indices of the effects that follow.
@@ -2249,8 +2331,11 @@ where
 {
     // Round-47 slice-86: a multi-key whole-field wrapper
     // (`{"value":[…],"extra":…}`) failure-unwraps to its list when
-    // the raw value is not an array.
-    let v = unwrap_list_field(serde_json::Value::deserialize(deserializer)?);
+    // the raw value is not an array (gated by `unwrap_list_field`).
+    let v = unwrap_list_field::<SceneEffectRef>(
+        serde_json::Value::deserialize(deserializer)?,
+        &["file", "name", "visible", "passes"],
+    );
     Ok(match v {
         serde_json::Value::Array(arr) => {
             // Field-level sole nested array flatten (`[[…]]` → inner
@@ -2258,16 +2343,33 @@ where
             // inner array became one placeholder entry and every real
             // effect was lost.
             let mut arr = arr;
+            let default_json = serde_json::to_value(SceneEffectRef::default()).ok();
             loop {
                 if arr.len() == 1 {
                     // Round-47 slice-86: a sole multi-key wrapper
                     // holding the array (`[{"value":[…],"extra":…}]`)
                     // flattens too (failure-unwrap, only taken when
-                    // the candidate actually is an array).
-                    let inner = failure_value_member_unwrap(unwrap_authored_value(arr[0].clone()));
-                    if let serde_json::Value::Array(inner_arr) = inner {
-                        arr = inner_arr;
-                        continue;
+                    // the candidate actually is an array) — placeholder-
+                    // gated like `tolerant_list` (round-56): a sole
+                    // element that itself parses as a real, non-default
+                    // `SceneEffectRef` (or carries its data keys) beside
+                    // its `value` member is DATA (one entry), not a
+                    // wrapper around the list, so the flatten must not
+                    // discard it.
+                    let authored = unwrap_authored_value(arr[0].clone());
+                    let inner = failure_value_member_unwrap(authored.clone());
+                    let flattens = matches!(inner, serde_json::Value::Array(_))
+                        && sole_wrapper_value_flattens::<SceneEffectRef>(
+                            &authored,
+                            &inner,
+                            &["file", "name", "visible", "passes"],
+                            &default_json,
+                        );
+                    if flattens {
+                        if let serde_json::Value::Array(inner_arr) = inner {
+                            arr = inner_arr;
+                            continue;
+                        }
                     }
                 }
                 break;
@@ -2301,8 +2403,9 @@ where
     D: Deserializer<'de>,
     T: DeserializeOwned + Default + Serialize,
 {
-    // Round-47 slice-86: multi-key whole-field wrapper failure-unwrap.
-    let v = unwrap_list_field(serde_json::Value::deserialize(deserializer)?);
+    // Round-47 slice-86: multi-key whole-field wrapper failure-unwrap
+    // (gated by `unwrap_list_field`).
+    let v = unwrap_list_field::<T>(serde_json::Value::deserialize(deserializer)?, &[]);
     Ok(match v {
         serde_json::Value::Array(arr) => {
             // Field-level sole nested array flatten (`[[…]]` → inner
@@ -2319,28 +2422,22 @@ where
                     // holding the array (`[{"value":[…],"extra":…}]`)
                     // flattens too (failure-unwrap, only taken when
                     // the candidate actually is an array) — placeholder-
-                    // gated (round-55): a sole element that itself
-                    // parses as a real, non-default `T` entry beside its
-                    // `value` member is DATA (one entry), not a wrapper
-                    // around the list, so the flatten must not discard
-                    // it (the per-entry unwrap below applies the same
-                    // gate). A plain nested array (`[[…]]`, no
-                    // `value` extraction) flattens unconditionally, and
-                    // a sole element whose entry parse fails or yields
-                    // exactly the placeholder default flattens too.
+                    // gated (round-55, via `sole_wrapper_value_flattens`):
+                    // a sole element that itself parses as a real,
+                    // non-default `T` entry beside its `value` member
+                    // is DATA (one entry), not a wrapper around the
+                    // list, so the flatten must not discard it (the
+                    // per-entry unwrap below applies the same gate). A
+                    // plain nested array (`[[…]]`, no `value`
+                    // extraction) flattens unconditionally, and a sole
+                    // element whose entry parse fails or yields exactly
+                    // the placeholder default flattens too.
                     let authored = unwrap_authored_value(arr[0].clone());
                     let inner = failure_value_member_unwrap(authored.clone());
-                    let extracted = inner != authored;
-                    if let serde_json::Value::Array(inner_arr) = inner {
-                        let placeholder_or_err = !extracted
-                            || match serde_json::from_value::<T>(authored) {
-                                Ok(parsed) => {
-                                    default_json.is_some()
-                                        && serde_json::to_value(&parsed).ok() == default_json
-                                }
-                                Err(_) => true,
-                            };
-                        if placeholder_or_err {
+                    let flattens = matches!(inner, serde_json::Value::Array(_))
+                        && sole_wrapper_value_flattens::<T>(&authored, &inner, &[], &default_json);
+                    if flattens {
+                        if let serde_json::Value::Array(inner_arr) = inner {
                             arr = inner_arr;
                             continue;
                         }
@@ -2373,23 +2470,43 @@ fn bind_slots<'de, D>(deserializer: D) -> Result<Vec<EffectBindSlot>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    // Round-47 slice-86: multi-key whole-field wrapper failure-unwrap.
-    let v = unwrap_list_field(serde_json::Value::deserialize(deserializer)?);
+    // Round-47 slice-86: multi-key whole-field wrapper failure-unwrap
+    // (gated by `unwrap_list_field`).
+    let v = unwrap_list_field::<EffectBindSlot>(
+        serde_json::Value::deserialize(deserializer)?,
+        &["index", "name"],
+    );
     Ok(match v {
         serde_json::Value::Array(arr) => {
             // Field-level sole nested array flatten (`[[…]]` → inner
             // list, repeatedly, like `tolerant_list`/`effects_or_empty`).
             let mut arr = arr;
+            let default_json = serde_json::to_value(EffectBindSlot::default()).ok();
             loop {
                 if arr.len() == 1 {
                     // Round-47 slice-86: a sole multi-key wrapper
                     // holding the array (`[{"value":[…],"extra":…}]`)
                     // flattens too (failure-unwrap, only taken when
-                    // the candidate actually is an array).
-                    let inner = failure_value_member_unwrap(unwrap_authored_value(arr[0].clone()));
-                    if let serde_json::Value::Array(inner_arr) = inner {
-                        arr = inner_arr;
-                        continue;
+                    // the candidate actually is an array) — placeholder-
+                    // gated like `tolerant_list` (round-56): a sole
+                    // element that itself parses as a real, non-default
+                    // `EffectBindSlot` (or carries `index`/`name`)
+                    // beside its `value` member is DATA (one entry),
+                    // not a wrapper around the list.
+                    let authored = unwrap_authored_value(arr[0].clone());
+                    let inner = failure_value_member_unwrap(authored.clone());
+                    let flattens = matches!(inner, serde_json::Value::Array(_))
+                        && sole_wrapper_value_flattens::<EffectBindSlot>(
+                            &authored,
+                            &inner,
+                            &["index", "name"],
+                            &default_json,
+                        );
+                    if flattens {
+                        if let serde_json::Value::Array(inner_arr) = inner {
+                            arr = inner_arr;
+                            continue;
+                        }
                     }
                 }
                 break;
@@ -2582,8 +2699,9 @@ fn texture_slots<'de, D>(deserializer: D) -> Result<Vec<Option<String>>, D::Erro
 where
     D: Deserializer<'de>,
 {
-    // Round-47 slice-86: multi-key whole-field wrapper failure-unwrap.
-    let v = unwrap_list_field(serde_json::Value::deserialize(deserializer)?);
+    // Round-47 slice-86: multi-key whole-field wrapper failure-unwrap
+    // (gated by `unwrap_list_field`).
+    let v = unwrap_list_field::<Option<String>>(serde_json::Value::deserialize(deserializer)?, &[]);
     Ok(match v {
         serde_json::Value::Array(arr) => {
             // Field-level sole nested array flatten (`[[…]]` → inner
@@ -2726,8 +2844,9 @@ fn de_sound_list<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Erro
 where
     D: Deserializer<'de>,
 {
-    // Round-47 slice-86: multi-key whole-field wrapper failure-unwrap.
-    let v = unwrap_list_field(serde_json::Value::deserialize(deserializer)?);
+    // Round-47 slice-86: multi-key whole-field wrapper failure-unwrap
+    // (gated by `unwrap_list_field`).
+    let v = unwrap_list_field::<String>(serde_json::Value::deserialize(deserializer)?, &[]);
     Ok(match v {
         serde_json::Value::Array(arr) => {
             // Field-level sole nested array flatten (`[[…]]` → inner
@@ -3893,6 +4012,80 @@ mod tests {
         )
         .unwrap();
         assert_eq!(scene.objects[0].name, "x");
+    }
+
+    #[test]
+    fn round56_sole_flatten_and_list_field_gates() {
+        // effects_or_empty sole-flatten gate: a sole element carrying
+        // real SceneEffectRef data beside its `value` member is ONE
+        // entry (the outer effect), not a wrapper around the inner
+        // list — flattening would discard it.
+        let scene = parse_scene_json(
+            r#"{"objects":[{"name":"o","effects":[
+                {"value":[{"file":"inner.json"}],"file":"outer.json","name":"outer"}
+            ]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(scene.objects[0].effects.len(), 1);
+        assert_eq!(scene.objects[0].effects[0].file, "outer.json");
+        // …while a bare sole wrapper still flattens to its list.
+        let scene = parse_scene_json(
+            r#"{"objects":[{"name":"o","effects":[
+                {"value":[{"file":"inner.json"}],"extra":1}
+            ]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(scene.objects[0].effects.len(), 1);
+        assert_eq!(scene.objects[0].effects[0].file, "inner.json");
+
+        // bind_slots sole-flatten gate: same shape with index/name.
+        let effect = parse_effect_json(
+            r#"{"passes":[{"material":"m","bind":[
+                {"value":[{"name":"g_Texture1","index":1}],"name":"g_Texture2","index":2}
+            ]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(effect.passes[0].bind.len(), 1);
+        assert_eq!(
+            (
+                effect.passes[0].bind[0].index,
+                effect.passes[0].bind[0].name.as_str()
+            ),
+            (2, "g_Texture2")
+        );
+        let effect = parse_effect_json(
+            r#"{"passes":[{"material":"m","bind":[
+                {"value":[{"name":"g_Texture1","index":1}],"extra":1}
+            ]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(effect.passes[0].bind.len(), 1);
+        assert_eq!(effect.passes[0].bind[0].index, 1);
+
+        // unwrap_list_field gate: a bare-object single entry carrying
+        // a scalar `value` member beside its real keys keeps the
+        // whole object (one entry) instead of collapsing to the
+        // scalar and yielding an empty list.
+        let scene = parse_scene_json(r#"{"objects":{"name":"solo","value":42}}"#).unwrap();
+        assert_eq!(scene.objects.len(), 1);
+        assert_eq!(scene.objects[0].name, "solo");
+        let scene = parse_scene_json(
+            r#"{"objects":[{"name":"x","effects":{"file":"e1.json","value":42}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(scene.objects[0].effects.len(), 1);
+        assert_eq!(scene.objects[0].effects[0].file, "e1.json");
+
+        // sole_root_unwrapped sole-value-map-is-data: a sole-element
+        // array around a sole-`value` MAP that is data for a map
+        // target keeps the map (entry literally named `value`).
+        let map: std::collections::HashMap<String, serde_json::Value> =
+            parse_value_first(r#"[{"value":123}]"#).unwrap();
+        assert_eq!(map["value"], serde_json::json!(123));
+        // …and a plain sole-element array around a map still unwraps.
+        let map: std::collections::HashMap<String, serde_json::Value> =
+            parse_value_first(r#"[{"a":1}]"#).unwrap();
+        assert_eq!(map["a"], serde_json::json!(1));
     }
 
     #[test]

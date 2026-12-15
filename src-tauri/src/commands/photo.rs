@@ -505,11 +505,24 @@ impl PhotoServiceState {
 
     /// Builds `PhotoStatus` synchronously (no I/O beyond SQLite).
     pub fn status(&self) -> Result<PhotoStatus, String> {
-        let (mode, filter, max_cache_bytes, _) = self.load_active_filter(None)?;
-        // Read before taking the database lock: `settings_update` holds the settings lock while
-        // it writes the database, so the opposite order here could deadlock the app.
+        // Single DB snapshot: the in-memory downloads-per-day limit is
+        // read BEFORE taking the database lock (`settings_update`
+        // holds the settings lock while it writes the database, so the
+        // opposite order here could deadlock the app), then ONE lock
+        // hold reads the active filter/settings AND every queue/count
+        // below — the mode, filter, cache budget, persisted
+        // featured-only flag and the queue they describe all come from
+        // the same snapshot instead of straddling a settings rewrite
+        // (`load_active_filter` used to lock/unlock separately, so a
+        // filter change landing between it and the queue reads paired
+        // the old filter with the new queue).
         let downloads_per_day = self.settings.lock().photo_downloads_per_day;
         let conn = self.db.lock();
+        let (photo_settings, filter, _) =
+            truongpaper_photo_api::load_active_filter(&conn, None).map_err(e)?;
+        let mode = photo_settings.filter_mode;
+        let max_cache_bytes = photo_settings.max_cache_bytes;
+        let featured_only_persisted = photo_settings.featured_only;
         let unused_queue = list_unused_queue(&conn, &self.app_data_dir, &filter).map_err(e)?;
         let offline = self.limiter.is_offline();
         Ok(PhotoStatus {
@@ -531,9 +544,8 @@ impl PhotoServiceState {
             downloads_per_day,
             // Raw persisted preference (mode-independent), distinct from the
             // effective filter.featured_only above (round-8 cross-agent field).
-            featured_only_persisted: truongpaper_core::repo::load_photo_settings(&conn)
-                .map(|s| s.featured_only)
-                .unwrap_or(false),
+            // From this snapshot's settings read above, not a second one.
+            featured_only_persisted,
             album_titles: crate::photo_caption::all_album_titles(&conn),
         })
     }
@@ -4668,12 +4680,17 @@ fn restore_cache_eviction_survivors(
             continue;
         }
         match conn.execute(
-            "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
+            // NOT EXISTS blacklist guard: a photo blacklisted while its
+            // eviction removal was failing must not be flipped back to
+            // present (it would re-enter rotation candidates).
+            "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0
+             AND NOT EXISTS (SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
             rusqlite::params![id],
         ) {
             Ok(0) => tracing::warn!(
                 "photo_set_cache_limit: could not remove evicted photo file {rel}; \
-                 its cache row was not in the evicted state, so nothing was restored"
+                 its cache row was not in the evicted state (or it was blacklisted \
+                 meanwhile), so nothing was restored"
             ),
             Ok(_) => {
                 restored += 1;
@@ -4844,7 +4861,45 @@ pub async fn photo_clear_cache(
         // outside the cache root is never deleted; it reads as a removal
         // failure below, so the claimed row is restored and retried later.
         let removed = if confined_photo_delete(&path, &state.app_data_dir) {
-            tokio::task::spawn_blocking(move || remove_cached_photo_files_retry(&path)).await
+            let db = Arc::clone(&state.db);
+            let claimed_id = id.clone();
+            tokio::task::spawn_blocking(move || {
+                // Pre-delete recheck under the DB lock, held across the
+                // deletion itself: the claim above guarded favorite /
+                // displayed at claim time, but a favorite or assignment
+                // landing between the claim and this blocking task's
+                // run must still win — deleting under its feet would
+                // remove a just-favorited (or just-displayed) photo's
+                // files. Holding the lock across the removal makes the
+                // recheck atomic against both writers (they need this
+                // lock); a protected row skips the deletion and reads
+                // as a removal failure below, so its claim is restored.
+                let conn = db.lock();
+                // Proceed only while the claim still holds exactly as
+                // claimed: still evicted, still not a favorite, still
+                // not displayed on any monitor.
+                let still_claimed: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM photos_cache
+                         WHERE id = ?1 AND file_present = 0 AND is_favorite = 0
+                           AND id NOT IN (SELECT current_photo_id FROM monitor_assignments
+                                          WHERE current_photo_id IS NOT NULL))",
+                        rusqlite::params![claimed_id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map(|exists| exists != 0)
+                    .unwrap_or(false);
+                if !still_claimed {
+                    tracing::warn!(
+                        "photo_clear_cache: skipping the deletion of {} — its claim no \
+                         longer holds (favorited, displayed, or refilled after the claim)",
+                        path.display()
+                    );
+                    return false;
+                }
+                remove_cached_photo_files_retry(&path)
+            })
+            .await
         } else {
             tracing::warn!(
                 "photo_clear_cache: file {} is outside the photo cache; \
@@ -4868,12 +4923,16 @@ pub async fn photo_clear_cache(
             // restore here must not resurrect bytes this call failed to remove over
             // a row a concurrent writer now owns.
             match conn.execute(
-                "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
+                // NOT EXISTS blacklist guard (same as the eviction
+                // restore above): a photo blacklisted meanwhile must
+                // not be flipped back to present.
+                "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0
+                 AND NOT EXISTS (SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
                 rusqlite::params![id],
             ) {
                 Ok(0) => tracing::warn!(
                     "photo_clear_cache: could not remove {}; its cache row was not in the \
-                     evicted state, so nothing was restored",
+                     evicted state (or it was blacklisted meanwhile), so nothing was restored",
                     full_path.display()
                 ),
                 Ok(_) => tracing::warn!(

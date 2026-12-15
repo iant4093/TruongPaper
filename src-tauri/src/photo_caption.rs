@@ -1334,6 +1334,15 @@ fn parse_tiff(data: &[u8]) -> Option<CameraSettings> {
     }
     let mut out = CameraSettings::default();
     let mut exif_ifd = None;
+    // Memoized IFD entry lists per offset, plus a cap on distinct
+    // ExifIFD-pointer probes: a crafted IFD0 can carry thousands of
+    // duplicate 0x8769 pointers (repeats of one offset, or many
+    // distinct invalid offsets), and re-building the entry list for
+    // every one before the latch lands is quadratic rebuild work over
+    // the segment. Each distinct offset is parsed once, and at most
+    // `MAX_EXIF_POINTER_PROBES` distinct offsets are probed at all.
+    const MAX_EXIF_POINTER_PROBES: usize = 16;
+    let mut entries_cache: HashMap<usize, Vec<(u16, u16, u32, usize)>> = HashMap::new();
     // Duplicate tags keep the FIRST VALID value: a later duplicate —
     // valid or not — never overwrites an earlier valid read, and a
     // `None` result (undecodable duplicate) never erases one either.
@@ -1376,12 +1385,25 @@ fn parse_tiff(data: &[u8]) -> Option<CameraSettings> {
                                 }
                                 _ => false,
                             };
-                        if ifd != 0
-                            && tiff
-                                .entries(ifd as usize)
-                                .iter()
-                                .any(|entry| decoded_known(entry))
-                        {
+                        let ifd_usize = ifd as usize;
+                        let probed_known = if entries_cache.contains_key(&ifd_usize) {
+                            // Rebuild-free repeat probe (memoized above).
+                            Some(
+                                entries_cache[&ifd_usize]
+                                    .iter()
+                                    .any(|entry| decoded_known(entry)),
+                            )
+                        } else if entries_cache.len() >= MAX_EXIF_POINTER_PROBES {
+                            // Probe budget spent: a later duplicate
+                            // pointer no longer rebuilds/probes.
+                            None
+                        } else {
+                            let entries = entries_cache
+                                .entry(ifd_usize)
+                                .or_insert_with(|| tiff.entries(ifd_usize));
+                            Some(entries.iter().any(|entry| decoded_known(entry)))
+                        };
+                        if ifd != 0 && probed_known == Some(true) {
                             exif_ifd = Some(ifd);
                         }
                     }
@@ -1391,7 +1413,12 @@ fn parse_tiff(data: &[u8]) -> Option<CameraSettings> {
         }
     }
     if let Some(ifd) = exif_ifd {
-        for (tag, typ, count, entry) in tiff.entries(ifd as usize) {
+        // Reuse the memoized probe list for the latched IFD (no rebuild).
+        let exif_entries = entries_cache
+            .get(&(ifd as usize))
+            .cloned()
+            .unwrap_or_else(|| tiff.entries(ifd as usize));
+        for (tag, typ, count, entry) in exif_entries {
             match tag {
                 // Duplicate guards treat a ZERO value as unset: a
                 // first duplicate carrying `0` (a `0/125` exposure, a
@@ -2088,6 +2115,39 @@ pub(crate) mod tests {
             Some("hi there".into())
         );
         assert_eq!(clean_title("\u{200F}\u{FEFF}\u{2060}".into()), None);
+    }
+
+    #[test]
+    fn format_char_classification_never_covers_ascii() {
+        // Slice-97 leg: no ASCII codepoint is a Cf format char (the
+        // ranges start well above ASCII), so plain caption text can
+        // never be eaten by the format-char filter — while the real
+        // Cf boundaries still classify as format.
+        for code in 0u8..128 {
+            let c = code as char;
+            assert!(!is_format_char(c), "U+{code:04X} must not classify as Cf");
+        }
+        let printable_ascii: String = (0x20u8..=0x7Eu8).map(char::from).collect();
+        assert_eq!(
+            clean_title(printable_ascii.clone()),
+            Some(printable_ascii.trim().to_string()),
+            "printable ASCII survives the title cleanup untouched"
+        );
+        for cp in [
+            0x00AD, 0x061C, 0x200B, 0x200F, 0x202A, 0x202E, 0x2060, 0x2064, 0x2066, 0xFEFF, 0xFFF9,
+            0xE0001, 0xE0020, 0xE007F,
+        ] {
+            assert!(
+                is_format_char(char::from_u32(cp).unwrap()),
+                "U+{cp:04X} is a Cf format char"
+            );
+        }
+        for cp in [0x00A9u32, 0x2000, 0x200A, 0x2010, 0x202F, 0x2065, 0xE0080] {
+            assert!(
+                !is_format_char(char::from_u32(cp).unwrap()),
+                "U+{cp:04X} is just outside the Cf ranges"
+            );
+        }
     }
 
     #[test]

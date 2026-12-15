@@ -243,6 +243,75 @@ fn add_pow2_scaled(a: f64, ea: i32, b: f64, eb: i32) -> (f64, i32) {
     (m, e.saturating_add(ns))
 }
 
+/// Real scene/entry data keys for the placeholder-gated failure
+/// unwraps in `collect_camera_objects` (mirrors the graph's
+/// `ENTRY_DATA_KEYS`): a wrapper carrying any of these is the
+/// authored scene/entry, not a placeholder around one.
+const WRAPPER_DATA_KEYS: &[&str] = &[
+    "general",
+    "objects",
+    "camera",
+    "orthogonalprojection",
+    "clearcolor",
+    "clearenabled",
+    "clearEnabled",
+    "center",
+    "eye",
+    "up",
+    "fov",
+    "nearz",
+    "farz",
+    "camerashake",
+    "camerashakeamplitude",
+    "camerashakeroughness",
+    "camerashakespeed",
+    "cameraparallax",
+    "cameraparallaxamount",
+    "cameraparallaxdelay",
+    "cameraparallaxmouseinfluence",
+    "bloom",
+    "bloomstrength",
+    "bloomthreshold",
+    "ambientcolor",
+    "skylightcolor",
+    "zoom",
+    "id",
+    "parent",
+    "name",
+    "visible",
+    "origin",
+    "scale",
+    "angles",
+    "size",
+    "alignment",
+    "copybackground",
+    "alpha",
+    "brightness",
+    "color",
+    "image",
+    "model",
+    "particle",
+    "sound",
+    "playbackmode",
+    "volume",
+    "mintime",
+    "maxtime",
+    "text",
+    "pointsize",
+    "font",
+    "horizontalalign",
+    "verticalalign",
+    "anchor",
+    "padding",
+    "effects",
+    "animation",
+    "animationlayers",
+    "instanceoverride",
+    "parallaxDepth",
+    "colorBlendMode",
+    "attachment",
+];
+
 /// Collects every object with a `camera` key from the raw scene JSON, in scene order.
 /// The scene, its `objects` array and each entry may sit behind
 /// sole-`value` or binding-shaped wrappers (`{"user": …, "value": …}`,
@@ -288,70 +357,6 @@ pub fn collect_camera_objects(raw_scene: &Value) -> Vec<CameraObjectRef> {
                 // of these is data, not a placeholder wrapper — a
                 // missing key let a real entry's `value` member
                 // replace the whole entry.
-                const WRAPPER_DATA_KEYS: &[&str] = &[
-                    "general",
-                    "objects",
-                    "camera",
-                    "orthogonalprojection",
-                    "clearcolor",
-                    "clearenabled",
-                    "clearEnabled",
-                    "center",
-                    "eye",
-                    "up",
-                    "fov",
-                    "nearz",
-                    "farz",
-                    "camerashake",
-                    "camerashakeamplitude",
-                    "camerashakeroughness",
-                    "camerashakespeed",
-                    "cameraparallax",
-                    "cameraparallaxamount",
-                    "cameraparallaxdelay",
-                    "cameraparallaxmouseinfluence",
-                    "bloom",
-                    "bloomstrength",
-                    "bloomthreshold",
-                    "ambientcolor",
-                    "skylightcolor",
-                    "zoom",
-                    "id",
-                    "parent",
-                    "name",
-                    "visible",
-                    "origin",
-                    "scale",
-                    "angles",
-                    "size",
-                    "alignment",
-                    "copybackground",
-                    "alpha",
-                    "brightness",
-                    "color",
-                    "image",
-                    "model",
-                    "particle",
-                    "sound",
-                    "playbackmode",
-                    "volume",
-                    "mintime",
-                    "maxtime",
-                    "text",
-                    "pointsize",
-                    "font",
-                    "horizontalalign",
-                    "verticalalign",
-                    "anchor",
-                    "padding",
-                    "effects",
-                    "animation",
-                    "animationlayers",
-                    "instanceoverride",
-                    "parallaxDepth",
-                    "colorBlendMode",
-                    "attachment",
-                ];
                 let failed = crate::scene_assets::failure_unwrap_gated(v, WRAPPER_DATA_KEYS);
                 if !std::ptr::eq(failed, v)
                     && (failed.is_object() || matches!(failed, Value::Array(_)))
@@ -373,8 +378,14 @@ pub fn collect_camera_objects(raw_scene: &Value) -> Vec<CameraObjectRef> {
                         // multi-key wrapper holding the array
                         // (`[{"value":[…],"extra":…}]`) unwraps when
                         // the candidate actually is an array.
-                        let inner = crate::scene_assets::failure_value_member_unwrap(
+                        // Placeholder/data-key gated like
+                        // `unwrap_wrappers` above: a sole genuine
+                        // entry carrying real entry keys plus a
+                        // `value` member is the one-object list, not
+                        // a wrapper around the objects array.
+                        let inner = crate::scene_assets::failure_unwrap_gated(
                             unwrap_camera_value(&a[0]),
+                            WRAPPER_DATA_KEYS,
                         );
                         if inner.as_array().is_some() {
                             v = inner;
@@ -386,9 +397,11 @@ pub fn collect_camera_objects(raw_scene: &Value) -> Vec<CameraObjectRef> {
                 // Multi-key whole-field unwrap: `objects` held as
                 // `{"value":[…objects…],"extra":…}` failure-unwraps
                 // to its authored list (the raw object cannot be the
-                // objects array, so its `value` member is).
+                // objects array, so its `value` member is), gated
+                // like the sole-element branch above so a bare entry
+                // object keeps its own `value` member.
                 _ => {
-                    let failed = crate::scene_assets::failure_value_member_unwrap(v);
+                    let failed = crate::scene_assets::failure_unwrap_gated(v, WRAPPER_DATA_KEYS);
                     if failed.as_array().is_some() {
                         v = failed;
                         continue;
@@ -927,7 +940,10 @@ fn active_camera_inner(
             if let Some(Some((origin, angles, scale, _))) = current.get(idx).copied() {
                 let origin = sane(origin);
                 let angles = sane(angles);
-                let scale = sane(scale);
+                // Scale parity with the authored path below: a
+                // non-finite component becomes 1, not 0 (which would
+                // collapse the camera matrix to a point).
+                let scale = sane_scale(scale);
                 let quat = Quat::from_euler(EulerRot::ZYX, angles.z, angles.y, angles.x);
                 return (origin, quat, scale);
             }
@@ -1724,5 +1740,62 @@ mod round52_tests {
         .unwrap();
         let refs = collect_camera_objects(&raw);
         assert!(refs.is_empty(), "{refs:?}");
+    }
+
+    #[test]
+    fn round56_unwrap_objects_sole_element_gate_and_current_sane_scale() {
+        // Sole-element gate: the sole entry is a genuine camera
+        // entry (id/camera/fov keys) whose `value` member happens to
+        // be an array — it must stand as the one-object list (fov
+        // 33), not flatten into the fake entry inside its `value`.
+        let raw = Value::parse(
+            r#"{"objects":[{"id":1,"camera":"default","fov":33,"value":[{"camera":"default","fov":99}]}]}"#,
+        )
+        .unwrap();
+        let refs = collect_camera_objects(&raw);
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(refs[0].object_index, 0);
+        assert_eq!(
+            refs[0].fov.as_ref().and_then(|v| v.as_f64()),
+            Some(33.0),
+            "{refs:?}"
+        );
+        // Current-path sane_scale parity: a non-finite current scale
+        // component becomes 1 (the authored default), not 0 — with
+        // 0 the ancestor scale would zero the camera eye's x.
+        let scene = r#"{"camera":{"center":"0 0 0","eye":"0 0 1","up":"0 1 0"},
+            "general":{"orthogonalprojection":null},
+            "objects":[
+                {"id":1,"name":"parent","origin":"0 0 0"},
+                {"id":2,"name":"cam","parent":1,"camera":"default","origin":"10 0 0","fov":40}
+            ]}"#;
+        let raw = Value::parse(scene).unwrap();
+        let parsed = truongpaper_we_formats::parse_scene_json(scene).unwrap();
+        let refs = collect_camera_objects(&raw);
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        let props = UserPropertyMap::new();
+        let current = vec![
+            Some((
+                Vec3::ZERO,
+                Vec3::ZERO,
+                Vec3::new(f32::INFINITY, 1.0, 1.0),
+                true,
+            )),
+            None,
+        ];
+        let view = active_camera_with_attachments_and_current(
+            &refs,
+            &parsed.objects,
+            &props,
+            &[],
+            &current,
+        )
+        .expect("camera view");
+        assert!(view.eye.is_finite(), "{view:?}");
+        assert!(
+            view.eye.x > 5.0,
+            "non-finite current scale must sanitize to 1, eye={:?}",
+            view.eye
+        );
     }
 }

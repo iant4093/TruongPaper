@@ -629,12 +629,30 @@ fn dir_identity_string(path: &Path) -> Option<String> {
 /// Origin-folder identity recorded in the aside's marker file (second
 /// line), when present.
 fn import_backup_origin_identity(aside: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(import_backup_marker_path(aside)).ok()?;
-    text.lines()
-        .nth(1)
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
+    import_backup_origin_identity_checked(aside).ok().flatten()
+}
+
+/// Fallible form of [`import_backup_origin_identity`]: a marker that is
+/// PRESENT but unreadable (permission, non-UTF-8 bytes, a planted
+/// directory) is an `Err`, distinct from an absent/legacy markerless
+/// aside (`Ok(None)`). The stranded-aside evidence reads fail closed
+/// on the `Err` (leave every aside for a later sweep) instead of
+/// reading "unknown origin" as "origin is not this folder".
+fn import_backup_origin_identity_checked(aside: &Path) -> Result<Option<String>, String> {
+    let marker = import_backup_marker_path(aside);
+    match std::fs::read_to_string(&marker) {
+        Ok(text) => Ok(text
+            .lines()
+            .nth(1)
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!(
+            "could not read the import-backup marker for {}: {err}",
+            aside.display()
+        )),
+    }
 }
 
 /// Creation time of the aside at `aside`, from its marker file.
@@ -1197,8 +1215,18 @@ pub async fn list_items(
     // onto it. Best effort and lock-free here (refresh takes the apply/DB
     // locks itself); app-less callers leave the queue for the next listing.
     if let Some(app) = app {
-        crate::commands::backup::drain_pending_monitor_refresh(app, state, &materialized_sources)
-            .await;
+        if let Err(err) = crate::commands::backup::drain_pending_monitor_refresh(
+            app,
+            state,
+            &materialized_sources,
+        )
+        .await
+        {
+            // Best-effort here: the listing still returns the persisted
+            // rows, and the failed refresh stays queued for the next
+            // listing's drain.
+            tracing::warn!("library listing could not drain every pending monitor refresh: {err}");
+        }
     }
     // A folder whose deletion is still pending must not resurrect via a sync.
     // Canonicalized comparison: a verbatim tombstone path must still match. A
@@ -1405,12 +1433,29 @@ fn canonical_or_lexical(path: &Path) -> PathBuf {
         }
     }
     // No existing ancestor at all (relative path in a missing directory): lexical only.
+    // A leading `..` of a relative path is preserved, never eaten:
+    // `out.pop()` on an empty (or leading-`..`) stack silently ate it,
+    // so `../wallpapers/x` resolved to `wallpapers/x` and falsely
+    // matched the parent it actually escapes (mirroring
+    // `lexical_normalized_path`). An absolute path's `..` at its root
+    // still clamps there.
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                out.pop();
+                let last_is_normal = matches!(
+                    out.components().last(),
+                    Some(std::path::Component::Normal(_))
+                );
+                if last_is_normal {
+                    out.pop();
+                } else if !out.has_root() {
+                    // Relative path with nothing (or only leading
+                    // `..`) to climb from: preserve the escape.
+                    out.push("..");
+                }
+                // Absolute path at its root: `..` clamps there.
             }
             other => out.push(other.as_os_str()),
         }
@@ -1497,6 +1542,10 @@ fn live_row_override_keys_covering(conn: &rusqlite::Connection, dir: &str) -> Ve
 /// (`true`), under any spelling. Empty on any read failure (callers treat a missing
 /// marker as "no override", the pre-existing behaviour of the per-dir check).
 fn live_row_override_entries(conn: &rusqlite::Connection) -> Vec<(String, String)> {
+    // Tolerant form for the listing callers (unchanged behaviour): a
+    // failed prepare/query reads as no markers, a single undecodable
+    // row is skipped alone. The sweep's evidence reads use the strict
+    // checked form below instead.
     let mut stmt = match conn
         .prepare("SELECT key, value_json FROM settings WHERE substr(key, 1, length(?1)) = ?1")
     {
@@ -1526,6 +1575,50 @@ fn live_row_override_entries(conn: &rusqlite::Connection) -> Vec<(String, String
                 .map(|suffix| (key, suffix))
         })
         .collect()
+}
+
+/// Fallible form of [`live_row_override_entries`]: a failed prepare,
+/// query, row decode, or marker-value parse is an `Err` instead of an
+/// empty list. The stranded-aside evidence reads fail closed on the
+/// `Err` (leave every aside) instead of reading "unreadable override
+/// markers" as "no override present".
+fn live_row_override_entries_checked(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<(String, String)>, String> {
+    let mut stmt = conn
+        .prepare("SELECT key, value_json FROM settings WHERE substr(key, 1, length(?1)) = ?1")
+        .map_err(|err| err.to_string())?;
+    let rows = stmt
+        .query_map([LIVE_ROW_OVERRIDE_PREFIX], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|err| err.to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (key, value_json) = row.map_err(|err| err.to_string())?;
+        let Some(suffix) = key.strip_prefix(LIVE_ROW_OVERRIDE_PREFIX) else {
+            continue;
+        };
+        let suffix = suffix.to_string();
+        let value: Value = serde_json::from_str(&value_json).map_err(|err| err.to_string())?;
+        if value.as_bool() == Some(true) {
+            out.push((key, suffix));
+        }
+    }
+    Ok(out)
+}
+
+/// [`live_row_override_keys_covering`] with read failures surfaced
+/// (see [`live_row_override_entries_checked`]).
+fn live_row_override_keys_covering_checked(
+    conn: &rusqlite::Connection,
+    dir: &str,
+) -> Result<Vec<String>, String> {
+    Ok(live_row_override_entries_checked(conn)?
+        .into_iter()
+        .filter(|(_, suffix)| same_install_dir(suffix, dir))
+        .map(|(key, _)| key)
+        .collect())
 }
 
 /// Dir suffixes of every live-row-override marker currently set — the snapshot
@@ -2941,7 +3034,14 @@ pub async fn library_import_local(
     reapply_wallpaper(&app, &state, &found.wallpaper_id, &showing).await;
     // Deferred monitor sources materialized by the upsert above (queued by
     // `upsert_local`, which runs without an `AppHandle`) go live now.
-    crate::commands::backup::drain_pending_monitor_refresh(&app, &state, &[]).await;
+    if let Err(err) =
+        crate::commands::backup::drain_pending_monitor_refresh(&app, &state, &[]).await
+    {
+        // Best-effort post-commit bookkeeping: the import committed and
+        // the source is persisted; the failed refresh stays queued for
+        // the next drain instead of failing the import.
+        tracing::warn!("import could not drain every pending monitor refresh: {err}");
+    }
     state.library.invalidate(Path::new(&found.install_dir));
     // The commit (row, tombstone clear, aside cleanup, reapply) all landed;
     // only post-commit bookkeeping (live-row marker / tombstone clear /
@@ -3564,14 +3664,58 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
                     // origin folder of any aside for this folder, it is a
                     // validated/original copy, not a refused swapped-in
                     // one — deleting it to install an older aside would
-                    // revert a validated restore.
-                    let dest_identity = dir_identity_string(&dest);
-                    let dest_is_origin = candidates.iter().any(|aside| {
-                        import_backup_origin_identity(aside)
-                            .is_some_and(|origin| dest_identity.as_deref() == Some(origin.as_str()))
-                    });
-                    let override_present =
-                        !live_row_override_keys_covering(conn, &dest_string).is_empty();
+                    // revert a validated restore. Every evidence read
+                    // here fails closed: an unreadable destination
+                    // identity, an unreadable candidate marker, or an
+                    // unreadable override-marker scan leaves every aside
+                    // for a later sweep instead of reading "unknown" as
+                    // "not the origin / no override" and deleting a
+                    // validated destination copy to install an aside.
+                    let Some(dest_identity) = dir_identity_string(&dest) else {
+                        tracing::warn!(
+                            "startup sweep could not read the destination identity for aside {}; \
+                             leaving the asides for a later sweep",
+                            selected.display()
+                        );
+                        continue;
+                    };
+                    let mut candidate_origins: Vec<Option<String>> =
+                        Vec::with_capacity(candidates.len());
+                    let mut evidence_failed = false;
+                    for aside in &candidates {
+                        match import_backup_origin_identity_checked(aside) {
+                            Ok(origin) => candidate_origins.push(origin),
+                            Err(err) => {
+                                tracing::warn!(
+                                    "startup sweep could not read the origin evidence for aside {} ({err}); \
+                                     leaving the asides for a later sweep",
+                                    aside.display()
+                                );
+                                evidence_failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if evidence_failed {
+                        continue;
+                    }
+                    let dest_is_origin = candidate_origins
+                        .iter()
+                        .any(|origin| origin.as_deref() == Some(dest_identity.as_str()));
+                    let override_present = match live_row_override_keys_covering_checked(
+                        conn,
+                        &dest_string,
+                    ) {
+                        Ok(keys) => !keys.is_empty(),
+                        Err(err) => {
+                            tracing::warn!(
+                                    "startup sweep could not read the live-row override markers for aside {} ({err}); \
+                                     leaving the asides for a later sweep",
+                                    selected.display()
+                                );
+                            continue;
+                        }
+                    };
                     // Only delete the destination copy when *all*
                     // superseded (discard-marked) asides for this folder
                     // were discarded; while one remains, keep `dest` and
@@ -3803,17 +3947,51 @@ fn import_aside_still_pending_for_dir(
     if !within_local_root {
         return false;
     }
-    if !live_row_override_keys_covering(conn, dir).is_empty() {
-        return false;
+    // Evidence reads fail closed (defer the tombstone): an unreadable
+    // override-marker scan must not read as "no override" and let the
+    // caller clear the tombstone over a folder an aside may still
+    // restore over.
+    match live_row_override_keys_covering_checked(conn, dir) {
+        Ok(keys) if !keys.is_empty() => return false,
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(
+                "startup sweep could not read the live-row override markers for '{dir}' ({err}); \
+                 keeping its pending delete deferred"
+            );
+            return true;
+        }
     }
     let Some(folder) = Path::new(dir).file_name() else {
         return false;
     };
     let folder = folder.to_string_lossy();
-    let Ok(entries) = std::fs::read_dir(local_root) else {
-        return false;
+    // A read_dir failure other than a missing local root (no asides can
+    // exist there) is unverifiable evidence: defer (fail closed)
+    // instead of reading "could not list" as "no aside pending" and
+    // clearing the tombstone.
+    let entries = match std::fs::read_dir(local_root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(err) => {
+            tracing::warn!(
+                "startup sweep could not list the local root for '{dir}' ({err}); \
+                 keeping its pending delete deferred"
+            );
+            return true;
+        }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                tracing::warn!(
+                    "startup sweep could not read a local-root entry for '{dir}' ({err}); \
+                     keeping its pending delete deferred"
+                );
+                return true;
+            }
+        };
         let name = entry.file_name().to_string_lossy().into_owned();
         // Marker *files* are not asides: a leftover `.created`/`.discard`
         // marker whose aside folder is already gone names this folder too
@@ -3824,11 +4002,23 @@ fn import_aside_still_pending_for_dir(
         if name.ends_with(".created") || name.ends_with(".discard") {
             continue;
         }
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
         if import_backup_folder(&name).as_deref() != Some(folder.as_ref()) {
             continue;
+        }
+        // Folder match first (above), then the type read: an unreadable
+        // type for a matching name is unverifiable — defer instead of
+        // skipping a possible aside.
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {}
+            Ok(_) => continue,
+            Err(err) => {
+                tracing::warn!(
+                    "startup sweep could not read the type of entry {} for '{dir}' ({err}); \
+                     keeping its pending delete deferred",
+                    entry.path().display()
+                );
+                return true;
+            }
         }
         // Superseded leftover: marked for discard after a validated
         // restore superseded it, so it is not pending a restore and must
@@ -3843,9 +4033,14 @@ fn import_aside_still_pending_for_dir(
         // tombstone for a live row while the later aside's restore
         // was still owed, again guessing the winner past the restored
         // copy. Keep scanning: pending if ANY matching aside is.
-        let pending = match import_backup_origin_identity(&entry.path()) {
-            Some(origin) => dir_identity_string(Path::new(dir)).as_deref() != Some(origin.as_str()),
-            None => true,
+        let pending = match import_backup_origin_identity_checked(&entry.path()) {
+            // An unreadable marker is unverifiable evidence: pending
+            // (fail closed), exactly like a markerless origin.
+            Err(_) => true,
+            Ok(Some(origin)) => {
+                dir_identity_string(Path::new(dir)).as_deref() != Some(origin.as_str())
+            }
+            Ok(None) => true,
         };
         if pending {
             return true;
@@ -5425,6 +5620,71 @@ mod tests {
         // Unified Windows identity scheme (fallback shares the shape).
         assert_eq!(format_windows_dir_identity(7, 42, 99), "win:7:42:99");
         assert_eq!(format_windows_dir_identity(0, 0, 99), "win:0:0:99");
+    }
+
+    #[test]
+    fn canonical_or_lexical_resolves_gone_folders_and_preserves_leading_parent() {
+        // Slice-97 legs: a folder that is already gone (deepest existing
+        // ancestor canonicalized, tail appended) still compares equal
+        // under a dotted spelling, and the no-existing-ancestor lexical
+        // fallback preserves a leading `..` instead of eating it.
+        let root =
+            std::env::temp_dir().join(format!("truongpaper-canon-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("item")).unwrap();
+        let gone = root.join("item").join("gone");
+        let dotted = root.join("item").join("../item/gone");
+        assert_eq!(
+            canonical_or_lexical(&gone),
+            root.canonicalize().unwrap().join("item").join("gone"),
+            "gone folder resolves through its existing ancestor"
+        );
+        assert!(
+            same_install_dir(&gone.to_string_lossy(), &dotted.to_string_lossy()),
+            "a verbatim tombstone for a gone folder matches the dotted spelling"
+        );
+        // No existing ancestor anywhere (the first component is
+        // missing, so even `missing/..` cannot canonicalize): lexical
+        // resolution must keep the escape — `missing/../../escape`
+        // climbs out of the missing component and one level above the
+        // starting point.
+        assert_eq!(
+            canonical_or_lexical(Path::new("truongpaper-missing-xyz/../../escape")),
+            PathBuf::from("../escape")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn retry_completed_delete_persist_backfills_once() {
+        // Slice-97 leg: a completed-delete generation whose persist
+        // failed at delete time is re-noted by the sweep retry — once,
+        // not bumped again on every later sweep.
+        let root =
+            std::env::temp_dir().join(format!("truongpaper-retry-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = root.join("item").to_string_lossy().into_owned();
+        let conn = crate::state::test_db();
+        let generation_key = completed_delete_generation_key(&deleting_dir_key(&dir));
+        let seen_key = completed_delete_seen_key(&deleting_dir_key(&dir));
+        let before: Option<u64> = truongpaper_core::get_setting(&conn, &generation_key).unwrap();
+        assert_eq!(before, None, "no persisted generation before the retry");
+        retry_completed_delete_persist(&conn, &dir);
+        let persisted: Option<u64> = truongpaper_core::get_setting(&conn, &generation_key).unwrap();
+        let seen: Option<bool> = truongpaper_core::get_setting(&conn, &seen_key).unwrap();
+        assert!(
+            persisted.is_some_and(|g| g >= 1),
+            "retry persisted the generation"
+        );
+        assert_eq!(seen, Some(true), "retry persisted the seen marker");
+        // A second sweep retry is a no-op: the persisted generation
+        // stays put instead of bumping on every startup.
+        retry_completed_delete_persist(&conn, &dir);
+        let persisted_again: Option<u64> =
+            truongpaper_core::get_setting(&conn, &generation_key).unwrap();
+        assert_eq!(persisted_again, persisted, "second retry does not bump");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

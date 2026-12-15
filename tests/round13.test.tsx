@@ -1183,4 +1183,229 @@ describe('round-52 #94 focus-tracker legs', () => {
       }
     }
   });
+
+  it('round-56 #94 tracker focus-THROW-then-HEAL leg: a tracker candidate whose focus() THROWS at unmount restore is cleared (no escape, focus strands on <body> instead of re-throwing at every later restore); after healing its focus(), a fresh dialog tracks it again and the restore lands on it', async () => {
+    const opener = makeOpener('openerThrowHeal56');
+    try {
+      opener.focus();
+      opener.blur(); // tracker = opener; mount-time focus is <body>
+      expect(document.activeElement).toBe(document.body);
+      const view = render(<Dialog onClose={() => {}} />);
+      expect(document.activeElement?.textContent).toBe('first');
+      // Poison ONLY the tracker candidate's focus for this restore.
+      let throwCalls = 0;
+      (opener as unknown as Record<string, unknown>).focus = () => {
+        throwCalls += 1;
+        throw new Error('tracker focus exploded56');
+      };
+      await act(async () => { view.unmount(); }); // must not throw out of cleanup
+      expect(throwCalls).toBe(1);
+      expect(document.activeElement).toBe(document.body); // cleared candidate: no resurrection, no escape
+      expect(document.activeElement).not.toBe(opener);
+      // Heal: drop the own throwing focus (prototype focus returns).
+      delete (opener as unknown as Record<string, unknown>).focus;
+      opener.focus();
+      expect(document.activeElement).toBe(opener); // heal precondition: focus works again
+      opener.blur(); // tracker re-stores the healed opener
+      const view2 = render(<Dialog onClose={() => {}} />);
+      expect(document.activeElement?.textContent).toBe('first');
+      await act(async () => { view2.unmount(); });
+      expect(document.activeElement).toBe(opener); // healed restore lands
+    } finally {
+      delete (opener as unknown as Record<string, unknown>).focus;
+      opener.remove();
+    }
+  });
+
+  it('round-56 #94 scroll-stop fixture + nested-throw leg: nested overflow scrollers — the INNER scroller (no tabbable descendants) is the tab stop and suppresses the outer; a hostile descendant (throwing matches/tabIndex reads) inside the inner scroller neither aborts the gather nor suppresses the inner stop; a lone scroller is itself the first stop', async () => {
+    const ScrollDialog: React.FC<{ hostile?: boolean }> = ({ hostile }) => {
+      const ref = useRef<HTMLDivElement>(null);
+      useModalFocus(true, ref, () => {});
+      return (
+        <div ref={ref} role="dialog">
+          <div data-outer-scroll>
+            <div data-inner-scroll>
+              <span>scroller text56</span>
+              {hostile ? <HostileButton /> : null}
+            </div>
+          </div>
+          <button>middle56</button>
+          <button>last56</button>
+        </div>
+      );
+    };
+    const HostileButton: React.FC = () => {
+      const ref = useRef<HTMLButtonElement>(null);
+      // Rendered normally; the test poisons its reads after mount via effect-free inline props below.
+      return <button ref={ref} type="button">hostile56</button>;
+    };
+    // jsdom cannot focus a no-tabindex div (Chrome can focus a scroll
+    // container), so the fixture spies on focus() ATTEMPTS: wrap/pull-in
+    // target selection is observable as which element's focus() the trap
+    // calls, even though the attempt cannot land in jsdom.
+    const poisonScrollers = (container: HTMLElement, hostile: boolean) => {
+      const outer = container.querySelector('[data-outer-scroll]') as HTMLElement;
+      const inner = container.querySelector('[data-inner-scroll]') as HTMLElement;
+      const focusCalls: HTMLElement[] = [];
+      for (const el of [outer, inner]) {
+        el.style.overflow = 'auto';
+        el.style.overflowY = 'auto';
+        Object.defineProperties(el, {
+          scrollHeight: { configurable: true, get: () => 1000 },
+          clientHeight: { configurable: true, get: () => 100 },
+          scrollWidth: { configurable: true, get: () => 0 },
+          clientWidth: { configurable: true, get: () => 100 },
+        });
+        el.focus = () => { focusCalls.push(el); };
+      }
+      if (hostile) {
+        const btn = inner.querySelector('button') as HTMLElement;
+        btn.matches = () => { throw new Error('hostile matches exploded56'); };
+        Object.defineProperty(btn, 'tabIndex', {
+          configurable: true,
+          get() { throw new Error('hostile tabIndex exploded56'); },
+        });
+      }
+      return { outer, inner, focusCalls };
+    };
+    // Phase A — nested scrollers, no hostile descendant: inner is the
+    // first stop (pull-in from <body> targets inner, never outer);
+    // Shift+Tab from <body> wraps to the last real button.
+    {
+      const view = render(<ScrollDialog />);
+      const { outer, inner, focusCalls } = poisonScrollers(view.container, false);
+      expect(inner).toBeTruthy();
+      (document.activeElement as HTMLElement)?.blur();
+      expect(document.activeElement).toBe(document.body);
+      fireEvent.keyDown(document, { key: 'Tab' });
+      expect(focusCalls).toEqual([inner]); // outer suppressed by the inner stop
+      expect(focusCalls).not.toContain(outer);
+      focusCalls.length = 0;
+      fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+      expect(document.activeElement).toBe(view.getByText('last56')); // reverse wrap end
+      await act(async () => { view.unmount(); });
+    }
+    // Phase B — hostile descendant inside the inner scroller: gather
+    // survives (no throw escapes), inner remains the pull-in target.
+    {
+      const view = render(<ScrollDialog hostile />);
+      const { inner, focusCalls } = poisonScrollers(view.container, true);
+      (document.activeElement as HTMLElement)?.blur();
+      expect(document.activeElement).toBe(document.body);
+      expect(() => fireEvent.keyDown(document, { key: 'Tab' })).not.toThrow();
+      expect(focusCalls).toEqual([inner]);
+      await act(async () => { view.unmount(); });
+    }
+    // Phase C — lone scroller (no nested stop, no tabbable descendants):
+    // the scroller itself is the first stop.
+    {
+      const LoneScrollDialog: React.FC = () => {
+        const ref = useRef<HTMLDivElement>(null);
+        useModalFocus(true, ref, () => {});
+        return (
+          <div ref={ref} role="dialog">
+            <div data-lone-scroll><span>lone56</span></div>
+            <button>only56</button>
+          </div>
+        );
+      };
+      const view = render(<LoneScrollDialog />);
+      const lone = view.container.querySelector('[data-lone-scroll]') as HTMLElement;
+      lone.style.overflow = 'auto';
+      lone.style.overflowY = 'auto';
+      Object.defineProperties(lone, {
+        scrollHeight: { configurable: true, get: () => 1000 },
+        clientHeight: { configurable: true, get: () => 100 },
+        scrollWidth: { configurable: true, get: () => 0 },
+        clientWidth: { configurable: true, get: () => 100 },
+      });
+      const loneFocusCalls: HTMLElement[] = [];
+      lone.focus = () => { loneFocusCalls.push(lone); };
+      (document.activeElement as HTMLElement)?.blur();
+      expect(document.activeElement).toBe(document.body);
+      fireEvent.keyDown(document, { key: 'Tab' });
+      expect(loneFocusCalls).toEqual([lone]);
+      await act(async () => { view.unmount(); });
+    }
+  });
+});
+
+describe('round-56 #94 landed-epoch twin (round13)', () => {
+  const summary56 = {
+    settings: true, hotkeysSkipped: false, autostartSkipped: false, refreshFailures: [],
+    playlists: 0, favorites: 0, wallpapers: 0, missingWorkshopIds: [],
+  };
+  it('fresher non-write landing during the gated read suppresses publish in all three arms (success / rollback / synthesis): a backup-import commit (settingsLandedSeq bump) during the gated verify/rollback read keeps the stale snapshot from publishing over the fresher local settings, while each arm still resolves correctly', async () => {
+    // Phase A — SUCCESS read gated.
+    {
+      useAppStore.setState({ settings: { fpsCap: 30, transitionType: 'keep-trans56' } as never });
+      let gets = 0;
+      let releaseVerify!: (v: unknown) => void;
+      const verifyGate = new Promise<unknown>((resolve) => { releaseVerify = resolve; });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'settings_update') return null;
+        if (cmd === 'backup_import') return summary56;
+        if (cmd === 'settings_get') {
+          gets += 1;
+          if (gets === 1) return verifyGate;
+          return { fpsCap: 120, transitionType: 'restored-trans56' };
+        }
+        return null;
+      });
+      const write = useAppStore.getState().updateSettings({ fpsCap: 60 } as never);
+      await vi.waitFor(() => expect(gets).toBe(1));
+      await useAppStore.getState().importBackup('/tmp/restore56.json');
+      releaseVerify({ fpsCap: 60, transitionType: 'stale-trans56' });
+      await expect(write).resolves.toBeUndefined();
+      expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, transitionType: 'keep-trans56' });
+    }
+    // Phase B — ROLLBACK re-read gated (verify rejects first).
+    {
+      useAppStore.setState({ settings: { fpsCap: 30, transitionType: 'keep-trans56' } as never });
+      let gets = 0;
+      let releaseRollback!: (v: unknown) => void;
+      const rollbackGate = new Promise<unknown>((resolve) => { releaseRollback = resolve; });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'settings_update') return null;
+        if (cmd === 'backup_import') return summary56;
+        if (cmd === 'settings_get') {
+          gets += 1;
+          if (gets === 1) throw new Error('verify down56-B13');
+          if (gets === 2) return rollbackGate;
+          return { fpsCap: 120, transitionType: 'restored-trans56' };
+        }
+        return null;
+      });
+      const write = useAppStore.getState().updateSettings({ fpsCap: 60 } as never);
+      await vi.waitFor(() => expect(gets).toBe(2));
+      await useAppStore.getState().importBackup('/tmp/restore56.json');
+      releaseRollback({ fpsCap: 60, transitionType: 'stale-trans56' });
+      await expect(write).resolves.toBeUndefined();
+      expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, transitionType: 'keep-trans56' });
+    }
+    // Phase C — SYNTHESIS (both reads fail; import lands during rollback).
+    {
+      useAppStore.setState({ settings: { fpsCap: 30, transitionType: 'keep-trans56' } as never });
+      let gets = 0;
+      let rejectRollback!: (e: unknown) => void;
+      const rollbackGate = new Promise<unknown>((_resolve, reject) => { rejectRollback = reject; });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'settings_update') return null;
+        if (cmd === 'backup_import') return summary56;
+        if (cmd === 'settings_get') {
+          gets += 1;
+          if (gets === 1) throw new Error('verify down56-C13');
+          if (gets === 2) return rollbackGate;
+          return { fpsCap: 120, transitionType: 'restored-trans56' };
+        }
+        return null;
+      });
+      const write = useAppStore.getState().updateSettings({ fpsCap: 60 } as never);
+      await vi.waitFor(() => expect(gets).toBe(2));
+      await useAppStore.getState().importBackup('/tmp/restore56.json');
+      rejectRollback(new Error('rollback down56-C13'));
+      await expect(write).resolves.toBeUndefined();
+      expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, transitionType: 'keep-trans56' });
+    }
+  });
 });

@@ -269,7 +269,13 @@ try { ensurePhotoFilterWriteTracking(); } catch { /* store unavailable at import
 // as a belt-and-braces path.)
 try {
   useAppStore.subscribe((state, prevState) => {
-    if (state.setPhotoFilter !== prevState.setPhotoFilter) ensurePhotoFilterWriteTracking();
+    // Guarded reads (round-56): a throwing setPhotoFilter getter on
+    // either snapshot must not escape the subscription into the store's
+    // setState — unreadable reads attempt the (internally guarded)
+    // re-wrap check instead of silently skipping it.
+    let filterChanged = false;
+    try { filterChanged = state.setPhotoFilter !== prevState.setPhotoFilter; } catch { filterChanged = true; }
+    if (filterChanged) ensurePhotoFilterWriteTracking();
     // Stamp each landed status snapshot (identity change): the sent
     // mirror only outranks the status while its stamp is newer.
     try {
@@ -883,6 +889,11 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
     const wasDisabled = prevPhotosFromDisabledRef.current;
     prevPhotosFromDisabledRef.current = photosFromDisabled;
     if (!wasDisabled || photosFromDisabled || !photosFromHadFocusRef.current) return;
+    // Focus never left the trigger: preserve the record instead of
+    // consuming it (round-56, DetailsDrawer favorite mirror), or a
+    // later disable-drop settle loses its recovery rights.
+    const trigger = photosFromWrapRef.current?.querySelector<HTMLElement>('.dropdown-trigger');
+    if (trigger && document.activeElement === trigger) return;
     photosFromHadFocusRef.current = false;
     if (document.activeElement !== document.body) return;
     photosFromWrapRef.current?.querySelector<HTMLElement>('.dropdown-trigger:not(:disabled)')?.focus();

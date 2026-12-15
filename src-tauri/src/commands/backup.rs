@@ -1125,7 +1125,7 @@ pub(crate) async fn drain_pending_monitor_refresh(
     app: &AppHandle,
     state: &AppState,
     extra: &[(String, WallpaperSource)],
-) {
+) -> Result<(), String> {
     // Peek, do not take: the queue is only rewritten at the end with the
     // entries this pass could not finish (DB error, updater shutdown).
     // Taking up front lost the whole queue when the photo service was not
@@ -1138,7 +1138,7 @@ pub(crate) async fn drain_pending_monitor_refresh(
     let mut queued = queued_snapshot.clone();
     queued.extend(extra.iter().cloned());
     if queued.is_empty() {
-        return;
+        return Ok(());
     }
     // Last source per monitor wins (a monitor materialized twice applies once).
     let mut by_monitor: BTreeMap<String, WallpaperSource> = BTreeMap::new();
@@ -1153,10 +1153,20 @@ pub(crate) async fn drain_pending_monitor_refresh(
         if !extra.is_empty() {
             queue_pending_monitor_refresh(extra.to_vec());
         }
-        return;
+        return Err(
+            "the photo service is not ready yet; the queued sources stay queued for a later drain"
+                .to_string(),
+        );
     };
-    // Entries that must stay queued for a later drain.
+    // Entries that must stay queued for a later drain, plus the first
+    // failure this pass surfaces to the caller (a failed show, an
+    // unverifiable persisted source, an updater-shutdown stop): the
+    // queue keeps the entries for a later retry either way, but a
+    // caller that specifically drained for a successor (playlist
+    // delete) must learn its successor did not land instead of
+    // reporting success over a display still showing the old source.
     let mut retained: Vec<(String, WallpaperSource)> = Vec::new();
+    let mut first_error: Option<String> = None;
     for (idx, (monitor_id, source)) in sources.iter().enumerate() {
         // Apply lock first, then recheck connected/updater *inside* it:
         // both are sampled under the lock an apply must hold, so a
@@ -1164,6 +1174,9 @@ pub(crate) async fn drain_pending_monitor_refresh(
         // for the lock cannot be missed by stale pre-lock samples.
         let _apply = crate::commands::monitor::lock_monitor_apply(monitor_id).await;
         if crate::commands::updater::updater_shutdown_requested() {
+            first_error.get_or_insert_with(|| {
+                "the updater shutdown began before the queued sources could be shown".to_string()
+            });
             retained.extend(sources[idx..].iter().cloned());
             break;
         }
@@ -1188,6 +1201,9 @@ pub(crate) async fn drain_pending_monitor_refresh(
                     "backup: could not verify the persisted source for {monitor_id} ({err}); \
                      keeping its materialized source queued for a later drain"
                 );
+                first_error.get_or_insert_with(|| {
+                    format!("could not verify the persisted source for {monitor_id}: {err}")
+                });
                 retained.push((monitor_id.clone(), source.clone()));
                 continue;
             }
@@ -1207,9 +1223,21 @@ pub(crate) async fn drain_pending_monitor_refresh(
         }
         match crate::commands::monitor::apply_source(app, state, &photo, monitor_id, source).await {
             Ok(()) => crate::scheduler::note_manual_rotation(Some(monitor_id), true),
-            Err(err) => tracing::warn!(
-                "backup: materialized source for {monitor_id} is persisted but was not shown ({err}); it applies on the next restore"
-            ),
+            Err(err) => {
+                // Surface the failure AND keep the entry queued: the
+                // persisted source still restores on the next
+                // launch/reconnect, but a caller draining for a
+                // successor must not report success while the display
+                // still shows the old source, and the next drain
+                // retries the show instead of having lost the intent.
+                tracing::warn!(
+                    "backup: materialized source for {monitor_id} is persisted but was not shown ({err}); keeping it queued for a later drain"
+                );
+                first_error.get_or_insert_with(|| {
+                    format!("could not show the queued source for {monitor_id}: {err}")
+                });
+                retained.push((monitor_id.clone(), source.clone()));
+            }
         }
     }
     // Rewrite the queue: retained entries (plus anything enqueued
@@ -1247,6 +1275,15 @@ pub(crate) async fn drain_pending_monitor_refresh(
             }
         }
         *queue = next;
+    } else {
+        first_error.get_or_insert_with(|| {
+            "the pending monitor-refresh queue lock was poisoned; the queued sources stay queued"
+                .to_string()
+        });
+    }
+    match first_error {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
 }
 
@@ -3136,16 +3173,32 @@ pub fn apply_backup(
     // album keeps its stored blurhash when the backup carries none (older
     // backups, or a cover-less entry), instead of the upsert wiping it
     // whenever the backup carries a cover URL. Keyed canonically so a
-    // legacy non-canonical stored slug still matches.
-    let existing_albums: std::collections::HashMap<String, SavedAlbumRow> =
-        list_saved_albums_tolerant(conn)
-            .into_iter()
-            .map(|row| {
-                let key = truongpaper_core::parse_album_slug(&row.album_slug)
-                    .unwrap_or_else(|| row.album_slug.clone());
-                (key, row)
-            })
-            .collect();
+    // legacy non-canonical stored slug still matches. The row kept per
+    // canonical slug is the one the bulk upsert will actually survive
+    // on (mirroring `upsert_saved_albums_bulk`'s legacy merge, in the
+    // same `added_at, album_slug` order): the exact-slug row when one
+    // exists, otherwise the FIRST legacy twin (the one renamed onto the
+    // canonical slug; later twins are deleted). A plain `collect()`
+    // kept the LAST twin instead, pairing the backup cover with a
+    // deleted twin's blurhash.
+    let existing_albums: std::collections::HashMap<String, SavedAlbumRow> = {
+        let mut by_canonical: std::collections::HashMap<String, SavedAlbumRow> =
+            std::collections::HashMap::new();
+        for row in list_saved_albums_tolerant(conn) {
+            let key = truongpaper_core::parse_album_slug(&row.album_slug)
+                .unwrap_or_else(|| row.album_slug.clone());
+            if row.album_slug == key {
+                // Exact-slug survivor: wins over every legacy twin,
+                // whenever it appears in the scan.
+                by_canonical.insert(key, row);
+            } else {
+                // First legacy twin wins (the rename survivor); later
+                // twins never overwrite it.
+                by_canonical.entry(key).or_insert(row);
+            }
+        }
+        by_canonical
+    };
     let mut invalid_album_slugs = 0usize;
     let mut overlong_album_entries = 0usize;
     let mut albums_truncated = false;
@@ -4654,6 +4707,36 @@ mod tests {
     }
 
     #[test]
+    fn missing_candidate_existence_uses_the_candidate_spelling() {
+        // Slice-97 leg: the missing-workshop report keys existence off
+        // the CANDIDATE id's canonical spelling, not the entry's own
+        // `wallpaper_id` spelling. A local-spelled entry carrying
+        // `workshop_id` 100002 is NOT missing when the destination
+        // holds that wallpaper under a zero-padded stored spelling;
+        // a workshop-spelled entry with no `workshop_id` field still
+        // reports its (zero-stripped) candidate as missing.
+        let dst = test_db();
+        add_wallpaper(&dst, "workshop:000100002", Some("100002"));
+        let mut b = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        b.library_index.push(LibraryIndexEntry {
+            wallpaper_id: "local:item-a".into(),
+            title: "A".into(),
+            workshop_id: Some("100002".into()),
+        });
+        b.library_index.push(LibraryIndexEntry {
+            wallpaper_id: "workshop:000100003".into(),
+            title: "B".into(),
+            workshop_id: None,
+        });
+        let (summary, _) = apply_backup(&dst, &b).unwrap();
+        assert_eq!(
+            summary.missing_workshop_ids,
+            vec!["100003".to_string()],
+            "100002 exists under its candidate spelling; 100003 is reported stripped"
+        );
+    }
+
+    #[test]
     fn photo_filter_and_favorites_survive_a_move_to_a_new_machine() {
         let photo = |id: &str| truongpaper_core::NewCachedPhoto {
             id: id.into(),
@@ -4875,6 +4958,65 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].preset_id, preset.preset_id);
         assert_eq!(kept[0].name, preset.name);
+    }
+
+    #[test]
+    fn deferred_favorites_props_presets_twins_claim_only_after_store() {
+        // Slice-97 legs: a deferred entry's canonical key is claimed
+        // only after the entry is actually staged — a rejected first
+        // spelling (overlong favorite/preset id, empty properties map)
+        // must not block its later valid twin from deferring, for
+        // favorites, properties and presets alike.
+        let dst = test_db();
+        let mut b = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        let overlong = format!("workshop:{}100002", "0".repeat(300));
+        b.favorites = vec![overlong.clone(), "workshop:100002".into()];
+        // Whitespace twin sorting first carries an empty map: stored
+        // nothing, claims nothing.
+        b.wallpaper_properties
+            .insert(" workshop:100002".into(), Map::new());
+        b.wallpaper_properties.insert(
+            "workshop:100002".into(),
+            [("speed".to_string(), json!(3))].into_iter().collect(),
+        );
+        // Overlong twin sorting first is dropped at staging, claims
+        // nothing against the valid twin behind it.
+        let preset = |id: &str| WallpaperPreset {
+            preset_id: id.into(),
+            wallpaper_id: "workshop:100002".into(),
+            name: "A".into(),
+            properties: Map::new(),
+            adjustments: UniversalAdjustments::default(),
+        };
+        b.wallpaper_presets
+            .insert(overlong.clone(), vec![preset("p-overlong")]);
+        b.wallpaper_presets
+            .insert("workshop:100002".into(), vec![preset("p1")]);
+        apply_backup(&dst, &b).unwrap();
+        let pending: PendingWallpaperCustomizations =
+            truongpaper_core::get_setting(&dst, SETTING_PENDING_WALLPAPER_CUSTOMIZATIONS)
+                .unwrap()
+                .unwrap();
+        let entry = &pending.wallpapers["workshop:100002"];
+        assert!(entry.favorite, "the valid favorite twin deferred");
+        assert_eq!(
+            entry.properties.as_ref().unwrap()["speed"],
+            json!(3),
+            "the non-empty properties twin deferred"
+        );
+        assert_eq!(
+            entry.presets.len(),
+            1,
+            "the valid presets twin deferred (not the overlong first spelling)"
+        );
+        assert_eq!(entry.presets[0].preset_id, "p1");
+        // Arrival applies the whole deferred entry exactly once.
+        add_wallpaper(&dst, "workshop:100002", Some("100002"));
+        apply_pending_wallpaper_customizations(&dst).unwrap();
+        let row = db::get_wallpaper(&dst, "workshop:100002").unwrap().unwrap();
+        assert!(row.is_favorite);
+        assert_eq!(row.user_properties()["speed"], json!(3));
+        assert_eq!(list_presets(&dst, "workshop:100002").unwrap().len(), 1);
     }
 
     #[test]
@@ -5844,6 +5986,57 @@ mod tests {
         // Order is the saved added_at order, not slug-alphabetical.
         assert_eq!(rows[0].album_slug, "kept");
         assert_eq!(rows[1].album_slug, "fresh");
+    }
+
+    #[test]
+    fn saved_album_blurhash_fallback_comes_from_the_survivor_row() {
+        // Survivor-consistent fallback: two legacy twins canonicalize
+        // to `cape-horn` and no exact-slug row exists, so the bulk
+        // upsert renames the FIRST legacy twin (in added_at order) onto
+        // `cape-horn` and deletes the other. The blurhash kept for a
+        // blurhash-less backup cover must be that survivor's — not the
+        // deleted twin's (the old last-wins snapshot pairing).
+        let dst = test_db();
+        for (slug, hash, added_at) in [
+            ("Cape-Horn", "first-legacy-hash", 100i64),
+            ("CAPE-HORN", "second-legacy-hash", 200i64),
+        ] {
+            dst.execute(
+                "INSERT INTO saved_albums (album_slug, title, album_url, \
+                 cover_thumbnail_url, cover_blurhash, added_at) \
+                 VALUES (?1, 'Legacy', ?2, NULL, ?3, ?4)",
+                params![
+                    slug,
+                    format!("https://iantruongphotography.com/album/{slug}"),
+                    hash,
+                    added_at
+                ],
+            )
+            .unwrap();
+        }
+        let mut backup = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        backup.saved_albums = vec![SavedAlbumBackup {
+            album_slug: "cape-horn".into(),
+            title: "Cape Horn".into(),
+            album_url: "https://iantruongphotography.com/album/cape-horn".into(),
+            description: None,
+            category: None,
+            cover_thumbnail_url: Some("https://iantruongphotography.com/new.jpg".into()),
+            cover_blurhash: None,
+            added_at: None,
+            image_count: None,
+            is_enabled: true,
+        }];
+        apply_backup(&dst, &backup).unwrap();
+        let rows = truongpaper_core::list_saved_albums(&dst).unwrap();
+        assert_eq!(rows.len(), 1, "legacy twins merged into the canonical row");
+        assert_eq!(rows[0].album_slug, "cape-horn");
+        assert_eq!(
+            rows[0].cover_blurhash.as_deref(),
+            Some("first-legacy-hash"),
+            "the blurhash comes from the rename-survivor twin"
+        );
+        assert_eq!(rows[0].added_at, 100, "the survivor row's added_at stands");
     }
 
     #[test]

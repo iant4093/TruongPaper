@@ -905,3 +905,39 @@ describe('round-52 #95 updatesUi legs', () => {
     expect(installMock).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('round-56 #96 same-tick double Check/Install', () => {
+  it('same-tick DOUBLE Check: two activations in ONE tick (rendered Checking… flag cannot have updated between them) start exactly ONE check; after it settles a fresh click checks again', async () => {
+    let releaseCheck!: (v: unknown) => void;
+    const checkGate = new Promise<unknown>((resolve) => { releaseCheck = resolve; });
+    checkMock.mockImplementation(() => checkGate);
+    await renderSettings();
+    await act(async () => {
+      fireEvent.click(checkBtn());
+      fireEvent.click(checkBtn());
+    });
+    expect(checkMock).toHaveBeenCalledTimes(1); // live gate refuses the twin
+    await act(async () => { releaseCheck(null); });
+    await vi.waitFor(() => expect(statusText()).toBe('You are on the latest version'));
+    checkMock.mockResolvedValue(null);
+    await act(async () => { fireEvent.click(checkBtn()); });
+    expect(checkMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('same-tick DOUBLE Install: two activations in ONE tick start exactly ONE install; the second click is refused by the live installing gate', async () => {
+    availableMock.mockReturnValue(FAKE_UPDATE);
+    let releaseInstall!: () => void;
+    const installGate = new Promise<void>((resolve) => { releaseInstall = resolve; });
+    installMock.mockImplementation(() => installGate);
+    await renderSettings();
+    const installBtn = () => screen.getByRole('button', { name: /Install 9\.9\.9/ });
+    await act(async () => {
+      fireEvent.click(installBtn());
+      fireEvent.click(installBtn());
+    });
+    expect(installMock).toHaveBeenCalledTimes(1);
+    await act(async () => { releaseInstall(); });
+    await act(async () => {});
+    expect(installMock).toHaveBeenCalledTimes(1);
+  });
+});

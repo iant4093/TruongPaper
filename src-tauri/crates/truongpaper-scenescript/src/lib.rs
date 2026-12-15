@@ -4543,20 +4543,27 @@ globalThis.__WEColor = {
                     // line comment on an earlier line, so candidates
                     // found beyond that terminator (inside its text)
                     // are discarded in favour of this snapshot.
+                    // Round-56: every other exit restores the same
+                    // snapshot -- a quote/backtick or */ met before
+                    // that //, and the BOF fallthrough, likewise end
+                    // the search in earlier-line text, so a fake /*
+                    // there (// don't /*x) must not replace the
+                    // opener on the --> side of the terminator.
                     let snapOpen50 = -1;
                     let snapHadLT50 = false;
                     while (j50 >= 0) {
                         const cj50 = src[j50];
                         if (isLineTerm43(cj50)) { snapOpen50 = open50; snapHadLT50 = openHadLT50; hadLT50 = true; j50--; continue; }
-                        if (cj50 === '\'' || cj50 === '"' || cj50 === '`') break;
+                        if (cj50 === '\'' || cj50 === '"' || cj50 === '`') { if (snapOpen50 >= 0) { open50 = snapOpen50; openHadLT50 = snapHadLT50; } break; }
                         if ((cj50 === '/' && src[j50 + 1] === '/') || (cj50 === '<' && src[j50 + 1] === '!' && src[j50 + 2] === '-' && src[j50 + 3] === '-')) {
                             if (snapOpen50 >= 0) { open50 = snapOpen50; openHadLT50 = snapHadLT50; }
                             break;
                         }
                         if (cj50 === '/' && src[j50 + 1] === '*') { open50 = j50; openHadLT50 = hadLT50; j50--; continue; }
-                        if (cj50 === '*' && src[j50 + 1] === '/') break;
+                        if (cj50 === '*' && src[j50 + 1] === '/') { if (snapOpen50 >= 0) { open50 = snapOpen50; openHadLT50 = snapHadLT50; } break; }
                         j50--;
                     }
+                    if (snapOpen50 >= 0) { open50 = snapOpen50; openHadLT50 = snapHadLT50; }
                     if (open50 < 0) return false;
                     if (openHadLT50) return true;
                     k50 = open50 - 1;
@@ -22882,6 +22889,49 @@ export function update(v) { return v; }",
         )
         .unwrap();
         assert_eq!(step(&e)["ok55"], "20function:5");
+    }
+
+    #[test]
+    fn round56_html_close_pre_lt_snapshot_restores() {
+        // Round-56: __isHtmlClose50's backward opener search must
+        // restore the pre-LineTerminator snapshot on every exit
+        // (quote/backtick, */, BOF), not only on the // / <!-- break.
+        // A fake /* past the terminator inside a preceding line
+        // comment (// don't /*x) otherwise keeps the fake opener's
+        // openHadLT=true instead of the snapshot's false, misreading the
+        // mid-line /*r*/--> on the next line as an HTML-close
+        // comment and hiding 2000 declarators from the cap. The
+        // small twins evaluate --> as operators (b-- > 0).
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(30));
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const cnames = (n) => Array.from({ length: n }, (_, i) => 'c' + i).join(',');
+                 parts.push(att(() => String(eval("// don't /*x\nvar b=8; let a=b/*r*/-->0," + cnames(2000) + ";a"))));
+                 parts.push(att(() => String(Function("// don't /*x\nvar b=8; let a=b/*r*/-->0," + cnames(2000) + ";return a")())));
+                 parts.push(att(() => String(eval("// say \"hi /*x\nvar b=8; let a=b/*r*/-->0," + cnames(2000) + ";a"))));
+                 parts.push(att(() => String(eval("// ` /*x\nvar b=8; let a=b/*r*/-->0," + cnames(2000) + ";a"))));
+                 parts.push(att(() => String(Function("// ` /*x\nvar b=8; let a=b/*r*/-->0," + cnames(2000) + ";return a")())));
+                 parts.push(att(() => String(eval("// */ /*x\nvar b=8; let a=b/*r*/-->0," + cnames(2000) + ";a"))));
+                 parts.push(att(() => String(Function("// */ /*x\nvar b=8; let a=b/*r*/-->0," + cnames(2000) + ";return a")())));
+                 parts.push(att(() => String(eval("/a[/*]x/\nvar b=8; let a=b/*r*/-->0," + cnames(2000) + ";a"))));
+                 parts.push(att(() => String(eval("// don't /*x\nvar b=8; let a=b/*r*/-->0,c0=3; a+b+c0"))));
+                 parts.push(att(() => String(eval("// say \"hi /*x\nvar b=8; let a=b/*r*/-->0,c0=3; a+b+c0"))));
+                 parts.push(att(() => String(eval("// ` /*x\nvar b=8; let a=b/*r*/-->0,c0=3; a+b+c0"))));
+                 parts.push(att(() => String(eval("// */ /*x\nvar b=8; let a=b/*r*/-->0,c0=3; a+b+c0"))));
+                 parts.push(att(() => String(eval("/a[/*]x/\nvar b=8; let a=b/*r*/-->0,c0=3; a+b+c0"))));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|11|11|11|11|11"
+        );
     }
 
     #[test]

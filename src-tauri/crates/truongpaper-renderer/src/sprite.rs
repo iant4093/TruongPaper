@@ -140,22 +140,29 @@ impl SpriteSheet {
                     }
                     outside
                 };
-                // Any zero axis — or same-direction collinear axes —
-                // collapses the frame to a point: the old both-zero
-                // test left a single-axis (line-degenerate) rect
-                // mapping the whole quad onto a one-texel streak along
-                // the edge. The cross/dot products run in f64 like the
-                // SAT test. Antiparallel axes keep the clamp-fold
-                // handling above (the skewed-frame case): their folds
-                // still land every corner inside the texture.
+                // Any zero axis — or collinear axes in EITHER
+                // direction — collapses the frame to a point: the old
+                // both-zero test left a single-axis (line-degenerate)
+                // rect mapping the whole quad onto a one-texel streak
+                // along the edge, and the same-direction-only test
+                // kept antiparallel frames (a zero-area parallelogram
+                // whose clamp folds land on a line inside the
+                // texture) mapping onto that line. The cross products
+                // run in f64 like the SAT test.
+                // Detection runs on BOTH the raw axes and the clamped
+                // axes actually sampled: clamping can zero or collinear-
+                // fold an axis whose raw form was fine (frame edge past
+                // the texture), and that folded line must collapse too.
+                let cross_raw = u_axis_raw.x as f64 * v_axis_raw.y as f64
+                    - u_axis_raw.y as f64 * v_axis_raw.x as f64;
+                let cross_clamped =
+                    u_axis.x as f64 * v_axis.y as f64 - u_axis.y as f64 * v_axis.x as f64;
                 let degenerate = u_axis_raw == Vec2::ZERO
                     || v_axis_raw == Vec2::ZERO
-                    || ((u_axis_raw.x as f64 * v_axis_raw.y as f64
-                        - u_axis_raw.y as f64 * v_axis_raw.x as f64)
-                        == 0.0
-                        && (u_axis_raw.x as f64 * v_axis_raw.x as f64
-                            + u_axis_raw.y as f64 * v_axis_raw.y as f64)
-                            > 0.0);
+                    || u_axis == Vec2::ZERO
+                    || v_axis == Vec2::ZERO
+                    || cross_raw == 0.0
+                    || cross_clamped == 0.0;
                 let (origin, u_axis, v_axis) = if wholly_outside || degenerate {
                     (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO)
                 } else {
@@ -677,6 +684,9 @@ mod tests {
         // Skewed frame whose origin+u corner (250, 50) lies far outside
         // the 100x100 texture while origin, origin+v and origin+v+u
         // clamp inside: the (1, 0) UV corner must not sample outside.
+        // Round56: its axes are antiparallel (zero-area), so the frame
+        // now collapses to a point instead of mapping the quad onto
+        // the clamped line segment.
         let skewed = TexFrameInfo {
             image_id: 0,
             frametime: 1.0,
@@ -688,10 +698,48 @@ mod tests {
             height: 0.0,
         };
         let s = SpriteSheet::new(&[skewed, frame(0.0, 0.0, 4.0, 4.0, 1.0)], 100, 100).unwrap();
-        let at_10 = s.map_uv(0, [1.0, 0.0]);
-        assert_eq!(at_10, [1.0, 0.5]);
-        let at_11 = s.map_uv(0, [1.0, 1.0]);
-        assert!(at_11[0] >= 0.0 && at_11[0] <= 1.0 && at_11[1] >= 0.0 && at_11[1] <= 1.0);
+        let (rot, tr) = s.frame_uniforms(0);
+        assert_eq!(rot, Vec4::ZERO, "antiparallel frame must collapse");
+        assert_eq!(tr, Vec2::ZERO);
+        assert_eq!(s.map_uv(0, [1.0, 0.0]), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn round56_antiparallel_and_clamped_collinear_frames_collapse() {
+        // Antiparallel axes fully inside the texture: a zero-area
+        // parallelogram (segment (8,8)-(16,8)-(0,8)) must collapse,
+        // not map the quad onto the segment.
+        let anti = TexFrameInfo {
+            image_id: 0,
+            frametime: 1.0,
+            x: 8.0,
+            y: 8.0,
+            width: 8.0,
+            width_y: 0.0,
+            height_x: -8.0,
+            height: 0.0,
+        };
+        let s = SpriteSheet::new(&[anti, frame(0.0, 0.0, 4.0, 4.0, 1.0)], 16, 16).unwrap();
+        let (rot, tr) = s.frame_uniforms(0);
+        assert_eq!(rot, Vec4::ZERO);
+        assert_eq!(tr, Vec2::ZERO);
+        // Raw axes are not collinear, but clamping folds the U axis
+        // to zero (origin+v+u clamps back onto origin+v): the
+        // sampled axes are degenerate and must collapse too.
+        let folded = TexFrameInfo {
+            image_id: 0,
+            frametime: 1.0,
+            x: 12.0,
+            y: 0.0,
+            width: 8.0,
+            width_y: 8.0,
+            height_x: 8.0,
+            height: -8.0,
+        };
+        let s = SpriteSheet::new(&[folded, frame(0.0, 0.0, 4.0, 4.0, 1.0)], 16, 16).unwrap();
+        let (rot, tr) = s.frame_uniforms(0);
+        assert_eq!(rot, Vec4::ZERO, "clamped-zero U axis must collapse");
+        assert_eq!(tr, Vec2::ZERO);
     }
 
     #[test]

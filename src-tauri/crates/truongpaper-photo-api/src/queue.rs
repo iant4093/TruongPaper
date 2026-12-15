@@ -371,14 +371,18 @@ fn kept_sweep_decision(
     match &row {
         // Filtered out: only decidable when a cached row carries the metadata.
         Some(row) => {
+            // Orientation mismatch alone never deletes kept copies:
+            // it is a filter-setting attribute compared against the
+            // row's stored orientation STRING, which can be stale,
+            // non-canonical, or unparseable (`Orientation::parse`
+            // failing read as a mismatch against every required
+            // orientation) — and a kept copy here may be the sole
+            // secured copy of the photo (no usable final exists: that
+            // case returned `DeleteId` above). Album/featured
+            // membership is intrinsic row data; orientation is not
+            // proof enough to destroy the only copy. Aged copies are
+            // still reconciled per-file below.
             let filtered_out = (filter.featured_only && !row.featured)
-                // Canonical orientation (`portrait` only maps to
-                // Portrait; anything else is Landscape) — compare
-                // typed values, not the raw filter string against
-                // the stored one (`PORTRAIT`/`bogus` spellings).
-                || filter
-                    .orientation()
-                    .is_some_and(|req| Orientation::parse(&row.orientation) != Some(req))
                 || (!filter.album_slugs.is_empty()
                     && !valid_slugs.iter().any(|s| s == &row.album_slug));
             if currently_displayed_ids.iter().any(|d| d == id) || row.is_favorite {
@@ -423,7 +427,8 @@ fn kept_sweep_decision(
 /// Reconciles kept replacements at refill start. A kept file is only worth keeping
 /// while it is the ONLY copy of a photo a later attempt may still need: it is deleted
 /// when the photo is blacklisted, when a cached row exists and the photo no longer
-/// matches the active filter (album/featured/orientation), when a usable final file
+/// matches the active filter (album/featured — orientation mismatch alone never
+/// deletes a kept copy, see `kept_sweep_decision`), when a usable final file
 /// already sits on disk (the kept copy is a duplicate), or when the kept file itself
 /// is unusable (empty/oversized — per-FILE: only the bad sibling goes, never its
 /// usable kept siblings; a metadata error is not "empty" and deletes nothing by
@@ -4406,6 +4411,63 @@ mod tests {
         }
         sweep_kept_files(&photos_dir, &db, &city, &[]).await;
         assert!(kept.exists(), "favorite kept copy must survive");
+    }
+
+    #[tokio::test]
+    async fn sweep_kept_files_orientation_mismatch_keeps_young_sole_copy() {
+        // An orientation mismatch (proven by dims, or unreadable from
+        // the stored orientation string) must not delete the sole
+        // secured kept copy: only album/featured membership (and the
+        // aged-out per-file rule) reconcile kept copies here.
+        let dir = TempDir::new();
+        let db = new_db();
+        let photos_dir = dir.0.join("wallpapers/photos");
+        std::fs::create_dir_all(&photos_dir).unwrap();
+        {
+            let conn = db.lock();
+            upsert_cached_photo(
+                &conn,
+                &NewCachedPhoto {
+                    id: "p1".into(),
+                    rel_path: "wallpapers/photos/p1.jpg".into(),
+                    album_slug: "nature".into(),
+                    album_url: "https://iantruongphotography.com/album/nature".into(),
+                    featured: false,
+                    fallback_used: false,
+                    width: 100,
+                    height: 50,
+                    bytes: 100,
+                    downloaded_at: 1,
+                },
+            )
+            .unwrap();
+        }
+        let kept = photos_dir.join("p1.jpg.kept");
+        std::fs::write(&kept, vec![0u8; 100]).unwrap();
+        let mut portrait = filter(&[]);
+        portrait.required_orientation = Some("portrait".to_string());
+        sweep_kept_files(&photos_dir, &db, &portrait, &[]).await;
+        assert!(
+            kept.exists(),
+            "landscape row under a portrait filter must keep its young sole kept copy"
+        );
+        // Unparseable stored orientation under a landscape filter: the
+        // parse failing is unknown, not a mismatch.
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE photos_cache SET orientation = 'bogus' WHERE id = 'p1'",
+                [],
+            )
+            .unwrap();
+        }
+        let mut landscape = filter(&[]);
+        landscape.required_orientation = Some("landscape".to_string());
+        sweep_kept_files(&photos_dir, &db, &landscape, &[]).await;
+        assert!(
+            kept.exists(),
+            "unparseable stored orientation must not delete the sole kept copy"
+        );
     }
 
     #[tokio::test]

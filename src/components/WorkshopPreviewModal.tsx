@@ -117,6 +117,34 @@ const safeIsCancelMessage = (err: unknown): boolean => {
   try { return isCancelMessage(err); } catch { return false; }
 };
 
+/** Guarded activeElement/body reads + focus for the modal's settle
+ *  paths: a throwing document read reads as no active element / not
+ *  stranded, and a throwing focus() reads as not landed — instead of
+ *  escaping requestCancel/startDownload/Apply (before their marks
+ *  are set) or a settle effect/rAF frame. */
+const safeActiveElement = (): unknown => {
+  try { return document.activeElement; } catch { return null; }
+};
+const safeDocumentBody = (): unknown => {
+  try { return document.body; } catch { return null; }
+};
+const safeFocusIsBody = (): boolean => {
+  try {
+    const body: unknown = safeDocumentBody();
+    return body !== null && body !== undefined && safeActiveElement() === body;
+  } catch { return false; }
+};
+const safeHadFocusOn = (el: unknown): boolean => {
+  try { return !!el && safeActiveElement() === el; } catch { return false; }
+};
+const safeFocusElement = (el: unknown): boolean => {
+  try {
+    if (!el || typeof (el as { focus?: unknown }).focus !== 'function') return false;
+    (el as HTMLElement).focus();
+    return true;
+  } catch { return false; }
+};
+
 /**
  * Linear single-pass BBCode tag strip: removes `[tag]...[/tag]`-style
  * bracket tokens (`[x]` where x is non-empty and contains no `]`), exactly
@@ -653,6 +681,18 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     // supply) later external download handoffs in this one.
     downloadFocusOriginRef.current = null;
     downloadFinishedAwaitingInstallRef.current = null;
+    // ALL remaining focus/progress records from the previous episode
+    // reset too: had-focus booleans, the captured Cancel button, the
+    // backdrop-press origin, any scheduled settle refocus (sequence
+    // bump), and the progress-transition baseline — a record minted
+    // under the old preview must never supply/veto a handoff (or
+    // steal focus) in the new one.
+    cancelHadFocusRef.current = false;
+    downloadHadFocusRef.current = false;
+    downloadCancelBtnRef.current = null;
+    settleRefocusSeqRef.current += 1;
+    backdropPressRef.current = null;
+    prevProgressStateRef.current = undefined;
     const pid = guardedPreviewId ?? undefined;
     const prevPid = prevEpisodeIdRef.current;
     prevEpisodeIdRef.current = pid;
@@ -891,7 +931,9 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // clears a preserved mark when the transition already happened.
   const requestCancel = (sourceEl?: HTMLElement) => {
     if (!guardedPreviewId || cancelling || isDownloadCancelling(guardedPreviewId)) return;
-    const hadFocus = !!sourceEl && document.activeElement === sourceEl;
+    // Guarded had-focus read BEFORE the marks below: a throwing
+    // activeElement read degrades to no-focus-proof, marks still set.
+    const hadFocus = safeHadFocusOn(sourceEl);
     const cancellingFor = guardedPreviewId;
     const attempt = nextAttemptToken(cancellingFor, 'cancel');
     // A settle from a superseded preview/attempt must not clear the current
@@ -964,7 +1006,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   };
   const startDownload = async (source: WorkshopDownloadSource, sourceEl?: HTMLElement) => {
     if (!guardedPreviewId || startingSnapshot.has(guardedPreviewId) || isDownloadRetrying(guardedPreviewId)) return;
-    const hadFocus = !!sourceEl && document.activeElement === sourceEl;
+    const hadFocus = safeHadFocusOn(sourceEl);
     downloadHadFocusRef.current = hadFocus;
     const startedFor = guardedPreviewId;
     const startToken = nextAttemptToken(startedFor, 'start');
@@ -1084,14 +1126,22 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     const schedule = typeof requestAnimationFrame === 'function'
       ? (cb: () => void) => requestAnimationFrame(cb)
       : (cb: () => void) => window.setTimeout(cb, 0);
-    schedule(() => {
+    const runSettleRefocus = () => {
+      // Whole-frame guarded: a throwing read (isConnected/contains/
+      // disabled/querySelector/textContent/activeElement) or focus()
+      // in the frame degrades that step instead of escaping the rAF.
+      try {
       if (refocusSeq !== settleRefocusSeqRef.current) return;
       // Attempt-token recheck at fire time: a superseded attempt's delayed
       // refocus must not steal focus for the newer attempt/preview.
-      if (stillCurrent && !stillCurrent()) return;
+      let stillOk = true;
+      try { stillOk = !stillCurrent || stillCurrent(); } catch { stillOk = false; }
+      if (!stillOk) return;
       const dialog = dialogRef.current;
-      if (!dialog?.isConnected || currentInspectedWorkshopId() === null) return;
-      if (document.activeElement !== document.body) return;
+      let dialogConnected = false;
+      try { dialogConnected = !!dialog?.isConnected; } catch { dialogConnected = false; }
+      if (!dialog || !dialogConnected || currentInspectedWorkshopId() === null) return;
+      if (!safeFocusIsBody()) return;
       // Prefer the ORIGINATING button that failed (the Steam button when the
       // Steam start failed, GG only when GG was the one pressed): the old
       // primary-first chain always landed on the GGNetwork button, so a
@@ -1102,22 +1152,38 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
       // re-resolve the CURRENT button for the originating source then, so
       // a Steam-started failure lands on Retry with Steam, not the
       // re-mounted GGNetwork primary.
+      const downloadButtons: HTMLButtonElement[] = ((): HTMLButtonElement[] => {
+        try { return [...dialog.querySelectorAll<HTMLButtonElement>('.workshop-download-actions button:not(:disabled)')]; }
+        catch { return []; }
+      })();
       const originBySource = originSource
-        ? [...dialog.querySelectorAll<HTMLButtonElement>('.workshop-download-actions button:not(:disabled)')].find((b) => {
-          const label = b.textContent ?? '';
+        ? downloadButtons.find((b) => {
+          let label = '';
+          try { label = typeof b.textContent === 'string' ? b.textContent : ''; } catch { label = ''; }
           return originSource === 'steam'
             ? /Steam/.test(label) && !/GGNetwork/.test(label)
             : /GGNetwork/.test(label);
         }) ?? null
         : null;
-      const origin = (preferred?.isConnected && dialog.contains(preferred)
-        && !(preferred as HTMLButtonElement).disabled ? preferred : null) ?? originBySource;
+      let preferredUsable: HTMLElement | null = null;
+      try {
+        preferredUsable = preferred?.isConnected && dialog.contains(preferred)
+          && !(preferred as HTMLButtonElement).disabled ? preferred : null;
+      } catch { preferredUsable = null; }
+      const origin = preferredUsable ?? originBySource;
+      const queryDialog = (selector: string): HTMLElement | null => {
+        try { return dialog.querySelector<HTMLElement>(selector); } catch { return null; }
+      };
       const successor = origin
-        ?? dialog.querySelector<HTMLElement>('.button-primary:not(:disabled)')
-        ?? dialog.querySelector<HTMLElement>('[aria-label="Close preview"]')
-        ?? dialog.querySelector<HTMLElement>('.workshop-download-actions button:not(:disabled)');
-      successor?.focus();
-    });
+        ?? queryDialog('.button-primary:not(:disabled)')
+        ?? queryDialog('[aria-label="Close preview"]')
+        ?? queryDialog('.workshop-download-actions button:not(:disabled)');
+      safeFocusElement(successor);
+      } catch { /* guarded rAF frame */ }
+    };
+    try { schedule(runSettleRefocus); } catch {
+      try { window.setTimeout(runSettleRefocus, 0); } catch { /* guarded schedule */ }
+    }
   }
   // Downloading→finished: the focused Cancel button unmounts (or its
   // Cancelling… disable already dropped focus), stranding focus on <body>.
@@ -1144,28 +1210,42 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     if (prev !== 'downloading' && progressState === 'downloading') {
       const hadStartingFocus = cancelHadFocusRef.current || downloadHadFocusRef.current;
       downloadHadFocusRef.current = false;
-      if (hadStartingFocus && document.activeElement === document.body) {
+      if (hadStartingFocus && safeFocusIsBody()) {
         const handoffSeq = ++settleRefocusSeqRef.current;
-        requestAnimationFrame(() => {
-          if (handoffSeq !== settleRefocusSeqRef.current) return;
-          if (originForPreview && !originStillCurrent()) return;
-          if (previewWorkshopId && !isCurrentInspectedWorkshop(previewWorkshopId)) return;
-          if (document.activeElement === document.body) {
-            // A disabled (cancel-in-flight) Cancel button's focus() is a
-            // no-op that would strand focus on <body> and supersede the
-            // cancel-ack refocus: only focus it when enabled, otherwise
-            // fall back to Close (then any enabled button).
-            const cancelBtn = downloadCancelBtnRef.current;
-            const cancelTarget = cancelBtn && !cancelBtn.disabled ? cancelBtn : null;
-            (cancelTarget
-              ?? dialogRef.current?.querySelector<HTMLElement>('[aria-label="Close preview"]')
-              ?? dialogRef.current?.querySelector<HTMLElement>('.button:not(:disabled)'))?.focus();
-          }
-        });
+        const runHandoff = () => {
+          // Whole-frame guarded: throwing token/activeElement/disabled/
+          // querySelector/focus reads degrade instead of escaping rAF.
+          try {
+            if (handoffSeq !== settleRefocusSeqRef.current) return;
+            let originOk = true;
+            try { originOk = !originForPreview || originStillCurrent(); } catch { originOk = false; }
+            if (!originOk) return;
+            if (previewWorkshopId && !isCurrentInspectedWorkshop(previewWorkshopId)) return;
+            if (safeFocusIsBody()) {
+              // A disabled (cancel-in-flight) Cancel button's focus() is a
+              // no-op that would strand focus on <body> and supersede the
+              // cancel-ack refocus: only focus it when enabled, otherwise
+              // fall back to Close (then any enabled button).
+              const cancelBtn = downloadCancelBtnRef.current;
+              let cancelTarget: HTMLButtonElement | null = null;
+              try { cancelTarget = cancelBtn && !cancelBtn.disabled ? cancelBtn : null; } catch { cancelTarget = null; }
+              const queryDialog = (selector: string): HTMLElement | null => {
+                try { return dialogRef.current?.querySelector<HTMLElement>(selector) ?? null; } catch { return null; }
+              };
+              const target = cancelTarget
+                ?? queryDialog('[aria-label="Close preview"]')
+                ?? queryDialog('.button:not(:disabled)');
+              safeFocusElement(target);
+            }
+          } catch { /* guarded rAF frame */ }
+        };
+        try { requestAnimationFrame(runHandoff); } catch {
+          try { window.setTimeout(runHandoff, 0); } catch { /* guarded schedule */ }
+        }
       }
     }
     if (prev === 'downloading' && progressState !== 'downloading') {
-      const hadCancelFocus = cancelHadFocusRef.current && document.activeElement === document.body;
+      const hadCancelFocus = cancelHadFocusRef.current && safeFocusIsBody();
       cancelHadFocusRef.current = false;
       if (hadCancelFocus) {
         // Success can settle BEFORE the library landing makes this item
@@ -1252,13 +1332,25 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     if (!installed || !preview) return;
     if (downloadFinishedAwaitingInstallRef.current !== guardedPreviewId) return;
     downloadFinishedAwaitingInstallRef.current = null;
-    if (document.activeElement !== document.body) return;
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    const applyBtn = [...dialog.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')]
-      .find((b) => b.textContent?.includes('Apply Now'))
-      ?? dialog.querySelector<HTMLElement>('.button-primary:not(:disabled)');
-    applyBtn?.focus();
+    // Guarded settle effect: a throwing activeElement/querySelector/
+    // textContent/focus read degrades instead of escaping the effect.
+    try {
+      if (!safeFocusIsBody()) return;
+      const dialog = dialogRef.current;
+      if (!dialog) return;
+      const buttons: HTMLButtonElement[] = ((): HTMLButtonElement[] => {
+        try { return [...dialog.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')]; }
+        catch { return []; }
+      })();
+      const applyBtn = buttons.find((b) => {
+        try { return typeof b.textContent === 'string' && b.textContent.includes('Apply Now'); }
+        catch { return false; }
+      }) ?? ((): HTMLElement | null => {
+        try { return dialog.querySelector<HTMLElement>('.button-primary:not(:disabled)'); }
+        catch { return null; }
+      })();
+      safeFocusElement(applyBtn);
+    } catch { /* guarded settle effect */ }
   }, [installed, guardedPreviewId]);
 
   const previewPercent = progress ? clampDownloadPercent(safeReadField(() => progress.progressPercent, undefined)) : 0;
@@ -1438,7 +1530,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
                       aria-busy={applying}
                       onClick={(event) => {
                         if (applying) return;
-                        const hadFocus = document.activeElement === event.currentTarget;
+                        const hadFocus = safeHadFocusOn(event.currentTarget);
                         const applyBtnEl = event.currentTarget;
                         // Install-field snapshots (each read ONCE, safely): a
                         // sparse/foreign installed entry (throwing getter,

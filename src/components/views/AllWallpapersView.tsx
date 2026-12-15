@@ -419,27 +419,32 @@ export const AllWallpapersView: React.FC<{
   // read of the found monitor that could throw/change between the find
   // and this derivation.
   const activeMonitorSnapshot: { monitor: MonitorInfo | undefined; monitorId: string | undefined } = ((): { monitor: MonitorInfo | undefined; monitorId: string | undefined } => {
+    // Captured OUTSIDE the try so the catch can pair them too: the
+    // fallback monitor is the very entry captured during the scan,
+    // never a second `list[0]` read (a changing/throwing index read
+    // could pair the captured id with a different entry — or none).
+    let capturedId: string | undefined;
+    let fallbackId: string | undefined;
+    let fallbackCaptured = false;
+    let fallbackEntry: unknown;
     try {
       const list: unknown = monitors;
       if (!Array.isArray(list)) return { monitor: undefined, monitorId: undefined };
-      let capturedId: string | undefined;
-      let fallbackId: string | undefined;
-      let fallbackCaptured = false;
       const found = list.find((m) => {
         try {
           if (!m || typeof m !== 'object') return false;
           const mid: unknown = (m as { monitorId?: unknown }).monitorId;
           const midStr = typeof mid === 'string' && mid ? mid : undefined;
-          if (!fallbackCaptured) { fallbackCaptured = true; fallbackId = midStr; }
+          if (!fallbackCaptured) { fallbackCaptured = true; fallbackId = midStr; fallbackEntry = m; }
           if (mid === selectedMonitorId) { capturedId = midStr; return true; }
           return false;
         } catch { return false; }
       });
       if (found) return { monitor: found as MonitorInfo, monitorId: capturedId };
-      let first: unknown;
-      try { first = list[0]; } catch { first = undefined; }
-      return { monitor: first as MonitorInfo | undefined, monitorId: fallbackCaptured ? fallbackId : undefined };
-    } catch { return { monitor: undefined, monitorId: undefined }; }
+      return { monitor: fallbackCaptured ? fallbackEntry as MonitorInfo : undefined, monitorId: fallbackCaptured ? fallbackId : undefined };
+    } catch {
+      return { monitor: fallbackCaptured ? fallbackEntry as MonitorInfo : undefined, monitorId: fallbackCaptured ? fallbackId : undefined };
+    }
   })();
   const activeMonitor = activeMonitorSnapshot.monitor;
   const activeMonitorId: string | undefined = activeMonitorSnapshot.monitorId;
@@ -757,7 +762,7 @@ export const AllWallpapersView: React.FC<{
     try {
       for (const w of safeWallpapersList) {
         try {
-          if ((w as { isFavorite?: unknown } | null | undefined)?.isFavorite) count += 1;
+          if ((w as { isFavorite?: unknown } | null | undefined)?.isFavorite === true) count += 1;
         } catch { /* skip this entry */ }
       }
     } catch { /* keep the collected prefix */ }
@@ -779,7 +784,7 @@ export const AllWallpapersView: React.FC<{
           if (!w || typeof w !== 'object' || Array.isArray(w)) return false;
           const isFav: unknown = (w as { isFavorite?: unknown }).isFavorite;
           const wtype: unknown = (w as { type?: unknown }).type;
-          return (filter === 'all' || (filter === 'favorites' ? !!isFav : canonicalWallpaperType(wtype) === filter)) && matchesLibrarySearch(w, search);
+          return (filter === 'all' || (filter === 'favorites' ? isFav === true : canonicalWallpaperType(wtype) === filter)) && matchesLibrarySearch(w, search);
         } catch { return false; }
       });
     } catch { matching = []; }
@@ -806,8 +811,20 @@ export const AllWallpapersView: React.FC<{
             if (typeof wid !== 'string' || !wid) continue;
             const titleRaw: unknown = readField('title');
             const typeRaw: unknown = readField('type');
+            // Preview from SNAPSHOT fields only: wallpaperPreviewSrc
+            // re-reads previewPath/wallpaperId/bytes on the live row —
+            // capture them once here (string/finite-guarded) and hand
+            // it a plain copy, never the live item.
+            const previewPathRaw: unknown = readField('previewPath');
+            const bytesRaw: unknown = readField('bytes');
             let preview: string | undefined;
-            try { preview = wallpaperPreviewSrc(item); } catch { preview = undefined; }
+            try {
+              preview = wallpaperPreviewSrc({
+                wallpaperId: wid,
+                previewPath: typeof previewPathRaw === 'string' ? previewPathRaw : '',
+                bytes: typeof bytesRaw === 'number' && Number.isFinite(bytesRaw) ? bytesRaw : 0,
+              });
+            } catch { preview = undefined; }
             out.push({
               id: wid,
               kind: 'wallpaper' as const,
@@ -1415,26 +1432,38 @@ export const AllWallpapersView: React.FC<{
     // run the backend action — a throwing lookup must never strand the
     // flight unregistered with no mark.
     try {
-      const activeAtStart = document.activeElement;
-      const derived = activeAtStart instanceof Element ? activeAtStart.closest('.wallpaper-card.is-downloading') : null;
-      // Prefer the card the pointerdown tracker already captured for this id:
-      // in WKWebView the initiating click never focuses, so the
-      // activeElement-derived card is null and overwriting with it would
-      // lose the pointerdown card (the null fallback then reads EVERY card
-      // as inside this flight). A stale detached capture still enables the
-      // live-resolution refresh in insideCardFor.
-      const existing = downloadCardElRef.current.get(workshopId) ?? null;
-      // Only THIS card (or an id-less card) may be derived from the active
-      // element — a dispatched activation for this id while focus sits in
-      // ANOTHER card must not point this flight at that other card. When
-      // the capture is null (shared flight from a previous mount) or stale,
-      // live-resolve this flight's own card from the DOM (Steam parity).
-      const derivedId = derived?.getAttribute('data-workshop-id') ?? derived?.getAttribute('data-wallpaper-id') ?? null;
-      const derivedForThis = derived && (derivedId === workshopId || derivedId === null) ? derived : null;
-      const escaped = escapeCssAttributeValue(workshopId);
-      const live = safeQuerySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"], .wallpaper-card[data-workshop-id="${escaped}"], .wallpaper-card[data-wallpaper-id="${escaped}"]`);
-      downloadCardElRef.current.set(workshopId,
-        existing?.isConnected ? existing : (derivedForThis ?? live ?? existing));
+      // Recorded pointer capture FIRST: a connected existing card wins
+      // without touching activeElement at all (a throwing/hostile DOM
+      // read must not lose it). In WKWebView the initiating click never
+      // focuses, so the activeElement-derived card is null and
+      // overwriting with it would lose the pointerdown card (the null
+      // fallback then reads EVERY card as inside this flight). A stale
+      // detached capture still enables the live-resolution refresh in
+      // insideCardFor.
+      let existing: Element | null = null;
+      try { existing = downloadCardElRef.current.get(workshopId) ?? null; } catch { existing = null; }
+      let existingConnected = false;
+      try { existingConnected = !!existing?.isConnected; } catch { existingConnected = false; }
+      if (existingConnected && existing) {
+        try { downloadCardElRef.current.set(workshopId, existing); } catch { /* guarded */ }
+      } else {
+        // Guarded activeElement derivation: a throwing read/closest
+        // degrades to no derived card (live resolution still runs).
+        const derived = safeClosestElement(safeActiveElement(), '.wallpaper-card.is-downloading');
+        // Only THIS card (or an id-less card) may be derived from the active
+        // element — a dispatched activation for this id while focus sits in
+        // ANOTHER card must not point this flight at that other card. When
+        // the capture is null (shared flight from a previous mount) or stale,
+        // live-resolve this flight's own card from the DOM (Steam parity).
+        const derivedId = safeGetAttribute(derived, 'data-workshop-id') ?? safeGetAttribute(derived, 'data-wallpaper-id') ?? null;
+        const derivedForThis = derived && (derivedId === workshopId || derivedId === null) ? derived : null;
+        const escaped = escapeCssAttributeValue(workshopId);
+        const live = safeQuerySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"], .wallpaper-card[data-workshop-id="${escaped}"], .wallpaper-card[data-wallpaper-id="${escaped}"]`);
+        try {
+          downloadCardElRef.current.set(workshopId,
+            (derivedForThis ?? live ?? existing) as Element);
+        } catch { /* guarded */ }
+      }
     } catch { /* lookup failed: fall through to flight registration */ }
     downloadAwayByIdRef.current.delete(workshopId);
     downloadInFlightRef.current.add(workshopId);
@@ -1469,36 +1498,58 @@ export const AllWallpapersView: React.FC<{
   // but the focused id stays B's and A's element refreshes from A's
   // own live card.
   const hadFocusInDownloadCardAtActivation = useCallback((workshopId: string): boolean => {
-    // Whole-body guard: a hostile DOM / throwing closest/getAttribute reads
-    // as "no focus proof" instead of escaping before the flight registers.
+    // Recorded proof FIRST: a recorded had-focus for THIS card mints
+    // the recovery without touching activeElement at all (a hostile
+    // DOM / throwing closest must not discard it — the whole-body
+    // catch used to return false even with recorded proof standing).
+    let recordedForThisCard = false;
+    try { recordedForThisCard = !!downloadCardHadFocusRef.current && focusedDownloadIdRef.current === workshopId; } catch { recordedForThisCard = false; }
+    const refreshLiveCardEl = () => {
+      try {
+        const escaped = escapeCssAttributeValue(workshopId);
+        const live = safeQuerySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"]`);
+        if (live) downloadCardElRef.current.set(workshopId, live);
+      } catch { /* guarded */ }
+    };
+    if (recordedForThisCard) {
+      try {
+        downloadCardHadFocusRef.current = true;
+        focusedDownloadIdRef.current = workshopId;
+      } catch { /* guarded */ }
+      refreshLiveCardEl();
+      return true;
+    }
+    // Guarded activeElement derivation: a throwing read/closest/
+    // getAttribute reads as no active proof (never escapes, and there
+    // is no recorded proof left to lose at this point).
+    let activeCard: Element | null = null;
+    let activeCardId: string | null = null;
     try {
-    const activeEl = safeActiveElement();
-    const activeCard = activeEl instanceof Element ? activeEl.closest('.wallpaper-card.is-downloading') : null;
-    const activeCardId = activeCard?.getAttribute('data-workshop-id') ?? null;
+      activeCard = safeClosestElement(safeActiveElement(), '.wallpaper-card.is-downloading');
+      activeCardId = safeGetAttribute(activeCard, 'data-workshop-id');
+    } catch { activeCard = null; activeCardId = null; }
     const insideThisCard = !!activeCard && (activeCardId === workshopId || activeCardId === null);
-    const recordedForThisCard = downloadCardHadFocusRef.current && focusedDownloadIdRef.current === workshopId;
     const refreshThisCardEl = () => {
       if (insideThisCard && activeCard) {
-        downloadCardElRef.current.set(workshopId, activeCard);
+        try { downloadCardElRef.current.set(workshopId, activeCard); } catch { /* guarded */ }
         return;
       }
-      const escaped = escapeCssAttributeValue(workshopId);
-      const live = safeQuerySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"]`);
-      if (live) downloadCardElRef.current.set(workshopId, live);
+      refreshLiveCardEl();
     };
-    if (insideThisCard || recordedForThisCard) {
-      downloadCardHadFocusRef.current = true;
-      focusedDownloadIdRef.current = workshopId;
-      refreshThisCardEl();
-      return true;
-    }
-    if (activeCard) {
-      refreshThisCardEl();
-      if (activeCardId && downloadInFlightRef.current.has(activeCardId) && !downloadAwayByIdRef.current.get(activeCardId)) return false;
-      downloadCardHadFocusRef.current = true;
-      return true;
-    }
-    return false;
+    try {
+      if (insideThisCard) {
+        downloadCardHadFocusRef.current = true;
+        focusedDownloadIdRef.current = workshopId;
+        refreshThisCardEl();
+        return true;
+      }
+      if (activeCard) {
+        refreshThisCardEl();
+        if (activeCardId && downloadInFlightRef.current.has(activeCardId) && !downloadAwayByIdRef.current.get(activeCardId)) return false;
+        downloadCardHadFocusRef.current = true;
+        return true;
+      }
+      return false;
     } catch { return false; }
   }, []);
   const cancelDownload = useCallback((workshopId: string) => {
@@ -1601,7 +1652,11 @@ export const AllWallpapersView: React.FC<{
         // generation, or a newer flight begun after it): a superseded
         // retry must never toast over the flight that replaced it.
         const superseded = genNow !== flightGen;
-        if (!superseded && !isCancelMessage(e)) toast.error(e, 'Download failed');
+        // Guarded cancel check: a hostile error value (throwing
+        // message/toString) reads as not-a-cancel instead of escaping
+        // the catch (the finally below still runs either way).
+        const cancelErr = ((): boolean => { try { return isCancelMessage(e) === true; } catch { return false; } })();
+        if (!superseded && !cancelErr) toast.error(e, 'Download failed');
       })
       .finally(() => {
         const genNow = downloadFlightGenRef.current.get(workshopId) ?? 0;
@@ -1678,7 +1733,14 @@ export const AllWallpapersView: React.FC<{
     else if (id.startsWith(PLAYLIST_PREFIX)) selectPlaylist(id.slice(PLAYLIST_PREFIX.length));
     else selectWallpaper(id);
   }, [selectPhotoSource, selectPlaylist, selectWallpaper]);
-  const details = useCallback((id: string) => { select(id); onOpenDetails(); }, [select, onOpenDetails]);
+  const details = useCallback((id: string) => {
+    // Guarded select (SteamWorkshopView details twin): a synchronous
+    // throw from select (hostile id/store action) must not strand the
+    // click without its drawer — the drawer still opens. The open
+    // itself is likewise contained.
+    try { select(id); } catch { /* guarded: drawer still opens below */ }
+    try { onOpenDetails(); } catch { /* guarded */ }
+  }, [select, onOpenDetails]);
   const favorite = useCallback((id: string, next: boolean) => {
     // Had-focus initiation guard (mirrors the download recovery): only a
     // settle whose initiation actually had focus inside a card may reclaim
@@ -1689,26 +1751,35 @@ export const AllWallpapersView: React.FC<{
     // registers and the write still runs (its settle just recovers no
     // focus), instead of the throw escaping before either happens.
     let cardEl: Element | null = null;
+    // Pointer proof FIRST: WKWebView star clicks never focus, so the
+    // card this wallpaper's latest root pointerdown landed in (recorded
+    // by refreshLiveCardEls whether or not a flight existed yet) is
+    // proof on its own — deriving it must not touch activeElement (a
+    // throwing activeElement/closest read used to discard it via the
+    // catch below). A recorded element whose live card id names
+    // ANOTHER wallpaper is stale proof for this id (a move to that
+    // other card supersedes it — see refreshLiveCardEls) and is ignored.
+    let pointerCardEl: Element | null = null;
     try {
-      const activeAtStart = document.activeElement;
-      const activeCardEl = activeAtStart instanceof Element ? activeAtStart.closest('.wallpaper-card') : null;
-      // This-card scoping: an active element inside ANOTHER wallpaper's card
-      // is not focus proof for THIS wallpaper (a dispatched activation for A
-      // while focus sits in B must not mint A's recovery or point A's flight
-      // at B's card). An id-less card cannot be attributed, so it still counts.
-      const activeCardId = activeCardEl?.getAttribute('data-wallpaper-id') ?? activeCardEl?.getAttribute('data-workshop-id') ?? null;
-      const thisCardEl = activeCardEl && (activeCardId === id || activeCardId === null) ? activeCardEl : null;
-      // WKWebView star clicks never focus: fall back to the card this
-      // wallpaper's latest root pointerdown landed in (recorded by
-      // refreshLiveCardEls whether or not a flight existed yet). A recorded
-      // element whose live card id names ANOTHER wallpaper is stale proof
-      // for this id (a move to that other card supersedes it — see
-      // refreshLiveCardEls) and is ignored.
       const recordedPointerEl = favoritePointerCardRef.current.get(id) ?? null;
-      const pointerCardId = recordedPointerEl?.getAttribute('data-wallpaper-id') ?? recordedPointerEl?.getAttribute('data-workshop-id') ?? null;
-      const pointerCardEl = recordedPointerEl && (pointerCardId === id || pointerCardId === null) ? recordedPointerEl : null;
-      cardEl = pointerCardEl ?? thisCardEl;
-    } catch { cardEl = null; }
+      const pointerCardId = safeGetAttribute(recordedPointerEl, 'data-wallpaper-id') ?? safeGetAttribute(recordedPointerEl, 'data-workshop-id') ?? null;
+      pointerCardEl = recordedPointerEl && (pointerCardId === id || pointerCardId === null) ? recordedPointerEl : null;
+    } catch { pointerCardEl = null; }
+    if (pointerCardEl) {
+      cardEl = pointerCardEl;
+    } else {
+      // Guarded activeElement derivation (no pointer proof to lose):
+      // a throwing read/closest/getAttribute reads as no active proof.
+      try {
+        const activeCardEl = safeClosestElement(safeActiveElement(), '.wallpaper-card');
+        // This-card scoping: an active element inside ANOTHER wallpaper's card
+        // is not focus proof for THIS wallpaper (a dispatched activation for A
+        // while focus sits in B must not mint A's recovery or point A's flight
+        // at B's card). An id-less card cannot be attributed, so it still counts.
+        const activeCardId = safeGetAttribute(activeCardEl, 'data-wallpaper-id') ?? safeGetAttribute(activeCardEl, 'data-workshop-id') ?? null;
+        cardEl = activeCardEl && (activeCardId === id || activeCardId === null) ? activeCardEl : null;
+      } catch { cardEl = null; }
+    }
     const hadFocusAtInitiation = !!cardEl;
     // New write cycle for THIS wallpaper: a stale away record from before it
     // must not block this settle's recovery (away moves DURING the flight

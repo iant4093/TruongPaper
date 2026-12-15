@@ -1016,7 +1016,7 @@ fn directive_has_unbalanced(segment: &str) -> bool {
             }
         }
     }
-    !stack.is_empty() || in_quote
+    !stack.is_empty() || in_quote || in_comment
 }
 
 /// Splits a salvage segment on its raw commas, but not on commas

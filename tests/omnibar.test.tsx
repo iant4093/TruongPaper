@@ -771,3 +771,52 @@ it('round-52 #96: TRAILING-SEGMENT tolerance — an extra segment after filedeta
   // Contrast: a REAL album URL with an extra segment still rejects.
   expect(parseImportLink('https://iantruongphotography.com/album/cape-horn-11-7/extra')).toBeNull();
 });
+
+it('round-56 #96: prefix-BOUNDARY + CASE legs — scheme-less host prefixes require the slash boundary (evil-suffix hosts never resolve as workshop, and the terminal filedetails guard nulls them outright); path prefixes require a segment boundary (filedetailsXYZ falls through to the album tail); scheme/host/path/marker casing is fully case-insensitive on every spelling (https, scheme-less, steam://url, steam://openurl)', () => {
+  const id = '2841928371';
+  const steam = (workshopId: string) => ({ kind: 'steam_workshop' as const, workshopId });
+  // Host prefix boundary: `steamcommunity.com.evil.com` / `notsteamcommunity.com`
+  // are NOT steam hosts — the workshop parse refuses, and the sharedfiles
+  // guard (terminal filedetails) keeps the terminal segment out of the
+  // album parser (null outright, never a bogus 'filedetails' slug).
+  expect(parseImportLink(`https://steamcommunity.com.evil.com/sharedfiles/filedetails/?id=${id}`)).toBeNull();
+  expect(parseImportLink(`https://notsteamcommunity.com/sharedfiles/filedetails/?id=${id}`)).toBeNull();
+  expect(parseImportLink(`steamcommunity.com.evil.com/sharedfiles/filedetails/?id=${id}`)).toBeNull();
+  expect(parseImportLink(`https://www.steamcommunity.com.evil.com/sharedfiles/filedetails/?id=${id}`)).toBeNull();
+  // Path prefix boundary: `filedetailsXYZ` is not the filedetails page —
+  // the workshop parse refuses (no boundary), the guard's terminal segment
+  // is 'filedetailsxyz' (not a marker), so the album parser takes the tail
+  // segment as a bare slug (backend-parity fallthrough, pinned).
+  expect(parseImportLink(`https://steamcommunity.com/sharedfiles/filedetailsXYZ?id=${id}`))
+    .toEqual({ kind: 'photo_album', albumSlug: 'filedetailsxyz' });
+  // Prefix-twisted MARKER segments (`sharedfilesx`, `workshopx`) are not
+  // workshop markers either — neither the parser nor the guard engages,
+  // so the album parser's last-segment tail ('filedetails') lands as a
+  // bare slug (backend parse_album_slug parity; the guard only fires on
+  // the exact marker spellings).
+  expect(parseImportLink(`https://steamcommunity.com/sharedfilesx/filedetails/?id=${id}`))
+    .toEqual({ kind: 'photo_album', albumSlug: 'filedetails' });
+  expect(parseImportLink(`https://steamcommunity.com/workshopx/filedetails/?id=${id}`))
+    .toEqual({ kind: 'photo_album', albumSlug: 'filedetails' });
+  // Case-insensitivity on every spelling:
+  // https with shouting scheme/host/path.
+  expect(parseImportLink(`HTTPS://STEAMCOMMUNITY.COM/SHAREDFILES/FILEDETAILS/?id=${id}`)).toEqual(steam(id));
+  expect(parseImportLink(`HtTpS://Www.StEaMcOmMuNiTy.CoM/WoRkShOp/FiLeDeTaIlS/?id=${id}`)).toEqual(steam(id));
+  // Scheme-less shouting host.
+  expect(parseImportLink(`STEAMCOMMUNITY.COM/sharedfiles/filedetails/?id=${id}`)).toEqual(steam(id));
+  expect(parseImportLink(`WWW.STEAMCOMMUNITY.COM/workshop/filedetails/?id=${id}`)).toEqual(steam(id));
+  // steam:// host + page casing.
+  expect(parseImportLink(`STEAM://URL/COMMUNITYFILEPAGE/${id}`)).toEqual(steam(id));
+  expect(parseImportLink(`steam://openurl/HTTPS://STEAMCOMMUNITY.COM/SHAREDFILES/FILEDETAILS/?id=${id}`)).toEqual(steam(id));
+  // The guard's marker comparison is case-insensitive too: a shouting
+  // failed-workshop URL (bad id) still guards null instead of falling
+  // through to a 'FILEDETAILS' album slug.
+  expect(parseImportLink('https://STEAMCOMMUNITY.COM/SHAREDFILES/FILEDETAILS/?id=abc')).toBeNull();
+  // Album marker case boundary: '/ALBUM/' is the marker (ASCII-folded
+  // search), '/albumx/' is not — the tail segment still parses as a bare
+  // slug because parseAlbumSlug takes the last segment when no marker hits.
+  expect(parseImportLink('https://iantruongphotography.com/ALBUM/Cape-Horn-11-7'))
+    .toEqual({ kind: 'photo_album', albumSlug: 'cape-horn-11-7' });
+  expect(parseImportLink('https://iantruongphotography.com/albumx/cape-horn-11-7'))
+    .toEqual({ kind: 'photo_album', albumSlug: 'cape-horn-11-7' });
+});

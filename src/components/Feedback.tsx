@@ -269,6 +269,13 @@ const safeErrorText = (err: unknown): string => {
   } catch { return 'Unknown error'; }
   try { return String(err); } catch { return 'Unknown error'; }
 };
+/** Slot-identity comparison for eviction (round-56): `===` plus NaN —
+ *  a NaN occupant is identical to itself for identity-verified clearing
+ *  (plain `!==` reads it as forever-different, so the clear never lands
+ *  and the "cleared" verdict lies), while 0/''/false occupants compare
+ *  by value like any other slot entry. */
+const sameSlotOccupant = (a: unknown, b: unknown): boolean =>
+  a === b || (typeof a === 'number' && typeof b === 'number' && Number.isNaN(a) && Number.isNaN(b));
 const safePendingSlot = (): PendingUntrustedApplication | null => {
   try { return snapshotPending(useAppStore.getState().pendingUntrustedApplication); } catch { return null; }
 };
@@ -894,10 +901,17 @@ const ConfirmDialog: React.FC = () => {
   // SAME malformed object re-seeded later must be evictable again instead
   // of being guard-blocked by a stale mark and squatting forever.
   useEffect(() => {
-    if (!request || request !== evictedRef.current) evictedRef.current = null;
+    // Nullish-only empty check (round-56): a falsy occupant (0/''/false)
+    // or NaN is a real slot entry to evict, not an empty slot — and its
+    // identity compares via sameSlotOccupant (NaN !== NaN would reset
+    // the mark every render).
+    if (request === null || request === undefined || !sameSlotOccupant(request, evictedRef.current)) evictedRef.current = null;
   }, [request]);
   useEffect(() => {
-    if (!request || snapshot || evictedRef.current === request) return;
+    // Nullish-only empty check (round-56): falsy occupants (0/''/false)
+    // and NaN snapshot to null like any malformed entry and must evict
+    // below instead of squatting behind a truthiness guard.
+    if (request === null || request === undefined || snapshot || sameSlotOccupant(evictedRef.current, request)) return;
     // Retry-safe eviction: the authoritative id is the one from the render
     // snapshot above (never a re-read that can mismatch), and the evicted
     // mark is set only AFTER the entry is verified gone. A missing/throwing
@@ -913,7 +927,7 @@ const ConfirmDialog: React.FC = () => {
     // Unknown state (throwing/null getState) is NOT cleared: `undefined
     // !== request` used to skip the setState fallback below and mark the
     // malformed entry evicted, squatting in the slot forever.
-    try { const state = safeFeedbackState(); cleared = state ? state.confirm !== request : false; } catch { cleared = false; }
+    try { const state = safeFeedbackState(); cleared = state ? !sameSlotOccupant(state.confirm, request) : false; } catch { cleared = false; }
     if (!cleared) {
       // Capture the queue (and occupant) BEFORE the setState attempt: the
       // updater catch must not re-read a throwing `state.confirmQueue`
@@ -924,18 +938,18 @@ const ConfirmDialog: React.FC = () => {
       try {
         useFeedback.setState((state) => {
           try {
-            if (state.confirm !== request) return state;
+            if (!sameSlotOccupant(state.confirm, request)) return state;
             let queue: unknown;
             try { queue = state.confirmQueue; } catch { queue = capturedQueue; }
             return confirmPromotionFromQueue(queue) ?? { confirm: null };
           }
           catch {
-            if (capturedOccupant !== undefined && capturedOccupant !== request) return state;
+            if (capturedOccupant !== undefined && !sameSlotOccupant(capturedOccupant, request)) return state;
             return confirmPromotionFromQueue(capturedQueue) ?? { confirm: null };
           }
         });
       } catch { /* fallback guarded */ }
-      try { const state = safeFeedbackState(); cleared = state ? state.confirm !== request : false; } catch { cleared = false; }
+      try { const state = safeFeedbackState(); cleared = state ? !sameSlotOccupant(state.confirm, request) : false; } catch { cleared = false; }
     }
     if (cleared) evictedRef.current = request;
   }, [request, snapshot, snapshotId]);
@@ -1341,10 +1355,13 @@ export const UntrustedApplicationPrompt: React.FC = () => {
   // SAME malformed object re-seeded later must be evictable again instead
   // of being guard-blocked by a stale mark and squatting forever.
   useEffect(() => {
-    if (!pendingRaw || pendingRaw !== malformedEvictedRef.current) malformedEvictedRef.current = null;
+    // Nullish-only empty check + NaN-aware identity (round-56, confirm parity).
+    if (pendingRaw === null || pendingRaw === undefined || !sameSlotOccupant(pendingRaw, malformedEvictedRef.current)) malformedEvictedRef.current = null;
   }, [pendingRaw]);
   useEffect(() => {
-    if (!pendingRaw || pending || malformedEvictedRef.current === pendingRaw) return;
+    // Nullish-only empty check (round-56): falsy occupants (0/''/false)
+    // and NaN snapshot to null like any malformed entry and must evict.
+    if (pendingRaw === null || pendingRaw === undefined || pending || sameSlotOccupant(malformedEvictedRef.current, pendingRaw)) return;
     let cleared = false;
     // Capture queue + occupant BEFORE the setState attempt: on a transient
     // throw, only clear when the captured occupant is still this exact raw
@@ -1355,14 +1372,14 @@ export const UntrustedApplicationPrompt: React.FC = () => {
     try {
       useAppStore.setState((state) => {
         try {
-          if (state.pendingUntrustedApplication !== pendingRaw) return state;
+          if (!sameSlotOccupant(state.pendingUntrustedApplication, pendingRaw)) return state;
           let rawQueue: unknown;
           try { rawQueue = (state as unknown as { queuedUntrustedApplications?: unknown }).queuedUntrustedApplications; }
           catch { rawQueue = capturedQueue; }
           const promotion = trustPromotionFromQueue(rawQueue, null);
           return (promotion ?? { pendingUntrustedApplication: null }) as unknown as typeof state;
         } catch {
-          if (capturedOccupant !== undefined && capturedOccupant !== pendingRaw) return state;
+          if (capturedOccupant !== undefined && !sameSlotOccupant(capturedOccupant, pendingRaw)) return state;
           const promotion = trustPromotionFromQueue(capturedQueue, null);
           return (promotion ?? { pendingUntrustedApplication: null }) as unknown as typeof state;
         }
@@ -1370,7 +1387,7 @@ export const UntrustedApplicationPrompt: React.FC = () => {
     } catch { /* guarded below */ }
     // Unknown state (null/throwing getState) is NOT cleared — mirror ConfirmDialog:
     // `undefined !== pendingRaw` would mark the entry evicted while it still squats.
-    try { const state = safeAppState(); cleared = state ? state.pendingUntrustedApplication !== pendingRaw : false; } catch { cleared = false; }
+    try { const state = safeAppState(); cleared = state ? !sameSlotOccupant(state.pendingUntrustedApplication, pendingRaw) : false; } catch { cleared = false; }
     if (cleared) malformedEvictedRef.current = pendingRaw;
   }, [pendingRaw, pending]);
   // One modal at a time: a generic confirm dialog takes priority and this prompt waits.

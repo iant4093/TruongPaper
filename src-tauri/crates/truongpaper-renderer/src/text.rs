@@ -1706,6 +1706,20 @@ fn font_key_table_ranges_with_dir_hash(
     ranges
 }
 
+// Memoised key-tables hash per face identity (pointer + length +
+// directory hash + bounded table-bytes fingerprint): the hash
+// participates in every contents-hash memo key computation, so
+// without this memo a key computation re-read up to the 8 MiB
+// key-table budget on every call even though the ranges and
+// directory were already memoised (mirrors the gvar bytes-hash memo
+// above). The cheap fingerprint (range records plus head/tail/
+// strided samples per table, bounded total) is recomputed per call;
+// the full capped hash runs only on a fingerprint miss.
+thread_local! {
+    static FACE_KEY_TABLES_HASH_CACHE: std::cell::RefCell<HashMap<(usize, usize, u64, u64), u64>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
 /// Bounded hash of the key tables' bytes: each range's tag/offset/
 /// length always, plus its contents — in full up to a larger per-table
 /// cap, beyond that a head + evenly-strided middle blocks + tail
@@ -1743,9 +1757,65 @@ fn font_key_tables_hash_with_work(data: &[u8]) -> (u64, u64) {
             .collect();
     ranges.sort_unstable();
     ranges.dedup();
+    // Bounded per-font fingerprint of the key-table bytes (range
+    // records + head/tail/strided samples, total budget shared
+    // across ranges) keying the memo below: a different font at a
+    // reused address with the same directory records but different
+    // table contents misses here whenever its sampled bytes differ.
+    let (memo_key, fingerprint_bytes) = {
+        const FINGERPRINT_BUDGET_BYTES: usize = 1 << 20;
+        let mut fp: u64 = 0xcbf2_9ce4_8422_2325;
+        fnv1a_update(&mut fp, &(ranges.len() as u64).to_le_bytes());
+        let mut budget = FINGERPRINT_BUDGET_BYTES;
+        let mut read: u64 = 0;
+        for (tag, off, len) in ranges.iter() {
+            fnv1a_update(&mut fp, tag);
+            fnv1a_update(&mut fp, &(*off as u64).to_le_bytes());
+            fnv1a_update(&mut fp, &(*len as u64).to_le_bytes());
+            if budget == 0 {
+                continue;
+            }
+            let table = &data[*off..*off + *len];
+            let head = HEAD_SAMPLE_BYTES.min(*len).min(budget);
+            fnv1a_update(&mut fp, &table[..head]);
+            budget -= head;
+            read += head as u64;
+            let tail_len = HEAD_SAMPLE_BYTES.min(len.saturating_sub(head)).min(budget);
+            // Strided middle blocks between head and tail.
+            let middle_end = len.saturating_sub(tail_len);
+            if middle_end > head && budget > 0 {
+                let blocks = 16usize;
+                let stride = (((middle_end - head) / blocks).max(1)).max(BLOCK_SAMPLE_BYTES);
+                let mut at = head;
+                for _ in 0..blocks {
+                    if at >= middle_end || budget == 0 {
+                        break;
+                    }
+                    let take = BLOCK_SAMPLE_BYTES.min(middle_end - at).min(budget);
+                    fnv1a_update(&mut fp, &(at as u64).to_le_bytes());
+                    fnv1a_update(&mut fp, &table[at..at + take]);
+                    budget -= take;
+                    read += take as u64;
+                    at += stride;
+                }
+            }
+            if tail_len > 0 && budget > 0 {
+                let take = tail_len.min(budget);
+                let start = len - tail_len;
+                fnv1a_update(&mut fp, &(start as u64).to_le_bytes());
+                fnv1a_update(&mut fp, &table[start..start + take]);
+                budget -= take;
+                read += take as u64;
+            }
+        }
+        ((data.as_ptr() as usize, data.len(), dir_hash, fp), read)
+    };
+    if let Some(hit) = FACE_KEY_TABLES_HASH_CACHE.with(|c| c.borrow().get(&memo_key).copied()) {
+        return (hit, dir_work.saturating_add(fingerprint_bytes));
+    }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut budget = MAX_KEY_TABLE_HASH_BYTES;
-    let mut bytes_read: u64 = dir_work;
+    let mut bytes_read: u64 = dir_work.saturating_add(fingerprint_bytes);
     for (tag, off, len) in ranges.iter() {
         fnv1a_update(&mut h, tag);
         fnv1a_update(&mut h, &(*off as u64).to_le_bytes());
@@ -1790,6 +1860,9 @@ fn font_key_tables_hash_with_work(data: &[u8]) -> (u64, u64) {
             bytes_read += tail_len as u64;
         }
     }
+    FACE_KEY_TABLES_HASH_CACHE.with(|c| {
+        cache_insert_bounded(&mut c.borrow_mut(), memo_key, h);
+    });
     (h, bytes_read)
 }
 
@@ -2497,6 +2570,11 @@ pub fn rasterize(
     // outlive the call, so pointer keys cannot alias within it.
     let mut glyph_id_cache: HashMap<(usize, char), ab_glyph::GlyphId> = HashMap::new();
     let mut fallback_cache: HashMap<char, Option<&'static FontRef<'static>>> = HashMap::new();
+    // Per-`rasterize` fallback face-index memo (font pointer -> deduped
+    // face index): `fallback_face_index` rescans every system fallback
+    // face (pointer compares plus the TTC offset table) per fallback
+    // glyph occurrence, so a CJK-heavy string paid it per character.
+    let mut fallback_face_cache: HashMap<usize, usize> = HashMap::new();
     // Charge the layout pre-pass's advance/kern scan work against the
     // same budget (it runs through `FontMetrics` before the loop
     // below; uncharged, a many-subtable face paid those cmap walks
@@ -2554,12 +2632,21 @@ pub fn rasterize(
                 if raster_budget == 0 {
                     continue;
                 }
+                let fb_face_key = fb as *const FontRef<'static> as usize;
+                let fb_face_index = match fallback_face_cache.get(&fb_face_key) {
+                    Some(&idx) => idx,
+                    None => {
+                        let idx = fallback_face_index(fb);
+                        cache_insert_bounded(&mut fallback_face_cache, fb_face_key, idx);
+                        idx
+                    }
+                };
                 if let Some(outlined) = cached_outline_glyph(
                     fb,
                     glyph,
                     &mut outline_cache,
                     &mut raster_budget,
-                    fallback_face_index(fb),
+                    fb_face_index,
                 ) {
                     blit(
                         &mut bitmap,
@@ -8118,5 +8205,23 @@ mod tests {
             font_dir_sample_hash(&make_ttc(b"YYYY")),
             "later TTC face records must be sampled"
         );
+    }
+
+    #[test]
+    fn round54_key_tables_hash_memoized_per_font_bytes() {
+        // Second hash of the same buffer hits the memo: same value,
+        // strictly less table bytes read than the full first pass.
+        let a = build_sfnt(&[(b"glyf", vec![7u8; 300_000]), (b"head", vec![1u8; 64])]);
+        let (h1, w1) = font_key_tables_hash_with_work(&a);
+        let (h2, w2) = font_key_tables_hash_with_work(&a);
+        assert_eq!(h1, h2);
+        assert!(
+            w2 < w1,
+            "memo hit must read fewer table bytes than the full hash: {w1} -> {w2}"
+        );
+        // Different table contents hash differently.
+        let b = build_sfnt(&[(b"glyf", vec![9u8; 300_000]), (b"head", vec![1u8; 64])]);
+        assert_ne!(font_key_tables_hash(&b), h1);
+        assert_eq!(font_key_tables_hash(&a), h1);
     }
 }

@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { photoAlbumTitle, safeAlbumUrl } from '../src/lib/format';
+import { offlinePhotosForDisplay, photoAlbumTitle, safeAlbumUrl } from '../src/lib/format';
 import { CancelledError, toast, useFeedback } from '../src/store/feedback';
 
 describe('photo album helpers', () => {
@@ -239,5 +239,83 @@ describe('photo album helpers', () => {
     const before = useFeedback.getState().toasts.length;
     toast.error(new CancelledError());
     expect(useFeedback.getState().toasts.length).toBe(before);
+  });
+});
+
+// Round-54 #96: offlinePhotosForDisplay isPortrait legs — orientation
+// filtering is decided by ONE guarded boolean read: a throwing getter or
+// a non-boolean value reads as UNKNOWN orientation → the whole plain
+// queue passes unfiltered (never filters everything out); a boolean
+// keeps matching + unknown-size rows and drops the rest (a square is
+// landscape by the height>width rule: kept there, dropped on portrait);
+// matchOrientation=false never reads the getter.
+describe('round-54 #96 offlinePhotosForDisplay isPortrait', () => {
+  const portrait = { id: 'p-portrait', width: 100, height: 200 };
+  const landscape = { id: 'p-landscape', width: 200, height: 100 };
+  const square = { id: 'p-square', width: 100, height: 100 };
+  const unknown = { id: 'p-unknown' };
+  const zeroSize = { id: 'p-zero', width: 0, height: 100 };
+  const statusWith = (unusedQueue: unknown[]) => ({ unusedQueue } as never);
+  const ids = (rows: Array<{ id: string }>) => rows.map((r) => r.id);
+
+  it('boolean isPortrait=true keeps portrait + unknown-size rows, drops landscape AND square', () => {
+    const queue = [portrait, landscape, square, unknown, zeroSize];
+    expect(ids(offlinePhotosForDisplay(statusWith(queue), { isPortrait: true } as never, true)))
+      .toEqual(['p-portrait', 'p-unknown', 'p-zero']);
+  });
+
+  it('boolean isPortrait=false keeps landscape + square (height>width is false, matching landscape) + unknown-size rows, drops portrait', () => {
+    const queue = [portrait, landscape, square, unknown, zeroSize];
+    expect(ids(offlinePhotosForDisplay(statusWith(queue), { isPortrait: false } as never, true)))
+      .toEqual(['p-landscape', 'p-square', 'p-unknown', 'p-zero']);
+  });
+
+  it('non-boolean isPortrait values read as unknown orientation → queue passes UNFILTERED', () => {
+    const queue = [portrait, landscape, square, unknown];
+    for (const isPortrait of ['yes', 1, 0, null, undefined, {}, []]) {
+      expect(
+        ids(offlinePhotosForDisplay(statusWith(queue), { isPortrait } as never, true)),
+        `isPortrait=${JSON.stringify(isPortrait)}`,
+      ).toEqual(['p-portrait', 'p-landscape', 'p-square', 'p-unknown']);
+    }
+  });
+
+  it('throwing isPortrait getter → unfiltered queue, no throw escapes', () => {
+    const queue = [portrait, landscape, square, unknown];
+    const monitor: Record<string, unknown> = {};
+    Object.defineProperty(monitor, 'isPortrait', {
+      configurable: true,
+      get() { throw new Error('isPortrait getter exploded54'); },
+    });
+    expect(() => offlinePhotosForDisplay(statusWith(queue), monitor as never, true)).not.toThrow();
+    expect(ids(offlinePhotosForDisplay(statusWith(queue), monitor as never, true)))
+      .toEqual(['p-portrait', 'p-landscape', 'p-square', 'p-unknown']);
+  });
+
+  it('matchOrientation=false and missing monitor never READ isPortrait (counting getter stays at zero) and pass the queue unfiltered', () => {
+    const queue = [portrait, landscape];
+    let reads = 0;
+    const monitor: Record<string, unknown> = {};
+    Object.defineProperty(monitor, 'isPortrait', {
+      configurable: true,
+      get() { reads += 1; return true; },
+    });
+    expect(ids(offlinePhotosForDisplay(statusWith(queue), monitor as never, false)))
+      .toEqual(['p-portrait', 'p-landscape']);
+    expect(reads).toBe(0);
+    expect(ids(offlinePhotosForDisplay(statusWith(queue), undefined, true)))
+      .toEqual(['p-portrait', 'p-landscape']);
+    expect(reads).toBe(0);
+  });
+
+  it('a row whose width getter THROWS is skipped while sized siblings still filter', () => {
+    const hostile: Record<string, unknown> = { id: 'p-hostile', height: 300 };
+    Object.defineProperty(hostile, 'width', {
+      configurable: true,
+      get() { throw new Error('width getter exploded54'); },
+    });
+    const queue = [hostile, portrait, landscape];
+    expect(ids(offlinePhotosForDisplay(statusWith(queue), { isPortrait: true } as never, true)))
+      .toEqual(['p-portrait']);
   });
 });

@@ -7,7 +7,7 @@ import { SceneReport } from './SceneReport';
 import { Thumb } from './ui';
 import { currentWallpaperForMonitor, isApplicationWallpaperType, useAppStore } from '../store/useAppStore';
 import { confirmAction, toast } from '../store/feedback';
-import { WALLPAPER_TYPE_LABEL, formatBytes, photoPreviewSrc, plural, rustTrim, sourceKey, wallpaperPreviewSrc } from '../lib/format';
+import { WALLPAPER_TYPE_LABEL, formatBytes, photoPreviewSrc, plural, rustTrim, wallpaperPreviewSrc } from '../lib/format';
 import { PhotoSourceSettings, PlaylistDetails } from './SourceDetails';
 import { ensureApplicationTrusted } from './applicationTrust';
 import { anyModalOpenInDom, beginWallpaperFavorite, beginWallpaperRemoving, endWallpaperFavorite, endWallpaperRemoving, isWallpaperRemoving, useAnyModalOpen, useWallpaperFavoritePending } from './WallpaperCard';
@@ -213,15 +213,49 @@ const isPinnedNativeType = (type: unknown): boolean => {
  *  origin is the resolved source, or a routed group (≥2 non-pinned
  *  displays on the source's exact non-default source — never a default
  *  `photo_api`/`none` group) shares it. */
+/** Guarded source key for the routed-group recount (PlaybackBar
+ *  `playbackSourceKeyOf` parity): known kinds only (workshop/playlist
+ *  need a non-empty string id; photo_api/none key by kind) — an
+ *  unknown kind or a missing/non-string id reads as NO key (null),
+ *  never a bogus `w:undefined`/`p:undefined` group key. */
+const spanEvidenceSourceKeyOf = (entry: unknown): string | null => {
+  try {
+    const source: unknown = (entry as { activeSource?: unknown } | null | undefined)?.activeSource;
+    if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
+    const kind: unknown = (source as { kind?: unknown }).kind;
+    if (kind === 'photo_api' || kind === 'none') return kind;
+    if (kind === 'workshop') {
+      const id: unknown = (source as { wallpaperId?: unknown }).wallpaperId;
+      return typeof id === 'string' && id ? `w:${id}` : null;
+    }
+    if (kind === 'playlist') {
+      const id: unknown = (source as { playlistId?: unknown }).playlistId;
+      return typeof id === 'string' && id ? `p:${id}` : null;
+    }
+    return null;
+  } catch { return null; }
+};
+
 const hasStrongSpanEvidence = (state: ReturnType<typeof useAppStore.getState>, spanSource: NonNullable<ReturnType<typeof spanSourceMonitor>>): boolean => {
   const backendStampMatches = state.monitors.some((m) => { try { return !!m && !!m.spanSourceId && m.spanSourceId === spanSource.monitorId; } catch { return false; } });
   const spanKind = (() => { try { return spanSource.activeSource?.kind; } catch { return undefined; } })();
-  const routedGroupSize = spanKind !== 'none' && spanKind !== 'photo_api'
+  const spanKey = spanEvidenceSourceKeyOf(spanSource);
+  // Eligible-only recount (round-54, PlaybackBar parity): skip
+  // undefined-identity members (no usable string monitorId — two
+  // id-less displays must not masquerade as a ≥2 group) and key-less
+  // members, then count only ELIGIBLE non-pinned members — an
+  // eligibility-blind recount let an ineligible member strong-evidence
+  // a span source PlaybackBar would never switch to.
+  const routedGroupSize = spanKind && spanKind !== 'none' && spanKind !== 'photo_api' && spanKey !== null
     ? state.monitors.filter((m) => {
         try {
-          if (!m || sourceKey(m.activeSource) !== sourceKey(spanSource.activeSource)) return false;
+          if (!m) return false;
+          const memberId: unknown = (m as { monitorId?: unknown }).monitorId;
+          if (typeof memberId !== 'string' || !memberId) return false;
+          if (spanEvidenceSourceKeyOf(m) !== spanKey) return false;
           const memberItem = currentWallpaperForMonitor(m, state.wallpapers, state.photoStatus).wallpaper;
-          return !(memberItem && isPinnedNativeType(memberItem.type));
+          if (memberItem && isPinnedNativeType(memberItem.type)) return false;
+          return isSpanEligibleMonitor(m, state.monitors, state.wallpapers, state.photoStatus);
         } catch { return false; }
       }).length
     : 0;
@@ -424,8 +458,23 @@ export const DetailsDrawer: React.FC<{
       // Own-property only (an inherited 'constructor'/'toString' entry
       // is not diagnostics) and array only (a non-array value must not
       // pose as string[] for the render below).
-      if (!Object.hasOwn(rec, wid)) return undefined;
-      const value: unknown = rec[wid];
+      // Trim-matched lookup (round-54): the diagnostics map keys by
+      // the trimmed wallpaper id while `selected.wallpaperId` may
+      // carry padding — an exact-only lookup missed padded selections
+      // entirely. Fall back to the own key whose trimmed form equals
+      // the trimmed wid (and key the cache by the matched map key).
+      let mapKey = wid;
+      if (!Object.hasOwn(rec, wid)) {
+        const trimmedWid = rustTrim(wid);
+        if (!trimmedWid) return undefined;
+        let foundKey: string | undefined;
+        try {
+          foundKey = Object.keys(rec).find((k) => { try { return rustTrim(k) === trimmedWid; } catch { return false; } });
+        } catch { return undefined; }
+        if (foundKey === undefined) return undefined;
+        mapKey = foundKey;
+      }
+      const value: unknown = rec[mapKey];
       if (!Array.isArray(value)) return undefined;
       // String-elements only: a foreign-seeded array carrying
       // objects/numbers/null must not reach SceneReport's render

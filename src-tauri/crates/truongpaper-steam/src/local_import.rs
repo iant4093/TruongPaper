@@ -549,20 +549,25 @@ fn validated_import_dest(local_root: &Path, folder: &str) -> Option<PathBuf> {
     // `Normal` component here. Reject any separator-delimited component
     // ending in `.`/` ` (or reducing to empty/`.`/`..` once the trailing
     // dots/spaces are stripped) before the host-component check below.
-    for component in folder.split(['/', '\\']) {
-        // Fold FIRST with the shared VFS DOS fold (`fold_dos_char`), then
-        // split/trim/check: fullwidth and compatibility spellings fold to
-        // their ASCII separators/junk before any check below sees them —
-        // `ＣＯＭ１` (fullwidth letters/digit), `CON` + ideographic space
-        // (U+3000 → ' ', trimmed as trailing junk), `COM1。` (U+3002 →
-        // '.', the stem separator), `COM1．txt` (fullwidth dot), and
-        // unicode tilde digits (`foo~１`, `foo~₁`, `foo~①` → `foo~1`)
-        // must be judged exactly like their ASCII forms, mirroring the
-        // VFS sanitize fold-first order.
-        let folded: String = component
-            .chars()
-            .map(truongpaper_we_formats::fold_dos_char)
-            .collect();
+    // Fold the WHOLE folder FIRST with the shared VFS DOS fold
+    // (`fold_dos_char`), then split into components: fullwidth and
+    // compatibility spellings fold to their ASCII separators/junk
+    // before any check below sees them — `ＣＯＭ１` (fullwidth
+    // letters/digit), `CON` + ideographic space (U+3000 → ' ', trimmed
+    // as trailing junk), `COM1。` (U+3002 → '.', the stem separator),
+    // `COM1．txt` (fullwidth dot), and unicode tilde digits
+    // (`foo~１`, `foo~₁`, `foo~①` → `foo~1`) must be judged exactly
+    // like their ASCII forms, mirroring the VFS sanitize fold-first
+    // order. Splitting BEFORE the fold missed separators that only
+    // appear after it (`foo／..` — fullwidth solidus folds to `/`):
+    // the folded component was judged whole, so its hidden sub-
+    // components never saw the trailing-dot/empty/reserved checks.
+    let folded_folder: String = folder
+        .chars()
+        .map(truongpaper_we_formats::fold_dos_char)
+        .collect();
+    for component in folded_folder.split(['/', '\\']) {
+        let folded = component;
         // Any colon in a component aliases a Windows drive/device/ADS
         // stream (`CON:`, `COM1:foo`, `foo:bar` all resolve to the
         // device or a named stream instead of a folder): reject the
@@ -1089,10 +1094,14 @@ fn validate_staged_payload(staged: &Path, project: &serde_json::Value) -> Result
         payload_canon.starts_with(&staged_canon),
         "The staged copy's main file escapes the staged folder."
     );
+    // Trimmed like `read_item_dir` (local_sync) / the guest project
+    // check: a padded `" video "` must still take the video branch
+    // (and its header validation) instead of skipping it.
     let kind = project
         .get("type")
         .and_then(|v| v.as_str())
         .unwrap_or("")
+        .trim()
         .to_ascii_lowercase();
     if kind == "video" {
         let ext = rel
@@ -1300,7 +1309,16 @@ fn newest_mtime_within(
             let Ok(entry) = entry else {
                 return false;
             };
-            let Ok(kind) = entry.file_type() else {
+            // `entry_kind`, not a bare `file_type()`: on DT_UNKNOWN
+            // filesystems a symlink/dir carries no entry type, and the
+            // bare snapshot misjudged it as a potential directory —
+            // recursing `walk` then followed the link (metadata/
+            // read_dir on the target) outside the staging tree. The
+            // metadata fallback resolves the real kind (a symlink
+            // still resolves AS a symlink and is skipped, never
+            // followed), mirroring `measure`/`copy` and the sweep
+            // root check below.
+            let Ok(kind) = entry_kind(&entry) else {
                 return false;
             };
             if kind.is_symlink() {
@@ -1312,12 +1330,12 @@ fn newest_mtime_within(
                     return false;
                 }
             } else if !kind.is_file() {
-                // DT_UNKNOWN (the directory entry carries no type):
-                // the entry may be a directory whose fresh contents a
-                // file-style stat would miss. Recurse as a potential
-                // directory — the walk's own read_dir failure (a plain
-                // file) aborts the measurement as not-provably-stale
-                // instead of deleting on an incomplete walk.
+                // A special file (fifo/socket/device: `entry_kind`
+                // already resolved DT_UNKNOWN above, so this is none
+                // of dir/file/symlink). Recurse as a potential
+                // directory — the walk's own read_dir failure aborts
+                // the measurement as not-provably-stale instead of
+                // deleting on an incomplete walk.
                 if !walk(&path, seen, newest, fresh_after, depth + 1) {
                     return false;
                 }
@@ -1746,6 +1764,68 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn import_hash128_is_deterministic_32_hex_and_path_sensitive() {
+        // Slice-97.7 legs for the 128-bit import identity:
+        // determinism (same canonical path always maps to the same
+        // local folder/id), width (exactly 16 bytes hex-encoded —
+        // the pre-SHA256 FNV pair was NOT 128 bits of collision
+        // resistance at this length), and non-collision across
+        // distinct paths (including spellings a lossy UTF-8 view or
+        // normalization would collapse).
+        let a = Path::new("/nonexistent-parent/scene-one");
+        let b = Path::new("/nonexistent-parent/scene-two");
+        let hash_a = import_hash128(a);
+        assert_eq!(hash_a, import_hash128(a), "same path, same hash");
+        assert_eq!(
+            hash_a,
+            import_hash128(Path::new("/nonexistent-parent/scene-one"))
+        );
+        assert_eq!(hash_a.len(), 32, "16 bytes hex-encoded: {hash_a}");
+        assert!(
+            hash_a
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "lowercase hex: {hash_a}"
+        );
+        assert_ne!(hash_a, import_hash128(b), "distinct paths must not collide");
+        assert_ne!(
+            hash_a,
+            import_hash128(Path::new("/nonexistent-parent/scene-One")),
+            "case-distinct paths must not collide"
+        );
+        assert_ne!(
+            hash_a,
+            import_hash128(Path::new("/nonexistent-parent/scene-one/")),
+            "trailing-separator spelling is a distinct byte string"
+        );
+        // The folder identity built on the hash keeps the hash as its
+        // suffix, so distinct sources never share a local folder.
+        let folder_a = folder_name_for("Scene", a);
+        let folder_b = folder_name_for("Scene", b);
+        assert!(folder_a.ends_with(&hash_a), "{folder_a}");
+        assert_ne!(folder_a, folder_b);
+        #[cfg(unix)]
+        {
+            // Distinct invalid-UTF-8 names lossy-collapse to the same
+            // replacement-char text; hashing the raw OsStr bytes keeps
+            // them on distinct local folders/ids.
+            use std::os::unix::ffi::OsStrExt;
+            let p1 = Path::new(std::ffi::OsStr::from_bytes(b"/nonexistent-parent/sc\xffne"));
+            let p2 = Path::new(std::ffi::OsStr::from_bytes(b"/nonexistent-parent/sc\xfene"));
+            assert_eq!(
+                p1.to_string_lossy(),
+                p2.to_string_lossy(),
+                "fixture paths really do lossy-collide"
+            );
+            assert_ne!(
+                import_hash128(p1),
+                import_hash128(p2),
+                "raw-byte variants must not collide"
+            );
+        }
     }
 
     #[test]

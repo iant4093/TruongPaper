@@ -63,6 +63,11 @@ function closeUpdate(u: Update): void {
   }
 }
 const listeners = new Set<(u: AvailableUpdate | null) => void>();
+/** The last value actually notified to listeners (`undefined` = never
+ *  notified): the check publish tail consults it to suppress a DUPLICATE
+ *  `null` when an install gate already dropped the pending update (and
+ *  notified `null`) while this check was in flight. */
+let lastNotifiedUpdate: AvailableUpdate | null | undefined = undefined;
 
 /** One guarded field read: a throwing getter, a revoked proxy, or a value
  *  whose stringification throws degrades to the fallback instead of
@@ -181,6 +186,9 @@ const swallowAsyncResult = (result: unknown): void => {
  *  summary: a listener mutating the object it received must not poison
  *  the object the next listener (or the check caller) receives. */
 function notify(info: AvailableUpdate | null): void {
+  // Track the last notified value (a clone, so a listener mutating its
+  // copy cannot rewrite history) before any listener runs.
+  lastNotifiedUpdate = info ? { ...info } : null;
   for (const fn of [...listeners]) {
     try {
       // Membership recheck per listener: a listener removed (by an earlier
@@ -318,7 +326,15 @@ async function checkForUpdateSnapshot(): Promise<AvailableUpdate | null> {
   // close is spent — keeping it would let the install's `finally`
   // close the now-pending update out from under the next install.
   if (pending) deferredClose.delete(pending);
-  notify(info);
+  // Publish tail: suppress a DUPLICATE null when the pending update this
+  // check started with was already dropped (by an install gate) while the
+  // check was in flight and listeners were already told `null` then —
+  // `previous !== null` distinguishes that dropped-during-flight case from
+  // an ordinary recheck-to-null (whose listeners have not heard `null`
+  // for this pending update and must still be told).
+  if (!(info === null && previous !== null && lastNotifiedUpdate === null)) {
+    notify(info);
+  }
   // Return a fresh clone: the caller mutating its result must not reach
   // the summary the listeners were notified with (or a later caller).
   return info ? { ...info } : null;

@@ -757,8 +757,9 @@ impl Engine {
         // down as soon as recreation is first attempted, so a failed
         // recreation must not latch `Failed` — a transient TDR often
         // clears within a few retries. While pending, the loop wakes at
-        // `resource_lost_retry_at` (or immediately on a further
-        // `RESOURCELOST` tick-event) and retries with backoff instead.
+        // `resource_lost_retry_at` and retries with backoff instead
+        // (a further `RESOURCELOST` from the dead engine does not
+        // shorten the backoff — see the reset guard at the event drain).
         let mut resource_lost_pending = false;
         let mut resource_lost_attempts: u32 = 0;
         let mut resource_lost_retry_at: Option<Instant> = None;
@@ -822,14 +823,25 @@ impl Engine {
                     // (after this drain): a failed recreation does NOT
                     // latch `Failed` — the old engine is already shut
                     // down by the attempt, so the loop keeps retrying
-                    // recreation with backoff on subsequent ticks (and
-                    // immediately on a further RESOURCELOST tick-event)
-                    // until it succeeds, instead of freezing forever on
-                    // a transient TDR. Stop draining here: events still
+                    // recreation with backoff on subsequent ticks until
+                    // it succeeds, instead of freezing forever on a
+                    // transient TDR. Stop draining here: events still
                     // queued are from the dead engine.
-                    resource_lost_pending = true;
-                    resource_lost_attempts = 0;
-                    resource_lost_retry_at = Some(Instant::now());
+                    //
+                    // The retry-state reset runs only on the transition
+                    // into pending (round-54): a further RESOURCELOST
+                    // from the dead engine while a recreation is already
+                    // pending/retrying is a stale event for this purpose
+                    // — resetting `resource_lost_attempts`/`retry_at`
+                    // there defeated the exponential backoff (a dead
+                    // engine spamming tick-events kept every retry due
+                    // immediately at attempt 1's delay). Already-pending
+                    // retries keep their backoff schedule.
+                    if !resource_lost_pending {
+                        resource_lost_pending = true;
+                        resource_lost_attempts = 0;
+                        resource_lost_retry_at = Some(Instant::now());
+                    }
                     break;
                 }
                 if resource_lost_pending {
@@ -993,8 +1005,7 @@ impl Engine {
             if resource_lost_pending {
                 // Recreation pending (backing off or just failed): the
                 // engine is dead, so no size query/frame transfer this
-                // tick — wake at the retry time (or on the next
-                // RESOURCELOST tick-event) and try again.
+                // tick — wake at the retry time and try again.
                 continue;
             }
             // Size re-query path: a format change whose size query came

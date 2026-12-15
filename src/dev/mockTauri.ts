@@ -2046,6 +2046,13 @@ export function createMockBackend(
     // advance (Rust defers the position to the scheduler outcome), so
     // the advance path restores this entry on failure.
     const playlistIndexBeforeShow = playlistIndexByMonitor.get(monitorId);
+    // Restore the pre-show position: a FAILED show (a missing Workshop
+    // item, a failed apply-path draw) must leave the stored position
+    // unsaved instead of advancing it past the item that never showed.
+    const restorePlaylistIndexBeforeShow = (): void => {
+      if (playlistIndexBeforeShow === undefined) playlistIndexByMonitor.delete(monitorId);
+      else playlistIndexByMonitor.set(monitorId, playlistIndexBeforeShow);
+    };
     // Pinned guard BEFORE any entry rewrite (and before the playlist
     // position records): a photo item on a pinned secondary would rewrite
     // both entries to playlist/null first, destroying the pinned evidence
@@ -2067,7 +2074,14 @@ export function createMockBackend(
     }
     playlistIndexByMonitor.set(monitorId, { playlistId: playlist.playlistId, index });
     if (item.kind === 'workshop') {
-      const wallpaper = findWallpaper(item.wallpaperId);
+      let wallpaper: ReturnType<typeof findWallpaper>;
+      try {
+        wallpaper = findWallpaper(item.wallpaperId);
+      } catch (error) {
+        // Failed show: the position recorded above must not persist.
+        restorePlaylistIndexBeforeShow();
+        throw error;
+      }
       const canonicalWallpaperId = wallpaper.wallpaperId;
       // A Workshop item replaces the photo runtime: no photo is on screen any more.
       // The assignment retired/cleared is the REQUESTED monitor's carrier
@@ -2155,6 +2169,8 @@ export function createMockBackend(
       return drawPhotoForMonitor(monitorId, previousBeforeRewrite);
     } catch (error) {
       restoreEntriesBeforeRewrite();
+      // Failed apply: the position recorded at show entry must not persist.
+      restorePlaylistIndexBeforeShow();
       throw error;
     }
   };
@@ -3617,11 +3633,20 @@ export function createMockBackend(
       }
       // Advance surviving-playlist displays to their next playable item; if none is
       // playable left, fall back to Photos like the backend does.
+      // Span-shadowed secondaries are collected here and rewritten AFTER
+      // the drawn entry's own advance lands (below): their persisted
+      // source/activeWallpaperId recorded the deleted item at apply time,
+      // and skipping them outright would resurrect it in their rows.
+      const shadowedViaPlaylistAdvances: Array<{ monitorId: string; drawnId: string }> = [];
       for (const monitorId of viaPlaylistMonitorIds) {
         // Same drawn-entry grouping as the photo fallback above: a
         // span-shadowed secondary's advance would route onto (and draw
         // twice on) the span source entry its own visit already handled.
-        if (routedDrawId(monitorId) !== monitorId) continue;
+        const drawnId = routedDrawId(monitorId);
+        if (drawnId !== monitorId) {
+          shadowedViaPlaylistAdvances.push({ monitorId, drawnId });
+          continue;
+        }
         const monitorNow = monitors.find((m) => m.monitorId === monitorId);
         const sourceNow = monitorNow?.activeSource;
         if (!monitorNow || !sourceNow || sourceNow.kind !== 'playlist') continue;
@@ -3644,6 +3669,22 @@ export function createMockBackend(
             try { ensureNotUpdaterShutdown(); drawPhotoForMonitor(monitorId, previousBeforePhotoApi); } catch { /* gated fallback: swallowed */ }
           }
         }
+      }
+      // Span-shadowed secondaries: mirror the drawn entry's post-advance
+      // persisted fields (and playlist position) onto the secondary's own
+      // entry, exactly as a routed apply recorded both entries — without
+      // this the secondary's row keeps the deleted wallpaper id under its
+      // playlist source after its drawn entry advanced past it.
+      for (const { monitorId, drawnId } of shadowedViaPlaylistAdvances) {
+        const drawnEntry = monitors.find((m) => m.monitorId === drawnId);
+        if (!drawnEntry) continue;
+        const drawnSource = drawnEntry.activeSource;
+        const drawnWallpaperId = drawnEntry.activeWallpaperId;
+        monitors = monitors.map((m) => (m.monitorId === monitorId
+          ? { ...m, activeSource: drawnSource, activeWallpaperId: drawnWallpaperId } : m));
+        const drawnIndex = playlistIndexByMonitor.get(drawnId);
+        if (drawnIndex) playlistIndexByMonitor.set(monitorId, { ...drawnIndex });
+        else playlistIndexByMonitor.delete(monitorId);
       }
       return null;
     },
@@ -3832,6 +3873,16 @@ export function createMockBackend(
       stashClobberedSpanSource(effectiveMonitorId, monitorId, { activeSource: source, activeWallpaperId: null });
       monitors = monitors.map((m) => m.monitorId === monitorId || m.monitorId === effectiveMonitorId
         ? { ...m, activeSource: source, activeWallpaperId: null } : m);
+      // Playlist positions captured BEFORE the deletes below: a failed
+      // photo draw rolls the entries back to their pre-apply fields (which
+      // may name a playlist source again), so its rollback must also
+      // restore the positions this apply deleted — otherwise the restored
+      // playlist display has no position to advance from.
+      const playlistIndexesBeforeApply = new Map<string, { playlistId: string; index: number }>();
+      for (const id of new Set([monitorId, effectiveMonitorId])) {
+        const existingIndex = playlistIndexByMonitor.get(id);
+        if (existingIndex) playlistIndexesBeforeApply.set(id, existingIndex);
+      }
       playlistIndexByMonitor.delete(effectiveMonitorId);
       playlistIndexByMonitor.delete(monitorId);
       // Backend `show_photo`: with no photo currently assigned (e.g. restored after a
@@ -3867,6 +3918,11 @@ export function createMockBackend(
               return m.monitorId === monitorId
                 ? { ...m, activeSource: previous.activeSource, activeWallpaperId: previous.activeWallpaperId } : m;
             });
+            // The rollback restored the pre-apply sources: restore the
+            // playlist positions deleted above to match them.
+            for (const [id, existingIndex] of playlistIndexesBeforeApply) {
+              playlistIndexByMonitor.set(id, existingIndex);
+            }
             clearEmptyPhotoRuntimes(effectiveMonitorId, monitorId);
             throw error;
           }
@@ -4949,6 +5005,10 @@ function installBrowserPreviewMocksSync(currentLabel: string, invokeProbeState: 
   let callbacksPresent = false;
   let eventUnregisterPresent = false;
   let eventUnregisterFn: unknown;
+  /** The `unregisterListener` identity the live return must match: the
+   *  first-captured function, or the cheap repair's function when the
+   *  repair below installed (and read-back-verified) one. */
+  let expectedEventUnregisterFn: unknown;
   // First-capture identities for the live-return re-verification below:
   // the holder and each probed field function are captured ONCE here, and
   // the live return re-reads the window holder and compares — a
@@ -5073,6 +5133,7 @@ function installBrowserPreviewMocksSync(currentLabel: string, invokeProbeState: 
         : undefined;
       eventUnregisterPresent = typeof eventUnregisterFn === 'function';
     } catch { eventUnregisterPresent = false; eventUnregisterFn = undefined; }
+    expectedEventUnregisterFn = eventUnregisterFn;
     if (internals && typeof internals === 'object') {
       // Behavioral convertFileSrc probe: a callable-but-inert field (sync
       // noop, identity pass-through, throwing stub) still passes a typeof
@@ -5385,7 +5446,8 @@ function installBrowserPreviewMocksSync(currentLabel: string, invokeProbeState: 
             repaired = holderReadsBack((window as unknown as { __TAURI_EVENT_PLUGIN_INTERNALS__?: unknown }).__TAURI_EVENT_PLUGIN_INTERNALS__);
           } catch { repaired = false; }
         }
-        void repaired;
+        // A verified repair becomes the identity the live return expects.
+        if (repaired) expectedEventUnregisterFn = unregisterListener;
       } catch { /* repair is best-effort; the live IPC stays usable */ }
     }
     if (!escalateToReinstall) {
@@ -5415,12 +5477,45 @@ function installBrowserPreviewMocksSync(currentLabel: string, invokeProbeState: 
             || liveCallbacks !== capturedCallbacksField || !(liveCallbacks instanceof Map)) return false;
           if (!metadataLabelsOk() || !convertBehaviorOk()) return false;
           // Event holder re-read: its identity may legitimately have been
-          // replaced by the cheap repair above, but a usable
-          // `unregisterListener` must be present on the CURRENT holder.
+          // replaced by the cheap repair above, but the CURRENT holder's
+          // `unregisterListener` must be (a) identity-equal to the
+          // first-captured/repaired function (a per-read-changing getter
+          // handing back a fresh inert stub per read must escalate, not
+          // pass a typeof check), and (b) behaviorally live: probed below
+          // against a callback registered through the live registry,
+          // exactly like the first-capture probe.
           try {
             const eventHolder: unknown = (window as unknown as { __TAURI_EVENT_PLUGIN_INTERNALS__?: unknown }).__TAURI_EVENT_PLUGIN_INTERNALS__;
-            if (!eventHolder || typeof eventHolder !== 'object'
-              || typeof (eventHolder as { unregisterListener?: unknown }).unregisterListener !== 'function') return false;
+            if (!eventHolder || typeof eventHolder !== 'object') return false;
+            let liveUnregisterListener: unknown;
+            try {
+              liveUnregisterListener = (eventHolder as { unregisterListener?: unknown }).unregisterListener;
+            } catch { return false; }
+            if (typeof liveUnregisterListener !== 'function'
+              || expectedEventUnregisterFn === undefined
+              || liveUnregisterListener !== expectedEventUnregisterFn) return false;
+            const registry = liveCallbacks as Map<unknown, unknown>;
+            let sizeBefore = -1;
+            try { sizeBefore = registry.size; } catch { return false; }
+            if (sizeBefore < 0) return false;
+            const probeId: unknown = (liveTransform as (cb: () => void) => unknown)(() => {});
+            if (typeof probeId !== 'number') return false;
+            let probeThrew = false;
+            try {
+              (liveUnregisterListener as (event: string, id: number) => unknown)('mock-probe', probeId);
+            } catch { probeThrew = true; }
+            let stillRegistered = true;
+            let sizeAfter = -1;
+            try {
+              stillRegistered = registry.has(probeId);
+              sizeAfter = registry.size;
+            } catch { stillRegistered = true; }
+            if (probeThrew || stillRegistered || sizeAfter !== sizeBefore) {
+              try {
+                if (registry.has(probeId)) (liveUnregisterCallback as (id: number) => unknown)(probeId);
+              } catch { /* probe cleanup is best-effort */ }
+              return false;
+            }
           } catch { return false; }
           // Callback delivery re-probe through the live fields.
           try {

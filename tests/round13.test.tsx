@@ -131,6 +131,38 @@ describe('useModalFocus', () => {
     }
   });
 
+  it('round-54 #94: popover TAB-CYCLING (all enabled) — Tab from the LAST wraps to the first (claimed), Shift+Tab from the FIRST wraps to the last (claimed), and a mid-list Tab is left UNCLAIMED for the browser order; the full cycle repeats identically', () => {
+    const { getByText } = render(<Dialog onClose={() => {}} />);
+    const first = getByText('first') as HTMLElement;
+    const middle = getByText('middle') as HTMLElement;
+    const last = getByText('last') as HTMLElement;
+    // Forward edge: last + Tab wraps to first and claims the key.
+    last.focus();
+    expect(document.activeElement).toBe(last);
+    expect(fireEvent.keyDown(document, { key: 'Tab' })).toBe(false);
+    expect(document.activeElement).toBe(first);
+    // Reverse edge: first + Shift+Tab wraps to last and claims the key.
+    expect(fireEvent.keyDown(document, { key: 'Tab', shiftKey: true })).toBe(false);
+    expect(document.activeElement).toBe(last);
+    // Mid-list: neither direction is claimed (browser order proceeds).
+    middle.focus();
+    expect(fireEvent.keyDown(document, { key: 'Tab' })).toBe(true);
+    expect(document.activeElement).toBe(middle); // handler did not move/claim
+    expect(fireEvent.keyDown(document, { key: 'Tab', shiftKey: true })).toBe(true);
+    expect(document.activeElement).toBe(middle);
+    // First + Tab (forward, non-edge) and last + Shift+Tab (reverse,
+    // non-edge) are likewise unclaimed.
+    first.focus();
+    expect(fireEvent.keyDown(document, { key: 'Tab' })).toBe(true);
+    expect(document.activeElement).toBe(first);
+    last.focus();
+    expect(fireEvent.keyDown(document, { key: 'Tab', shiftKey: true })).toBe(true);
+    expect(document.activeElement).toBe(last);
+    // The cycle is repeatable: edges wrap again after a full pass.
+    expect(fireEvent.keyDown(document, { key: 'Tab' })).toBe(false);
+    expect(document.activeElement).toBe(first);
+  });
+
   it('one Escape closes only the confirm dialog opened over a modal', async () => {
     const onClose = vi.fn();
     const view = render(<><Dialog onClose={onClose} /><FeedbackHost /></>);

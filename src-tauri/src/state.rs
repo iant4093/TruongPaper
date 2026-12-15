@@ -1145,6 +1145,45 @@ mod tests {
     }
 
     #[test]
+    fn render_gpu_padded_spellings_round_trip_through_persist_and_load() {
+        // Slice-97 e2e leg: the prod settings path (merge patch →
+        // sanitize → persist → load) trims padded `render_gpu`
+        // spellings before validating, so a padded valid choice
+        // survives the round trip in canonical form instead of
+        // defaulting at load.
+        let conn = test_db();
+        let round_trip = |raw: &str| -> String {
+            let merged =
+                merge_settings_patch(&AppSettings::default(), &json!({"renderGpu": raw})).unwrap();
+            persist_settings(&conn, &sanitize_settings(merged)).unwrap();
+            load_settings(&conn).render_gpu
+        };
+        assert_eq!(round_trip("  dedicated  "), "dedicated");
+        assert_eq!(
+            round_trip("  adapter:  NVIDIA GeForce RTX 4080  "),
+            "adapter:NVIDIA GeForce RTX 4080"
+        );
+        assert_eq!(round_trip(" integrated "), "integrated");
+        // Invalid after trimming still defaults (end to end).
+        assert_eq!(
+            round_trip("  fastest  "),
+            truongpaper_core::DEFAULT_RENDER_GPU
+        );
+        // The 200-char cap counts the TRIMMED adapter name e2e:
+        // padded-to-201 trimmed chars default, padded 200-char kept.
+        let kept_name = "x".repeat(200);
+        assert_eq!(
+            round_trip(&format!("  adapter:  {kept_name}  ")),
+            format!("adapter:{kept_name}")
+        );
+        let over_name = "x".repeat(201);
+        assert_eq!(
+            round_trip(&format!("adapter:  {over_name}")),
+            truongpaper_core::DEFAULT_RENDER_GPU
+        );
+    }
+
+    #[test]
     fn stored_short_photo_interval_is_raised_when_loaded() {
         let conn = test_db();
         set_setting(

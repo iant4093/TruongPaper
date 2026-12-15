@@ -32,7 +32,13 @@ void main() {
 	phase = texSample2D(g_Texture2, v_TexCoord).r * M_PI_2;
 #endif
 	vec2 flow = (texSample2D(g_Texture1, v_TexCoord).rg - 0.5) * 2.0;
-	float t = g_Speed * g_Time + phase;
+	// Wrap t at the joint period of the wave family: the NOISE wave
+	// mixes sin(t), sin(2.17t) and sin(4.31t) — 217/100 and 431/100
+	// frequencies share the exact period 200*PI (200*2.17 = 434 PI =
+	// 217 full turns, likewise 862 PI), and the plain sin/cos wave is
+	// 2*PI-periodic so the same wrap is exact there too. Unwrapped,
+	// sin precision decays as g_Time grows over a long session.
+	float t = mod(g_Speed * g_Time + phase, 200.0 * M_PI);
 	float wave = TpShakeWave(t);
 	// Friction by the wave's own direction of travel: the analytic
 	// derivative of the (possibly multi-sine NOISE) wave, not cos(t)

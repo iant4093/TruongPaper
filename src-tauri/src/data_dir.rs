@@ -78,7 +78,7 @@ const MAX_MARKER_BYTES: u64 = 16 * 1024 * 1024;
 /// it as a single wide unit instead of rejecting it like strict UTF-8.
 /// Overlong forms, stray continuations and values past U+10FFFF are
 /// rejected (`None` → the caller keeps the legacy plain interpretation).
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn decode_wtf8_to_wide(bytes: &[u8]) -> Option<Vec<u16>> {
     let mut wide: Vec<u16> = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
@@ -889,12 +889,79 @@ fn os_bytes_are_utf8(path: &Path) -> bool {
     std::str::from_utf8(path.as_os_str().as_encoded_bytes()).is_ok()
 }
 
-/// ASCII case-insensitive equality of two encoded-OsStr byte strings.
-fn encoded_bytes_eq_ignore_ascii(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b.iter())
-            .all(|(x, y)| x.eq_ignore_ascii_case(y))
+/// Decodes WTF-8 encoded bytes to code points (surrogate range
+/// included as individual units), rejecting overlong forms, stray
+/// continuations and values past U+10FFFF — the code-point-shaped
+/// core of [`decode_wtf8_to_wide`].
+#[cfg(any(windows, test))]
+fn decode_wtf8_codepoints(bytes: &[u8]) -> Option<Vec<u32>> {
+    let mut cps: Vec<u32> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let lead = bytes[i];
+        let (mut cp, len): (u32, usize) = if lead < 0x80 {
+            (u32::from(lead), 1)
+        } else if (0xC2..=0xDF).contains(&lead) {
+            (u32::from(lead & 0x1F), 2)
+        } else if (0xE0..=0xEF).contains(&lead) {
+            (u32::from(lead & 0x0F), 3)
+        } else if (0xF0..=0xF4).contains(&lead) {
+            (u32::from(lead & 0x07), 4)
+        } else {
+            return None;
+        };
+        if i + len > bytes.len() {
+            return None;
+        }
+        for slot in bytes.iter().skip(i + 1).take(len - 1) {
+            if !(0x80..=0xBF).contains(slot) {
+                return None;
+            }
+            cp = (cp << 6) | u32::from(slot & 0x3F);
+        }
+        let minimum = match len {
+            1 => 0,
+            2 => 0x80,
+            3 => 0x800,
+            _ => 0x1_0000,
+        };
+        if cp < minimum || cp > 0x10_FFFF {
+            return None;
+        }
+        cps.push(cp);
+        i += len;
+    }
+    Some(cps)
+}
+
+/// Unicode case-insensitive equality of two WTF-8 encoded byte
+/// strings (Windows `OsStr::as_encoded_bytes`): code points fold
+/// with the same [`fold_case_char`] used for valid-UTF-8 strings,
+/// so a NON-UTF-8 spelling (unpaired surrogates, which the lossy
+/// string compares must refuse) still matches its case variant —
+/// `É` vs `é` beside a surrogate segment. Surrogate code points
+/// have no case and compare exactly (via a token no scalar fold
+/// can produce). Undecodable bytes fall back to exact equality.
+#[cfg(any(windows, test))]
+fn encoded_bytes_eq_ignore_unicode_case(a: &[u8], b: &[u8]) -> bool {
+    fn folded_tokens(bytes: &[u8]) -> Option<Vec<String>> {
+        decode_wtf8_codepoints(bytes).map(|cps| {
+            cps.into_iter()
+                .map(|cp| match char::from_u32(cp) {
+                    Some(c) => {
+                        let mut folded = String::new();
+                        fold_case_char(c, &mut folded);
+                        folded
+                    }
+                    None => format!("\0surrogate:{cp:x}"),
+                })
+                .collect()
+        })
+    }
+    match (folded_tokens(a), folded_tokens(b)) {
+        (Some(left), Some(right)) => left == right,
+        _ => a == b,
+    }
 }
 
 /// The canonical-or-lexical form of `path` as a plain (verbatim-stripped,
@@ -1148,33 +1215,47 @@ fn moved_link_old_prefix_len(
             continue;
         }
         let rest = &segments[vsegs.len()..];
-        let rest_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
         for rel in link_rels {
             if rel.is_empty() {
                 continue;
             }
-            let rel_refs: Vec<&str> = rel.iter().map(String::as_str).collect();
             // Locate the link rel at the lexical root position of
             // `rest`, skipping lexically-cancelled leading components
             // first: `<root>\sub\..\link\..\w` and
             // `<root>\a\b\..\..\link\..\w` name the same
             // `<root>\link\..\w` moved-link tail (their plain leading
             // dirs cancel out), which a raw prefix match on `rest`
-            // missed. The stack only ever holds components the `..`
-            // segments cancel; the rel is a candidate only while the
-            // stack is empty (a `link` nested under an uncancelled
-            // `other\` is a different folder, never the interior
-            // link), and a `..` against an empty stack climbs above
-            // the root, ending the search. A tail must follow the rel
-            // (the `..` that escapes it), as before.
+            // missed. The rel is checked at EVERY stack state (the
+            // full lexically-normalized root-relative stack after
+            // each component), not only as a contiguous run while
+            // the stack is empty: a multi-segment rel interrupted by
+            // a cancelled excursion (`<root>\a\x\..\link\..\w` for
+            // rel `a/link`) reaches the rel stack state without ever
+            // spelling the rel contiguously at an empty stack, and
+            // the old empty-stack contiguous check missed it. A
+            // `link` nested under an uncancelled `other\` never
+            // equals the rel stack (its stack is `other/link`), so
+            // it stays a different folder, never the interior link;
+            // a `..` against an empty stack climbs above the root,
+            // ending the search. A tail must follow the rel (the
+            // `..` that escapes it), as before; a rel occurrence
+            // whose tail stays inside the link does not end the
+            // scan — a later occurrence may still escape.
+            let stack_is_rel = |stack: &[&str]| {
+                stack.len() == rel.len()
+                    && stack
+                        .iter()
+                        .zip(rel.iter())
+                        .all(|(a, b)| fold_case(a) == fold_case(b))
+            };
+            // Collect every stack state that equals the rel; each is
+            // a candidate occurrence whose following tail is checked
+            // below. (A candidate whose tail stays inside the link
+            // does not end the scan: a later occurrence may escape.)
             let mut prefix_stack: Vec<&str> = Vec::new();
-            let mut tail_start: Option<usize> = None;
+            let mut candidate_tail_starts: Vec<usize> = Vec::new();
             let mut idx = 0usize;
             while idx < rest.len() {
-                if prefix_stack.is_empty() && segments_start_with(&rest_refs[idx..], &rel_refs) {
-                    tail_start = Some(idx + rel.len());
-                    break;
-                }
                 let seg = rest[idx].as_str();
                 if seg == ".." {
                     if prefix_stack.pop().is_none() {
@@ -1182,51 +1263,59 @@ fn moved_link_old_prefix_len(
                     }
                 } else if !seg.is_empty() && seg != "." {
                     prefix_stack.push(seg);
+                } else {
+                    idx += 1;
+                    continue;
+                }
+                if stack_is_rel(&prefix_stack) {
+                    candidate_tail_starts.push(idx + 1);
                 }
                 idx += 1;
             }
-            let Some(tail_start) = tail_start else {
-                continue;
-            };
-            if tail_start >= rest.len() {
-                continue;
-            }
-            // Normalize the link-relative tail lexically for *detection
-            // only* (the tail itself is preserved verbatim by the
-            // caller): resolve `.`/`..` against a stack seeded with the
-            // link rel, so `<root>\link\sub\..\..\w`, `<root>\link\.\..\w`
-            // and `<root>\link\..\w` all read as escaping the link —
-            // while `<root>\link\sub\..\w` (normalized still inside the
-            // link) does not.
-            let mut normalized: Vec<String> = rel.clone();
-            let mut escaped_link = false;
-            for segment in &rest[tail_start..] {
-                if segment.is_empty() || *segment == "." {
+            for tail_start in candidate_tail_starts {
+                if tail_start >= rest.len() {
                     continue;
-                } else if *segment == ".." {
-                    // Resolve the link rel FIRST, then `..`: a `..` that
-                    // pops at or below the link-rel depth leaves the link
-                    // (physically: into the link target's parent chain),
-                    // and that escape STICKS even if a later segment
-                    // re-enters a same-named component (`link\..\link\w`
-                    // is NOT inside the link — checking only the final
-                    // normalized prefix misread it as still inside).
-                    if normalized.len() <= rel.len() {
-                        escaped_link = true;
-                    }
-                    normalized.pop();
-                } else {
-                    normalized.push(segment.to_string());
                 }
-            }
-            let still_in_link = !escaped_link
-                && normalized.len() >= rel.len()
-                && normalized[..rel.len()]
-                    .iter()
-                    .zip(rel.iter())
-                    .all(|(a, b)| fold_case(a) == fold_case(b));
-            if !still_in_link {
-                return Some(vsegs.len());
+                // Normalize the link-relative tail lexically for
+                // *detection only* (the tail itself is preserved
+                // verbatim by the caller): resolve `.`/`..` against
+                // a stack seeded with the link rel, so
+                // `<root>\link\sub\..\..\w`, `<root>\link\.\..\w`
+                // and `<root>\link\..\w` all read as escaping the
+                // link — while `<root>\link\sub\..\w` (normalized
+                // still inside the link) does not.
+                let mut normalized: Vec<String> = rel.clone();
+                let mut escaped_link = false;
+                for segment in &rest[tail_start..] {
+                    if segment.is_empty() || *segment == "." {
+                        continue;
+                    } else if *segment == ".." {
+                        // Resolve the link rel FIRST, then `..`: a
+                        // `..` that pops at or below the link-rel
+                        // depth leaves the link (physically: into
+                        // the link target's parent chain), and that
+                        // escape STICKS even if a later segment
+                        // re-enters a same-named component
+                        // (`link\..\link\w` is NOT inside the
+                        // link — checking only the final normalized
+                        // prefix misread it as still inside).
+                        if normalized.len() <= rel.len() {
+                            escaped_link = true;
+                        }
+                        normalized.pop();
+                    } else {
+                        normalized.push(segment.to_string());
+                    }
+                }
+                let still_in_link = !escaped_link
+                    && normalized.len() >= rel.len()
+                    && normalized[..rel.len()]
+                        .iter()
+                        .zip(rel.iter())
+                        .all(|(a, b)| fold_case(a) == fold_case(b));
+                if !still_in_link {
+                    return Some(vsegs.len());
+                }
             }
         }
     }
@@ -1848,14 +1937,16 @@ fn marker_matches(marker_old: &Path, expected_old: &Path) -> bool {
     // Byte-exact canonical compare first (OsStr bytes, not lossy
     // strings): distinct non-UTF-8 / unpaired-surrogate spellings must
     // not collapse onto each other through replacement characters.
-    // On Windows the byte compare is ASCII case-insensitive; the
-    // Unicode-folded string compare below only runs when both sides
-    // are valid UTF-8 (where lossy conversion is exact).
+    // On Windows the byte compare folds Unicode case over the
+    // WTF-8 code points (surrogates exact), so a non-UTF-8 spelling
+    // still matches its case variant; the Unicode-folded string
+    // compare below only runs when both sides are valid UTF-8
+    // (where lossy conversion is exact).
     let marker_canon_bytes = canonical_dir_bytes(marker_old);
     let expected_canon_bytes = canonical_dir_bytes(expected_old);
     #[cfg(windows)]
     if !marker_canon_bytes.is_empty()
-        && encoded_bytes_eq_ignore_ascii(&marker_canon_bytes, &expected_canon_bytes)
+        && encoded_bytes_eq_ignore_unicode_case(&marker_canon_bytes, &expected_canon_bytes)
     {
         return true;
     }
@@ -1918,7 +2009,7 @@ fn marker_matches(marker_old: &Path, expected_old: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        encoded_bytes_eq_ignore_ascii(
+        encoded_bytes_eq_ignore_unicode_case(
             marker_old.as_os_str().as_encoded_bytes(),
             expected_old.as_os_str().as_encoded_bytes(),
         ) || (both_utf8
@@ -1953,7 +2044,7 @@ fn same_canonical_dir(a: &Path, b: &Path) -> bool {
         return false;
     }
     #[cfg(windows)]
-    if encoded_bytes_eq_ignore_ascii(&canon_a_bytes, &canon_b_bytes) {
+    if encoded_bytes_eq_ignore_unicode_case(&canon_a_bytes, &canon_b_bytes) {
         return true;
     }
     #[cfg(not(windows))]
@@ -4199,24 +4290,23 @@ pub fn rewrite_moved_paths(
                     final_value = merged_marker_value(marker, &final_value, merged_json);
                 }
                 let final_value_for_index = final_value.clone();
-                // The merged row keys at the canonical key (the winner
-                // spelling exact-key readers look up) whenever this is a
-                // merge — a junk-spelled rewritten suffix (`new_key`)
-                // must not be inserted while the canonical row is
-                // deleted beside it, or exact-key readers miss the
-                // merged proof entirely. Only junk keys are deleted
-                // below; the canonical row is overwritten in place. A
-                // lone rename (no merge participants) keeps `new_key`,
-                // the supplied-new-root spelling its rewrite produced.
-                // For a preserved link suffix `canonical_key` IS
-                // `new_key` (above), so preserved-suffix merges key at
-                // the preserved `link\..\` spelling either way.
-                let merged_key =
-                    if preserved_link_suffix || !existing_rows.is_empty() || key == canonical_key {
-                        canonical_key.clone()
-                    } else {
-                        new_key.clone()
-                    };
+                // The merged row keys at the SUPPLIED spelling
+                // (`new_key`, built from this rewrite's supplied-new-
+                // root suffix) ALWAYS — merge or lone rename. Keying
+                // merges at the canonical (filesystem-resolved)
+                // spelling instead stranded the merged proof where
+                // exact-key readers (which build their key from the
+                // supplied new root) never look when the supplied
+                // root is reached through a junction/symlink alias:
+                // canonicalizing the suffix resolves the alias to its
+                // physical spelling, so the merged row landed under
+                // the physical root while readers probe the supplied
+                // one. The canonical key above still drives merge
+                // *precedence* (which participant's value wins); it
+                // just no longer dictates the merged row's key. For a
+                // preserved link suffix `canonical_key` IS `new_key`
+                // either way.
+                let merged_key = new_key.clone();
                 tx.execute(
                     "INSERT OR REPLACE INTO settings (key, value_json) VALUES (?1, ?2)",
                     params![merged_key, final_value],
@@ -5893,6 +5983,58 @@ mod tests {
             moved_link_old_prefix_len(r"C:\old\link\sub\..\w", &olds, &rels).is_none(),
             "sub\\.. stays inside the link"
         );
+        // Every-stack-state leg: a multi-segment rel interrupted by
+        // a cancelled excursion (`a\x\..\link`) reaches the rel
+        // stack state without ever spelling the rel contiguously at
+        // an empty stack.
+        let nested_rels = vec![vec!["a".to_string(), "link".to_string()]];
+        assert!(
+            moved_link_old_prefix_len(r"C:\old\a\x\..\link\..\w", &olds, &nested_rels).is_some(),
+            "interrupted multi-segment rel reaches the rel stack state"
+        );
+        assert!(
+            moved_link_old_prefix_len(r"C:\old\a\link\..\w", &olds, &nested_rels).is_some(),
+            "contiguous multi-segment rel still matches"
+        );
+    }
+
+    #[test]
+    fn decode_wtf8_legs_preserve_surrogates_and_reject_bad_forms() {
+        // Slice-97 legs: ASCII, 2-byte, surrogate (WTF-8 3-byte),
+        // and astral (4-byte -> surrogate pair) decode losslessly.
+        assert_eq!(
+            decode_wtf8_to_wide(b"ab"),
+            Some(vec![b'a' as u16, b'b' as u16])
+        );
+        assert_eq!(decode_wtf8_to_wide("é".as_bytes()), Some(vec![0xE9]));
+        // U+D800 encoded in WTF-8 (ED A0 80) stays one wide unit.
+        assert_eq!(decode_wtf8_to_wide(&[0xED, 0xA0, 0x80]), Some(vec![0xD800]));
+        // U+1F600 -> surrogate pair D83D DE00.
+        assert_eq!(
+            decode_wtf8_to_wide("😀".as_bytes()),
+            Some(vec![0xD83D, 0xDE00])
+        );
+        // Overlong, stray continuation, truncated and >U+10FFFF reject.
+        assert_eq!(decode_wtf8_to_wide(&[0xC0, 0x80]), None);
+        assert_eq!(decode_wtf8_to_wide(&[0x80]), None);
+        assert_eq!(decode_wtf8_to_wide(&[0xE2, 0x82]), None);
+        assert_eq!(decode_wtf8_to_wide(&[0xF4, 0x90, 0x80, 0x80]), None);
+        // Unicode byte fold: É/é beside a surrogate segment compare
+        // equal; a different surrogate does not.
+        let upper = "CAFÉ".as_bytes();
+        let lower_surrogate: Vec<u8> =
+            [b"c".as_slice(), "afé".as_bytes(), &[0xED, 0xA0, 0x80]].concat();
+        let upper_surrogate: Vec<u8> = ["CAFÉ".as_bytes(), &[0xED, 0xA0, 0x80]].concat();
+        assert!(encoded_bytes_eq_ignore_unicode_case(
+            &upper_surrogate,
+            &lower_surrogate
+        ));
+        let other_surrogate: Vec<u8> = ["CAFÉ".as_bytes(), &[0xED, 0xA0, 0x81]].concat();
+        assert!(!encoded_bytes_eq_ignore_unicode_case(
+            &upper_surrogate,
+            &other_surrogate
+        ));
+        let _ = upper;
     }
 
     #[test]

@@ -63,10 +63,28 @@ function peekValueFlag(flag) {
   return undefined;
 }
 
+/** Whether `a` is a help/version token (exact `-h`/`--help`/`-V`/`--version`
+ *  or a short cluster carrying `h`/`V` at a flag position, e.g. `-vh`):
+ *  clap never consumes such a token as a preceding required-value flag's
+ *  separate value, so value-removal must leave it in place.
+ *  @param {string} a @returns {boolean} */
+function isHelpVersionToken(a) {
+  if (a === '-h' || a === '--help' || a === '-V' || a === '--version') return true;
+  if (!a.startsWith('-') || a.startsWith('--') || a.length <= 1) return false;
+  for (const ch of a.slice(1)) {
+    if (ch === 'h' || ch === 'V') return true;
+    if (ch === 'r' || ch === 't' || ch === 'c' || ch === 'f' || ch === 'b') return false;
+    if (ch === 'd' || ch === 'v') continue;
+    return false;
+  }
+  return false;
+}
+
 /** Remove EVERY occurrence of a value flag before `--` (both `--flag=v`
  *  and `--flag v` forms), so a duplicate can never leak into the args
  *  forwarded to the Tauri CLI. A valueless trailing occurrence loses only
- *  itself, never the token after it.
+ *  itself, never the token after it — and a help/version token after it
+ *  is never its value (clap semantics), so it survives removal.
  *  @param {string} flag */
 function removeAllFlagOccurrences(flag) {
   for (;;) {
@@ -80,7 +98,7 @@ function removeAllFlagOccurrences(flag) {
         break;
       }
       if (a === flag) {
-        const hasValue = i + 1 < end && !args[i + 1].startsWith('--');
+        const hasValue = i + 1 < end && !args[i + 1].startsWith('--') && !isHelpVersionToken(args[i + 1]);
         args.splice(i, hasValue ? 2 : 1);
         removed = true;
         break;
@@ -118,13 +136,16 @@ function removeAllFlagOccurrences(flag) {
   // boolean rule missed `-ht…`/`-hx`-style clusters the CLI answers
   // as help. An attached value (`--notes=-h`) is likewise not a help
   // request, and a token consumed as a value-taking flag's separate
-  // value is data, not a flag — `--notes -h` / `--notes -vh` are
-  // release-notes text, never help; the separate-value skip covers
-  // exact flags and required-value shorts at a cluster's end
-  // (`-dt <v>`), mirroring `peekTargetFlag`. A following token
-  // starting `--` is never consumed as a value (mirroring
-  // `peekValueFlag`), so a valueless `--notes` next to `--help`
-  // still passthroughs.
+  // value is data, not a flag — except help/version tokens
+  // themselves: clap does not consume a following `-h`/`-V` (or a
+  // short cluster carrying one at a flag position, `-vh`) as a
+  // required-value flag's value — help short-circuits there — so
+  // `--notes -h` passthroughs exactly like a valueless `--notes`
+  // next to `--help`. The
+  // separate-value skip covers exact flags and required-value shorts
+  // at a cluster's end (`-dt <v>`), mirroring `peekTargetFlag`. A
+  // following token starting `--` is likewise never consumed as a
+  // value (mirroring `peekValueFlag`).
   const HELP_VERSION_TOKENS = new Set(['-h', '--help', '-V', '--version']);
   const VALUE_FLAGS = new Set(['--notes', '--target', '--config', '--runner', '-c', '-t', '-r']);
   const REQUIRED_VALUE_SHORTS = new Set(['r', 't', 'c']);
@@ -159,7 +180,12 @@ function removeAllFlagOccurrences(flag) {
     const a = args[i];
     if (consumesNextAsValue(a)) {
       const next = args[i + 1];
-      if (next !== undefined && !next.startsWith('--')) i += 1; // its value: data
+      // Clap semantics: a help/version token (exact, or a short
+      // cluster carrying h/V at a flag position) after a
+      // required-value flag is NOT consumed as its value — it
+      // stays a help request (see above).
+      const nextIsHelp = next !== undefined && (HELP_VERSION_TOKENS.has(next) || clusterHelpVersion(next));
+      if (next !== undefined && !next.startsWith('--') && !nextIsHelp) i += 1; // its value: data
       continue;
     }
     if (HELP_VERSION_TOKENS.has(a) || clusterHelpVersion(a)) {
@@ -1547,16 +1573,109 @@ function cargoPackageVersion() {
     }
     return undefined;
   };
-  /** A `version = "…"` / `version = '…'` (basic or literal TOML string)
-   *  at an outside-string line start within a section body. The key is
-   *  decoded through `tomlKeySegments` like the inheritance probe, so
-   *  quoted spellings (`"version" = …`, `'version' = …`, escaped basic
-   *  keys) count; dotted keys (`version.workspace = …`) are not the
-   *  direct version and are skipped here.
+  /** Decode a TOML multiline basic string's raw content (escapes
+   *  included): an immediate first newline is trimmed, simple and
+   *  `\u`/`\U` escapes decode like `decodeTomlKeySegment`, and a
+   *  line-ending backslash trims all following whitespace (incl.
+   *  newlines) up to the next non-whitespace char. Throws on an
+   *  invalid escape (the caller treats the line as no version).
+   *  @param {string} raw @returns {string} */
+  const decodeMultilineBasic = (raw) => {
+    let inner = raw;
+    if (inner.startsWith('\r\n')) inner = inner.slice(2);
+    else if (inner.startsWith('\n')) inner = inner.slice(1);
+    let out = '';
+    for (let j = 0; j < inner.length; j += 1) {
+      const ch = inner[j];
+      if (ch !== '\\') { out += ch; continue; }
+      const esc = inner[j + 1];
+      if (esc === undefined) throw new Error('unterminated TOML escape');
+      // Line-ending backslash: backslash, optional spaces/tabs, a
+      // newline, then all whitespace/newlines up to the next
+      // non-whitespace character are trimmed (TOML spec).
+      let k = j + 1;
+      while (inner[k] === ' ' || inner[k] === '\t') k += 1;
+      if (inner[k] === '\n' || (inner[k] === '\r' && inner[k + 1] === '\n')) {
+        k += inner[k] === '\r' ? 2 : 1;
+        while (inner[k] === ' ' || inner[k] === '\t' || inner[k] === '\n' || inner[k] === '\r') k += 1;
+        j = k - 1;
+        continue;
+      }
+      const simple = { b: '\b', t: '\t', n: '\n', f: '\f', r: '\r', '"': '"', '\\': '\\' }[esc];
+      if (simple !== undefined) { out += simple; j += 1; continue; }
+      if (esc === 'u' || esc === 'U') {
+        const digits = esc === 'u' ? 4 : 8;
+        const hex = inner.slice(j + 2, j + 2 + digits);
+        if (hex.length !== digits || !/^[0-9a-fA-F]+$/.test(hex)) {
+          throw new Error('invalid unicode escape in TOML multiline string');
+        }
+        const cp = Number.parseInt(hex, 16);
+        if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+          throw new Error('invalid unicode codepoint in TOML multiline string');
+        }
+        out += String.fromCodePoint(cp);
+        j += 1 + digits;
+        continue;
+      }
+      throw new Error(`invalid escape \\${esc} in TOML multiline string`);
+    }
+    return out;
+  };
+  /** The decoded TOML string value starting at `pos` in `body`
+   *  (single-line basic/literal, or multiline basic/literal when a
+   *  triple delimiter opens it — the multiline forms may span lines,
+   *  so the scan runs over the whole body text, not one physical
+   *  line). Single-line basic values decode through
+   *  `decodeTomlKeySegment`, so escapes (`"1\u002e2.3"`, `"\""`) yield
+   *  the string Cargo actually reads instead of the raw backslashes
+   *  (and an escaped quote no longer truncates the value).
+   *  @param {string} body @param {number} pos @returns {string | undefined} */
+  const tomlStringValueAt = (body, pos) => {
+    const triple = body.startsWith('"""', pos) ? '"""' : body.startsWith("'''", pos) ? "'''" : null;
+    if (triple) {
+      let quote = triple;
+      let i = pos + 3;
+      while (i < body.length) {
+        const [nextQuote, advance] = tomlQuoteStep(quote, body, i);
+        if (nextQuote === '') {
+          // Advance is the closing run length (4-5 trailing quotes
+          // are content quotes plus the closing triple).
+          const raw = body.slice(pos + 3, i + Math.max(0, advance - 3));
+          try {
+            const decoded = triple === '"""' ? decodeMultilineBasic(raw) : (raw.startsWith('\r\n') ? raw.slice(2) : raw.startsWith('\n') ? raw.slice(1) : raw);
+            return decoded.length > 0 ? decoded : undefined;
+          } catch { return undefined; }
+        }
+        quote = nextQuote;
+        i += advance;
+      }
+      return undefined;
+    }
+    const q = body[pos];
+    if (q !== '"' && q !== "'") return undefined;
+    const nl = body.indexOf('\n', pos);
+    const limit = nl < 0 ? body.length : nl;
+    for (let i = pos + 1; i < limit; i += 1) {
+      if (q === '"' && body[i] === '\\') { i += 1; continue; }
+      if (body[i] === q) {
+        try {
+          const decoded = decodeTomlKeySegment(body.slice(pos, i + 1));
+          return decoded.length > 0 ? decoded : undefined;
+        } catch { return undefined; }
+      }
+    }
+    return undefined;
+  };
+  /** A `version = "…"` / `version = '…'` (basic or literal TOML string,
+   *  single-line or multiline, escape-decoded) at an outside-string
+   *  line start within a section body. The key is decoded through
+   *  `tomlKeySegments` like the inheritance probe, so quoted
+   *  spellings (`"version" = …`, `'version' = …`, escaped basic keys)
+   *  count; dotted keys (`version.workspace = …`) are not the direct
+   *  version and are skipped here.
    *  @param {string | undefined} body @returns {string | undefined} */
   const versionIn = (body) => {
     if (body === undefined) return undefined;
-    const versionValueRe = /^\s*(?:"([^"]+)"|'([^']+)')/;
     for (const { start, depth } of outsideLineInfo(body)) {
       if (depth !== 0 || start >= body.length) continue;
       const line = lineAt(body, start);
@@ -1568,8 +1687,10 @@ function cargoPackageVersion() {
         keys = tomlKeySegments(line.slice(0, eq).trim());
       } catch { continue; }
       if (keys.length !== 1 || keys[0] !== 'version') continue;
-      const m = versionValueRe.exec(line.slice(eq + 1));
-      if (m) return m[1] !== undefined ? m[1] : m[2];
+      let valuePos = start + eq + 1;
+      while (body[valuePos] === ' ' || body[valuePos] === '\t') valuePos += 1;
+      const decoded = tomlStringValueAt(body, valuePos);
+      if (decoded !== undefined) return decoded;
     }
     return undefined;
   };

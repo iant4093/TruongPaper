@@ -336,6 +336,62 @@ describe('SettingsView updates (round-37 #14)', () => {
     expect(installBtn().disabled).toBe(false);
   });
 
+  it('round-54 #96: HOSTILE progress values render clamped/guarded — NaN/Infinity/negative/string downloaded reads as 0, downloaded>total clamps to 100%, non-finite/zero total falls back to the KB line; never NaN%/Infinity% and never a throw', async () => {
+    availableMock.mockReturnValue(FAKE_UPDATE);
+    let progressCb: ((downloaded: number, total: number | null) => void) | null = null;
+    let releaseInstall!: () => void;
+    const installGate = new Promise<void>((resolve) => { releaseInstall = resolve; });
+    installMock.mockImplementation(((cb: (downloaded: number, total: number | null) => void) => {
+      progressCb = cb;
+      return installGate;
+    }) as never);
+    await renderSettings();
+    const installBtn = () => screen.getByRole('button', { name: /Install 9\.9\.9/ }) as HTMLButtonElement;
+    await act(async () => { fireEvent.click(installBtn()); });
+    expect(typeof progressCb).toBe('function');
+    const fire = async (downloaded: unknown, total: unknown) => {
+      await act(async () => { (progressCb as unknown as (d: unknown, t: unknown) => void)(downloaded, total); });
+    };
+    const rendered = () => {
+      const el = document.querySelector('[role="status"]');
+      void el;
+      return Array.from(document.querySelectorAll('span,div')).map((n) => n.textContent ?? '').find((t) => /downloaded/.test(t) && t.length < 40) ?? null;
+    };
+    try {
+      // NaN downloaded → 0% (finite guard), total sane.
+      await fire(Number.NaN, 100);
+      expect(screen.getByText('0% downloaded')).toBeTruthy();
+      // downloaded > total → clamped 100%.
+      await fire(250, 100);
+      expect(screen.getByText('100% downloaded')).toBeTruthy();
+      // Negative downloaded → 0%.
+      await fire(-50, 100);
+      expect(screen.getByText('0% downloaded')).toBeTruthy();
+      // Infinity downloaded → guarded to 0% (never Infinity%).
+      await fire(Number.POSITIVE_INFINITY, 100);
+      expect(screen.getByText('0% downloaded')).toBeTruthy();
+      // String downloaded → 0% (non-number guarded, never throws).
+      await fire('lots', 100);
+      expect(screen.getByText('0% downloaded')).toBeTruthy();
+      // Non-finite total → KB fallback line (never NaN KB / Infinity%).
+      await fire(2048, Number.POSITIVE_INFINITY);
+      expect(screen.getByText('2 KB downloaded')).toBeTruthy();
+      // Zero total → KB fallback.
+      await fire(2048, 0);
+      expect(screen.getByText('2 KB downloaded')).toBeTruthy();
+      // NaN total → KB fallback.
+      await fire(2048, Number.NaN);
+      expect(screen.getByText('2 KB downloaded')).toBeTruthy();
+      // Sane value still renders exactly after the hostile run.
+      await fire(512, 1024);
+      expect(screen.getByText('50% downloaded')).toBeTruthy();
+      expect(rendered()).not.toMatch(/NaN|Infinity/);
+    } finally {
+      await act(async () => { releaseInstall(); });
+    }
+    await vi.waitFor(() => expect(getSettingsBusyState().progress).toBeNull());
+  });
+
   it('round-42 #96: subscription callback capture — found flow asserts Install button, notes <pre>, progress percentage + KB subtitle, and null clears both', async () => {
     let captured: ((u: unknown) => void) | null = null;
     onUpdateChangeMock.mockImplementation(((fn: (u: unknown) => void) => {

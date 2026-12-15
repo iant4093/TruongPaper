@@ -208,7 +208,35 @@ export const PlaylistEditor: React.FC<{
       for (let rawIndex = 0; rawIndex < Math.floor(rawLength); rawIndex += 1) {
         let entry: unknown;
         try { entry = raw[rawIndex]; } catch { continue; }
-        try { if (!!entry && typeof entry === 'object') out.push(entry as WallpaperItem); } catch { /* skip the unreadable entry */ }
+        try {
+          if (!entry || typeof entry !== 'object') continue;
+          // Plain-copy snapshot (round-54): id/type/title/preview (and
+          // bytes, which wallpaperPreviewSrc reads once per call) are
+          // each read ONCE here into a plain object — downstream
+          // derivations (tile keys, workshop classification, titles,
+          // previews) never re-read the possibly per-read-varying /
+          // throwing getters on the raw store entry. A throwing field
+          // read falls back per-field (undefined for that field only),
+          // preserving the downstream per-field fallbacks.
+          const rec = entry as { wallpaperId?: unknown; type?: unknown; title?: unknown; previewPath?: unknown; bytes?: unknown };
+          let snapId: unknown;
+          try { snapId = rec.wallpaperId; } catch { snapId = undefined; }
+          let snapType: unknown;
+          try { snapType = rec.type; } catch { snapType = undefined; }
+          let snapTitle: unknown;
+          try { snapTitle = rec.title; } catch { snapTitle = undefined; }
+          let snapPreview: unknown;
+          try { snapPreview = rec.previewPath; } catch { snapPreview = undefined; }
+          let snapBytes: unknown;
+          try { snapBytes = rec.bytes; } catch { snapBytes = undefined; }
+          out.push({
+            wallpaperId: typeof snapId === 'string' ? snapId : '',
+            type: snapType,
+            title: snapTitle,
+            previewPath: snapPreview,
+            bytes: snapBytes,
+          } as unknown as WallpaperItem);
+        } catch { /* skip the unreadable entry */ }
       }
       return out;
     } catch { return out; }

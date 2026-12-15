@@ -409,6 +409,29 @@ describe('round-42 #98 browser-preview installer reset', () => {
     }
   });
 
+  it('round-54 #98: mockTauri event unregister RE-PROBE — after unlisten the handler is fully gone (emit silent); a fresh listen on the same event + callback receives EXACTLY once (no zombie duplicate from the first registration); double-unlisten is safe', async () => {
+    installBrowserPreviewMocksIfNeeded();
+    const seen: number[] = [];
+    const cb = (e: { payload: { n: number } }) => { seen.push(e.payload.n); };
+    const un1 = await listen('round54-unregister-reprobe', cb);
+    await emit('round54-unregister-reprobe', { n: 1 });
+    expect(seen).toEqual([1]);
+    un1();
+    await emit('round54-unregister-reprobe', { n: 2 });
+    expect(seen).toEqual([1]); // unregistered: silent
+    const un2 = await listen('round54-unregister-reprobe', cb);
+    try {
+      await emit('round54-unregister-reprobe', { n: 3 });
+      expect(seen).toEqual([1, 3]); // exactly once — the first registration is really gone
+      expect(() => un2()).not.toThrow();
+      expect(() => un2()).not.toThrow(); // double-unlisten: safe no-op
+      await emit('round54-unregister-reprobe', { n: 4 });
+      expect(seen).toEqual([1, 3]);
+    } finally {
+      try { un2(); } catch { /* already unlistened */ }
+    }
+  });
+
   it('round-45 #98: metadata split-object legs — only currentWindow / only currentWebview / windowLabel-only metadata all REPAIR (marker survives, both window+webview labels read)', async () => {
     const metadataOf = () => (window as unknown as {
       __TAURI_INTERNALS__: { metadata: Record<string, unknown> };

@@ -872,7 +872,51 @@ export const App: React.FC = () => {
       try { loadRetryHadFocusRef.current = false; } catch { /* ref write guarded */ }
       try { loadParkedHeadingRef.current = null; } catch { /* ref write guarded */ }
     }
-  }, [loadError]);
+    // Deps include the dormant/view-mount transition: a failure settle whose
+    // Retry focus could not land (refs kept) re-attempts when the view
+    // remounts on becoming visible again.
+  }, [loadError, effectiveDormant]);
+
+  // Boot-Retry SUCCESS landing on view remount: the init effect's success
+  // settle (.then below) keeps the retry refs when its heading focus could
+  // not land (view dormant/unmounted, heading not yet mounted), but nothing
+  // re-attempted the landing afterwards — focus stayed stranded on <body>
+  // after the view remounted. This effect re-attempts the landing ONLY on
+  // the dormant→visible transition (the view-mount transition; the prev
+  // ref gates every other rerun, so a mid-flight attempt-start render can
+  // never consume the refs early) and consumes the refs on that landing
+  // (landed, or focus no longer stranded), mirroring the init settle.
+  const prevEffectiveDormantRef = useRef(effectiveDormant);
+  useEffect(() => {
+    let wasDormant = false;
+    try { wasDormant = !!prevEffectiveDormantRef.current; } catch { wasDormant = effectiveDormant; }
+    try { prevEffectiveDormantRef.current = effectiveDormant; } catch { /* ref write guarded */ }
+    if (!wasDormant || effectiveDormant) return;
+    if (loadError) return;
+    let hadFocus = false;
+    try { hadFocus = !!loadRetryHadFocusRef.current; } catch { hadFocus = false; }
+    if (!hadFocus) {
+      try { loadParkedHeadingRef.current = null; } catch { /* ref write guarded */ }
+      return;
+    }
+    let wasStranded = false;
+    let landed = false;
+    try {
+      wasStranded = loadFocusStranded();
+      if (wasStranded) {
+        const target = focusViewHeadingEarly();
+        let connected = false;
+        try { connected = !!target && !!target.isConnected; } catch { connected = false; }
+        let isActive = false;
+        try { isActive = !!target && document.activeElement === target; } catch { isActive = false; }
+        landed = connected && isActive;
+      }
+    } catch { /* heading focus is best-effort */ }
+    if (!wasStranded || landed) {
+      try { loadRetryHadFocusRef.current = false; } catch { /* ref write guarded */ }
+      try { loadParkedHeadingRef.current = null; } catch { /* ref write guarded */ }
+    }
+  }, [effectiveDormant, loadError, focusViewHeadingEarly]);
 
   useEffect(() => {
     let cancelled = false;

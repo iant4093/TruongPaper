@@ -4020,4 +4020,73 @@ describe('round-52 #94 legs', () => {
     await waitFor(() => expect(rowText()).toContain('Photos · 1 item'));
     expect(rowText()).not.toContain('Photos + wallpapers');
   });
+
+  it('round-54 #94: parse EMPTY export — all-empty sections (and absent presets/albumSlugs sections) parse to empty lists with ZERO taxonomy counts (an empty export is valid, never corrupt/invalid)', () => {
+    const base = { format: 'truongpaper-playlists', version: 1, exportedAt: 0 };
+    const empty = parsePlaylistExport(JSON.stringify({ ...base, playlists: [], presets: [], albumSlugs: [] }));
+    expect(empty.playlists).toEqual([]);
+    expect(empty.presets).toEqual([]);
+    expect(empty.albumSlugs).toEqual([]);
+    expect(empty.droppedPlaylists).toBe(0);
+    expect(empty.droppedPresets).toBe(0);
+    expect(empty.droppedAlbumSlugs).toBe(0);
+    expect(empty.invalidPlaylists).toBe(0);
+    expect(empty.invalidPresets).toBe(0);
+    expect(empty.invalidAlbumSlugs).toBe(0);
+    expect(empty.duplicatePlaylists).toBe(0);
+    expect(empty.overBudgetPresets).toBe(0);
+    // Absent optional sections are EMPTY, not corrupt (only a present
+    // non-array section counts as one invalid entry).
+    const absent = parsePlaylistExport(JSON.stringify({ ...base, playlists: [] }));
+    expect(absent.presets).toEqual([]);
+    expect(absent.albumSlugs).toEqual([]);
+    expect(absent.invalidPresets).toBe(0);
+    expect(absent.invalidAlbumSlugs).toBe(0);
+    expect(absent.droppedPresets).toBe(0);
+    expect(absent.droppedAlbumSlugs).toBe(0);
+  });
+
+  it('round-54 #94: parse EXACT-DUPLICATE presetId dedupe — the same presetId twice (exact clone, and a padded-id twin) keeps the FIRST preset only (trimmed-id dedupe, playlist parity); the duplicates count as dropped, never invalid; a different id with the same name still parses', () => {
+    const validPreset = (id: string, name: string, properties: Record<string, unknown> = {}) => ({
+      presetId: id, wallpaperId: 'workshop:1', name, properties, adjustments: {},
+    });
+    const parsed = parsePlaylistExport(JSON.stringify({
+      format: 'truongpaper-playlists', version: 1, exportedAt: 0,
+      playlists: [{ playlistId: 'pl-dup94', name: 'Dup94', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] }],
+      presets: [
+        validPreset('p-dup94', 'Night', { rain: 1 }),
+        validPreset('p-dup94', 'Night', { rain: 1 }), // exact duplicate
+        validPreset(' p-dup94 ', 'Night', { rain: 2 }), // padded-id duplicate (trimmed)
+        validPreset('p-other94', 'Night', { rain: 3 }), // same NAME, different id: parses
+      ],
+      albumSlugs: [],
+    }));
+    expect(parsed.presets.map((p) => p.presetId)).toEqual(['p-dup94', 'p-other94']);
+    expect(parsed.presets[0].properties).toEqual({ rain: 1 }); // FIRST occurrence wins
+    expect(parsed.droppedPresets).toBe(2); // both duplicates dropped
+    expect(parsed.invalidPresets).toBe(0); // duplicates are not invalid
+    expect(parsed.overBudgetPresets).toBe(0);
+  });
+
+  it('round-54 #94: UI EMPTY export — with no playlists, presets or albums, Save still writes a valid empty export file (dialog + playlist_export invoke, empty sections, no error toast)', async () => {
+    useAppStore.setState({
+      playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true,
+      playlists: [],
+      presetsByWallpaper: {},
+      savedAlbums: [],
+    });
+    render(<PlaylistsView />);
+    invokeMock.mockClear();
+    saveMock.mockClear();
+    useFeedback.setState({ toasts: [] });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
+    expect(saveMock).toHaveBeenCalledTimes(1);
+    expect(useFeedback.getState().toasts.some((t) => t.tone === 'error')).toBe(false);
+    const call = invokeMock.mock.calls.find(([cmd]) => cmd === 'playlist_export');
+    expect(call).toBeTruthy();
+    const exported = JSON.parse((call![1] as { contents: string }).contents);
+    expect(exported.playlists).toEqual([]);
+    expect(exported.presets).toEqual([]);
+    expect(exported.albumSlugs).toEqual([]);
+  });
 });

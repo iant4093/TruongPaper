@@ -242,8 +242,10 @@ fn compat_fold(c: char) -> Option<char> {
         // diagonal, reverse solidus operator, big reverse solidus,
         // musical notation symbols, small/fullwidth reverse solidus, plus
         // the remaining confusables.txt entries whose skeleton is exactly
-        // '\\' (2F02, 31D4, 4E36).
-        0x2216 | 0x2572 | 0x27CD | 0x29F5 | 0x29F9 | 0x2F02 | 0x31D4 | 0x4E36 | 0xFE68
+        // '\\' (2F02, 31D4, 4E36), and 29F7 (reverse solidus with
+        // horizontal stroke, skeleton '\\' + combining stroke overlay —
+        // the folded segment still carries the hidden separator).
+        0x2216 | 0x2572 | 0x27CD | 0x29F5 | 0x29F7 | 0x29F9 | 0x2F02 | 0x31D4 | 0x4E36 | 0xFE68
         | 0xFF3C | 0x1D20F | 0x1D23B => '\\',
         // Tilde skeletons (UTS #39 single-codepoint '~' skeletons):
         // swung dash, wave dash, small tilde, Greek perispomeni, fullwidth
@@ -840,7 +842,8 @@ pub fn fold_str(s: &str) -> String {
             // controls (LRM/RLM, embeddings/overrides, isolates),
             // variation selectors (FE00–FE0F, E0100–E01EF), tags
             // (E0000–E001F, E0020–E007F, E0080–E00FF), the remaining
-            // Default_Ignorable ranges (FFF0–FFF8 specials, E01F0–E0FFF)
+            // Default_Ignorable ranges (FFF0–FFFB specials incl. the
+            // interlinear annotation anchors FFF9–FFFB, E01F0–E0FFF)
             // all vanish, so `__vi<ZWSP>deo…` or
             // `COM<SHY>1` cannot hide their letters behind them. The
             // Hangul/Khmer/halfwidth fillers (115F, 1160, 3164, FFA0,
@@ -864,7 +867,7 @@ pub fn fold_str(s: &str) -> String {
             | '\u{FFA0}'
             | '\u{1BCA0}'..='\u{1BCA3}'
             | '\u{1D173}'..='\u{1D17A}'
-            | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{FFF0}'..='\u{FFFB}'
             | '\u{E0000}'..='\u{E001F}'
             | '\u{E0020}'..='\u{E007F}'
             | '\u{E0080}'..='\u{E00FF}'
@@ -2188,6 +2191,14 @@ mod tests {
             ),
             "abcdefghi"
         );
+        // U+29F7 (reverse solidus with horizontal stroke) folds to
+        // '\\' like its 29F5/29F9 mates, and the interlinear
+        // annotation anchors FFF9–FFFB delete with the other
+        // Default_Ignorable specials.
+        assert_eq!(fold_dos_char('\u{29F7}'), '\\');
+        assert_eq!(fold_str("a\u{29F7}b"), "a\\b");
+        assert!(WeVirtualFileSystem::sanitize_virtual_path("a\u{29F7}b").is_err());
+        assert_eq!(fold_case("a\u{FFF9}b\u{FFFA}c\u{FFFB}d"), "abcd");
         for p in [
             "a\u{2254}b",
             "a\u{2255}b",

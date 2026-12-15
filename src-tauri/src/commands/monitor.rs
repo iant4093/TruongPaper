@@ -951,6 +951,59 @@ pub(crate) fn persist_monitor_source_checked_with_photo(
     Ok(chosen)
 }
 
+/// Rolls back a just-persisted monitor source after a failed activation
+/// step that ran AFTER the compare-at-persist succeeded (the Application
+/// arm's deferred spawn / teardown rechecks): if the DB still holds
+/// exactly `installed` (this apply's source), restore `rollback` — the
+/// backing-row-checked predecessor, falling back to `PhotoApi` when
+/// its row is gone in the SAME lock hold — so the persisted source
+/// never names a wallpaper that is not running. A newer choice that
+/// landed after our persist (DB no longer holds `installed`) is left
+/// untouched. Best-effort by design (the caller is already failing):
+/// a rollback error is logged, never masks the activation error.
+#[allow(dead_code)] // the Application arm that calls it is Windows-only
+pub(crate) fn rollback_persisted_monitor_source(
+    state: &AppState,
+    monitor_id: &str,
+    installed: &WallpaperSource,
+    rollback: &WallpaperSource,
+) {
+    let conn = state.db.lock();
+    let current = match db::monitor_sources(&conn) {
+        Ok(sources) => sources.get(monitor_id).cloned().unwrap_or_default(),
+        Err(err) => {
+            tracing::warn!(
+                "could not read the persisted source for {monitor_id} to roll back \
+                 {installed:?} to {rollback:?}: {err}"
+            );
+            return;
+        }
+    };
+    if current != *installed {
+        return;
+    }
+    let rollback_exists = match rollback {
+        WallpaperSource::Playlist { playlist_id } => {
+            db::get_playlist(&conn, playlist_id).is_ok_and(|p| p.is_some())
+        }
+        WallpaperSource::Workshop { wallpaper_id } => {
+            db::get_wallpaper(&conn, wallpaper_id).is_ok_and(|p| p.is_some())
+        }
+        WallpaperSource::PhotoApi | WallpaperSource::None => true,
+    };
+    let chosen = if rollback_exists {
+        rollback
+    } else {
+        &WallpaperSource::PhotoApi
+    };
+    if let Err(err) = db::set_monitor_source(&conn, monitor_id, chosen) {
+        tracing::warn!(
+            "could not roll the persisted source for {monitor_id} back from \
+             {installed:?} to {chosen:?}: {err}"
+        );
+    }
+}
+
 /// Persists the `Playlist` source for a PhotoApiDraw show while preserving
 /// the monitor's current photo assignment, in ONE DB-lock hold / transaction
 /// (playlist-existence check, source write, and photo restore together or
@@ -1986,6 +2039,17 @@ fn is_executable_companion_name(name: &str) -> bool {
         // loads by path, alongside plain `.lua` above).
         || lower.ends_with(".luau")
         || lower.ends_with(".rb")
+        // Ruby windowed entry points (`.rbw`): a Ruby host loads
+        // them by path like `.rb`.
+        || lower.ends_with(".rbw")
+        // Microsoft Access database/application containers (`.mdb`/
+        // `.mde` legacy, `.accdb`/`.accde` modern): an Access host
+        // loads them by path and they carry executable macros/forms,
+        // so their bytes are fingerprint-bound like `.jar` above.
+        || lower.ends_with(".mdb")
+        || lower.ends_with(".mde")
+        || lower.ends_with(".accdb")
+        || lower.ends_with(".accde")
         || lower.ends_with(".pl")
         || lower.ends_with(".php")
         // Legacy PHP spellings (`.php3`/`.php4`/`.php5`) and PHP-template
@@ -4647,6 +4711,22 @@ async fn start_wallpaper_runtime(
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("Could not start '{}': {e}", item.title))?;
+            // Rollback target for every failure AFTER this persist
+            // succeeds: the expected predecessor the compare-at-
+            // persist just verified, else the DB source this persist
+            // is about to overwrite. Without it, a deferred-spawn or
+            // teardown failure below left the new source persisted
+            // over a wallpaper that never ran (restart then tried to
+            // restore a dead Application source).
+            let rollback_source = expected_source.clone().unwrap_or_else(|| {
+                db::monitor_sources(&state.db.lock())
+                    .ok()
+                    .and_then(|sources| sources.get(monitor_id).cloned())
+                    .unwrap_or_default()
+            });
+            let rollback_persist = |state: &AppState| {
+                rollback_persisted_monitor_source(state, monitor_id, source, &rollback_source);
+            };
             // Compare-at-persist succeeds BEFORE the process exists:
             // a candidate superseded (or whose backing row was
             // deleted) during the long verification above bails here
@@ -4691,10 +4771,21 @@ async fn start_wallpaper_runtime(
                 )
                 .map_err(|e| e.to_string())
             })
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| format!("Could not start '{}': {e}", item.title))?;
-            let mut process = process;
+            .await;
+            // Deferred-spawn failure AFTER the persist above: roll
+            // the persisted source back before surfacing (see
+            // `rollback_source`).
+            let mut process = match process {
+                Ok(Ok(process)) => process,
+                Ok(Err(e)) => {
+                    rollback_persist(state);
+                    return Err(format!("Could not start '{}': {e}", item.title));
+                }
+                Err(e) => {
+                    rollback_persist(state);
+                    return Err(e.to_string());
+                }
+            };
             // The rect and the monitor's presence were captured before the (potentially
             // long) hash above: recheck both now — after the hash, before activating —
             // and kill the just-spawned process instead of activating a wallpaper sized
@@ -4706,6 +4797,7 @@ async fn start_wallpaper_runtime(
                 == Some(rect);
             if !still_current {
                 process.stop();
+                rollback_persist(state);
                 return Err(format!(
                     "Monitor '{monitor_id}' changed while '{title}' was being checked; not starting it",
                     title = item.title
@@ -4713,8 +4805,12 @@ async fn start_wallpaper_runtime(
             }
             // The compare-at-persist already succeeded above (before
             // the spawn); only the post-persist finish remains. A
-            // failure here drops `process`, whose `Drop` stops it.
-            activate_finish()?;
+            // failure here drops `process`, whose `Drop` stops it —
+            // and rolls the persisted source back.
+            if let Err(err) = activate_finish() {
+                rollback_persist(state);
+                return Err(err);
+            }
             // Final rect recheck after `activate` (its DB/seeding work is another
             // window for the display to move/resize/disconnect after the pre-activate
             // recheck above): correct the just-spawned process to the current rect,
@@ -4727,6 +4823,7 @@ async fn start_wallpaper_runtime(
                 None => {
                     process.stop();
                     host.set_runtime(monitor_id, ActiveRuntime::None, adjustments, false);
+                    rollback_persist(state);
                     return Err(format!(
                         "Monitor '{monitor_id}' changed while '{title}' was being checked; not starting it",
                         title = item.title
@@ -4757,6 +4854,7 @@ async fn start_wallpaper_runtime(
             {
                 None => {
                     host.set_runtime(monitor_id, ActiveRuntime::None, adjustments, false);
+                    rollback_persist(state);
                     return Err(format!(
                         "Monitor '{monitor_id}' changed while '{title}' was being checked; not starting it",
                         title = item.title
@@ -5620,17 +5718,99 @@ pub(crate) async fn show_photo(
                             }
                     });
                     if !on_screen_now && !undecodable {
-                        crate::commands::updater::ensure_not_updater_shutdown()?;
-                        crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
-                        let decoded_keep = decoded.clone();
-                        let path_keep = path.clone();
-                        state.host.set_photo(monitor_id, path, decoded);
-                        crate::accent::photo_installed(
-                            app,
-                            monitor_id,
-                            &path_keep,
-                            decoded_keep.as_deref(),
-                        );
+                        // Routed install under the span source's apply
+                        // lock (mirroring the resume branch above): in
+                        // span mode `set_photo` lands on the routed
+                        // entry, but this caller only holds THIS
+                        // monitor's lock — a concurrent apply to the
+                        // span source could land between the on-screen
+                        // recheck above and this install and be
+                        // clobbered by (or clobber) the fallback
+                        // restore. Take the routed entry's lock
+                        // (bounded wait, retry on routing change),
+                        // recheck routing + on-screen state under it,
+                        // and only then install. A lock timeout or
+                        // exhausted routing retries skips the install
+                        // (the previous-source DB rollback below still
+                        // runs) instead of installing unlocked.
+                        let mut routed_attempts = 0usize;
+                        loop {
+                            let routed_locked = state.host.route_apply(monitor_id, true);
+                            let on_screen_locked =
+                                state.host.monitor(&routed_locked).is_some_and(|rt| {
+                                    rt.active
+                                        == ActiveRuntime::Photo {
+                                            path: Some(path.clone()),
+                                        }
+                                });
+                            if on_screen_locked {
+                                break;
+                            }
+                            let _routed_guard = if routed_locked != monitor_id {
+                                routed_attempts += 1;
+                                if routed_attempts > 4 {
+                                    tracing::warn!(
+                                        "photo routing for {monitor_id} kept changing; \
+                                         fallback restore skipped"
+                                    );
+                                    break;
+                                }
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(30),
+                                    lock_monitor_apply(&routed_locked),
+                                )
+                                .await
+                                {
+                                    Ok(guard) => {
+                                        if state.host.route_apply(monitor_id, true) != routed_locked
+                                        {
+                                            continue;
+                                        }
+                                        Some(guard)
+                                    }
+                                    Err(_) => {
+                                        tracing::warn!(
+                                            "display {routed_locked} stayed busy; \
+                                             fallback photo restore for {monitor_id} skipped"
+                                        );
+                                        break;
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            // Recheck under the routed lock: routing
+                            // may have moved to a span source while
+                            // waiting (own-entry case), and a
+                            // concurrent install may have landed.
+                            if state.host.route_apply(monitor_id, true) != routed_locked {
+                                continue;
+                            }
+                            let on_screen_recheck =
+                                state.host.monitor(&routed_locked).is_some_and(|rt| {
+                                    rt.active
+                                        == ActiveRuntime::Photo {
+                                            path: Some(path.clone()),
+                                        }
+                                });
+                            if on_screen_recheck {
+                                break;
+                            }
+                            crate::commands::updater::ensure_not_updater_shutdown()?;
+                            crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
+                            let decoded_keep = decoded.clone();
+                            let path_keep = path.clone();
+                            state
+                                .host
+                                .set_photo(monitor_id, path.clone(), decoded.clone());
+                            crate::accent::photo_installed(
+                                app,
+                                monitor_id,
+                                &path_keep,
+                                decoded_keep.as_deref(),
+                            );
+                            break;
+                        }
                     }
                     if undecodable {
                         tracing::warn!(
@@ -6597,6 +6777,11 @@ pub async fn monitor_update_property(
     // Serialize with in-flight applies of this wallpaper (showing *and* pending): an apply
     // snapshots the row/project before installing its runtime, and would otherwise overwrite
     // this update with stale values (or forward the pre-update snapshot after it).
+    // Trim once at entry: the persisted key, the still-ours recheck
+    // and the forwarded key must all be the same trimmed spelling —
+    // persisting the raw padded key stored the value where no
+    // trimmed-key reader ever finds it.
+    let prop_key = prop_key.trim().to_string();
     let (known_targets, mut _locks) = lock_wallpaper_write_targets(&state, &wallpaper_id).await;
     {
         let conn = state.db.lock();
@@ -6608,7 +6793,7 @@ pub async fn monitor_update_property(
     let (locks, reacquired) =
         lock_new_wallpaper_write_targets(&state, &wallpaper_id, known_targets, _locks).await;
     _locks = locks;
-    let key = prop_key.trim().to_string();
+    let key = prop_key;
     if reacquired {
         // The lock set grew after our DB write, so the locks were released and
         // re-acquired: a concurrent writer may have written (and forwarded) a newer

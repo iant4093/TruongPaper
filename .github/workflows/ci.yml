@@ -295,6 +295,12 @@ jobs:
           # the tag just created (pointing at this same SHA) becomes "prev",
           # the range is empty, and a retry would rewrite the notes to
           # "Maintenance release" instead of the real changelog.
+          # Round-54 #100: exclude EVERY v* tag pointing at HEAD, not only
+          # this run's — an obsolete rerun re-dispatched after a NEWER
+          # release was published from the same commit would otherwise
+          # pick that newer same-commit tag as "prev" (distance 0), again
+          # emptying the range. The predecessor is the newest v* tag that
+          # does not point at HEAD at all.
           base=$(node -p "require('./src-tauri/tauri.conf.json').version.split('.').slice(0,2).join('.')")
           version="${base}.${GITHUB_RUN_NUMBER}"
           # Round-42 #100: distinguish a GENUINE git failure from the
@@ -306,8 +312,30 @@ jobs:
             echo "::error::git rev-parse failed in the release checkout; cannot determine the previous release tag."
             exit 1
           fi
-          if ! prev=$(git describe --tags --abbrev=0 --match 'v*' --exclude "v${version}" HEAD 2>/dev/null); then
-            if git tag -l 'v*' | grep -qxv "v${version}"; then
+          exclude_args=(--exclude "v${version}")
+          head_tags=()
+          while IFS= read -r head_tag; do
+            [ -n "$head_tag" ] || continue
+            head_tags+=("$head_tag")
+            if [ "$head_tag" != "v${version}" ]; then
+              exclude_args+=(--exclude "$head_tag")
+            fi
+          done < <(git tag --points-at HEAD --list 'v*' 2>/dev/null)
+          if ! prev=$(git describe --tags --abbrev=0 --match 'v*' "${exclude_args[@]}" HEAD 2>/dev/null); then
+            # Genuine failure unless every existing v* tag is either this
+            # run's tag or another tag on HEAD itself (first release, or
+            # only same-commit rerun tags): then there is no predecessor
+            # and prev="" is correct.
+            other_tag=""
+            for candidate in $(git tag -l 'v*'); do
+              [ "$candidate" = "v${version}" ] && continue
+              at_head=0
+              for ht in "${head_tags[@]}"; do
+                if [ "$candidate" = "$ht" ]; then at_head=1; break; fi
+              done
+              if [ "$at_head" = "0" ]; then other_tag="$candidate"; break; fi
+            done
+            if [ -n "$other_tag" ]; then
               echo "::error::git describe failed although other v* tags exist; refusing to publish release notes without a previous-release range."
               exit 1
             fi

@@ -322,14 +322,15 @@ fn load_pending_wallpaper_customizations(
                     *properties = Value::Null;
                 }
             }
-            // A non-array (and non-null) `presets` value salvages to an
-            // empty list for THIS entry alone: left in place it failed
-            // the whole entry's `Vec<WallpaperPreset>` parse, dropping
-            // its favorite/properties/adjustments with it.
-            if entry_obj
-                .get("presets")
-                .is_some_and(|v| !v.is_array() && !v.is_null())
-            {
+            // A non-array `presets` value — `null` included — salvages
+            // to an empty list for THIS entry alone: left in place it
+            // failed the whole entry's `Vec<WallpaperPreset>` parse,
+            // dropping its favorite/properties/adjustments with it.
+            // (`null` used to survive as "no customization", but the
+            // entry field is a plain `Vec` with a serde default only
+            // for a MISSING key — an explicit `null` failed the parse
+            // exactly like any other non-array.)
+            if entry_obj.get("presets").is_some_and(|v| !v.is_array()) {
                 entry_obj.insert("presets".to_string(), Value::Array(Vec::new()));
             }
             if let Some(presets) = entry_obj.get_mut("presets").and_then(Value::as_array_mut) {
@@ -4755,6 +4756,57 @@ mod tests {
     }
 
     #[test]
+    fn covered_set_gate_skips_uncovered_pending_entries() {
+        // Slice-97 covered-set leg: a covered-only pass must not apply
+        // a pending entry whose wallpaper is outside the caller's
+        // locked covered set (it tries again on the next listing),
+        // while an uncovered pass applies it normally.
+        let dst = test_db();
+        let mut b = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        b.library_index.push(LibraryIndexEntry {
+            wallpaper_id: "workshop:100003".into(),
+            title: "T".into(),
+            workshop_id: Some("100003".into()),
+        });
+        b.favorites = vec!["workshop:100003".into()];
+        apply_backup(&dst, &b).unwrap();
+        add_wallpaper(&dst, "workshop:100003", Some("100003"));
+        // Empty covered set: nothing applies, entry stays pending.
+        let (applied, _) = apply_pending_wallpaper_customizations_covered(
+            &dst,
+            &std::collections::BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(applied, 0, "uncovered entry is not applied");
+        assert!(
+            !db::get_wallpaper(&dst, "workshop:100003")
+                .unwrap()
+                .unwrap()
+                .is_favorite,
+            "favorite not applied outside the covered set"
+        );
+        let pending: PendingWallpaperCustomizations =
+            truongpaper_core::get_setting(&dst, SETTING_PENDING_WALLPAPER_CUSTOMIZATIONS)
+                .unwrap()
+                .unwrap();
+        assert!(
+            pending.wallpapers.contains_key("workshop:100003"),
+            "uncovered entry stays pending for the next listing"
+        );
+        // Covered set naming the wallpaper: applied and consumed.
+        let covered: std::collections::BTreeSet<String> =
+            ["workshop:100003".to_string()].into_iter().collect();
+        let (applied, _) = apply_pending_wallpaper_customizations_covered(&dst, &covered).unwrap();
+        assert_eq!(applied, 1);
+        assert!(
+            db::get_wallpaper(&dst, "workshop:100003")
+                .unwrap()
+                .unwrap()
+                .is_favorite
+        );
+    }
+
+    #[test]
     fn parse_salvages_a_backup_with_one_overflowing_number_and_one_deep_entry() {
         // `1e999` makes serde_json reject the whole document and a
         // 200-deep value exceeds its recursion limit: neither may lose
@@ -4967,6 +5019,25 @@ mod tests {
             UniversalAdjustments::default().sanitized()
         );
         assert_eq!(loaded.wallpapers["workshop:2"].adjustments, None);
+    }
+
+    #[test]
+    fn pending_load_salvages_null_presets_to_empty_list() {
+        // `presets: null` salvages to `[]` for that entry alone: the
+        // entry's favorite/properties survive (the plain-`Vec` field
+        // has no `null` reading, unlike the optional adjustments).
+        let src = test_db();
+        let raw = r#"{"wallpapers":{"workshop:1":{"favorite":true,"properties":{"speed":1},"presets":null}}}"#;
+        src.execute(
+            "INSERT INTO settings (key, value_json) VALUES (?1, ?2)",
+            rusqlite::params![SETTING_PENDING_WALLPAPER_CUSTOMIZATIONS, raw],
+        )
+        .unwrap();
+        let loaded = load_pending_wallpaper_customizations(&src).unwrap();
+        let entry = &loaded.wallpapers["workshop:1"];
+        assert!(entry.favorite, "entry survives its null presets");
+        assert!(entry.presets.is_empty(), "null presets salvage to []");
+        assert_eq!(entry.properties.as_ref().unwrap().len(), 1);
     }
 
     #[test]

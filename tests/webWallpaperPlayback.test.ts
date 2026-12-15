@@ -11960,7 +11960,7 @@ it('round-52 #93: SOURCE foreign-identity legs — a same-name/ns/value TWIN nod
   expect(playing.paused).toBe(false);
 });
 
-it('round-52 #93: SMIL rate!=1 throwing animationsPaused — the rate stepper reads unknown as RUNNING (catch-true filter): the hostile timeline still steps alongside the good sibling, frame after frame', () => {
+it('round-52 #93 (round-54 semantics): SMIL rate!=1 throwing animationsPaused — the rate stepper SKIPS that svg this frame (catch-false filter): the hostile timeline never steps while the good sibling does', () => {
   const p = page();
   const bad = p.makeSvg(3.25);
   const good = p.makeSvg(2);
@@ -11972,10 +11972,10 @@ it('round-52 #93: SMIL rate!=1 throwing animationsPaused — the rate stepper re
   expect(bad.setTimeCalls).toEqual([]);
   expect(good.setTimeCalls).toEqual([]);
   p.frame(1500); // dt 500ms at rate 2: +0.5s of timeline each
-  expect(bad.setTimeCalls).toEqual([3.75]); // hostile included despite the throw
+  expect(bad.setTimeCalls).toEqual([]); // skipped: possibly-paused timeline never stepped
   expect(good.setTimeCalls).toEqual([2.5]);
   p.frame(2000);
-  expect(bad.setTimeCalls).toEqual([3.75, 4.25]); // stepper kept stepping both
+  expect(bad.setTimeCalls).toEqual([]); // still skipped every frame
   expect(good.setTimeCalls).toEqual([2.5, 3]);
 });
 
@@ -12469,5 +12469,215 @@ it('round-53 #93: NS removeAttributeNode legs — a probe-HIT whose native remov
     win.__truongpaper_set_paused(false);
     expect(idle.paused).toBe(false); // PRESERVED
     expect(playing.paused).toBe(false);
+  }
+});
+
+// Round-54 #93: AudioContext resume-FAILURE retention at thaw — a sync
+// throwing resume() and a rejecting resume() RETAIN the host-suspended
+// record (the next pause+thaw retries it: the pause sweep only re-adds
+// RUNNING contexts, so retention is the only path back), while a
+// non-promise return is an immediate success that DROPS the record
+// (a later cycle never calls resume again for it).
+it('round-54 #93: AudioContext thaw resume-fail retention — throw and reject retain for the next thaw; non-promise return drops the record', async () => {
+  type CtxInst = InstanceType<ReturnType<typeof page>['FakeAudioContext']>;
+  const legs: Array<{
+    label: string;
+    resume: (counter: { calls: number }) => unknown;
+    retained: boolean;
+  }> = [
+    {
+      label: 'sync-throw',
+      retained: true,
+      resume: (c) => { c.calls += 1; throw new Error('resume exploded54'); },
+    },
+    {
+      label: 'reject',
+      retained: true,
+      resume: (c) => { c.calls += 1; return Promise.reject(new Error('resume rejected54')); },
+    },
+    {
+      label: 'non-promise',
+      retained: false,
+      resume: (c) => { c.calls += 1; return undefined; },
+    },
+  ];
+  for (const leg of legs) {
+    const p = page();
+    const { win } = p;
+    const Ctx = (win as unknown as { AudioContext: new () => CtxInst }).AudioContext;
+    win.__truongpaper_set_paused(true);
+    const ctx = new Ctx();
+    expect(ctx.state, leg.label).toBe('suspended'); // born-paused host suspend
+    expect(ctx.suspendCalls, leg.label).toBe(1);
+    const counter = { calls: 0 };
+    (ctx as unknown as Record<string, unknown>).resume = () => leg.resume(counter);
+    win.__truongpaper_set_paused(false); // thaw attempt 1 (hostile resume)
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(counter.calls, leg.label).toBe(1);
+    expect(ctx.state, leg.label).toBe('suspended'); // hostile resume never ran the context
+    expect(ctx.resumeCalls, leg.label).toBe(0); // native resume untouched so far
+    // Heal: drop the own resume override (prototype wrap/native again),
+    // then a fresh pause+thaw cycle. The pause sweep re-adds only
+    // RUNNING contexts, so a retained record is resumed here while a
+    // dropped record (non-promise success) is never called again.
+    delete (ctx as unknown as Record<string, unknown>).resume;
+    win.__truongpaper_set_paused(true);
+    win.__truongpaper_set_paused(false);
+    if (leg.retained) {
+      expect(ctx.resumeCalls, leg.label).toBe(1); // RETAINED → retried and healed
+      expect(ctx.state, leg.label).toBe('running');
+    } else {
+      expect(ctx.resumeCalls, leg.label).toBe(0); // DROPPED on non-promise success
+      expect(ctx.state, leg.label).toBe('suspended');
+    }
+  }
+});
+
+it('round-54 #93: WAAPI pause()-THROW record-first — a native animation pause() that throws keeps its resume record (recorded BEFORE the native call): the sibling still pauses, and the thaw replays the throwing animation', () => {
+  const p = page();
+  const { win } = p;
+  const bad = {
+    id: 'bad-pause54',
+    playState: 'running' as string,
+    playbackRate: 1,
+    pauseCalls: 0,
+    playCalls: 0,
+    pause() { this.pauseCalls += 1; this.playState = 'paused'; },
+    play() { this.playCalls += 1; this.playState = 'running'; },
+  };
+  const good = {
+    id: 'good-pause54',
+    playState: 'running' as string,
+    playbackRate: 1,
+    pauseCalls: 0,
+    playCalls: 0,
+    pause() { this.pauseCalls += 1; this.playState = 'paused'; },
+    play() { this.playCalls += 1; this.playState = 'running'; },
+  };
+  (p.document.getAnimations() as unknown[]).push(bad, good);
+  // Native pause that LANDS paused and then throws (partly-paused exotic):
+  // record-first is what preserves the resume intent through the throw —
+  // the thaw only replays recorded animations whose state reads paused.
+  bad.pause = () => {
+    bad.pauseCalls += 1;
+    bad.playState = 'paused';
+    throw new Error('animation pause exploded54');
+  };
+  expect(() => win.__truongpaper_set_paused(true)).not.toThrow();
+  expect(bad.pauseCalls).toBe(1); // native pause attempted (landed, then threw)
+  expect(bad.playState).toBe('paused'); // pause landed before the throw
+  expect(good.pauseCalls).toBe(1); // sweep CONTINUED past the throwing sibling
+  expect(good.playState).toBe('paused');
+  win.__truongpaper_set_paused(false);
+  expect(bad.playCalls).toBe(1); // record-first: replayed at thaw despite the pause throw
+  expect(bad.playState).toBe('running');
+  expect(good.playCalls).toBe(1);
+});
+
+it('round-54 #93: document transitionrun while UNPAUSED at host rate ≠ 1 — the handler rate-syncs collected animations immediately (stale internal slots healed) without pausing anything; the reveal animation stays exempt', () => {
+  const { win, fire, idle, animation, reveal } = page();
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2.5 });
+  expect(animation.playbackRate).toBe(2.5); // adjustments sweep synced existing animations
+  // Make both rates stale with plain field writes (the document fixtures
+  // are plain objects — no prototype setter trap can re-sync them):
+  animation.playbackRate = 1;
+  reveal.playbackRate = 1;
+  expect(animation.playbackRate).toBe(1);
+  expect(animation.playState).toBe('running'); // page is UNPAUSED
+  fire('transitionrun', idle);
+  expect(animation.playbackRate).toBe(2.5); // transitionrun handler synced at rate ≠ 1 while unpaused
+  expect(animation.playState).toBe('running'); // NOT paused by the handler
+  expect(reveal.playbackRate).toBe(1); // reveal exemption preserved
+});
+
+it('round-54 #93: WRAPPED play() direct syncRate — play() on an already-playing element (no play event fires) syncs its stale rate directly in the wrap, sign preserved', async () => {
+  const p = page();
+  const { win, playing } = p;
+  await playing.play();
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2.5 });
+  expect(playing.playbackRate).toBe(2.5);
+  // Stale internal slots (native level writes bypass every setter trap):
+  (playing as unknown as { rateLevel: number }).rateLevel = 7;
+  expect(playing.playbackRate).toBe(7);
+  await playing.play(); // already playing: NO 'play' event — only the wrap's direct syncRate can heal this
+  expect(playing.playbackRate).toBe(2.5);
+  expect(playing.paused).toBe(false);
+  // Reversed sign preserved through the same direct leg:
+  (playing as unknown as { rateLevel: number }).rateLevel = -7;
+  await playing.play();
+  expect(playing.playbackRate).toBe(-2.5);
+});
+
+it('round-54 #93: thaw OWN-PROPERTY play rejection cleanup — an own-property play() double rejecting at thaw drops the element from activeMedia (stamp unchanged: a later rate sweep with the document query suppressed cannot reach it), while a deferred play() recorded mid-flight (playGen bump) keeps it tracked', async () => {
+  // Leg A — stamp unchanged → DROPPED from activeMedia.
+  {
+    const p = page();
+    const { win, playing } = p;
+    await playing.play(); // tracked + playing
+    win.__truongpaper_set_paused(true);
+    expect(playing.paused).toBe(true);
+    let ownCalls = 0;
+    (playing as unknown as Record<string, unknown>).play = () => {
+      ownCalls += 1;
+      return Promise.reject(new Error('own play rejected54'));
+    };
+    win.__truongpaper_set_paused(false); // thaw replay hits the own-property double
+    expect(ownCalls).toBe(1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    // Probe activeMedia membership via the adjustments rate sweep with the
+    // document query suppressed (only the activeMedia leg can reach it):
+    (playing as unknown as { rateLevel: number }).rateLevel = 7;
+    const realQsa = p.document.querySelectorAll;
+    p.document.querySelectorAll = (() => []) as never;
+    try {
+      win.__truongpaper_apply_web_adjustments({ playbackSpeed: 3 });
+    } finally {
+      p.document.querySelectorAll = realQsa;
+    }
+    expect(playing.playbackRate).toBe(7); // DROPPED: the sweep never synced it
+  }
+  // Leg B — deferred play() recorded while the gated replay is in flight
+  // (playGen bump) → KEPT: the stale rejection must not drop the freshly
+  // tracked element; the next thaw replays it through the wrap.
+  {
+    const p = page();
+    const { win, idle } = p;
+    await idle.play();
+    win.__truongpaper_set_paused(true);
+    expect(idle.paused).toBe(true);
+    let ownCalls = 0;
+    let rejectOwn!: (e: unknown) => void;
+    const gate = new Promise<unknown>((_resolve, reject) => { rejectOwn = reject; });
+    (idle as unknown as Record<string, unknown>).play = () => {
+      ownCalls += 1;
+      return gate;
+    };
+    win.__truongpaper_set_paused(false); // thaw replay starts (pending on the gate)
+    expect(ownCalls).toBe(1);
+    // Mid-flight: re-pause, restore the wrapped play, and record a FRESH
+    // deferred play() (bumps playGen + re-tracks the element).
+    win.__truongpaper_set_paused(true);
+    delete (idle as unknown as Record<string, unknown>).play;
+    await idle.play(); // deferred branch while paused: playGen advances
+    expect(idle.paused).toBe(true); // deferred, not sounded
+    rejectOwn(new Error('stale own play rejected54'));
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    // KEPT: the rate sweep (document query suppressed) still reaches it.
+    (idle as unknown as { rateLevel: number }).rateLevel = 7;
+    const realQsa = p.document.querySelectorAll;
+    p.document.querySelectorAll = (() => []) as never;
+    try {
+      win.__truongpaper_apply_web_adjustments({ playbackSpeed: 3 });
+    } finally {
+      p.document.querySelectorAll = realQsa;
+    }
+    expect(idle.playbackRate).toBe(3); // KEPT in activeMedia despite the stale rejection
+    win.__truongpaper_set_paused(false);
+    expect(idle.paused).toBe(false); // replayed at the next thaw through the wrap
   }
 });

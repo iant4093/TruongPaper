@@ -2,7 +2,7 @@
 // changed right there instead of on another page.
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { SkipForward, Trash2 } from 'lucide-react';
-import { FIT_MODE_HINT, FIT_MODE_LABEL, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, TRANSITION_LABEL, plural, rustTrim, sourceKey } from '../lib/format';
+import { FIT_MODE_HINT, FIT_MODE_LABEL, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, TRANSITION_LABEL, plural, rustTrim } from '../lib/format';
 import { currentWallpaperForMonitor, isApplicationWallpaperType, useAppStore } from '../store/useAppStore';
 import { confirmAction, toast } from '../store/feedback';
 import type { AppSettings, FilterMode, FitMode, Playlist, TransitionType } from '../types/ipc';
@@ -426,15 +426,49 @@ const isPinnedNativeType = (type: unknown): boolean => {
  *  geometry origin is the resolved source, or a routed group (≥2
  *  non-pinned displays on the source's exact non-default source — never
  *  a default `photo_api`/`none` group) shares it. */
+/** Guarded source key for the routed-group recount (PlaybackBar
+ *  `playbackSourceKeyOf` parity): known kinds only (workshop/playlist
+ *  need a non-empty string id; photo_api/none key by kind) — an
+ *  unknown kind or a missing/non-string id reads as NO key (null),
+ *  never a bogus `w:undefined`/`p:undefined` group key. */
+const spanEvidenceSourceKeyOf = (entry: unknown): string | null => {
+  try {
+    const source: unknown = (entry as { activeSource?: unknown } | null | undefined)?.activeSource;
+    if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
+    const kind: unknown = (source as { kind?: unknown }).kind;
+    if (kind === 'photo_api' || kind === 'none') return kind;
+    if (kind === 'workshop') {
+      const id: unknown = (source as { wallpaperId?: unknown }).wallpaperId;
+      return typeof id === 'string' && id ? `w:${id}` : null;
+    }
+    if (kind === 'playlist') {
+      const id: unknown = (source as { playlistId?: unknown }).playlistId;
+      return typeof id === 'string' && id ? `p:${id}` : null;
+    }
+    return null;
+  } catch { return null; }
+};
+
 const hasStrongSpanEvidence = (state: ReturnType<typeof useAppStore.getState>, spanSource: NonNullable<ReturnType<typeof spanSourceMonitor>>): boolean => {
   const backendStampMatches = state.monitors.some((m) => { try { return !!m && !!m.spanSourceId && m.spanSourceId === spanSource.monitorId; } catch { return false; } });
   const spanKind = (() => { try { return spanSource.activeSource?.kind; } catch { return undefined; } })();
-  const routedGroupSize = spanKind !== 'none' && spanKind !== 'photo_api'
+  const spanKey = spanEvidenceSourceKeyOf(spanSource);
+  // Eligible-only recount (round-54, PlaybackBar parity): skip
+  // undefined-identity members (no usable string monitorId — two
+  // id-less displays must not masquerade as a ≥2 group) and key-less
+  // members, then count only ELIGIBLE non-pinned members — an
+  // eligibility-blind recount let an ineligible member strong-evidence
+  // a span source PlaybackBar would never switch to.
+  const routedGroupSize = spanKind && spanKind !== 'none' && spanKind !== 'photo_api' && spanKey !== null
     ? state.monitors.filter((m) => {
         try {
-          if (!m || sourceKey(m.activeSource) !== sourceKey(spanSource.activeSource)) return false;
+          if (!m) return false;
+          const memberId: unknown = (m as { monitorId?: unknown }).monitorId;
+          if (typeof memberId !== 'string' || !memberId) return false;
+          if (spanEvidenceSourceKeyOf(m) !== spanKey) return false;
           const memberItem = currentWallpaperForMonitor(m, state.wallpapers, state.photoStatus).wallpaper;
-          return !(memberItem && isPinnedNativeType(memberItem.type));
+          if (memberItem && isPinnedNativeType(memberItem.type)) return false;
+          return isSpanEligibleMonitor(m, state.monitors, state.wallpapers, state.photoStatus);
         } catch { return false; }
       }).length
     : 0;
@@ -447,6 +481,15 @@ const hasStrongSpanEvidence = (state: ReturnType<typeof useAppStore.getState>, s
   return backendStampMatches
     || (geometryOriginId !== undefined && geometryOriginId !== null && geometryOriginId === spanSource.monitorId)
     || routedGroupSize >= 2;
+};
+
+/** Non-blank item-id normalization (PlaybackBar `normalizeItemId`
+ *  parity, round-54): only a non-blank string is an identity — a blank
+ *  ('')/whitespace-only/non-string activeWallpaperId reads as ABSENT
+ *  so the snapshot falls through to the resolved photo id instead of
+ *  capturing '' (which no later photo identity could ever match). */
+const nonBlankItemId = (value: unknown): string | null => {
+  try { return typeof value === 'string' && rustTrim(value) !== '' ? value : null; } catch { return null; }
 };
 
 /** The item identity a display actually DRAWS, span-routed (PlaybackBar
@@ -463,8 +506,11 @@ const drawnItemIdForMonitor = (state: ReturnType<typeof useAppStore.getState>, m
       if (!Array.isArray(state.monitors)) return null;
       const own = state.monitors.find((m) => { try { return !!m && m.monitorId === monitorId; } catch { return false; } });
       if (!own) return null;
-      try { return own.activeWallpaperId ?? currentWallpaperForMonitor(own, state.wallpapers, state.photoStatus).photo?.id ?? null; }
-      catch { try { return own.activeWallpaperId ?? null; } catch { return null; } }
+      try {
+        const activeId = nonBlankItemId(own.activeWallpaperId);
+        if (activeId !== null) return activeId;
+        return nonBlankItemId(currentWallpaperForMonitor(own, state.wallpapers, state.photoStatus).photo?.id);
+      } catch { return nonBlankItemId(own.activeWallpaperId); }
     } catch { return null; }
   };
   try {
@@ -496,7 +542,8 @@ const drawnItemIdForMonitor = (state: ReturnType<typeof useAppStore.getState>, m
     if (drawsSpan && !photo && !resolved.wallpaper) {
       photo = routedSpanPhoto(drawn, state.monitors, state.wallpapers, state.photoStatus);
     }
-    return drawn.activeWallpaperId ?? photo?.id ?? null;
+    // Blank active id falls through to the photo id (round-54).
+    return nonBlankItemId(drawn.activeWallpaperId) ?? nonBlankItemId(photo?.id);
   } catch { return ownItemId(); }
 };
 
@@ -547,7 +594,11 @@ export const drawnRoutingSnapshotForMonitor = (state: ReturnType<typeof useAppSt
     let drawnMonitorId: string | null = null;
     let itemId: string | null = null;
     try { drawnMonitorId = drawn.monitorId ?? null; } catch { drawnMonitorId = null; }
-    try { itemId = drawn.activeWallpaperId ?? photo?.id ?? null; } catch { itemId = photo?.id ?? null; }
+    // Blank active id falls through to the photo id (round-54): a
+    // blank '' activeWallpaperId captured verbatim could never match
+    // a later cleared identity and falsely released/held the claim.
+    try { itemId = nonBlankItemId(drawn.activeWallpaperId) ?? nonBlankItemId(photo?.id); }
+    catch { itemId = nonBlankItemId(photo?.id); }
     let routingEpoch = `${drawnMonitorId ?? ''}:?`;
     try { routingEpoch = `${drawnMonitorId ?? ''}:${JSON.stringify(drawn.activeSource ?? null)}`; } catch { /* keep the ? epoch */ }
     return { drawnMonitorId, drawsSpan, routingEpoch, itemId };
@@ -565,21 +616,23 @@ export const capturedDrawnItemId = (state: ReturnType<typeof useAppStore.getStat
     if (!snap.drawnMonitorId || !Array.isArray(state.monitors)) return null;
     const entry = state.monitors.find((m) => { try { return !!m && m.monitorId === snap.drawnMonitorId; } catch { return false; } });
     if (!entry) return null;
-    // '' parity with the claim snapshot (round-50): the claim's itemId
-    // is `activeWallpaperId ?? photo?.id` — an EMPTY string is not
-    // nullish, so the claim captured '' and only a later '' releases
-    // it. Returning a resolved photo id here instead would read as a
-    // changed item and falsely release the claim. Any non-nullish
-    // value (including '') wins, exactly like the claim snapshot.
+    // Blank-fallthrough parity with the claim snapshot (round-54,
+    // superseding the round-50 ''-verbatim rule): the claim's itemId
+    // normalizes a blank/non-string activeWallpaperId to ABSENT and
+    // falls through to the photo id, so the clearance read must do
+    // the same — a blank active id here falls through to the resolved
+    // (then routed) photo id, exactly like the snapshot captured.
     try {
-      const claimedId: unknown = entry.activeWallpaperId;
-      if (claimedId !== null && claimedId !== undefined) return claimedId as string;
+      const claimedId = nonBlankItemId(entry.activeWallpaperId);
+      if (claimedId !== null) return claimedId;
     } catch { /* fall through to resolved */ }
     const resolved = currentWallpaperForMonitor(entry, state.wallpapers, state.photoStatus);
-    if (resolved.photo) return resolved.photo.id;
+    const resolvedPhotoId = nonBlankItemId(resolved.photo?.id);
+    if (resolvedPhotoId !== null) return resolvedPhotoId;
     if (snap.drawsSpan && !resolved.wallpaper) {
       const routed = routedSpanPhoto(entry, state.monitors, state.wallpapers, state.photoStatus);
-      if (routed) return routed.id;
+      const routedId = nonBlankItemId(routed?.id);
+      if (routedId !== null) return routedId;
     }
     return null;
   } catch {
@@ -2263,6 +2316,22 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     const dirtyDraftDetail = dirty
       ? 'You have unsaved edits to this playlist open — deleting it will discard them, and Undo restores the saved version, not your edits.'
       : undefined;
+    // Content fingerprint + undo copy captured AT CONFIRM time
+    // (round-54, PlaylistsView parity): the sanitized fingerprint of
+    // the LIVE store copy (falling back to the render snapshot) lets
+    // the post-confirm recheck below abort when the live copy changed
+    // while the confirm was up (edited elsewhere, or deleted +
+    // recreated under the same id) instead of deleting the wrong
+    // incarnation by id alone. The undo copy is a plain snapshot of
+    // that same current store copy when present (else the captured
+    // render playlist), so Undo never re-saves a stale/per-read-
+    // varying render object.
+    const fingerprintOfPlaylist = (entry: unknown): string | undefined => {
+      try { return safeJsonStringify(sanitizePlaylistDraft(entry)); } catch { return undefined; }
+    };
+    const liveCopyAtConfirm = findStoredPlaylistById(deletingFor);
+    const capturedDeleteFingerprint = fingerprintOfPlaylist(liveCopyAtConfirm ?? deletingSnapshot);
+    const undoCopyCaptured: Playlist = clonePlaylistDraft(liveCopyAtConfirm ?? deletingSnapshot, deletingSnapshot);
     if (!(await confirmAction(`Delete the playlist “${deletingName}”?`, 'Delete playlist', dirtyDraftDetail))) return;
     if (savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
     // Post-confirm load-gate recheck: a refresh failing while the confirm
@@ -2281,6 +2350,19 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       toast.error(new Error('This playlist was already deleted elsewhere, so it was not deleted again.'), 'Playlist deleted elsewhere');
       return;
     }
+    // Content-fingerprint recheck (round-54): the live copy changed
+    // under the same id while the confirm was up — abort instead of
+    // deleting an incarnation the user never confirmed against. An
+    // unprovable fingerprint (undefined capture) keeps the plain
+    // existence semantics above.
+    if (capturedDeleteFingerprint !== undefined) {
+      let liveFingerprint: string | undefined;
+      try { liveFingerprint = fingerprintOfPlaylist(findStoredPlaylistById(deletingFor)); } catch { liveFingerprint = undefined; }
+      if (liveFingerprint !== capturedDeleteFingerprint) {
+        toast.error(new Error('This playlist was changed elsewhere, so it was not deleted.'), 'Playlist changed elsewhere');
+        return;
+      }
+    }
     let deletedOk = false;
     deletingRef.current = true;
     setDeleting(true);
@@ -2292,6 +2374,34 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       if (isAnyPlaylistsBusy()) throw new Error('Saving, importing or deleting is in progress — undo is not available yet. Try again in a moment.');
       setPlaylistsBusy({ deletingPlaylist: true });
       try {
+        // Re-save the CURRENT store copy when present (round-54): a
+        // live copy with the SAME content fingerprint as captured at
+        // confirm is the very incarnation that was deleted (e.g. the
+        // local scrub never landed), so undo re-saves that current
+        // copy; a DIFFERENT fingerprint is a recreated playlist undo
+        // must not overwrite. Absent a readable copy, fail-closed
+        // existence (unreadable list reads as EXISTS) still refuses,
+        // and otherwise the plain snapshot captured at confirm is
+        // re-saved — never the possibly-stale render object.
+        const currentCopy = findStoredPlaylistById(deletingFor);
+        if (currentCopy) {
+          if (capturedDeleteFingerprint !== undefined) {
+            let currentFingerprint: string | undefined;
+            try { currentFingerprint = fingerprintOfPlaylist(currentCopy); } catch { currentFingerprint = undefined; }
+            if (currentFingerprint !== capturedDeleteFingerprint) {
+              throw new Error(`“${deletingName}” already exists again, so undo did not overwrite it.`);
+            }
+          }
+          // Live load gate before the write (PlaylistsView parity): a
+          // refresh failing while the Undo toast sat up must stop the
+          // stale resurrect from overwriting backend changes (throwing
+          // keeps the toast for a retry once the list loads again).
+          if (!playlistsLoadGateOk()) {
+            throw new Error('Your playlists have not loaded yet — undo is not available yet. Try again in a moment.');
+          }
+          await savePlaylist(currentCopy);
+          return;
+        }
         // Fail-closed existence (safeTrimmedPlaylistId): a null/partial/
         // throwing entry or an unreadable list reads as EXISTS, so undo
         // refuses to overwrite a possibly-recreated playlist instead of
@@ -2299,14 +2409,10 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         if (playlistStillExistsInStore(deletingFor)) {
           throw new Error(`“${deletingName}” already exists again, so undo did not overwrite it.`);
         }
-        // Live load gate before the write (PlaylistsView parity): a
-        // refresh failing while the Undo toast sat up must stop the
-        // stale resurrect from overwriting backend changes (throwing
-        // keeps the toast for a retry once the list loads again).
         if (!playlistsLoadGateOk()) {
           throw new Error('Your playlists have not loaded yet — undo is not available yet. Try again in a moment.');
         }
-        await savePlaylist(playlist);
+        await savePlaylist(undoCopyCaptured);
       } finally { setPlaylistsBusy({ deletingPlaylist: false }); }
     };
     try {
@@ -2390,7 +2496,18 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       }}>
       {playingHere && monitorId && (
         <button type="button" ref={nextBtnRef} className="button" disabled={nextPending || saving || deleting || sharedBusy} aria-busy={nextPending}
-          onFocus={() => { nextHadFocusRef.current = true; nextFocusPlaylistIdRef.current = playlistIdSnapshot; }}
+          onFocus={() => {
+            nextHadFocusRef.current = true;
+            nextFocusPlaylistIdRef.current = playlistIdSnapshot;
+            // Cross-clear sibling had-focus records (round-54, drawer
+            // parity): focus landing here supersedes any stale record
+            // a sibling control kept from an earlier focus (mouse
+            // focus without a blur in WKWebView), so a later settle
+            // refocuses THIS control, not a predecessor.
+            saveHadFocusRef.current = false;
+            undoHadFocusRef.current = false;
+            deleteHadFocusRef.current = false;
+          }}
           onBlur={(event) => {
             if (nextDisabledRenderRef.current) return;
             // Blur to <body> (relatedTarget null) is focus LOST to the
@@ -2402,6 +2519,22 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
             if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) {
               nextHadFocusRef.current = false;
               nextFocusPlaylistIdRef.current = null;
+              // Transfer the record to the sibling control focus moved
+              // to (round-54): a blur into a sibling inside this panel
+              // records THAT sibling's had-focus here, so a later
+              // disable/flip settle refocuses the control the user
+              // actually moved to even when its own onFocus never
+              // fired (blur-before-focus ordering / WKWebView mouse
+              // focus), instead of the cleared Next record stranding
+              // the settle on <body>.
+              try {
+                const rt = event.relatedTarget;
+                if (rt instanceof Node && rootRef.current?.contains(rt)) {
+                  if (saveBtnRef.current && (rt === saveBtnRef.current || saveBtnRef.current.contains(rt))) saveHadFocusRef.current = true;
+                  else if (deleteBtnRef.current && (rt === deleteBtnRef.current || deleteBtnRef.current.contains(rt))) deleteHadFocusRef.current = true;
+                  else if (rootRef.current.querySelector('[data-action="undo"]')?.contains(rt)) undoHadFocusRef.current = true;
+                }
+              } catch { /* transfer is best-effort: records cleared above stand */ }
             }
           }}
           onClick={() => {
@@ -2516,7 +2649,15 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         onStashChange={handleEditorStashChange} />
       <div className="inspector-buttons">
         <button type="button" data-action="save" ref={saveBtnRef} className="button button-primary" disabled={!dirty || saving || deleting || sharedBusy || !playlistIsValid(draft) || !playlistsReadyGate}
-          onFocus={() => { saveHadFocusRef.current = true; }}
+          onFocus={() => {
+            saveHadFocusRef.current = true;
+            // Cross-clear sibling had-focus records (round-54): focus
+            // landing here supersedes Next/Undo/Delete records.
+            nextHadFocusRef.current = false;
+            nextFocusPlaylistIdRef.current = null;
+            undoHadFocusRef.current = false;
+            deleteHadFocusRef.current = false;
+          }}
           onBlur={(event) => {
             if (panelDisabledRef.current) return;
             if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) saveHadFocusRef.current = false;
@@ -2525,7 +2666,14 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
           {saving ? 'Saving…' : 'Save changes'}
         </button>
         {dirty && <button type="button" data-action="undo" className="button" disabled={saving || deleting || sharedBusy}
-          onFocus={() => { undoHadFocusRef.current = true; }}
+          onFocus={() => {
+            undoHadFocusRef.current = true;
+            // Cross-clear sibling had-focus records (round-54).
+            nextHadFocusRef.current = false;
+            nextFocusPlaylistIdRef.current = null;
+            saveHadFocusRef.current = false;
+            deleteHadFocusRef.current = false;
+          }}
           onBlur={(event) => {
             if (panelDisabledRef.current) return;
             if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) undoHadFocusRef.current = false;
@@ -2546,7 +2694,14 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       <button type="button" className="button" onClick={onMore}>All playlists…</button>
       <div className="inspector-danger">
         <button type="button" className="button button-danger-quiet" ref={deleteBtnRef} disabled={saving || deleting || sharedBusy || !playlistsReadyGate}
-          onFocus={() => { deleteHadFocusRef.current = true; }}
+          onFocus={() => {
+            deleteHadFocusRef.current = true;
+            // Cross-clear sibling had-focus records (round-54).
+            nextHadFocusRef.current = false;
+            nextFocusPlaylistIdRef.current = null;
+            saveHadFocusRef.current = false;
+            undoHadFocusRef.current = false;
+          }}
           onBlur={(event) => {
             if (panelDisabledRef.current) return;
             if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) deleteHadFocusRef.current = false;

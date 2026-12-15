@@ -9,6 +9,7 @@ import type { WallpaperChangedPayload } from '../types/ipc';
 import { LoadErrorCard } from './LoadErrorCard';
 import { Thumb } from './ui';
 import { endPlaybackNext, isPlaybackNextPending, tryBeginPlaybackNext, usePlaybackNextPending } from './SourceDetails';
+import { isBackupImporting } from './settingsBusy';
 import { geometryOriginMonitor, isSpanEligibleMonitor, routedSpanPhoto, spanSourceMonitor } from './views/MonitorsView';
 
 type PlaybackState = ReturnType<typeof useAppStore.getState>;
@@ -297,6 +298,10 @@ function capturedDrawnItemId(state: PlaybackState, snap: NextSnapshot): string |
   // guard: a throwing activeWallpaperId read falls back to the PHOTO leg
   // (not the whole-check bail), and a throw from the resolved leg reports
   // the captured identity unchanged (no false clear of a pending Next).
+  // A MISSING drawn entry reads null here — indistinguishable from
+  // "present, no identity" — so the clearance effects check drawn-entry
+  // presence conclusively themselves before comparing identities (a
+  // drawn disconnect must release even when snap.itemId is null).
   try {
     const entry = findMonitorById(state.monitors, snap.drawnMonitorId);
     if (!entry) return null;
@@ -646,12 +651,26 @@ export const PlaybackBar: React.FC = () => {
       return isPlaybackNextPending(drawnId ?? info.monitorId);
     } catch { return true; }
   };
+  // Backup-restore gate: while a backup import replaces settings/monitors
+  // wholesale, retry/pause/Next/remove must not fire (their writes would
+  // race the restore and be overwritten, or verify against a snapshot the
+  // restore is about to replace). Render-time snapshot for the disabled
+  // props, live guarded read for the click-time gates (the registry can
+  // flip between the last render and the click; a throwing read fails
+  // OPEN here only in the sense of "not provably importing" — the
+  // registry read itself is a plain module-state check).
+  const backupImportingNow = ((): boolean => {
+    try { return isBackupImporting() === true; } catch { return false; }
+  })();
+  const backupImportingAtClick = (): boolean => {
+    try { return isBackupImporting() === true; } catch { return false; }
+  };
   const retryLoadError = (monitorId: string, capturedClaimKey?: string) => {
     // Local nextPending gate (mirrored in nextPendingRef): this bar's own
     // Next in flight disables retries just like `pending` does — the
     // shared-claim check below only covers a claim keyed by the drawn
     // entry, and a routing flip could re-key it mid-flight.
-    if (retryingSyncRef.current.has(monitorId) || retryingIds.has(monitorId) || pendingSyncRef.current || pending || nextPendingRef.current) return;
+    if (backupImportingAtClick() || retryingSyncRef.current.has(monitorId) || retryingIds.has(monitorId) || pendingSyncRef.current || pending || nextPendingRef.current) return;
     const stateNow = useAppStore.getState();
     // Retry pending is keyed by the DRAWN monitor for this error's
     // display — not the carrier monitor id. Prefer the claim key the
@@ -716,7 +735,9 @@ export const PlaybackBar: React.FC = () => {
       });
   };
   const runOnce = (action: () => Promise<unknown>): Promise<unknown> | undefined => {
-    if (pendingSyncRef.current || pending || nextPendingRef.current || drawnNextPendingAtClick() || retryingSyncRef.current.size > 0 || retryingIds.size > 0) return undefined;
+    // Backup-import gate (pause/remove route through here): refuse before
+    // the synchronous claim so no pending state is stranded by the refusal.
+    if (backupImportingAtClick() || pendingSyncRef.current || pending || nextPendingRef.current || drawnNextPendingAtClick() || retryingSyncRef.current.size > 0 || retryingIds.size > 0) return undefined;
     // Synchronous claim: `pending` state lags a same-tick duplicate
     // activation; the ref refuses it before any render lands.
     pendingSyncRef.current = true;
@@ -753,7 +774,16 @@ export const PlaybackBar: React.FC = () => {
     // Clear only when the CAPTURED (click-time) drawn entry's item identity
     // changed: current routing/info is never recomputed for clearance, so a
     // routing flip or a display switch cannot clear (or strand) this flight.
-    if (capturedDrawnItemId(useAppStore.getState(), snap) !== snap.itemId) {
+    // Drawn disconnect counts too: a conclusively missing drawn entry in an
+    // array monitors snapshot releases even when the captured itemId is
+    // null (capturedDrawnItemId's null-for-missing would equal it and
+    // strand the claim — the subscription clearance below is the primary
+    // path, this is the render-side twin).
+    const stateNow = safeRead(() => useAppStore.getState(), null);
+    if (!stateNow) return;
+    const monitorsNow = safeRead(() => (stateNow as { monitors?: unknown }).monitors, undefined);
+    const drawnGone = !!snap.drawnMonitorId && safeIsArray(monitorsNow) && !findMonitorById(monitorsNow, snap.drawnMonitorId);
+    if (drawnGone || capturedDrawnItemId(stateNow, snap) !== snap.itemId) {
       nextSnapshotRef.current = null;
       setNextPending(false);
       releaseNextClaim();
@@ -782,6 +812,18 @@ export const PlaybackBar: React.FC = () => {
       releaseNextClaim();
       return;
     }
+    // Drawn-entry disconnect: the DRAWN monitor (span source when routed)
+    // is gone from a conclusive array snapshot while its carrier remains.
+    // capturedDrawnItemId reads null for a missing drawn entry, which
+    // EQUALS a null captured itemId — the identity comparison below would
+    // strand the claim until the failsafe. A conclusively missing drawn
+    // entry releases regardless of the captured itemId.
+    if (snap.drawnMonitorId && !findMonitorById(monitorsNow, snap.drawnMonitorId)) {
+      nextSnapshotRef.current = null;
+      setNextPending(false);
+      releaseNextClaim();
+      return;
+    }
     // Captured-routing identity: resolve the item of the entry captured at
     // click time (span-routed then, keyed by its carrier) — do NOT recompute
     // drawn routing from current state, which could switch entries mid-flight
@@ -793,7 +835,7 @@ export const PlaybackBar: React.FC = () => {
     }
   }), []);
   const runNext = () => {
-    if (!info.monitorId || pendingSyncRef.current || pending || nextPending || drawnNextPendingAtClick() || retryingSyncRef.current.size > 0 || retryingIds.size > 0) return;
+    if (backupImportingAtClick() || !info.monitorId || pendingSyncRef.current || pending || nextPending || drawnNextPendingAtClick() || retryingSyncRef.current.size > 0 || retryingIds.size > 0) return;
     const clickedMonitorId = info.monitorId;
     let snap: NextSnapshot | null = null;
     let claimed = false;
@@ -906,7 +948,7 @@ export const PlaybackBar: React.FC = () => {
   const none = info.kind === 'none';
   const state = !info.monitorId ? 'No display' : none ? 'System wallpaper' : info.paused ? 'Paused' : info.autoPaused ? 'Auto-paused' : 'Playing';
   const removeWallpaper = () => {
-    if (!info.monitorId || pendingSyncRef.current || pending || nextPending || drawnNextPendingAtClick() || retryingSyncRef.current.size > 0 || retryingIds.size > 0) return;
+    if (backupImportingAtClick() || !info.monitorId || pendingSyncRef.current || pending || nextPending || drawnNextPendingAtClick() || retryingSyncRef.current.size > 0 || retryingIds.size > 0) return;
     removalSeqRef.current += 1;
     const monitorId = info.monitorId;
     // Removal verification baseline, captured at click time: the TARGET
@@ -1143,7 +1185,7 @@ export const PlaybackBar: React.FC = () => {
   };
   return (
     <>
-      <LoadErrors retryingIds={retryingIds} actionsDisabled={pending || nextPending} onRetry={retryLoadError} />
+      <LoadErrors retryingIds={retryingIds} actionsDisabled={pending || nextPending || backupImportingNow} onRetry={retryLoadError} />
       <footer ref={footerRef} className="playback-bar" onFocusCapture={captureAction} onClickCapture={captureAction}>
         <div className="now-playing-image"><Thumb src={info.preview} alt={info.title} height={36} /></div>
         <div className="now-playing-copy">
@@ -1153,19 +1195,19 @@ export const PlaybackBar: React.FC = () => {
           </div>
         </div>
         {!info.canRotate && <span className="playback-hint" id="next-photo-hint">Next is for photos and playlists.</span>}
-        <button type="button" className="button playback-control" data-playback-action="remove" disabled={!info.monitorId || none || pending || nextPending || sharedNextPending || retryingIds.size > 0}
+        <button type="button" className="button playback-control" data-playback-action="remove" disabled={backupImportingNow || !info.monitorId || none || pending || nextPending || sharedNextPending || retryingIds.size > 0}
           aria-busy={busy}
           title="Stop TruongPaper on this display and show the system wallpaper"
           onClick={removeWallpaper}>
           <MonitorOff size={14} />No wallpaper
         </button>
-        <button type="button" className="button playback-control" data-playback-action="pause" disabled={!info.monitorId || none || pending || nextPending || sharedNextPending || retryingIds.size > 0}
+        <button type="button" className="button playback-control" data-playback-action="pause" disabled={backupImportingNow || !info.monitorId || none || pending || nextPending || sharedNextPending || retryingIds.size > 0}
           aria-busy={busy}
           title={info.paused ? 'Resume playback on this display' : 'Pause playback on this display'}
           onClick={() => { if (info.monitorId) void runOnce(() => setPlaybackPaused(!info.paused, info.monitorId))?.catch((err) => toast.error(err, 'Could not change playback')); }}>
           {info.paused ? <Play size={14} /> : <Pause size={14} />}{info.paused ? 'Resume' : 'Pause'}
         </button>
-        <button type="button" className="button playback-control" data-playback-action="next" disabled={!info.canRotate || !info.monitorId || pending || nextPending || sharedNextPending || retryingIds.size > 0}
+        <button type="button" className="button playback-control" data-playback-action="next" disabled={backupImportingNow || !info.canRotate || !info.monitorId || pending || nextPending || sharedNextPending || retryingIds.size > 0}
           aria-describedby={info.canRotate ? undefined : 'next-photo-hint'}
           aria-busy={pending || nextPending || sharedNextPending || retryingIds.size > 0}
           onClick={runNext}>

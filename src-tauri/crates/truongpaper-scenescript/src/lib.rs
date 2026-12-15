@@ -4510,15 +4510,56 @@ globalThis.__WEColor = {
                 const c50 = src[k50];
                 if (isLineTerm43(c50)) return true;
                 if (c50 === ' ' || c50 === '\t' || c50 === '\v' || c50 === '\f' || isUnicodeSep43(src.charCodeAt(k50))) { k50--; continue; }
+                // Round-54 #1: a block comment ending here is skipped
+                // backward, and a LineTerminator inside it counts
+                // exactly like one before it (so /*c\n*/--> and
+                // \n/*c*/--> are HTML-close comments), while a plain
+                // /*c*/ with no terminator before or inside it leaves
+                // --> as operators: the scan continues past the
+                // comment to whatever precedes it. A */ met before
+                // any /* while searching backward means this */ is
+                // not a comment end at all (operators), so no skip.
+                if (c50 === '/' && k50 >= 1 && src[k50 - 1] === '*') {
+                    let j50 = k50 - 2;
+                    let hadLT50 = false;
+                    let open50 = -1;
+                    while (j50 >= 0) {
+                        if (isLineTerm43(src[j50])) hadLT50 = true;
+                        if (src[j50] === '/' && src[j50 + 1] === '*') { open50 = j50; break; }
+                        if (src[j50] === '*' && src[j50 + 1] === '/') break;
+                        j50--;
+                    }
+                    if (open50 < 0) return false;
+                    if (hadLT50) return true;
+                    k50 = open50 - 1;
+                    continue;
+                }
                 return false;
             }
-            return true;
+            // Round-54 #1: start-of-input is line start for an eval /
+            // Function-body scan, but not for a parameter string
+            // (its start sits inside the synthesized parameter list).
+            return !paramString44;
         };
-        const __paramLookaheadAfter44 = (from44) => {
+        const __paramLookaheadAfter44 = (from44, hadLTInit44) => {
             let k44 = from44;
+            // Round-54 #1 (forward half): a LineTerminator in the
+            // whitespace or inside a block comment skipped by this
+            // span counts for a following --> exactly like the
+            // backward scan in __isHtmlClose50 counts one before the
+            // span, so /*c\n*/--> and \n/*c*/--> are HTML-close
+            // comments here while a plain /*c*/--> stays operators.
+            // hadLTInit44 carries the same fact across the span
+            // boundary when the caller just closed a block comment
+            // (see __declAsiPop52 at a block close): the span then
+            // starts at the --> itself, with the terminator behind
+            // it. The flag dies at the first significant token,
+            // which breaks the loop.
+            let hadLT44 = !!hadLTInit44;
             while (k44 < n) {
                 const c44 = src[k44];
-                if (__isHtmlOpen50(k44) || __isHtmlClose50(k44)) {
+                const htmlClose44 = !isModule50 && c44 === '-' && src[k44 + 1] === '-' && src[k44 + 2] === '>' && (hadLT44 || __isHtmlClose50(k44));
+                if (__isHtmlOpen50(k44) || htmlClose44) {
                     k44 += src[k44] === '<' ? 4 : 3;
                     while (k44 < n && !isLineTerm43(src[k44])) k44++;
                     continue;
@@ -4530,11 +4571,17 @@ globalThis.__WEColor = {
                 }
                 if (c44 === '/' && src[k44 + 1] === '*') {
                     k44 += 2;
-                    while (k44 < n && !(src[k44] === '*' && src[k44 + 1] === '/')) k44++;
+                    while (k44 < n && !(src[k44] === '*' && src[k44 + 1] === '/')) {
+                        if (isLineTerm43(src[k44])) hadLT44 = true;
+                        k44++;
+                    }
                     k44 += 2;
                     continue;
                 }
-                if (c44 === ' ' || c44 === '\t' || c44 === '\r' || c44 === '\n' || c44 === '\v' || c44 === '\f' || isUnicodeSep43(src.charCodeAt(k44))) { k44++; continue; }
+                if (c44 === ' ' || c44 === '\t' || c44 === '\r' || c44 === '\n' || c44 === '\v' || c44 === '\f' || isUnicodeSep43(src.charCodeAt(k44))) {
+                    if (isLineTerm43(c44)) hadLT44 = true;
+                    k44++; continue;
+                }
                 break;
             }
             return k44;
@@ -4897,14 +4944,23 @@ globalThis.__WEColor = {
         // `await .5`), so the frame is kept across the terminator;
         // the Round-52 exclusions above still apply in every
         // non-await context.
-        const __declAsiPop52 = (from52) => {
+        // Round-54 #1/#3: hadLTBefore52 carries a terminator seen
+        // before/inside a just-closed block comment into the
+        // lookahead (its span starts at that comment's close), and
+        // the typeof/extends continuation clauses below require a
+        // genuine keyword (prevIsValue43 false, expression-expecting).
+        // Member forms `o.typeof` / `o.extends` and a bare `extends`
+        // identifier are complete values (prevIsValue43 true), so
+        // they pop normally instead of keeping the frame for a
+        // following `{`/identifier operand that does not exist.
+        const __declAsiPop52 = (from52, hadLTBefore52) => {
             if (!__declStack35.length) return;
             const ctxN = __declStack35[__declStack35.length - 1];
             if (ctxN.brackets.length || !(ctxN.mode === 'afterBinding' || ctxN.mode === 'initializer')) return;
             const lastCh = prevSig ? prevSig[prevSig.length - 1] : '';
             const complete52 = prevIsValue43 && !!lastCh && (isIdChar(lastCh.charCodeAt(0)) || lastCh === ')' || lastCh === ']' || lastCh === '}' || lastCh === '\'' || lastCh === '"' || lastCh === '`' || prevSig === '++' || prevSig === '--' || prevSig === '/');
             if (!complete52) return;
-            let j2 = __paramLookaheadAfter44(from52);
+            let j2 = __paramLookaheadAfter44(from52, hadLTBefore52);
             if (j2 >= n) return;
             const nc = src[j2];
             let nextWord52 = '';
@@ -4929,9 +4985,11 @@ globalThis.__WEColor = {
             const classHead48 = __classHeadTop46();
             const classHeadPending48 = !!classHead48 && classHead48.braceDepth === __braceDepth46 && classHead48.bracketDepth === __bracketDepth45 && classHead48.tplDepth === tplBrace.length;
             const awaitOperand49 = prevSig === 'await' && !__awaitMember49;
+            const typeofHead52 = prevSig === 'typeof' && !prevIsValue43;
+            const extendsHead54 = prevSig === 'extends' && !prevIsValue43;
             const cont52 = (nc === '.' && !(src[j2 + 1] >= '0' && src[j2 + 1] <= '9')) || nc === ',' || nc === '=' || nc === '?' || nc === ':' || (nc === '+' && src[j2 + 1] !== '+') || (nc === '-' && src[j2 + 1] !== '-') || nc === '*' || nc === '/' || nc === '%' || nc === '<' || nc === '>' || nc === '&' || nc === '|' || nc === '^' || (nc === '!' && src[j2 + 1] === '=') || nc === '(' || nc === '[' || nc === '`'
-                || (nc === '{' && (fnBodyPending48 || classHeadPending48 || prevSig === 'typeof' || awaitOperand49))
-                || (nextIsId52 && (fnHeadPending48 || classHeadPending48 || prevSig === 'typeof' || prevSig === 'extends' || awaitOperand49))
+                || (nc === '{' && (fnBodyPending48 || classHeadPending48 || typeofHead52 || awaitOperand49))
+                || (nextIsId52 && (fnHeadPending48 || classHeadPending48 || typeofHead52 || extendsHead54 || awaitOperand49))
                 || (awaitOperand49 && (nc === '"' || nc === '\'' || (nc >= '0' && nc <= '9') || nc === '~' || (nc === '!' && src[j2 + 1] !== '=') || ((nc === '+' || nc === '-') && src[j2 + 1] === nc) || (nc === '.' && src[j2 + 1] >= '0' && src[j2 + 1] <= '9')));
             if (!cont52 && nextWord52 !== 'in' && nextWord52 !== 'instanceof') __declStack35.pop();
         };
@@ -4999,8 +5057,15 @@ globalThis.__WEColor = {
             // it in binding mode, swallowing a following
             // `let {pattern}` uncharged. A CRLF terminator is
             // consumed as one sequence (evaluated once).
+            // Round-54 #2: at a block comment's close the
+            // since-last-token terminator flag is restored from the
+            // terminator captured at its /* entry (cleared there for
+            // the '/' token) or seen inside it, so the next token's
+            // ltBeforeThis48 still sees a terminator that preceded
+            // the comment -- every consumer (bare `extends`, the
+            // computed-element charge) reads the restored flag.
             if (mode === 'lineComment') { if (isLineTerm43(ch)) { mode = 'code'; __sawLTsinceToken48 = true; if (__restricted46) __restrictedLT46 = true; __declAsiPop52(i); if (ch === '\r' && src[i + 1] === '\n') i++; } i++; continue; }
-            if (mode === 'blockComment') { if (isLineTerm43(ch)) { __sawLTsinceToken48 = true; if (__restricted46) __restrictedLT46 = true; __blockCommentHadLT52 = true; } if (ch === '*' && src[i + 1] === '/') { mode = 'code'; i += 2; const hadLT52 = __blockCommentHadLT52; __blockCommentHadLT52 = false; const hadLTBefore53 = __blockCommentHadLTBefore53; __blockCommentHadLTBefore53 = false; if (hadLT52 || hadLTBefore53) __declAsiPop52(i); continue; } i++; continue; }
+            if (mode === 'blockComment') { if (isLineTerm43(ch)) { __sawLTsinceToken48 = true; if (__restricted46) __restrictedLT46 = true; __blockCommentHadLT52 = true; } if (ch === '*' && src[i + 1] === '/') { mode = 'code'; i += 2; const hadLT52 = __blockCommentHadLT52; __blockCommentHadLT52 = false; const hadLTBefore53 = __blockCommentHadLTBefore53; __blockCommentHadLTBefore53 = false; __sawLTsinceToken48 = hadLT52 || hadLTBefore53; if (hadLT52 || hadLTBefore53) __declAsiPop52(i, true); continue; } i++; continue; }
             if (mode === 'regex') {
                 // Round-51 #1: a regex ends (natively, with an error)
                 // at ANY LineTerminator, not just \n: \r, U+2028 and
@@ -5033,8 +5098,16 @@ globalThis.__WEColor = {
             // like `//` (to the LineTerminator, no prevSig/pending
             // state change) in non-module scans; in module scans they
             // are left as operators and native compile rejects them.
+            // Round-54 #1 (main scan): a terminator since the last
+            // significant token (ltBeforeThis48, restored across a
+            // preceding block comment at its close) or no significant
+            // token yet in a whole-source scan also makes --> an
+            // HTML-close comment, covering a terminator inside a
+            // block comment whose backward opener search stops at a
+            // nested-looking /*; a plain /*c*/--> with neither stays
+            // operators via __isHtmlClose50 returning false.
             if (__isHtmlOpen50(i)) { mode = 'lineComment'; i += 4; continue; }
-            if (__isHtmlClose50(i)) { mode = 'lineComment'; i += 3; continue; }
+            if (__isHtmlClose50(i) || (!isModule50 && (ltBeforeThis48 || (!paramString44 && prevSig === '')) && ch === '-' && src[i + 1] === '-' && src[i + 2] === '>')) { mode = 'lineComment'; i += 3; continue; }
             if (ch === '/' && src[i + 1] === '/') { mode = 'lineComment'; i += 2; continue; }
             if (ch === '/' && src[i + 1] === '*') { mode = 'blockComment'; __blockCommentHadLT52 = false; __blockCommentHadLTBefore53 = ltBeforeThis48; i += 2; continue; }
             if (ch === '/') {
@@ -22358,6 +22431,170 @@ export function update(v) { return v; }",
         )
         .unwrap();
         assert_eq!(step(&e)["ok53"], "/re/:3");
+    }
+
+    #[test]
+    fn round54_html_close_block_comments_asi_typeof_extends() {
+        // Round-54 scanner cap bypasses:
+        // #1 `-->` after a block comment is an HTML-close comment
+        // when a LineTerminator precedes the comment or is inside
+        // it (/*c\n*/-->, \n/*c*/-->, chains of such comments), in
+        // the backward scan, the forward lookahead, and the main
+        // scan; a plain /*c*/--> with no terminator either side is
+        // operators (a-- > 0) and its declarators still count.
+        // #2 a LineTerminator before a block comment is restored at
+        // its close (the flag is cleared for the /* token), so a
+        // bare `extends` after it is an identifier (division, not
+        // a regex hiding declarators) and a `[` after an object
+        // close separated from it only by the comment still
+        // charges as a computed class element.
+        // #3 the typeof/extends ASI continuation clauses require a
+        // genuine keyword (prevIsValue43 false); member forms
+        // o.typeof/o.extends and a bare extends identifier are
+        // complete values and pop the declaration frame normally.
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(30));
+        let out1 = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 const pat = (n) => '{' + names(n) + '}';
+                 parts.push(att(() => String(eval('let o={m(' + names(2000) + ')/*c\n*/-->c\n{return a0}}; typeof o.m'))));
+                 parts.push(att(() => String(eval('let o={m(' + names(2000) + ')\n/*c*/-->c\n{return a0}}; typeof o.m'))));
+                 parts.push(att(() => String(eval('let o={m(' + names(2000) + ')/*c\n*/ /*d*/-->c\n{return a0}}; typeof o.m'))));
+                 parts.push(att(() => String(eval('let o={m(' + names(2000) + ')\n/*a*/ /*b*/-->c\n{return a0}}; typeof o.m'))));
+                 parts.push(att(() => String(eval('let o={m(' + names(2000) + ')/*c\r\n*/-->c\n{return a0}}; typeof o.m'))));
+                 parts.push(att(() => String(eval('let o={m(' + names(2000) + ')/*c*/-->c\n{return a0}}; typeof o.m'))));
+                 parts.push(att(() => String(eval('let a54=1/*c\n*/-->c\nx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a54=1\n/*c*/-->c\nx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a54=1/*c\n*/ /*d*/-->c\nx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('var a54=8; let b54=a54/*c*/-->0,' + names(2000) + ';b54'))));
+                 parts.push(String(eval('var a54=8; let b54=a54/*c*/-->0,c54=3; a54+b54+c54')));
+                 parts.push(String(eval('let o={m(a,b)/*c\n*/-->c\n{return a}}; o.m(2,3)')));
+                 parts.push(att(() => String(eval('/*c*/-->let ' + names(2000) + '\n7'))));
+                 parts.push(att(() => String(eval('/*a /*b*/-->let ' + names(2000) + '\n7'))));
+                 parts.push(att(() => String(Function('/*c*/-->let ' + names(2000) + '\nreturn 7')())));
+                 parts.push(String(eval('let a54=8; /*c\n*/-->let z54=1\na54')));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out1,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XSyntaxError|XRangeError|XRangeError|XRangeError|XRangeError|11|2|7|7|7|8"
+        );
+        let out2 = run(
+            &e,
+            "r",
+            "L2",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 parts.push(att(() => String(eval('var extends=8; var q54=extends\n/*c*/extends/2; let ' + names(2000) + ';1'))));
+                 parts.push(att(() => String(eval('var extends=8; var q54=8 /*x\ny*/extends/2; let ' + names(2000) + ';1'))));
+                 parts.push(att(() => String(eval('var extends=8; var q54=extends\r/*c*/extends/2; let ' + names(2000) + ';1'))));
+                 parts.push(att(() => String(eval('var extends=8; var q54=extends\n /*c*/ extends/2; let ' + names(2000) + ';1'))));
+                 parts.push(att(() => String(eval('class C54{' + Array.from({ length: 2000 }, (_, i) => 'f' + i + '={}\n/*c*/[k' + i + ']=0;').join('') + '} typeof C54'))));
+                 parts.push(att(() => String(eval('class C54{' + Array.from({ length: 2000 }, (_, i) => 'f' + i + '={}/*c\n*/[k' + i + ']=0;').join('') + '} typeof C54'))));
+                 parts.push(att(() => String(eval('class C54{' + Array.from({ length: 2000 }, (_, i) => 'f' + i + '={}["a"]=0;').join('') + '} typeof C54'))));
+                 parts.push(String(eval('let C54=class C54\n/*c*/extends Object{}; typeof C54')));
+                 parts.push(String(eval('let C54=class C54 /*c*/extends Object{}; typeof C54')));
+                 parts.push(String(eval('class C54{["x54"]=5; m(){return this.x54}}; new C54().m()')));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out2,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|function|function|function|5"
+        );
+        let out3 = run(
+            &e,
+            "r",
+            "L3",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 const pat = (n) => '{' + names(n) + '}';
+                 parts.push(att(() => String(eval('let o54={typeof:8}; let a54=o54.typeof\nfoo,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let o54={typeof:8}; let a54=o54.typeof\n{},let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let o54={typeof:8}; let a54=o54.typeof/*c\n*/foo,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let o54={extends:Object}; let a54=o54.extends\nfoo,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('var extends=8; let a54=extends\nfoo,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a54=typeof\nObject,' + names(2000) + ';a54'))));
+                 parts.push(att(() => String(eval('let a54=typeof\n{},' + names(2000) + ';a54'))));
+                 parts.push(att(() => String(eval('let C54=class extends\nObject,' + names(2000) + ';1'))));
+                 parts.push(String(eval('let o54={typeof:8}; let a54=o54.typeof\n; a54')));
+                 parts.push(String(eval('let o54={extends:8}; let a54=o54.extends\n; a54')));
+                 parts.push(String(eval('let o54={typeof:8}; let a54=o54.typeof\n{}; a54')));
+                 parts.push(String(eval('let o54={extends:8}; let a54=o54.extends\n{}; a54')));
+                 parts.push(String(eval('let a54=typeof\nObject; a54')));
+                 parts.push(String(eval('let C54=class extends\nObject{}; typeof C54')));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out3,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|8|8|8|8|function|function"
+        );
+        // #1/#2/#3 through the registration prescan. The module
+        // prescan leaves --> as operators (native rejection, never
+        // a scanner charge), while the restored terminator flag
+        // and the typeof/extends guard charge there exactly as in
+        // eval scans.
+        let joined54 = |n: usize, f: &dyn Fn(usize) -> String| -> String {
+            (0..n).map(|i| f(i)).collect::<Vec<_>>().join(",")
+        };
+        let decl_names54 = joined54(2000, &|i| format!("a{i}"));
+        let err = e
+            .register_property_script(
+                "modhtml54",
+                "L",
+                &format!("export const o54={{m({decl_names54})/*c\n*/-->c\n{{return a0}}}}; export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(!err.to_string().contains("RangeError"), "{err}");
+        let err = e
+            .register_property_script(
+                "bigextends54",
+                "L",
+                &format!("var extends=8; var q54=extends\n/*c*/extends/2; let {decl_names54}; export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let mut comp54 = String::from("class C54 { ");
+        for i in 0..2000 {
+            comp54.push_str(&format!("f{i}={{}}\n/*c*/[k{i}]=0;"));
+        }
+        comp54.push_str("} export function update(v) { return v; }");
+        let err = e
+            .register_property_script("bigcomp54", "L", &comp54, "0")
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let err = e
+            .register_property_script(
+                "bigtypeof54",
+                "L",
+                &format!("let o54={{typeof:8}}; let a54=o54.typeof\nfoo,let{{{decl_names54}}}={{}}; export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        // Small legit forms of #1/#2/#3 register and run cleanly.
+        e.register_property_script(
+            "ok54",
+            "L",
+            "let o54={typeof:8,extends:9};\nlet a54=o54.typeof;\nlet b54=o54.extends;\nvar e54=8;\nvar c54=e54/*x*/-->0;\nlet C54=class C54\n/*x*/extends Object{};\nclass D54{['x54']=5; m(){return this.x54}}\nexport function update(v){ return a54+b54+(c54?1:0)+typeof C54+':'+new D54().m(); }",
+            "0",
+        )
+        .unwrap();
+        assert_eq!(step(&e)["ok54"], "18function:5");
     }
 
     #[test]

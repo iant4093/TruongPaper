@@ -254,6 +254,25 @@ fn guest_tempdir_is_stale(path: &Path) -> bool {
     guest_temp_is_stale(newest)
 }
 
+/// The newest (latest directory mtime, path tie-break) of the
+/// candidate guest tempdirs: a download's own tempdir was created
+/// most recently, so the mtime-newest new `.guest-*` dir in the
+/// staging root is this download's — claiming the first one a
+/// `read_dir` scan happened to yield could claim a concurrent
+/// download's tempdir instead (and leave this download's own
+/// unclaimed, sweepable while it runs).
+fn newest_guest_tempdir(candidates: &[PathBuf]) -> Option<PathBuf> {
+    fn mtime(path: &Path) -> std::time::SystemTime {
+        std::fs::symlink_metadata(path)
+            .and_then(|meta| meta.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    }
+    candidates
+        .iter()
+        .max_by(|a, b| mtime(a).cmp(&mtime(b)).then_with(|| a.cmp(b)))
+        .cloned()
+}
+
 /// Whether a silent sidecar is proven stalled by comparing the activity
 /// snapshot at loop start (`previous`) with the one taken after an
 /// inactivity timeout (`now`): only a *complete* walk that is unchanged
@@ -1812,7 +1831,15 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
             continue;
         }
         let target = workshop_root.join(entry.file_name());
-        let recover = |path: &Path| {
+        // Returns whether the backup slot was consumed AND no
+        // preserved sibling must be kept for the next pass: the
+        // caller cleans up the marker/siblings only then. A failed
+        // sibling rename (the invalid backup occupant is already
+        // discarded, so the backup path reads free) must return
+        // `false` — keying cleanup on the backup path alone deleted
+        // the sole preserved sibling the rename had just failed on.
+        let recover = |path: &Path| -> bool {
+            let mut consumed = false;
             // Occupancy is symlink-aware: a dangling link at the target
             // counts as present (an invalid target to replace below),
             // never as absent-with-a-free-rename.
@@ -1823,9 +1850,9 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                 // Target is a valid item (readable `project.json`): the
                 // install completed before the crash, so the backup is
                 // superseded and discarded.
-                let _ = remove_occupant(path);
+                consumed = remove_occupant(path).is_ok();
             } else if target_present && user_deleted(&target, path) {
-                let _ = remove_occupant(path);
+                consumed = remove_occupant(path).is_ok();
             } else if target_present {
                 // Target exists but is not a valid item (no readable
                 // object `project.json`): never discard the backup —
@@ -1844,7 +1871,7 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                         path.display(),
                         target.display()
                     );
-                    return;
+                    return false;
                 }
                 // `remove_occupant`: a dir-link/junction target needs
                 // the `remove_dir` fallback, a real dir the tree
@@ -1865,7 +1892,7 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                                 target.display(),
                                 path.display()
                             );
-                            return;
+                            return false;
                         }
                         let _ = std::fs::create_dir_all(workshop_root);
                         if let Err(err) = std::fs::rename(path, &target) {
@@ -1875,6 +1902,8 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                                 path.display(),
                                 target.display()
                             );
+                        } else {
+                            consumed = true;
                         }
                     }
                     Err(err) => {
@@ -1891,7 +1920,7 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                 // registered or completed between the caller's check above
                 // and this restore must not be undone by it — discard the
                 // backup instead of resurrecting the deleted folder.
-                let _ = remove_occupant(path);
+                consumed = remove_occupant(path).is_ok();
             } else {
                 // Absent target, not user-deleted. A VALID backup
                 // restores as before. An INVALID backup-slot occupant
@@ -1911,13 +1940,13 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                     // after the presence check, so the rename installs
                     // the folder itself.
                     remove_dangling_link(&target);
-                    let _ = std::fs::rename(path, &target);
+                    consumed = std::fs::rename(path, &target).is_ok();
                 } else if let Some(sibling) = valid_stale_sibling(path, &name) {
                     if user_deleted(&target, &sibling) {
                         // The sibling is the deleted item too: discarding
                         // the invalid occupant (and letting the caller's
                         // cleanup take the sibling) is correct here.
-                        let _ = remove_occupant(path);
+                        consumed = remove_occupant(path).is_ok();
                     } else {
                         // Validated sibling in hand FIRST; only now is
                         // the invalid backup occupant discarded, so no
@@ -1934,7 +1963,7 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                                 path.display(),
                                 sibling.display()
                             );
-                            return;
+                            return false;
                         }
                         let _ = std::fs::create_dir_all(workshop_root);
                         remove_dangling_link(&target);
@@ -1945,6 +1974,8 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                                 sibling.display(),
                                 target.display()
                             );
+                        } else {
+                            consumed = true;
                         }
                     }
                 } else if backup_is_dir {
@@ -1954,14 +1985,15 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                     // the only remaining copy unread.
                     let _ = std::fs::create_dir_all(workshop_root);
                     remove_dangling_link(&target);
-                    let _ = std::fs::rename(path, &target);
+                    consumed = std::fs::rename(path, &target).is_ok();
                 } else {
                     // A non-directory backup occupant (regular file, link)
                     // can never be a restorable item folder: clear it
                     // instead of renaming it onto the workshop target.
-                    let _ = remove_occupant(path);
+                    consumed = remove_occupant(path).is_ok();
                 }
             }
+            consumed
         };
         // A backup of a download still running is mid-swap, not a leftover: never touch it.
         if let Some(_claim) = claim_deleting(&name) {
@@ -1987,8 +2019,8 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                 remove_backup_generation_marker(&entry.path());
                 cleanup_stale_backup_siblings(&entry.path());
             } else {
-                recover(&entry.path());
-                if std::fs::symlink_metadata(entry.path()).is_err() {
+                let consumed = recover(&entry.path());
+                if consumed && std::fs::symlink_metadata(entry.path()).is_err() {
                     // Backup consumed (restored or discarded): its marker
                     // and any stale siblings are superseded too.
                     remove_backup_generation_marker(&entry.path());
@@ -2137,10 +2169,47 @@ fn capture_completed_generation(target: &Path) -> u64 {
 /// later delete followed it, so recovery could resurrect a deleted folder
 /// (or discard the sole copy) on an unprovable guess.
 fn write_backup_completed_generation(backup: &Path, generation: u64) -> std::io::Result<()> {
-    std::fs::write(
-        backup_generation_marker_path(backup),
-        format!("{generation}\n"),
-    )
+    use std::io::Write as _;
+    // Temp+rename+fsync: a direct `fs::write` torn by a crash leaves a
+    // partial generation line that parses as "no marker", and recovery
+    // then cannot tell a later user delete from a crash (see the fn
+    // doc above). Write the whole line to a unique sibling temp,
+    // fsync it, rename it over the marker, then fsync the parent dir
+    // so the rename itself is durable. The temp name is O_EXCL via
+    // `create_new` (never through a pre-planted link).
+    static MARKER_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let marker = backup_generation_marker_path(backup);
+    let tmp_name = format!(
+        "{}.tmp-{}-{}",
+        marker.display(),
+        std::process::id(),
+        MARKER_TMP_COUNTER.fetch_add(1, Ordering::SeqCst)
+    );
+    let tmp = PathBuf::from(tmp_name);
+    let write_tmp = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(format!("{generation}\n").as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_tmp {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, &marker) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    // Durable rename (Unix directory fsync; Windows has no dir sync).
+    #[cfg(unix)]
+    if let Some(parent) = marker.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
 }
 
 /// Renames `from` to `to` with retries (a locked destination can clear
@@ -2235,16 +2304,31 @@ fn stale_backup_siblings(backup: &Path) -> Vec<PathBuf> {
     siblings
 }
 
-/// The first preserved-stale sibling of `backup` that is a READABLE
-/// item folder for `name` (sorted order, matching
-/// [`stale_backup_siblings`]), or `None`. Recovery's absent-target
-/// path consults this BEFORE discarding an invalid backup-slot
-/// occupant: the sibling may be the sole valid copy left, and the
-/// post-recovery sibling cleanup would otherwise delete it unread.
+/// The NEWEST preserved-stale sibling (latest directory mtime) of
+/// `backup`, but only when it is a READABLE item folder for `name`;
+/// `None` otherwise. Recovery's absent-target path consults this
+/// BEFORE discarding an invalid backup-slot occupant: the sibling
+/// may be the sole valid copy left, and the post-recovery sibling
+/// cleanup would otherwise delete it unread. An UNREADABLE newest
+/// sibling reads as unknown — `None`, never an older readable
+/// sibling: the newest preserved copy supersedes the older ones, so
+/// installing an older copy over it would downgrade the item (and
+/// the caller's cleanup would then delete the newest copy unread).
+/// The next recovery pass re-examines the newest copy as-is.
 fn valid_stale_sibling(backup: &Path, name: &str) -> Option<PathBuf> {
-    stale_backup_siblings(backup)
+    let mut dirs: Vec<PathBuf> = stale_backup_siblings(backup)
         .into_iter()
-        .find(|sibling| truongpaper_steam::local_sync::read_item_dir(sibling, name).is_some())
+        .filter(|sibling| sibling.is_dir())
+        .collect();
+    // Newest first: latest mtime, path as a deterministic tie-break.
+    let mtime = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .and_then(|meta| meta.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    };
+    dirs.sort_by(|a, b| mtime(a).cmp(&mtime(b)).then_with(|| a.cmp(b)));
+    let newest = dirs.last()?;
+    truongpaper_steam::local_sync::read_item_dir(newest, name).map(|_| newest.clone())
 }
 
 fn cleanup_stale_backup_siblings(backup: &Path) {
@@ -3389,28 +3473,27 @@ pub async fn steam_download_workshop_item(
                 |pct| {
                     if !download_guard.has_claimed_guest_tempdir() {
                         if let Ok(entries) = std::fs::read_dir(&guest_scan_root) {
-                            for entry in entries.flatten() {
-                                let path = entry.path();
-                                if entry
-                                    .file_name()
-                                    .to_string_lossy()
-                                    .starts_with(".guest-")
-                                    && !preexisting_guest_tempdirs.contains(&path)
-                                {
-                                    download_guard.record_guest_tempdir(path);
-                                    // Claim ONLY the first own-new
-                                    // tempdir: this download's guest
-                                    // installer creates exactly one, so
-                                    // any other new `.guest-*` dir in
-                                    // the same scan belongs to a
-                                    // concurrent download — claiming it
-                                    // too would release-protect a
-                                    // stranger's tempdir under this
-                                    // guard and leave theirs unclaimed.
-                                    if download_guard.has_claimed_guest_tempdir() {
-                                        break;
-                                    }
-                                }
+                            // Claim ONLY this download's own tempdir:
+                            // the guest installer creates exactly one,
+                            // and it is the newest new `.guest-*` dir
+                            // (see `newest_guest_tempdir`) — claiming
+                            // any other new dir in the same scan would
+                            // release-protect a stranger's tempdir
+                            // under this guard and leave this
+                            // download's own unclaimed.
+                            let candidates: Vec<PathBuf> = entries
+                                .flatten()
+                                .filter(|entry| {
+                                    entry
+                                        .file_name()
+                                        .to_string_lossy()
+                                        .starts_with(".guest-")
+                                })
+                                .map(|entry| entry.path())
+                                .filter(|path| !preexisting_guest_tempdirs.contains(path))
+                                .collect();
+                            if let Some(path) = newest_guest_tempdir(&candidates) {
+                                download_guard.record_guest_tempdir(path);
                             }
                         }
                     }
@@ -4762,6 +4845,28 @@ mod tests {
     }
 
     #[test]
+    fn guest_claim_picks_the_mtime_newest_new_tempdir() {
+        // Round-54: the claim must pick this download's own (newest)
+        // tempdir, not whichever new `.guest-*` dir a scan yields
+        // first (a concurrent download's older tempdir).
+        let base = std::env::temp_dir().join(format!("tp-guest-newest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let older = base.join(".guest-older");
+        let newer = base.join(".guest-newer");
+        std::fs::create_dir_all(&older).unwrap();
+        std::fs::create_dir_all(&newer).unwrap();
+        let _ = std::fs::File::open(&older).map(|f| {
+            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        });
+        assert_eq!(
+            newest_guest_tempdir(&[older.clone(), newer.clone()]),
+            Some(newer.clone())
+        );
+        assert_eq!(newest_guest_tempdir(&[]), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn leftovers_keep_fresh_guest_tempdirs() {
         let base = std::env::temp_dir().join(format!("tp-leftover-guest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -4903,6 +5008,39 @@ mod tests {
         );
         assert!(!stale_dir.exists());
         assert!(!stray_marker.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn valid_stale_sibling_treats_unreadable_newest_as_unknown() {
+        // Round-54: when the NEWEST preserved sibling is unreadable,
+        // recovery must not install an older readable one (that
+        // would downgrade the item and cleanup-delete the newest
+        // copy unread) — the newest reads as unknown (`None`).
+        let base = std::env::temp_dir().join(format!("tp-valid-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let backup_parent = base.join("workshop-backup");
+        std::fs::create_dir_all(&backup_parent).unwrap();
+        let backup = backup_parent.join("42");
+        // Older readable sibling (backdated mtime).
+        let older = backup_parent.join(".42.stale-99-0");
+        std::fs::create_dir_all(&older).unwrap();
+        std::fs::write(older.join("project.json"), "{}").unwrap();
+        let old_at = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        let _ = std::fs::File::open(&older).map(|f| f.set_modified(old_at));
+        // Newest sibling: a real directory with no readable project.
+        let newest = backup_parent.join(".42.stale-99-1");
+        std::fs::create_dir_all(&newest).unwrap();
+        assert_eq!(
+            valid_stale_sibling(&backup, "42"),
+            None,
+            "unreadable newest sibling blocks installing the older copy"
+        );
+        // Newest becomes readable: it (not the older copy) is picked.
+        std::fs::write(newest.join("project.json"), "{}").unwrap();
+        let new_at = std::time::SystemTime::now();
+        let _ = std::fs::File::open(&newest).map(|f| f.set_modified(new_at));
+        assert_eq!(valid_stale_sibling(&backup, "42"), Some(newest.clone()));
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -5180,6 +5318,132 @@ mod tests {
         assert!(session.two_fa_sender().is_none());
         session.unregister(id);
         assert_eq!(session.running_count(), 0);
+    }
+
+    /// Sets a flag when dropped: proves a spawned task's future was
+    /// actually torn down (aborted), not merely detached.
+    struct FlagOnDrop(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for FlagOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn reserved_slot_prod_path_admits_task_and_drains() {
+        // Slice-97 prod-path leg: reserve → spawn → register_reserved
+        // (the production sidecar spawn sequence) admits the task,
+        // clears the reservation, and `abort_all_and_wait` drains it.
+        let session = Arc::new(SteamSession::default());
+        let id = session.reserve_task_slot().expect("slot reserved");
+        assert!(session.reserved_tasks.lock().contains(&id));
+        let task = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Ok::<(), String>(())
+        });
+        assert!(
+            session.register_reserved(id, task, None).await.is_some(),
+            "reserved task admitted"
+        );
+        assert!(
+            !session.reserved_tasks.lock().contains(&id),
+            "admission clears the reservation"
+        );
+        assert_eq!(session.running_count(), 1);
+        session.abort_all_and_wait().await;
+        assert_eq!(session.running_count(), 0, "drain aborts the admitted task");
+        assert!(
+            session.reserve_task_slot().is_none(),
+            "no reservations after the drain"
+        );
+    }
+
+    #[tokio::test]
+    async fn reserved_slot_refused_after_shutdown_reaper_releases_reservation() {
+        // Slice-97 reaper leg: a task reserved before shutdown but
+        // registered after it is refused, handed to the detached
+        // reaper that aborts AND awaits it, and only then releases
+        // the reservation.
+        let session = Arc::new(SteamSession::default());
+        let id = session.reserve_task_slot().expect("slot reserved");
+        session.abort_all();
+        assert!(
+            session.reserve_task_slot().is_none(),
+            "no new reservations once shutting down"
+        );
+        let torn_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&torn_down);
+        let task = tokio::spawn(async move {
+            let _flag = FlagOnDrop(flag);
+            std::future::pending::<()>().await;
+            Ok::<(), String>(())
+        });
+        let abort_handle = task.abort_handle();
+        assert!(
+            session.register_reserved(id, task, None).await.is_none(),
+            "late registration refused"
+        );
+        // The reaper owns the kill: reservation releases only after
+        // the task actually ended.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if session.reserved_tasks.lock().is_empty() && abort_handle.is_finished() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            abort_handle.is_finished(),
+            "reaper aborted the refused task"
+        );
+        assert!(
+            torn_down.load(Ordering::SeqCst),
+            "refused task future actually torn down"
+        );
+        assert!(
+            session.reserved_tasks.lock().is_empty(),
+            "reaper released the reservation after teardown"
+        );
+    }
+
+    #[tokio::test]
+    async fn abort_drain_waits_for_outstanding_reservation_to_resolve() {
+        // Slice-97 abort-drain leg: `abort_all_and_wait` must not
+        // return while a pre-shutdown reservation is still
+        // outstanding — it returns only once the refused task's
+        // reaper has torn it down and released the reservation.
+        let session = Arc::new(SteamSession::default());
+        let id = session.reserve_task_slot().expect("slot reserved");
+        let torn_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&torn_down);
+        let task = tokio::spawn(async move {
+            let _flag = FlagOnDrop(flag);
+            std::future::pending::<()>().await;
+            Ok::<(), String>(())
+        });
+        let drain_session = Arc::clone(&session);
+        let drain = tokio::spawn(async move {
+            drain_session.abort_all_and_wait().await;
+        });
+        // Wait until the drain has latched shutdown (its snapshot can
+        // no longer see the not-yet-registered task).
+        while !session.is_shutting_down() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert!(
+            !drain.is_finished(),
+            "drain waits on the outstanding reservation"
+        );
+        assert!(
+            session.register_reserved(id, task, None).await.is_none(),
+            "registration during the drain is refused"
+        );
+        drain.await.unwrap();
+        assert!(
+            torn_down.load(Ordering::SeqCst),
+            "drain returned only after the refused task died"
+        );
+        assert!(session.reserved_tasks.lock().is_empty());
     }
 
     #[tokio::test]

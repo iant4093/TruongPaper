@@ -580,10 +580,16 @@ impl SceneRuntime {
             }
         }
         for slot in rt.graph.property_scripts() {
+            // The layer key is everything before the slot's own
+            // `/<property>` suffix — for effect-constant slots
+            // (`effect.<e>.<p>.<name>`) that yields exactly the
+            // `layer.key()` the slot key was built from, slash-
+            // bearing layer names included, rather than a
+            // split-at-the-last-`/` approximation.
             let layer_key = slot
                 .slot_key
-                .rsplit_once('/')
-                .map_or(slot.layer_name.as_str(), |(k, _)| k)
+                .strip_suffix(&format!("/{}", slot.property))
+                .unwrap_or(slot.layer_name.as_str())
                 .to_string();
             let prop = ScriptProperty::parse(&slot.property);
             let raw = if slot.initial_value.trim().is_empty() {
@@ -809,6 +815,20 @@ impl SceneRuntime {
             if let Some(reason) = reason {
                 script_notes.push(format!("SceneScript {slot} disabled: {reason}"));
             }
+        }
+        // Bound the script notes themselves: the log's cap would
+        // otherwise silently drop the tail when skipped/disabled
+        // slots alone exceed it. Truncate to the cap minus one and
+        // spend the last slot on an overflow note saying how many
+        // were omitted.
+        let script_total = script_notes.len();
+        if script_total > truongpaper_renderer::MAX_DIAGNOSTICS {
+            let keep = truongpaper_renderer::MAX_DIAGNOSTICS - 1;
+            script_notes.truncate(keep);
+            script_notes.push(format!(
+                "… and {} more SceneScript diagnostics omitted",
+                script_total - keep
+            ));
         }
         // Admit the graph notes within the budget the script notes
         // leave (deduped against the script notes themselves via the
@@ -2869,6 +2889,31 @@ mod tests {
         let rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
         assert!(!layer(&rt, "Art").visible);
         assert!(layer(&rt, "Plain").visible);
+    }
+
+    #[test]
+    fn diagnostics_overflow_note_replaces_dropped_script_notes() {
+        let t = scene_dir("diagoverflow");
+        t.write(
+            "scene.json",
+            br#"{
+            "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+            "objects": [
+              { "name": "Bg", "image": "models/solid.json" }
+            ]
+        }"#,
+        );
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        let total = truongpaper_renderer::MAX_DIAGNOSTICS + 10;
+        rt.skipped_slots = (0..total).map(|i| format!("Bg/alpha{i}")).collect();
+        let notes = rt.diagnostics();
+        assert_eq!(notes.len(), truongpaper_renderer::MAX_DIAGNOSTICS);
+        assert!(
+            notes
+                .last()
+                .is_some_and(|n| n.contains("more SceneScript diagnostics omitted")),
+            "overflow note present: {notes:?}"
+        );
     }
 
     #[test]

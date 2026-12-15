@@ -11,6 +11,33 @@ import { LoadErrorCard } from '../components/LoadErrorCard';
 import { FeedbackHost } from '../components/Feedback';
 import { CancelledError } from '../store/feedback';
 
+/** Guarded error text (mirrors `safeErrorText` in `../tray/tray-main`): each
+ *  read (`instanceof`, the `message` getter, `String(...)`) is isolated, so a
+ *  revoked proxy, a throwing `message`/`toString` getter, or a null-prototype
+ *  throw degrades to the fallback instead of throwing while a catch is
+ *  surfacing the error. Used in EVERY catch below in place of raw
+ *  `String(error)`. */
+const safeErrorText = (error: unknown): string => {
+  try {
+    if (error instanceof Error) {
+      try {
+        const message: unknown = error.message;
+        if (typeof message === 'string' && message) return message;
+      } catch { /* fall through to String(error) */ }
+    }
+  } catch { return 'Unknown error'; }
+  try {
+    const text = String(error);
+    return text || 'Unknown error';
+  } catch { return 'Unknown error'; }
+};
+
+/** Guarded cancelled check: `instanceof` itself can throw on a revoked
+ *  proxy, which must never escape a catch while classifying the error. */
+const isCancelledError = (error: unknown): boolean => {
+  try { return error instanceof CancelledError; } catch { return false; }
+};
+
 export const TrayApp: React.FC = () => {
   const initAppListeners = useAppStore((s) => s.initAppListeners);
   const photoStatus = useAppStore((s) => s.photoStatus);
@@ -93,7 +120,7 @@ export const TrayApp: React.FC = () => {
         try { landedOk = seq === refreshSeqRef.current && landed(useAppStore.getState()); } catch { landedOk = false; }
         if (landedOk) return;
       }
-      if (seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error));
+      if (seq === refreshSeqRef.current && !isCancelledError(error)) setActionError(safeErrorText(error));
     });
   };
 
@@ -165,7 +192,7 @@ export const TrayApp: React.FC = () => {
             }
           } catch { /* a hostile focus read never escapes the catch */ }
         }
-        if (!cancelled && seq === refreshSeqRef.current) setActionError(`Could not load TruongPaper status: ${String(error)}`);
+        if (!cancelled && seq === refreshSeqRef.current) setActionError(`Could not load TruongPaper status: ${safeErrorText(error)}`);
       });
     return () => {
       cancelled = true;
@@ -216,7 +243,7 @@ export const TrayApp: React.FC = () => {
       }
       refreshPromise
         .then(() => { if (seq === refreshSeqRef.current) setActionError(null); })
-        .catch((error) => { if (seq === refreshSeqRef.current) setActionError(String(error)); });
+        .catch((error) => { if (seq === refreshSeqRef.current) setActionError(safeErrorText(error)); });
       // Never move focus behind a pending trust prompt: it owns focus while open.
       // The store slot alone isn't enough — the wrapper-held prompt stays mounted
       // (with its backdrop) while a confirm is in flight after the slot cleared.
@@ -561,7 +588,17 @@ export const TrayApp: React.FC = () => {
     applyPromise
       // Dismiss only the error instance captured at retry start: a fresh error
       // landing during the retry must survive this settle.
-      .then(() => { try { if (useAppStore.getState().wallpaperErrors?.[monitorId] === failureAtStart) dismissWallpaperError(monitorId); } catch { /* hostile map: keep card */ } })
+      .then(() => {
+        // Success leg: dismiss ONLY the captured error instance, wrapped
+        // Promise-normalized in its OWN try — a sync throw (or a rejecting
+        // thenable from a foreign `dismissWallpaperError` replacement) must
+        // not escape this `.then` as an unhandled rejection or land in the
+        // failure `.catch` below as a bogus retry failure.
+        let stillCaptured = false;
+        try { stillCaptured = useAppStore.getState().wallpaperErrors?.[monitorId] === failureAtStart; } catch { stillCaptured = false; }
+        if (!stillCaptured) return;
+        try { void Promise.resolve(dismissWallpaperError(monitorId)).catch(() => {}); } catch { /* hostile dismiss: keep card */ }
+      })
       .catch(async (error) => {
         // Like the Next path: the retry may have landed with only its
         // follow-up refresh failing. Re-read live state once; if the error
@@ -569,7 +606,7 @@ export const TrayApp: React.FC = () => {
         // retry worked — no error over a successful retry.
         try { await refreshLive(); } catch { /* fall through to the live check */ }
         const landed = ((): boolean => { try { return useAppStore.getState().wallpaperErrors?.[monitorId] === undefined; } catch { return false; } })();
-        if (!landed && seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error));
+        if (!landed && seq === refreshSeqRef.current && !isCancelledError(error)) setActionError(safeErrorText(error));
       })
       .finally(() => setRetryingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; }));
   };
@@ -652,7 +689,7 @@ export const TrayApp: React.FC = () => {
           return;
         }
         clearSwitchMark();
-        if (seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error));
+        if (seq === refreshSeqRef.current && !isCancelledError(error)) setActionError(safeErrorText(error));
       }
       return;
     }
@@ -679,7 +716,7 @@ export const TrayApp: React.FC = () => {
       })();
       if (freshKind === 'photo_api') {
         if (seq === refreshSeqRef.current) setActionError(null);
-      } else if (seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error));
+      } else if (seq === refreshSeqRef.current && !isCancelledError(error)) setActionError(safeErrorText(error));
     } finally {
       setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
     }
@@ -758,7 +795,7 @@ export const TrayApp: React.FC = () => {
         } catch { return photoId; }
       })();
       const advanced = !!freshMonitor && freshPhotoId !== photoId;
-      if (!advanced && seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error));
+      if (!advanced && seq === refreshSeqRef.current && !isCancelledError(error)) setActionError(safeErrorText(error));
     } finally {
       setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
     }
@@ -772,7 +809,7 @@ export const TrayApp: React.FC = () => {
     setActionError(null);
     setPausingMonitorIds((set) => new Set(set).add(monitorId));
     try { await setPlaybackPaused(!pausedAtStart, monitorId); }
-    catch (error) { if (seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error)); }
+    catch (error) { if (seq === refreshSeqRef.current && !isCancelledError(error)) setActionError(safeErrorText(error)); }
     finally { setPausingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; }); }
   };
 
@@ -806,7 +843,7 @@ export const TrayApp: React.FC = () => {
                   await safeWindowOp(() => studio.setFocus());
                 }
                 await safeWindowOp(() => getCurrentWebviewWindow().hide());
-              } catch (error) { if (seq === refreshSeqRef.current) setActionError(String(error)); }
+              } catch (error) { if (seq === refreshSeqRef.current) setActionError(safeErrorText(error)); }
             }}
           >
             Studio

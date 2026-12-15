@@ -639,10 +639,18 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
     const wallpaperId = canonicalWallpaperIdValue(p.wallpaperId);
     return wallpaperId === null ? [] : [{ ...p, presetId: rustTrim(p.presetId), wallpaperId, name: rustTrim(p.name) }];
   });
+  // Dedupe by trimmed presetId (first wins, playlist parity): exact and
+  // padded duplicates count as dropped, never invalid.
+  const seenPresetIds = new Set<string>();
+  const dedupedPresets = validPresets.filter((p) => {
+    if (seenPresetIds.has(p.presetId)) return false;
+    seenPresetIds.add(p.presetId);
+    return true;
+  });
   // Aggregate budget: stop admitting presets once the total property count
   // would exceed the cap (the rest count as dropped, like invalid ones).
   let totalPresetProperties = 0;
-  const presets = validPresets.filter((p) => {
+  const presets = dedupedPresets.filter((p) => {
     const count = Object.keys(p.properties).length;
     if (totalPresetProperties + count > MAX_IMPORT_PRESET_PROPERTIES_TOTAL) return false;
     totalPresetProperties += count;
@@ -665,7 +673,7 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
     invalidPlaylists: data.playlists.length - validPlaylistsRaw.length,
     duplicatePlaylists: validPlaylistsRaw.length - playlists.length,
     invalidPresets: invalidPresetsSection + (rawPresets.length - validPresets.length),
-    overBudgetPresets: validPresets.length - presets.length,
+    overBudgetPresets: dedupedPresets.length - presets.length,
     droppedAlbumSlugs: invalidAlbumsSection + ((Array.isArray(data.albumSlugs) ? data.albumSlugs.length : 0) - albumSlugs.length),
     invalidAlbumSlugs: invalidAlbumsSection,
   };
@@ -1257,7 +1265,16 @@ export const PlaylistsView: React.FC<{
     // and an unstringifiable copy/base can never read as "unchanged" —
     // it aborts the save instead of overwriting blind.
     const storePlaylist = findStoredPlaylist(draft.playlistId) as Playlist | undefined;
-    if (storePlaylist && draftOriginal) {
+    // Guards work with original=null (round-54): a draft lifted without
+    // its original snapshot (foreign/host-supplied draft state) still
+    // needs the changed-elsewhere compare — derive the base snapshot
+    // from the CURRENT store copy when the playlist existed, so the
+    // compare runs (trivially equal: no provable else-change) instead
+    // of being skipped entirely. New drafts (never existed) keep a
+    // null base and the compare stays skipped as before.
+    const effectiveOriginal: Playlist | null = draftOriginal
+      ?? (draftExisted && storePlaylist ? storePlaylist : null);
+    if (storePlaylist && effectiveOriginal) {
       // Compare SANITIZED snapshots (round-48): draftOriginal is the
       // snapshotPlaylistRow-normalized row the draft was opened from
       // (trimmed id/name, canonical transition, valid items, interval
@@ -1267,9 +1284,9 @@ export const PlaylistsView: React.FC<{
       // user's edits over a no-op. Normalize BOTH sides through the
       // same sanitize (raw fallback only when a side cannot snapshot).
       const normalizedStore = snapshotPlaylistRow(storePlaylist);
-      const normalizedBase = snapshotPlaylistRow(draftOriginal);
+      const normalizedBase = snapshotPlaylistRow(effectiveOriginal);
       const storeJson = safeJsonStringify(normalizedStore ?? storePlaylist);
-      const baseJson = safeJsonStringify(normalizedBase ?? draftOriginal);
+      const baseJson = safeJsonStringify(normalizedBase ?? effectiveOriginal);
       if (storeJson === undefined || baseJson === undefined || storeJson !== baseJson) {
         const refreshed = normalizedStore ? cloneViaJson(normalizedStore) : undefined;
         if (!refreshed || safeJsonStringify(refreshed) === undefined) {
@@ -1290,7 +1307,10 @@ export const PlaylistsView: React.FC<{
     }
     // Deleted elsewhere since this draft was opened: saving would resurrect it.
     // (A brand-new draft legitimately has no store copy — draftExisted is false.)
-    if (!storePlaylist && draftExisted && draftOriginal) {
+    // Work with original=null too (round-54): draftExisted alone proves
+    // the playlist once had a store copy, so its absence is a deletion
+    // regardless of whether the lifted draft state kept the snapshot.
+    if (!storePlaylist && draftExisted) {
       armDraftCloseRefocus();
       closeDraft();
       toast.error(new Error('This playlist was deleted elsewhere, so this draft was closed instead of being saved again. Your unsaved edits were not saved.'), 'Playlist deleted elsewhere');
@@ -2332,8 +2352,15 @@ export const PlaylistsView: React.FC<{
             // live: never-reached keys (after a throwing writeProps) keep
             // their prior (absent) state and must not be recounted.
             if (!writtenImportedKeys.has(key)) continue;
-            const freshUserProperties = safeUserProperties(fresh);
-            const freshValue = Object.hasOwn(freshUserProperties, key) ? freshUserProperties[key] : undefined;
+            // Per-key guarded fresh read (round-54): a throwing
+            // hasOwn/index leg for THIS key (hostile record) skips only
+            // this key's re-read — the seeded rollback target stands —
+            // instead of aborting the whole rollback.
+            let freshValue: unknown;
+            try {
+              const freshUserProperties = safeUserProperties(fresh);
+              freshValue = Object.hasOwn(freshUserProperties, key) ? freshUserProperties[key] : undefined;
+            } catch { continue; }
             if (freshValue !== undefined
               && (typeof freshValue === 'string' || typeof freshValue === 'number' || typeof freshValue === 'boolean')
               && !sameValue(freshValue, importedProps[key]) && !sameValue(freshValue, rollbackProps[key])) {
@@ -2374,7 +2401,11 @@ export const PlaylistsView: React.FC<{
           if (freshAdjustments) {
             const keys = new Set([...Object.keys(snapshotRecord), ...Object.keys(importedRecord), ...Object.keys(freshAdjustments)]);
             for (const key of keys) {
-              const freshValue = freshAdjustments[key];
+              // Per-key guarded fresh read (round-54): a throwing getter
+              // for THIS key keeps the snapshot value instead of
+              // aborting the whole adjustments merge/rollback.
+              let freshValue: unknown;
+              try { freshValue = freshAdjustments[key]; } catch { continue; }
               if (freshValue !== undefined && !sameValue(freshValue, importedRecord[key]) && !sameValue(freshValue, snapshotRecord[key])) {
                 merged[key] = freshValue;
               } else if (!(key in snapshotRecord)) {
@@ -2389,7 +2420,11 @@ export const PlaylistsView: React.FC<{
           // REVERTED to the imported or snapshot value: that capture
           // was undone, so the merge result (snapshot/deleted) stands.
           for (const [k, v] of Object.entries(preservedAdjustmentEdits)) {
-            const freshValue: unknown = freshAdjustments ? freshAdjustments[k] : undefined;
+            // Per-key guarded fresh read (round-54 parity with the loop
+            // above): a throwing getter reads as no fresh value, so the
+            // captured edit still applies instead of aborting the merge.
+            let freshValue: unknown;
+            try { freshValue = freshAdjustments ? freshAdjustments[k] : undefined; } catch { freshValue = undefined; }
             if (freshValue !== undefined
               && (sameValue(freshValue, importedRecord[k]) || sameValue(freshValue, snapshotRecord[k]))) continue;
             merged[k] = v;
@@ -2427,9 +2462,19 @@ export const PlaylistsView: React.FC<{
               try { await wallpaperWrites.drain(`prop:${rollbackQueueWallpaperId}:`); }
               catch (err) { noteError(err); keyFailed = true; }
               const freshNow = findWallpaperById(useAppStore.getState(), preset.wallpaperId);
-              const freshNowUserProperties = freshNow ? safeUserProperties(freshNow) : {};
-              if (freshNow && Object.hasOwn(freshNowUserProperties, propKey)) {
-                const freshValue = freshNowUserProperties[propKey];
+              // Per-key guarded fresh read (round-54): a throwing
+              // hasOwn/index leg for THIS key skips this attempt's
+              // adoption (the seeded target stands) instead of
+              // aborting the whole per-key rollback.
+              let freshValueNow: unknown;
+              let freshHasNow = false;
+              try {
+                const freshNowUserProperties = freshNow ? safeUserProperties(freshNow) : {};
+                freshHasNow = !!freshNow && Object.hasOwn(freshNowUserProperties, propKey);
+                if (freshHasNow) freshValueNow = freshNowUserProperties[propKey];
+              } catch { freshHasNow = false; }
+              if (freshHasNow) {
+                const freshValue = freshValueNow;
                 if (freshValue !== undefined
                   && (typeof freshValue === 'string' || typeof freshValue === 'number' || typeof freshValue === 'boolean')
                   && !sameValue(freshValue, importedProps[propKey]) && !sameValue(freshValue, rollbackProps[propKey])) {

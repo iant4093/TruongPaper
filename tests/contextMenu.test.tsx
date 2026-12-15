@@ -2583,6 +2583,85 @@ describe('round-52 #95 ContextMenu Space swallower + expiry/re-arm + blur + thro
   });
 });
 
+describe('round-54 #95 ContextMenu CE rendered-menu verify-first', () => {
+  // Placed BEFORE the round-46 describe below: its rejected-but-landed
+  // leg leaves the act environment unsettled for later renders in this
+  // file (passive effects stop registering document listeners), which
+  // would strand this rendered-menu leg; running first keeps it honest.
+  afterEach(() => {
+    cleanup();
+    window.getSelection()?.removeAllRanges();
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => '') } });
+    useAppStore.setState(initialStoreState, true);
+  });
+  const setClipboard = (value: unknown) => Object.defineProperty(navigator, 'clipboard', { configurable: true, value });
+  const selectRange = (node: Node, start: number, end: number) => {
+    const range = document.createRange();
+    range.setStart(node, start);
+    range.setEnd(node, end);
+    window.getSelection()?.removeAllRanges();
+    window.getSelection()?.addRange(range);
+    return range;
+  };
+  const makeHost = (text: string) => {
+    const host = document.createElement('div');
+    host.setAttribute('contenteditable', 'true');
+    const mid = document.createElement('div');
+    const span = document.createElement('span');
+    span.textContent = text;
+    mid.appendChild(span);
+    host.appendChild(mid);
+    document.body.appendChild(host);
+    return { host, mid, span, textNode: span.firstChild! };
+  };
+
+  it('round-54 #95 CE RENDERED-MENU verify-first: selection drift behind the open menu blocks Paste at activation (menu STAYS OPEN, clipboard never read, text intact); inerting the host behind the menu blocks Copy the same way; an undrifted control click pastes and closes', async () => {
+    const readText = vi.fn(async () => 'PASTED54');
+    const writeText = vi.fn(async () => {});
+    setClipboard({ writeText, readText });
+    const { host, span, textNode } = makeHost('hello brave world');
+    render(<ContextMenu onOpenSettings={vi.fn()} />);
+    try {
+      selectRange(textNode, 0, 5);
+      await act(async () => { fireEvent.contextMenu(span); });
+      expect(screen.getByRole('menu')).toBeTruthy();
+      // Drift: selection moves while the menu is open.
+      selectRange(textNode, 6, 11);
+      await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Paste' })); });
+      expect(readText).not.toHaveBeenCalled(); // verify-first aborted BEFORE the run
+      expect(host.textContent).toBe('hello brave world');
+      expect(screen.getByRole('menu')).toBeTruthy(); // blocked activation never closes the menu
+
+      // Inert flip behind the still-open menu blocks Copy at verify-first.
+      selectRange(textNode, 0, 5);
+      host.setAttribute('inert', '');
+      await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Copy' })); });
+      expect(writeText).not.toHaveBeenCalled();
+      expect(screen.getByRole('menu')).toBeTruthy();
+      host.removeAttribute('inert');
+
+      // Control: reopen (fresh build snapshot at the caret), then an
+      // undrifted Paste activation pastes and closes.
+      await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' }); });
+      await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+      selectRange(textNode, 5, 5);
+      await act(async () => { fireEvent.contextMenu(span); });
+      expect(screen.getByRole('menu')).toBeTruthy();
+      // Opening the menu collapses the live caret (host focus), while the
+      // build snapshot holds the pre-open caret — re-apply that exact
+      // caret so the activation is undrifted.
+      selectRange(textNode, 5, 5);
+      await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Paste' })); });
+      await waitFor(() => expect(readText).toHaveBeenCalledTimes(1));
+      expect(host.textContent).toBe('helloPASTED54 brave world');
+      await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    } finally {
+      host.remove();
+    }
+  });
+
+});
+
 describe('round-46 #95 ContextMenu Next claim + field flips', () => {
   afterEach(() => {
     cleanup();
@@ -3016,6 +3095,65 @@ describe('round-53 #95 ContextMenu CE branch legs', () => {
         expect(writeText).not.toHaveBeenCalled();
         expect(host.textContent).toBe('host textisland words');
       } finally { host.remove(); }
+    }
+  });
+
+  it('round-54 #95 CE MUTATION-DURING-AWAIT cut: selection moved to a DIFFERENT range holding the SAME text during the clipboard await aborts the cut (range-identity recheck) — neither occurrence is deleted and no input fires; the unmoved control twin cuts', async () => {
+    let releaseWrite!: () => void;
+    const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
+    const writeText = vi.fn(async () => { await writeGate; });
+    setClipboard({ writeText, readText: vi.fn(async () => '') });
+    const { host, span, textNode } = makeHost('hello brave hello world');
+    try {
+      const inputs: Event[] = [];
+      host.addEventListener('input', (e) => inputs.push(e));
+      selectRange(textNode, 0, 5); // first "hello"
+      const items = contextMenuItems(span, actions());
+      const cutting = byLabel(items, 'Cut').run() as unknown as Promise<void>;
+      await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+      // During the await the selection moves to the SECOND "hello" (same
+      // text, different range identity):
+      selectRange(textNode, 12, 17);
+      releaseWrite();
+      await cutting;
+      expect(host.textContent).toBe('hello brave hello world'); // nothing deleted anywhere
+      expect(inputs).toHaveLength(0);
+      // Control: unmoved selection cuts the captured range.
+      selectRange(textNode, 0, 5);
+      setClipboard({ writeText: vi.fn(async () => {}), readText: vi.fn(async () => '') });
+      await byLabel(contextMenuItems(span, actions()), 'Cut').run();
+      expect(host.textContent).toBe(' brave hello world');
+      expect(inputs).toHaveLength(1);
+    } finally {
+      host.remove();
+    }
+  });
+
+  it('round-54 #95 CE MUTATION-DURING-AWAIT paste: caret moved during the clipboard read aborts the paste (snapshot recheck) — nothing inserted at either position and no input fires; the unmoved control twin pastes at the caret', async () => {
+    let releaseRead!: () => void;
+    const readGate = new Promise<void>((resolve) => { releaseRead = resolve; });
+    const readText = vi.fn(async () => { await readGate; return 'PASTE54'; });
+    setClipboard({ writeText: vi.fn(async () => {}), readText });
+    const { host, span, textNode } = makeHost('hello brave world');
+    try {
+      const inputs: Event[] = [];
+      host.addEventListener('input', (e) => inputs.push(e));
+      selectRange(textNode, 5, 5); // caret after "hello"
+      const pasting = byLabel(contextMenuItems(span, actions()), 'Paste').run() as unknown as Promise<void>;
+      await vi.waitFor(() => expect(readText).toHaveBeenCalledTimes(1));
+      selectRange(textNode, 11, 11); // caret moves during the await
+      releaseRead();
+      await pasting;
+      expect(host.textContent).toBe('hello brave world'); // inserted NOWHERE
+      expect(inputs).toHaveLength(0);
+      // Control: unmoved caret pastes.
+      selectRange(textNode, 5, 5);
+      setClipboard({ writeText: vi.fn(async () => {}), readText: vi.fn(async () => 'PASTE54') });
+      await byLabel(contextMenuItems(span, actions()), 'Paste').run();
+      expect(host.textContent).toBe('helloPASTE54 brave world');
+      expect(inputs).toHaveLength(1);
+    } finally {
+      host.remove();
     }
   });
 });

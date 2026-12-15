@@ -159,6 +159,87 @@ const guardedMonitorIdOf = (m: unknown): string | null => {
   } catch { return null; }
 };
 
+/** One guarded boolean-field read: only literal `true` counts — a throwing
+ *  getter or a non-boolean value reads as false instead of throwing render
+ *  or posing as enabled. */
+const guardedBooleanField = (entry: unknown, field: string): boolean => {
+  try {
+    const raw: unknown = (entry as Record<string, unknown> | null | undefined)?.[field];
+    return raw === true;
+  } catch { return false; }
+};
+
+/** One guarded finite-number read: a throwing getter, a non-number, or a
+ *  non-finite value (NaN/Infinity) reads as the fallback instead of
+ *  poisoning counts/comparisons with NaN. */
+const guardedFiniteField = (entry: unknown, field: string, fallback = 0): number => {
+  try {
+    const raw: unknown = (entry as Record<string, unknown> | null | undefined)?.[field];
+    return typeof raw === 'number' && Number.isFinite(raw) ? raw : fallback;
+  } catch { return fallback; }
+};
+
+/** Guarded photoStatus scalar SNAPSHOT: every scalar the view renders or
+ *  gates on (`filterMode`/`featuredOnly`/`offline`/`isRefilling`/
+ *  `downloadsToday`/`historyCount`/`blacklistCount`) is read ONCE here,
+ *  each field individually guarded (one throwing/non-finite/non-boolean
+ *  field falls back without losing the others or throwing render), and
+ *  every consumer below reuses these plain values instead of re-reading
+ *  the live status object. */
+const guardedPhotoStatusScalars = (status: unknown): {
+  filterMode: string | null;
+  featuredOnly: boolean;
+  offline: boolean;
+  isRefilling: boolean;
+  downloadsToday: number;
+  historyCount: number;
+  blacklistCount: number;
+} => ({
+  filterMode: ((): string | null => {
+    try {
+      const raw: unknown = (status as { filterMode?: unknown } | null | undefined)?.filterMode;
+      return typeof raw === 'string' ? raw : null;
+    } catch { return null; }
+  })(),
+  featuredOnly: guardedBooleanField(status, 'featuredOnly'),
+  offline: guardedBooleanField(status, 'offline'),
+  isRefilling: guardedBooleanField(status, 'isRefilling'),
+  downloadsToday: guardedFiniteField(status, 'downloadsToday', 0),
+  historyCount: guardedFiniteField(status, 'historyCount', 0),
+  blacklistCount: guardedFiniteField(status, 'blacklistCount', 0),
+});
+
+/** Guarded settings scalar SNAPSHOT: `multiMonitorMode`/`defaultFitMode`
+ *  read once as strings (non-string/throwing reads as ''), and the boolean
+ *  fields (`skipMismatchedOrientation`/`exhaustionAutoReset`, both
+ *  default-true in this view) read once as booleans — a present non-boolean
+ *  is not `true`, an absent/throwing read falls back to the view default.
+ *  One snapshot per render, reused by every derivation below, so a getter
+ *  that changes value between reads cannot make two consumers disagree. */
+const guardedSettingsScalars = (settings: unknown): {
+  multiMonitorMode: string;
+  inSpanMode: boolean;
+  skipMismatchedOrientation: boolean;
+  exhaustionAutoReset: boolean;
+  defaultFitMode: string;
+} => {
+  const boolOrFallbackTrue = (field: string): boolean => {
+    try {
+      const raw: unknown = (settings as Record<string, unknown> | null | undefined)?.[field];
+      if (typeof raw === 'boolean') return raw;
+      return raw === null || raw === undefined;
+    } catch { return true; }
+  };
+  const multiMonitorMode = safeStringField(settings, 'multiMonitorMode');
+  return {
+    multiMonitorMode,
+    inSpanMode: multiMonitorMode === 'span',
+    skipMismatchedOrientation: boolOrFallbackTrue('skipMismatchedOrientation'),
+    exhaustionAutoReset: boolOrFallbackTrue('exhaustionAutoReset'),
+    defaultFitMode: safeStringField(settings, 'defaultFitMode'),
+  };
+};
+
 /** Plain-record shape probe (format.ts `isPlainPhotoEntry` parity): a
  *  non-null, non-array object whose prototype is `Object.prototype` or
  *  `null`. Class instances, arrays and hostile proxies (throwing probe)
@@ -232,20 +313,44 @@ const completePhotoEntry = (entry: unknown): PhotoItem | null => {
   try {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
     const record = entry as Record<string, unknown>;
+    // Capture EVERY field a consumer re-reads ONCE (tile badges/meta/preview,
+    // favorite state, current-photo actions, album link, span latest-wins):
+    // featured (PhotoBadges), downloadedAt (preview cache-buster + tile
+    // memo), isFavorite (current-photo favorite toggle), width/height
+    // (dims + orientation filter), bytes (tile meta), albumUrl
+    // (safeAlbumUrl), lastShownAt (latest-wins comparison). A throwing
+    // getter on any of them excludes the entry now instead of throwing
+    // mid-render (id/filePath/albumSlug are type-checked above).
     const id: unknown = record.id;
     const filePath: unknown = record.filePath;
     const albumSlug: unknown = record.albumSlug;
+    const featured: unknown = record.featured;
+    const downloadedAt: unknown = record.downloadedAt;
+    const isFavorite: unknown = record.isFavorite;
+    const width: unknown = record.width;
+    const height: unknown = record.height;
+    const bytes: unknown = record.bytes;
+    const albumUrl: unknown = record.albumUrl;
+    const lastShownAt: unknown = record.lastShownAt;
     if (typeof id !== 'string' || !id || typeof filePath !== 'string' || typeof albumSlug !== 'string') return null;
-    // Touch EVERY field a consumer re-reads (tile badges/meta/preview,
-    // favorite state, current-photo actions, album link): featured
-    // (PhotoBadges), downloadedAt (preview cache-buster + tile memo),
-    // isFavorite (current-photo favorite toggle), width/height (dims +
-    // orientation filter), bytes (tile meta), albumUrl (safeAlbumUrl).
-    // A throwing getter on any of them excludes the entry now instead of
-    // throwing mid-render (id/filePath/albumSlug are type-checked above).
-    void record.featured; void record.downloadedAt; void record.isFavorite;
-    void record.width; void record.height; void record.bytes; void record.albumUrl;
-    return entry as PhotoItem;
+    // PLAIN snapshot copy with typed fields — never the live row, whose
+    // getters could throw/change on a later read by a tile/action. Each
+    // captured field is type-checked/coerced to its PhotoItem type here:
+    // strings stay strings (albumUrl falls back to ''), booleans count
+    // only literal true, numbers must be finite (null/0 fallbacks).
+    return {
+      id,
+      filePath,
+      albumSlug,
+      albumUrl: typeof albumUrl === 'string' ? albumUrl : '',
+      width: typeof width === 'number' && Number.isFinite(width) ? width : null,
+      height: typeof height === 'number' && Number.isFinite(height) ? height : null,
+      bytes: typeof bytes === 'number' && Number.isFinite(bytes) ? bytes : 0,
+      featured: featured === true,
+      isFavorite: isFavorite === true,
+      downloadedAt: typeof downloadedAt === 'number' && Number.isFinite(downloadedAt) ? downloadedAt : 0,
+      lastShownAt: typeof lastShownAt === 'number' && Number.isFinite(lastShownAt) ? lastShownAt : null,
+    };
   } catch { return null; }
 };
 
@@ -264,8 +369,18 @@ const sanitizedPhotoList = (list: unknown): PhotoItem[] => {
   } catch { return []; }
 };
 
-/** Album titles from the latest photo status (read where a tile renders). */
-const photoAlbumName = (photo: PhotoItem) => photoAlbumTitle(photo, useAppStore.getState().photoStatus?.albumTitles);
+/** Album titles from the latest photo status (read where a tile renders).
+ *  Guarded read: a throwing getState/photoStatus/albumTitles getter reads
+ *  as no titles (the readable-slug fallback inside photoAlbumTitle)
+ *  instead of throwing the tile render; the title lookup itself is
+ *  likewise guarded so a hostile slug/title shape reads as ''. */
+const photoAlbumName = (photo: PhotoItem): string => {
+  let titles: Record<string, string> | undefined;
+  try {
+    titles = useAppStore.getState().photoStatus?.albumTitles;
+  } catch { titles = undefined; }
+  try { return photoAlbumTitle(photo, titles); } catch { return ''; }
+};
 
 const PhotoBadges: React.FC<{ photo: PhotoItem; title?: string }> = ({ photo, title }) => (
   <div className="photo-badges" title={title ?? photoAlbumName(photo)}>
@@ -354,7 +469,18 @@ export const CaptionControls: React.FC<{
       return name || undefined;
     } catch { return undefined; }
   };
-  const withOwn = Object.keys(captionOverrides(settings)).map(nameOf).filter((n): n is string => !!n);
+  // Deduped by display NAME (two displays can share one name): the hint
+  // below reads "X has its own caption", never "DELL, DELL have theirs".
+  // The whole derivation is guarded: a throwing captionOverrides read (or
+  // a non-object overrides map) reads as no overrides.
+  const withOwn = ((): string[] => {
+    try {
+      const overrides: unknown = captionOverrides(settings);
+      if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) return [];
+      const names = Object.keys(overrides).map(nameOf).filter((n): n is string => !!n);
+      return [...new Set(names)];
+    } catch { return []; }
+  })();
   const toggle = (part: keyof PhotoCaptionParts, label: string, description?: string) => (
     <ToggleRow
       label={label}
@@ -713,7 +839,13 @@ export const PhotosApiView: React.FC = () => {
     return drawnPlaybackNextMonitorIdFor(activeId);
   })();
   const sharedNextPending = usePlaybackNextPending(drawnNextMonitorId);
-  const isRefilling = !!photoStatus?.isRefilling;
+  // Guarded scalar snapshots (see helpers above): one guarded read per
+  // field per render, reused by every derivation/JSX gate below — a
+  // throwing/non-finite/non-boolean status or settings field can neither
+  // throw render nor make two consumers disagree between reads.
+  const photoStatusScalars = guardedPhotoStatusScalars(photoStatus);
+  const settingsScalars = guardedSettingsScalars(settings);
+  const isRefilling = photoStatusScalars.isRefilling;
   const settlePending = photoActionPending || isRefilling || sharedNextPending;
   const settlePendingRef = useRef(settlePending);
   settlePendingRef.current = settlePending;
@@ -1004,7 +1136,7 @@ export const PhotosApiView: React.FC = () => {
   // poses as selected ('all') before the status lands.
   const mode: FilterMode = photoStatus === null
     ? '__loading_photo_status__' as FilterMode
-    : PHOTO_POOL_OPTIONS.some(([key]) => key === photoStatus.filterMode) ? photoStatus.filterMode : 'all';
+    : PHOTO_POOL_OPTIONS.some(([key]) => key === photoStatusScalars.filterMode) ? photoStatusScalars.filterMode as FilterMode : 'all';
   // Finite-guarded scalars: a non-number/NaN/Infinity/throwing rotation or
   // downloads value reads as the default instead of minting a bogus picker
   // option (`NaNs`) or comparison; finite values clamp at 0.
@@ -1020,7 +1152,7 @@ export const PhotosApiView: React.FC = () => {
   // hasOwn, not truthiness: a prototype key ('toString', 'constructor', …)
   // stored as defaultFitMode would otherwise pass the label lookup and pose
   // as a known fit mode in the picker.
-  const fitMode = settings?.defaultFitMode && Object.hasOwn(FIT_MODE_LABEL, settings.defaultFitMode) ? settings.defaultFitMode : 'fill';
+  const fitMode = settingsScalars.defaultFitMode && Object.hasOwn(FIT_MODE_LABEL, settingsScalars.defaultFitMode) ? settingsScalars.defaultFitMode as FitMode : 'fill';
   const downloadsPerDay = ((): number => {
     try {
       const raw: unknown = settings?.photoDownloadsPerDay;
@@ -1030,7 +1162,7 @@ export const PhotosApiView: React.FC = () => {
   const downloadsOptions = DOWNLOADS_PER_DAY.some(([value]) => value === downloadsPerDay)
     ? DOWNLOADS_PER_DAY
     : [...DOWNLOADS_PER_DAY, [downloadsPerDay, downloadsPerDay === 0 ? 'Unlimited' : `${downloadsPerDay} a day`] as const];
-  const featuredOnly = photoStatus?.featuredOnly ?? false;
+  const featuredOnly = photoStatusScalars.featuredOnly;
   const persistedFeaturedOnly = persistedAlbumsFeaturedOnly(photoStatus);
   // Sync only while already in albums mode: entering albums from All/Featured must not
   // overwrite the remembered preference with that mode's derived flag.
@@ -1197,7 +1329,7 @@ export const PhotosApiView: React.FC = () => {
     // span source is the geometry-origin monitor, which need not be the
     // primary — and while it is span-eligible it reports its drawn source
     // on every spanned display, so the routed group identifies it.
-    const inSpanMode = settings?.multiMonitorMode === 'span';
+    const inSpanMode = settingsScalars.inSpanMode;
     // The routed span source is kept DISTINCT from its fallback: a null
     // routed source means no display is known to draw a span, so it must
     // never make this display's own runtime read as 'spanning' (the old
@@ -1313,7 +1445,7 @@ export const PhotosApiView: React.FC = () => {
         if (routed) return routed;
       }
     }
-    if (settings?.multiMonitorMode !== 'span') return null;
+    if (!settingsScalars.inSpanMode) return null;
     // Not drawing the span (ineligible primary): the primary's routed
     // photo is another display's picture, never this one's.
     if (!drawingSpan) return null;
@@ -1351,7 +1483,7 @@ export const PhotosApiView: React.FC = () => {
       statusForQueue = { unusedQueue: sanitizedPhotoList(rawQueue) } as PhotoStatus;
     } catch { statusForQueue = null; }
     try {
-      return offlinePhotosForDisplay(statusForQueue, activeMonitor, settings?.skipMismatchedOrientation ?? true);
+      return offlinePhotosForDisplay(statusForQueue, activeMonitor, settingsScalars.skipMismatchedOrientation);
     } catch { return sanitizedPhotoList(statusForQueue?.unusedQueue); }
   })();
   const favorites = ((): PhotoItem[] => {
@@ -1570,6 +1702,17 @@ export const PhotosApiView: React.FC = () => {
     const value = cacheDraft;
     pendingCacheWrite.current = value;
     const t = window.setTimeout(() => {
+      // Read isRefilling BEFORE clearing the pending write: if the live
+      // read throws, RESTORE the pending write (so the unmount flush can
+      // still save the drag) and abort this debounce tick instead of
+      // silently losing the drag with the cleared pending slot.
+      let refillingNow: boolean;
+      try {
+        refillingNow = guardedBooleanField(useAppStore.getState().photoStatus, 'isRefilling');
+      } catch {
+        pendingCacheWrite.current = value;
+        return;
+      }
       pendingCacheWrite.current = null;
       // A refill (or another photo action) may have started during the
       // debounce window: the budget for that refill was already captured, so
@@ -1577,7 +1720,6 @@ export const PhotosApiView: React.FC = () => {
       // of issuing a write that looks saved but misses the in-flight refill.
       // Dropping snaps the slider back, so say so like clear-cache/remove
       // do instead of discarding the drag silently.
-      const refillingNow = !!useAppStore.getState().photoStatus?.isRefilling;
       if (refillingNow || pendingActionsRef.current > 0) {
         setCacheDraft((draft) => (draft === value ? null : draft));
         toast.info(refillingNow
@@ -1597,7 +1739,10 @@ export const PhotosApiView: React.FC = () => {
     const pending = pendingCacheWrite.current;
     pendingCacheWrite.current = null;
     if (pending === null) return;
-    const refillingNow = !!useAppStore.getState().photoStatus?.isRefilling;
+    const refillingNow = ((): boolean => {
+      try { return guardedBooleanField(useAppStore.getState().photoStatus, 'isRefilling'); }
+      catch { return false; }
+    })();
     if (!isBackupImporting() && !refillingNow && pendingActionsRef.current === 0) {
       void setCacheLimit(pending).catch((error) => toast.error(error, 'Could not change the storage limit'));
       return;
@@ -1703,8 +1848,18 @@ export const PhotosApiView: React.FC = () => {
       // landed source instead, unless this display is pinned to its own
       // per-display runtime (video/web/application item), in which case
       // its own source is what the apply lands on.
-      const spanSourceLanded = landedState.settings?.multiMonitorMode === 'span'
-        ? spanSourceMonitor(landedState.monitors, landedState.wallpapers, landedState.photoStatus, landedState.settings?.multiMonitorMode === 'span')
+      // Landed multiMonitorMode read ONCE (guarded snapshot): the guard
+      // and the spanSourceMonitor argument reuse this single captured
+      // boolean — a getter that flips/throws between the two reads
+      // cannot make the guard and the eligibility check disagree.
+      const landedInSpanMode = ((): boolean => {
+        try {
+          const raw: unknown = (landedState.settings as { multiMonitorMode?: unknown } | null | undefined)?.multiMonitorMode;
+          return raw === 'span';
+        } catch { return false; }
+      })();
+      const spanSourceLanded = landedInSpanMode
+        ? spanSourceMonitor(landedState.monitors, landedState.wallpapers, landedState.photoStatus, landedInSpanMode)
         : undefined;
       const landedItem = landed
         ? currentWallpaperForMonitor(landed, landedState.wallpapers, landedState.photoStatus).wallpaper
@@ -1816,7 +1971,7 @@ export const PhotosApiView: React.FC = () => {
     // consume it and steal focus to the stale control. The input key
     // covers submits via Enter, where no Add-button record was made.
     const clearSubmitSettleKeys = () => { clearSettleFocusKey('album-add'); clearSettleFocusKey('album-input'); };
-    if (albumSubmitting || photoActionPending || pendingActionsRef.current > 0 || photoStatus?.isRefilling || useAppStore.getState().photoStatus?.isRefilling) { clearSubmitSettleKeys(); return; }
+    if (albumSubmitting || photoActionPending || pendingActionsRef.current > 0 || isRefilling || useAppStore.getState().photoStatus?.isRefilling) { clearSubmitSettleKeys(); return; }
     // Backup-restore gate (this path bypasses runPhotoAction): an add landing
     // mid-restore would be overwritten by the restored album list.
     if (isBackupImporting()) {
@@ -1874,10 +2029,14 @@ export const PhotosApiView: React.FC = () => {
   // "Nature" or a legacy URL form must match a catalog slug "nature" (and
   // vice versa) — an exact-string set would show "Add album" for an album
   // that is already saved (and enabled-limiting to a duplicate add).
+  // Canonical-key fallback: an unparseable saved slug contributes its RAW
+  // string as its key (canonicalAlbumSlugKey) instead of being dropped —
+  // a catalog slug spelled the same unparseable way still matches it as
+  // saved (and `isSavedCatalogSlug` below keys its side the same way).
   const savedSlugs = new Set(completeSavedAlbums.flatMap((a) => {
     try {
-      const canonical = parseCanonicalAlbumSlug(a.albumSlug);
-      return canonical ? [canonical] : [];
+      const key = canonicalAlbumSlugKey(a.albumSlug);
+      return key ? [key] : [];
     } catch { return []; }
   }));
   // Catalog tiles SNAPSHOT: a non-array catalog reads as empty; each entry
@@ -1916,11 +2075,14 @@ export const PhotosApiView: React.FC = () => {
   const isSavedCatalogSlug = (slug: unknown): boolean => {
     // String guard: `parseCanonicalAlbumSlug` dereferences string
     // methods, so a non-string catalog slug reads as not-saved instead
-    // of throwing the catalog render.
+    // of throwing the catalog render. Matching is by canonical KEY on
+    // both sides (canonicalAlbumSlugKey): parseable slugs compare
+    // canonically, unparseable ones fall back to their raw spelling on
+    // BOTH sides, so a saved unparseable slug still matches a catalog
+    // entry carrying the same spelling instead of offering a duplicate.
     if (typeof slug !== 'string') return false;
     try {
-      const canonical = parseCanonicalAlbumSlug(slug);
-      return canonical !== null && savedSlugs.has(canonical);
+      return savedSlugs.has(canonicalAlbumSlugKey(slug));
     } catch { return false; }
   };
   const albumsConfirmed = albumsLoadState === 'ready';
@@ -1991,10 +2153,10 @@ export const PhotosApiView: React.FC = () => {
           </>
         }
       />
-      {photoStatus?.offline && (
+      {photoStatusScalars.offline && (
         <div role="status" className="offline-notice">
           <span>{OFFLINE_NOTICE}</span>
-          <button type="button" className="button" data-settle-key="retry-now" disabled={photoStatus?.isRefilling || photoActionPending} onClick={() => { settleFocusKeyRef.current = 'retry-now'; void runPhotoAction(retryPhotoNow); }}>Retry now</button>
+          <button type="button" className="button" data-settle-key="retry-now" disabled={isRefilling || photoActionPending} onClick={() => { settleFocusKeyRef.current = 'retry-now'; void runPhotoAction(retryPhotoNow); }}>Retry now</button>
         </div>
       )}
 
@@ -2053,7 +2215,7 @@ export const PhotosApiView: React.FC = () => {
           label="Photo source"
           value={mode}
           options={PHOTO_POOL_OPTIONS}
-          disabled={!photoStatus || photoStatus?.isRefilling || photoActionPending || albumsFeaturedWritePending}
+          disabled={!photoStatus || isRefilling || photoActionPending || albumsFeaturedWritePending}
           onChange={(next) => { if (!photoStatus || useAppStore.getState().photoStatus?.isRefilling || pendingActionsRef.current > 0 || isAlbumsFeaturedWritePending()) return; void runPhotoAction(() => setPhotoFilter(next, albumsFeaturedOnlyAtSend() ?? albumsFeaturedOnly)); }}
         />
         {mode === 'albums' && (
@@ -2066,7 +2228,7 @@ export const PhotosApiView: React.FC = () => {
               // toggle back until then (and the failure rollback below had
               // no visual effect at all).
               checked={albumsFeaturedOnly}
-              disabled={photoStatus?.isRefilling || photoActionPending || albumsFeaturedWritePending}
+              disabled={isRefilling || photoActionPending || albumsFeaturedWritePending}
               onChange={(next) => {
                 if (useAppStore.getState().photoStatus?.isRefilling || pendingActionsRef.current > 0 || isAlbumsFeaturedWritePending()) return;
                 // Roll the remembered preference back when the save fails, so it never
@@ -2079,40 +2241,76 @@ export const PhotosApiView: React.FC = () => {
                 // over this send (SourceDetails' landedWins rule) — an
                 // unconditional remember(next) here overwrote the landed
                 // mirror the shared tracker had just adopted.
-                const statusAtSend = useAppStore.getState().photoStatus;
+                const statusAtSend: unknown = ((): unknown => {
+                  try { return useAppStore.getState().photoStatus; } catch { return null; }
+                })();
                 albumsFeaturedOnlyFlightRef.current += 1;
                 setAlbumsFeaturedOnly(next);
                 void runPhotoAction(() => setPhotoFilter('albums', next))
                   .then((ok) => {
                     albumsFeaturedOnlyFlightRef.current = Math.max(0, albumsFeaturedOnlyFlightRef.current - 1);
-                    const landedStatus = useAppStore.getState().photoStatus;
-                    const landedValue = landedStatus && landedStatus !== statusAtSend
-                      ? persistedAlbumsFeaturedOnly(landedStatus)
-                        ?? (landedStatus.filterMode === 'albums' ? landedStatus.featuredOnly : null)
-                        ?? storedAlbumsFeaturedOnly()
-                      : null;
-                    if (!ok) {
-                      // Mirror the success path: a status that landed DURING
-                      // this flight with a differing preference wins over
-                      // both this send and the rollback — adopt the landed
-                      // value instead of snapping back to `previous` over it.
-                      if (landedValue !== null) {
+                    // Guarded settle: every landed-status read below is
+                    // single-read + type-checked inside its own guard, and
+                    // the whole settle is caught — a throwing status
+                    // getter (or a non-boolean derived flag) can neither
+                    // leak an unhandled rejection nor wedge the flight
+                    // counter / remember a non-boolean preference.
+                    try {
+                      const landedStatus: unknown = ((): unknown => {
+                        try { return useAppStore.getState().photoStatus; } catch { return null; }
+                      })();
+                      const landedValue: boolean | null = ((): boolean | null => {
+                        try {
+                          if (!landedStatus || landedStatus === statusAtSend) return null;
+                          const persisted = persistedAlbumsFeaturedOnly(landedStatus);
+                          if (persisted !== null) return persisted;
+                          let derived: boolean | null = null;
+                          try {
+                            const filterModeRaw: unknown = (landedStatus as { filterMode?: unknown }).filterMode;
+                            const featuredRaw: unknown = (landedStatus as { featuredOnly?: unknown }).featuredOnly;
+                            derived = filterModeRaw === 'albums' && typeof featuredRaw === 'boolean' ? featuredRaw : null;
+                          } catch { derived = null; }
+                          if (derived !== null) return derived;
+                          const stored = storedAlbumsFeaturedOnly();
+                          return typeof stored === 'boolean' ? stored : null;
+                        } catch { return null; }
+                      })();
+                      if (!ok) {
+                        // Mirror the success path: a status that landed DURING
+                        // this flight with a differing preference wins over
+                        // both this send and the rollback — adopt the landed
+                        // value instead of snapping back to `previous` over it.
+                        if (landedValue !== null) {
+                          rememberAlbumsFeaturedOnly(landedValue);
+                          setAlbumsFeaturedOnly(landedValue);
+                        } else {
+                          setAlbumsFeaturedOnly(previous);
+                        }
+                        return;
+                      }
+                      if (landedValue !== null && landedValue !== next) {
+                        // Landed during flight with a different preference:
+                        // adopt the landed value locally (and in the mirror)
+                        // instead of overwriting it with this send's value.
                         rememberAlbumsFeaturedOnly(landedValue);
                         setAlbumsFeaturedOnly(landedValue);
                       } else {
-                        setAlbumsFeaturedOnly(previous);
+                        rememberAlbumsFeaturedOnly(next);
                       }
-                      return;
+                    } catch {
+                      try {
+                        if (!ok) setAlbumsFeaturedOnly(previous);
+                        else rememberAlbumsFeaturedOnly(next);
+                      } catch { /* settle fallback is best-effort only */ }
                     }
-                    if (landedValue !== null && landedValue !== next) {
-                      // Landed during flight with a different preference:
-                      // adopt the landed value locally (and in the mirror)
-                      // instead of overwriting it with this send's value.
-                      rememberAlbumsFeaturedOnly(landedValue);
-                      setAlbumsFeaturedOnly(landedValue);
-                    } else {
-                      rememberAlbumsFeaturedOnly(next);
-                    }
+                  })
+                  .catch(() => {
+                    // runPhotoAction rejected despite its internal catch
+                    // (e.g. a throwing toast/state update): settle the
+                    // flight counter this callback never reached and roll
+                    // the optimistic toggle back.
+                    albumsFeaturedOnlyFlightRef.current = Math.max(0, albumsFeaturedOnlyFlightRef.current - 1);
+                    try { setAlbumsFeaturedOnly(previous); } catch { /* guarded */ }
                   });
               }}
             />
@@ -2151,7 +2349,7 @@ export const PhotosApiView: React.FC = () => {
         <div style={{ marginTop: 12 }}>
           <ToggleRow
             label="Match display orientation"
-            checked={settings?.skipMismatchedOrientation ?? true}
+            checked={settingsScalars.skipMismatchedOrientation}
             disabled={settings === null}
             onChange={(next) => void runPhotoAction(() => saveSettings({ skipMismatchedOrientation: next }))}
           />
@@ -2219,7 +2417,7 @@ export const PhotosApiView: React.FC = () => {
                     style={{ width: '100%', marginTop: 10, fontSize: 12 }}
                     aria-label={isSavedCatalogSlug(album.slug) ? `Saved ${catalogTitle}` : `Add album ${catalogTitle}`}
                     data-settle-key={`catalog-add:${album.slug}`}
-                    disabled={isSavedCatalogSlug(album.slug) || photoActionPending || photoStatus?.isRefilling}
+                    disabled={isSavedCatalogSlug(album.slug) || photoActionPending || isRefilling}
                     onClick={() => {
                       if (useAppStore.getState().photoStatus?.isRefilling || pendingActionsRef.current > 0) return;
                       settleFocusKeyRef.current = `catalog-add:${album.slug}`;
@@ -2259,12 +2457,12 @@ export const PhotosApiView: React.FC = () => {
           aria-label="Ian Truong Photography album link or slug"
           value={albumInput}
           data-settle-key="album-input"
-          disabled={albumSubmitting || photoActionPending || photoStatus?.isRefilling}
+          disabled={albumSubmitting || photoActionPending || isRefilling}
           onChange={(e) => { setAlbumInput(e.target.value); setAlbumMsg(null); }}
           placeholder="Paste an album link or slug"
           className="button"
         />
-        <button type="submit" className="button" data-settle-key="album-add" disabled={albumSubmitting || photoActionPending || photoStatus?.isRefilling} onClick={() => { settleFocusKeyRef.current = 'album-add'; }}>
+        <button type="submit" className="button" data-settle-key="album-add" disabled={albumSubmitting || photoActionPending || isRefilling} onClick={() => { settleFocusKeyRef.current = 'album-add'; }}>
           <Plus size={14} /> {albumSubmitting ? 'Adding…' : 'Add'}
         </button>
       </form>
@@ -2291,7 +2489,7 @@ export const PhotosApiView: React.FC = () => {
             <div className="album-title">{displayName}</div>
             {album.imageCount != null && <div className="view-subtitle" style={{ marginTop: 2 }}>{plural(album.imageCount, 'photo')}</div>}
             <label className="album-switch">
-              <input type="checkbox" className="toggle-switch" aria-label={`Use ${displayName}`} checked={album.isEnabled} disabled={photoActionPending || photoStatus?.isRefilling} data-settle-key={`album-toggle:${album.albumSlug}`}
+              <input type="checkbox" className="toggle-switch" aria-label={`Use ${displayName}`} checked={album.isEnabled} disabled={photoActionPending || isRefilling} data-settle-key={`album-toggle:${album.albumSlug}`}
                 onChange={(e) => {
                   const slug = album.albumSlug;
                   const next = e.target.checked;
@@ -2304,7 +2502,7 @@ export const PhotosApiView: React.FC = () => {
                   // over the newer flight). Snap the controlled checkbox
                   // back and refuse; no settle key is recorded, since no
                   // pending action starts here.
-                  if (photoStatus?.isRefilling || useAppStore.getState().photoStatus?.isRefilling || pendingActionsRef.current > 0) {
+                  if (isRefilling || useAppStore.getState().photoStatus?.isRefilling || pendingActionsRef.current > 0) {
                     e.currentTarget.checked = previous;
                     return;
                   }
@@ -2362,7 +2560,7 @@ export const PhotosApiView: React.FC = () => {
                 onClick={() => void openExternal(safeAlbumUrl(album)).catch((err) => toast.error(err, 'Could not open the album page'))}>
                 <ExternalLink size={14} />
               </button>
-              <button type="button" className="button button-quiet" aria-label={`Remove ${displayName}`} data-settle-key={`remove-album:${album.albumSlug}`} disabled={photoActionPending || photoStatus?.isRefilling}
+              <button type="button" className="button button-quiet" aria-label={`Remove ${displayName}`} data-settle-key={`remove-album:${album.albumSlug}`} disabled={photoActionPending || isRefilling}
                 onClick={() => { settleFocusKeyRef.current = `remove-album:${album.albumSlug}`; void removeSavedAlbum(album.albumSlug, displayName); }}>
                 <Trash2 size={13} /> Remove…
               </button>
@@ -2443,7 +2641,7 @@ export const PhotosApiView: React.FC = () => {
           <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
             {photoStatus === null
               ? 'Loading…'
-              : settings?.skipMismatchedOrientation ?? true
+              : settingsScalars.skipMismatchedOrientation
                 ? 'No new photos for this display yet.'
                 : 'No new photos yet.'}
           </div>
@@ -2492,11 +2690,11 @@ export const PhotosApiView: React.FC = () => {
             max={MAX_CACHE}
             step={50 * MB}
             value={displayedCache}
-            disabled={storageLoading || photoActionPending || photoStatus?.isRefilling}
+            disabled={storageLoading || photoActionPending || isRefilling}
             data-settle-key="storage-limit"
             onChange={(e) => {
               settleFocusKeyRef.current = 'storage-limit';
-              if (storageLoading || photoActionPending || photoStatus?.isRefilling || pendingActionsRef.current > 0) return;
+              if (storageLoading || photoActionPending || isRefilling || pendingActionsRef.current > 0) return;
               setCacheDraft(Number(e.target.value));
             }}
           />
@@ -2562,7 +2760,7 @@ export const PhotosApiView: React.FC = () => {
               }
             }}>
             <Dropdown<number> label="New photos" value={settings === null ? -1 : downloadsPerDay}
-              placeholder={settings === null ? 'Loading settings…' : undefined} disabled={settings === null || photoStatus?.isRefilling}
+              placeholder={settings === null ? 'Loading settings…' : undefined} disabled={settings === null || isRefilling}
               options={downloadsOptions}
               onChange={(photoDownloadsPerDay) => { settleFocusKeyRef.current = 'new-photos-downloads-per-day'; void runPhotoAction(() => saveSettings({ photoDownloadsPerDay }), 'Saved'); }} />
           </div>
@@ -2570,7 +2768,7 @@ export const PhotosApiView: React.FC = () => {
             {settings === null || photoStatus === null
               ? 'Loading…'
               : downloadsPerDay > 0
-                ? `New photos downloaded per day; after that, photos on disk keep rotating. ${photoStatus.downloadsToday ?? 0} of ${downloadsPerDay} today.`
+                ? `New photos downloaded per day; after that, photos on disk keep rotating. ${photoStatusScalars.downloadsToday} of ${downloadsPerDay} today.`
                 : 'Every rotation can download a new photo. Unlimited uses more of the photographer’s bandwidth.'}
           </span>
           <span className="view-subtitle">
@@ -2582,7 +2780,7 @@ export const PhotosApiView: React.FC = () => {
           <ToggleRow
             label="Repeat photos after all are shown"
             description="New downloads can include photos you have seen."
-            checked={settings?.exhaustionAutoReset ?? true}
+            checked={settingsScalars.exhaustionAutoReset}
             disabled={settings === null}
             onChange={(next) => void runPhotoAction(() => saveSettings({ exhaustionAutoReset: next }))}
           />
@@ -2591,11 +2789,11 @@ export const PhotosApiView: React.FC = () => {
         <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 12 }}>
           {photoStatus === null
             ? 'Loading…'
-            : <>{plural(photoStatus.historyCount ?? 0, 'photo')} shown, {plural(photoStatus.blacklistCount ?? 0, 'photo')} hidden</>}
+            : <>{plural(photoStatusScalars.historyCount, 'photo')} shown, {plural(photoStatusScalars.blacklistCount, 'photo')} hidden</>}
         </div>
 
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button type="button" className="button button-primary" data-settle-key="get-new-photos" disabled={!photoStatus || photoStatus?.isRefilling || photoActionPending} onClick={() => { settleFocusKeyRef.current = 'get-new-photos'; void runPhotoAction(async () => {
+          <button type="button" className="button button-primary" data-settle-key="get-new-photos" disabled={!photoStatus || isRefilling || photoActionPending} onClick={() => { settleFocusKeyRef.current = 'get-new-photos'; void runPhotoAction(async () => {
             const beforeStatus = useAppStore.getState().photoStatus;
             const before = beforeStatus?.downloadsToday ?? 0;
             const beforeDay = localDayStamp();
@@ -2672,12 +2870,12 @@ export const PhotosApiView: React.FC = () => {
               ? 'Today’s new photos are downloaded. More tomorrow, or raise “New photos”.'
               : 'No new photos right now.');
           })}}>
-            <RefreshCw size={14} /> {photoStatus?.isRefilling ? 'Downloading…' : 'Get new photos'}
+            <RefreshCw size={14} /> {isRefilling ? 'Downloading…' : 'Get new photos'}
           </button>
-          <button type="button" className="button" data-settle-key="clear-cache" disabled={storageLoading || photoStatus?.isRefilling || photoActionPending || cached === 0} onClick={() => { settleFocusKeyRef.current = 'clear-cache'; void clearCache(); }}>
+          <button type="button" className="button" data-settle-key="clear-cache" disabled={storageLoading || isRefilling || photoActionPending || cached === 0} onClick={() => { settleFocusKeyRef.current = 'clear-cache'; void clearCache(); }}>
             <Trash2 size={14} /> Clear cache
           </button>
-          <button type="button" className="button" data-settle-key="clear-history" disabled={photoStatus?.isRefilling || photoActionPending} onClick={() => { settleFocusKeyRef.current = 'clear-history'; void runPhotoAction(() => resetPhotoHistory(), 'History cleared — photos you have seen can show again. Hidden photos stay hidden.'); }}>
+          <button type="button" className="button" data-settle-key="clear-history" disabled={isRefilling || photoActionPending} onClick={() => { settleFocusKeyRef.current = 'clear-history'; void runPhotoAction(() => resetPhotoHistory(), 'History cleared — photos you have seen can show again. Hidden photos stay hidden.'); }}>
             <History size={14} /> Clear watch history
           </button>
         </div>

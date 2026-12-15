@@ -465,6 +465,66 @@ describe('<SteamAuthModal />', () => {
     }
   });
 
+  it('round-54 #94: need2Fa ARRIVAL focus — heading-parked arrival lands focus in the code field; Close-focused arrival is NOT stolen; a REPLACEMENT prompt keeps focus in the code field and clears the typed code', async () => {
+    const unlisten = await initStoreListeners();
+    try {
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true });
+        render(<SteamAuthModal />);
+      });
+      fireEvent.click(screen.getByText('Username and code'));
+      fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+      const passwordInput = screen.getByPlaceholderText('Steam Password') as HTMLInputElement;
+      fireEvent.change(passwordInput, { target: { value: 'pw' } });
+      // Leg 1 — HEADING-PARKED arrival (the real submit flow): Sign In
+      // parks focus on the heading (fields disable under the flight);
+      // when the prompt lands the arrival effect must move focus from
+      // the heading park into the code field explicitly (mount
+      // autoFocus cannot fire on the reused form node). The park is
+      // landed exactly like the heading-park pin below: the browser's
+      // disable-drop is replayed inside the invoke, pre-commit.
+      let passwordEl: HTMLElement | null = passwordInput;
+      invokeMock.mockImplementationOnce(() => {
+        (document.activeElement as HTMLElement | null)?.blur();
+        if (passwordEl) fireEvent.focus(passwordEl);
+        return new Promise(() => {}); // credentials login stays pending
+      });
+      await act(async () => { passwordInput.focus(); });
+      await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+      const heading = screen.getByRole('heading', { name: 'Sign in to Steam' });
+      await vi.waitFor(() => expect(document.activeElement).toBe(heading));
+      await act(async () => {
+        listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'totp', prompt: 'Enter the code' } } as never);
+      });
+      const codeInput = screen.getByPlaceholderText('Authenticator 2FA Code') as HTMLInputElement;
+      expect(document.activeElement).toBe(codeInput);
+      // Leg 2 — CLOSE-focused REPLACEMENT arrival: a deliberate focus on a
+      // real control must not be stolen when the next prompt lands.
+      const closeButton = screen.getByRole('button', { name: 'Close' });
+      await act(async () => { closeButton.focus(); });
+      expect(document.activeElement).toBe(closeButton);
+      await act(async () => {
+        listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'totp', prompt: 'Enter a fresh code' } } as never);
+      });
+      expect(useAppStore.getState().need2Fa).toMatchObject({ prompt: 'Enter a fresh code' });
+      expect(document.activeElement).toBe(closeButton); // not stolen
+      // Leg 3 — REPLACEMENT prompt while typing in the code field: focus
+      // stays in the field and the previously typed code is cleared (the
+      // backend already consumed the submitted code for the old prompt).
+      await act(async () => { codeInput.focus(); });
+      fireEvent.change(codeInput, { target: { value: 'STALE1' } });
+      expect(codeInput.value).toBe('STALE1');
+      await act(async () => {
+        listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'email', prompt: 'Check your email' } } as never);
+      });
+      const emailCode = screen.getByPlaceholderText('Email Steam Guard Code') as HTMLInputElement;
+      expect(document.activeElement).toBe(emailCode);
+      expect(emailCode.value).toBe('');
+    } finally {
+      unlisten();
+    }
+  });
+
   it('verify-success ACK from the heading park: focus re-parks on the heading (not <body>) and the acked code is cleared for a later prompt', async () => {
     const unlisten = await initStoreListeners();
     try {

@@ -3524,6 +3524,89 @@ fn flac_frames_start(bytes: &[u8]) -> usize {
     }
 }
 
+/// Native-FLAC fragment pre-validation for the slice starting at
+/// `fLaC`: symphonia's FLAC demuxer (`PacketBuilder::try_build`)
+/// calls `Fragment::parse_header().unwrap()` on packet-start
+/// fragments — a fragment SHORTER than its own frame header (the
+/// next sync boundary landed inside the header bytes, or EOF cut
+/// the header off) panics there, and the CRC-16 footer match that
+/// gates the call is attacker-controlled bytes, so any such
+/// truncated/overlapping fragment shape must be refused BEFORE
+/// the probe/demuxer ever runs. Scans the frame region (after the
+/// metadata blocks) for CRC-valid frame headers: the first
+/// fragment must start with a parseable header at the region
+/// start, no header may start inside another header's bytes
+/// (overlap), and every header must fit in the remaining stream
+/// (truncation). Valid streams (frame headers at frame starts,
+/// headers >=6 bytes, next frame after the whole frame) pass;
+/// false syncs in compressed data that pass the header CRC-8 only
+/// over-count toward a rejection that needs a second CRC-valid
+/// sync inside ~15 bytes — the same exposure `flac_scanned_samples`
+/// already accepts for its bound.
+fn flac_fragments_dangerous_in_slice(slice: &[u8]) -> bool {
+    if !slice.starts_with(b"fLaC") {
+        return false;
+    }
+    let start = flac_frames_start(slice);
+    if start >= slice.len() {
+        return false;
+    }
+    let mut prev: Option<(usize, usize)> = None;
+    let mut seen_any = false;
+    for pos in start..slice.len().saturating_sub(1) {
+        if slice[pos] != 0xFF || slice[pos + 1] & 0xFC != 0xF8 {
+            continue;
+        }
+        let Some(info) = flac_frame_header_info(slice, pos) else {
+            continue;
+        };
+        if !seen_any {
+            seen_any = true;
+            // The first fragment starts at the region start whether
+            // or not a header parses there; a packet built from it
+            // calls `parse_header` on those bytes (`unwrap`).
+            if pos != start {
+                return true;
+            }
+        }
+        if let Some((prev_pos, prev_len)) = prev {
+            if pos < prev_pos + prev_len {
+                // Overlapping fragments: this header starts inside
+                // the previous header, so the previous fragment is
+                // shorter than its own header when the next sync
+                // boundary truncates it.
+                return true;
+            }
+        }
+        if pos + info.header_len > slice.len() {
+            return true;
+        }
+        prev = Some((pos, info.header_len));
+    }
+    // No parseable header anywhere in a non-empty frame region:
+    // the first fragment's zero/invalid header is what
+    // `parse_header().unwrap()` would meet.
+    !seen_any
+}
+
+/// Whole-file dispatch mirroring `metadata_lengths_dangerous`'s
+/// FLAC recognition (ID3-stripped start, then the `fLaC` marker at
+/// offset 0 or within the probe search window).
+fn flac_fragments_dangerous(bytes: &[u8]) -> bool {
+    let start = id3_stripped_start(bytes);
+    if start >= bytes.len() {
+        return false;
+    }
+    let slice = &bytes[start..];
+    if slice.starts_with(b"fLaC") {
+        return flac_fragments_dangerous_in_slice(slice);
+    }
+    match probe_window_marker(slice, PROBE_SEARCH_LIMIT) {
+        Some((offset, ProbeKind::Flac)) => flac_fragments_dangerous_in_slice(&slice[offset..]),
+        _ => false,
+    }
+}
+
 fn flac_decoded_bound(bytes: &[u8]) -> Option<u64> {
     // Symphonia IGNORES the declared total while decoding (it appends
     // every frame's samples), so a patched-tiny total must never be the
@@ -4304,6 +4387,14 @@ fn decode_sound_capped(
     // file's remaining bytes before the probe reaches them.
     if metadata_lengths_dangerous(bytes) {
         return Err("metadata length exceeds remaining stream".to_string());
+    }
+    // FLAC fragment pre-validation: symphonia's demuxer unwraps
+    // `parse_header` on packet-start fragments inside
+    // `next_packet` (below) — a truncated/overlapping fragment
+    // would panic there before any per-packet gate can see it, so
+    // the frame-region scan must run before the probe ever runs.
+    if flac_fragments_dangerous(bytes) {
+        return Err("flac frame fragment truncated or overlapping".to_string());
     }
     let probe = symphonia::default::get_probe();
     let codecs = symphonia::default::get_codecs();
@@ -6131,6 +6222,79 @@ mod tests {
         let mut junk = flac_with(0, 10, 0);
         junk.extend_from_slice(b"junkjunkjunk");
         assert_eq!(decoded_size_bound(&junk), u64::MAX);
+    }
+
+    #[test]
+    fn flac_fragment_gate_rejects_truncated_and_overlapping_fragments() {
+        fn crc8(bytes: &[u8]) -> u8 {
+            flac_crc8(bytes)
+        }
+        fn frame(sequence: u8) -> Vec<u8> {
+            let mut f = vec![0xFF, 0xF8, 0xC9, 0x08, sequence];
+            let crc = crc8(&f);
+            f.push(crc);
+            f.extend_from_slice(&[0xAA; 8]);
+            f
+        }
+        fn native(region: &[u8]) -> Vec<u8> {
+            let mut flac = b"fLaC".to_vec();
+            flac.extend_from_slice(&[0x80, 0, 0, 34]);
+            flac.extend_from_slice(&vec![0u8; 34]);
+            flac.extend_from_slice(region);
+            flac
+        }
+        // Well-formed consecutive frames pass, as does a header-only
+        // stream (empty frame region) and non-FLAC input.
+        let mut ok = frame(0);
+        ok.extend(frame(1));
+        assert!(!flac_fragments_dangerous(&native(&ok)));
+        assert!(!flac_fragments_dangerous(&native(&[])));
+        assert!(!flac_fragments_dangerous(b"RIFF....WAVEjunk"));
+        // Truncated fragment at EOF: the region starts mid-header.
+        assert!(flac_fragments_dangerous(&native(&[0xFF, 0xF8, 0xC9])));
+        // Junk before the first frame header: the first fragment's
+        // header does not parse at the region start.
+        let mut junk_first = vec![0x00u8];
+        junk_first.extend(frame(0));
+        assert!(flac_fragments_dangerous(&native(&junk_first)));
+        // Overlapping fragments: a second CRC-valid header starting
+        // INSIDE the first header's bytes — at its CRC-8 byte, which
+        // the search below chooses to be the sync byte 0xFF (the
+        // next appended byte 0xF8 is the second sync byte). The
+        // first fragment is then shorter than its own header when
+        // the next sync boundary truncates it — symphonia's
+        // `parse_header().unwrap()` panic shape.
+        let mut overlap: Option<Vec<u8>> = None;
+        'search: for sr_enc in 1u16..=11 {
+            for seq in 0u16..=127 {
+                for d in 0u16..=255 {
+                    let mut h1 = vec![0xFFu8, 0xF8, (0xC0 | sr_enc) as u8, d as u8, seq as u8];
+                    let crc = crc8(&h1);
+                    if crc != 0xFF {
+                        continue;
+                    }
+                    h1.push(crc);
+                    if flac_frame_header_info(&h1, 0).is_none() {
+                        continue;
+                    }
+                    // h2 starts at offset 5 (h1's CRC byte, 0xFF);
+                    // its remaining bytes follow it in the region.
+                    let mut h2 = vec![0xFFu8, 0xF8, 0xC9, 0x08, 0x01];
+                    let crc2 = crc8(&h2);
+                    h2.push(crc2);
+                    if flac_frame_header_info(&h2, 0).is_none() {
+                        continue;
+                    }
+                    let mut region = h1.clone();
+                    region.extend_from_slice(&h2[1..]);
+                    region.extend_from_slice(&[0xAA; 8]);
+                    overlap = Some(region);
+                    break 'search;
+                }
+            }
+        }
+        let overlap = overlap.expect("a header whose CRC-8 byte is 0xFF exists");
+        assert!(flac_fragments_dangerous(&native(&overlap)));
     }
 
     #[test]

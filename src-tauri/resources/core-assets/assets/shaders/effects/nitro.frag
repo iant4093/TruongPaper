@@ -22,7 +22,9 @@ float tpNitroHash12(vec2 p) {
 // Digital glitch: random horizontal slices jump sideways and split their colour channels.
 void main() {
 	float mask = texSample2D(g_Texture1, v_TexCoord).r;
-	float tick = floor(g_Time * g_Speed * 8.0);
+	// Wrap the tick into the hash's well-conditioned range (the
+	// fract-based hash loses integer precision as the tick grows).
+	float tick = mod(floor(g_Time * g_Speed * 8.0), 65536.0);
 	float slice = floor(v_TexCoord.y * g_Scale);
 	float pick = tpNitroHash12(vec2(slice, tick));
 	float active = step(1.0 - g_Strength * 0.35, pick) * mask;

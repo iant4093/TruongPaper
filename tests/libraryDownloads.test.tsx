@@ -86,6 +86,9 @@ describe('Library downloads', () => {
     await openApp();
     const attempts: string[] = [];
     const realDownload = useAppStore.getState().downloadWorkshopItem;
+    // Round-54 #92: recording-wrapper leg wrapped so the wrapper restores
+    // (identity-verified) in finally on any assert throw.
+    try {
     useAppStore.setState({
       downloadWorkshopItem: async (id) => { attempts.push(id); return realDownload(id); },
     });
@@ -160,6 +163,10 @@ describe('Library downloads', () => {
     expect(screen.queryByText('Broken Peaks')).toBeNull();
     expect(useAppStore.getState().downloadsById['456']).toBeUndefined();
     expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'Search library' }));
+    } finally {
+      try { await act(async () => { useAppStore.setState({ downloadWorkshopItem: realDownload }); }); } catch { /* keep restoring */ }
+      expect(useAppStore.getState().downloadWorkshopItem).toBe(realDownload);
+    }
   });
 });
 
@@ -1706,6 +1713,65 @@ describe('round-52 #96 Library legs', () => {
       } catch { /* keep restoring */ }
       expect(useAppStore.getState().downloadWorkshopItem).toBe(realDownload);
       expect(useAppStore.getState().cancelWorkshopDownload).toBe(realCancel);
+    }
+  });
+
+  it('round-54 #96: HOSTILE activeElement tracker — a THROWING document.activeElement getter installed before pointerdown+click never escapes the capture trackers or the Retry handler: the retry still starts exactly once (Retrying… shown), and after the getter heals the settle lands clean with focus kept on the Retry button (no steal to body/search)', async () => {
+    await openApp();
+    const ID = '7770054';
+    let releaseRetry!: () => void;
+    const retryGate = new Promise<void>((resolve) => { releaseRetry = resolve; });
+    const realDownload = useAppStore.getState().downloadWorkshopItem;
+    const wrapper = vi.fn(async (id: string) => { await retryGate; void id; });
+    await act(async () => {
+      useAppStore.setState({
+        downloadWorkshopItem: wrapper as never,
+        downloadsById: { [ID]: { workshopId: ID, title: 'Hostile Focus54', progressPercent: 30, state: 'error', error: 'Disk full54' } },
+      });
+    });
+    try {
+      const cardEl = await screen.findByText('Hostile Focus54');
+      const card = (cardEl.closest('.download-card') ?? cardEl.closest('article'))! as HTMLElement;
+      const withinCard = within(card);
+      const retryBtn = withinCard.getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
+      retryBtn.focus();
+      expect(document.activeElement).toBe(retryBtn);
+      // Hostile getter: EVERY activeElement read now throws.
+      Object.defineProperty(document, 'activeElement', {
+        configurable: true,
+        get() { throw new Error('activeElement exploded54'); },
+      });
+      try {
+        // Pointer-trackers + click handler read activeElement guarded:
+        // nothing may throw out of the dispatch, and the retry must start.
+        await act(async () => {
+          expect(() => fireEvent.pointerDown(retryBtn)).not.toThrow();
+          expect(() => fireEvent.click(retryBtn)).not.toThrow();
+        });
+        await vi.waitFor(() => expect(wrapper).toHaveBeenCalledTimes(1));
+        expect(wrapper).toHaveBeenCalledWith(ID);
+        // Assert on the captured node: re-querying via getByRole while the
+        // getter is hostile trips jsdom-internal :focus matching (harness
+        // divergence), not app code.
+        expect(retryBtn.textContent).toContain('Retrying…');
+      } finally {
+        Reflect.deleteProperty(document, 'activeElement');
+      }
+      // Healed: focus is still exactly where the click left it.
+      expect(document.activeElement).toBe(retryBtn);
+      releaseRetry();
+      await act(async () => {});
+      await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+      expect(document.activeElement).toBe(retryBtn);
+      expect(document.activeElement).not.toBe(screen.getByRole('textbox', { name: 'Search library' }));
+      expect(wrapper).toHaveBeenCalledTimes(1); // exactly one flight — hostile reads never re-entered/duplicated it
+    } finally {
+      Reflect.deleteProperty(document, 'activeElement');
+      try { releaseRetry(); } catch { /* keep restoring */ }
+      try {
+        await act(async () => { useAppStore.setState({ downloadWorkshopItem: realDownload }); });
+      } catch { /* keep restoring */ }
+      expect(useAppStore.getState().downloadWorkshopItem).toBe(realDownload);
     }
   });
 });

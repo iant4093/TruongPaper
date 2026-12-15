@@ -55,6 +55,26 @@ fn unwrap_sole_layers(mut v: serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// Alternating failure-unwrap / sole-layer unwrap to a FIXPOINT:
+/// `unwrap_sole_layers(failure_value_member_unwrap(v))` applied once
+/// misses deeper alternating chains (a failure member that is a
+/// sole-array of another multi-key failure wrapper:
+/// `{"value":[{"value":…,"extra":…}],"extra":…}` needs
+/// failure → sole → failure). Each changing step moves to a strict
+/// sub-value of the tree, so the loop terminates; the iteration
+/// bound (parsed JSON depth is <128) keeps it formally bounded
+/// regardless.
+fn unwrap_failure_sole_fixpoint(mut v: serde_json::Value) -> serde_json::Value {
+    for _ in 0..128 {
+        let next = unwrap_sole_layers(failure_value_member_unwrap(v.clone()));
+        if next == v {
+            return v;
+        }
+        v = next;
+    }
+    v
+}
+
 /// Parses a `user` spec with the authored wrapper compositions the
 /// other binding paths accept: sole-`value` unwrapping, sole-element
 /// array unwrapping, and their composition in either order
@@ -74,19 +94,21 @@ fn parse_user_condition_spec(value: serde_json::Value) -> Option<UserConditionSp
     if let Ok(spec) = serde_json::from_value(failure_value_member_unwrap(sole.clone())) {
         return Some(spec);
     }
-    // Cross composition (sole-array-after-failure): a multi-key wrapper
-    // whose `value` member is a sole-element array
-    // (`{"value": ["opacity"], "extra": …}`) — the failure unwrap above
-    // yields the array, which no spec parses; unwrapping the sole
-    // element (and sole-`value` layers) after it reaches the spec.
-    if let Ok(spec) = serde_json::from_value(unwrap_sole_layers(failure_value_member_unwrap(sole)))
-    {
+    // Cross composition looped to a fixpoint (sole-array-after-
+    // failure, then failure again after that sole layer, …): a
+    // multi-key wrapper whose `value` member is a sole-element array
+    // of another multi-key wrapper
+    // (`{"value":[{"value":"opacity","extra":…}],"extra":…}`) — one
+    // failure+sole pass yields the inner multi-key object, which no
+    // spec parses; alternating the two unwraps to a fixpoint
+    // (bounded) reaches the spec.
+    if let Ok(spec) = serde_json::from_value(unwrap_failure_sole_fixpoint(sole)) {
         return Some(spec);
     }
     if let Ok(spec) = serde_json::from_value(failure_value_member_unwrap(primary.clone())) {
         return Some(spec);
     }
-    serde_json::from_value(unwrap_sole_layers(failure_value_member_unwrap(primary))).ok()
+    serde_json::from_value(unwrap_failure_sole_fixpoint(primary)).ok()
 }
 
 /// `condition` accepts scalar forms, not only strings: `"2"`, `2`, `2.0`, `true`.
@@ -107,7 +129,7 @@ where
         | serde_json::Value::String(_)
         | serde_json::Value::Number(_)
         | serde_json::Value::Bool(_) => v,
-        other => unwrap_sole_layers(failure_value_member_unwrap(other)),
+        other => unwrap_failure_sole_fixpoint(other),
     };
     // Only a scalar (or explicit null, handled above as absent) may stand
     // as the condition. A non-scalar that survives the failure-unwrap —
@@ -147,7 +169,7 @@ where
         serde_json::Value::String(_)
         | serde_json::Value::Number(_)
         | serde_json::Value::Bool(_) => v,
-        other => unwrap_sole_layers(failure_value_member_unwrap(other)),
+        other => unwrap_failure_sole_fixpoint(other),
     };
     match v {
         serde_json::Value::String(s) => Ok(s),
@@ -454,7 +476,7 @@ where
                                 // "extra": …}`) — the failure unwrap yields
                                 // the array, so sole layers unwrap after it.
                                 .or_else(|| {
-                                    unwrap_sole_layers(failure_value_member_unwrap(sole))
+                                    unwrap_failure_sole_fixpoint(sole)
                                         .as_str()
                                         .map(|src| src.to_string())
                                 })
@@ -464,7 +486,7 @@ where
                                         .map(|src| src.to_string())
                                 })
                                 .or_else(|| {
-                                    unwrap_sole_layers(failure_value_member_unwrap(unwrapped))
+                                    unwrap_failure_sole_fixpoint(unwrapped)
                                         .as_str()
                                         .map(|src| src.to_string())
                                 })
@@ -1456,9 +1478,12 @@ fn sanitize_unpaired_surrogates(text: &str) -> String {
 /// Root sole-`value`/sole-array unwrap candidate (mirrors the
 /// renderer's `sole_entry_unwrapped`): repeatedly strip a sole-`"value"`
 /// wrapper (via [`unwrap_authored_value`]) and a sole-element array
-/// wrapper whose sole element unwraps to an object/array. Returns the
-/// candidate plus whether any sole-`value` step was taken (the masking
-/// check in [`from_value_root`] only applies to those).
+/// wrapper whose sole element unwraps to an object/array — including
+/// the multi-key failure-unwrap of that sole element
+/// ([`failure_value_member_unwrap`] after the sole-array step, still
+/// Object/Array-guarded). Returns the candidate plus whether any
+/// sole-`value` step was taken (the masking check in
+/// [`from_value_root`] only applies to those).
 fn sole_root_unwrapped(mut v: serde_json::Value) -> (serde_json::Value, bool) {
     let mut had_value_step = false;
     loop {
@@ -1470,7 +1495,26 @@ fn sole_root_unwrapped(mut v: serde_json::Value) -> (serde_json::Value, bool) {
         }
         if let serde_json::Value::Array(arr) = &v {
             if arr.len() == 1 {
-                let inner = unwrap_authored_value(arr[0].clone());
+                let authored = unwrap_authored_value(arr[0].clone());
+                // Failure-unwrap after the sole-array step: a sole
+                // element that is a multi-key `{"value": …, "extra": …}`
+                // wrapper unwraps to its `value` member (the authored
+                // candidate), mirroring the sole-array-after-failure
+                // compositions in the scalar paths. The Object/Array
+                // acceptance guard still applies on the result: a
+                // failure-unwrap to a scalar keeps the authored form,
+                // so a legitimately sole-element array of scalars (or
+                // a sole-`"value"` data map with a scalar member) is
+                // never collapsed here.
+                let failure = failure_value_member_unwrap(authored.clone());
+                let inner = if matches!(
+                    failure,
+                    serde_json::Value::Object(_) | serde_json::Value::Array(_)
+                ) {
+                    failure
+                } else {
+                    authored
+                };
                 if matches!(
                     inner,
                     serde_json::Value::Object(_) | serde_json::Value::Array(_)
@@ -2061,8 +2105,20 @@ where
     // sole-`"value"` data map with a non-object inner value (the
     // shader-constant case) never reaches this: its unwrapped form
     // is not an object.
+    //
+    // Gated for map targets: the exception additionally requires a
+    // binding key (`user`/`script`, the binding-shaped pair
+    // `unwrap_authored_value` itself keys on). A sole-`{"value": {…}}`
+    // object with NO binding key is data for a map target (a shader
+    // constant literally named `value` whose value is an object):
+    // the exception used to collapse it to the inner object and lose
+    // the entry. Without a binding key the serialized-original check
+    // below keeps such a map verbatim, while a struct section still
+    // falls through to the unwrapped parse there (its original parse
+    // re-serializes without a `value` key).
     let all_meta_keys = matches!(&v, serde_json::Value::Object(obj)
         if obj.contains_key("value")
+            && (obj.contains_key("user") || obj.contains_key("script"))
             && obj.keys().all(|k| matches!(k.as_str(), "user" | "script" | "value" | "scriptproperties")));
     if all_meta_keys && unwrapped.is_object() {
         if let Ok(converted) = serde_json::from_value::<T>(unwrapped.clone()) {
@@ -4294,6 +4350,74 @@ mod tests {
             mat_pass.constantshadervalues.get("value"),
             Some(&json!("x"))
         );
+    }
+
+    #[test]
+    fn round54_sole_array_failure_unwrap_map_gate_and_unwrap_fixpoint() {
+        // Sole-array of a multi-key failure wrapper inside the root
+        // failure candidate: `sole_root_unwrapped` failure-unwraps
+        // the sole element to the real document instead of parsing
+        // the wrapper as an all-default SceneFile.
+        let scene = parse_scene_json(
+            r#"{"value":[{"value":{"objects":[{"name":"wrapped"}]},"extra":1}],"extra":2}"#,
+        )
+        .unwrap();
+        assert_eq!(scene.objects.len(), 1);
+        assert_eq!(scene.objects[0].name, "wrapped");
+        // Same composition at a `null_as_default` section.
+        let scene = parse_scene_json(
+            r#"{"camera":{"value":[{"value":{"center":"5 5 5"},"extra":1}],"extra":2}}"#,
+        )
+        .unwrap();
+        assert_eq!(scene.camera.center, "5 5 5");
+
+        // Map-target gate: a sole-`{"value": {…}}` data map through
+        // `null_as_default` keeps its `value` entry (no binding key),
+        // while a binding-shaped wrapper around a map still unwraps.
+        #[derive(serde::Deserialize)]
+        struct MapHolder {
+            #[serde(default, deserialize_with = "null_as_default")]
+            constants: std::collections::HashMap<String, serde_json::Value>,
+        }
+        let holder: MapHolder =
+            serde_json::from_value(json!({ "constants": { "value": { "nested": true } } }))
+                .unwrap();
+        assert_eq!(
+            holder.constants.get("value"),
+            Some(&json!({ "nested": true })),
+            "sole-value data map must survive for map targets"
+        );
+        let holder: MapHolder =
+            serde_json::from_value(json!({ "constants": { "user": "u", "value": { "a": 1 } } }))
+                .unwrap();
+        assert_eq!(
+            holder.constants.get("a"),
+            Some(&json!(1)),
+            "binding-shaped wrapper around a map still unwraps"
+        );
+        assert!(!holder.constants.contains_key("value"));
+
+        // Alternating failure/sole chains loop to a fixpoint: one
+        // failure+sole pass stops at the inner multi-key object.
+        let spec = parse_user_condition_spec(
+            json!({ "value": [{ "value": "opacity", "extra": 1 }], "extra": 2 }),
+        )
+        .expect("alternating chain reaches the spec");
+        assert!(matches!(spec, UserConditionSpec::PropertyName(ref s) if s == "opacity"));
+        let spec: UserConditionSpec = serde_json::from_value(json!({
+            "name": "weather_mode",
+            "condition": { "value": [{ "value": "2", "extra": 1 }], "extra": 2 }
+        }))
+        .unwrap();
+        assert!(
+            matches!(&spec, UserConditionSpec::Conditional { condition: Some(c), .. } if c == "2")
+        );
+        let bound: UserBoundValue<String> = serde_json::from_value(json!({
+            "script": { "value": [{ "value": "s()", "extra": 1 }], "extra": 2 },
+            "value": "fallback"
+        }))
+        .unwrap();
+        assert!(matches!(&bound, UserBoundValue::Bound { script: Some(s), .. } if s == "s()"));
     }
 
     #[test]

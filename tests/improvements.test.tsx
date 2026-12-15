@@ -200,6 +200,11 @@ describe('wallpaper load errors', () => {
     // toasts the real failure. (Installed before emitting, and counts
     // cleared below, for the App identity-effect reason above.)
     const noopRefreshLive = vi.fn(async () => {});
+    // Round-54 #92: whole-leg try/finally heal (stub restore + identity
+    // against the LIVE fns — the drawer wraps applyMonitorSource).
+    const realApplyLive = useAppStore.getState().applyMonitorSource;
+    const realRefreshLiveLive = useAppStore.getState().refreshLive;
+    try {
     await act(async () => { useAppStore.setState({ applyMonitorSource: failingApply, refreshLive: noopRefreshLive }); });
     await fail('GPU lost twice');
     expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
@@ -212,6 +217,12 @@ describe('wallpaper load errors', () => {
     // The card and its captured failure survive a real failure.
     expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
     expect(useAppStore.getState().wallpaperErrors['DISPLAY-2']).toMatchObject({ message: 'GPU lost twice' });
+    } finally {
+      await act(async () => { useAppStore.setState({ applyMonitorSource: realApplyLive, refreshLive: realRefreshLiveLive }); });
+      // Stub-gone (not identity): the drawer re-wraps restored fns by design.
+      expect(useAppStore.getState().applyMonitorSource).not.toBe(failingApply);
+      expect(useAppStore.getState().refreshLive).toBe(realRefreshLiveLive);
+    }
   });
 
   it('round-45 #96: PlaybackBar retry with REJECTING refreshLive — inconclusive re-reads loop 3x, the ORIGINAL apply error toasts (not the refresh error), card survives, retrying clears', async () => {
@@ -220,6 +231,11 @@ describe('wallpaper load errors', () => {
     await act(async () => { useFeedback.setState({ toasts: [] }); });
     const failingApply = vi.fn(async () => { throw new Error('retry backend down96'); });
     const rejectingRefreshLive = vi.fn(async () => { throw new Error('refreshLive exploded96'); });
+    // Round-54 #92: whole-leg try/finally heal (stub restore + identity
+    // against the LIVE fns — the drawer wraps applyMonitorSource).
+    const realApplyLive = useAppStore.getState().applyMonitorSource;
+    const realRefreshLiveLive = useAppStore.getState().refreshLive;
+    try {
     await act(async () => { useAppStore.setState({ applyMonitorSource: failingApply, refreshLive: rejectingRefreshLive }); });
     await fail('GPU lost96');
     expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
@@ -238,6 +254,12 @@ describe('wallpaper load errors', () => {
     expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
     expect(useAppStore.getState().wallpaperErrors['DISPLAY-2']).toMatchObject({ message: 'GPU lost96' });
     expect((screen.getByRole('button', { name: /^Try again:/ }) as HTMLButtonElement).disabled).toBe(false);
+    } finally {
+      await act(async () => { useAppStore.setState({ applyMonitorSource: realApplyLive, refreshLive: realRefreshLiveLive }); });
+      // Stub-gone (not identity): the drawer re-wraps restored fns by design.
+      expect(useAppStore.getState().applyMonitorSource).not.toBe(failingApply);
+      expect(useAppStore.getState().refreshLive).toBe(realRefreshLiveLive);
+    }
   });
 
   it('round-46 #96: PlaybackBar hostile wallpaperErrors — a throwing entry getter degrades only that entry (the good display’s card still renders); foreign map shapes render no cards and never throw', async () => {
@@ -474,19 +496,33 @@ describe('wallpaper load errors', () => {
     await act(async () => { useFeedback.setState({ toasts: [] }); });
     const syncApply = vi.fn((() => { throw new Error('sync apply exploded96'); }) as never);
     const noopRefreshLive = vi.fn(async () => {});
-    await act(async () => { useAppStore.setState({ applyMonitorSource: syncApply as never, refreshLive: noopRefreshLive }); });
-    await fail('GPU lost sync96');
-    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
-    noopRefreshLive.mockClear();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
-    await vi.waitFor(() => expect(useFeedback.getState().toasts.map((t) => t.message))
-      .toContain('Could not set wallpaper: sync apply exploded96'));
-    expect(noopRefreshLive).toHaveBeenCalledTimes(3); // conclusive loop exhausted, same as async rejection
-    expect(syncApply).toHaveBeenCalledWith('DISPLAY-2', { kind: 'workshop', wallpaperId: NEON });
-    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy(); // card survives
-    expect((screen.getByRole('button', { name: /^Try again:/ }) as HTMLButtonElement).disabled).toBe(false); // mark cleared in finally
+    // Round-54 #92: whole-leg try/finally heal — the hostile stubs are
+    // restored (and identity-verified) even when an assert throws. The
+    // restore target is the LIVE fn captured now (the drawer wraps
+    // applyMonitorSource on mount, so it differs from the load snapshot).
+    const realApplyLive = useAppStore.getState().applyMonitorSource;
+    const realRefreshLiveLive = useAppStore.getState().refreshLive;
+    try {
+      await act(async () => { useAppStore.setState({ applyMonitorSource: syncApply as never, refreshLive: noopRefreshLive }); });
+      await fail('GPU lost sync96');
+      expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
+      noopRefreshLive.mockClear();
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+      await vi.waitFor(() => expect(useFeedback.getState().toasts.map((t) => t.message))
+        .toContain('Could not set wallpaper: sync apply exploded96'));
+      expect(noopRefreshLive).toHaveBeenCalledTimes(3); // conclusive loop exhausted, same as async rejection
+      expect(syncApply).toHaveBeenCalledWith('DISPLAY-2', { kind: 'workshop', wallpaperId: NEON });
+      expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy(); // card survives
+      expect((screen.getByRole('button', { name: /^Try again:/ }) as HTMLButtonElement).disabled).toBe(false); // mark cleared in finally
+    } finally {
+      await act(async () => { useAppStore.setState({ applyMonitorSource: realApplyLive, refreshLive: realRefreshLiveLive }); });
+      // Stub-gone (not identity): the drawer subscription re-wraps any
+      // restored applyMonitorSource by design, so exact identity is
+      // unstable — the hostile stub itself must be gone.
+      expect(useAppStore.getState().applyMonitorSource).not.toBe(syncApply);
+      expect(useAppStore.getState().refreshLive).toBe(realRefreshLiveLive);
+    }
     // Heal: the real apply retries clean and dismisses the captured error.
-    await act(async () => { useAppStore.setState({ applyMonitorSource: initial.applyMonitorSource, refreshLive: initial.refreshLive }); });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
     await vi.waitFor(() => expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull());
   });
@@ -533,6 +569,34 @@ describe('wallpaper load errors', () => {
     }
     await act(async () => { fireEvent.click(pauseBtn()); });
     await vi.waitFor(() => expect(pauseBtn().textContent).toContain('Resume'));
+  });
+
+  it('round-54 #96: PlaybackBar EMPTY-STRING selectedMonitorId — \'\' never matches an entry: the bar falls back to monitors[0] (DISPLAY-1) and its Pause targets DISPLAY-1, never \'\'', async () => {
+    await act(async () => { render(<App />); });
+    await screen.findByRole('button', { name: 'Details for Neon Rain City' });
+    const realPause = useAppStore.getState().setPlaybackPaused;
+    const spyPause = vi.fn(async () => {});
+    await act(async () => { useAppStore.setState({ setPlaybackPaused: spyPause as never, selectedMonitorId: '' }); });
+    try {
+      const pauseBtn = () => document.querySelector('[data-playback-action="pause"]') as HTMLButtonElement;
+      expect(pauseBtn()).toBeTruthy();
+      // State-agnostic toggle expectation: the shared backend may already
+      // hold DISPLAY-1 paused from an earlier leg — expect the NEGATION of
+      // the live paused flag, targeted at DISPLAY-1 (fallback), never ''.
+      const wasPaused = !!useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-1')?.userPaused;
+      await act(async () => { fireEvent.click(pauseBtn()); });
+      await vi.waitFor(() => expect(spyPause).toHaveBeenCalledTimes(1));
+      expect(spyPause).toHaveBeenCalledWith(!wasPaused, 'DISPLAY-1'); // monitors[0] fallback, never ''
+      expect(spyPause).not.toHaveBeenCalledWith(expect.anything(), '');
+      // Healing the selection to the real first monitor keeps the same target.
+      await act(async () => { useAppStore.setState({ selectedMonitorId: 'DISPLAY-1' }); });
+      await act(async () => { fireEvent.click(pauseBtn()); });
+      await vi.waitFor(() => expect(spyPause).toHaveBeenCalledTimes(2));
+      expect(spyPause).toHaveBeenLastCalledWith(!wasPaused, 'DISPLAY-1');
+    } finally {
+      await act(async () => { useAppStore.setState({ setPlaybackPaused: realPause, selectedMonitorId: initial.selectedMonitorId }); });
+    }
+    expect(useAppStore.getState().setPlaybackPaused).toBe(realPause);
   });
 
   it('round-53 #96: Tray UNCHANGED-error identity-dismiss — a successful tray retry with NO mid-flight error replacement dismisses the captured error instance at settle (card gone, no action error)', async () => {
@@ -783,6 +847,70 @@ describe('tray settle witnesses (round-44)', () => {
       expect(noopRefresh).toHaveBeenCalled();
     } finally {
       await act(async () => { useAppStore.setState({ setPhotoFavorite: realFavorite, refreshLive: realRefreshLive }); });
+    }
+  });
+
+  it('round-54 #96: Tray CancelledError TWINS — Next (playbackNext), photo-switch (Use photos apply), and Pause (togglePause) each suppress a CancelledError (no action error, busy mark cleared) while a generic rejection on the SAME action surfaces', async () => {
+    const { CancelledError } = await import('../src/store/feedback');
+    await act(async () => { render(<TrayApp />); });
+    await screen.findByRole('button', { name: 'Next photo' });
+    const realNext = useAppStore.getState().playbackNext;
+    const realApply = useAppStore.getState().applyMonitorSource;
+    const realPause = useAppStore.getState().setPlaybackPaused;
+    const realRefreshLive = useAppStore.getState().refreshLive;
+    const noopRefresh = vi.fn(async () => {});
+    const errorText = () => document.querySelector('.tray-wallpaper-error')?.textContent ?? '';
+    try {
+      // --- Twin 1: Next photo (playbackNext, canRotate on DISPLAY-1) ---
+      await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-1'); });
+      const cancelledNext = vi.fn(async () => { throw new CancelledError(); });
+      await act(async () => { useAppStore.setState({ playbackNext: cancelledNext, refreshLive: noopRefresh }); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Next photo' })); });
+      await vi.waitFor(() => expect(cancelledNext).toHaveBeenCalledTimes(1));
+      await act(async () => {});
+      expect(errorText(), 'Next CancelledError must not publish').toBe('');
+      // Generic control on the same button DOES surface.
+      const failingNext = vi.fn(async () => { throw new Error('next backend down54'); });
+      await act(async () => { useAppStore.setState({ playbackNext: failingNext }); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Next photo' })); });
+      await vi.waitFor(() => expect(errorText()).toContain('next backend down54'));
+
+      // --- Twin 2: photo-switch (Use photos → applyMonitorSource photo_api on DISPLAY-2) ---
+      await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-2'); });
+      await screen.findByRole('button', { name: 'Use photos' });
+      const cancelledApply = vi.fn(async () => { throw new CancelledError(); });
+      await act(async () => { useAppStore.setState({ applyMonitorSource: cancelledApply }); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Use photos' })); });
+      await vi.waitFor(() => expect(cancelledApply).toHaveBeenCalledTimes(1));
+      await act(async () => {});
+      expect(errorText(), 'photo-switch CancelledError must not publish').toBe('');
+      const failingApply = vi.fn(async () => { throw new Error('switch backend down54'); });
+      await act(async () => { useAppStore.setState({ applyMonitorSource: failingApply }); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Use photos' })); });
+      await vi.waitFor(() => expect(errorText()).toContain('switch backend down54'));
+      await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
+
+      // --- Twin 3: Pause this display (togglePause → setPlaybackPaused) ---
+      // Label-agnostic: the shared backend may already hold DISPLAY-1
+      // paused (button reads 'Resume this display') depending on leg order.
+      await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-1'); });
+      const pauseToggleBtn = () => screen.getByRole('button', { name: /this display$/ }) as HTMLButtonElement;
+      const cancelledPause = vi.fn(async () => { throw new CancelledError(); });
+      await act(async () => { useAppStore.setState({ setPlaybackPaused: cancelledPause }); });
+      await act(async () => { fireEvent.click(pauseToggleBtn()); });
+      await vi.waitFor(() => expect(cancelledPause).toHaveBeenCalledTimes(1));
+      await act(async () => {});
+      expect(errorText(), 'Pause CancelledError must not publish').toBe('');
+      // Busy (pausing) mark cleared in finally: button live again.
+      expect(pauseToggleBtn().disabled).toBe(false);
+      const failingPause = vi.fn(async () => { throw new Error('pause backend down54'); });
+      await act(async () => { useAppStore.setState({ setPlaybackPaused: failingPause }); });
+      await act(async () => { fireEvent.click(pauseToggleBtn()); });
+      await vi.waitFor(() => expect(errorText()).toContain('pause backend down54'));
+    } finally {
+      await act(async () => {
+        useAppStore.setState({ playbackNext: realNext, applyMonitorSource: realApply, setPlaybackPaused: realPause, refreshLive: realRefreshLive });
+      });
     }
   });
 });

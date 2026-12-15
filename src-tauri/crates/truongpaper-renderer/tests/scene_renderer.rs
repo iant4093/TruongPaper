@@ -678,5 +678,14 @@ fn additive_light_blend_mode_31_uses_the_backdrop_blend_path() {
     use truongpaper_renderer::scene_renderer::{is_color_blend_mode, SCENE_COMPOSITE_WGSL};
     assert!(is_color_blend_mode(31));
     assert!(SCENE_COMPOSITE_WGSL.contains("case 31: { rgb = b + l; }"));
-    assert!(!is_color_blend_mode(0) && !is_color_blend_mode(30));
+    // Round 54: modes 14-17 and 21-30 implemented in WGSL + gate.
+    for mode in [14, 15, 16, 17, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30] {
+        assert!(is_color_blend_mode(mode), "mode {mode} must gate in");
+        assert!(
+            SCENE_COMPOSITE_WGSL.contains(&format!("case {mode}:")),
+            "WGSL must implement case {mode}"
+        );
+    }
+    assert!(SCENE_COMPOSITE_WGSL.contains("tp_blend_set_sat"));
+    assert!(!is_color_blend_mode(0) && !is_color_blend_mode(32));
 }

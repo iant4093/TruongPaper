@@ -96,4 +96,76 @@ describe('boot (src/main.tsx) DEV-import rejection', () => {
     }
   });
 
+  it('round-54 #95: main boot ASYNC-SETTLE ordering — the shell does NOT mount while the DEV installer promise is still pending (boot awaits the settle first); resolving it mounts, and the rejecting twin mounts too (settle either way gates the render)', async () => {
+    // Re-register the spy mock (the round-51 legs' doUnmock above unregisters
+    // the file-level vi.mock factory for later imports in this file).
+    vi.doMock('../src/dev/mockTauri', () => ({
+      installBrowserPreviewMocksIfNeeded: (label?: string) => installSpy(label),
+      createMockBackend: () => { throw new Error('createMockBackend must not be reached by boot'); },
+      buildDemoQrMatrix: () => [],
+    }));
+    // Resolve twin.
+    document.body.innerHTML = '<div id="root"></div>';
+    vi.resetModules();
+    installSpy.mockClear();
+    let releaseInstall!: () => void;
+    const installGate = new Promise<void>((resolve) => { releaseInstall = resolve; });
+    installSpy.mockImplementationOnce(() => installGate as never);
+    await import('../src/main');
+    await vi.waitFor(() => expect(installSpy).toHaveBeenCalledTimes(1));
+    await new Promise((r) => { setTimeout(r, 20); });
+    expect(document.querySelector('.studio-shell')).toBeNull(); // render waits for the installer settle
+    releaseInstall();
+    await vi.waitFor(() => expect(document.querySelector('.studio-shell')).toBeTruthy());
+    // Reject twin (fresh boot): a rejecting installer settle also unblocks.
+    document.body.innerHTML = '<div id="root"></div>';
+    vi.resetModules();
+    installSpy.mockClear();
+    let rejectInstall!: (e: unknown) => void;
+    const rejectGate = new Promise<void>((_resolve, reject) => { rejectInstall = reject; });
+    installSpy.mockImplementationOnce(() => rejectGate as never);
+    await import('../src/main');
+    await vi.waitFor(() => expect(installSpy).toHaveBeenCalledTimes(1));
+    await new Promise((r) => { setTimeout(r, 20); });
+    expect(document.querySelector('.studio-shell')).toBeNull();
+    rejectInstall(new Error('installer rejected54'));
+    await vi.waitFor(() => expect(document.querySelector('.studio-shell')).toBeTruthy());
+    expect(document.body.textContent).not.toContain('TruongPaper could not start');
+  });
+
+  it('round-54 #95: tray boot ASYNC-SETTLE ordering — the popover does NOT mount while the DEV installer (tray-popover label) is pending; resolving mounts, rejecting mounts too', async () => {
+    // Re-register the spy mock (see the main twin above).
+    vi.doMock('../src/dev/mockTauri', () => ({
+      installBrowserPreviewMocksIfNeeded: (label?: string) => installSpy(label),
+      createMockBackend: () => { throw new Error('createMockBackend must not be reached by boot'); },
+      buildDemoQrMatrix: () => [],
+    }));
+    document.body.innerHTML = '<div id="tray-root"></div>';
+    vi.resetModules();
+    installSpy.mockClear();
+    let releaseInstall!: () => void;
+    const installGate = new Promise<void>((resolve) => { releaseInstall = resolve; });
+    installSpy.mockImplementationOnce(() => installGate as never);
+    await import('../src/tray/tray-main');
+    await vi.waitFor(() => expect(installSpy).toHaveBeenCalledWith('tray-popover'));
+    await new Promise((r) => { setTimeout(r, 20); });
+    expect(document.querySelector('.tray-shell')).toBeNull(); // render waits for the settle
+    releaseInstall();
+    await vi.waitFor(() => expect(document.querySelector('.tray-shell')).toBeTruthy());
+    // Reject twin.
+    document.body.innerHTML = '<div id="tray-root"></div>';
+    vi.resetModules();
+    installSpy.mockClear();
+    let rejectInstall!: (e: unknown) => void;
+    const rejectGate = new Promise<void>((_resolve, reject) => { rejectInstall = reject; });
+    installSpy.mockImplementationOnce(() => rejectGate as never);
+    await import('../src/tray/tray-main');
+    await vi.waitFor(() => expect(installSpy).toHaveBeenCalledWith('tray-popover'));
+    await new Promise((r) => { setTimeout(r, 20); });
+    expect(document.querySelector('.tray-shell')).toBeNull();
+    rejectInstall(new Error('tray installer rejected54'));
+    await vi.waitFor(() => expect(document.querySelector('.tray-shell')).toBeTruthy());
+    expect(document.body.textContent).not.toContain('tray could not start');
+  });
+
 });

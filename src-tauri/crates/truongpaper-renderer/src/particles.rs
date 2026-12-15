@@ -331,8 +331,17 @@ fn json_string(v: &Value, key: &str, default: &str) -> String {
 
 fn json_array<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     // Whole-field `{value}` / multi-key failure unwrap: a list held
-    // behind `{"value": […], "extra": …}` is the authored list.
-    match v.get(key).map(crate::scene_assets::scalar_unwrapped) {
+    // behind `{"value": […], "extra": …}` is the authored list. This
+    // is a LIST position, so it must not use `scalar_unwrapped`'s
+    // sole-element-array step — a genuine one-element list (one
+    // emitter, one initializer) collapsed to its element and the
+    // whole list read as empty.
+    let raw = v.get(key).map(crate::scene_assets::unwrap_value);
+    let raw = match raw {
+        Some(u @ Value::Object(_)) => Some(crate::scene_assets::failure_value_member_unwrap(u)),
+        other => other,
+    };
+    match raw {
         Some(Value::Array(items)) => items,
         _ => &[],
     }
@@ -2112,22 +2121,47 @@ impl ParticleSystemInstance {
             // through the f32 casts in `parse_vec3_json`.
             let dmax = emitter.distancemax_vec3();
             let dmin = emitter.distancemin_vec3();
-            let (mut rx, mut ry, mut rz) = (
-                self.rand_range_f64(-(dmax.x as f64), dmax.x as f64),
-                self.rand_range_f64(-(dmax.y as f64), dmax.y as f64),
-                self.rand_range_f64(-(dmax.z as f64), dmax.z as f64),
-            );
-            // `distancemin` exclusion: the inner box must stay empty
-            // (the sphere path's radial minimum, in box form). Rejection
-            // sampling with a bounded attempt count; a sample still
-            // inside after the attempts is pushed out to the inner
-            // boundary along its thinnest axis instead of looping (the
-            // degenerate `min >= max` case keeps the outer sample).
             let (mx, my, mz) = (
                 (dmin.x as f64).abs(),
                 (dmin.y as f64).abs(),
                 (dmin.z as f64).abs(),
             );
+            let axis_abs = [
+                (dmax.x as f64).abs(),
+                (dmax.y as f64).abs(),
+                (dmax.z as f64).abs(),
+            ];
+            // Per-axis `distancemin`: each component's magnitude is
+            // drawn in `[min, max]` for that axis independently (sign
+            // random), so every participating axis stays outside its
+            // inner face — the whole-point inner-box rejection below
+            // alone left components inside their per-axis minimum
+            // whenever another axis was outside. Degenerate axes
+            // (min > max, non-finite) keep the signed uniform draw.
+            let draw_axis = |me: &mut Self, hi: f64, lo: f64| -> f64 {
+                if lo > 0.0 && lo <= hi && lo.is_finite() && hi.is_finite() {
+                    let mag = me.rand_range_f64(lo, hi) as f64;
+                    if me.rand01() < 0.5 {
+                        -mag
+                    } else {
+                        mag
+                    }
+                } else {
+                    me.rand_range_f64(-hi, hi) as f64
+                }
+            };
+            let (mut rx, mut ry, mut rz) = (
+                draw_axis(self, axis_abs[0], mx) as f32,
+                draw_axis(self, axis_abs[1], my) as f32,
+                draw_axis(self, axis_abs[2], mz) as f32,
+            );
+            // `distancemin` exclusion backstop: the inner box stays
+            // empty (the sphere path's radial minimum, in box form).
+            // Rejection sampling with a bounded attempt count; a
+            // sample still inside after the attempts is pushed out
+            // to the inner boundary along its thinnest axis instead
+            // of looping (the degenerate `min >= max` case keeps the
+            // outer sample).
             // Zero-range axes are automatically satisfied: a 2D emitter
             // (`distancemax "100 100 0"`, `distancemin` z = 0) has an
             // empty interval on z, so requiring `|z| < 0` there made
@@ -2135,11 +2169,6 @@ impl ParticleSystemInstance {
             // An axis participates only when it has both a positive
             // inner half-extent and a positive outer range; with no
             // participating axis the inner box is empty.
-            let axis_abs = [
-                (dmax.x as f64).abs(),
-                (dmax.y as f64).abs(),
-                (dmax.z as f64).abs(),
-            ];
             let inside = |x: f32, y: f32, z: f32| {
                 let mut any = false;
                 let mut all = true;
@@ -2159,9 +2188,9 @@ impl ParticleSystemInstance {
             };
             if inside(rx, ry, rz) {
                 for _ in 0..16 {
-                    rx = self.rand_range_f64(-(dmax.x as f64), dmax.x as f64);
-                    ry = self.rand_range_f64(-(dmax.y as f64), dmax.y as f64);
-                    rz = self.rand_range_f64(-(dmax.z as f64), dmax.z as f64);
+                    rx = draw_axis(self, axis_abs[0], mx) as f32;
+                    ry = draw_axis(self, axis_abs[1], my) as f32;
+                    rz = draw_axis(self, axis_abs[2], mz) as f32;
                     if !inside(rx, ry, rz) {
                         break;
                     }
@@ -2244,11 +2273,25 @@ impl ParticleSystemInstance {
             let planar = dim == 2.0;
             let radius3: [f64; 3] = if use_vec3 {
                 // Per-axis bounds from the memoised vec3 parsers, drawn
-                // with the same volume-uniform `u` per component.
+                // with the same volume-uniform `u` per component. A
+                // scalar-shaped bound (the other bound carried the
+                // vec3 spelling) splats as the scalar radius through
+                // the full-precision `as_f64` reads above, not the
+                // f32 vec3 parser — a >f32::MAX scalar bound saturated
+                // to f32::MAX in the parser while the scalar path
+                // kept the f64 value.
                 let mn = emitter.distancemin_vec3();
                 let mx = emitter.distancemax_vec3();
-                let mins = [mn.x as f64, mn.y as f64, mn.z as f64];
-                let maxs = [mx.x as f64, mx.y as f64, mx.z as f64];
+                let mins = if vec3_shaped(min_val) {
+                    [mn.x as f64, mn.y as f64, mn.z as f64]
+                } else {
+                    [r_min; 3]
+                };
+                let maxs = if vec3_shaped(max_val) {
+                    [mx.x as f64, mx.y as f64, mx.z as f64]
+                } else {
+                    [r_max; 3]
+                };
                 let u = self.rand01() as f64;
                 std::array::from_fn(|axis| {
                     let (lo, hi) = (mins[axis], maxs[axis]);
@@ -2677,10 +2720,30 @@ impl ParticleSystemInstance {
                     let vt = self.rand_range(speed_min.x, speed_max.x) as f64;
                     let vr = self.rand_range(speed_min.y, speed_max.y) as f64;
                     let va = self.rand_range(speed_min.z, speed_max.z) as f64;
+                    // += (not replace): velocity from earlier
+                    // initializers (velocityrandom, inherit, …) is
+                    // preserved and the circle-frame speed adds on
+                    // top, matching how the other velocity
+                    // initializers compose in sequence order.
                     p.velocity = Vec3::new(
-                        clamp_f64_to_f32(tangent_dir[0] * vt + radial_dir[0] * vr + axis64[0] * va),
-                        clamp_f64_to_f32(tangent_dir[1] * vt + radial_dir[1] * vr + axis64[1] * va),
-                        clamp_f64_to_f32(tangent_dir[2] * vt + radial_dir[2] * vr + axis64[2] * va),
+                        clamp_f64_to_f32(
+                            p.velocity.x as f64
+                                + tangent_dir[0] * vt
+                                + radial_dir[0] * vr
+                                + axis64[0] * va,
+                        ),
+                        clamp_f64_to_f32(
+                            p.velocity.y as f64
+                                + tangent_dir[1] * vt
+                                + radial_dir[1] * vr
+                                + axis64[1] * va,
+                        ),
+                        clamp_f64_to_f32(
+                            p.velocity.z as f64
+                                + tangent_dir[2] * vt
+                                + radial_dir[2] * vr
+                                + axis64[2] * va,
+                        ),
                     );
                 }
                 CompiledInitializer::MapSequenceBetween {
@@ -2694,6 +2757,9 @@ impl ParticleSystemInstance {
                     arc_amount,
                     arc_direction,
                     size_reduction_amount,
+                    speed_min,
+                    speed_max,
+                    offset,
                 } => {
                     let seq = self.next_map_sequence(init_idx);
                     let start_cp = self
@@ -2766,14 +2832,68 @@ impl ParticleSystemInstance {
                         pos64[1] += arc_dir.y as f64 * bulge;
                         pos64[2] += arc_dir.z as f64 * bulge;
                     }
+                    // Authored `offset` translation shifts every
+                    // placed position (after the arc bulge).
+                    pos64[0] += offset.x as f64;
+                    pos64[1] += offset.y as f64;
+                    pos64[2] += offset.z as f64;
                     p.position = Vec3::new(
                         clamp_f64_to_f32(pos64[0]),
                         clamp_f64_to_f32(pos64[1]),
                         clamp_f64_to_f32(pos64[2]),
                     );
                     p.initial_position = p.position;
-                    // Placed particles do not move on their own.
-                    p.velocity = Vec3::ZERO;
+                    // Velocity in the line-local frame (x along the
+                    // line, y/z perpendicular), ADDED to any velocity
+                    // from earlier initializers: authored
+                    // `speedmin`/`speedmax` ranges move the placed
+                    // particle, absent keys (zero defaults) preserve
+                    // the prior velocity instead of zeroing it —
+                    // placed particles without authored speeds still
+                    // do not move on their own.
+                    {
+                        let unit3 = |v: [f64; 3]| -> [f64; 3] {
+                            let l = (v[0].powi(2) + v[1].powi(2) + v[2].powi(2)).sqrt();
+                            if l > 0.0 && l.is_finite() {
+                                [v[0] / l, v[1] / l, v[2] / l]
+                            } else {
+                                [0.0, 0.0, 0.0]
+                            }
+                        };
+                        let dir = unit3(line);
+                        let u0 = if dir[2].abs() < 0.9 {
+                            unit3([
+                                dir[1] * 1.0 - dir[2] * 0.0,
+                                dir[2] * 0.0 - dir[0] * 1.0,
+                                dir[0] * 0.0 - dir[1] * 0.0,
+                            ])
+                        } else {
+                            unit3([
+                                dir[1] * 0.0 - dir[2] * 1.0,
+                                dir[2] * 0.0 - dir[0] * 0.0,
+                                dir[0] * 1.0 - dir[1] * 0.0,
+                            ])
+                        };
+                        let w0 = [
+                            dir[1] * u0[2] - dir[2] * u0[1],
+                            dir[2] * u0[0] - dir[0] * u0[2],
+                            dir[0] * u0[1] - dir[1] * u0[0],
+                        ];
+                        let sx = self.rand_range(speed_min.x, speed_max.x) as f64;
+                        let sy = self.rand_range(speed_min.y, speed_max.y) as f64;
+                        let sz = self.rand_range(speed_min.z, speed_max.z) as f64;
+                        p.velocity = Vec3::new(
+                            clamp_f64_to_f32(
+                                p.velocity.x as f64 + dir[0] * sx + u0[0] * sy + w0[0] * sz,
+                            ),
+                            clamp_f64_to_f32(
+                                p.velocity.y as f64 + dir[1] * sx + u0[1] * sy + w0[1] * sz,
+                            ),
+                            clamp_f64_to_f32(
+                                p.velocity.z as f64 + dir[2] * sx + u0[2] * sy + w0[2] * sz,
+                            ),
+                        );
+                    }
                     if size_reduction_amount.is_finite() && *size_reduction_amount > 0.0 {
                         // Taper toward both ends: full size mid-line,
                         // `(1 - amount)` at the control points.
@@ -2958,6 +3078,24 @@ impl ParticleSystemInstance {
                 clamp_f64_to_f32(vel64[0]),
                 clamp_f64_to_f32(vel64[1]),
                 clamp_f64_to_f32(vel64[2]),
+            );
+        }
+        // The `speed` override scales angular velocity with the
+        // linear velocity (WE `instanceoverride.speed` scales the
+        // particle's speed as a whole): spinning particles kept
+        // their authored spin under a slowed/speeded override.
+        let ang64 = [
+            prod(p.angular_velocity.x, ov.speed),
+            prod(p.angular_velocity.y, ov.speed),
+            prod(p.angular_velocity.z, ov.speed),
+        ];
+        if ang64.iter().any(|v| v.is_nan()) {
+            p.angular_velocity = Vec3::ZERO;
+        } else {
+            p.angular_velocity = Vec3::new(
+                clamp_f64_to_f32(ang64[0]),
+                clamp_f64_to_f32(ang64[1]),
+                clamp_f64_to_f32(ang64[2]),
             );
         }
         let color64 = |c: Vec3| {
@@ -4213,6 +4351,14 @@ pub(crate) enum CompiledInitializer {
         arc_amount: f32,
         arc_direction: Vec3,
         size_reduction_amount: f32,
+        /// Authored `speedmin`/`speedmax` velocity ranges in the
+        /// local frame (x along the line, y/z perpendicular): absent
+        /// keys default to zero (placed particles do not move).
+        speed_min: Vec3,
+        speed_max: Vec3,
+        /// Authored `offset` translation applied to every placed
+        /// position.
+        offset: Vec3,
     },
     /// `hsvcolorrandom`: hue drawn from discrete steps across the
     /// hue range, saturation/brightness uniform in their ranges;
@@ -4308,8 +4454,12 @@ impl CompiledInitializer {
                 // 0-255 spellings divide by 255; dotted-float spellings
                 // (`"1.0 0.5 0.0"`, `[1.0, 0.5, 0]`) are already
                 // normalized 0-1 and must not be scaled down to black.
-                // Detection is per-initializer: a dotted component in
-                // either bound marks both bounds normalized.
+                // Detection is PER-BOUND: one bound normalized and the
+                // other 0-255 (mixed spellings across `min`/`max`)
+                // each scale by their own detection — the
+                // per-initializer OR scaled a 255-bound down to black
+                // (or blew a normalized bound past 1) whenever the
+                // other bound happened to be dotted.
                 let dotted = |v: Option<&Value>| -> bool {
                     fn value_dotted(v: &Value) -> bool {
                         match crate::scene_assets::scalar_unwrapped(v) {
@@ -4322,14 +4472,19 @@ impl CompiledInitializer {
                     }
                     v.is_some_and(value_dotted)
                 };
-                let normalized = dotted(init.get("min")) || dotted(init.get("max"));
-                let scale = if normalized { 1.0 } else { 255.0 };
+                let min_scale = if dotted(init.get("min")) {
+                    1.0f32
+                } else {
+                    255.0
+                };
+                let max_scale = if dotted(init.get("max")) {
+                    1.0f32
+                } else {
+                    255.0
+                };
                 Self::Color {
-                    min: parse_vec3_json(init.get("min"), Vec3::ZERO) / scale,
-                    max: parse_vec3_json(
-                        init.get("max"),
-                        Vec3::splat(if normalized { 1.0 } else { 255.0 }),
-                    ) / scale,
+                    min: parse_vec3_json(init.get("min"), Vec3::ZERO) / min_scale,
+                    max: parse_vec3_json(init.get("max"), Vec3::splat(255.0)) / max_scale,
                     exponent,
                 }
             }
@@ -4382,6 +4537,17 @@ impl CompiledInitializer {
                         .filter(|n| n.is_finite())
                         .unwrap_or(default)
                 };
+                // WE flags bitfield: bit 1 (2) mirrors the sequence,
+                // bit 0 (1) restarts it with periodic emission. The
+                // `limitbehavior: "mirror"` spelling and the bool
+                // restart keys below remain accepted alongside.
+                let flags_bits = init
+                    .get("flags")
+                    .map(crate::scene_assets::scalar_unwrapped)
+                    .and_then(Value::as_f64)
+                    .filter(|n| n.is_finite())
+                    .map(|n| n.max(0.0) as u64)
+                    .unwrap_or(0);
                 // Canonical trim/fold match, like the initializer
                 // name dispatch above: `" Mirror "` is the mirror
                 // behavior, not a distinct unknown value.
@@ -4390,19 +4556,43 @@ impl CompiledInitializer {
                     .map(crate::scene_assets::scalar_unwrapped)
                     .and_then(Value::as_str)
                     .is_some_and(|s| s.trim().eq_ignore_ascii_case("mirror"))
-                    || init
-                        .get("flags")
-                        .map(crate::scene_assets::scalar_unwrapped)
-                        .and_then(Value::as_f64)
-                        .filter(|n| n.is_finite())
-                        .map(|n| n.max(0.0) as u64)
-                        .is_some_and(|f| f & 2 != 0);
+                    || flags_bits & 2 != 0;
+                // WE bounds spellings: `boundsmin`/`boundsmax` (and
+                // the `start`/`end` aliases) as scalars, or one
+                // `bounds` string/array carrying both (`"0 1"`,
+                // `[0, 1]`). Explicit per-bound keys win over the
+                // pair spelling.
+                let bounds_pair: Option<(f64, f64)> = init
+                    .get("bounds")
+                    .map(crate::scene_assets::scalar_unwrapped)
+                    .and_then(|v| match v {
+                        Value::String(s) => {
+                            let nums: Vec<f64> = s
+                                .split(|c: char| c.is_whitespace() || c == ',')
+                                .filter(|t| !t.is_empty())
+                                .filter_map(|t| t.trim().parse::<f64>().ok())
+                                .filter(|n| n.is_finite())
+                                .collect();
+                            (nums.len() >= 2).then_some((nums[0], nums[1]))
+                        }
+                        Value::Array(items) if items.len() >= 2 => {
+                            let a = crate::scene_assets::scalar_unwrapped(&items[0])
+                                .as_f64()
+                                .filter(|n| n.is_finite());
+                            let b = crate::scene_assets::scalar_unwrapped(&items[1])
+                                .as_f64()
+                                .filter(|n| n.is_finite());
+                            a.zip(b).map(|(a, b)| (a, b))
+                        }
+                        _ => None,
+                    });
                 let bounds_min = init
                     .get("boundsmin")
                     .or_else(|| init.get("start"))
                     .map(crate::scene_assets::scalar_unwrapped)
                     .and_then(Value::as_f64)
                     .filter(|n| n.is_finite())
+                    .or(bounds_pair.map(|(lo, _)| lo))
                     .unwrap_or(0.0);
                 let bounds_max = init
                     .get("boundsmax")
@@ -4410,24 +4600,30 @@ impl CompiledInitializer {
                     .map(crate::scene_assets::scalar_unwrapped)
                     .and_then(Value::as_f64)
                     .filter(|n| n.is_finite())
+                    .or(bounds_pair.map(|(_, hi)| hi))
                     .unwrap_or(1.0);
-                let restart_with_periodic = [
-                    "restartwithperiodicemission",
-                    "restartonperiodicemission",
-                    "restartwithperiodic",
-                    "resetwithperiodicemission",
-                ]
-                .iter()
-                .any(|k| {
-                    init.get(*k)
-                        .map(crate::scene_assets::scalar_unwrapped)
-                        .and_then(Value::as_bool)
-                        == Some(true)
-                });
+                let restart_with_periodic = flags_bits & 1 != 0
+                    || [
+                        "restartwithperiodicemission",
+                        "restartonperiodicemission",
+                        "restartwithperiodic",
+                        "resetwithperiodicemission",
+                    ]
+                    .iter()
+                    .any(|k| {
+                        init.get(*k)
+                            .map(crate::scene_assets::scalar_unwrapped)
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                    });
+                // WE editor default sequence length is 32 steps for
+                // both mapsequence initializers (an absent `count`
+                // used to collapse Around to a single fixed step and
+                // Between to 10).
                 if name_norm == "mapsequencearoundcontrolpoint" {
                     Self::MapSequenceAround {
                         control_point: fnum("controlpoint", 0.0).max(0.0) as usize,
-                        count: fnum("count", 1.0).max(1.0) as u32,
+                        count: fnum("count", 32.0).max(1.0) as u32,
                         mirror,
                         bounds_min,
                         bounds_max,
@@ -4440,7 +4636,7 @@ impl CompiledInitializer {
                     Self::MapSequenceBetween {
                         start: fnum("controlpointstart", 0.0).max(0.0) as usize,
                         end: fnum("controlpointend", 1.0).max(0.0) as usize,
-                        count: fnum("count", 10.0).max(1.0) as u32,
+                        count: fnum("count", 32.0).max(1.0) as u32,
                         mirror,
                         bounds_min,
                         bounds_max,
@@ -4448,6 +4644,9 @@ impl CompiledInitializer {
                         arc_amount: clamp_f64_to_f32(fnum("arcamount", 0.0)),
                         arc_direction: parse_vec3_json(init.get("arcdirection"), Vec3::ZERO),
                         size_reduction_amount: clamp_f64_to_f32(fnum("sizereductionamount", 0.0)),
+                        speed_min: parse_vec3_json(init.get("speedmin"), Vec3::ZERO),
+                        speed_max: parse_vec3_json(init.get("speedmax"), Vec3::ZERO),
+                        offset: parse_vec3_json(init.get("offset"), Vec3::ZERO),
                     }
                 }
             }
@@ -7226,5 +7425,138 @@ mod round52_tests {
         let rec = Value::parse(r#"{"inputmin":["1.5", {"value": 2}, ["3"]]}"#).unwrap();
         let v = remap_range(&rec, "inputmin", 0.0);
         assert_eq!(v, Vec3::new(1.5, 2.0, 3.0));
+    }
+}
+
+#[cfg(test)]
+mod round54_tests {
+    use super::*;
+
+    fn system(json: &str) -> ParticleSystemInstance {
+        ParticleSystemInstance::new_unwarmed(std::sync::Arc::new(
+            ParticleFile::from_json_str(json).unwrap(),
+        ))
+    }
+
+    #[test]
+    fn round54_boxrandom_per_axis_distancemin() {
+        // Every component stays outside its OWN per-axis minimum
+        // (not just outside the inner box as a whole point).
+        let mut sys = system(
+            r#"{"maxcount":200,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":200,"distancemin":"50 60 70","distancemax":"100 110 120"}]}"#,
+        );
+        sys.step(0.016, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 200);
+        assert!(
+            sys.particles.iter().all(|p| {
+                let q = p.initial_position;
+                q.x.abs() >= 49.9 && q.y.abs() >= 59.9 && q.z.abs() >= 69.9
+            }),
+            "each axis must clear its per-axis distancemin"
+        );
+    }
+
+    #[test]
+    fn round54_colorrandom_per_bound_dotted() {
+        // Mixed spellings: dotted min is normalized, integer max is
+        // 0-255 — each bound scales by its own detection.
+        let init = Value::parse(r#"{"name":"colorrandom","min":"0.5 0.25 0.0","max":[255,128,0]}"#)
+            .unwrap();
+        match CompiledInitializer::compile(&init) {
+            CompiledInitializer::Color { min, max, .. } => {
+                assert_eq!(min, Vec3::new(0.5, 0.25, 0.0));
+                assert!((max.x - 1.0).abs() < 1e-6, "{max:?}");
+                assert!((max.y - 128.0 / 255.0).abs() < 1e-6, "{max:?}");
+                assert_eq!(max.z, 0.0);
+            }
+            other => panic!("expected Color, got {other:?}"),
+        }
+        // And the reverse mix.
+        let init =
+            Value::parse(r#"{"name":"colorrandom","min":[255,0,0],"max":"1.0 0.5 0.25"}"#).unwrap();
+        match CompiledInitializer::compile(&init) {
+            CompiledInitializer::Color { min, max, .. } => {
+                assert!((min.x - 1.0).abs() < 1e-6, "{min:?}");
+                assert_eq!(max, Vec3::new(1.0, 0.5, 0.25));
+            }
+            other => panic!("expected Color, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn round54_speed_override_scales_angular() {
+        let mut sys = system(
+            r#"{"maxcount":10,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":10,"distancemax":"0 0 0"}],"initializer":[{"name":"angularvelocityrandom","min":[0,0,3],"max":[0,0,3]}]}"#,
+        );
+        sys.set_overrides(ParticleOverrides {
+            speed: 2.0,
+            ..ParticleOverrides::default()
+        });
+        sys.step(0.016, Vec3::ZERO);
+        assert!(!sys.particles.is_empty());
+        assert!(
+            sys.particles
+                .iter()
+                .all(|p| (p.angular_velocity.z - 6.0).abs() < 1e-5),
+            "angular velocity must scale with the speed override: {:?}",
+            sys.particles[0].angular_velocity
+        );
+    }
+
+    #[test]
+    fn round54_mapsequence_we_keys_and_between_spawn() {
+        // Bounds string pair, flags bits (mirror | restart), and the
+        // WE default count of 32.
+        let init = Value::parse(
+            r#"{"name":"mapsequencearoundcontrolpoint","bounds":"0.25 0.75","flags":3}"#,
+        )
+        .unwrap();
+        match CompiledInitializer::compile(&init) {
+            CompiledInitializer::MapSequenceAround {
+                count,
+                mirror,
+                bounds_min,
+                bounds_max,
+                restart_with_periodic,
+                ..
+            } => {
+                assert_eq!(count, 32);
+                assert!(mirror);
+                assert!(restart_with_periodic);
+                assert_eq!((bounds_min, bounds_max), (0.25, 0.75));
+            }
+            other => panic!("expected MapSequenceAround, got {other:?}"),
+        }
+        // Between compile carries speed/offset; spawn applies them.
+        let init = Value::parse(
+            r#"{"name":"mapsequencebetweencontrolpoints","speedmin":"10 0 0","speedmax":"10 0 0","offset":"0 5 0"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            CompiledInitializer::compile(&init),
+            CompiledInitializer::MapSequenceBetween {
+                count: 32,
+                speed_min,
+                offset,
+                ..
+            } if speed_min == Vec3::new(10.0, 0.0, 0.0) && offset == Vec3::new(0.0, 5.0, 0.0)
+        ));
+        let mut sys = system(
+            r#"{"maxcount":4,"controlpoint":[{"id":0,"offset":"0 0 0"},{"id":1,"offset":"100 0 0"}],"emitter":[{"name":"boxrandom","rate":0,"instantaneous":4,"distancemax":"0 0 0"}],"initializer":[{"name":"mapsequencebetweencontrolpoints","controlpointstart":0,"controlpointend":1,"count":4,"bounds":"0 1","speedmin":"10 0 0","speedmax":"10 0 0","offset":"0 5 0"}]}"#,
+        );
+        sys.step(0.016, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 4);
+        assert!(
+            sys.particles
+                .iter()
+                .all(|p| (p.initial_position.y - 5.0).abs() < 1e-4
+                    && (0.0..=100.001).contains(&p.initial_position.x)
+                    && (p.velocity.x - 10.0).abs() < 0.01),
+            "offset + along-line velocity must apply: {:?}",
+            sys.particles
+                .iter()
+                .map(|p| (p.initial_position, p.velocity))
+                .collect::<Vec<_>>()
+        );
     }
 }

@@ -610,6 +610,17 @@ pub async fn download_guest_workshop(
 /// CON/PRN/AUX/NUL/CONIN$/CONOUT$/CLOCK$/CONFIG$ and COM/LPT with a
 /// single digit 1-9 or superscript ¹²³⁴⁵⁶⁷⁸⁹ suffix.
 fn is_windows_reserved_device_name(name: &str) -> bool {
+    // Full DOS fold FIRST (shared `fold_dos_char`, mirroring
+    // local_import's reserved-stem check): fullwidth letters/digits
+    // (`ＣＯＭ１`), circled/subscript digits (`COM①`, `COM₁`),
+    // mathematical alphanumerics, and dot/colon/space skeletons all
+    // fold to their ASCII forms before the stem split/match, so no
+    // spelling of a device name slips past on a layer that folds.
+    let folded: String = name
+        .chars()
+        .map(truongpaper_we_formats::fold_dos_char)
+        .collect();
+    let name = folded.as_str();
     let Some(stem) = name.split(['.', ':']).next() else {
         return false;
     };
@@ -664,14 +675,32 @@ fn safe_relative(path: &Path) -> bool {
             let Some(name) = name.to_str() else {
                 return false;
             };
-            if name.ends_with(['.', ' '])
-                || name.chars().any(|c| {
-                    c.is_control() || matches!(c, '\\' | ':' | '*' | '?' | '<' | '>' | '|' | '"')
+            // Judge the DOS-folded spelling (full `fold_dos_char`):
+            // trailing-junk (folded dot/space skeletons), illegal
+            // characters (fullwidth `：`/`＼`/`？` fold to ASCII
+            // `:`/`\`/`?`), folded separators (fullwidth solidus folds
+            // to `/`, a separator to every folding layer), and the
+            // reserved-device check below all see the same folded
+            // name local_import/VFS judge — the extraction itself
+            // still uses the original, unfolded path.
+            let folded: String = name
+                .chars()
+                .map(truongpaper_we_formats::fold_dos_char)
+                .collect();
+            // Raw control characters stay rejected even though the
+            // fold maps the whitespace ones (tab/VT/FF/NEL/…) to ' '.
+            if name.chars().any(|c| c.is_control()) {
+                return false;
+            }
+            if folded.ends_with(['.', ' '])
+                || folded.chars().any(|c| {
+                    c.is_control()
+                        || matches!(c, '/' | '\\' | ':' | '*' | '?' | '<' | '>' | '|' | '"')
                 })
             {
                 return false;
             }
-            !is_windows_reserved_device_name(name)
+            !is_windows_reserved_device_name(&folded)
         })
         && normals > 0
 }
@@ -2411,7 +2440,11 @@ fn find_project(unpacked: &Path) -> Result<PathBuf> {
     let raw = fs::read_to_string(&project_path)?;
     let data: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
         .context("The wallpaper project file is unreadable.")?;
-    let kind = data["type"].as_str().unwrap_or("").to_ascii_lowercase();
+    let kind = data["type"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     ensure!(
         matches!(kind.as_str(), "scene" | "video" | "web"),
         "Guest downloads support Scene, Video, and Web wallpapers."
@@ -2528,6 +2561,56 @@ mod tests {
                 "{name} is not a reserved device name"
             );
         }
+    }
+
+    #[test]
+    fn safe_relative_folds_dos_spellings_before_judging() {
+        // Full `fold_dos_char` parity with local_import/VFS: every
+        // folded spelling of a device name, trailing junk, illegal
+        // character, or separator is rejected, while folded-safe
+        // names still pass.
+        for name in [
+            "ＣＯＭ１.dat", // fullwidth COM1
+            "COM①",         // circled digit one
+            "COM₁",         // subscript digit one
+            "𝐂𝐎𝐌𝟏.dat",     // mathematical bold COM1
+            "ＣＯＮ",       // fullwidth CON
+            "COM1．txt",    // fullwidth dot splits the stem
+            "COM1。txt",    // ideographic full stop splits the stem
+            "CON\u{3000}",  // ideographic space folds to trailing ' '
+            "con\u{FF0E}",  // fullwidth full stop is trailing junk
+            "COM1：x",      // fullwidth colon folds to ':'
+            "foo＼bar",     // fullwidth backslash folds to '\\'
+            "foo／bar",     // fullwidth solidus folds to '/'
+            "aux\u{00A0}",  // NBSP folds to trailing ' '
+        ] {
+            assert!(
+                !safe_relative(Path::new(name)),
+                "{name} folds to a reserved/illegal/trailing form"
+            );
+        }
+        for name in ["ｆｏｏ.txt", "normal-file.mp4", "com0.txt"] {
+            assert!(
+                safe_relative(Path::new(name)),
+                "{name} folds to a safe name"
+            );
+        }
+    }
+
+    #[test]
+    fn find_project_trims_padded_type() {
+        // Parity with local_sync/local_import: a padded type still
+        // classifies (an untrimmed read rejected the download).
+        let stage = tempfile::tempdir().unwrap();
+        let project = stage.path().join("item");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(
+            project.join("project.json"),
+            r#"{"type":" Video ","file":"wallpaper.mp4"}"#,
+        )
+        .unwrap();
+        fs::write(project.join("wallpaper.mp4"), b"bytes").unwrap();
+        assert_eq!(find_project(&project).unwrap(), project);
     }
 
     #[test]

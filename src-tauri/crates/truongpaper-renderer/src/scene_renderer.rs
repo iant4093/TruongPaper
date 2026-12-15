@@ -249,10 +249,12 @@ pub fn layer_local_projection(size: Vec2) -> Mat4 {
 /// `colorBlendMode` values composited with the backdrop-reading blend shader (Wallpaper
 /// Engine's blend list: 1 darken, 2 multiply, 3 colour burn, 4 linear burn, 5 darker colour,
 /// 6 lighten, 7 screen, 8 colour dodge, 9 linear dodge / add, 10 lighter colour, 11 overlay,
-/// 12 soft light, 13 hard light, 18 difference, 19 exclusion, 20 subtract, 31 additive light).
-/// 0 is normal.
+/// 12 soft light, 13 hard light, 14 vivid light, 15 linear light, 16 pin light, 17 hard mix,
+/// 18 difference, 19 exclusion, 20 subtract, 21 reflect, 22 glow, 23 phoenix, 24 average,
+/// 25 negation, 26 hue, 27 saturation, 28 colour, 29 luminosity, 30 tint (multiply),
+/// 31 additive light). 0 is normal.
 pub fn is_color_blend_mode(mode: i32) -> bool {
-    matches!(mode, 1..=13 | 18..=20 | 31)
+    matches!(mode, 1..=17 | 18..=20 | 21..=30 | 31)
 }
 
 /// Matrix for drawing the clip-space full-frame quad into a composition layer's own FBO.
@@ -990,6 +992,31 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(rgb_out, a);
 }
 
+// Non-separable HSL helpers for blend modes 26-29, mirroring the
+// GLSL `TpBlend*` helpers in common_blending.h exactly.
+fn tp_blend_lum(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.3, 0.59, 0.11)); }
+fn tp_blend_clip_color(c_in: vec3<f32>) -> vec3<f32> {
+    var c = c_in;
+    let l = tp_blend_lum(c);
+    let n = min(min(c.x, c.y), c.z);
+    let x = max(max(c.x, c.y), c.z);
+    if n < 0.0 { c = l + (c - vec3<f32>(l)) * l / max(l - n, 1e-6); }
+    if x > 1.0 { c = l + (c - vec3<f32>(l)) * (1.0 - l) / max(x - l, 1e-6); }
+    return c;
+}
+fn tp_blend_set_lum(c: vec3<f32>, l: f32) -> vec3<f32> {
+    return tp_blend_clip_color(c + vec3<f32>(l - tp_blend_lum(c)));
+}
+fn tp_blend_sat(c: vec3<f32>) -> f32 {
+    return max(max(c.x, c.y), c.z) - min(min(c.x, c.y), c.z);
+}
+fn tp_blend_set_sat(c: vec3<f32>, s: f32) -> vec3<f32> {
+    let n = min(min(c.x, c.y), c.z);
+    let x = max(max(c.x, c.y), c.z);
+    if x > n { return (c - vec3<f32>(n)) * s / (x - n); }
+    return vec3<f32>(0.0);
+}
+
 @fragment
 fn fs_layer_color(in: VsOut) -> @location(0) vec4<f32> {
     // `u.color` carries only the blend mode here (x component), so the
@@ -1022,6 +1049,25 @@ fn fs_layer_color(in: VsOut) -> @location(0) vec4<f32> {
         case 3: { rgb = select(1.0 - min(vec3(1.0), (1.0 - clamp(b, vec3(0.0), vec3(1.0))) / l), l, l <= vec3(0.0)); }
         case 4: { rgb = max(b + l - 1.0, vec3(0.0)); }
         case 20: { rgb = max(b - l, vec3(0.0)); }
+        // Reflect (21): b*b/(1-l) capped at 1 (l >= 1 keeps l).
+        case 21: { rgb = mix(min(b * b / max(vec3<f32>(1.0) - l, vec3<f32>(1e-4)), vec3<f32>(1.0)), l, step(vec3<f32>(1.0), l)); }
+        // Glow (22): reflect with operands swapped.
+        case 22: { rgb = mix(min(l * l / max(vec3<f32>(1.0) - b, vec3<f32>(1e-4)), vec3<f32>(1.0)), b, step(vec3<f32>(1.0), b)); }
+        // Phoenix (23).
+        case 23: { rgb = min(b, l) - max(b, l) + vec3<f32>(1.0); }
+        // Average (24).
+        case 24: { rgb = (b + l) * 0.5; }
+        // Negation (25).
+        case 25: { rgb = vec3<f32>(1.0) - abs(vec3<f32>(1.0) - b - l); }
+        // Hue (26) / Saturation (27): non-separable HSL modes.
+        case 26: { rgb = tp_blend_set_lum(tp_blend_set_sat(l, tp_blend_sat(b)), tp_blend_lum(b)); }
+        case 27: { rgb = tp_blend_set_lum(tp_blend_set_sat(b, tp_blend_sat(l)), tp_blend_lum(b)); }
+        // Colour (28).
+        case 28: { rgb = tp_blend_set_lum(l, tp_blend_lum(b)); }
+        // Luminosity (29).
+        case 29: { rgb = tp_blend_set_lum(b, tp_blend_lum(l)); }
+        // Tint (30): the colour multiplies the image (white = no change).
+        case 30: { rgb = b * l; }
         case 6: { rgb = max(b, l); }
         // Lighter Color: the whole colour with the greater total
         // luminance wins (mirrors Darker Color case 5).
@@ -1036,6 +1082,30 @@ fn fs_layer_color(in: VsOut) -> @location(0) vec4<f32> {
             rgb = mix(low, high, step(vec3(0.5), l));
         }
         case 13: { rgb = mix(2.0 * b * l, 1.0 - 2.0 * (1.0 - b) * (1.0 - l), step(vec3(0.5), l)); }
+        // Vivid Light (14): l < 0.5 colour-burns at 2l, else colour-dodges
+        // at 2(l-0.5): GLSL BlendVividLight per channel, guards included.
+        case 14: {
+            let bc = clamp(b, vec3<f32>(0.0), vec3<f32>(1.0));
+            let burn_x = 2.0 * l;
+            let burn = select(max(vec3<f32>(1.0) - (vec3<f32>(1.0) - bc) / burn_x, vec3<f32>(0.0)), burn_x, burn_x <= vec3<f32>(0.0));
+            let dodge_x = 2.0 * (l - vec3<f32>(0.5));
+            let dodge = select(min(b / max(vec3<f32>(1.0) - dodge_x, vec3<f32>(1e-4)), vec3<f32>(1.0)), dodge_x, dodge_x >= vec3<f32>(1.0));
+            rgb = mix(burn, dodge, step(vec3<f32>(0.5), l));
+        }
+        // Linear Light (15): l < 0.5 subtracts at 2l, else adds at 2(l-0.5).
+        case 15: { rgb = mix(max(b + 2.0 * l - vec3<f32>(1.0), vec3<f32>(0.0)), min(b + 2.0 * l - vec3<f32>(1.0), vec3<f32>(1.0)), step(vec3<f32>(0.5), l)); }
+        // Pin Light (16): l < 0.5 darkens at 2l, else lightens at 2(l-0.5).
+        case 16: { rgb = mix(min(b, 2.0 * l), max(b, 2.0 * (l - vec3<f32>(0.5))), step(vec3<f32>(0.5), l)); }
+        // Hard Mix (17): vivid light thresholded to 0/1 per channel.
+        case 17: {
+            let bc = clamp(b, vec3<f32>(0.0), vec3<f32>(1.0));
+            let burn_x = 2.0 * l;
+            let burn = select(max(vec3<f32>(1.0) - (vec3<f32>(1.0) - bc) / burn_x, vec3<f32>(0.0)), burn_x, burn_x <= vec3<f32>(0.0));
+            let dodge_x = 2.0 * (l - vec3<f32>(0.5));
+            let dodge = select(min(b / max(vec3<f32>(1.0) - dodge_x, vec3<f32>(1e-4)), vec3<f32>(1.0)), dodge_x, dodge_x >= vec3<f32>(1.0));
+            let vivid = mix(burn, dodge, step(vec3<f32>(0.5), l));
+            rgb = step(vec3<f32>(0.5), vivid);
+        }
         case 18: { rgb = abs(b - l); }
         case 19: { rgb = b + l - 2.0 * b * l; }
         case 31: { rgb = b + l; }
@@ -3966,9 +4036,18 @@ fn decode_container_image(bytes: &[u8]) -> Result<image::RgbaImage, String> {
     // inflates PNG profiles, so a raw-length post-hoc charge arrives
     // too late (the we-formats decode path pre-charges the same bound).
     let retained_bound = truongpaper_we_formats::binary::embedded_retained_bound(bytes);
-    if retained_bound >= MAX_IMAGE_ALLOC {
+    // Carrier + bound precheck: the caller's input bytes stay live
+    // for the whole decode (a `.tex` carrier is retained by the
+    // caller while its mip slice decodes), so the carrier itself
+    // counts against the cap up front — a huge carrier with a small
+    // retained bound (BMP/WebP streams charge 0 there) previously
+    // passed the precheck and only the dims gate stood between it
+    // and a second full-size decode allocation.
+    let carrier_bytes = bytes.len() as u64;
+    if carrier_bytes.saturating_add(retained_bound) >= MAX_IMAGE_ALLOC {
         return Err(format!(
-            "container image retained-input bound {retained_bound} exceeds the {MAX_IMAGE_ALLOC}-byte cap"
+            "container image carrier+retained bound {} exceeds the {MAX_IMAGE_ALLOC}-byte cap",
+            carrier_bytes.saturating_add(retained_bound)
         ));
     }
     let make_reader = || {
@@ -4015,13 +4094,17 @@ fn decode_container_image(bytes: &[u8]) -> Result<image::RgbaImage, String> {
         // (BMP/WebP/TGA streams) retain no input copy — WebP's retained
         // buffers are charged separately below.
         let embedded_charge = retained_bound.min(MAX_IMAGE_ALLOC);
+        // The peak includes the carrier input itself (retained by
+        // the caller across the decode, charged above) on top of the
+        // retained-input copy and the native+RGBA buffers.
         let peak_bytes = (if decoder.color_type() == image::ColorType::Rgba8 {
             rgba_bytes
         } else {
             px.saturating_mul(native_bpp).saturating_add(rgba_bytes)
         })
         .saturating_add(webp_retained_extra(bytes, w, h))
-        .saturating_add(embedded_charge);
+        .saturating_add(embedded_charge)
+        .saturating_add(bytes.len() as u64);
         (w, h, native_bpp, peak_bytes)
         // `decoder` (and the probe reader behind it) drop here.
     };
@@ -4047,9 +4130,13 @@ fn decode_tex_file(bytes: &[u8]) -> Result<TexDecode, String> {
         // Unclamped per-axis pick: the aspect-preserving fit below applies
         // the 4096 cap to the *pair*, so clamping here would distort the
         // aspect before the fit ever sees it.
-        let pick = |image: u32, texture: u32| {
+        // Signed pick BEFORE the >0 test: the header fields are i32,
+        // and casting to u32 first turned a negative width into a
+        // huge positive one that won the pick (mirrors the estimator
+        // probe's signed pick in `tex_estimated_rgba_bytes`).
+        let pick = |image: i32, texture: i32| {
             let v = if image > 0 { image } else { texture };
-            v.max(1)
+            u32::try_from(v).unwrap_or(0).max(1)
         };
         // Size the placeholder from the probed MP4 track dims too (the same
         // bounded estimator probe `tex_estimated_rgba_bytes` uses): the
@@ -4066,8 +4153,8 @@ fn decode_tex_file(bytes: &[u8]) -> Result<TexDecode, String> {
         // aspect neither source declares.
         let (raw_w, raw_h) = payload_dims.unwrap_or_else(|| {
             (
-                pick(h_.image_width as u32, h_.texture_width as u32),
-                pick(h_.image_height as u32, h_.texture_height as u32),
+                pick(h_.image_width, h_.texture_width),
+                pick(h_.image_height, h_.texture_height),
             )
         });
         // Aspect-preserving fit to the placeholder cap: clamping each axis
@@ -5580,6 +5667,7 @@ impl SceneRenderer {
             }
         }
         // Pass 2: refund-then-charge the rest and allocate, in order.
+        let mut output_retry_populated = false;
         for job in jobs {
             if !job.refunded {
                 self.refund_fbo_bytes(job.old_w, job.old_h, job.old_format);
@@ -5601,6 +5689,7 @@ impl SceneRenderer {
                 // the rebind below.
                 fx.targets_retried = true;
             }
+            let retry_populated = job.retry && allocated.is_some();
             match job.kind {
                 RebuildKind::Output => {
                     if let Some(id) = layer.id {
@@ -5609,6 +5698,9 @@ impl SceneRenderer {
                             create_target(device, "scene_layer_output", w, h, FBO_FORMAT),
                         );
                         output_replaced = true;
+                        if retry_populated {
+                            output_retry_populated = true;
+                        }
                     }
                 }
                 RebuildKind::Target(id) => {
@@ -5621,6 +5713,31 @@ impl SceneRenderer {
                         group.target = create_target(device, "scene_group", w, h, HDR_FORMAT);
                         group.base = self.make_simple_draw(device, &group.target.view);
                     }
+                }
+            }
+        }
+        // A retry-populated output ends the direct-draw fallback:
+        // clear `fx.direct` now that the layer output exists, and
+        // allocate the plan targets the job build skipped under the
+        // direct gate — leaving `direct` set kept drawing direct
+        // (and skipping targets) forever despite the populated
+        // output, wasting the retry allocation on every resize.
+        if output_retry_populated && fx.direct.is_some() {
+            fx.direct = None;
+            let missing: Vec<(RenderTargetId, u32, u32, wgpu::TextureFormat)> = fx
+                .plan
+                .all_fbos()
+                .filter(|desc| {
+                    !fx.targets.contains_key(&desc.id) && plan_uses_target(&fx.plan, &desc.id)
+                })
+                .map(|desc| (desc.id.clone(), desc.width, desc.height, desc.format))
+                .collect();
+            for (id, w, h, format) in missing {
+                if let Some((w, h)) = self.budget_fbo(device, w, h, format) {
+                    let label = format!("{}:{:?}", layer.key(), id);
+                    fx.targets
+                        .insert(id, create_target(device, &label, w, h, format));
+                    fx.targets_retried = true;
                 }
             }
         }

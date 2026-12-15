@@ -133,6 +133,15 @@ const isValidColorValue = (v: unknown): boolean => {
  *    fallback in WE format ('1 1 1').
  *  - textinput: scalar stringified (the textbox displays
  *    String(value)); null/object/Symbol reads empty.
+ *  - combo/file/usershortcut (round-54 defaults parity): a valid
+ *    stored value verbatim (combo: the matching option's typed
+ *    value, typed-match first then string-match like the picker;
+ *    file: string/scalar-stringified; shortcut: non-empty string),
+ *    anything else falls back to the definition default under the
+ *    same validity rule, then to '' — the implicit empty the
+ *    controls display. Previously these types returned undefined,
+ *    so conditions judged the raw stored/default value while the
+ *    controls displayed their normalized form.
  *  Other types return `undefined` ("no sanitation": keep the value). */
 type SanitizePropShape = { type?: unknown; min?: unknown; max?: unknown; value?: unknown };
 const sanitizeStoredValue = (prop: SanitizePropShape, value: unknown): string | number | boolean | undefined => {
@@ -156,6 +165,52 @@ const sanitizeStoredValue = (prop: SanitizePropShape, value: unknown): string | 
   }
   if (type === 'textinput') {
     return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' ? String(value) : '';
+  }
+  if (type === 'combo') {
+    const scalarOf = (v: unknown): string | number | boolean | undefined =>
+      typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v)) ? v : undefined;
+    // Option values snapshot: guarded per option (index loop), each
+    // read once — an unreadable options list reads as "no options
+    // ruling" (null) and a scalar then passes verbatim.
+    const rawOptions: unknown = safeFieldRead(prop, 'options');
+    let optionValues: Array<string | number | boolean> | null = null;
+    if (Array.isArray(rawOptions)) {
+      optionValues = [];
+      let optLength = 0;
+      try { optLength = rawOptions.length; } catch { optLength = 0; }
+      const optCount = typeof optLength === 'number' && Number.isFinite(optLength)
+        ? Math.min(10000, Math.max(0, Math.floor(optLength))) : 0;
+      for (let optIndex = 0; optIndex < optCount; optIndex += 1) {
+        let opt: unknown;
+        try { opt = rawOptions[optIndex]; } catch { continue; }
+        let optValue: unknown;
+        try { optValue = (opt as { value?: unknown } | null)?.value; } catch { continue; }
+        const scalar = scalarOf(optValue);
+        if (scalar !== undefined) optionValues.push(scalar);
+      }
+    }
+    const matchOption = (v: unknown): string | number | boolean | undefined => {
+      const scalar = scalarOf(v);
+      if (scalar === undefined) return undefined;
+      if (optionValues === null) return scalar;
+      const typed = optionValues.find((o) => typeof o === typeof scalar && o === scalar);
+      if (typed !== undefined) return typed;
+      return optionValues.find((o) => safeString(o) === safeString(scalar));
+    };
+    return matchOption(value) ?? matchOption(safeFieldRead(prop, 'value')) ?? '';
+  }
+  if (type === 'file' || type === 'scenetexture' || type === 'directory') {
+    if (typeof value === 'string') return value;
+    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+    const def: unknown = safeFieldRead(prop, 'value');
+    if (typeof def === 'string') return def;
+    if (typeof def === 'number' || typeof def === 'boolean') return String(def);
+    return '';
+  }
+  if (type === 'usershortcut') {
+    if (typeof value === 'string' && value !== '') return value;
+    const def: unknown = safeFieldRead(prop, 'value');
+    return typeof def === 'string' && def !== '' ? def : '';
   }
   return undefined;
 };
@@ -1617,7 +1672,13 @@ const boundLocalizedLabel = (s: string): string => {
  *  are served from cache. The cache is size-capped (oldest entry evicted)
  *  so a stream of distinct labels cannot grow it without bound. */
 const LOCALIZED_LABEL_CACHE_MAX = 512;
+/** Total cache-key bytes bound (round-54): the entry-count cap alone
+ *  let 512 keys of unbounded length (megabyte raw/label strings) grow
+ *  the cache without limit — evict oldest-first until the summed key
+ *  lengths fit, and never cache a single key past the bound. */
+const LOCALIZED_LABEL_CACHE_MAX_KEY_BYTES = 1024 * 1024;
 const localizedLabelCache = new Map<string, string>();
+let localizedLabelCacheKeyBytes = 0;
 
 /**
  * Resolves localized labels (e.g. "ui_browse_properties_scheme_color") from project.json.
@@ -1650,7 +1711,13 @@ export function resolveLocalizedText(
   // resolve through Object.prototype to a function and throw on .replace below.
   const lookup = (map: Record<string, string> | undefined): string | undefined => {
     try {
-      return map && Object.hasOwn(map, rawText) && typeof map[rawText] === 'string' ? map[rawText] : undefined;
+      // Single read (round-54): the entry is read ONCE — a per-read-
+      // varying getter that passed the typeof check on one read and
+      // returned a different (or throwing) value on the old second
+      // read can no longer pair one read's validity with another's.
+      if (!map || !Object.hasOwn(map, rawText)) return undefined;
+      const value: unknown = map[rawText];
+      return typeof value === 'string' ? value : undefined;
     } catch { return undefined; }
   };
   // Empty-after-strip counts as MISSING: a whitespace/tag-only translation
@@ -1695,12 +1762,26 @@ export function resolveLocalizedText(
   }
   if (cacheKey) {
     try {
-      if (localizedLabelCache.has(cacheKey)) localizedLabelCache.delete(cacheKey);
-      else if (localizedLabelCache.size >= LOCALIZED_LABEL_CACHE_MAX) {
-        const oldest = localizedLabelCache.keys().next().value;
-        if (oldest !== undefined) localizedLabelCache.delete(oldest);
+      // Total key-bytes bound (round-54): replacing a key refunds its
+      // bytes; a key larger than the whole bound is never cached;
+      // otherwise evict oldest-first until both the entry-count cap
+      // and the summed key-bytes bound admit the new entry.
+      if (localizedLabelCache.has(cacheKey)) {
+        localizedLabelCache.delete(cacheKey);
+        localizedLabelCacheKeyBytes = Math.max(0, localizedLabelCacheKeyBytes - cacheKey.length);
       }
-      localizedLabelCache.set(cacheKey, result);
+      if (cacheKey.length <= LOCALIZED_LABEL_CACHE_MAX_KEY_BYTES) {
+        while (localizedLabelCache.size > 0
+          && (localizedLabelCache.size >= LOCALIZED_LABEL_CACHE_MAX
+            || localizedLabelCacheKeyBytes + cacheKey.length > LOCALIZED_LABEL_CACHE_MAX_KEY_BYTES)) {
+          const oldest = localizedLabelCache.keys().next().value;
+          if (oldest === undefined) break;
+          localizedLabelCache.delete(oldest);
+          localizedLabelCacheKeyBytes = Math.max(0, localizedLabelCacheKeyBytes - oldest.length);
+        }
+        localizedLabelCache.set(cacheKey, result);
+        localizedLabelCacheKeyBytes += cacheKey.length;
+      }
     } catch { /* cache write is best-effort */ }
   }
   return result;
@@ -2266,20 +2347,40 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
 
   // Conditions must see each property's default when the user has not set it yet: a property
   // whose default satisfies the condition (e.g. `enable_rain` defaults true) must show.
+  // Single values snapshot per memo generation (round-54): every
+  // prop's stored entry is hasOwn+read ONCE here into a plain record
+  // (guarded per prop), and BOTH effectiveValues (conditions) and the
+  // controls' currentVal below read this same snapshot — a per-read-
+  // varying `values` getter can no longer pair the value conditions
+  // judge with a different value its control displays in one render.
+  const valuesSnapshot = useMemo(() => {
+    const snapshot: Record<string, unknown> = {};
+    for (const snapshotProp of sortedProperties) {
+      try {
+        if (!values || typeof values !== 'object') break;
+        if (!Object.hasOwn(values, snapshotProp.key)) continue;
+        const storedEntry: unknown = (values as Record<string, unknown>)[snapshotProp.key];
+        if (storedEntry === undefined) continue;
+        Object.defineProperty(snapshot, snapshotProp.key, {
+          value: storedEntry, enumerable: true, configurable: true, writable: true,
+        });
+      } catch { /* unreadable stored entry: absent from the snapshot */ }
+    }
+    return snapshot;
+  }, [sortedProperties, values]);
+
   const effectiveValues = useMemo(() => {
-    // Build from PROP KEYS via guarded reads (round-50) instead of
-    // spreading `values`: a null/non-object values record (or one
-    // with a throwing getter / throwing ownKeys trap) must not throw
-    // here — each prop's stored entry is hasOwn+read in its own
-    // guarded leg, and an unreadable/absent entry simply falls
-    // through to the default substitution below. `__proto__` keys
-    // land as own entries via defineProperty.
+    // Build from PROP KEYS via the single snapshot above
+    // (round-54) instead of re-reading `values` here: a null/
+    // non-object values record (or one with a throwing getter /
+    // throwing ownKeys trap) snapshot as empty, and an unreadable/
+    // absent entry falls through to the default substitution below.
+    // `__proto__` keys land as own entries via defineProperty.
     const out: Record<string, string | number | boolean> = {};
     for (const buildProp of sortedProperties) {
       try {
-        if (!values || typeof values !== 'object') break;
-        if (!Object.hasOwn(values, buildProp.key)) continue;
-        const storedEntry: unknown = (values as Record<string, unknown>)[buildProp.key];
+        if (!Object.hasOwn(valuesSnapshot, buildProp.key)) continue;
+        const storedEntry: unknown = valuesSnapshot[buildProp.key];
         if (storedEntry === undefined) continue;
         Object.defineProperty(out, buildProp.key, {
           value: storedEntry as string | number | boolean, enumerable: true, configurable: true, writable: true,
@@ -2396,12 +2497,15 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
         finalHas = Object.hasOwn(out, prop.key);
         finalVal = finalHas ? out[prop.key] : undefined;
       } catch { finalHas = false; finalVal = undefined; }
-      if (finalHas && (prop.type === 'slider' || prop.type === 'bool' || prop.type === 'color' || prop.type === 'textinput')) {
-        // Shared sanitizeStoredValue (round-50): the SAME normalization
-        // the controls display — slider clamped/fallback, bool parsed,
-        // color white fallback, textinput stringified — so conditions
-        // judge exactly the value on screen. `undefined` means the
-        // type carries no sanitation (value kept verbatim).
+      if (finalHas && (prop.type === 'slider' || prop.type === 'bool' || prop.type === 'color' || prop.type === 'textinput'
+        || prop.type === 'combo' || prop.type === 'file' || prop.type === 'scenetexture'
+        || prop.type === 'directory' || prop.type === 'usershortcut')) {
+        // Shared sanitizeStoredValue (round-50, extended round-54):
+        // the SAME normalization the controls display — slider
+        // clamped/fallback, bool parsed, color white fallback,
+        // textinput stringified, combo/file/shortcut defaults-parity
+        // — so conditions judge exactly the value on screen.
+        // `undefined` means the type carries no sanitation (verbatim).
         const sanitized = sanitizeStoredValue(prop, finalVal);
         if (sanitized !== undefined) {
           Object.defineProperty(out, prop.key, {
@@ -2411,7 +2515,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
       }
     }
     return out;
-  }, [sortedProperties, values]);
+  }, [sortedProperties, valuesSnapshot]);
 
   const onWriteErrorRef = useRef(onWriteError);
   onWriteErrorRef.current = onWriteError;
@@ -2537,7 +2641,10 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
     if (modalOpenPresent) setCapturingShortcutKey(null);
   }, [modalOpenPresent]);
   useEffect(() => {
-    if (!capturingShortcutKey || !active) return;
+    // Null sentinel (round-54): an empty-string property key is a
+    // valid armed capture — only `null` means "not capturing", so a
+    // falsy check here would leave ''-keyed shortcuts unarmable.
+    if (capturingShortcutKey === null || !active) return;
     const onKeyDown = (event: KeyboardEvent) => {
       // Hidden/unmounted capture target or a modal now on top: disarm
       // instead of hijacking this keydown into the shortcut. The capture
@@ -2780,10 +2887,14 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           // out of the render loop. Stored null/undefined still falls
           // through to prop.value via `??`, as before.
           const currentVal = ((): string | number | boolean | undefined => {
+            // Single snapshot (round-54): the SAME per-render values
+            // snapshot effectiveValues judged — never a fresh read of
+            // the raw `values` record, which a per-read-varying getter
+            // could answer differently than the conditions saw.
             let stored: unknown;
             try {
-              if (values && typeof values === 'object' && Object.hasOwn(values, prop.key)) {
-                stored = (values as Record<string, unknown>)[prop.key];
+              if (Object.hasOwn(valuesSnapshot, prop.key)) {
+                stored = valuesSnapshot[prop.key];
               }
             } catch { stored = undefined; }
             return ((stored ?? prop.value) as string | number | boolean | undefined);
@@ -2822,12 +2933,17 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
             // would vanish entirely in a screen reader list).
             // data: URIs have no filename — deriving one from the base64
             // payload produced a gibberish accessible name; skip it there.
-            const srcName = typeof imageValue === 'string' && imageValue !== '' && !/^data:/i.test(imageValue)
+            const srcNameRaw = typeof imageValue === 'string' && imageValue !== '' && !/^data:/i.test(imageValue)
               ? (() => {
                   const base = imageValue.split(/[?#]/)[0].replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? '';
                   try { return decodeURIComponent(base); } catch { return base; }
                 })()
               : '';
+            // Trimmed alt fallback (round-54): a whitespace-only
+            // filename (or %20-decoded padding) must not pose as the
+            // accessible name — trim before the fallback chain so a
+            // blank-after-trim name falls through to the placeholder.
+            const srcName = srcNameRaw.trim();
             const effectiveAlt = imageAlt || srcName || 'Wallpaper image';
             // WE image entries carry an optional URL that opens on click:
             // wrap the image (or its placeholder) in a link when a safe one
@@ -3001,9 +3117,13 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                 dedupedComboOptions[existingIndex] = option;
               }
             }
-            const currentTypedKey = typedComboKey(currentVal ?? '');
+            // Sanitize parity (round-54): the picker shows the same
+            // normalized value conditions judge (unmatched/invalid
+            // stored -> definition default's matched option, else '').
+            const comboDisplayValue = sanitizeStoredValue(prop, currentVal) ?? currentVal;
+            const currentTypedKey = typedComboKey(comboDisplayValue ?? '');
             const typedCurrentOption = dedupedComboOptions.find((o) => typedComboKey(o.value) === currentTypedKey);
-            const stringCurrentOption = typedCurrentOption ?? dedupedComboOptions.find((o) => safeString(o.value) === safeString(currentVal));
+            const stringCurrentOption = typedCurrentOption ?? dedupedComboOptions.find((o) => safeString(o.value) === safeString(comboDisplayValue));
             return (
               <div key={prop.key} className="property-field">
                 <span>{renderMarkdownLite(label)}</span>
@@ -3020,7 +3140,11 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           }
 
           if (prop.type === 'file' || prop.type === 'scenetexture' || prop.type === 'directory') {
-            const fileValueText = currentVal ? safeString(currentVal) : '';
+            // Sanitize parity (round-54): display the same normalized
+            // value conditions judge (invalid stored -> definition
+            // default, else '').
+            const fileSanitized = sanitizeStoredValue(prop, currentVal);
+            const fileValueText = fileSanitized ? safeString(fileSanitized) : '';
             // Trailing-separator values ('folder/') pop to '' — trim the
             // separator tail first, then fall back to the full value. A
             // separator-ONLY value ('/' root) has no name segment at all:
@@ -3088,7 +3212,11 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           // capture effect above), instead of a display-only heading.
           if (propType === 'usershortcut') {
             const capturing = capturingShortcutKey === prop.key;
-            const assigned = typeof currentVal === 'string' && currentVal !== '' ? currentVal : null;
+            // Sanitize parity (round-54): show the same normalized
+            // shortcut conditions judge (invalid stored -> definition
+            // default, else unassigned '' -> null here).
+            const shortcutSanitized = sanitizeStoredValue(prop, currentVal);
+            const assigned = typeof shortcutSanitized === 'string' && shortcutSanitized !== '' ? shortcutSanitized : null;
             return (
               <div key={prop.key} className="property-field">
                 <span>{renderMarkdownLite(label)}</span>

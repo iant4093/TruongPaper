@@ -224,12 +224,16 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
         // totalPages — a fractional/negative count is a failed browse,
         // never a page the results line/pager math renders fractional.
         const isValidNonNegativeInteger = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
+        // Page numbers are 1-based: page 0 (or negative/fractional) is a
+        // malformed browse response, never a renderable page — the pager
+        // math/steppers below assume a positive page.
+        const isValidPositiveInteger = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 1;
         // totalPages shape guard: a finite INTEGER >= 0 (0 only for an
         // empty result set). It is deliberately NOT required to be
         // >= page: a beyond-last success legitimately reports
         // totalPages < page (see the retained-pager handling below).
         const isValidTotalPages = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
-        if (!page || !Array.isArray(pageItems) || !isValidNonNegativeInteger(pageTotalItems) || !isValidNonNegativeInteger(pageNumber) || !isValidTotalPages(pageTotalPages) || !Array.isArray(pageTagGroups)) {
+        if (!page || !Array.isArray(pageItems) || !isValidNonNegativeInteger(pageTotalItems) || !isValidPositiveInteger(pageNumber) || !isValidTotalPages(pageTotalPages) || !Array.isArray(pageTagGroups)) {
           setData(null); setError('Unexpected response from Steam Workshop.'); setLoading(false); return;
         }
         // Store the validated SNAPSHOT fields, not the raw page object:
@@ -439,8 +443,15 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
                     if (!t || typeof t !== 'object') return [];
                     const tag: unknown = (t as { tag?: unknown }).tag;
                     if (typeof tag !== 'string' || !rustTrim(tag) || seenTags.has(tag)) return [];
-                    seenTags.add(tag);
+                    // Label read/validated BEFORE claiming the dedupe slot:
+                    // a throwing label getter (or a blank string label)
+                    // skips THIS entry without poisoning seenTags, so a
+                    // later valid entry for the same tag can still enter.
+                    // A missing/non-string label falls back to the tag
+                    // itself, as before; only a present-BLANK label skips.
                     const label: unknown = (t as { label?: unknown }).label;
+                    if (typeof label === 'string' && !rustTrim(label)) return [];
+                    seenTags.add(tag);
                     return [{ tag, label: typeof label === 'string' ? label : tag }];
                   } catch { return []; }
                 })
@@ -522,7 +533,14 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   const flushedJumpPage = (() => {
     if (!data || pagerTotalPages < 1 || !jumpDraft.trim()) return null;
     const wanted = Math.round(Number(jumpDraft));
-    return Number.isFinite(wanted) ? Math.min(pagerTotalPages, Math.max(1, wanted)) : null;
+    if (!Number.isFinite(wanted)) return null;
+    // Never clamp BELOW the actual page: a beyond-last success reports
+    // totalPages below the real current page (data.page), and clamping the
+    // flushed draft to the pager total there would step Previous/Next from
+    // a page the user is not on. The upper bound is therefore the greater
+    // of the pager total and the actual displayed page.
+    const actualPage = typeof displayedPage === 'number' && Number.isFinite(displayedPage) ? displayedPage : 1;
+    return Math.min(Math.max(pagerTotalPages, actualPage), Math.max(1, wanted));
   })();
   const paginationBasePage = flushedJumpPage ?? displayedPage;
   const stepPage = (delta: number) => changePage(paginationBasePage + delta);

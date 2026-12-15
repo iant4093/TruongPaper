@@ -14,7 +14,10 @@ void main() {
 	gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
 	v_TexCoord = a_TexCoord.xyxy;
 	// Two noise layers drifting in different directions so the gaps between rays move.
+	// fract() the drifted coordinates: the noise texture wraps, so
+	// this is identical sampling while keeping the coordinates in
+	// [0,1) instead of growing precision loss with g_Time.
 	float drift = g_Time * g_NoiseSpeed;
-	v_NoiseTexCoord.xy = a_TexCoord * g_NoiseScale + vec2(drift, drift * 0.37);
-	v_NoiseTexCoord.zw = a_TexCoord * (g_NoiseScale * 0.71) + vec2(-drift * 0.53, drift * 0.81);
+	v_NoiseTexCoord.xy = fract(a_TexCoord * g_NoiseScale + vec2(drift, drift * 0.37));
+	v_NoiseTexCoord.zw = fract(a_TexCoord * (g_NoiseScale * 0.71) + vec2(-drift * 0.53, drift * 0.81));
 }

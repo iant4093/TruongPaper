@@ -614,3 +614,81 @@ describe('round-52 #95 parseImportLink percent-decoded guard', () => {
     expect(parseImportLink('https://steamcommunity.com/sharedfiles/file%64etails%zz?id=abc')).toBeNull();
   });
 });
+
+// Round-54 #96: importLinks EMPTY-segment + FEFF/C0 guard legs — an empty
+// segment between `workshop` and `filedetails` must not break marker
+// adjacency; FEFF-padded (raw or %EF%BB%BF) and C0-padded (%00/%01
+// percent-decoded) marker segments still hit the terminal guard and
+// return null instead of falling through to a bogus album slug; a
+// whitespace-only terminal segment never shields the marker; controls
+// INSIDE the marker word (not edge padding) still miss and fall through.
+describe('round-54 #96 parseImportLink empty/FEFF/C0 guard', () => {
+  const guardedNulls = [
+    // Empty segment between workshop and filedetails (adjacency over NON-EMPTY segments).
+    'https://steamcommunity.com/workshop//filedetails/?id=abc',
+    'https://steamcommunity.com/workshop///filedetails/?id=abc',
+    // FEFF-padded markers (raw char and percent-encoded spelling).
+    'https://steamcommunity.com/sharedfiles/\ufefffiledetails\ufeff?id=abc',
+    'https://steamcommunity.com/\ufeffsharedfiles/filedetails/?id=abc',
+    'https://steamcommunity.com/sharedfiles/%EF%BB%BFfiledetails%EF%BB%BF?id=abc',
+    // C0-padded markers via percent-decoding (%00 NUL, %01 SOH, %1F US edges).
+    'https://steamcommunity.com/sharedfiles/%00filedetails?id=abc',
+    'https://steamcommunity.com/sharedfiles/%01filedetails%1f?id=abc',
+    'https://steamcommunity.com/sharedfiles/filedetails%00?id=abc',
+    // Whitespace-only trailing segment must not shield the terminal marker.
+    'https://steamcommunity.com/sharedfiles/filedetails/ ?id=abc',
+    'https://steamcommunity.com/sharedfiles/filedetails/\u0085?id=abc',
+    'https://steamcommunity.com/sharedfiles/filedetails//?id=abc',
+  ];
+  for (const input of guardedNulls) {
+    it(`empty/FEFF/C0 guard-nulls: ${JSON.stringify(input)}`, () => {
+      expect(parseImportLink(input)).toBeNull();
+    });
+  }
+  it('control INSIDE the marker word (not edge padding) still misses the guard and falls through like the backend', () => {
+    // `%00` between `file` and `details` is not edge padding: the decoded
+    // segment is `file\0details`, not the marker — falls through, and the
+    // raw tail is not a valid slug either, so null overall (never a bogus
+    // workshop parse).
+    expect(parseImportLink('https://steamcommunity.com/sharedfiles/file%00details?id=abc')).toBeNull();
+  });
+  it('controls: empty input and whitespace/FEFF-only input parse to null (never an album/workshop)', () => {
+    for (const input of ['', '   ', '\ufeff', '\t\n', '\u0085']) {
+      expect(parseImportLink(input), JSON.stringify(input)).toBeNull();
+    }
+  });
+});
+
+// Round-54 #95: condition length CAP boundary — a condition at exactly
+// MAX_CONDITION_LENGTH (10000) still EVALUATES (true and false by
+// content); one char over (10001) fails OPEN (visible) without
+// evaluating, however false its content would be.
+describe('round-54 #95 evaluatePropertyCondition length cap boundary', () => {
+  const values = { a: true };
+  const padSpaces = (base: string, total: number) => base + ' '.repeat(total - base.length);
+  // Length achieved via a long IDENTIFIER (not whitespace padding, which
+  // would burn the parser's step budget): name + suffix == total length.
+  const byName = (total: number, suffix: string) => {
+    const name = 'a'.repeat(total - suffix.length);
+    return { condition: `${name}${suffix}`, values: { [name]: true } };
+  };
+  it('exactly at the cap evaluates by content (false stays false, true stays true)', () => {
+    const falseAtCap = byName(10000, '.value == false');
+    const trueAtCap = byName(10000, '.value == true');
+    expect(falseAtCap.condition.length).toBe(10000);
+    expect(evaluatePropertyCondition(falseAtCap.condition, falseAtCap.values)).toBe(false);
+    expect(evaluatePropertyCondition(trueAtCap.condition, trueAtCap.values)).toBe(true);
+  });
+  it('one below the cap evaluates by content', () => {
+    const below = byName(9999, '.value == false');
+    expect(below.condition.length).toBe(9999);
+    expect(evaluatePropertyCondition(below.condition, below.values)).toBe(false);
+  });
+  it('one over the cap fails OPEN (true) without evaluating — even a false condition and a negated true', () => {
+    const falseOver = padSpaces('a.value == false', 10001);
+    const negOver = padSpaces('!a.value', 10001);
+    expect(falseOver.length).toBe(10001);
+    expect(evaluatePropertyCondition(falseOver, values)).toBe(true);
+    expect(evaluatePropertyCondition(negOver, values)).toBe(true);
+  });
+});

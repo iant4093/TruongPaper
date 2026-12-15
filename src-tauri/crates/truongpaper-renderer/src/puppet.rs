@@ -1931,24 +1931,36 @@ fn find_next_header_inner_skip_memo(
     let mut stream_best_anchored: Option<(i32, usize)> = None;
     let mut exact_seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
     // Every distinct exact candidate the streaming batches evaluate,
-    // in evaluation order: the successor-chain certification reads
-    // the cluster winners off this set (see
-    // `certified_successor_entries`).
-    let mut exact_positions: Vec<usize> = Vec::new();
-    // Cluster winners of a set of exact positions, in sorted order:
-    // positions within ±2 of the current winner form its shift
-    // cluster, and a later member whose effective name does not start
-    // with the absorbed space byte replaces it — mirroring the
-    // streaming/post-loop tie-breaks.
-    let cluster_winners = |positions: &[usize]| -> Vec<usize> {
-        let mut sorted: Vec<usize> = positions.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
+    // kept SORTED incrementally (binary-search insert per new exact,
+    // charged per shifted element): the successor-chain certification
+    // reads the cluster winners off this set (see
+    // `certified_successor_entries`), and the horizon check consulted
+    // it per anchor — re-sorting the whole set on every consultation
+    // was O(n log n) uncharged work per anchor past the horizon.
+    let mut exact_sorted: Vec<usize> = Vec::new();
+    // Cached cluster winners over `exact_sorted`, invalidated on each
+    // insert: repeated horizon consultations between exact finds
+    // reuse it instead of re-walking/re-sorting.
+    let mut exact_winners_cache: Option<Vec<usize>> = None;
+    // Cluster winners of sorted exact positions: positions within ±2
+    // of the current winner form its shift cluster, and a later
+    // member whose effective name does not start with the absorbed
+    // space byte replaces it — mirroring the streaming/post-loop
+    // tie-breaks.
+    fn cluster_winners_from_sorted(sorted: &[usize], bytes: &[u8]) -> Vec<usize> {
+        let eff_first = |p: usize| -> Option<u8> {
+            let name_start = p + 8;
+            if bytes.get(name_start) == Some(&0) {
+                bytes.get(name_start + 1).copied()
+            } else {
+                bytes.get(name_start).copied()
+            }
+        };
         let mut winners: Vec<usize> = Vec::new();
-        for p in sorted {
+        for &p in sorted {
             match winners.last_mut() {
                 Some(w) if p <= *w + 2 => {
-                    if eff_first_byte(*w) == Some(0x20) && eff_first_byte(p) != Some(0x20) {
+                    if eff_first(*w) == Some(0x20) && eff_first(p) != Some(0x20) {
                         *w = p;
                     }
                 }
@@ -1956,7 +1968,7 @@ fn find_next_header_inner_skip_memo(
             }
         }
         winners
-    };
+    }
     let mut early_exact_exit = false;
     let mut early_best_exit = false;
     let mut last_name_start: usize = 0;
@@ -2115,7 +2127,17 @@ fn find_next_header_inner_skip_memo(
             if !exact_header_with_score_memo(bytes, p, cand_score, memo) {
                 continue;
             }
-            exact_positions.push(p);
+            {
+                let at = exact_sorted.partition_point(|&x| x < p);
+                if exact_sorted.get(at) != Some(&p) {
+                    let shifted = exact_sorted.len() - at;
+                    exact_sorted.insert(at, p);
+                    exact_winners_cache = None;
+                    for _ in 0..shifted {
+                        memo.charge_generated_candidate();
+                    }
+                }
+            }
             match stream_best_exact {
                 None => stream_best_exact = Some(p),
                 Some(b) if p < b => {
@@ -2154,7 +2176,13 @@ fn find_next_header_inner_skip_memo(
                 // successor memo instead of re-scanning the 4KB
                 // horizon per clip. Successors beyond the extension
                 // cap are not chased.
-                let winners = cluster_winners(&exact_positions);
+                if exact_winners_cache.is_none() {
+                    for _ in 0..exact_sorted.len() {
+                        memo.charge_generated_candidate();
+                    }
+                    exact_winners_cache = Some(cluster_winners_from_sorted(&exact_sorted, bytes));
+                }
+                let winners = exact_winners_cache.as_ref().expect("winners cached");
                 let uncertified_close = winners.iter().copied().any(|w| {
                     w > b.saturating_add(2)
                         && w <= b.saturating_add(CERTIFIED_SUCCESSOR_EXTENSION)
@@ -2220,9 +2248,15 @@ fn find_next_header_inner_skip_memo(
                 Some(None) => {}
             }
             if !generation_capped {
+                if exact_winners_cache.is_none() {
+                    for _ in 0..exact_sorted.len() {
+                        memo.charge_generated_candidate();
+                    }
+                    exact_winners_cache = Some(cluster_winners_from_sorted(&exact_sorted, bytes));
+                }
                 memo.certified_successors = certified_successor_entries(
                     bytes,
-                    &cluster_winners(&exact_positions),
+                    exact_winners_cache.as_ref().expect("winners cached"),
                     p,
                     i,
                     last_name_start,
@@ -2233,6 +2267,13 @@ fn find_next_header_inner_skip_memo(
         }
     }
     candidates.sort_unstable();
+    // Charge the sort to the resync work budget (one unit per
+    // candidate sorted — the sort previously ran uncharged, so a
+    // crafted candidate-dense window paid O(n log n) per resync
+    // without ever tripping the budget).
+    for _ in 0..candidates.len() {
+        memo.charge_generated_candidate();
+    }
     candidates.dedup();
     // Rank every anchored candidate by verbatim-parse score (see
     // `header_score`) and take the best; ties keep the earliest candidate.
@@ -2286,9 +2327,15 @@ fn find_next_header_inner_skip_memo(
             Some(None) => {}
         }
         if !generation_capped {
+            if exact_winners_cache.is_none() {
+                for _ in 0..exact_sorted.len() {
+                    memo.charge_generated_candidate();
+                }
+                exact_winners_cache = Some(cluster_winners_from_sorted(&exact_sorted, bytes));
+            }
             memo.certified_successors = certified_successor_entries(
                 bytes,
-                &cluster_winners(&exact_positions),
+                exact_winners_cache.as_ref().expect("winners cached"),
                 p,
                 i,
                 last_name_start,

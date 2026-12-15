@@ -431,10 +431,34 @@ function compareIdsBinary(a: string, b: string): number {
   return compareUtf8Bytes(a, b);
 }
 
+/** Guarded single `wallpaperId` read: a throwing getter, a revoked proxy,
+ *  or a null/primitive entry degrades to `undefined` (no match) instead of
+ *  escaping a publish/merge pass. The value is read ONCE per call, so a
+ *  per-read-varying getter can never pair one read's id with another's. */
+function safeWallpaperId(entry: unknown): unknown {
+  try {
+    if (!entry || typeof entry !== 'object') return undefined;
+    return (entry as { wallpaperId?: unknown }).wallpaperId;
+  } catch { return undefined; }
+}
+
+const wallpaperEntryMatchesId = (entry: unknown, id: unknown): boolean => {
+  try { return safeWallpaperId(entry) === id; } catch { return false; }
+};
+
 /** Backend list order for the library (`ORDER BY title COLLATE NOCASE, wallpaper_id`). */
 export function compareWallpapers(a: WallpaperItem, b: WallpaperItem): number {
-  return compareNoCaseAscii(a.title ?? '', b.title ?? '')
-    || compareIdsBinary(a.wallpaperId ?? '', b.wallpaperId ?? '');
+  // Per-field guarded reads: a hostile entry (throwing `title`/`wallpaperId`
+  // getter, null/primitive) degrades that field to '' instead of throwing
+  // out of a sort/compare inside a publish `set`.
+  const safeField = (entry: unknown, key: 'title' | 'wallpaperId'): string => {
+    try {
+      const value: unknown = (entry as { [k: string]: unknown } | null | undefined)?.[key];
+      return typeof value === 'string' ? value : '';
+    } catch { return ''; }
+  };
+  return compareNoCaseAscii(safeField(a, 'title'), safeField(b, 'title'))
+    || compareIdsBinary(safeField(a, 'wallpaperId'), safeField(b, 'wallpaperId'));
 }
 
 /** Backend list order for playlists (`ORDER BY name COLLATE NOCASE, playlist_id`). */
@@ -748,7 +772,15 @@ function insertSorted<T>(list: T[], item: T, compare: (a: T, b: T) => number): T
 
 /** Drop any item with `item`'s id, then insert it at its sorted position. */
 export function upsertWallpaper(list: WallpaperItem[], item: WallpaperItem): WallpaperItem[] {
-  return insertSorted(list.filter((w) => w.wallpaperId !== item.wallpaperId), item, compareWallpapers);
+  // Guarded per-entry id reads: an existing entry whose `wallpaperId`
+  // getter throws reads as a non-match (kept) instead of aborting the
+  // upsert inside a publish `set`.
+  let itemId: unknown;
+  try { itemId = (item as { wallpaperId?: unknown } | null | undefined)?.wallpaperId; } catch { itemId = undefined; }
+  const kept = (Array.isArray(list) ? list : []).filter((w) => {
+    try { return safeWallpaperId(w) !== itemId; } catch { return true; }
+  });
+  return insertSorted(kept, item, compareWallpapers);
 }
 
 export function upsertPlaylist(list: Playlist[], item: Playlist): Playlist[] {
@@ -818,13 +850,26 @@ export function upsertSavedAlbum(list: SavedAlbum[], item: SavedAlbum): SavedAlb
 
 /** `listed` items that `current` lacks are inserted in sorted order; shown items keep local edits. */
 export function mergeNewWallpapers(current: WallpaperItem[], listed: WallpaperItem[]): WallpaperItem[] {
-  const known = new Set(current.map((w) => w.wallpaperId));
+  // Per-entry guarded id reads: a hostile entry (throwing `wallpaperId`
+  // getter, null/primitive) reads as its captured `undefined` id — kept
+  // once, never aborting the merge that inserts it.
+  const known = new Set<unknown>();
+  try {
+    if (Array.isArray(current)) {
+      for (const w of current) known.add(safeWallpaperId(w));
+    }
+  } catch { /* keep the ids captured so far */ }
   let merged = current;
-  for (const item of listed) {
-    if (known.has(item.wallpaperId)) continue;
-    known.add(item.wallpaperId);
-    merged = insertSorted(merged, item, compareWallpapers);
-  }
+  try {
+    if (Array.isArray(listed)) {
+      for (const item of listed) {
+        const id: unknown = safeWallpaperId(item);
+        if (known.has(id)) continue;
+        known.add(id);
+        merged = insertSorted(merged, item, compareWallpapers);
+      }
+    }
+  } catch { /* hostile iteration: keep the merged prefix */ }
   return merged;
 }
 
@@ -2049,24 +2094,37 @@ export const useAppStore = create<AppState>((set, get) => {
         return wallpaperWrites.scheduledSince(adjustmentWriteKey(wallpaperId), pending.writeScheduleSeqAtCapture);
       } catch { return false; }
     })();
-    const skipFlush = ((): boolean => {
-      try {
-        return get().wallpapers.some((w) => w.wallpaperId === wallpaperId)
-          && (hasPendingWrites(wallpaperId) || writeScheduledSinceCapture);
-      } catch { return false; }
-    })();
+    // Outer-guard snapshot, read ONCE here: the local entry (per-entry
+    // guarded id reads — a throwing getter reads as no-match), its
+    // existence, and the pending-writes verdict. The inner `set` below
+    // reuses THIS snapshot instead of re-reading `wallpapers`/`hasPendingWrites`
+    // (a per-read-varying getter or a write settling between the reads
+    // could pair the outer verdict with a different inner one).
+    let localItemAtGuard: WallpaperItem | undefined;
+    let pendingWritesAtGuard = false;
+    try {
+      const currentWallpapers: unknown = get().wallpapers;
+      if (Array.isArray(currentWallpapers)) {
+        localItemAtGuard = currentWallpapers.find((w) => wallpaperEntryMatchesId(w, wallpaperId));
+      }
+    } catch { localItemAtGuard = undefined; }
+    try { pendingWritesAtGuard = hasPendingWrites(wallpaperId); } catch { pendingWritesAtGuard = false; }
+    const localExistsAtGuard = localItemAtGuard !== undefined;
+    const skipFlush = localExistsAtGuard && (pendingWritesAtGuard || writeScheduledSinceCapture);
     if (skipFlush) return;
     pendingWallpaperChangedReAdds.delete(wallpaperId);
     spendDeletedWallpaperTombstones([wallpaperId]);
     liveWallpapersLandedSeq += 1;
     set((state) => {
-      if (state.wallpapers.some((w) => w.wallpaperId === wallpaperId) && (hasPendingWrites(wallpaperId) || writeScheduledSinceCapture)) {
+      // Reuse the outer-guard snapshot above — never re-read the local
+      // entry or the pending-writes state inside the updater.
+      if (localExistsAtGuard && (pendingWritesAtGuard || writeScheduledSinceCapture)) {
         return state;
       }
       // A favorite that landed/settled during the delete flight (after the
       // deferred payload was captured) is fresher than its stale
       // `isFavorite`: keep the local value over the re-added item's.
-      const localItem = state.wallpapers.find((w) => w.wallpaperId === wallpaperId);
+      const localItem = localItemAtGuard;
       const item = preserveLocalFavoriteIfChangedSince(localItem, pending.item, pending.favoriteEpochAtCapture);
       return { wallpapers: upsertWallpaper(state.wallpapers, item) };
     });
@@ -2129,12 +2187,27 @@ export const useAppStore = create<AppState>((set, get) => {
     current: WallpaperItem[],
     listed: WallpaperItem[],
     pendingAtFetchStart?: PendingWritesSnapshot,
-  ): WallpaperItem[] =>
-    listed.map((fresh) => {
-      const local = current.find((w) => w.wallpaperId === fresh.wallpaperId);
+  ): WallpaperItem[] => {
+    if (!Array.isArray(listed)) return current;
+    return listed.map((fresh) => {
+      // Guarded per-entry id reads, ONCE per entry: the fresh id is
+      // captured here and reused for the local lookup, the pending-write
+      // keys and the snapshot get below (a throwing/per-read-varying
+      // `wallpaperId` getter on either entry degrades to "no merge"
+      // instead of escaping the publish `set` that calls this merge).
+      let freshId: unknown;
+      try { freshId = safeWallpaperId(fresh); } catch { freshId = undefined; }
+      if (typeof freshId !== 'string') return fresh;
+      const local = ((): WallpaperItem | undefined => {
+        try {
+          return Array.isArray(current)
+            ? current.find((w) => wallpaperEntryMatchesId(w, freshId))
+            : undefined;
+        } catch { return undefined; }
+      })();
       if (!local) return fresh;
-      const captured = pendingAtFetchStart?.get(fresh.wallpaperId);
-      const propPrefix = `prop:${fresh.wallpaperId}:`;
+      const captured = pendingAtFetchStart?.get(freshId);
+      const propPrefix = `prop:${freshId}:`;
       // Union of the pending set captured at fetch start and the set pending *now*:
       // a write started during the flight was not in the snapshot's read (the backend
       // had not received it yet), so the snapshot must not win over its optimistic
@@ -2148,21 +2221,40 @@ export const useAppStore = create<AppState>((set, get) => {
         : [];
       const pendingPropKeys = captured ? [...new Set([...captured.propKeys, ...startedPropKeys, ...livePropKeys])] : livePropKeys;
       const adjustmentsPending = (captured?.adjustments ?? false)
-        || wallpaperWrites.hasPending(adjustmentWriteKey(fresh.wallpaperId))
-        || (captured ? wallpaperWrites.scheduledSince(adjustmentWriteKey(fresh.wallpaperId), captured.scheduledSinceSeq) : false);
+        || wallpaperWrites.hasPending(adjustmentWriteKey(freshId))
+        || (captured ? wallpaperWrites.scheduledSince(adjustmentWriteKey(freshId), captured.scheduledSinceSeq) : false);
       if (pendingPropKeys.length === 0 && !adjustmentsPending) return fresh;
-      const merged: WallpaperItem = { ...fresh };
+      let merged: WallpaperItem;
+      try { merged = { ...fresh }; } catch { return fresh; }
       if (pendingPropKeys.length > 0) {
-        const localProps = local.userProperties ?? {};
-        const userProperties = { ...(fresh.userProperties ?? {}) };
+        // Guarded property reads: a throwing `userProperties` getter on
+        // either entry degrades that side to an empty map instead of
+        // aborting the publish `set` mid-merge.
+        let localProps: Record<string, unknown> = {};
+        try {
+          const lp: unknown = local.userProperties;
+          if (lp && typeof lp === 'object') localProps = lp as Record<string, unknown>;
+        } catch { localProps = {}; }
+        let freshProps: Record<string, unknown> = {};
+        try {
+          const fp: unknown = fresh.userProperties;
+          if (fp && typeof fp === 'object') freshProps = fp as Record<string, unknown>;
+        } catch { freshProps = {}; }
+        let userProperties: Record<string, unknown>;
+        try { userProperties = { ...freshProps }; } catch { userProperties = {}; }
         for (const key of pendingPropKeys) {
-          if (Object.hasOwn(localProps, key)) userProperties[key] = localProps[key];
+          try {
+            if (Object.hasOwn(localProps, key)) userProperties[key] = localProps[key];
+          } catch { /* unreadable pending key: keep the fresh value */ }
         }
-        merged.userProperties = userProperties;
+        merged.userProperties = userProperties as WallpaperItem['userProperties'];
       }
-      if (adjustmentsPending) merged.adjustments = local.adjustments;
+      if (adjustmentsPending) {
+        try { merged.adjustments = local.adjustments; } catch { /* keep the fresh adjustments */ }
+      }
       return merged;
     });
+  };
 
   /**
    * Fresh monitors with this window's not-yet-sent state overlaid: a pending
@@ -2232,7 +2324,11 @@ export const useAppStore = create<AppState>((set, get) => {
     wallpaperId: string,
     listed?: WallpaperItem[],
   ): Partial<AppState> => {
-    const wallpapers = listed ?? state.wallpapers.filter((w) => w.wallpaperId !== wallpaperId);
+    // Guarded filter: an entry whose id cannot be read is KEPT by identity
+    // (unprovable ≠ the deleted id) instead of aborting the whole scrub.
+    const wallpapers = listed ?? (Array.isArray(state.wallpapers)
+      ? state.wallpapers.filter((w) => !wallpaperEntryMatchesId(w, wallpaperId))
+      : state.wallpapers);
     // Mirror the backend scrub invariant: a playlist left with no item its mode
     // allows (not just an empty one — e.g. `workshop_only` left with only photo
     // draws) is deleted too, so its displays fall back like the backend's.
@@ -2294,7 +2390,15 @@ export const useAppStore = create<AppState>((set, get) => {
     // mirror that locally instead of leaving orphaned presets behind. Prune to the
     // landed wallpaper set, not just the target: a re-list that also drops other
     // wallpapers (concurrent backend deletes) must not orphan their presets either.
-    const survivingIds = new Set(wallpapers.map((w) => w.wallpaperId));
+    const survivingIds = new Set<string>();
+    try {
+      if (Array.isArray(wallpapers)) {
+        for (const w of wallpapers) {
+          const wid: unknown = safeWallpaperId(w);
+          if (typeof wid === 'string') survivingIds.add(wid);
+        }
+      }
+    } catch { /* keep the ids captured so far */ }
     const presetsByWallpaper = Object.fromEntries(
       Object.entries(state.presetsByWallpaper ?? {}).filter(([id]) => survivingIds.has(id)),
     );
@@ -2307,7 +2411,7 @@ export const useAppStore = create<AppState>((set, get) => {
       presetsByWallpaper,
       diagnosticsByWallpaper,
       wallpapers,
-      selectedWallpaperId: wallpapers.some((w) => w.wallpaperId === state.selectedWallpaperId)
+      selectedWallpaperId: Array.isArray(wallpapers) && wallpapers.some((w) => wallpaperEntryMatchesId(w, state.selectedWallpaperId))
         ? state.selectedWallpaperId
         : null,
       playlists,
@@ -3123,6 +3227,18 @@ export const useAppStore = create<AppState>((set, get) => {
           // not a never-landed signal (the seq only moves on an actual landing).
           const keepLiveMonitors = monitorsStale || !monitorsValid;
           const effectiveWallpapers = wallpapersStale || !wallpapersValid ? state.wallpapers : mergeListedWallpapers(state.wallpapers, wallpapersForMerge, pendingWrites);
+          // Effective id set with per-entry guarded reads: a hostile entry
+          // in the kept-live list (throwing `wallpaperId` getter) degrades
+          // to "no id" instead of aborting this publish `set`.
+          const effectiveWallpaperIdSet = new Set<string>();
+          try {
+            if (Array.isArray(effectiveWallpapers)) {
+              for (const w of effectiveWallpapers) {
+                const wid: unknown = safeWallpaperId(w);
+                if (typeof wid === 'string') effectiveWallpaperIdSet.add(wid);
+              }
+            }
+          } catch { /* keep the ids captured so far */ }
           return {
             loaded: true,
             photoStatus: photoStale && state.photoStatus ? state.photoStatus : (photoStatusValid ? photoStatus : state.photoStatus),
@@ -3136,7 +3252,7 @@ export const useAppStore = create<AppState>((set, get) => {
             // when its wallpaper is absent from the landed list.
             diagnosticsByWallpaper: Object.fromEntries(
               Object.entries(state.diagnosticsByWallpaper ?? {})
-                .filter(([id]) => effectiveWallpapers.some((w) => w.wallpaperId === id)
+                .filter(([id]) => effectiveWallpaperIdSet.has(id)
                   || (diagnosticsArrivalSeqById.get(id) ?? 0) > startDiagnosticsSeq
                   || !diagnosticsAtLoadStart.has(id)),
             ),
@@ -3313,7 +3429,18 @@ export const useAppStore = create<AppState>((set, get) => {
         // captured before this `set` — no `Object.entries` re-read of the
         // raw grouped map here (the stale/invalid branch alone reads the
         // live state map it prunes).
-        const effectiveWallpaperIds = new Set(effectiveWallpapers.map((w) => w.wallpaperId));
+        // Per-entry guarded id reads (same rule as the light path): a
+        // hostile entry in the kept-live list degrades to "no id" instead
+        // of aborting this publish `set`.
+        const effectiveWallpaperIds = new Set<string>();
+        try {
+          if (Array.isArray(effectiveWallpapers)) {
+            for (const w of effectiveWallpapers) {
+              const wid: unknown = safeWallpaperId(w);
+              if (typeof wid === 'string') effectiveWallpaperIds.add(wid);
+            }
+          }
+        } catch { /* keep the ids captured so far */ }
         const effectivePresets = (presetsStale || !presetsValid)
           ? Object.fromEntries(
             Object.entries(state.presetsByWallpaper ?? {}).filter(([id]) => effectiveWallpaperIds.has(id)),
@@ -3358,11 +3485,11 @@ export const useAppStore = create<AppState>((set, get) => {
           // with the same during-flight arrival guard as the light path.
           diagnosticsByWallpaper: Object.fromEntries(
             Object.entries(state.diagnosticsByWallpaper ?? {})
-              .filter(([id]) => effectiveWallpapers.some((w) => w.wallpaperId === id)
+              .filter(([id]) => effectiveWallpaperIds.has(id)
                 || (diagnosticsArrivalSeqById.get(id) ?? 0) > startDiagnosticsSeq
                 || !diagnosticsAtLoadStart.has(id)),
           ),
-          selectedWallpaperId: effectiveWallpapers.some((w) => w.wallpaperId === state.selectedWallpaperId) ? state.selectedWallpaperId : null,
+          selectedWallpaperId: state.selectedWallpaperId !== null && effectiveWallpaperIds.has(state.selectedWallpaperId) ? state.selectedWallpaperId : null,
           settings: settingsStale || !settingsValid ? state.settings : settingsSnapshot,
           playlists: effectivePlaylists,
           // Exact gate for views normalizing a stored playlist filter: true only
@@ -3495,7 +3622,18 @@ export const useAppStore = create<AppState>((set, get) => {
       set({ writeError: `Could not save the change: ${errorMessage(error)}` });
       const pendingWrites = capturePendingWrites(get().wallpapers);
       const startWallpapersLandedSeq = liveWallpapersLandedSeq;
-      const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
+      // Guarded capture (same rule as the delete recovery): hostile current
+      // entries are skipped instead of aborting the recovery re-list.
+      const presentAtStart = new Set<string>();
+      try {
+        const atStart: unknown = get().wallpapers;
+        if (Array.isArray(atStart)) {
+          for (const w of atStart) {
+            const wid: unknown = safeWallpaperId(w);
+            if (typeof wid === 'string') presentAtStart.add(wid);
+          }
+        }
+      } catch { /* keep the ids captured so far */ }
       const deleteGenerationsAtCapture = deleteGenerationsAtStart();
       const deleteInFlightAtStart = deleteInFlightIdsAtStart();
       // Diagnostics during-flight arrival guard, same logic as loadAll: arrivals
@@ -4107,12 +4245,6 @@ export const useAppStore = create<AppState>((set, get) => {
             // successors and claim a photo landing that never happened.
             // The monitor/wallpaper halves still land below.
             const photoLandedSinceArrival = livePhotoLandedSeq !== photoLandedSeqAtArrival;
-            // Fresher than any live fetch still in flight: stale responses must not land.
-            if (!photoLandedSinceArrival) photoStatusSeq += 1;
-            refreshLiveSeq += 1;
-            liveMonitorsLandedSeq += 1;
-            bumpMonitorsLanded([monitorId]);
-            if (!photoLandedSinceArrival) livePhotoLandedSeq += 1;
             // Write-schedule state at ARRIVAL consult (mirroring the deferred
             // re-add flush): a property/adjustment write pending at arrival
             // (captured above) or scheduled after arrival — even if it has
@@ -4139,6 +4271,21 @@ export const useAppStore = create<AppState>((set, get) => {
               ? (wallpaperDeleteInvokeInFlight.get(eventWallpaperId) ?? 0) > 0 : false;
             const wallpaperBlocked = wallpaperTombstoned && !wallpaperDeleteInFlight;
             const wallpaperDeferred = wallpaperTombstoned && wallpaperDeleteInFlight;
+            // Seq bumps AFTER the tombstone-blocked verdict (evaluated
+            // above, before any bump): a blocked stale event lands no
+            // monitor/wallpaper/photo slice below, so it must bump no
+            // landed/start seq either — bumping would invalidate fresher
+            // in-flight fetches and claim landings that never happened.
+            // A deferred event (delete still in flight) still lands its
+            // monitor/photo halves below and bumps exactly as before.
+            if (!wallpaperBlocked) {
+              // Fresher than any live fetch still in flight: stale responses must not land.
+              if (!photoLandedSinceArrival) photoStatusSeq += 1;
+              refreshLiveSeq += 1;
+              liveMonitorsLandedSeq += 1;
+              bumpMonitorsLanded([monitorId]);
+              if (!photoLandedSinceArrival) livePhotoLandedSeq += 1;
+            }
             if (wallpaper && wallpaperDeferred && eventWallpaperId) {
               pendingWallpaperChangedReAdds.set(eventWallpaperId, {
                 item: wallpaper,
@@ -4154,7 +4301,22 @@ export const useAppStore = create<AppState>((set, get) => {
                 adjustmentsPendingAtCapture: adjustmentsPendingAtArrival,
               });
             }
-            if (wallpaper && eventWallpaperId && !wallpaperBlocked && !wallpaperDeferred && !(get().wallpapers.some((w) => w.wallpaperId === eventWallpaperId) && (hasPendingWrites(eventWallpaperId) || writeScheduledSinceArrival))) {
+            // Local-item reads guarded + captured ONCE (per-entry guarded
+            // id reads): a hostile entry in the live list (throwing
+            // `wallpaperId` getter) reads as no-match instead of escaping
+            // the landed-seq check or the publish `set` below, and both
+            // sites decide by this single captured entry.
+            const localWallpaperAtLanding = ((): WallpaperItem | undefined => {
+              try {
+                if (!eventWallpaperId) return undefined;
+                const list: unknown = get().wallpapers;
+                return Array.isArray(list)
+                  ? list.find((w) => wallpaperEntryMatchesId(w, eventWallpaperId))
+                  : undefined;
+              } catch { return undefined; }
+            })();
+            const localWallpaperPresentAtLanding = localWallpaperAtLanding !== undefined;
+            if (wallpaper && eventWallpaperId && !wallpaperBlocked && !wallpaperDeferred && !(localWallpaperPresentAtLanding && (hasPendingWrites(eventWallpaperId) || writeScheduledSinceArrival))) {
               liveWallpapersLandedSeq += 1;
               // A `wallpaper://changed` event naming this wallpaper is an
               // authoritative re-add (the backend is showing it): spend its
@@ -4184,10 +4346,10 @@ export const useAppStore = create<AppState>((set, get) => {
               // before a deferred flush landed it) keeps its local value over
               // the payload's stale `isFavorite`.
               wallpapers: wallpaper && eventWallpaperId && !wallpaperBlocked && !wallpaperDeferred
-                ? (state.wallpapers.some((w) => w.wallpaperId === eventWallpaperId) && (hasPendingWrites(eventWallpaperId) || writeScheduledSinceArrival)
+                ? (localWallpaperPresentAtLanding && (hasPendingWrites(eventWallpaperId) || writeScheduledSinceArrival)
                     ? state.wallpapers
                     : upsertWallpaper(state.wallpapers, preserveLocalFavoriteIfChangedSince(
-                        state.wallpapers.find((w) => w.wallpaperId === eventWallpaperId),
+                        localWallpaperAtLanding,
                         wallpaper,
                         favoriteEpochAtArrival,
                       )))
@@ -4472,7 +4634,18 @@ export const useAppStore = create<AppState>((set, get) => {
             const landDownloaded = async (): Promise<void> => {
               const pendingWrites = capturePendingWrites(get().wallpapers);
               const startWallpapersLandedSeq = liveWallpapersLandedSeq;
-              const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
+              // Guarded capture: hostile current entries are skipped instead
+              // of aborting the download-completion landing.
+              const presentAtStart = new Set<string>();
+              try {
+                const atStart: unknown = get().wallpapers;
+                if (Array.isArray(atStart)) {
+                  for (const w of atStart) {
+                    const wid: unknown = safeWallpaperId(w);
+                    if (typeof wid === 'string') presentAtStart.add(wid);
+                  }
+                }
+              } catch { /* keep the ids captured so far */ }
               const deleteGenerationsAtCapture = deleteGenerationsAtStart();
               const deleteInFlightAtStart = deleteInFlightIdsAtStart();
               const listed = await invoke<WallpaperItem[]>('library_list_wallpapers');
@@ -5026,7 +5199,19 @@ export const useAppStore = create<AppState>((set, get) => {
 
     syncLocalSteamFolders: async () => {
       const startWallpapersLandedSeq = liveWallpapersLandedSeq;
-      const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
+      // Guarded capture: hostile current entries (throwing `wallpaperId`
+      // getter, null/primitive, non-string id) are SKIPPED instead of
+      // aborting the scan before its invoke ever runs.
+      const presentAtStart = new Set<string>();
+      try {
+        const currentWallpapers: unknown = get().wallpapers;
+        if (Array.isArray(currentWallpapers)) {
+          for (const w of currentWallpapers) {
+            const wid: unknown = safeWallpaperId(w);
+            if (typeof wid === 'string') presentAtStart.add(wid);
+          }
+        }
+      } catch { /* keep the ids captured so far */ }
       const deleteGenerationsAtCapture = deleteGenerationsAtStart();
       const deleteInFlightAtStart = deleteInFlightIdsAtStart();
       // Pending-write snapshot at scan start: the authoritative merge below
@@ -5048,18 +5233,27 @@ export const useAppStore = create<AppState>((set, get) => {
       const stale = liveWallpapersLandedSeq !== startWallpapersLandedSeq;
       liveWallpapersLandedSeq += 1;
       if (!stale) {
-        spendDeletedWallpaperTombstones(listed.map((item) => item.wallpaperId), deleteInFlightAtStart);
+        spendDeletedWallpaperTombstones(
+          listed.map((item) => safeWallpaperId(item)).filter((id): id is string => typeof id === 'string'),
+          deleteInFlightAtStart,
+        );
       }
       set((state) => {
         const candidates = stale
-          ? listed.filter((item) =>
-              !(wasDeletedDuringFlight(item.wallpaperId, deleteGenerationsAtCapture, deleteInFlightAtStart)
-                || (presentAtStart.has(item.wallpaperId)
-                  && !state.wallpapers.some((w) => w.wallpaperId === item.wallpaperId))))
+          ? listed.filter((item) => {
+              const itemId: unknown = safeWallpaperId(item);
+              if (typeof itemId !== 'string') return false;
+              return !(wasDeletedDuringFlight(itemId, deleteGenerationsAtCapture, deleteInFlightAtStart)
+                || (presentAtStart.has(itemId)
+                  && !(Array.isArray(state.wallpapers) && state.wallpapers.some((w) => wallpaperEntryMatchesId(w, itemId)))));
+            })
           : listed;
         // Candidates this landing actually merges spend their tombstones (stale
         // candidates passed the during-flight delete guard above).
-        spendDeletedWallpaperTombstones(candidates.map((item) => item.wallpaperId), deleteInFlightAtStart);
+        spendDeletedWallpaperTombstones(
+          candidates.map((item) => safeWallpaperId(item)).filter((id): id is string => typeof id === 'string'),
+          deleteInFlightAtStart,
+        );
         if (stale) {
           // A fresher landing during the scan owns the existing items: only
           // genuinely new candidates are added (never resurrect/revert).
@@ -5073,8 +5267,13 @@ export const useAppStore = create<AppState>((set, get) => {
         // (`mergeListedWallpapers`); local-only items the scan does not list
         // are preserved, like the download-completion landing.
         const mergedListed = mergeListedWallpapers(state.wallpapers, candidates, pendingWrites);
-        const candidateIds = new Set(candidates.map((item) => item.wallpaperId));
-        const localOnly = state.wallpapers.filter((w) => !candidateIds.has(w.wallpaperId));
+        const candidateIds = new Set<string>();
+        for (const item of candidates) {
+          const cid: unknown = safeWallpaperId(item);
+          if (typeof cid === 'string') candidateIds.add(cid);
+        }
+        const localOnly = (Array.isArray(state.wallpapers) ? state.wallpapers : [])
+          .filter((w) => !candidateIds.has(safeWallpaperId(w) as string));
         return { wallpapers: mergeNewWallpapers(mergedListed, localOnly) };
       });
     },
@@ -5629,6 +5828,16 @@ export const useAppStore = create<AppState>((set, get) => {
 
     importBackup: async (path) => {
       const summary = await invoke<BackupImportSummary>('backup_import', { path });
+      // The restore committed backend-side: bump the settings landed epoch
+      // AT COMMIT (before the refresh loop below captures its own start
+      // epoch), so every in-flight settings mirror/consumption/re-read
+      // that started before the restore stale-checks against the pre-restore
+      // epoch and keeps the restored values instead of landing its stale
+      // pre-restore snapshot over them. Only `settingsLandedSeq` bumps:
+      // the consumption guard compares `settingsLandedSeq -
+      // settingsCacheLandedSeq`, so this advances it exactly like any
+      // non-cache landing, while a cache-mirror bump would not.
+      settingsLandedSeq += 1;
       // The restore itself succeeded; a failed refresh must not reject as a failed
       // restore and discard the summary (refreshAll already flags loadFailed).
       // Superseded-flight guard: `loadAll` drops a snapshot whose flight was
@@ -5643,14 +5852,23 @@ export const useAppStore = create<AppState>((set, get) => {
       for (let attempt = 0; attempt < 3; attempt += 1) {
         let refreshPromise: Promise<unknown>;
         let flightSeq: number;
+        let refreshThrewSync = false;
         try {
           refreshPromise = Promise.resolve(get().refreshAll());
           flightSeq = loadAllSeq;
         } catch (error) {
+          // A sync-throwing `refreshAll` never started a flight: the
+          // unchanged `loadAllSeq` must NOT be faked into a landed flight
+          // below. Mark the load failed (the refresh's own failure path
+          // never ran) and retry within the bound instead of breaking as
+          // if this import's refresh had landed.
+          refreshThrewSync = true;
           flightSeq = loadAllSeq;
           refreshPromise = Promise.reject(error);
+          try { set({ loadFailed: true }); } catch { /* state applied before notification */ }
         }
         await refreshPromise.catch(() => {});
+        if (refreshThrewSync) continue;
         if (flightSeq === loadAllSeq) break;
       }
       return summary;
@@ -6247,7 +6465,18 @@ export const useAppStore = create<AppState>((set, get) => {
         // pending-aware against the after-drain capture so fields written since the
         // drain keep their local values over the listed snapshot.
         const startWallpapersLandedSeq = liveWallpapersLandedSeq;
-        const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
+        // Guarded capture: hostile current entries are skipped instead of
+        // aborting the preset-apply re-list.
+        const presentAtStart = new Set<string>();
+        try {
+          const atStart: unknown = get().wallpapers;
+          if (Array.isArray(atStart)) {
+            for (const w of atStart) {
+              const wid: unknown = safeWallpaperId(w);
+              if (typeof wid === 'string') presentAtStart.add(wid);
+            }
+          }
+        } catch { /* keep the ids captured so far */ }
         const deleteGenerationsAtCapture = deleteGenerationsAtStart();
         const deleteInFlightAtStart = deleteInFlightIdsAtStart();
         // Favorite epochs at re-list start (like `recoverFromWriteError`):

@@ -917,17 +917,24 @@ const MAX_JPEG_HEADER_SEGMENTS: usize = 8192;
 /// markers (TEM/RSTn/SOI) carry no length, SOS/EOI end the search, an
 /// APP1 body not starting `Exif\0\0` (e.g. XMP) is skipped like any other.
 fn exif_settings_from_jpeg<R: Read + Seek>(reader: &mut R) -> Option<CameraSettings> {
+    // Accumulator lives before the SOI read so every EOF/error exit
+    // below returns whatever earlier APP1s found (partial first
+    // APP1 fields survive a truncated later segment) instead of
+    // discarding them with `None`.
+    let mut acc = CameraSettings::default();
     let mut soi = [0u8; 2];
-    reader.read_exact(&mut soi).ok()?;
+    match reader.read_exact(&mut soi) {
+        Ok(()) => {}
+        Err(_) => return acc.take_if_usable(),
+    }
     if soi != [0xFF, 0xD8] {
-        return None;
+        return acc.take_if_usable();
     }
     let mut scanned: u64 = 2;
     // Accumulates fields across APP1 segments: the walk continues
     // until every field is found (or SOS/EOF), merging each APP1's
     // missing fields into `acc` — a partial first APP1 must not
     // shadow fields only a later APP1 carries.
-    let mut acc = CameraSettings::default();
     for _ in 0..MAX_JPEG_HEADER_SEGMENTS {
         // Segment prefix: 0xFF, then any run of 0xFF fill bytes, then the
         // marker code. The fill run must be skipped as bytes (the first
@@ -937,13 +944,16 @@ fn exif_settings_from_jpeg<R: Read + Seek>(reader: &mut R) -> Option<CameraSetti
         // in `parse_jpeg_exif`).
         let marker = {
             let mut byte = [0u8; 1];
-            reader.read_exact(&mut byte).ok()?;
+            match reader.read_exact(&mut byte) {
+                Ok(()) => {}
+                Err(_) => return acc.take_if_usable(),
+            }
             scanned += 1;
             if scanned > MAX_EXIF_HEADER_SCAN {
-                return None;
+                return acc.take_if_usable();
             }
             if byte[0] != 0xFF {
-                return None;
+                return acc.take_if_usable();
             }
             loop {
                 // Chunked fill scan: a long run of 0xFF padding read one
@@ -957,32 +967,35 @@ fn exif_settings_from_jpeg<R: Read + Seek>(reader: &mut R) -> Option<CameraSetti
                 // counted whole against the same 16 MiB budget.
                 let remaining = MAX_EXIF_HEADER_SCAN.saturating_sub(scanned);
                 if remaining == 0 {
-                    return None;
+                    return acc.take_if_usable();
                 }
                 let mut chunk = [0u8; 8192];
                 let want = (remaining as usize).min(chunk.len());
                 let read = match reader.read(&mut chunk[..want]) {
                     Ok(read) => read,
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => return None,
+                    Err(_) => return acc.take_if_usable(),
                 };
                 if read == 0 {
-                    return None;
+                    return acc.take_if_usable();
                 }
                 let Some(offset) = chunk[..read].iter().position(|&b| b != 0xFF) else {
                     scanned += read as u64;
                     if scanned > MAX_EXIF_HEADER_SCAN {
-                        return None;
+                        return acc.take_if_usable();
                     }
                     continue;
                 };
                 scanned += (offset + 1) as u64;
                 if scanned > MAX_EXIF_HEADER_SCAN {
-                    return None;
+                    return acc.take_if_usable();
                 }
                 let leftover = read - (offset + 1);
                 if leftover > 0 {
-                    reader.seek(SeekFrom::Current(-(leftover as i64))).ok()?;
+                    match reader.seek(SeekFrom::Current(-(leftover as i64))) {
+                        Ok(_) => {}
+                        Err(_) => return acc.take_if_usable(),
+                    }
                 }
                 break chunk[offset];
             }
@@ -996,22 +1009,30 @@ fn exif_settings_from_jpeg<R: Read + Seek>(reader: &mut R) -> Option<CameraSetti
             return acc.take_if_usable();
         }
         let mut len_bytes = [0u8; 2];
-        reader.read_exact(&mut len_bytes).ok()?;
+        match reader.read_exact(&mut len_bytes) {
+            Ok(()) => {}
+            Err(_) => return acc.take_if_usable(),
+        }
         scanned += 2;
         let len = u64::from(u16::from_be_bytes(len_bytes));
         // The length includes its own 2 bytes; below that the segment is
         // malformed (the slice walk's range check rejects it too).
-        let body_len = len.checked_sub(2)?;
+        let Some(body_len) = len.checked_sub(2) else {
+            return acc.take_if_usable();
+        };
         scanned += body_len;
         if scanned > MAX_EXIF_HEADER_SCAN {
-            return None;
+            return acc.take_if_usable();
         }
         if marker == 0xE1 {
             // APP1 bodies are at most 65533 bytes: buffer this one whole
             // (the previous head-read did the same) and hand its EXIF
             // payload to the TIFF parser, skipping non-EXIF APP1s (XMP).
             let mut body = vec![0u8; body_len as usize];
-            reader.read_exact(&mut body).ok()?;
+            match reader.read_exact(&mut body) {
+                Ok(()) => {}
+                Err(_) => return acc.take_if_usable(),
+            }
             if body.starts_with(b"Exif\0\0") {
                 // Merge this APP1's missing fields and keep walking
                 // until every field is found: an APP1 whose TIFF does
@@ -1026,7 +1047,10 @@ fn exif_settings_from_jpeg<R: Read + Seek>(reader: &mut R) -> Option<CameraSetti
                 }
             }
         } else {
-            reader.seek(SeekFrom::Current(body_len as i64)).ok()?;
+            match reader.seek(SeekFrom::Current(body_len as i64)) {
+                Ok(_) => {}
+                Err(_) => return acc.take_if_usable(),
+            }
         }
     }
     acc.take_if_usable()
@@ -1043,7 +1067,7 @@ pub fn parse_jpeg_exif(jpeg: &[u8]) -> Option<CameraSettings> {
     let mut acc = CameraSettings::default();
     while pos + 1 < jpeg.len() {
         if jpeg[pos] != 0xFF {
-            return None;
+            return acc.take_if_usable();
         }
         // Skip any 0xFF fill bytes: padding FFs before the real marker code
         // are spec-legal, and treating the byte after the first FF as the
@@ -1053,7 +1077,7 @@ pub fn parse_jpeg_exif(jpeg: &[u8]) -> Option<CameraSettings> {
             marker_at += 1;
         }
         let Some(&marker) = jpeg.get(marker_at) else {
-            return None;
+            return acc.take_if_usable();
         };
         if marker == 0xD8 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
             pos = marker_at + 1;
@@ -1065,7 +1089,7 @@ pub fn parse_jpeg_exif(jpeg: &[u8]) -> Option<CameraSettings> {
             return acc.take_if_usable();
         }
         let (Some(&lo), Some(&hi)) = (jpeg.get(marker_at + 1), jpeg.get(marker_at + 2)) else {
-            return None;
+            return acc.take_if_usable();
         };
         let len = u16::from_be_bytes([lo, hi]) as usize;
         // Segment layout from the FF prefix at `marker_at - 1`: marker byte,
@@ -1073,11 +1097,17 @@ pub fn parse_jpeg_exif(jpeg: &[u8]) -> Option<CameraSettings> {
         // two length bytes themselves is malformed: checked ranges
         // (no wrapping/panicking slice arithmetic) reject the walk.
         if len < 2 {
-            return None;
+            return acc.take_if_usable();
         }
-        let body_start = marker_at.checked_add(3)?;
-        let body_end = marker_at.checked_add(1)?.checked_add(len)?;
-        let body = jpeg.get(body_start..body_end)?;
+        let Some(body_start) = marker_at.checked_add(3) else {
+            return acc.take_if_usable();
+        };
+        let Some(body_end) = marker_at.checked_add(1).and_then(|at| at.checked_add(len)) else {
+            return acc.take_if_usable();
+        };
+        let Some(body) = jpeg.get(body_start..body_end) else {
+            return acc.take_if_usable();
+        };
         if marker == 0xE1 && body.starts_with(b"Exif\0\0") {
             // Merge this APP1's missing fields and keep walking until
             // every field is found: an APP1 that does not parse, is
@@ -1137,7 +1167,13 @@ impl Tiff<'_> {
         let Some(n) = self.u16(ifd) else {
             return Vec::new();
         };
-        (0..n as usize)
+        // Cap the iteration by the bytes actually remaining: a
+        // crafted count of 0xFFFF against a short buffer must not
+        // spin 65k doomed reads (each entry needs 12 bytes after
+        // the count). Entries past the buffer simply do not exist.
+        let remaining = self.data.len().saturating_sub(ifd + 2);
+        let capped = (n as usize).min(remaining / 12);
+        (0..capped)
             .filter_map(|i| {
                 let e = ifd + 2 + i * 12;
                 Some((self.u16(e)?, self.u16(e + 2)?, self.u32(e + 4)?, e))
@@ -1984,6 +2020,59 @@ pub(crate) mod tests {
         let streamed =
             exif_settings_from_jpeg(&mut cursor).expect("second APP1 parses (stream walk)");
         assert_eq!(streamed.make.as_deref(), Some("Canon"));
+    }
+
+    #[test]
+    fn partial_first_app1_merges_with_later_app1_and_survives_truncation() {
+        // Slice-97 legs: a first APP1 carrying only Make must not
+        // shadow the rest a later APP1 carries, and a truncated
+        // later segment must return the partial accumulation rather
+        // than discarding it — in BOTH walks.
+        // Partial TIFF: IFD0 with only Make="Canon".
+        let make = b"Canon\0";
+        let strings_at = 8 + 2 + 12 + 4;
+        let mut tiff: Vec<u8> = b"II*\0".to_vec();
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x010Fu16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&(make.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&(strings_at as u32).to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(make);
+        let app1 = |body_tiff: &[u8]| -> Vec<u8> {
+            let mut body = b"Exif\0\0".to_vec();
+            body.extend_from_slice(body_tiff);
+            let mut seg = vec![0xFF, 0xE1];
+            seg.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+            seg.extend_from_slice(&body);
+            seg
+        };
+        // Partial first + full second APP1: merged complete.
+        let sample = sample_exif();
+        let mut merged = vec![0xFF, 0xD8];
+        merged.extend_from_slice(&app1(&tiff));
+        merged.extend_from_slice(&sample[2..]);
+        let via_slice = parse_jpeg_exif(&merged).expect("merged settings (slice)");
+        assert_eq!(
+            via_slice.line().as_deref(),
+            Some("Canon EOS R7 · 12mm · f/6.3 · 1/125s · ISO 100")
+        );
+        let mut cursor = std::io::Cursor::new(merged);
+        let via_stream = exif_settings_from_jpeg(&mut cursor).expect("merged settings (stream)");
+        assert_eq!(via_stream, via_slice);
+        // Partial first + truncated second segment: partial survives.
+        let mut truncated = vec![0xFF, 0xD8];
+        truncated.extend_from_slice(&app1(&tiff));
+        truncated.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x20]);
+        truncated.extend_from_slice(b"Exif\0\0II");
+        let via_slice = parse_jpeg_exif(&truncated).expect("partial survives truncation (slice)");
+        assert_eq!(via_slice.make.as_deref(), Some("Canon"));
+        assert_eq!(via_slice.line().as_deref(), Some("Canon"));
+        let mut cursor = std::io::Cursor::new(truncated);
+        let via_stream =
+            exif_settings_from_jpeg(&mut cursor).expect("partial survives truncation (stream)");
+        assert_eq!(via_stream, via_slice);
     }
 
     #[test]

@@ -6333,6 +6333,28 @@ describe('round-52 #91 mockTauri legs', () => {
     }
   });
 
+  it('round-54 #91 mock media EXT FULL ENUMERATION: every listed video ext in lower/UPPER/Capitalized casing imports as video (12 cases), and EVERY known non-listed media ext in lower AND upper casing rejects with the exact message and adds no row (full 17-ext outside list)', () => {
+    const h = makeBackend();
+    const importLocal = (path: string) => h.backend.handle('library_import_local', { path }) as Record<string, unknown>;
+    const fileOf = (row: Record<string, unknown>) => (row.projectJson as { file: string }).file;
+    for (const ext of ['mp4', 'webm', 'mov', 'mkv']) {
+      for (const cased of [ext, ext.toUpperCase(), ext[0]!.toUpperCase() + ext.slice(1)]) {
+        const row = importLocal(`/v/full-enum-${ext}-${cased}.${cased}`);
+        expect(row.type, cased).toBe('video');
+        expect(fileOf(row), cased).toBe(`full-enum-${ext}-${cased.toLowerCase()}.${ext}`);
+      }
+    }
+    const outside = ['avi', 'm4v', 'wmv', 'flv', 'mpg', 'mpeg', '3gp', '3gpp', 'ogv', 'ts', 'm2ts', 'rm', 'rmvb', 'asf', 'divx', 'f4v', 'vob'];
+    for (const ext of outside) {
+      for (const cased of [ext, ext.toUpperCase()]) {
+        const rowsBefore = (h.backend.handle('library_list_wallpapers') as unknown[]).length;
+        expect(() => importLocal(`/v/reject-enum.${cased}`), cased)
+          .toThrow('Choose a folder with project.json or a .mp4, .webm, .mov or .mkv video.');
+        expect((h.backend.handle('library_list_wallpapers') as unknown[]).length, cased).toBe(rowsBefore);
+      }
+    }
+  });
+
   it('round-53 #91 invalid-credentials attempt leaves the pending login STILL FINISHABLE: after empty-password and bad-username throws, the ORIGINAL credentials attempt completes via 2FA and lands its account', async () => {
     const h = makeBackend();
     const first = track(h.backend.handle('steam_login_credentials', { username: 'first53', password: 'pw' }));

@@ -312,7 +312,7 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
     }
     let client = match reqwest::Client::builder()
         .user_agent("tauri-updater")
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(20))
         .build()
     {
         Ok(c) => c,
@@ -344,7 +344,13 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
                 // body (bounded) and require it to parse as JSON before
                 // reporting `ok`; a parse failure is a diagnostic, and the
                 // next endpoint still gets its turn.
-                const MAX_FEED_BODY_BYTES: usize = 1024 * 1024;
+                // Raised from 1 MiB: a real multi-platform feed
+                // (per-platform URLs/signatures for every target)
+                // can exceed 1 MiB, and rejecting it as oversized
+                // misreported a healthy feed as broken. The body
+                // still arrives streamed (`res.chunk()` below) and
+                // the accumulation stops at this cap.
+                const MAX_FEED_BODY_BYTES: usize = 16 * 1024 * 1024;
                 let mut body: Vec<u8> = Vec::new();
                 let mut body_ok = true;
                 let mut chunk_failure: Option<String> = None;
@@ -363,7 +369,7 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
                             // Classify a body-read timeout as a timeout
                             // (not a generic unparseable manifest).
                             chunk_failure = Some(if err.is_timeout() {
-                                "update feed endpoint didn’t answer within 15 seconds".into()
+                                "update feed endpoint didn’t answer within 20 seconds".into()
                             } else {
                                 "update feed endpoint answered 200 with an unparseable manifest"
                                     .into()
@@ -442,7 +448,7 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
             Err(e) if e.is_timeout() => {
                 if first_failure.is_none() {
                     first_failure =
-                        Some("update feed endpoint didn’t answer within 15 seconds".into());
+                        Some("update feed endpoint didn’t answer within 20 seconds".into());
                 }
             }
             Err(e) if e.is_connect() => {
@@ -528,11 +534,27 @@ pub async fn restart_app_after_update(app: tauri::AppHandle) {
     relaunch_after_update(&app);
 }
 
+/// The running binary's path, resolved for relaunch purposes:
+/// Tauri's `current_binary` first, falling back to
+/// `std::env::current_exe()` when it errors — which it does when
+/// an ancestor of the executable path is a symlink (the canonical
+/// bundle/exe resolution refuses the symlinked spelling). Without
+/// the fallback the macOS relaunch gate skipped its bundle path
+/// entirely and `app.restart()` (which resolves through the same
+/// `current_binary`) failed the same way, stranding the user with
+/// hosts torn down and nothing relaunched.
+fn current_binary_with_fallback(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    use tauri::Manager as _;
+    tauri::process::current_binary(&app.env())
+        .ok()
+        .or_else(|| std::env::current_exe().ok())
+}
+
 fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
     #[cfg(target_os = "macos")]
     {
         use tauri::Manager;
-        if let Ok(exe) = tauri::process::current_binary(&app.env()) {
+        if let Some(exe) = current_binary_with_fallback(app) {
             if let Some(bundle_root) = macos_app_bundle_root(&exe) {
                 if !bundle_root.exists() {
                     // The bundle is gone from its original location (the
@@ -600,7 +622,9 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                 // parent outlives the wait, so a vanished relaunch leaves a
                 // record instead of nothing (the parent cannot log helper
                 // outcomes after it exits). Empty when no app-data dir is
-                // available — the script then logs beside the status file.
+                // available — the script then logs beside the status file
+                // (that same-path default log, and only that one, is
+                // removed by the helper at exit; a real log is kept).
                 let relaunch_log = app
                     .path()
                     .app_data_dir()
@@ -651,7 +675,7 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                     // parent (checked again after a short grace following
                     // the `open`) also takes the fallback.
                     let script = "pid=\"$1\"; app=\"$2\"; status=\"$3\"; exe=\"$4\"; log=\"$5\"; shift 5; \
-                                  if [ -z \"$log\" ]; then log=\"${status}.log\"; fi; \
+                                  default_log=0; if [ -z \"$log\" ]; then log=\"${status}.log\"; default_log=1; fi; \
                                   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$app\" >/dev/null 2>&1 || true; \
                                   printf 'ready\\n' > \"$status\" || exit 1; \
                                   i=0; \
@@ -711,7 +735,7 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                                       fi; \
                                     done; \
                                   fi; \
-                                  rm -f \"$status\"; exit \"$rc\"";
+                                  rm -f \"$status\"; if [ \"$default_log\" = 1 ]; then rm -f \"$log\"; fi; exit \"$rc\"";
                     match Command::new("/bin/sh")
                         .arg("-c")
                         .arg(script)
@@ -842,6 +866,34 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
         }
     }
 
+    // Last resort before `app.restart()`: spawn the binary directly
+    // through the same fallback resolution (see
+    // `current_binary_with_fallback`). `app.restart()` resolves via
+    // `current_binary` internally, so when that resolution is what
+    // failed (symlink ancestor) it cannot relaunch either — the
+    // direct spawn of the fallback-resolved exe can. Mirrors the
+    // macOS direct-spawn fallback above (cleanup/lock release
+    // BEFORE spawning, so the child does not connect to this still-
+    // live parent's singleton socket and exit).
+    if let Some(exe) = current_binary_with_fallback(app) {
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        app.cleanup_before_exit();
+        let spawned = std::process::Command::new(&exe)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        if spawned.is_ok() {
+            std::process::exit(0);
+        }
+        tracing::warn!(
+            "direct relaunch spawn of {:?} failed: {:?}; using app.restart()",
+            exe,
+            spawned.err()
+        );
+    }
+
     app.restart();
 }
 
@@ -969,20 +1021,114 @@ fn macos_bundle_executable_in(
 }
 
 /// Extracts the `CFBundleExecutable` string value from Info.plist
-/// XML text: the `<string>` following the key, as a plain file name
-/// (no separators, no `..`). `None` when absent or malformed.
+/// XML text with a proper (small) plist-dict parse: scan `<key>`
+/// elements (whitespace/comments tolerated, key text
+/// entity-decoded and trimmed), and for the matching key take the
+/// NEXT element only — it must be a `<string>` (a non-string value,
+/// or a string belonging to a later/nested entry, is not this
+/// key's value). The string content is XML-entity decoded
+/// (`&amp;`/`&lt;`/`&gt;`/`&quot;`/`&apos;`/`&#…;`/`&#x…;`), so an
+/// executable legitimately named e.g. `Foo & Bar` (serialized
+/// `Foo &amp; Bar`) resolves instead of spawning the raw entity
+/// spelling. The decoded name must be a plain file name (no
+/// separators, no `..`/`.`): `None` when absent or malformed.
 #[cfg(any(target_os = "macos", test))]
-fn cf_bundle_executable_name(plist_text: &str) -> Option<&str> {
-    let key_at = plist_text.find("<key>CFBundleExecutable</key>")?;
-    let rest = &plist_text[key_at + "<key>CFBundleExecutable</key>".len()..];
-    let value_start = rest.find("<string>")? + "<string>".len();
-    let rest = &rest[value_start..];
-    let value_end = rest.find("</string>")?;
-    let name = rest[..value_end].trim();
-    if name.is_empty() || name.contains('/') || name.contains('\\') || name == ".." || name == "." {
-        return None;
+fn cf_bundle_executable_name(plist_text: &str) -> Option<String> {
+    fn decode_entities(raw: &str) -> Option<String> {
+        let mut out = String::with_capacity(raw.len());
+        let mut chars = raw.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '&' {
+                out.push(c);
+                continue;
+            }
+            let mut entity = String::new();
+            let mut terminated = false;
+            for next in chars.by_ref() {
+                if next == ';' {
+                    terminated = true;
+                    break;
+                }
+                entity.push(next);
+                if entity.len() > 12 {
+                    return None;
+                }
+            }
+            if !terminated {
+                return None;
+            }
+            match entity.as_str() {
+                "amp" => out.push('&'),
+                "lt" => out.push('<'),
+                "gt" => out.push('>'),
+                "quot" => out.push('"'),
+                "apos" => out.push('\''),
+                _ => {
+                    let cp = entity
+                        .strip_prefix("#x")
+                        .or_else(|| entity.strip_prefix("#X"))
+                        .map(|hex| u32::from_str_radix(hex, 16).ok())
+                        .or_else(|| entity.strip_prefix('#').map(|dec| dec.parse::<u32>().ok()))
+                        .flatten()?;
+                    out.push(char::from_u32(cp)?);
+                }
+            }
+        }
+        Some(out)
     }
-    Some(name)
+    fn skip_ws_and_comments(mut rest: &str) -> &str {
+        loop {
+            let trimmed = rest.trim_start();
+            match trimmed.strip_prefix("<!--") {
+                Some(after) => match after.find("-->") {
+                    Some(end) => rest = &after[end + 3..],
+                    None => return trimmed,
+                },
+                None => return trimmed,
+            }
+        }
+    }
+    let mut rest = plist_text;
+    loop {
+        let key_at = rest.find("<key")?;
+        let after_key = &rest[key_at + 4..];
+        let tag_end = after_key.find('>')?;
+        // A self-closing `<key/>` is not a dict key with text.
+        if after_key[..tag_end].trim_end().ends_with('/') {
+            rest = &after_key[tag_end + 1..];
+            continue;
+        }
+        let content_and_rest = &after_key[tag_end + 1..];
+        let close_at = content_and_rest.find("</key>")?;
+        let key_text = decode_entities(content_and_rest[..close_at].trim())?;
+        let after_close = &content_and_rest[close_at + "</key>".len()..];
+        if key_text != "CFBundleExecutable" {
+            rest = after_close;
+            continue;
+        }
+        // The value is the NEXT element only.
+        let value_rest = skip_ws_and_comments(after_close);
+        let string_tag = value_rest.strip_prefix("<string")?;
+        let open_end = string_tag.find('>')?;
+        if string_tag[..open_end].trim_end().ends_with('/') {
+            return None; // `<string/>`: empty value.
+        }
+        let content = &string_tag[open_end + 1..];
+        let value_end = content.find("</string>")?;
+        let name = decode_entities(content[..value_end].trim())?
+            .trim()
+            .to_string();
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+            || name == ".."
+            || name == "."
+        {
+            return None;
+        }
+        return Some(name);
+    }
 }
 
 #[cfg(test)]
@@ -998,7 +1144,10 @@ mod tests {
              <key>CFBundleName</key><string>TruongPaper</string>\
              <key>CFBundleExecutable</key><string>TruongPaper Next</string>\
              </dict></plist>";
-        assert_eq!(cf_bundle_executable_name(plist), Some("TruongPaper Next"));
+        assert_eq!(
+            cf_bundle_executable_name(plist),
+            Some("TruongPaper Next".to_string())
+        );
         let bundle = std::path::Path::new("/tmp/TruongPaper.app");
         let current = std::path::Path::new("/tmp/TruongPaper.app/Contents/MacOS/old-name");
         assert_eq!(
@@ -1014,6 +1163,33 @@ mod tests {
         assert_eq!(
             macos_bundle_executable_in(bundle, current, Some("<plist/>")),
             current
+        );
+        // Proper parse: padded key text, comments between key and
+        // value, and entity-decoded names (`&amp;`, numeric refs).
+        assert_eq!(
+            cf_bundle_executable_name(
+                "<dict><key>\n  CFBundleExecutable\n</key><!-- c --><string>Foo &amp; Bar</string></dict>"
+            ),
+            Some("Foo & Bar".to_string())
+        );
+        assert_eq!(
+            cf_bundle_executable_name(
+                "<key>CFBundleExecutable</key><string>&#70;oo&#x20;Bar</string>"
+            ),
+            Some("Foo Bar".to_string())
+        );
+        // The value is the NEXT element only: a non-string value (or
+        // a string from a later entry) is not this key's value.
+        assert_eq!(
+            cf_bundle_executable_name(
+                "<key>CFBundleExecutable</key><integer>3</integer><key>Other</key><string>later</string>"
+            ),
+            None
+        );
+        // An entity decoding to a separator is still rejected.
+        assert_eq!(
+            cf_bundle_executable_name("<key>CFBundleExecutable</key><string>a&#47;b</string>"),
+            None
         );
     }
 

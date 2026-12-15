@@ -371,6 +371,7 @@ fn scene_graph_model_layer_renders_synthetic_mdl_to_hdr() {
         eprintln!("no GPU adapter; skipping");
         return;
     };
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
     let vfs = WeVirtualFileSystem::mount(t.path().to_path_buf(), t.path().join("no-core"));
     let graph = SceneGraph::load(&vfs, "scene.json", None, glam::Vec2::splat(64.0)).unwrap();
     let mut renderer = SceneRenderer::new(&device, &queue, HDR_FORMAT, graph.scene_size);
@@ -436,11 +437,25 @@ fn scene_graph_model_layer_renders_synthetic_mdl_to_hdr() {
         ]
     };
     let center = px(32, 32);
+    let corner = px(2, 2);
+    // Finite asserts first: a +Inf green channel passed the bare
+    // `> 0.5` centre check, and NaN corner comparisons hide behind
+    // `!(< 0.1)` only by accident of the assert negation.
+    assert!(
+        center.iter().all(|v| v.is_finite()),
+        "centre pixel must be finite, got {center:?}"
+    );
+    assert!(
+        corner.iter().all(|v| v.is_finite()),
+        "corner pixel must be finite, got {corner:?}"
+    );
+    if let Some(err) = pollster::block_on(device.pop_error_scope()) {
+        panic!("wgpu validation errors during model3d e2e render: {err:?}");
+    }
     assert!(
         center[1] > 0.5 && center[0] < 0.4 && center[2] < 0.4,
         "cube front face must draw diffuse green at the centre, got {center:?}"
     );
-    let corner = px(2, 2);
     assert!(
         corner[1] < 0.1,
         "corner outside the cube must stay clear, got {corner:?}"

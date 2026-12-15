@@ -421,6 +421,13 @@ pub struct MonitorRuntime {
     pub monitor_volume: f32,
     /// Transition length set by the playlist on this display; `None` uses the global setting.
     pub transition_secs: Option<f32>,
+    /// Provenance of `transition_secs`: `true` when it was last set directly
+    /// on this monitor by an unrouted `set_transition_secs`, `false` when a
+    /// routed write for a span target (or a carry/materialization of one)
+    /// installed it. The entry-less (`previous: None`) span restore resets
+    /// only routed transitions to the global default and preserves a direct
+    /// set on the span source itself.
+    pub transition_secs_direct: bool,
 }
 
 impl Default for MonitorRuntime {
@@ -439,6 +446,7 @@ impl Default for MonitorRuntime {
             audio_reactive: false,
             monitor_volume: 1.0,
             transition_secs: None,
+            transition_secs_direct: false,
         }
     }
 }
@@ -524,7 +532,14 @@ impl SpanSourceSnapshot {
             && self.wallpaper_id == other.wallpaper_id
             && self.runtime_wallpaper_id == other.runtime_wallpaper_id
             && uniforms_equal(&self.uniforms, &other.uniforms)
-            && self.transition_secs == other.transition_secs
+            // Bits compare, like `uniforms_equal`/`adjustments_equal`: a NaN
+            // transition cannot make equal-looking snapshots compare unequal
+            // and strand a stash entry's restore guard.
+            && match (self.transition_secs, other.transition_secs) {
+                (Some(a), Some(b)) => a.to_bits() == b.to_bits(),
+                (None, None) => true,
+                _ => false,
+            }
             && self.generation == other.generation
             && self.active == other.active
             && adjustments_equal(&self.adjustments, &other.adjustments)
@@ -691,18 +706,26 @@ fn restore_clobbered_entry(
         // also wipe policy / pause / volume / adjustments set on it since (live
         // mutators create or update the entry independently of the routed write).
         // Only the fields a routed write installs revert; everything else stays.
-        // `transition_secs` *is* one of the routed fields: a paired routed
-        // `set_transition_secs` installs it on this entry (and the entry's
-        // `written` snapshot), so it reverts with the rest to the default
-        // (`None` = the global setting) instead of leaking the routed
-        // target's transition onto the restored entry-less source.
+        // `transition_secs` is a routed field only when a routed write
+        // installed it: a paired routed `set_transition_secs` installs it on
+        // this entry (and the entry's `written` snapshot), so a routed
+        // transition reverts with the rest to the default (`None` = the
+        // global setting) instead of leaking the routed target's transition
+        // onto the restored entry-less source. A transition set *directly*
+        // on this source (`transition_secs_direct`) is this monitor's own
+        // setting, not the routed target's: there is no `previous` snapshot
+        // to carry it (the entry was created by the routed write while this
+        // monitor had no entry), so the restore preserves the live value
+        // instead of resetting it.
         None => {
             let defaults = MonitorRuntime::default();
             rt.source = defaults.source;
             rt.wallpaper_id = defaults.wallpaper_id;
             rt.runtime_wallpaper_id = defaults.runtime_wallpaper_id;
             rt.uniforms = defaults.uniforms;
-            rt.transition_secs = defaults.transition_secs;
+            if !rt.transition_secs_direct {
+                rt.transition_secs = defaults.transition_secs;
+            }
             true
         }
     }
@@ -1052,8 +1075,10 @@ impl WallpaperHost {
     /// fields — as `written`), so the paired runtime landing next finds its fields
     /// standing on the source it now routes to instead of landing under that source's
     /// previous wallpaper/uniforms/transition. Entries already landed, entries whose
-    /// target is the new source itself, and entries against an already-removed new
-    /// source are not carried (their materialization above is their handling).
+    /// target is the new source itself, entries against an already-removed new
+    /// source, and carries onto a pinned (Web/Video/Application) new source —
+    /// which never spans the target, so routed applies would not land on it —
+    /// are not carried (their materialization above is their handling).
     /// Returns whether anything was restored or carried.
     fn drain_clobbered_stash_locked(
         stash: &mut HashMap<(String, String), ClobberedSpanSource>,
@@ -1157,6 +1182,23 @@ impl WallpaperHost {
                 {
                     continue;
                 }
+                // Pinned new source (Web/Video/Application active): it draws
+                // per-display and never spans the target, so a routed apply
+                // for the target would not land on it (`route_apply_from`'s
+                // source eligibility). Carrying the pending write onto it
+                // anyway would overwrite its own source/wallpaper/uniforms
+                // (paired entries) or transition (transition-only entries)
+                // with fields destined for the target — whose materialized
+                // fields already wait on the target's own entry above. Skip
+                // the carry; the target draws/lands on its own entry.
+                if monitors.get(new_source).is_some_and(|rt| {
+                    matches!(
+                        rt.active,
+                        ActiveRuntime::Webview { .. } | ActiveRuntime::Application { .. }
+                    )
+                }) {
+                    continue;
+                }
                 let previous = monitors.get(new_source).map(SpanSourceSnapshot::of);
                 {
                     let rt =
@@ -1195,6 +1237,9 @@ impl WallpaperHost {
                         rt.uniforms = written.uniforms;
                     }
                     rt.transition_secs = written.transition_secs;
+                    // The carried transition is a routed write for the
+                    // target, not a direct set on the new source.
+                    rt.transition_secs_direct = false;
                 }
                 let new_written = SpanSourceSnapshot::of(&monitors[new_source]);
                 match stash.entry((new_source.to_string(), target_id.clone())) {
@@ -1331,6 +1376,8 @@ impl WallpaperHost {
         // The transition always applies: it is the transition-only entry's
         // payload, and for paired entries it is part of the installed fields.
         rt.transition_secs = written.transition_secs;
+        // Installed from a routed snapshot, not set directly on this monitor.
+        rt.transition_secs_direct = false;
         true
     }
 
@@ -3871,6 +3918,9 @@ impl WallpaperHost {
                     ..MonitorRuntime::default()
                 });
             rt.transition_secs = secs;
+            // Routed write: the restored entry-less source resets this
+            // transition to the global default (see `restore_clobbered_entry`).
+            rt.transition_secs_direct = false;
             let written = SpanSourceSnapshot::of(&monitors[&routed]);
             let written_snapshot = written.clone();
             let previous_snapshot = previous.clone();
@@ -3989,6 +4039,10 @@ impl WallpaperHost {
                 });
             let pre = SpanSourceSnapshot::of(rt);
             rt.transition_secs = secs;
+            // Direct write on this monitor itself: an entry-less restore of
+            // a stash entry recorded against this span source preserves
+            // this value (see `restore_clobbered_entry`).
+            rt.transition_secs_direct = true;
             let post = SpanSourceSnapshot::of(rt);
             let affected = vec![(monitor_id.to_string(), pre, post)];
             // A stash entry recorded against this monitor as a span source (from another
@@ -5529,6 +5583,67 @@ mod tests {
     }
 
     #[test]
+    fn span_move_to_pinned_source_does_not_carry_pending_write_onto_it() {
+        // A pending paired routed write for B against span source A, then
+        // the span moves to C, which is pinned to its own WebView window:
+        // C never spans B, so the carry must not install B's fields on C.
+        // B's materialized fields still land on B's own entry instead.
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        host.set_source(
+            "A",
+            WallpaperSource::Workshop {
+                wallpaper_id: "orig".into(),
+            },
+            Some("orig".into()),
+            CompositorUniforms {
+                zoom: 1.25,
+                ..Default::default()
+            },
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        host.set_source(
+            "B",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene-b".into(),
+            },
+            Some("scene-b".into()),
+            CompositorUniforms {
+                zoom: 3.0,
+                ..Default::default()
+            },
+        );
+        host.set_runtime(
+            "C",
+            webview(WebviewKind::Web, "C"),
+            UniversalAdjustments::default(),
+            false,
+        );
+        let c_before = host.monitor("C").unwrap();
+        host.set_span_source(Some("C".into()));
+        let c = host.monitor("C").unwrap();
+        assert_eq!(c.source, c_before.source, "pinned source keeps its source");
+        assert_eq!(
+            c.wallpaper_id, c_before.wallpaper_id,
+            "pinned source keeps its wallpaper id"
+        );
+        assert_eq!(c.uniforms.zoom, c_before.uniforms.zoom);
+        assert_eq!(c.transition_secs, c_before.transition_secs);
+        assert!(
+            matches!(c.active, ActiveRuntime::Webview { .. }),
+            "pinned source keeps its own runtime"
+        );
+        // The pending write materialized onto its target instead.
+        let b = host.monitor("B").unwrap();
+        assert_eq!(b.wallpaper_id.as_deref(), Some("scene-b"));
+        assert_eq!(b.uniforms.zoom, 3.0);
+        // And the old span source was restored.
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.wallpaper_id.as_deref(), Some("orig"));
+        assert_eq!(a.uniforms.zoom, 1.25);
+    }
+
+    #[test]
     fn per_display_landing_transition_only_keeps_target_direct_fields() {
         let host = host_with_transition_only_entry_and_direct_b();
         // B's runtime lands per-display (Webview is not span-eligible): the
@@ -6411,6 +6526,92 @@ mod tests {
             MonitorRuntime::default().transition_secs,
             "the previous:None restore resets transition_secs to the global default"
         );
+    }
+
+    #[test]
+    fn entryless_span_source_direct_transition_survives_restore() {
+        // Same entry-less setup, but the transition is set *directly* on the
+        // span source A (unrouted), not routed for B: the `previous: None`
+        // restore must preserve A's own value instead of resetting it.
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".to_string()));
+        host.set_source(
+            "B",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene-b".into(),
+            },
+            Some("scene-b".into()),
+            CompositorUniforms::default(),
+        );
+        host.set_transition_secs("A", Some(4.0));
+        assert_eq!(host.monitor("A").unwrap().transition_secs, Some(4.0));
+        host.set_runtime(
+            "B",
+            webview(WebviewKind::Web, "B"),
+            UniversalAdjustments::default(),
+            false,
+        );
+        let a = host.monitor("A").unwrap();
+        assert_eq!(
+            a.transition_secs,
+            Some(4.0),
+            "a direct set on the entry-less span source survives its restore"
+        );
+        assert_eq!(
+            a.source,
+            MonitorRuntime::default().source,
+            "the routed source fields still restore to the defaults"
+        );
+    }
+
+    #[test]
+    fn entryless_span_source_routed_transition_after_direct_set_resets_on_restore() {
+        // Direct-then-routed: the latest write wins provenance, so the
+        // entry-less restore resets the routed transition to the default.
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".to_string()));
+        host.set_source(
+            "B",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene-b".into(),
+            },
+            Some("scene-b".into()),
+            CompositorUniforms::default(),
+        );
+        host.set_transition_secs("A", Some(4.0));
+        host.set_transition_secs("B", Some(2.5));
+        assert_eq!(host.monitor("A").unwrap().transition_secs, Some(2.5));
+        host.set_runtime(
+            "B",
+            webview(WebviewKind::Web, "B"),
+            UniversalAdjustments::default(),
+            false,
+        );
+        assert_eq!(
+            host.monitor("A").unwrap().transition_secs,
+            MonitorRuntime::default().transition_secs,
+            "a routed transition resets even when a direct set preceded it"
+        );
+    }
+
+    #[test]
+    fn snapshot_transition_secs_match_by_bits() {
+        // NaN-safe: equal bit patterns match (a NaN transition must not
+        // strand a restore guard), different bits (incl. -0.0 vs 0.0) do not.
+        let mut rt = MonitorRuntime::default();
+        rt.transition_secs = Some(f32::NAN);
+        let snap = SpanSourceSnapshot::of(&rt);
+        assert!(snap.matches(&rt));
+        assert!(snap.matches_snapshot(&SpanSourceSnapshot::of(&rt)));
+        let mut other = MonitorRuntime::default();
+        other.transition_secs = Some(0.0);
+        assert!(!snap.matches(&other));
+        let mut neg_zero = MonitorRuntime::default();
+        neg_zero.transition_secs = Some(-0.0);
+        let mut pos_zero = MonitorRuntime::default();
+        pos_zero.transition_secs = Some(0.0);
+        assert!(!SpanSourceSnapshot::of(&neg_zero).matches(&pos_zero));
+        assert!(SpanSourceSnapshot::of(&pos_zero).matches(&pos_zero));
     }
 
     #[test]

@@ -24,6 +24,10 @@ void main() {
 	vec2 scroll = rotateVec2(vec2(0.0, -1.0), g_Direction) * (g_ScrollSpeed * g_ScrollSpeed * g_Time);
 	vec2 stretch = vec2(aspect, g_Ratio) * g_Scale;
 	// Two copies of the normal map at different sizes moving against each other.
-	v_RippleCoord.xy = (a_TexCoord + vec2(anim, anim * 0.5) + scroll) * stretch;
-	v_RippleCoord.zw = (a_TexCoord * 1.37 - vec2(anim * 0.6, anim) + scroll) * stretch;
+	// mod 1 POST-stretch: the offsets are reduced after the aspect/
+	// scale multiply (the normal texture wraps, so sampling is
+	// identical) — reducing before the stretch still let the
+	// stretched product grow with g_Time and lose precision there.
+	v_RippleCoord.xy = mod((a_TexCoord + vec2(anim, anim * 0.5) + scroll) * stretch, 1.0);
+	v_RippleCoord.zw = mod((a_TexCoord * 1.37 - vec2(anim * 0.6, anim) + scroll) * stretch, 1.0);
 }

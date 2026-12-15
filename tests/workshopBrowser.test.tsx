@@ -2242,6 +2242,10 @@ it('round-53 #95: preview-modal cancel ACKED-FOUND during STARTING — the Cance
     expect(useFeedback.getState().toasts.some((t) => t.message.includes('not running yet'))).toBe(false);
   } finally {
     try { releaseDownload(); } catch { /* already released */ }
+    // Round-54 #92: settle-flush pair — let the released flight settle
+    // (act flush) BEFORE restoring stubs, so no flight lands on the
+    // restored fns after this leg.
+    await act(async () => {});
     await act(async () => { useAppStore.setState({ downloadWorkshopItem: realDownload, cancelWorkshopDownload: realCancel }); });
     clearDownloadCancelling('1234567890');
   }
@@ -2292,4 +2296,139 @@ it('round-53 #95: deduped TILE-ID leg — a browse page carrying the same worksh
   expect(new Set(allDataIds).size).toBe(allDataIds.length);
   await act(async () => { fireEvent.click(tileAfter); });
   await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd, args]) => cmd === 'steam_inspect_url' && (args as { urlOrId?: string })?.urlOrId === dataId)).toBe(true));
+});
+
+it('round-54 #95: tile-id PER-READ-VARYING — a workshopId getter that returns a NEW value on every read still yields ONE agreement id: data-attr, aria-describedby target and the click inspect id are the single captured read, even though the component read the getter many times during the render', async () => {
+  let reads = 0;
+  const everyRead: Record<string, unknown> = { ...item, title: 'EveryRead95 Mountain' };
+  Object.defineProperty(everyRead, 'workshopId', {
+    configurable: true, enumerable: true,
+    get() { reads += 1; return String(3000000000 + reads); },
+  });
+  invokeMock.mockImplementation(async (cmd: string, args?: { urlOrId?: string }) => (
+    cmd === 'steam_browse_workshop' ? { ...page, items: [everyRead], totalItems: 1 }
+    : cmd === 'steam_inspect_url' ? { ...item, workshopId: args?.urlOrId ?? item.workshopId }
+    : { residentBytes: 32 * 1024 * 1024 }
+  ));
+  render(<WorkshopBrowser />);
+  await screen.findByRole('button', { name: 'Preview EveryRead95 Mountain' });
+  expect(reads).toBeGreaterThanOrEqual(2); // the getter really did vary under the component's reads (every read a new value)
+  // ONE captured id per render everywhere: poll the LIVE tile (rerenders
+  // re-snapshot) until data-attr, aria-describedby and the description
+  // element all agree within a single render pass.
+  await vi.waitFor(() => {
+    const live = screen.queryByRole('button', { name: 'Preview EveryRead95 Mountain' });
+    expect(live).toBeTruthy();
+    const id = live!.getAttribute('data-workshop-tile')!;
+    expect(id).toBeTruthy();
+    expect(live!.getAttribute('aria-describedby')).toBe(`workshop-tile-desc-${id}`);
+    expect(document.getElementById(`workshop-tile-desc-${id}`)).toBeTruthy();
+    expect(document.querySelectorAll('[data-workshop-tile]')).toHaveLength(1);
+  });
+  const clickTile = screen.getByRole('button', { name: 'Preview EveryRead95 Mountain' });
+  const clickId = clickTile.getAttribute('data-workshop-tile');
+  await act(async () => { fireEvent.click(clickTile); });
+  await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd, args]) => cmd === 'steam_inspect_url' && (args as { urlOrId?: string })?.urlOrId === clickId)).toBe(true));
+  const inspectIds = invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_inspect_url').map(([, args]) => (args as { urlOrId?: string })?.urlOrId);
+  expect(inspectIds).toEqual([clickId]); // click used that render's captured id, never a later read
+});
+
+it('round-54 #95: preview-modal cancel-acked + start-REJECTS — the acked-during-starting record still clears the Cancelling marks in the start finally (no strand), and the start error surfaces', async () => {
+  useFeedback.setState({ toasts: [] });
+  let releaseDownload!: () => void;
+  const downloadGate = new Promise<void>((resolve) => { releaseDownload = resolve; });
+  const downloadStub = vi.fn(async () => { await downloadGate; throw new Error('start exploded54'); });
+  const cancelStub = vi.fn(async () => true);
+  const realDownload = useAppStore.getState().downloadWorkshopItem;
+  const realCancel = useAppStore.getState().cancelWorkshopDownload;
+  await act(async () => {
+    useAppStore.setState({
+      inspectedWorkshop: item,
+      guestAvailability: { '1234567890': 'available' },
+      downloadsById: {},
+      downloadWorkshopItem: downloadStub as never,
+      cancelWorkshopDownload: cancelStub as never,
+    });
+  });
+  invokeMock.mockImplementation(async (cmd: string) => cmd === 'steam_guest_availability' ? { '1234567890': 'available' } : {});
+  render(<WorkshopPreviewModal />);
+  try {
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Download with Steam' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Cancel' })); });
+    await act(async () => {});
+    expect(screen.getByRole('button', { name: 'Cancelling…' })).toBeTruthy();
+    expect(isDownloadCancelling('1234567890')).toBe(true);
+    // The start REJECTS: the acked-found record must still let its finally
+    // clear BOTH marks instead of stranding Cancelling… on a dead flight.
+    await act(async () => { releaseDownload(); });
+    await act(async () => {});
+    await vi.waitFor(() => expect(screen.queryByRole('button', { name: 'Cancelling…' })).toBeNull());
+    expect(isDownloadCancelling('1234567890')).toBe(false);
+    expect(screen.queryByRole('button', { name: 'Starting download…' })).toBeNull();
+    expect((screen.getByRole('button', { name: 'Download with Steam' }) as HTMLButtonElement).disabled).toBe(false);
+    expect(await screen.findByText(/start exploded54/)).toBeTruthy(); // the start error surfaces
+  } finally {
+    try { releaseDownload(); } catch { /* already released */ }
+    // Round-54 #92: settle-flush pair — let the released flight settle
+    // (act flush) BEFORE restoring stubs, so no flight lands on the
+    // restored fns after this leg.
+    await act(async () => {});
+    await act(async () => { useAppStore.setState({ downloadWorkshopItem: realDownload, cancelWorkshopDownload: realCancel }); });
+    clearDownloadCancelling('1234567890');
+  }
+});
+
+it('round-54 #95: cancel EAGER-CLEAR during starting — a not-found ack (and a rejecting cancel) clears the Cancelling marks IMMEDIATELY at the ack while the start is still in flight (Starting… keeps showing until the start itself settles)', async () => {
+  useFeedback.setState({ toasts: [] });
+  let releaseDownload!: () => void;
+  const downloadGate = new Promise<void>((resolve) => { releaseDownload = resolve; });
+  const downloadStub = vi.fn(async () => { await downloadGate; });
+  const realDownload = useAppStore.getState().downloadWorkshopItem;
+  const realCancel = useAppStore.getState().cancelWorkshopDownload;
+  await act(async () => {
+    useAppStore.setState({
+      inspectedWorkshop: item,
+      guestAvailability: { '1234567890': 'available' },
+      downloadsById: {},
+      downloadWorkshopItem: downloadStub as never,
+    });
+  });
+  invokeMock.mockImplementation(async (cmd: string) => cmd === 'steam_guest_availability' ? { '1234567890': 'available' } : {});
+  render(<WorkshopPreviewModal />);
+  try {
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Download with Steam' })); });
+    expect(screen.getByRole('button', { name: 'Starting download…' })).toBeTruthy();
+    // Twin 1 — not-found ack: marks clear EAGERLY (before the start settles).
+    const notFoundCancel = vi.fn(async () => false);
+    await act(async () => { useAppStore.setState({ cancelWorkshopDownload: notFoundCancel as never }); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Cancel' })); });
+    await act(async () => {});
+    expect(screen.queryByRole('button', { name: 'Cancelling…' })).toBeNull(); // eagerly cleared
+    expect(isDownloadCancelling('1234567890')).toBe(false);
+    expect(screen.getByRole('button', { name: 'Starting download…' })).toBeTruthy(); // start still in flight
+    expect(useFeedback.getState().toasts.some((t) => t.message.includes('not running yet'))).toBe(true);
+    // Twin 2 — rejecting cancel settles the same eager way (new cancel flight).
+    const rejectingCancel = vi.fn(async () => { throw new Error('cancel exploded54'); });
+    await act(async () => { useAppStore.setState({ cancelWorkshopDownload: rejectingCancel as never }); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Cancel' })); });
+    await act(async () => {});
+    expect(screen.queryByRole('button', { name: 'Cancelling…' })).toBeNull();
+    expect(isDownloadCancelling('1234567890')).toBe(false);
+    expect(screen.getByRole('button', { name: 'Starting download…' })).toBeTruthy();
+    expect(useFeedback.getState().toasts.some((t) => t.message.includes('cancel exploded54'))).toBe(true);
+    // The start itself settles clean: marks gone, Download re-enabled.
+    await act(async () => { releaseDownload(); });
+    await act(async () => {});
+    await vi.waitFor(() => expect(screen.queryByRole('button', { name: 'Starting download…' })).toBeNull());
+    expect((screen.getByRole('button', { name: 'Download with Steam' }) as HTMLButtonElement).disabled).toBe(false);
+    expect(isDownloadCancelling('1234567890')).toBe(false);
+  } finally {
+    try { releaseDownload(); } catch { /* already released */ }
+    // Round-54 #92: settle-flush pair — let the released flight settle
+    // (act flush) BEFORE restoring stubs, so no flight lands on the
+    // restored fns after this leg.
+    await act(async () => {});
+    await act(async () => { useAppStore.setState({ downloadWorkshopItem: realDownload, cancelWorkshopDownload: realCancel }); });
+    clearDownloadCancelling('1234567890');
+  }
 });

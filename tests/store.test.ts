@@ -9746,3 +9746,204 @@ describe('round-52 #91 store legs', () => {
     for (const un of unlistenSpies) expect(un).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('round-54 #91 store legs', () => {
+  it('round-54 #91 importBackup SUPERSEDED-RERUN + BOUNDED: a refresh flight superseded by a newer load re-runs the refresh until one flight lands; a flight superseded on EVERY attempt resolves after exactly 3 attempts (bounded, summary still returned)', async () => {
+    const summary = { settings: true, playlists: 1, favorites: 2, wallpapers: 3, missingWorkshopIds: ['9'] };
+    invokeMock.mockImplementation(async (cmd: string) => (cmd === 'backup_import' ? summary : responses[cmd] ?? null));
+    const realRefreshAll = useAppStore.getState().refreshAll;
+    try {
+      // Leg 1 — superseded once, then landed: flight 1 is gated; a real
+      // newer load supersedes it (bumps loadAllSeq); releasing flight 1
+      // must RE-RUN the refresh (stub call 2), which lands unstale.
+      let stubCalls = 0;
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+      useAppStore.setState({
+        refreshAll: (async () => {
+          stubCalls += 1;
+          if (stubCalls === 1) await firstGate;
+        }) as never,
+      });
+      const importing = useAppStore.getState().importBackup('/tmp/r54-import.json');
+      await vi.waitFor(() => expect(stubCalls).toBe(1));
+      await realRefreshAll(); // the superseding newer load lands
+      releaseFirst();
+      await expect(importing).resolves.toEqual(summary);
+      expect(stubCalls).toBe(2); // exactly one rerun, then landed → break
+
+      // Leg 2 — superseded on EVERY attempt: bounded to 3 flights, then
+      // resolve anyway with the summary (never stranded, no 4th flight).
+      stubCalls = 0;
+      const gates: Array<() => void> = [];
+      useAppStore.setState({
+        refreshAll: (async () => {
+          stubCalls += 1;
+          await new Promise<void>((resolve) => { gates.push(resolve); });
+        }) as never,
+      });
+      const importingBounded = useAppStore.getState().importBackup('/tmp/r54-import-bounded.json');
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        await vi.waitFor(() => expect(stubCalls).toBe(attempt + 1));
+        await realRefreshAll(); // supersede this attempt's flight
+        gates[attempt]!();
+      }
+      await expect(importingBounded).resolves.toEqual(summary);
+      expect(stubCalls).toBe(3); // bounded: no 4th attempt fired
+    } finally {
+      useAppStore.setState({ refreshAll: realRefreshAll });
+    }
+    expect(useAppStore.getState().refreshAll).toBe(realRefreshAll);
+  });
+
+  it('round-54 #91 settings://changed CAPTURE-SNAPSHOT mutation: mutating the raw event payload after arrival (before the deferred flush) never leaks into the landed settings (arrival-time snapshot copy)', async () => {
+    let releaseRead!: () => void;
+    const readGate = new Promise<void>((resolve) => { releaseRead = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_get') {
+        await readGate;
+        return { fpsCap: 30, transitionType: 'crossfade' };
+      }
+      return responses[cmd] ?? null;
+    });
+    const init = useAppStore.getState().initAppListeners();
+    await vi.waitFor(() => expect(listeners.has('settings://changed')).toBe(true));
+    const payload: Record<string, unknown> = { fpsCap: 111, transitionType: 'crossfade' };
+    listeners.get('settings://changed')!({ payload });
+    // Hostile sender mutates the SAME object after the handler captured it:
+    payload.fpsCap = 999;
+    payload.maxPhotoCacheBytes = 123456789;
+    payload.transitionType = 'mutated-after-arrival';
+    releaseRead();
+    await init;
+    const landed = useAppStore.getState().settings!;
+    expect(landed).toMatchObject({ fpsCap: 111, transitionType: 'crossfade' });
+    expect(landed.fpsCap).not.toBe(999);
+    expect((landed as unknown as Record<string, unknown>).maxPhotoCacheBytes).toBeUndefined();
+    expect(landed).not.toBe(payload);
+  });
+
+  it('round-54 #91 full refreshAll SETTINGS IDENTITY: the landed settings are a guarded snapshot copy, never the backend resolution object (full + light twins; post-land mutation of the resolution cannot leak)', async () => {
+    const backendSettings: Record<string, unknown> = { fpsCap: 61, transitionType: 'crossfade' };
+    invokeMock.mockImplementation(async (cmd: string) => (cmd === 'settings_get' ? backendSettings : responses[cmd] ?? null));
+    await useAppStore.getState().refreshAll();
+    const landed = useAppStore.getState().settings!;
+    expect(landed).toEqual(backendSettings);
+    expect(landed).not.toBe(backendSettings);
+    backendSettings.fpsCap = 999;
+    expect(useAppStore.getState().settings?.fpsCap).toBe(61);
+    // Light twin: same snapshot-copy identity rule.
+    const backendLight: Record<string, unknown> = { fpsCap: 62, transitionType: 'crossfade' };
+    invokeMock.mockImplementation(async (cmd: string) => (cmd === 'settings_get' ? backendLight : responses[cmd] ?? null));
+    await useAppStore.getState().refreshAll({ light: true });
+    expect(useAppStore.getState().settings).toEqual(backendLight);
+    expect(useAppStore.getState().settings).not.toBe(backendLight);
+    backendLight.fpsCap = 888;
+    expect(useAppStore.getState().settings?.fpsCap).toBe(62);
+  });
+
+  const throwingIdEntry = (message: string): Record<string, unknown> => {
+    const entry: Record<string, unknown> = {};
+    Object.defineProperty(entry, 'wallpaperId', {
+      configurable: true,
+      get() { throw new Error(message); },
+    });
+    return entry;
+  };
+
+  it('round-54 #91 HOSTILE capturePendingWrites: hostile current wallpaper entries (throwing wallpaperId getter, null, non-string id) are SKIPPED by the fetch-start capture — the load still resolves and the listed wallpaper lands', async () => {
+    useAppStore.setState({
+      wallpapers: [
+        throwingIdEntry('hostile capture54'),
+        null,
+        { wallpaperId: 42 },
+        { wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} },
+      ] as never,
+    });
+    await expect(useAppStore.getState().refreshAll()).resolves.toBeUndefined();
+    expect(useAppStore.getState().loaded).toBe(true);
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:1']);
+  });
+
+  it('round-54 #91 HOSTILE presentAtStart (syncLocalSteamFolders): a throwing wallpaperId entry in the current list cannot abort the scan — hostile entries are skipped, the authoritative scan lands', async () => {
+    const hostile = throwingIdEntry('hostile present54');
+    useAppStore.setState({
+      wallpapers: [
+        hostile,
+        { wallpaperId: 'workshop:2', userProperties: {}, adjustments: {} },
+      ] as never,
+    });
+    responses.steam_sync_local_folders = [];
+    try {
+      await expect(useAppStore.getState().syncLocalSteamFolders()).resolves.toBeUndefined();
+      // Local-only preservation: hostile (unreadable id) and workshop:2
+      // (absent from the scan) both survive by identity/readable id.
+      const landed = useAppStore.getState().wallpapers;
+      expect(landed).toHaveLength(2);
+      expect(landed.indexOf(hostile as never)).toBeGreaterThanOrEqual(0);
+      expect(landed.map((w) => { try { return w.wallpaperId; } catch { return 'hostile'; } }).sort())
+        .toEqual(['hostile', 'workshop:2']);
+    } finally {
+      responses.steam_sync_local_folders = [];
+    }
+  });
+
+  it('round-54 #91 HOSTILE scrub: a throwing wallpaperId entry and a throwing-items playlist are skipped/kept by identity while the delete scrub still lands for every readable entry (target removed, emptied playlist dropped + selection repaired, display falls back)', async () => {
+    const hostileWallpaper = throwingIdEntry('hostile scrub54');
+    const hostilePlaylist: Record<string, unknown> = { playlistId: 'pl-hostile54', name: 'Hostile', mode: 'mixed', intervalSeconds: 60 };
+    Object.defineProperty(hostilePlaylist, 'items', {
+      configurable: true,
+      get() { throw new Error('hostile playlist items54'); },
+    });
+    useAppStore.setState({
+      wallpapers: [
+        { wallpaperId: 'workshop:del54', userProperties: {}, adjustments: {} },
+        hostileWallpaper,
+        { wallpaperId: 'workshop:keep54', userProperties: {}, adjustments: {} },
+      ] as never,
+      playlists: [
+        { playlistId: 'pl-keep54', name: 'Keep', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'workshop', wallpaperId: 'workshop:del54' }, { kind: 'workshop', wallpaperId: 'workshop:keep54' }] },
+        hostilePlaylist,
+        { playlistId: 'pl-emptied54', name: 'Emptied', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'workshop', wallpaperId: 'workshop:del54' }] },
+      ] as never,
+      selectedPlaylistId: 'pl-emptied54',
+      monitors: [
+        { monitorId: 'M1', userPaused: false, activeSource: { kind: 'workshop', wallpaperId: 'workshop:del54' }, activeWallpaperId: 'workshop:del54' },
+      ] as never,
+    });
+    await expect(useAppStore.getState().deleteWallpaper('workshop:del54')).resolves.toBeUndefined();
+    const s = useAppStore.getState();
+    // Target gone; the unreadable entry is KEPT by identity (unprovable ≠
+    // the deleted id), the readable survivor kept.
+    expect(s.wallpapers.indexOf(hostileWallpaper as never)).toBeGreaterThanOrEqual(0);
+    expect(s.wallpapers.map((w) => { try { return w.wallpaperId; } catch { return 'hostile'; } })).toEqual(['hostile', 'workshop:keep54']);
+    // Playlists: keeper scrubbed to the survivor, hostile kept by identity,
+    // emptied playlist dropped.
+    expect(s.playlists.indexOf(hostilePlaylist as never)).toBeGreaterThanOrEqual(0);
+    expect(s.playlists.map((p) => p.playlistId)).toEqual(['pl-keep54', 'pl-hostile54']);
+    expect(s.playlists[0].items).toEqual([{ kind: 'workshop', wallpaperId: 'workshop:keep54' }]);
+    expect(s.selectedPlaylistId).toBeNull();
+    expect(s.monitors[0]).toMatchObject({ activeSource: { kind: 'photo_api' }, activeWallpaperId: null });
+  });
+});
+
+describe('round-54 #94 store legs', () => {
+  it('round-54 #94 updateSettings PUBLISH identity: the published settings are a guarded snapshot copy — never the settings_get resolution object and never the caller patch object; post-land mutation of either cannot leak into state', async () => {
+    const backendRead: Record<string, unknown> = { fpsCap: 99, transitionType: 'crossfade' };
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') return null;
+      if (cmd === 'settings_get') return backendRead;
+      return responses[cmd] ?? null;
+    });
+    useAppStore.setState({ settings: { fpsCap: 30, transitionType: 'crossfade' } as never });
+    const patch: Record<string, unknown> = { fpsCap: 99 };
+    await useAppStore.getState().updateSettings(patch as never);
+    const landed = useAppStore.getState().settings!;
+    expect(landed).toMatchObject({ fpsCap: 99, transitionType: 'crossfade' });
+    expect(landed).not.toBe(backendRead);
+    expect(landed).not.toBe(patch);
+    backendRead.fpsCap = 555;
+    patch.fpsCap = 444;
+    expect(useAppStore.getState().settings?.fpsCap).toBe(99); // neither mutation leaks
+  });
+});

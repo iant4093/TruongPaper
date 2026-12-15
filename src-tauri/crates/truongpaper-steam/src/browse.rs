@@ -260,6 +260,33 @@ fn canonical_uint_string(raw: &str) -> Option<String> {
         .filter(|r| !r.is_empty())
 }
 
+/// Exact-decimal identity spelling of a JSON value for appid /
+/// publishedfileid checks: a bare unsigned-integer number, or a STRING
+/// spelling canonicalized by [`canonical_uint_string`] exactly
+/// (`"431960.0"`, `"4.3196e5"`). No `f64` fallback anywhere: a
+/// near-integer string spelling that `f64` would round onto the id
+/// (`431960.0000000001` parses to exactly `431960.0`) is rejected,
+/// and a float-typed bare number is rejected fail-closed (mirroring
+/// `metadata::u64_field`: serde already rounded its original token
+/// to `f64`, so its post-rounding spelling cannot be trusted as the
+/// exact identity the sender wrote).
+fn exact_uint_string(value: &Value) -> Option<String> {
+    if let Some(n) = value.as_u64() {
+        return Some(n.to_string());
+    }
+    value.as_str().and_then(canonical_uint_string)
+}
+
+/// Whether `value` is exactly the Wallpaper Engine appid, judged by
+/// [`exact_uint_string`] (never by the lenient `f64` coercion in
+/// `number`, which other non-identity fields still use).
+fn exact_appid_matches(value: &Value) -> bool {
+    exact_uint_string(value).is_some_and(|s| {
+        s.parse::<u64>()
+            .is_ok_and(|n| n == u64::from(WALLPAPER_ENGINE_APP_ID))
+    })
+}
+
 /// Author-map key for a steamid/creator field: Steam sends these as strings in
 /// some payloads and bare numbers in others; both must meet at one key.
 fn author_key(value: &Value) -> String {
@@ -2092,31 +2119,39 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 if lower[i..].starts_with(b"<!--") {
                     let rest = &lower[i + 4..];
                     // Single-pass cursor to the EARLIEST comment terminator
-                    // (`-->` plain or `--!>` bang): one forward scan instead
-                    // of two whole-comment searches (a leading comment can
-                    // be megabytes of attacker text before a doctype, and
-                    // re-scanning it twice for the two spellings doubles
-                    // that pre-doctype cost). Overlapping runs (`--->`,
-                    // `--!>`) resolve at the first `--` whose following
-                    // bytes complete a terminator, exactly like the two
+                    // (`-->` plain or `--!>` bang): one forward cursor
+                    // instead of two whole-comment searches (a leading
+                    // comment can be megabytes of attacker text before a
+                    // doctype, and re-scanning it twice for the two
+                    // spellings doubles that pre-doctype cost). The cursor
+                    // jumps to the next `-` (the only byte that can start
+                    // a terminator) with a memchr-accelerated search and
+                    // never revisits a byte: a failed `--` resumes at its
+                    // second dash, so overlapping runs (`--->`, `--!>`)
+                    // resolve at the first `--` whose following bytes
+                    // complete a terminator, exactly like the two
                     // competing searches' earliest match.
                     let mut scan = 0usize;
                     let mut end = None;
-                    while scan + 1 < rest.len() {
-                        if rest[scan] == b'-' && rest[scan + 1] == b'-' {
-                            match rest.get(scan + 2) {
+                    while scan < rest.len() {
+                        let Some(rel) = rest[scan..].iter().position(|&b| b == b'-') else {
+                            break;
+                        };
+                        let dash = scan + rel;
+                        if rest.get(dash + 1) == Some(&b'-') {
+                            match rest.get(dash + 2) {
                                 Some(b'>') => {
-                                    end = Some((scan, 3));
+                                    end = Some((dash, 3));
                                     break;
                                 }
-                                Some(b'!') if rest.get(scan + 3) == Some(&b'>') => {
-                                    end = Some((scan, 4));
+                                Some(b'!') if rest.get(dash + 3) == Some(&b'>') => {
+                                    end = Some((dash, 4));
                                     break;
                                 }
                                 _ => {}
                             }
                         }
-                        scan += 1;
+                        scan = dash + 1;
                     }
                     match end {
                         Some((pos, len)) => {
@@ -4991,6 +5026,39 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 // a template still enters its raw text, so a
                                 // `</template>` in its text stays data.
                                 if ended && !closing {
+                                    // Innermost-template bound for the
+                                    // in-select checks below (svg root and
+                                    // foreign content): the seq of the
+                                    // innermost enclosing template — the
+                                    // outer `template_open_seq` raised by a
+                                    // nested Html template marker (the entry
+                                    // at `template_html_base - 1`) or a nested
+                                    // Foreign template marker, mirroring the
+                                    // `boundary_seq_tpl`/`boundary_seq`
+                                    // computations below. A `select` opened
+                                    // before a NESTED template (but after the
+                                    // outer one) is outside the nested
+                                    // template's contents and must not put
+                                    // them in-select; bounding by the outer
+                                    // seq alone wrongly ignored every start
+                                    // tag inside the nested template.
+                                    let tpl_innermost_seq = {
+                                        let anc_base_tpl0 =
+                                            template_html_base.min(html_ancestor_stack.len());
+                                        let mut bound = template_open_seq;
+                                        if anc_base_tpl0 > 0 {
+                                            bound =
+                                                bound.max(html_ancestor_seqs[anc_base_tpl0 - 1]);
+                                        }
+                                        if let Some(TemplateMarker::Foreign(mpos)) =
+                                            template_marker_stack.last()
+                                        {
+                                            if let Some(&s) = foreign_html_stack.seqs.get(*mpos) {
+                                                bound = bound.max(s);
+                                            }
+                                        }
+                                        bound
+                                    };
                                     if tname == "svg" || tname == "math" {
                                         // Foreign content inside the template
                                         // shares the main foreign stack: a
@@ -5003,9 +5071,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         // template): the svg/math token is
                                         // ignored outright — no foreign root
                                         // pushed (mirror of the main scanner).
-                                        // Bounded within this template
-                                        // (seq > template_open_seq): a
-                                        // select opened BEFORE the template
+                                        // Bounded within the innermost
+                                        // template (seq > tpl_innermost_seq):
+                                        // a select opened BEFORE the template
                                         // in this same foreign segment is
                                         // outside the template contents and
                                         // does not put them in-select
@@ -5016,7 +5084,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         let tpl_svg_in_select = foreign_html_stack
                                             .segment_rposition(foreign_stack.len(), "select")
                                             .is_some_and(|pos| {
-                                                foreign_html_stack.seq_at(pos) > template_open_seq
+                                                foreign_html_stack.seq_at(pos) > tpl_innermost_seq
                                             })
                                             || html_ancestor_counts
                                                 .rposition_from(
@@ -5143,7 +5211,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                             foreign_html_stack
                                                 .segment_rposition(depth_now, "select")
                                                 .filter(|&p| {
-                                                    foreign_html_stack.seq_at(p) > template_open_seq
+                                                    foreign_html_stack.seq_at(p) > tpl_innermost_seq
                                                 })
                                                 .and_then(|sel_pos| {
                                                     let sel_seq =
@@ -5155,7 +5223,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                         })
                                                         .filter(|tab_seq| {
                                                             *tab_seq < sel_seq
-                                                                && *tab_seq > template_open_seq
+                                                                && *tab_seq > tpl_innermost_seq
                                                         })
                                                         .map(|tab_seq| (sel_seq, tab_seq))
                                                 })
@@ -5171,18 +5239,22 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                     })
                                                 })
                                         };
-                                        // Bounded within this template
-                                        // (seq > template_open_seq, like
-                                        // `seg_select_in_table_tpl` above):
-                                        // an unbounded `seg_has` also saw a
-                                        // select opened BEFORE the template
-                                        // in this foreign segment/depth and
-                                        // wrongly ignored every start tag
-                                        // in the template contents.
+                                        // Bounded within the innermost
+                                        // template (seq > tpl_innermost_seq,
+                                        // like `seg_select_in_table_tpl`
+                                        // above): an unbounded `seg_has` also
+                                        // saw a select opened BEFORE the
+                                        // template in this foreign
+                                        // segment/depth and wrongly ignored
+                                        // every start tag in the template
+                                        // contents, and the outer
+                                        // `template_open_seq` bound alone
+                                        // still saw a select opened before a
+                                        // nested template.
                                         let in_select_ignored_tpl = foreign_html_stack
                                             .segment_rposition(foreign_stack.len(), "select")
                                             .is_some_and(|pos| {
-                                                foreign_html_stack.seq_at(pos) > template_open_seq
+                                                foreign_html_stack.seq_at(pos) > tpl_innermost_seq
                                             })
                                             && !matches!(
                                                 tname.as_str(),
@@ -8453,7 +8525,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         .and_then(|queries| {
             queries.iter().find(|q| {
                 q["queryKey"][0] == "workshop_browse"
-                    && number(&q["queryKey"][1]["appid"]) == u64::from(WALLPAPER_ENGINE_APP_ID)
+                    && exact_appid_matches(&q["queryKey"][1]["appid"])
             })
         })
         .context(
@@ -8497,39 +8569,18 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
     let empty_author: std::sync::Arc<str> = std::sync::Arc::from("");
     let mut items = Vec::new();
     for result in results {
-        if number(&result["consumer_appid"]) != u64::from(WALLPAPER_ENGINE_APP_ID) {
+        if !exact_appid_matches(&result["consumer_appid"]) {
             continue;
         }
         // Canonical Workshop id only (6–12 digits, leading zeros stripped, zero rejected),
-        // whether Steam sent it as a string or a number.
-        let raw_id = result["publishedfileid"]
-            .as_str()
-            .map(|s| s.trim().to_owned())
-            .or_else(|| result["publishedfileid"].as_u64().map(|n| n.to_string()))
-            .or_else(|| {
-                result["publishedfileid"]
-                    .as_f64()
-                    .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0)
-                    .map(|f| (f as u64).to_string())
-            })
-            .unwrap_or_default();
-        // A string id in float spelling ("2841928371.0") normalizes before the
-        // canonical digit check below — via exact decimal string arithmetic, not
-        // `f64` (which rounds ids above 2^53); the float parse remains only as a
-        // fallback for spellings the decimal parser rejects.
-        let raw_id = if crate::workshop_id::normalize_workshop_id(&raw_id).is_some() {
-            raw_id
-        } else if let Some(c) = canonical_uint_string(&raw_id) {
-            c
-        } else {
-            raw_id
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0)
-                .map(|f| (f as u64).to_string())
-                .unwrap_or(raw_id)
-        };
+        // whether Steam sent it as a string or a number — judged by the
+        // exact-decimal spelling (`exact_uint_string`): a string id in
+        // float spelling ("2841928371.0") canonicalizes via decimal
+        // string arithmetic, never via `f64` (which rounds ids above
+        // 2^53 and near-integer spellings onto a different id), and a
+        // float-typed bare number or a spelling the exact parser
+        // rejects ("1234567890.0000000001") yields no id at all.
+        let raw_id = exact_uint_string(&result["publishedfileid"]).unwrap_or_default();
         let Some(workshop_id) = crate::workshop_id::normalize_workshop_id(&raw_id) else {
             continue;
         };
@@ -8750,6 +8801,41 @@ mod tests {
         .replacen("<script", "<script data-x=don't", 1);
         let page = parse_browse_page(&html).unwrap();
         assert_eq!(page.items[0].preview.title, "Ocean");
+    }
+
+    #[test]
+    fn round54_appid_and_publishedfileid_use_exact_decimal_only() {
+        // Exact string spellings still count for both identity fields.
+        let html = fixture(json!([
+            {"publishedfileid":"1234567890.0","consumer_appid":"431960.0","title":"Ocean"}
+        ]));
+        let page = parse_browse_page(&html).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].preview.workshop_id, "1234567890");
+        // Near-integer spellings that f64 would round onto the identity
+        // are rejected: no f64 fallback for appid or publishedfileid.
+        for result in [
+            json!({"publishedfileid":"1234567890.0000000001","consumer_appid":431960,"title":"Ocean"}),
+            json!({"publishedfileid":"1234567890","consumer_appid":"431960.0000000001","title":"Ocean"}),
+            json!({"publishedfileid":1234567890.0,"consumer_appid":431960,"title":"Ocean"}),
+            json!({"publishedfileid":"1234567890","consumer_appid":431960.0,"title":"Ocean"}),
+        ] {
+            let html = fixture(json!([result]));
+            let page = parse_browse_page(&html).unwrap();
+            assert!(
+                page.items.is_empty(),
+                "non-exact identity spelling must yield no item: {html}"
+            );
+        }
+        assert_eq!(
+            exact_uint_string(&json!("4.3196e5")).as_deref(),
+            Some("431960")
+        );
+        assert_eq!(
+            exact_uint_string(&json!(431960)),
+            Some("431960".to_string())
+        );
+        assert_eq!(exact_uint_string(&json!(431960.0)), None);
     }
 
     #[test]
@@ -9159,6 +9245,37 @@ mod tests {
         // the template, and the real marker counts.
         let page = parse_browse_page(&format!(
             "<svg><foreignObject><template><select><style></template>{real}</style></select></template></foreignObject></svg>"
+        ))
+        .unwrap();
+        assert_eq!(page.items[0].preview.title, "Ocean");
+    }
+
+    #[test]
+    fn round54_template_foreign_in_select_bounded_by_innermost_template() {
+        let real = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
+        ]));
+        // A `select` opened inside the OUTER template but BEFORE a nested
+        // template (same foreign segment) must not put the nested
+        // template's contents in-select: bounding by the outer
+        // `template_open_seq` alone saw that select (seq greater than the
+        // outer template's) and ignored the nested `<style>`, so the
+        // `</template>`s spelled in its text closed both templates and
+        // the real marker counted. Bounded by the innermost template
+        // marker seq, the style enters raw text and the marker stays
+        // inert style text — no marker remains.
+        let page = format!(
+            "<svg><foreignObject><template><select><template><style></template></template>{real}</style></template></select></template></foreignObject></svg>"
+        );
+        assert!(
+            parse_browse_page(&page).is_err(),
+            "pre-nested-template select must not in-select-ignore the nested style"
+        );
+        // Control: a `select` opened INSIDE the nested template still
+        // in-select-ignores the style — it never enters raw text, the two
+        // `</template>`s close both templates, and the real marker counts.
+        let page = parse_browse_page(&format!(
+            "<svg><foreignObject><template><template><select><style></template></template>{real}</style></select></template></template></foreignObject></svg>"
         ))
         .unwrap();
         assert_eq!(page.items[0].preview.title, "Ocean");

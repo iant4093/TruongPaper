@@ -288,6 +288,11 @@ pub async fn playlist_delete(
                                     db::get_playlist(&conn, &playlist_id)
                                         .map(|playlist| (is_deleted, playlist.is_none()))
                                 });
+                            // Drop the guard before the successor arm
+                            // below re-reads under a fresh lock: taking
+                            // `state.db.lock()` again while this hold is
+                            // live deadlocks the delete.
+                            drop(conn);
                             match still_deleted {
                                 Ok((true, true)) => true,
                                 Ok(_) if drawn_deleted => {
@@ -307,25 +312,33 @@ pub async fn playlist_delete(
                                     // refresh drain rechecks under that
                                     // entry's apply lock that X is still
                                     // persisted there before drawing it.
-                                    let successor = {
-                                        let conn = state.db.lock();
-                                        let playlist_gone = db::get_playlist(&conn, &playlist_id)
-                                            .map(|p| p.is_none())
-                                            .unwrap_or(false);
-                                        playlist_gone
-                                            .then(|| match db::monitor_sources(&conn) {
-                                                Ok(sources) => sources.get(monitor_id).cloned(),
-                                                Err(err) => {
-                                                    tracing::warn!(
-                                                        "playlist_delete: could not read the \
-                                                         persisted successor source for \
-                                                         {monitor_id}: {err}"
-                                                    );
-                                                    None
-                                                }
-                                            })
-                                            .flatten()
-                                            .filter(|successor| {
+                                    // Successor = the DRAWN entry's
+                                    // persisted source (the span source
+                                    // this display actually draws), not
+                                    // this monitor's own persisted row:
+                                    // the queued refresh re-applies X on
+                                    // the drawn entry and rechecks that
+                                    // X is still persisted THERE.
+                                    let drawn = state.host.routed_entry_id(monitor_id);
+                                    // Fail closed: a re-read error (or a
+                                    // playlist that reappeared) queues
+                                    // nothing AND surfaces — the old
+                                    // `unwrap_or(false)`/warn-and-None
+                                    // silently skipped the display,
+                                    // leaving the deleted playlist drawn
+                                    // while the delete returned `Ok`.
+                                    let successor: Result<Option<WallpaperSource>, String> =
+                                        (|| {
+                                            let conn = state.db.lock();
+                                            if db::get_playlist(&conn, &playlist_id)
+                                                .map_err(|e| e.to_string())?
+                                                .is_some()
+                                            {
+                                                return Ok(None);
+                                            }
+                                            let sources = db::monitor_sources(&conn)
+                                                .map_err(|e| e.to_string())?;
+                                            Ok(sources.get(&drawn).cloned().filter(|successor| {
                                                 !source_is_deleted_playlist(
                                                     successor,
                                                     &deleted_source,
@@ -333,13 +346,23 @@ pub async fn playlist_delete(
                                                     Some(successor),
                                                     &WallpaperSource::PhotoApi,
                                                 )
-                                            })
-                                    };
-                                    if let Some(successor) = successor {
-                                        let drawn = state.host.routed_entry_id(monitor_id);
-                                        crate::commands::backup::queue_pending_monitor_refresh(
-                                            vec![(drawn, successor)],
-                                        );
+                                            }))
+                                        })();
+                                    match successor {
+                                        Ok(Some(successor)) => {
+                                            crate::commands::backup::queue_pending_monitor_refresh(
+                                                vec![(drawn, successor)],
+                                            );
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            let msg = format!(
+                                                "could not read the persisted successor source \
+                                                 for {monitor_id}: {err}"
+                                            );
+                                            first_error.get_or_insert_with(|| msg.clone());
+                                            tracing::warn!("playlist_delete: {msg}");
+                                        }
                                     }
                                     false
                                 }

@@ -749,7 +749,21 @@
   // until the next prune sweep, including closed/dropped ones. Dead and
   // closed refs are pruned on every sweep and at resume time.
   const suspendedContexts = new Set();
+  // Suspend-generation stamps (round-54): every host-suspend recording
+  // (`addSuspendedContext`, including a dedupe hit on an
+  // already-recorded context) advances the context's stamp. The thaw
+  // captures the stamp before `resume()` and drops the host-suspended
+  // record on success ONLY if the stamp is unchanged — a re-pause that
+  // landed while the resume promise was pending re-recorded the
+  // context (new stamp), and the stale success must not delete that
+  // fresh record (the next thaw would then never resume it).
+  const suspendedContextGenerations = new WeakMap();
+  let nextSuspendGeneration = 0;
+  function suspendGenerationOf(context) {
+    try { return suspendedContextGenerations.get(context); } catch { return undefined; }
+  }
   function addSuspendedContext(context) {
+    try { suspendedContextGenerations.set(context, ++nextSuspendGeneration); } catch {}
     // Dedupe by dereferenced identity: the same context reaches here from
     // several paths (ctor wrap, connect wrap, pause sweep) and each call
     // used to push a fresh WeakRef, accumulating duplicates per context.
@@ -1995,18 +2009,38 @@
       }
       return connect.apply(this, arguments);
     };
-    AudioNode.prototype.disconnect = function (destination, ...ports) {
+    AudioNode.prototype.disconnect = function (...args) {
       // Guarded destination resolution (round-52, twin of the connect
       // pre-reads): a throwing `context`/`destination` getter previously
       // escaped `disconnect` before the native disconnect was attempted.
       // Unknown resolution falls through to the native disconnect with
       // the caller's original arguments, which is always attempted.
-      let master;
+      // Output-first overloads (round-54): `disconnect(output)`,
+      // `disconnect(output, destination)`, and
+      // `disconnect(output, destination, input)` carry the destination
+      // SECOND — the old destination-first parse never matched
+      // `context.destination` there, so the native disconnect ran
+      // against the (never directly connected) destination while the
+      // real master-routed connection kept sounding. With no second
+      // argument the native disconnect-all-from-output already removes
+      // the master connection, so that form passes through verbatim.
+      let reroutedArgs;
       try {
         const context = this.context;
-        if (context && destination === context.destination) master = masterNodes.get(context);
+        if (context) {
+          const first = args[0];
+          if (typeof first === 'number') {
+            if (args.length > 1 && args[1] === context.destination) {
+              const master = masterNodes.get(context);
+              if (master) reroutedArgs = [first, master, ...args.slice(2)];
+            }
+          } else if (first && first === context.destination) {
+            const master = masterNodes.get(context);
+            if (master) reroutedArgs = [master, ...args.slice(1)];
+          }
+        }
       } catch {}
-      return master ? disconnect.call(this, master, ...ports) : disconnect.apply(this, arguments);
+      return reroutedArgs ? disconnect.call(this, ...reroutedArgs) : disconnect.apply(this, arguments);
     };
   }
   // Contexts constructed while paused start suspended (and are resumed on unpause with the
@@ -2998,8 +3032,13 @@
       smilRateHandle = null;
       if (paused || rate === 1) { smilRateLast = null; return; }
       const svgs = collectSmilSvgs().filter((svg) => {
+        // Throwing `animationsPaused` (round-54): UNKNOWN paused state
+        // skips only this svg this frame (the next frame retries),
+        // instead of treating it as running and stepping a timeline
+        // that may in fact be paused — mirroring the finite-time skip
+        // below.
         try { return !(typeof svg.animationsPaused === 'function' && svg.animationsPaused()); }
-        catch { return true; }
+        catch { return false; }
       });
       if (!svgs.length) { smilRateLast = null; return; }
       if (smilRateLast !== null && typeof time === 'number') {
@@ -4311,15 +4350,25 @@
         // and a non-promise return is an immediate success. The
         // rejection is consumed by the two-argument `then`, so a
         // failed resume never surfaces as an unhandled rejection.
+        // Suspend-generation stamp at resume time (round-54): the
+        // success legs below drop the record only if the stamp is
+        // unchanged — a re-pause (or any re-recording) since this
+        // resume started re-stamped the context, and this stale
+        // success must not delete that fresh record.
+        const suspendGenerationAtResume = suspendGenerationOf(context);
         let resumeResult;
         try { resumeResult = context.resume(); } catch { continue; }
         try {
           if (resumeResult && typeof resumeResult.then === 'function') {
             resumeResult.then(
-              () => { try { removeSuspendedContext(context); } catch {} },
+              () => {
+                try {
+                  if (suspendGenerationOf(context) === suspendGenerationAtResume) removeSuspendedContext(context);
+                } catch {}
+              },
               () => { /* failed resume: retained for the next thaw */ },
             );
-          } else {
+          } else if (suspendGenerationOf(context) === suspendGenerationAtResume) {
             removeSuspendedContext(context);
           }
         } catch { /* hostile thenable: retained */ }
@@ -4388,6 +4437,14 @@
           // the belt-and-braces for a *known* ended read).
           let ended = false;
           try { ended = element.ended; } catch { ended = false; }
+          // Play-generation stamp at replay time (round-54): the
+          // rejection cleanup below drops the element from
+          // `activeMedia` only if the stamp is unchanged — a deferred
+          // `play()` recorded while this replay was in flight (a
+          // re-pause + page play bumps `playGen` and re-tracks the
+          // element) supersedes this replay, and its stale rejection
+          // must not drop the freshly tracked element.
+          const playGenAtReplay = state?.playGen || 0;
           if (restartEnded && ended) {
             try { element.currentTime = 0; } catch {}
             // Rejection cleanup (round-53): a rejected thaw replay
@@ -4396,9 +4453,17 @@
             // from `activeMedia` with its spent intent, instead of
             // leaving it tracked for every later volume/rate sweep —
             // mirroring the wrapped play()'s rejection leg above.
-            element.play()?.catch(() => { try { activeMedia.delete(element); } catch {} });
+            element.play()?.catch(() => {
+              try {
+                if (((mediaIntentStates.get(element))?.playGen || 0) === playGenAtReplay) activeMedia.delete(element);
+              } catch {}
+            });
           } else if (!ended) {
-            element.play()?.catch(() => { try { activeMedia.delete(element); } catch {} });
+            element.play()?.catch(() => {
+              try {
+                if (((mediaIntentStates.get(element))?.playGen || 0) === playGenAtReplay) activeMedia.delete(element);
+              } catch {}
+            });
           } else {
             // Ended without a deferred-restart intent: the replay is
             // skipped and the intent is spent (round-49), but no

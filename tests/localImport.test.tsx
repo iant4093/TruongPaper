@@ -1589,4 +1589,50 @@ describe('round-52 #95 LocalImport CLOSED-trigger drag-off (touch/pen arm + thro
     expect(trigger.getAttribute('aria-expanded')).toBe('false');
     expect(screen.queryByRole('menu')).toBeNull();
   });
+
+  it('round-54 #95: closed-trigger POINTERCANCEL between press and release — a same-pointer pointercancel drops the pending press (later outside release arms nothing, retargeted click OPENS); a DIFFERENT-pointer cancel does NOT drop it (release still arms suppression, click swallowed)', async () => {
+    render(<LocalImport />);
+    const trigger = screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    // Same-pointer cancel (touch press id 96): pending dropped.
+    dispatchPointer52('pointerdown', trigger, { pointerId: 96, clientX: 10, clientY: 10, pointerType: 'touch' });
+    dispatchPointer52('pointercancel', document.body, { pointerId: 96, clientX: 10, clientY: 10, pointerType: 'touch' });
+    dispatchPointer52('pointerup', document.body, { pointerId: 96, clientX: 500, clientY: 50, pointerType: 'touch' });
+    dispatchClick52(trigger);
+    await act(async () => {});
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.queryByRole('menu')).toBeTruthy();
+    await act(async () => { fireEvent.click(trigger); }); // close it
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    // Different-pointer cancel (press 97, cancel 98): pending SURVIVES the
+    // cancel (pointer-id guard), so the outside release still arms.
+    dispatchPointer52('pointerdown', trigger, { pointerId: 97, clientX: 10, clientY: 10, pointerType: 'touch' });
+    dispatchPointer52('pointercancel', document.body, { pointerId: 98, clientX: 10, clientY: 10, pointerType: 'touch' });
+    dispatchPointer52('pointerup', document.body, { pointerId: 97, clientX: 500, clientY: 50, pointerType: 'touch' });
+    dispatchClick52(trigger);
+    await act(async () => {});
+    expect(trigger.getAttribute('aria-expanded')).toBe('false'); // swallowed by the still-armed suppression
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('round-54 #95: closed-trigger VISIBILITYCHANGE (hidden) between press and release — hiding the document drops the pending press (later outside release arms nothing, retargeted click OPENS; next genuine click closes)', async () => {
+    render(<LocalImport />);
+    const trigger = screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    dispatchPointer52('pointerdown', trigger, { pointerId: 99, clientX: 10, clientY: 10, pointerType: 'touch' });
+    Object.defineProperty(document, 'hidden', { configurable: true, get() { return true; } });
+    try {
+      await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    } finally {
+      Reflect.deleteProperty(document, 'hidden');
+    }
+    dispatchPointer52('pointerup', document.body, { pointerId: 99, clientX: 500, clientY: 50, pointerType: 'touch' });
+    dispatchClick52(trigger);
+    await act(async () => {});
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.queryByRole('menu')).toBeTruthy();
+    await act(async () => { fireEvent.click(trigger); });
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
 });

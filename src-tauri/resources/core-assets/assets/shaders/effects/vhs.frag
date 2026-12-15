@@ -20,7 +20,12 @@ float tpVhsHash12(vec2 p) {
 
 // Tape look: line jitter, a rolling tracking band, colour bleed, scanlines and noise.
 void main() {
-	float t = g_Time * g_Speed;
+	// Wrap the phase: t feeds the 30 Hz tick hash, the fract() band
+	// (period 10 in t) and the grain hash — 3600 s is a whole number
+	// of ticks (108000) and band cycles (360), so both phased uses
+	// are exact across the wrap, and the hash inputs stay in the
+	// well-conditioned range instead of decaying with g_Time.
+	float t = mod(g_Time * g_Speed, 3600.0);
 	float lines = max(g_Texture0Resolution.w, 1.0) * 0.5;
 	float row = floor(v_TexCoord.y * lines);
 	float jitter = (tpVhsHash12(vec2(row, floor(t * 30.0))) - 0.5) * 0.004;

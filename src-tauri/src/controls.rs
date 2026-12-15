@@ -769,12 +769,13 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
             // command and `next_wallpaper_now`.
             // A scheduler reset pending for this monitor (source change /
             // playlist restart / restore, an entry-less deferred restart, or a
-            // playlist-restart manual note still queued in the scheduler —
-            // drained notes reset to the first item on the next tick, which
-            // then requeues this forced Next) re-seeds the index before the
-            // forced Next is applied, so the simulation must start from the
-            // reset index, not the raw one.
-            // One atomic snapshot (live mirror + both restart flags under
+            // playlist-restart manual note still queued in the scheduler, or
+            // one already drained this tick but carried by neither mirror
+            // flag — drained notes reset to the first item on the next tick,
+            // which then requeues this forced Next) re-seeds the index before
+            // the forced Next is applied, so the simulation must start from
+            // the reset index, not the raw one.
+            // One atomic snapshot (live mirror + every restart flag under
             // the scheduler's locks together): reading the accessors
             // separately could mix a drained note's before/after states
             // and miss or invent the pending reset.
@@ -793,6 +794,7 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
                 Some(s) if s.restore_pending => PendingReset::RestoreCurrent,
                 _ if reset_snapshot.entryless_playlist_restart_pending => PendingReset::FirstItem,
                 _ if reset_snapshot.queued_playlist_restart_pending => PendingReset::FirstItem,
+                _ if reset_snapshot.drained_playlist_restart_pending => PendingReset::FirstItem,
                 _ => PendingReset::None,
             };
             // A queued non-restart manual note (own or routed) reverts the

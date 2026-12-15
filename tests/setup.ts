@@ -291,6 +291,19 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       // defines) hold no item — reads stay undefined like the native
       // no-op define, never the backing's placeholder value.
       if (typeof prop === 'string' && invariantShadows.has(prop) && !shadowProps.has(prop) && !data.has(prop)) return undefined;
+      // Round-54 #98: a SET-ONLY accessor shadow's named read must stay
+      // undefined even after an item landed — the [[Get]] invariant
+      // requires undefined for a getter-less accessor backing (reporting
+      // the Map value THROWS). getItem still shows the landed item.
+      if (typeof prop === 'string' && accessorShadows.has(prop) && accessorShadows.get(prop)!.get === undefined) return undefined;
+      // Round-54 #98: a writable:false GENERIC invariant shadow's named
+      // read stays frozen at the target backing value (undefined) even
+      // after an item landed via setItem/assignment — reporting the Map
+      // value would trip the Proxy [[Get]] invariant and THROW on read.
+      if (typeof prop === 'string' && invariantShadows.has(prop) && shadowMeta.get(prop)?.writable === false) {
+        const targetDesc = Object.getOwnPropertyDescriptor(target, prop);
+        return targetDesc && 'value' in targetDesc ? targetDesc.value : undefined;
+      }
       if (typeof prop === 'string' && !isReservedOnChain(target, prop) && data.has(prop)) return data.get(prop);
       return Reflect.get(target, prop, receiver);
     },
@@ -318,6 +331,32 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       // `length` simply refuses), exactly like the native Storage.
       // Only writes ON the stub itself route to the item Map below.
       if (receiver !== sessionStorageStub) {
+        // Round-54 #98: SHADOWED props must not intercept an inherited
+        // write. Reflect.set onto the target would invoke an accessor
+        // shadow's backing setter (storing into the stub's item Map —
+        // the storage itself gains an item from a CHILD's write) or
+        // refuse outright on a writable:false data shadow. Native
+        // parity: the write lands as an OWN data property on the
+        // receiver and the storage stays untouched.
+        const isAccessorShadow = typeof prop === 'string'
+          ? accessorShadows.has(prop)
+          : symbolAccessorShadows.has(prop);
+        const dataShadowWritable = typeof prop === 'string'
+          ? (shadowProps.has(prop) || invariantShadows.has(prop) ? shadowMeta.get(prop)?.writable !== false : undefined)
+          : (symbolShadows.has(prop) ? symbolShadows.get(prop)?.writable !== false : undefined);
+        if (receiver !== null && (typeof receiver === 'object' || typeof receiver === 'function')
+          && (isAccessorShadow || dataShadowWritable === false)) {
+          Object.defineProperty(receiver as object, prop, {
+            value, writable: true, enumerable: true, configurable: true,
+          });
+          // Accessor backing (setter installed): a truish report is
+          // invariant-legal. Writable:false DATA backing: returning true
+          // would trip the [[Set]] invariant (target value unchanged), so
+          // report failure honestly — the receiver-side own property has
+          // already landed (round-54 #98 forced shape: strict assignment
+          // raises, the child's own value sticks, storage untouched).
+          return isAccessorShadow;
+        }
         return Reflect.set(_target, prop, value, receiver);
       }
       if (typeof prop === 'string') {
@@ -333,9 +372,20 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
         // ordinary read-only TypeError AFTER the item landed in the Map
         // (getItem reads it; the named read stays frozen at the shadow
         // value per the get trap above — the round-53 forced divergence).
-        if (shadowProps.has(prop) && shadowMeta.get(prop)?.writable === false) return false;
+        // Round-54 #98: a writable:false GENERIC invariant shadow gets
+        // the same honest-failure report (the item still landed above;
+        // returning true would trip the [[Set]] invariant instead of
+        // surfacing the ordinary read-only TypeError).
+        if ((shadowProps.has(prop) || invariantShadows.has(prop)) && shadowMeta.get(prop)?.writable === false) return false;
         return true;
       }
+      // Round-54 #98: a writable:false SYMBOL shadow refuses the write
+      // WITHOUT landing — unlike the string twin there is no getItem
+      // escape hatch, and updating the side map would desync the read/
+      // descriptor from the non-writable target backing (every later
+      // descriptor read would trip the invariant). Honest failure:
+      // strict-mode assignment raises the ordinary read-only TypeError.
+      if (symbolShadows.get(prop)?.writable === false) return false;
       // Round-47 #98: symbol-named writes store the RAW value on the side
       // map (native ordinary-backing parity): readback/has/descriptor see
       // it, string-item views (length/keys/getItem) never do.

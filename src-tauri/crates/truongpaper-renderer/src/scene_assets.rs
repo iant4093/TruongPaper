@@ -203,12 +203,25 @@ const ASSET_ROOT_DATA_KEYS: &[&str] = &[
 /// [`unwrap_value`] with the failure-path multi-key unwrap applied
 /// when the result is still an object: the scalar-position variant
 /// (mirroring `authored_convertible`'s conversion-failure branch).
+/// Sole-element arrays step too (`["x"]`, `{"value": ["x"]}` after a
+/// failure landing, `[[1]]`): a one-element array in a scalar
+/// position is the authored scalar, and the fixed-point loop keeps
+/// sole/failure crossings (`[{"value": …}]`, `{"value": […],
+/// "extra": …}`) unwrapping to the same scalar every spelling
+/// reaches.
 pub(crate) fn scalar_unwrapped(v: &Value) -> &Value {
-    let u = unwrap_value(v);
-    if matches!(u, Value::Object(_)) {
-        failure_value_member_unwrap(u)
-    } else {
-        u
+    let mut u = v;
+    loop {
+        let u1 = unwrap_value(u);
+        let next = match u1 {
+            Value::Array(items) if items.len() == 1 => &items[0],
+            Value::Object(_) => failure_value_member_unwrap(u1),
+            other => other,
+        };
+        if std::ptr::eq(next, u) {
+            return next;
+        }
+        u = next;
     }
 }
 
@@ -625,14 +638,20 @@ fn parse_combos(v: &Value) -> HashMap<String, i32> {
             }
         }
     }
-    // Whole-map failure-unwrap behind the empty-gated fallback below:
-    // a multi-key wrapper (`{"value":{"MASK":1},"extra":…}`) is not an
-    // object map to `unwrap_value`, so the raw/unwrapped candidates
-    // parse to nothing and the failure-unwrapped inner map is the
-    // real combos map (mirroring the schema `combos_map`).
+    // Whole-map failure candidates BEFORE the raw candidates: a
+    // multi-key wrapper (`{"value":{"MASK":1},"extra":9}`) parses its
+    // filler entries (`extra: 9`) to a spurious non-empty map, so as
+    // a fallback behind raw it never won — the failure-unwrapped
+    // inner map is the authored combos map (mirroring the schema
+    // `combos_map`) and is tried first (empty-gated by the loop
+    // below, so a legit map whose failure landing parses to nothing
+    // still falls back to raw). The sole×failure cross candidates
+    // get the same priority for the same reason.
+    let mut failure_entries: Option<&Vec<(String, Value)>> = None;
     if let Some(Value::Object(entries)) =
         get_unwrapped(v, "combos").map(failure_value_member_unwrap)
     {
+        failure_entries = Some(entries);
         if !candidates.iter().any(|c| std::ptr::eq(*c, entries)) {
             candidates.push(entries);
         }
@@ -722,12 +741,28 @@ fn parse_combos(v: &Value) -> HashMap<String, i32> {
             }
         }
     }
+    let cross_priority = cross_candidates.clone();
     candidates.extend(cross_candidates);
     if let Some(Value::Object(entries)) = sole_array_whole_field(v, "combos") {
         if !candidates.iter().any(|c| std::ptr::eq(*c, entries)) {
             candidates.push(entries);
         }
     }
+    // Failure/cross candidates first (see above), then the plain
+    // raw/unwrapped/sole candidates in their original order.
+    let candidates: Vec<&Vec<(String, Value)>> = {
+        let mut ordered: Vec<&Vec<(String, Value)>> = Vec::new();
+        for entries in failure_entries
+            .into_iter()
+            .chain(cross_priority.iter().copied())
+            .chain(candidates.iter().copied())
+        {
+            if !ordered.iter().any(|c| std::ptr::eq(*c, entries)) {
+                ordered.push(entries);
+            }
+        }
+        ordered
+    };
     let mut out = HashMap::new();
     for entries in candidates {
         out = parse_entries(entries);
@@ -1218,24 +1253,27 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
         // instead of collapsing to a bare array of scalars. The unwrapped
         // form is the fallback only when the raw map parses to nothing
         // (the binding/wrapper spelling `{"value": {"x": 1}}`).
+        // Whole-field failure candidate BEFORE the raw candidate
+        // (empty-gated by the candidate loop below, first non-empty
+        // parse wins): a multi-key wrapper (`{"value": {…conditions…},
+        // "extra": …}`) is preserved by `unwrap_value`, so behind raw
+        // its filler entries won over the failure-unwrapped `value`
+        // member holding the authored conditions map/list. Raw-first
+        // sole-`value` handling below is preserved by the empty-gate:
+        // a legit combo literally named `value` (`{"value": [1, 2]}`)
+        // has no failure landing distinct from the unwrapped form.
+        let failed = failure_value_member_unwrap(unwrapped);
         let mut candidates: Vec<&Value> = Vec::new();
-        if matches!(selected, Value::Object(_)) {
+        if matches!(failed, Value::Array(_) | Value::Object(_)) {
+            candidates.push(failed);
+        }
+        if matches!(selected, Value::Object(_))
+            && !candidates.iter().any(|c| std::ptr::eq(*c, selected))
+        {
             candidates.push(selected);
         }
         if !candidates.iter().any(|c| std::ptr::eq(*c, unwrapped)) {
             candidates.push(unwrapped);
-        }
-        // Whole-field failure candidate, empty-gated by the candidate
-        // loop below (first non-empty parse wins): a multi-key wrapper
-        // (`{"value": {…conditions…}, "extra": …}`) is preserved by
-        // `unwrap_value`, so the raw/unwrapped candidates parse its
-        // filler entries to nothing while the failure-unwrapped
-        // `value` member holds the authored conditions map/list.
-        let failed = failure_value_member_unwrap(unwrapped);
-        if matches!(failed, Value::Array(_) | Value::Object(_))
-            && !candidates.iter().any(|c| std::ptr::eq(*c, failed))
-        {
-            candidates.push(failed);
         }
         // A sole-`value` wrapper whose raw map parses to ONLY a spurious
         // `value`-named condition (`{"value": {"x": 1}}` — the wrapper
@@ -1255,7 +1293,7 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
                 "value" | "user" | "script" | "scriptproperties"
             )));
         let mut only_value_fallback: Option<Vec<EffectCondition>> = None;
-        for (cand_idx, raw) in candidates.iter().enumerate() {
+        for raw in candidates.iter() {
             let raw = *raw;
             let mut tmp: Vec<EffectCondition> = Vec::new();
             match raw {
@@ -1280,6 +1318,16 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
                         // literally named `value` keeps the whole-item
                         // parse below.
                         let item = unwrap_value(raw_item);
+                        // Gated failure-unwrap: only MAP-SHAPED inners
+                        // unwrap (a conditions map, a named condition,
+                        // or a condition list — through sole arrays).
+                        // A single comparison spec (`{"op": "ge",
+                        // "value": 4}`) is NOT map-shaped: unwrapping
+                        // it into the item parse lost the op (the
+                        // entries parse read it as a `value`-named
+                        // default-eq condition), so such items keep
+                        // the whole-item parse where the `value`
+                        // entry types by the spec itself.
                         let is_wrapper_item = match item {
                             Value::Object(entries) => {
                                 get_str(item, "name").is_none()
@@ -1288,10 +1336,30 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
                                         .rev()
                                         .find(|(k, _)| k == "value")
                                         .is_some_and(|(_, val)| {
-                                            matches!(
-                                                unwrap_value(val),
-                                                Value::Object(_) | Value::Array(_)
-                                            )
+                                            let mut shape = unwrap_value(val);
+                                            loop {
+                                                match shape {
+                                                    Value::Array(items) if items.len() == 1 => {
+                                                        shape = unwrap_value(&items[0]);
+                                                    }
+                                                    _ => break,
+                                                }
+                                            }
+                                            match shape {
+                                                Value::Array(_) => true,
+                                                Value::Object(spec_entries) => {
+                                                    get_str(shape, "name").is_some()
+                                                        || !spec_entries.iter().all(|(k, _)| {
+                                                            matches!(
+                                                                k.as_str(),
+                                                                "op" | "value"
+                                                                    | "condition"
+                                                                    | "name"
+                                                            )
+                                                        })
+                                                }
+                                                _ => false,
+                                            }
                                         })
                             }
                             _ => false,
@@ -1411,7 +1479,12 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
                 // fallback is returned unchanged below.
                 let is_binding_key_name =
                     |n: &str| matches!(n.trim(), "value" | "user" | "script" | "scriptproperties");
+                // The demotion applies only to the raw wrapper
+                // candidate itself (pointer identity, now that the
+                // failure candidate leads the list — index > 0 no
+                // longer identifies the unwrapped/failure forms).
                 let only_value = sole_value_wrapper
+                    && std::ptr::eq(raw, selected)
                     && !tmp.is_empty()
                     && tmp.iter().all(|c| is_binding_key_name(&c.name))
                     && !legit_value_with_op;
@@ -1423,7 +1496,8 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
                 // the raw wrapper's spurious `value` entry held as the
                 // fallback — the fallback demotion applies only to the
                 // raw (wrapper) candidate.
-                let is_unwrapped_candidate = cand_idx > 0;
+                let is_unwrapped_candidate =
+                    std::ptr::eq(raw, unwrapped) || std::ptr::eq(raw, failed);
                 if !only_value || is_unwrapped_candidate {
                     return tmp;
                 }
@@ -2324,5 +2398,79 @@ mod round52_tests {
         assert_eq!(f.conditions.len(), 1, "{:?}", f.conditions);
         assert_eq!(f.conditions[0].name, "BLUR");
         assert_eq!(f.conditions[0].value, 2.0);
+    }
+}
+
+#[cfg(test)]
+mod round54_tests {
+    use super::*;
+
+    #[test]
+    fn round54_scalar_unwrapped_sole_array_step() {
+        assert_eq!(
+            scalar_unwrapped(&Value::parse(r#"["x"]"#).unwrap()).as_str(),
+            Some("x")
+        );
+        assert_eq!(
+            scalar_unwrapped(&Value::parse(r#"[[1]]"#).unwrap()).as_f64(),
+            Some(1.0)
+        );
+        assert_eq!(
+            scalar_unwrapped(&Value::parse(r#"{"value":["x"],"extra":1}"#).unwrap()).as_str(),
+            Some("x")
+        );
+        assert_eq!(
+            scalar_unwrapped(&Value::parse(r#"[{"value":2}]"#).unwrap()).as_f64(),
+            Some(2.0)
+        );
+        // Multi-element arrays stay arrays (list positions unaffected).
+        assert!(matches!(
+            scalar_unwrapped(&Value::parse(r#"[1,2]"#).unwrap()),
+            Value::Array(_)
+        ));
+    }
+
+    #[test]
+    fn round54_combos_failure_before_raw_numeric_filler() {
+        // Numeric filler (`extra: 9`) used to win over the real inner
+        // map as a spurious combo; the failure candidate now leads.
+        let v = Value::parse(r#"{"combos":{"value":{"MASK":1},"extra":9}}"#).unwrap();
+        let combos = parse_combos(&v);
+        assert_eq!(combos.get("MASK"), Some(&1), "{combos:?}");
+        assert!(!combos.contains_key("extra"), "{combos:?}");
+        // A legit combos map (no wrapper) is unaffected.
+        let v = Value::parse(r#"{"combos":{"MASK":1,"BLUR":0}}"#).unwrap();
+        let combos = parse_combos(&v);
+        assert_eq!(combos.get("MASK"), Some(&1));
+        assert_eq!(combos.get("BLUR"), Some(&0));
+    }
+
+    #[test]
+    fn round54_conditions_failure_before_raw_and_gated_items() {
+        // Failure candidate before raw: the wrapper's filler entry
+        // (`extra` with a numeric value parses as a condition) must
+        // not shadow the authored inner map.
+        let v = Value::parse(r#"{"conditions":{"value":{"BLUR":2},"extra":9}}"#).unwrap();
+        let out = parse_conditions(&v);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].name, "BLUR");
+        // Gated item unwrap: an unnamed wrapper item whose value is a
+        // single comparison spec keeps the whole-item parse (the
+        // `value` entry types by the spec's op, not default-eq).
+        let v =
+            Value::parse(r#"{"conditions":[{"value":{"op":"ge","value":4},"extra":1}]}"#).unwrap();
+        let out = parse_conditions(&v);
+        assert!(
+            out.iter()
+                .any(|c| c.name == "value" && c.op == "ge" && c.value == 4.0),
+            "{out:?}"
+        );
+        // A map-shaped inner still unwraps through the gate.
+        let v = Value::parse(r#"{"conditions":[{"value":{"BLUR":3},"extra":1}]}"#).unwrap();
+        let out = parse_conditions(&v);
+        assert!(
+            out.iter().any(|c| c.name == "BLUR" && c.value == 3.0),
+            "{out:?}"
+        );
     }
 }

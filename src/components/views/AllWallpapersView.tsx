@@ -4,7 +4,7 @@ import { compareWallpapers, isApplicationWallpaperType, isCancelMessage, useAppS
 import { toast } from '../../store/feedback';
 import { WALLPAPER_TYPE_LABEL, OFFLINE_NOTICE, offlinePhotosForDisplay, photoPreviewSrc, plural, rustTrim, wallpaperPreviewSrc } from '../../lib/format';
 import { useSlashToFocus } from '../../lib/hooks';
-import type { MonitorInfo, PhotoItem, Playlist, WallpaperItem, WallpaperSource, WallpaperType } from '../../types/ipc';
+import type { MonitorInfo, PhotoItem, PhotoStatus, Playlist, WallpaperItem, WallpaperSource, WallpaperType } from '../../types/ipc';
 import { Dropdown } from '../Dropdown';
 import { LocalImport } from '../LocalImport';
 import { ViewHeader, SegmentedControl } from '../ui';
@@ -293,7 +293,16 @@ export const AllWallpapersView: React.FC<{
   const playlists = useAppStore((s) => s.playlists);
   const selectPlaylist = useAppStore((s) => s.selectPlaylist);
   const photoStatus = useAppStore((s) => s.photoStatus);
-  const matchOrientation = useAppStore((s) => s.settings?.skipMismatchedOrientation ?? true);
+  // Guarded selector: a throwing settings/skipMismatchedOrientation read
+  // inside the zustand selector (which runs on every store emission) reads
+  // as the default (true) instead of throwing every emission; a present
+  // non-boolean likewise falls back to the default.
+  const matchOrientation = useAppStore((s) => {
+    try {
+      const raw: unknown = (s.settings as { skipMismatchedOrientation?: unknown } | null | undefined)?.skipMismatchedOrientation;
+      return typeof raw === 'boolean' ? raw : true;
+    } catch { return true; }
+  });
   const monitors = useAppStore((s) => s.monitors);
   const selectedMonitorId = useAppStore((s) => s.selectedMonitorId);
   const selectWallpaper = useAppStore((s) => s.selectWallpaper);
@@ -334,24 +343,46 @@ export const AllWallpapersView: React.FC<{
   const safePlaylistsList: Playlist[] = (() => {
     try { return Array.isArray(playlists) ? playlists : []; } catch { return []; }
   })();
-  const activeMonitor = ((): MonitorInfo | undefined => {
+  // Guarded length snapshot: `safePlaylistsList.length` on a hostile
+  // array/proxy (throwing length getter) must read as 0 instead of
+  // throwing the filter derivation/render that consults it.
+  const safePlaylistsCount: number = ((): number => {
+    try {
+      const len: unknown = (safePlaylistsList as { length?: unknown }).length;
+      return typeof len === 'number' && Number.isFinite(len) && len > 0 ? Math.floor(len) : 0;
+    } catch { return 0; }
+  })();
+  // Active-monitor + monID snapshot, captured INSIDE the find: each
+  // entry's monitorId is read once by the predicate — the matching
+  // entry's captured string (or, when nothing matches, the fallback
+  // first entry's captured string) IS activeMonitorId, with no second
+  // read of the found monitor that could throw/change between the find
+  // and this derivation.
+  const activeMonitorSnapshot: { monitor: MonitorInfo | undefined; monitorId: string | undefined } = ((): { monitor: MonitorInfo | undefined; monitorId: string | undefined } => {
     try {
       const list: unknown = monitors;
-      if (!Array.isArray(list)) return undefined;
-      return list.find((m) => {
-        try { return !!m && typeof m === 'object' && (m as { monitorId?: unknown }).monitorId === selectedMonitorId; } catch { return false; }
-      }) ?? list[0];
-    } catch { return undefined; }
+      if (!Array.isArray(list)) return { monitor: undefined, monitorId: undefined };
+      let capturedId: string | undefined;
+      let fallbackId: string | undefined;
+      let fallbackCaptured = false;
+      const found = list.find((m) => {
+        try {
+          if (!m || typeof m !== 'object') return false;
+          const mid: unknown = (m as { monitorId?: unknown }).monitorId;
+          const midStr = typeof mid === 'string' && mid ? mid : undefined;
+          if (!fallbackCaptured) { fallbackCaptured = true; fallbackId = midStr; }
+          if (mid === selectedMonitorId) { capturedId = midStr; return true; }
+          return false;
+        } catch { return false; }
+      });
+      if (found) return { monitor: found as MonitorInfo, monitorId: capturedId };
+      let first: unknown;
+      try { first = list[0]; } catch { first = undefined; }
+      return { monitor: first as MonitorInfo | undefined, monitorId: fallbackCaptured ? fallbackId : undefined };
+    } catch { return { monitor: undefined, monitorId: undefined }; }
   })();
-  // Guarded monID snapshot INSIDE its own IIFE: the found monitor's id is
-  // read once here (a throwing/non-string read reads as no monitor)
-  // instead of a bare `activeMonitor?.monitorId` dereference in render.
-  const activeMonitorId: string | undefined = ((): string | undefined => {
-    try {
-      const raw: unknown = (activeMonitor as { monitorId?: unknown } | undefined)?.monitorId;
-      return typeof raw === 'string' && raw ? raw : undefined;
-    } catch { return undefined; }
-  })();
+  const activeMonitor = activeMonitorSnapshot.monitor;
+  const activeMonitorId: string | undefined = activeMonitorSnapshot.monitorId;
   // Guarded source snapshot (kind + identity read once into a plain copy):
   // render reads only this snapshot, never the live source object whose
   // getters could throw/change between tiles.
@@ -399,11 +430,19 @@ export const AllWallpapersView: React.FC<{
     try {
       const validCurrent = validPhotoPreviewRow(currentPhoto);
       if (validCurrent) return photoPreviewSrc(validCurrent);
-      const rawQueue: unknown = photoStatus?.unusedQueue;
+      const rawQueue: unknown = ((): unknown => {
+        try { return photoStatus?.unusedQueue; } catch { return undefined; }
+      })();
       const queue = Array.isArray(rawQueue)
         ? rawQueue.flatMap((entry) => { const valid = validPhotoPreviewRow(entry); return valid ? [valid] : []; })
         : [];
-      const sanitizedStatus = photoStatus ? { ...photoStatus, unusedQueue: queue } : photoStatus;
+      // Guarded snapshot fields, NO `{ ...photoStatus }` spread: a spread
+      // reads every enumerable own field of the live status (one throwing
+      // getter anywhere — even on a field nobody consumes — would throw
+      // the memo, and hostile fields would be copied verbatim).
+      // offlinePhotosForDisplay reads only `unusedQueue`, so the snapshot
+      // carries exactly that one plain field.
+      const sanitizedStatus = photoStatus ? ({ unusedQueue: queue } as PhotoStatus) : photoStatus;
       const displayQueue = offlinePhotosForDisplay(sanitizedStatus, activeMonitor, matchOrientation);
       const firstValid = Array.isArray(displayQueue)
         ? displayQueue.map((entry) => validPhotoPreviewRow(entry)).find((entry) => entry !== undefined)
@@ -474,7 +513,7 @@ export const AllWallpapersView: React.FC<{
   // Selection normalized through the same canonical key as installed types,
   // so a padded/cased stored selection still matches its installed entries.
   const normalizedSelectedFilter = canonicalWallpaperType(selectedFilter) as LibraryFilter;
-  const filter = normalizedSelectedFilter === 'all' || normalizedSelectedFilter === 'favorites' || (normalizedSelectedFilter === 'playlists' && safePlaylistsList.length > 0) || installedTypes.has(normalizedSelectedFilter as WallpaperType) ? normalizedSelectedFilter : 'all';
+  const filter = normalizedSelectedFilter === 'all' || normalizedSelectedFilter === 'favorites' || (normalizedSelectedFilter === 'playlists' && safePlaylistsCount > 0) || installedTypes.has(normalizedSelectedFilter as WallpaperType) ? normalizedSelectedFilter : 'all';
   // Mirror for async settles: a favorite write settling after a filter
   // switch must judge the CURRENT filter, not the click-time one.
   const filterRef = useRef(filter);
@@ -1820,7 +1859,15 @@ export const AllWallpapersView: React.FC<{
     // <path> inside its button) has closest() too, and requiring
     // HTMLElement misread in-card star presses as outside — clearing the
     // pointerdown record the WKWebView favorite recovery depends on.
-    const card = event.target instanceof Element ? event.target.closest?.('.wallpaper-card') : null;
+    // Guarded closest/getAttribute reads: a hostile/fake event target
+    // (throwing closest/getAttribute) reads as no card instead of
+    // escaping the root capture tracker into the event dispatch.
+    const card = ((): Element | null => {
+      try {
+        const target: unknown = event.target;
+        return target instanceof Element ? target.closest?.('.wallpaper-card') ?? null : null;
+      } catch { return null; }
+    })();
     if (!card) {
       // A pointer press (or a focus move) outside every card supersedes any
       // earlier pointerdown-inside record for the favorite initiation check:
@@ -1828,7 +1875,11 @@ export const AllWallpapersView: React.FC<{
       if (event.type === 'pointerdown' || event.type === 'focusin' || event.type === 'focus') favoritePointerCardRef.current.clear();
       return;
     }
-    const id = card.getAttribute('data-workshop-id') ?? card.getAttribute('data-wallpaper-id');
+    const id = ((): string | null => {
+      try { return card.getAttribute('data-workshop-id'); } catch { return null; }
+    })() ?? ((): string | null => {
+      try { return card.getAttribute('data-wallpaper-id'); } catch { return null; }
+    })();
     if (!id) return;
     // A pointer press / focus move landing in THIS card supersedes every
     // other card's pointer record: a later dispatched favorite for A must
@@ -1878,9 +1929,20 @@ export const AllWallpapersView: React.FC<{
     };
   }, []);
   const handleRootFocusCapture = useCallback((event: React.FocusEvent) => {
-    const card = (event.target as HTMLElement).closest?.('.wallpaper-card.is-downloading');
+    // Guarded closest/getAttribute reads (tracker): a non-Element or
+    // hostile event target (throwing target/closest/getAttribute) reads
+    // as no downloading card instead of escaping the focus tracker.
+    const card = ((): Element | null => {
+      try {
+        const target: unknown = event.target;
+        return target instanceof Element ? target.closest?.('.wallpaper-card.is-downloading') ?? null : null;
+      } catch { return null; }
+    })();
+    const cardWorkshopId = ((): string | null => {
+      try { return card?.getAttribute?.('data-workshop-id') ?? null; } catch { return null; }
+    })();
     downloadCardHadFocusRef.current = !!card;
-    focusedDownloadIdRef.current = card?.getAttribute?.('data-workshop-id') ?? null;
+    focusedDownloadIdRef.current = cardWorkshopId;
     // Focus returning to this card clears its retained away record, and
     // the captured element refreshes to the live (possibly remounted) card.
     if (focusedDownloadIdRef.current) {
@@ -1888,7 +1950,7 @@ export const AllWallpapersView: React.FC<{
       if (card) downloadCardElRef.current.set(focusedDownloadIdRef.current, card);
       noteDownloadCardFocusLanding(focusedDownloadIdRef.current);
     }
-    refreshLiveCardEls(event);
+    try { refreshLiveCardEls(event); } catch { /* tracker refresh is best-effort */ }
   }, [refreshLiveCardEls]);
 
   // Offline-retry away tracking: a pointer/wheel/focus move outside the
@@ -1956,7 +2018,7 @@ export const AllWallpapersView: React.FC<{
   // Only LIVE downloads (downloading/error, from the sanitized snapshot)
   // keep the library non-empty: a completed/cancelled/unknown entry is
   // terminal and must not suppress the empty state.
-  const emptyLibrary = loaded && !loadFailed && playlistsLoaded && safeWallpapersList.length === 0 && safePlaylistsList.length === 0
+  const emptyLibrary = loaded && !loadFailed && playlistsLoaded && safeWallpapersList.length === 0 && safePlaylistsCount === 0
     && ![...sanitizedDownloadStates(downloadsById).values()].some((d) => d?.state === 'downloading' || d?.state === 'error');
   // When the empty state unmounts (e.g. after an import from it), focus would fall to
   // <body>; move it to the search box instead.
@@ -2337,14 +2399,14 @@ export const AllWallpapersView: React.FC<{
           <input ref={searchRef} aria-label="Search library" placeholder="Search title or type  (press /)" value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Escape' && query && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) { e.stopPropagation(); setQuery(''); } }} />
-          {query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); searchRef.current?.focus(); }}><X size={13} /></button>}
+          {query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); safeFocusElement(searchRef.current); }}><X size={13} /></button>}
         </label>
         <div className="library-sort"><Dropdown<LibrarySort> label="Sort library" value={sort} options={SORT_OPTIONS} onChange={setSort} /></div>
       </div>
       <div className="library-filters">
         <SegmentedControl<LibraryFilter> label="Library filter" value={selectedFilter}
           options={[['all', 'All'], ['favorites', favoriteCount ? `Favorites (${favoriteCount})` : 'Favorites'],
-            ...(safePlaylistsList.length || selectedFilter === 'playlists' ? [['playlists', safePlaylistsList.length ? `Playlists (${safePlaylistsList.length})` : 'Playlists'] as const] : []), ...filters]} onChange={setFilter} />
+            ...(safePlaylistsCount || selectedFilter === 'playlists' ? [['playlists', safePlaylistsCount ? `Playlists (${safePlaylistsCount})` : 'Playlists'] as const] : []), ...filters]} onChange={setFilter} />
       </div>
       {emptyLibrary && (
         <div className="empty-state" role="status" data-focus-block="empty" onFocusCapture={() => { emptyHadFocusRef.current = true; }}>

@@ -8,7 +8,7 @@ import { rustTrim, sourceFromKey, sourceKey } from '../../lib/format';
 import { CancelledError, toast } from '../../store/feedback';
 import { Dropdown } from '../Dropdown';
 import type { AppSettings, MonitorInfo, PhotoItem, PhotoStatus, WallpaperItem, WallpaperSource } from '../../types/ipc';
-import { wallpaperWrites } from '../../lib/writeQueue';
+import { monitorVolumeWriteKey, wallpaperWrites } from '../../lib/writeQueue';
 import { Badge, SectionTitle, ToggleRow, ViewHeader } from '../ui';
 import { ensureApplicationTrusted, isApplicationTrusted } from '../applicationTrust';
 import { bumpSavingCount, isBackupImporting } from '../settingsBusy';
@@ -95,8 +95,8 @@ export const refreshRateLabel = (m: MonitorInfo): string | null => {
  *  list snapshots as empty. Every later derivation reads the snapshot, so
  *  a changing getter can neither throw a later read nor pair one read's
  *  id with another's type. */
-const snapshotWallpapers = (list: unknown): Array<{ wallpaperId: unknown; type: unknown; item: unknown }> => {
-  const out: Array<{ wallpaperId: unknown; type: unknown; item: unknown }> = [];
+const snapshotWallpapers = (list: unknown): Array<{ wallpaperId: unknown; type: unknown; previewPath: unknown; item: unknown }> => {
+  const out: Array<{ wallpaperId: unknown; type: unknown; previewPath: unknown; item: unknown }> = [];
   try {
     if (!Array.isArray(list)) return out;
     for (const w of list) {
@@ -104,7 +104,14 @@ const snapshotWallpapers = (list: unknown): Array<{ wallpaperId: unknown; type: 
         if (!w || typeof w !== 'object') continue;
         const wallpaperId: unknown = (w as { wallpaperId?: unknown }).wallpaperId;
         const type: unknown = (w as { type?: unknown }).type;
-        out.push({ wallpaperId, type, item: w });
+        // previewPath read ONCE into the snapshot (its own guard: a
+        // throwing previewPath must not drop an otherwise usable entry
+        // for the id/type-only callers). The trust effect key below keys
+        // on this captured value so an executable swap that moves the
+        // preview/version path re-runs the trust check for the same id.
+        let previewPath: unknown;
+        try { previewPath = (w as { previewPath?: unknown }).previewPath; } catch { previewPath = undefined; }
+        out.push({ wallpaperId, type, previewPath, item: w });
       } catch { /* skip this entry */ }
     }
   } catch { /* throwing iteration: keep the collected prefix */ }
@@ -579,7 +586,7 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
       return typeof raw === 'string' ? raw : '';
     } catch { return ''; }
   })();
-  const key = `monitor-volume:${monitorId}`;
+  const key = monitorVolumeWriteKey(monitorId);
   // Settlements are tagged to this monitor + tick: a stale tick (or a settlement
   // landing after the user switched displays) must not speak for the current one.
   const changeSeq = useRef(0);
@@ -591,7 +598,7 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
-      for (const id of spanWriteIdsRef.current) wallpaperWrites.flush(`monitor-volume:${id}`);
+      for (const id of spanWriteIdsRef.current) wallpaperWrites.flush(monitorVolumeWriteKey(id));
     };
   }, [key]);
   // Sanitized volume: one guarded read, finite numbers clamp to 0..1,
@@ -669,8 +676,13 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
     // stale pre-span volume when a reload landed during the debounce.
     const writeIds = [monitorId, ...[...partnerIds].filter((id) => id !== monitorId)];
     spanWriteIdsRef.current = writeIds;
+    // Terminated keys (monitorVolumeWriteKey, trailing separator): the
+    // queue's flush/prefix matching is prefix-based, so a bare
+    // `monitor-volume:display-1` key would prefix-match — and prematurely
+    // flush — `monitor-volume:display-12`'s pending write. The terminated
+    // key makes every flush exact to one monitor.
     void Promise.allSettled(writeIds.map((id) =>
-      wallpaperWrites.schedule(`monitor-volume:${id}`, () => invoke('monitor_set_volume', { monitorId: id, volume: safeVolume }))))
+      wallpaperWrites.schedule(monitorVolumeWriteKey(id), () => invoke('monitor_set_volume', { monitorId: id, volume: safeVolume }))))
       .then((results) => {
         if (seq !== changeSeq.current) return;
         const failed = results.find((r) => r.status === 'rejected');
@@ -684,13 +696,20 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
         // It is a mount-independent store call, so it runs even when this slider has
         // unmounted (display switch mid-write): only the parent-owned message is
         // suppressed then, not the recovery refresh for this monitor's volume.
-        void useAppStore.getState().refreshLive().catch(() => {});
+        // Promise-normalized (synchronous call preserved): a sync throw
+        // from getState/refreshLive — or a non-promise return — must land
+        // in the swallowed catch below instead of escaping this settle as
+        // an unhandled rejection before onError can run.
+        let refreshPromise: Promise<void>;
+        try { refreshPromise = Promise.resolve(useAppStore.getState().refreshLive()); }
+        catch (err) { refreshPromise = Promise.reject(err); }
+        void refreshPromise.catch(() => {});
         if (!aliveRef.current) return;
         onError(error instanceof Error ? error.message : String(error));
       });
   };
   const flush = () => {
-    for (const id of spanWriteIdsRef.current) wallpaperWrites.flush(`monitor-volume:${id}`);
+    for (const id of spanWriteIdsRef.current) wallpaperWrites.flush(monitorVolumeWriteKey(id));
   };
   return (
     <label style={{ display: 'block', fontSize: 13, marginTop: 14 }}>
@@ -853,6 +872,11 @@ export const MonitorsView: React.FC = () => {
   const [msg, setMsg] = useState<string | null>(null);
   // Application wallpapers the backend has not trusted yet (current executable fingerprint).
   const [untrustedApps, setUntrustedApps] = useState<ReadonlySet<string>>(new Set());
+  // Landing-recheck epoch: bumped when a timed trust recheck loop exhausts
+  // with its watch still standing (flight/park pending), so the monitors-
+  // landing recheck below fires once more even though the watched source
+  // identity (its effect key) is unchanged.
+  const [trustLandingEpoch, setTrustLandingEpoch] = useState(0);
   // Bumped per whole-list check; a locally granted trust invalidates only its own entry
   // (tracked in `sharedJustTrustedApps` and filtered out of any still-pending pre-grant check),
   // instead of discarding every other app's pending result with it.
@@ -890,16 +914,21 @@ export const MonitorsView: React.FC = () => {
     setUntrustedApps((set) => { const next = new Set(set); next.delete(wallpaperId); return next; });
   };
   // Application-id SET key for the trust effect below: the effect re-runs
-  // only when the SET of application wallpaper ids changes (sorted, deduped,
-  // JSON-encoded), not on every whole-`wallpapers` identity swap — an
-  // unrelated list landing (title/preview/photo churn) must not bump the
-  // check seq and abort in-flight bounded rechecks.
+  // when the SET of application wallpaper ids changes — and when a
+  // fingerprint-relevant field changes for the same id. Trust binds to
+  // the executable fingerprint, so the key carries id + the snapshot
+  // `previewPath` (the version/path-bearing field captured once by
+  // snapshotWallpapers): an executable swap that moves the preview path
+  // under the same id must re-run the check instead of leaving the old
+  // verdict (and its "(Application — not trusted)" label state) standing.
+  // Title/photo churn still does not bump the key, so unrelated landings
+  // do not abort in-flight bounded rechecks.
   const applicationIdsKey = ((): string => {
     try {
-      const ids = snapshotWallpapers(wallpapers)
+      const keys = snapshotWallpapers(wallpapers)
         .filter((w) => typeof w.wallpaperId === 'string' && !!w.wallpaperId && isApplicationWallpaperType(w.type))
-        .map((w) => w.wallpaperId as string);
-      return JSON.stringify([...new Set(ids)].sort());
+        .map((w) => `${w.wallpaperId as string}\n${typeof w.previewPath === 'string' ? w.previewPath : ''}`);
+      return JSON.stringify([...new Set(keys)].sort());
     } catch { return '[]'; }
   })();
   useEffect(() => {
@@ -1051,6 +1080,13 @@ export const MonitorsView: React.FC = () => {
                 // its grant landing, and that timer/landing retires it if
                 // the flight ends untrusted instead.
                 retireTrustRecheckIfFlightEnded(watchId);
+                // Timed loop exhausted with the watch STILL standing
+                // (flight/park pending): bump the landing epoch so the
+                // monitors-landing recheck below fires once more even
+                // though the watched source identity is unchanged — a
+                // grant landing after this loop would otherwise never
+                // retrigger it and the stale label would stick.
+                if (sharedTrustRecheckIds.has(watchId)) setTrustLandingEpoch((n) => n + 1);
               } else {
                 sharedTrustRecheckIds.delete(watchId);
               }
@@ -1090,7 +1126,10 @@ export const MonitorsView: React.FC = () => {
         if (!relevant) continue;
         parts.push(`${m.monitorId}|${typeof activeId === 'string' ? activeId : ''}|${srcKey}|${src?.kind ?? ''}`);
       }
-      return `${[...ids].sort().join(',')}#${parts.sort().join(';')}`;
+      // The landing epoch joins the key: a timed-loop exhaustion bump
+      // (above) changes the key — and so fires the recheck effect — even
+      // when every watched source identity above is unchanged.
+      return `${[...ids].sort().join(',')}#${parts.sort().join(';')}@${trustLandingEpoch}`;
     } catch { return ''; }
   })();
   useEffect(() => {
@@ -2166,7 +2205,7 @@ export const MonitorsView: React.FC = () => {
     lockScreenSeq.current += 1;
     setLockScreenStatus(null);
     setLockScreenPending(false);
-  }, [active?.monitorId, activeWallpaperIdSnap, activePhotoIdSnap, displayWallpaperIdSnap, displayPhotoIdSnap]);
+  }, [active?.monitorId, activeWallpaperIdSnap, activePhotoIdSnap, displayWallpaperIdSnap, displayWallpaperPreviewPathSnap, displayWallpaperTypeSnap, displayPhotoIdSnap]);
 
   // Settings writes through the backup-import gate + shared saving counter,
   // like SettingsView/SourceDetails: a backup restore replaces settings

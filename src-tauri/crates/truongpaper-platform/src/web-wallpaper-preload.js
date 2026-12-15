@@ -1122,6 +1122,11 @@
             // `deliveryCalled` and fall through to the recapture
             // below instead of calling with the stale copy.
             deliveryCalled = true;
+            // Delivery sequence before marking (round-54): the
+            // post-marking already-called recheck below keys off it —
+            // our own records carry seq at/before this point, so only
+            // a nested delivery made *during* marking matches.
+            const seqAtMark = deliverySeq;
             markDeliveryCalled(listener, name, effectiveFn, invocationPayload);
             markWatcherReplayCalled(listener, name, invocationPayload);
             // Listener-identity recheck after marking (round-48, as
@@ -1141,6 +1146,21 @@
               skipDelivery = true;
               break;
             }
+            // Post-marking already-called recheck (round-54, as the
+            // post-copy recheck above): marking runs page getters
+            // (fallback-wrapper identity reads) that can trigger a
+            // nested replay of this same payload generation to this
+            // same fn (recorded called, seq after `seqAtMark`) without
+            // moving the generation. It already invoked the fn —
+            // skip this outer invocation instead of delivering twice.
+            // The nested records stay called (they are the delivery);
+            // do not unmark them.
+            if (payloadGeneration(name) === generationAtRecord
+                && (deliveredMatchesSince(listener, name, effectiveFn, invocationPayload, seqAtMark)
+                  || watcherReplayMatchesSince(listener, name, invocationPayload, seqAtMark))) {
+              skipDelivery = true;
+              break;
+            }
             if (payloadGeneration(name) === generationAtRecord) break;
             // Generation moved after marking (round-49): the fn was
             // never invoked with this stale payload, so roll the
@@ -1154,8 +1174,15 @@
           }
           const freshPayload =
             name === 'applyUserProperties' ? cachedProps : cachedGeneral;
+          // Generation recapture (round-54): also consult the
+          // fn-agnostic watcher record (since `seqAtRecord`, as in
+          // the post-copy recheck) — a nested dispatch during
+          // record/copy/marking may have delivered the fresh payload
+          // to a fresh-bound instance of this slot, which the per-fn
+          // `deliveredMatches` above can never see.
           if (!freshPayload
-              || deliveredMatches(listener, name, effectiveFn, freshPayload)) {
+              || deliveredMatches(listener, name, effectiveFn, freshPayload)
+              || watcherReplayMatchesSince(listener, name, freshPayload, seqAtRecord)) {
             skipDelivery = true;
             break;
           }
@@ -2065,9 +2092,20 @@
           // delivered set from the snapshot taken before the record
           // (in place, so the caller's per-property set refs stay live;
           // a set the snapshot holds but `delivered` no longer does is
-          // recreated). Sets created since the snapshot (by a nested
-          // reconcile during a recheck) are left alone — they are not
-          // this delivery's to undo.
+          // recreated). Union restore (round-54): MERGE the snapshot
+          // into the current sets instead of replacing them — a nested
+          // reconcile during a recheck may already have delivered
+          // files to this listener (its Added marks are in the current
+          // sets), and the old clear-to-snapshot restore wiped those
+          // marks, so the next pass re-delivered the nested files a
+          // second time. Sets created since the snapshot (by that
+          // nested reconcile) are left alone — they are not this
+          // delivery's to undo. This delivery's own record is still
+          // rolled back: the files it added to THIS property's set
+          // (the full snapshot, above) that were not already in the
+          // snapshot are removed again, so the aborted replacement
+          // delivery leaves no delivered mark on files its fn never
+          // received.
           try {
             for (const [existingProperty, snapshotSet] of deliveredSnapshot) {
               let existingSet = delivered.get(existingProperty);
@@ -2075,8 +2113,12 @@
                 existingSet = new Set(snapshotSet);
                 delivered.set(existingProperty, existingSet);
               } else {
-                existingSet.clear();
                 for (const file of snapshotSet) existingSet.add(file);
+              }
+              if (existingProperty === propertyName) {
+                for (const file of effectiveFiles) {
+                  if (!snapshotSet.has(file)) existingSet.delete(file);
+                }
               }
             }
           } catch (err) { /* best-effort restore */ }
@@ -2317,8 +2359,21 @@
     return true;
   };
   const handleDirectorySnapshotAssignment = (value) => {
+    // Stale-token guard (round-54, mirroring
+    // `snapshotFromLiveDirectorySource`): capture the current snapshot
+    // map BEFORE converting `value` — the conversion runs page code
+    // (accessor values, proxy traps, a page `slice`) that can assign a
+    // newer snapshot, whose setter reconcile runs reentrantly and
+    // installs a fresh `directorySnapshotMap` (delivering its diffs).
+    // If the token moved, this call's map/source are stale: assigning
+    // them would overwrite the fresh snapshot (and the reconcile below
+    // would then run against the regressed cache), so bail out
+    // entirely — the nested assignment already synced and delivered.
+    const directoryToken = directorySnapshotMap;
     try {
-      directorySnapshotMap = directoryMapFromSource(value);
+      const map = directoryMapFromSource(value);
+      if (directorySnapshotMap !== directoryToken) return;
+      directorySnapshotMap = map;
       lastDirectorySource = value;
       hasDirectorySource = true;
     } catch (err) { /* reconcile below recomputes from the live read */ }
@@ -2466,11 +2521,28 @@
   // ticks through the live reads above.
   let filesByPropBacking = undefined;
   try { filesByPropBacking = window.__truongpaper_files_by_prop; } catch (err) { filesByPropBacking = undefined; }
-  try {
-    directorySnapshotMap = directoryMapFromSource(filesByPropBacking);
-    lastDirectorySource = filesByPropBacking;
-    hasDirectorySource = true;
-  } catch (err) { /* best-effort */ }
+  // Re-read the backing after converting (round-54): the conversion
+  // runs page code (accessor values, proxy traps, a page `slice`) that
+  // can assign a newer `__truongpaper_files_by_prop` — still a plain
+  // data property here, so no setter fires and `filesByPropBacking`
+  // would keep pointing at the superseded source the accessor
+  // installed below then serves forever. Re-read the live value after
+  // each conversion and reconvert when it moved (bounded: a getter
+  // handing back a fresh object per read must not spin), so the
+  // backing store (and the cached map/source) the accessor starts
+  // from is the newest assignment.
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const backingAtConversion = filesByPropBacking;
+    try {
+      directorySnapshotMap = directoryMapFromSource(backingAtConversion);
+      lastDirectorySource = backingAtConversion;
+      hasDirectorySource = true;
+    } catch (err) { /* best-effort */ }
+    let movedBacking;
+    try { movedBacking = window.__truongpaper_files_by_prop; } catch (err) { break; }
+    if (movedBacking === backingAtConversion) break;
+    filesByPropBacking = movedBacking;
+  }
   try {
     Object.defineProperty(window, '__truongpaper_files_by_prop', {
       configurable: true,
@@ -2714,6 +2786,10 @@
                 // fn was not yet invoked, so reset `deliveryCalled`
                 // and fall through to recapture below.
                 deliveryCalled = true;
+                // Delivery sequence before marking (round-54, as in
+                // `deliverProperties`): the post-marking
+                // already-called recheck below keys off it.
+                const seqAtMark = deliverySeq;
                 markDeliveryCalled(listener, name, current, payload);
                 markWatcherReplayCalled(listener, name, payload);
                 // Listener-identity recheck after marking (round-47):
@@ -2735,6 +2811,21 @@
                   skipDelivery = true;
                   break;
                 }
+                // Post-marking already-called recheck (round-54, as
+                // in `deliverProperties`): marking can run page
+                // getters that trigger a nested replay of this same
+                // payload generation to this same fn (recorded
+                // called, seq after `seqAtMark`) without moving the
+                // generation — it already invoked the fn, so skip
+                // this tick's invocation. The nested records stay
+                // called; the tick's baselines were already advanced
+                // above, correctly (the payload reached this fn).
+                if (payloadGeneration(name) === generationAtRecord
+                    && (deliveredMatchesSince(listener, name, current, payload, seqAtMark)
+                      || watcherReplayMatchesSince(listener, name, payload, seqAtMark))) {
+                  skipDelivery = true;
+                  break;
+                }
                 if (payloadGeneration(name) === generationAtRecord) break;
                 // Generation moved after marking (round-49, as in
                 // `deliverProperties`): roll the just-flipped called
@@ -2747,8 +2838,14 @@
               const freshPayload = name === 'applyUserProperties' ? cachedProps
                 : name === 'setPaused' ? (hostPaused ? true : null)
                 : cachedGeneral;
+              // Generation recapture (round-54, as in
+              // `deliverProperties`): also consult the fn-agnostic
+              // watcher record since `seqAtRecord` — the fresh
+              // payload may already have reached a fresh-bound
+              // instance of this slot through a nested dispatch.
               if (!freshPayload
-                  || deliveredMatches(listener, name, current, freshPayload)) {
+                  || deliveredMatches(listener, name, current, freshPayload)
+                  || watcherReplayMatchesSince(listener, name, freshPayload, seqAtRecord)) {
                 skipDelivery = true;
                 break;
               }
@@ -3191,6 +3288,10 @@
               // was not yet invoked, so reset `deliveryCalled` and
               // fall through to recapture below.
               deliveryCalled = true;
+              // Delivery sequence before marking (round-54, as in
+              // `deliverProperties`): the post-marking
+              // already-called recheck below keys off it.
+              const seqAtMark = deliverySeq;
               markDeliveryCalled(listener, name, effectiveFn, payload);
               markWatcherReplayCalled(listener, name, payload);
               // Listener-identity recheck after marking (round-47, as
@@ -3210,6 +3311,20 @@
                 skipDelivery = true;
                 break;
               }
+              // Post-marking already-called recheck (round-54, as
+              // in `deliverProperties`): marking can run page
+              // getters that trigger a nested replay of this same
+              // payload generation to this same fn (recorded called,
+              // seq after `seqAtMark`) without moving the generation
+              // — it already invoked the fn, so skip this replay
+              // instead of delivering twice. The nested records stay
+              // called (they are the delivery); do not unmark them.
+              if (payloadGeneration(name) === generationAtRecord
+                  && (deliveredMatchesSince(listener, name, effectiveFn, payload, seqAtMark)
+                    || watcherReplayMatchesSince(listener, name, payload, seqAtMark))) {
+                skipDelivery = true;
+                break;
+              }
               if (payloadGeneration(name) === generationAtRecord) break;
               // Generation moved after marking (round-49, as in
               // `deliverProperties`): roll the just-flipped called
@@ -3222,8 +3337,14 @@
             const freshPayload = name === 'setPaused'
               ? (hostPaused ? true : null)
               : name === 'applyUserProperties' ? cachedProps : cachedGeneral;
+            // Generation recapture (round-54, as in
+            // `deliverProperties`): also consult the fn-agnostic
+            // watcher record since `seqAtRecord` — the fresh payload
+            // may already have reached a fresh-bound instance of
+            // this slot through a nested dispatch.
             if (!freshPayload
-                || deliveredMatches(listener, name, effectiveFn, freshPayload)) {
+                || deliveredMatches(listener, name, effectiveFn, freshPayload)
+                || watcherReplayMatchesSince(listener, name, freshPayload, seqAtRecord)) {
               skipDelivery = true;
               break;
             }
@@ -3468,6 +3589,14 @@
           // `args` through. Both branches recheck against this entry
           // capture after resolving and again after recording.
           const generationAtEntry = payloadGeneration(name);
+          // Delivery sequence at ENTRY (round-54): the
+          // already-delivered-since rechecks below key off it — a
+          // nested delivery made during the resolve/record steps
+          // (seq after this point, recorded called) must suppress
+          // this stale call instead of applying the payload twice.
+          // Our own record below is written after this capture, so
+          // the before-record recheck cannot self-match.
+          const seqAtEntry = deliverySeq;
           if (wrapperDispatchDepth > 0) {
             // Re-entered while this wrapper is already dispatching: this
             // call arrived through a copy of the wrapper (or a recursive
@@ -3493,7 +3622,14 @@
             activeWrapperTarget = target;
             wrapperDispatchDepth += 1;
             try {
+              // Already-delivered recheck (round-54, twin below): the
+              // target selection above can run page getters dispatching
+              // this same payload generation to `target` reentrantly
+              // (recorded called, seq after `seqAtEntry`) — suppress
+              // this stale call instead of recording/applying twice.
+              if (args.length && deliveredMatchesSince(listener, name, target, canonicalDeliveredPayload(args[0]), seqAtEntry)) return undefined;
               if (args.length) recordDelivery(listener, name, target, canonicalDeliveredPayload(args[0]));
+              const seqAfterRecord = deliverySeq;
               // Generation recheck after recording (round-47, as in
               // the outer branch): the unwrap/record above can run a
               // page getter dispatching a newer generation whose fresh
@@ -3536,6 +3672,14 @@
                 }
                 return undefined;
               }
+              // Already-delivered recheck after recording (round-54,
+              // twin below): the re-resolves above can run page getters
+              // dispatching this same payload generation to `target`
+              // (recorded called, seq after `seqAfterRecord` — our own
+              // record is at/before it, so it cannot self-match). The
+              // nested delivery stands; suppress this duplicate apply
+              // (records stay called: the target did receive it).
+              if (args.length && deliveredMatchesSince(listener, name, target, canonicalDeliveredPayload(args[0]), seqAfterRecord)) return undefined;
               const result = target.apply(this, args);
               return result;
             } catch (err) {
@@ -3599,7 +3743,16 @@
               // post-resolve capture: the resolve above has its own
               // recheck, and the record here is the last page-code step
               // before the call.
+              // Already-delivered recheck (round-54): the resolve above
+              // can run page getters dispatching this same payload
+              // generation to `target` reentrantly (recorded called,
+              // seq after `seqAtEntry`) — suppress this stale call
+              // instead of recording/applying it a second time. Checked
+              // BEFORE recording below, so our own record cannot
+              // self-match.
+              if (args.length && deliveredMatchesSince(listener, name, target, canonicalDeliveredPayload(args[0]), seqAtEntry)) return undefined;
               if (args.length) recordDelivery(listener, name, target, canonicalDeliveredPayload(args[0]));
+              const seqAfterRecord = deliverySeq;
               // Listener-identity recheck before applying (round-49):
               // the record above can run a page getter that reassigns
               // the current listener without bumping this payload's
@@ -3639,6 +3792,14 @@
                 }
                 return undefined;
               }
+              // Already-delivered recheck after recording (round-54):
+              // the re-resolves above can run page getters dispatching
+              // this same payload generation to `target` (recorded
+              // called, seq after `seqAfterRecord` — our own record is
+              // at/before it, so it cannot self-match). The nested
+              // delivery stands; suppress this duplicate apply
+              // (records stay called: the target did receive it).
+              if (args.length && deliveredMatchesSince(listener, name, target, canonicalDeliveredPayload(args[0]), seqAfterRecord)) return undefined;
               const result = target.apply(this, args);
               return result;
             } catch (err) {

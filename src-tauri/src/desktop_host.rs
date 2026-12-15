@@ -5369,6 +5369,10 @@ impl MonitorRenderer {
                 // a built `SceneState` is not `Send` (its embedded-video
                 // source is a trait object), so it drops here.
                 drop(state);
+                // Hand the dropped replacement's freed heap pages back:
+                // the superseded return below keeps the previous scene
+                // installed, so no other arm polls/trims for this drop.
+                release_free_memory();
             }
             return;
         }
@@ -5475,7 +5479,7 @@ impl MonitorRenderer {
                 // A black surface instead of a stale frame. The dropped old
                 // scene's diagnostics must clear (no new scene will replace
                 // them on this monitor).
-                if let Some(wallpaper_id) = dropped_wallpaper_id {
+                if let Some(wallpaper_id) = dropped_wallpaper_id.clone() {
                     self.diag_clear = Some(wallpaper_id);
                 }
                 self.content = Content::None;
@@ -5489,6 +5493,15 @@ impl MonitorRenderer {
                 self.to = None;
                 self.transition_started = None;
                 self.compositor.invalidate_caches();
+                // The dropped old scene's GPU textures (and heap) need the
+                // same poll+trim the success install performs (`fail_scene`
+                // does this too): without it the freed pages stay counted
+                // against the process until some later switch.
+                if dropped_wallpaper_id.is_some() {
+                    release_gpu_and_heap(device);
+                } else {
+                    release_free_memory();
+                }
                 self.load_failed = true;
                 // Only the first failure of a load chain emits: the paced
                 // retries below re-attempt the same generation, and
@@ -7414,8 +7427,15 @@ fn run_renderer(
             // scene's failure, so `sync_content` below reloads it instead
             // of early-returning on the unchanged generation forever.
             // (Guarded on `load_failed`: other load failures are not
-            // block expiries and must not reload-loop.)
-            if m.load_failed {
+            // block expiries and must not reload-loop. Only forget when
+            // the recorded synced generation still equals the host's
+            // current one — like the paced-retry forgets below: if the
+            // host has moved on, the pending sync is a genuinely new
+            // generation and nulling the record here would read as a
+            // backoff retry (`None`) in `sync_content`, keeping the old
+            // failure chain escalating into the new generation instead
+            // of resetting it.)
+            if m.load_failed && rt.is_some_and(|runtime| m.generation == Some(runtime.generation)) {
                 if let Some(ActiveRuntime::Scene(desc)) = rt.map(|runtime| &runtime.active) {
                     if newly_unblocked.contains(&scene_key(desc)) {
                         m.generation = None;

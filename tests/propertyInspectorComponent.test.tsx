@@ -441,6 +441,64 @@ describe('<PropertyInspector />', () => {
     }
   });
 
+  it('round-54 #95: combo LENGTH clamp — hostile options.length values are clamped/guarded: huge and Infinity lengths cap at 10000 reads (real options still render), a fractional length floors, and negative/NaN lengths read as NO options (disabled placeholder) instead of spinning or throwing', async () => {
+    const realOptions = [
+      { label: 'ui_clear', value: 0 },
+      { label: 'ui_storm', value: 2 },
+      { label: 'Extra54', value: 7 },
+    ];
+    const lyingLength = (reported: number) => new Proxy(realOptions, {
+      get(target, prop, receiver) {
+        if (prop === 'length') return reported;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const renderWith = (options: unknown) => {
+      const badProject: ProjectJsonSchema = {
+        ...project,
+        general: {
+          ...project.general,
+          properties: {
+            ...project.general!.properties,
+            mode: { type: 'combo', text: 'Mode', order: 3, value: 0, options } as never,
+          },
+        },
+      };
+      expect(() => renderInspector({ enable_rain: true, mode: 0 }, badProject)).not.toThrow();
+      return screen.getByRole('combobox', { name: 'Mode' }) as HTMLButtonElement;
+    };
+    const optionNames = async () => {
+      await act(async () => { fireEvent.click(screen.getByRole('combobox', { name: 'Mode' })); });
+      return screen.getAllByRole('option').map((o) => o.textContent);
+    };
+    try {
+      // Huge length: clamped — render completes, the 3 real options show.
+      let combo = renderWith(lyingLength(1_000_000_000));
+      expect(combo.disabled).toBe(false);
+      expect(await optionNames()).toEqual(['Clear', 'Storm', 'Extra54']);
+      cleanup();
+      // Infinity length: finite cap applies the same way.
+      combo = renderWith(lyingLength(Number.POSITIVE_INFINITY));
+      expect(await optionNames()).toEqual(['Clear', 'Storm', 'Extra54']);
+      cleanup();
+      // Fractional length floors: 2.9 → first 2 options only.
+      combo = renderWith(lyingLength(2.9));
+      expect(await optionNames()).toEqual(['Clear', 'Storm']);
+      cleanup();
+      // Negative length → no options (disabled placeholder, no throw).
+      combo = renderWith(lyingLength(-5));
+      expect(combo.disabled).toBe(true);
+      expect(combo.textContent).toContain('Select…');
+      cleanup();
+      // NaN length → no options.
+      combo = renderWith(lyingLength(Number.NaN));
+      expect(combo.disabled).toBe(true);
+      expect(combo.textContent).toContain('Select…');
+    } finally {
+      cleanup();
+    }
+  });
+
   it('renders defaults for prototype-named properties (constructor/toString) and judges their dependents against them', () => {
     const protoProject: ProjectJsonSchema = {
       title: 'Proto',

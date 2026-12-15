@@ -3630,6 +3630,56 @@ mod tests {
     }
 
     #[test]
+    fn unlocked_eviction_claimed_sink_reports_part_failed_pass_claims() {
+        // Slice-97 claimed-sink leg: the claimed sink reports every
+        // id THIS pass claimed — including the first candidate whose
+        // removal then failed (its claim landed, row restored) —
+        // so a caller restoring survivors after a part-failed pass
+        // scopes candidates to claimed-only, never wider.
+        let mut conn = db();
+        let dir = TempDir::new();
+        for (i, id) in ["a", "b", "c"].iter().enumerate() {
+            add(&conn, &dir, &photo(id, "s", 1, 1, 100, i as i64));
+            mark_photo_shown(&mut conn, id).unwrap();
+        }
+        for (id, shown_at) in [("a", 1), ("b", 2), ("c", 3)] {
+            conn.execute(
+                "UPDATE photos_cache SET last_shown_at = ?1 WHERE id = ?2",
+                params![shown_at, id],
+            )
+            .unwrap();
+        }
+        // The oldest candidate's removal fails (final path is a directory).
+        let a_path = dir.0.join("wallpapers/photos/a.jpg");
+        std::fs::remove_file(&a_path).unwrap();
+        std::fs::create_dir(&a_path).unwrap();
+        let shared = Arc::new(Mutex::new(conn));
+        let claimed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let evicted = evict_old_cached_files_preserving_history_unlocked_with_claimed(
+            &shared,
+            &dir.0,
+            0,
+            200,
+            &[],
+            &claimed,
+        )
+        .unwrap();
+        assert_eq!(evicted, vec!["b".to_string()]);
+        let claimed_ids = claimed.lock().clone();
+        assert_eq!(
+            claimed_ids,
+            ["a".to_string(), "b".to_string()],
+            "sink holds the failed candidate's claim too, in claim order"
+        );
+        let conn = shared.lock();
+        assert!(
+            get_cached_photo(&conn, "a").unwrap().unwrap().file_present,
+            "failed removal restores the row to present"
+        );
+        assert!(get_cached_photo(&conn, "c").unwrap().unwrap().file_present);
+    }
+
+    #[test]
     fn locked_eviction_continues_past_a_failed_removal_in_the_same_call() {
         let mut conn = db();
         let dir = TempDir::new();

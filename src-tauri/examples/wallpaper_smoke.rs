@@ -638,8 +638,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
             device.poll(wgpu::Maintain::Wait);
             let any_lit = {
+                // RGB only, stride 4: the alpha channel is lit (255)
+                // across the whole strip even when the overlay draws
+                // nothing, so counting alpha passed a black draw.
                 let data = slice.get_mapped_range();
-                data.iter().any(|b| *b > 0)
+                data.chunks_exact(4)
+                    .any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
             };
             // The strip rasterizes only with a system font; when one is
             // available the draw must land lit pixels, otherwise the
@@ -767,28 +771,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // BlurDissolve (mode 1) at progress 0.5 samples BOTH blurred
             // textures and lands mid-grey there. A blur that never ran
             // (black) or copied the sharp input (white) misses the band.
-            let pattern = |label: &str| -> Result<wgpu::Texture, Box<dyn std::error::Error>> {
-                let mut pixels = Vec::with_capacity(64 * 64 * 4);
-                for _y in 0..64 {
-                    for x in 0..64 {
-                        let v = if x >= 32 { 255 } else { 0 };
-                        pixels.extend_from_slice(&[v, v, v, 255]);
+            let pattern =
+                |label: &str, invert: bool| -> Result<wgpu::Texture, Box<dyn std::error::Error>> {
+                    let mut pixels = Vec::with_capacity(64 * 64 * 4);
+                    for _y in 0..64 {
+                        for x in 0..64 {
+                            let v = if (x >= 32) != invert { 255 } else { 0 };
+                            pixels.extend_from_slice(&[v, v, v, 255]);
+                        }
                     }
-                }
-                truongpaper_renderer::upload_rgba_texture(
-                    &device,
-                    &queue,
-                    &truongpaper_renderer::RgbaImageData {
-                        width: 64,
-                        height: 64,
-                        pixels,
-                    },
-                    label,
-                )
-                .ok_or_else(|| format!("{label} upload failed").into())
-            };
-            let pat_tex = pattern("smoke_compositor_pattern")?;
+                    truongpaper_renderer::upload_rgba_texture(
+                        &device,
+                        &queue,
+                        &truongpaper_renderer::RgbaImageData {
+                            width: 64,
+                            height: 64,
+                            pixels,
+                        },
+                        label,
+                    )
+                    .ok_or_else(|| format!("{label} upload failed").into())
+                };
+            // Distinct from/to patterns (inverted split): sampling
+            // the same texture for both blurred outputs could not
+            // tell which blurred target a mode-1 render sampled.
+            let pat_tex = pattern("smoke_compositor_pattern", false)?;
             let pat_view = pat_tex.create_view(&Default::default());
+            let to_pat_tex = pattern("smoke_compositor_pattern_to", true)?;
+            let to_pat_view = to_pat_tex.create_view(&Default::default());
             let read_centre_right = |mut encoder: wgpu::CommandEncoder| -> [u8; 4] {
                 let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("smoke_compositor_pattern_readback"),
@@ -831,7 +841,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let mut pat_encoder = device.create_command_encoder(&Default::default());
             pipeline.precompute_kawase_blur(&device, &mut pat_encoder, &pat_view, false);
-            pipeline.precompute_kawase_blur(&device, &mut pat_encoder, &pat_view, true);
+            pipeline.precompute_kawase_blur(&device, &mut pat_encoder, &to_pat_view, true);
             let mut cross_uniforms = uniforms;
             cross_uniforms.progress = 0.0;
             cross_uniforms.transition_mode = 0;
@@ -840,7 +850,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &queue,
                 &mut pat_encoder,
                 &pat_view,
-                &pat_view,
+                &to_pat_view,
                 &dest_view,
                 &cross_uniforms,
             );
@@ -854,11 +864,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &queue,
                 &mut pat_encoder2,
                 &pat_view,
-                &pat_view,
+                &to_pat_view,
                 &dest_view,
                 &blur_uniforms,
             );
             let blur_centre = read_centre_right(pat_encoder2);
+            // Progress 1 in blur mode lands the TO image (black right
+            // of the inverted split): proves the to/blurred-to wiring
+            // distinctly from the from pattern above.
+            let mut blur_to_uniforms = uniforms;
+            blur_to_uniforms.progress = 1.0;
+            blur_to_uniforms.transition_mode = 1;
+            let mut pat_encoder3 = device.create_command_encoder(&Default::default());
+            pipeline.render_frame(
+                &device,
+                &queue,
+                &mut pat_encoder3,
+                &pat_view,
+                &to_pat_view,
+                &dest_view,
+                &blur_to_uniforms,
+            );
+            let blur_to_centre = read_centre_right(pat_encoder3);
+            if !(blur_to_centre[0] < 100 && blur_to_centre[1] < 100 && blur_to_centre[2] < 100) {
+                return Err(format!(
+                    "compositor blur-dissolve at progress 1 must land the inverted to-pattern (dark right of split), got {blur_to_centre:?}"
+                )
+                .into());
+            }
             if !(sharp_centre[0] > 240 && sharp_centre[1] > 240 && sharp_centre[2] > 240) {
                 return Err(format!(
                     "compositor crossfade at progress 0 must land the sharp pattern (white right of split), got {sharp_centre:?}"
@@ -1298,7 +1331,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Uncompressed RGBA8888 `.tex` (TEXV0005/TEXB0003, one
                 // mip): first texel distinct, the rest a flat fill.
                 let mut rgba = vec![200u8, 100, 50, 255].repeat(64);
-                rgba[0..4].copy_from_slice(&[10, 20, 30, 255]);
+                rgba[0..4].copy_from_slice(&[0, 255, 0, 255]);
                 let mut b: Vec<u8> = Vec::new();
                 let cstr = |b: &mut Vec<u8>, s: &str| {
                     b.extend_from_slice(s.as_bytes());
@@ -1390,7 +1423,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if d.width != 8
                         || d.height != 8
                         || d.rgba.len() != 8 * 8 * 4
-                        || d.rgba[..4] != [10, 20, 30, 255]
+                        || d.rgba[..4] != [0, 255, 0, 255]
                     {
                         return Err(format!(
                             "predecoded pic.tex contents mismatch: {}x{} len={} first4={:?}",
@@ -1507,7 +1540,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut bloom_halo = false;
                 let mut max_red = 0.0f32;
                 let mut halo_max = 0.0f32;
-                // Pic's first texel is [10, 20, 30] (the rest is a flat
+                // Pic's first texel is bright green [0, 255, 0] (the rest is a flat
                 // [200, 100, 50] fill): its linear-sRGB value is the
                 // predecoded texture's fingerprint in the render.
                 let srgb_lin = |v: f32| {
@@ -1518,7 +1551,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ((s + 0.055) / 1.055).powf(2.4)
                     }
                 };
-                let (pic_r, pic_g, pic_b) = (srgb_lin(10.0), srgb_lin(20.0), srgb_lin(30.0));
+                let (pic_r, pic_g, pic_b) = (srgb_lin(0.0), srgb_lin(255.0), srgb_lin(0.0));
+                // Bright-texel assert: the closest-match check below
+                // is only discriminating if the first texel is far
+                // from black, white and the flat fill — a dark texel
+                // ([10, 20, 30] before) matched any dark pixel in the
+                // rect and passed vacuously even when the predecoded
+                // Pic never drew.
+                if !(pic_g > 0.9 && pic_r < 0.1 && pic_b < 0.1) {
+                    return Err(format!(
+                        "Pic first-texel fixture must be bright green to discriminate, got lin ({pic_r}, {pic_g}, {pic_b})"
+                    )
+                    .into());
+                }
                 let mut pic_first_dist = f32::INFINITY;
                 for (idx, px) in data.chunks_exact(8).enumerate() {
                     let r = f16_to_f32(u16::from_le_bytes([px[0], px[1]]));
@@ -1598,7 +1643,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
-            if !(pic_first_dist < 0.15) {
+            // Threshold 0.35 (not 0.15): the corner texel is drawn
+            // through filtering/translucent compositing, so its
+            // landed pixel is a blend near — not exactly — the texel
+            // colour (~0.20 observed). Pure fill/black/white pixels
+            // are >= 0.85 away in max-channel distance, so 0.35
+            // still proves the green texel reached the render.
+            if !(pic_first_dist < 0.35) {
                 return Err(format!(
                     "production WE predecoded Pic first-texel pixel not found in readback (min channel distance {pic_first_dist})"
                 )
@@ -2578,10 +2629,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if probe_mode {
         use windows::core::{w, PCWSTR};
         use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+        // `FindWindowW` returns `Err` when Progman is not found, so
+        // the `?` above is the not-found check (a null-HWND `Ok`
+        // never occurs; the old post-`?` null check was dead).
         let progman = unsafe { FindWindowW(w!("Progman"), PCWSTR::null()) }?;
-        if progman.0.is_null() {
-            return Err("Progman HWND not found on Windows desktop".into());
-        }
         println!(
             "[wallpaper_smoke] Verified Windows Progman HWND: {:?}",
             progman

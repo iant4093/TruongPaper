@@ -62,8 +62,10 @@ impl TrayClickPairing {
     /// `up_cursor` is the release's cursor position, supplied only on macOS:
     /// there the backend reports the same icon rect for `Down` and `Up`
     /// regardless of where the cursor was released, so rect pairing alone
-    /// pairs a press dragged off the icon and let go elsewhere; the macOS
-    /// caller therefore also requires the cursor inside the icon rect.
+    /// pairs a press dragged off the icon and let go elsewhere. On macOS the
+    /// cursor is therefore *required* and must lie inside the icon rect — a
+    /// missing cursor fails closed there instead of pairing on rects alone;
+    /// other platforms supply no cursor and keep rect pairing.
     fn on_up(
         &mut self,
         now: std::time::Instant,
@@ -76,9 +78,14 @@ impl TrayClickPairing {
             // (macOS/Windows) a bare release is a drag-in/stray release — reject it.
             return cfg!(target_os = "linux") && !self.seen_down;
         };
+        let cursor_inside = if cfg!(target_os = "macos") {
+            up_cursor.is_some_and(|point| tray_point_inside_rect(point, rect))
+        } else {
+            up_cursor.is_none_or(|point| tray_point_inside_rect(point, rect))
+        };
         let paired = now.duration_since(at) <= CLICK_PAIR_TIMEOUT
             && tray_rects_close(down_rect, rect)
-            && up_cursor.is_none_or(|point| tray_point_inside_rect(point, rect));
+            && cursor_inside;
         if paired {
             self.last_completed_down = Some(at);
         }
@@ -1554,8 +1561,13 @@ mod tests {
         // Down-sending platforms (macOS/Windows) a bare release is rejected.
         assert_eq!(pairing.on_up(now, rect, None), cfg!(target_os = "linux"));
         pairing.on_down(now, rect);
-        // Paired release: toggles, and consumes the press.
-        assert!(pairing.on_up(now + std::time::Duration::from_millis(120), rect, None));
+        // Paired release (cursor inside the icon, as every backend reports
+        // for a genuine release): toggles, and consumes the press.
+        assert!(pairing.on_up(
+            now + std::time::Duration::from_millis(120),
+            rect,
+            Some((112.0, 212.0))
+        ));
         // A second stray release after a real press was seen: ignored.
         assert!(!pairing.on_up(now + std::time::Duration::from_millis(200), rect, None));
         // A release far from the press (dragged away and back off-icon): ignored.
@@ -1577,7 +1589,7 @@ mod tests {
         assert!(pairing.on_up(
             now + std::time::Duration::from_millis(80),
             IRect::new(102.0, 198.0, 24.0, 24.0),
-            None
+            Some((112.0, 212.0))
         ));
     }
 
@@ -1616,9 +1628,13 @@ mod tests {
             rect,
             Some((112.0, 199.0))
         ));
-        // No cursor supplied (non-macOS callers): rect pairing stands.
+        // No cursor supplied: on macOS pairing fails closed (the cursor is
+        // required there); elsewhere rect pairing stands.
         pairing.on_down(now, rect);
-        assert!(pairing.on_up(now + std::time::Duration::from_millis(50), rect, None));
+        assert_eq!(
+            pairing.on_up(now + std::time::Duration::from_millis(50), rect, None),
+            !cfg!(target_os = "macos")
+        );
     }
 
     #[test]

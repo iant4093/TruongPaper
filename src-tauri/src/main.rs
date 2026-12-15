@@ -503,9 +503,13 @@ fn trim_punctuation_padding(directive: &str) -> String {
                 // Only a STRUCTURAL delimiter hugs: an ordinary `[`/`]`
                 // inside the span name (`span_name_brackets > 0`) is name
                 // content, so padding next to it is preserved verbatim.
-                let structural_hug = span_name_brackets == 0
-                    && ((!prev_escaped && prev == Some('['))
-                        || next.is_some_and(|n| matches!(n, ']' | '{')));
+                // The fields `{` is exempt from that gate: it ends the
+                // span-name level (and resets the ordinary-`[` count) at
+                // ANY bracket depth, so padding before it is structural
+                // padding even inside an ordinary `[…` name run.
+                let structural_hug = next == Some('{')
+                    || (span_name_brackets == 0
+                        && ((!prev_escaped && prev == Some('[')) || next == Some(']')));
                 let adjacent = (!in_span_name || structural_hug)
                     && ((!prev_escaped && prev.is_some_and(punctuation))
                         || next.is_some_and(punctuation))
@@ -1243,10 +1247,24 @@ fn fresh_bracketed_directive_piece(piece: &str) -> bool {
         // the strict letter/`_` start and no `=`, so a regex class
         // (`[a-z]}…`, `[^a-z]…`, `[0-9]…`) is still never a directive
         // start there.
-        let Some((name_end, delimiter)) = after_open
-            .char_indices()
-            .find(|&(_, c)| matches!(c, ']' | '{' | '}'))
-        else {
+        // Balance ordinary `[` inside the name candidate: a nested
+        // `]`/`{`/`}` is name content until its `[` closes, so the
+        // delimiter is the first `]`/`{`/`}` at bracket depth zero
+        // (`[a[b]c]=debug` is a span named `a[b]c`, not a class ending
+        // at the inner `]`).
+        let mut bracket_depth = 0usize;
+        let Some((name_end, delimiter)) = after_open.char_indices().find(|&(_, c)| match c {
+            '[' => {
+                bracket_depth += 1;
+                false
+            }
+            ']' if bracket_depth > 0 => {
+                bracket_depth -= 1;
+                false
+            }
+            ']' | '{' | '}' => bracket_depth == 0,
+            _ => false,
+        }) else {
             return false;
         };
         let name = after_open[..name_end].trim();
@@ -1818,9 +1836,12 @@ fn skip_escape_pad(chars: &[char], i: &mut usize, verbose: bool) {
 /// case-insensitively, ignoring `_`/space separators and an optional
 /// `gc=`/`gc:`/`generalcategory=`/`generalcategory:` prefix.
 fn general_category_abbrev(interior: &str) -> Option<&'static str> {
+    // Loose Unicode property-name matching ignores `-`/`_`/space
+    // separators, so `general-category=Letter` and `spacing-mark`
+    // normalize like their separator-free spellings.
     let normalized: String = interior
         .chars()
-        .filter(|c| !matches!(c, '_' | ' ' | '\t'))
+        .filter(|c| !matches!(c, '-' | '_' | ' ' | '\t'))
         .flat_map(|c| c.to_lowercase())
         .collect();
     let name = normalized
@@ -2852,23 +2873,16 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                 i += 1;
                 frames.last_mut()?.atoms.push(start);
             }
-            // A `#` in a bare-directive header (`(?x #…`) is judged by
-            // the ENCLOSING frame's verbose state, not the directive
-            // frame's: the directive frame lives only for its header,
-            // during which the enclosing scope's x-mode is the state
-            // in force (the directive's own flags apply only after
-            // the header completes). Everywhere else the innermost
-            // frame's state is the in-force state.
-            '#' if {
-                let top = frames.last();
-                let enclosing = if top.is_some_and(|f| f.flag_directive) {
-                    frames.iter().rev().nth(1)
-                } else {
-                    top
-                };
-                enclosing.is_some_and(|f| f.verbose)
-            } =>
-            {
+            // A `#` in a group/directive header (`(?x #…`, `(?-x #…`)
+            // is judged by the HEADER's own x-flag — the frame's
+            // verbose state, which `group_verbose_state` already
+            // computed from the header's flags: `(?x` turns x-mode on
+            // for the `#` (comment to end-of-line), `(?-x` under an
+            // enclosing `(?x)` turns it off (the `#` is a literal
+            // atom). Judging by the enclosing frame instead inverted
+            // both spellings. Everywhere else the innermost frame's
+            // state is likewise the in-force state.
+            '#' if frames.last().is_some_and(|f| f.verbose) => {
                 // Verbose-mode comment: `#` runs to end-of-line and the
                 // engine ignores the whole span. STRIP it from `out`
                 // (the terminating newline is handled by the
@@ -3491,6 +3505,11 @@ mod tests {
             " valid [ span {y=2} ]=debug",
             "[ {y=2} ]=debug",
             "[ span ]=debug",
+            // Ordinary `[` inside the span name balances: the inner
+            // `]` is name content, the outer `]` is the directive's.
+            "[a[b]c]=debug",
+            "[a[b]c{y=2}]=debug",
+            "valid[a[b]c]=debug",
         ] {
             assert!(fresh_bracketed_directive_piece(piece), "{piece:?}");
         }
@@ -3744,6 +3763,13 @@ mod tests {
         assert_eq!(
             normalize_directive("t[ my span ] = debug"),
             "t[my span]=debug"
+        );
+        // The fields `{` hugs at any ordinary-`[` depth: it ends the
+        // span-name level, so padding before it drops even though the
+        // `[` before it is ordinary span-name content.
+        assert_eq!(
+            normalize_directive("t[a[b {x=1}]=debug"),
+            "t[a[b{x=1}]=debug"
         );
     }
 
@@ -4200,6 +4226,16 @@ mod tests {
         // and the terminating newline remain), so separators inside a
         // comment can never act as directive structure upstream.
         assert_eq!(rw("(?x)a # ( {2}\n b{2}"), "(?x)a \n (?:bb)");
+        // A `#` inside the bare-directive header is judged by the
+        // header's own x-flag: `(?x` turns x-mode on for it, so the
+        // comment is stripped (not judged by the enclosing frame).
+        assert_eq!(rw("(?x #c\n) a{2}"), "(?x \n) (?:aa)");
+        // Hyphen separators in general-category names normalize like
+        // `_`/space: `general-category=Letter` is the single-letter
+        // `L` category, while a hyphenated two-letter category stays
+        // verbatim braced.
+        assert_eq!(rw(r"\p{general-category=Letter}"), r"\pL");
+        assert_eq!(rw(r"\p{spacing-mark}"), r"\p{spacing-mark}");
         assert_eq!(rw("(?x)a # ,}=[]\n b{2}"), "(?x)a \n (?:bb)");
         // X-mode spaced group headers: whitespace/comments after `(?`
         // still parse the flags (`(? x : …)` is verbose inside), and a

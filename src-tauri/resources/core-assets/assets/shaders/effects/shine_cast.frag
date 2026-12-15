@@ -29,7 +29,9 @@ void main() {
 	// 0/negative would loop never and divide by zero below, and a
 	// huge authored value would explode the tap loop.
 	const int edges = clamp(EDGES, 2, 5);
-	float angle0 = g_Direction + g_Time * g_Speed;
+	// Wrap the rotating angle into [0, 2PI): sin/cos precision in
+	// rotateVec2 decays as the unwrapped angle grows.
+	float angle0 = mod(g_Direction + g_Time * g_Speed, M_PI_2);
 	vec4 sum = vec4(0.0);
 	float total = 0.0;
 	for (int e = 0; e < edges * 2; ++e) {

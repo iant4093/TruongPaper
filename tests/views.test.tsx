@@ -1286,6 +1286,9 @@ describe('Tray popover', () => {
         async () => { await invoke('photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId: beforePhoto.id }); },
         async () => { await invoke('photo_set_favorite', { photoId: beforePhoto.id, favorite: wasFavorite }); },
       ]);
+      // Round-54 #92: stub-gone identity — the playbackNext spy must not
+      // survive its own-try restore (a swallowed restore failure is loud here).
+      expect(useAppStore.getState().playbackNext).toBe(realNext);
       // Round-44 #92: VERIFIED restore — backend shows the original
       // photo on DISPLAY-1 again.
       // Round-46 #92: favorite-flag backend assert — the finally's

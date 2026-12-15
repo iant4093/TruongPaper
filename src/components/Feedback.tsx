@@ -1557,18 +1557,26 @@ export const StatusBanner: React.FC = () => {
     // prune entirely — unguarded, it escaped the effect and unmounted
     // the banner/root, and a partially-walked present-set would prune
     // births still in the list. Past the iteration cap the walk is
-    // likewise incomplete, so skip. Only a FULL walk licenses pruning
-    // against the birth set derived above.
+    // likewise incomplete, so skip. Only a FULL walk licenses pruning.
+    // Present births from the SAME walk (round-54): each entry's
+    // snapshot+birth is captured in this one pass (no dedupe — a
+    // duplicate-id successor's birth counts as present too), instead
+    // of testing completeness on one walk and pruning against a
+    // second derivation whose reads could pair different births.
+    const presentBirths = new Set<string>();
     try {
       let examined = 0;
       for (const entry of toastsRaw) {
         examined += 1;
         if (examined > MAX_FOREIGN_LIST_ITEMS) return;
-        safeToastId(entry);
+        const snap = snapshotToast(entry);
+        const birthId = snap ? snap.id : safeToastId(entry);
+        if (birthId !== null) {
+          const birth = toastBirthKeyForEntry(entry, birthId);
+          if (birth !== null) presentBirths.add(birth);
+        }
       }
     } catch { return; }
-    const presentBirths = new Set<string>();
-    for (const e of toastEntriesWithBirth) presentBirths.add(e.birth);
     setLocallyDismissedBirths((prev) => {
       if (prev.size === 0) return prev;
       let pruned = false;
@@ -1632,6 +1640,7 @@ export const StatusBanner: React.FC = () => {
     // derived list above filtered by). Bare `${id}` only when no
     // matching valid entry could be read.
     let dismissBirth = `${id}`;
+    let dismissBirthCaptured = false;
     try {
       // Unknown state (getState threw → null, a non-array list, a throwing
       // iterator, or ANY unreadable/invalid entry) is NOT gone: the old
@@ -1662,8 +1671,16 @@ export const StatusBanner: React.FC = () => {
           if (!snap) { gone = false; continue; }
           if (snap.id === id) {
             gone = false;
-            const birth = toastBirthKeyForEntry(entry, snap.id);
-            if (birth !== null) dismissBirth = birth;
+            // DISPLAYED (first-wins) birth (round-54): the first
+            // matching entry in walk order is the displayed banner's
+            // incarnation — a later duplicate reusing this id (a
+            // successor appended while the banner was up) must not
+            // overwrite the captured birth, or the local fallback
+            // would dismiss the successor and resurrect this banner.
+            if (!dismissBirthCaptured) {
+              const birth = toastBirthKeyForEntry(entry, snap.id);
+              if (birth !== null) { dismissBirth = birth; dismissBirthCaptured = true; }
+            }
           }
         }
       }
@@ -1685,14 +1702,17 @@ export const StatusBanner: React.FC = () => {
     }
     return gone;
   }, []);
-  // Undoing is keyed by toast id: a single boolean reset on shownId change (or a
-  // stale catch from the previous toast) must not clear the new toast's state.
-  const [undoingId, setUndoingId] = useState<number | null>(null);
+  // Undoing is keyed by the shown banner's BIRTH (round-54): a single
+  // boolean reset on shownId change (or a stale catch from the previous
+  // toast) must not clear the new toast's state, and a successor banner
+  // reusing the same numeric id must not read as still-undoing (or stay
+  // Close-blocked) from its predecessor's flight.
+  const [undoingId, setUndoingId] = useState<string | null>(null);
   // Live mirror of the Undo-flight latch for the document wheel listener
   // below (registered once, so it cannot read the state closure): the
   // wheel-away record only counts while an Undo flight is active
   // (ToastItem parity — its away listeners install only under `undoing`).
-  const undoingIdRef = useRef<number | null>(null);
+  const undoingIdRef = useRef<string | null>(null);
   useEffect(() => { undoingIdRef.current = undoingId; }, [undoingId]);
   // Synchronous action-busy ref (round-53, ToastItem undoingRef
   // parity): keyed by the shown banner's BIRTH. Set synchronously by
@@ -1864,7 +1884,7 @@ export const StatusBanner: React.FC = () => {
     if (statusBannerActionGuarded(detail)) return true;
     return detail >= 2 && Date.now() - bannerSuccessorMountedAtRef.current < 600;
   };
-  const undoing = shown !== null && undoingId === shown.id;
+  const undoing = shown !== null && undoingId === (shownBirth ?? `${shown.id}`);
   // Expire the shared focus-held record when the slot is empty (no toasts
   // at all): the next toast is a fresh episode, not a supersession, and
   // must not inherit focus through the stale record. A transient shown=null
@@ -2016,7 +2036,7 @@ export const StatusBanner: React.FC = () => {
                 // synchronously below (the `undoing` state closure lags
                 // a same-tick second click), and bannerActionBusyRef
                 // (birth-keyed) blocks a Close→Undo same-tick landing.
-                if (typeof shown.undo !== 'function' || undoing || undoingIdRef.current !== null
+                if (typeof shown.undo !== 'function' || undoing || undoingIdRef.current === myBirthKey
                   || bannerActionBusyRef.current === myBirthKey) return;
                 // Successor double-click guard (see bannerActionBlocked):
                 // a detail>=2 second landing on this Undo within the
@@ -2024,21 +2044,21 @@ export const StatusBanner: React.FC = () => {
                 if (bannerActionBlocked(e.detail)) return;
                 const myId = shown.id;
                 const hadFocus = document.activeElement === bannerUndoRef.current;
-                undoingIdRef.current = myId;
+                undoingIdRef.current = myBirthKey;
                 bannerActionBusyRef.current = myBirthKey;
-                setUndoingId(myId);
+                setUndoingId(myBirthKey);
                 try {
                   await shown.undo();
                   // Clear the undoing latch ONLY when the banner actually
                   // dismissed: clearing it while the (still failing to
                   // dismiss) banner remains would re-enable Undo for a
                   // double-run of an already-applied undo.
-                  if (dismiss(myId)) { if (undoingIdRef.current === myId) undoingIdRef.current = null; if (bannerActionBusyRef.current === myBirthKey) bannerActionBusyRef.current = null; setUndoingId((cur) => (cur === myId ? null : cur)); }
+                  if (dismiss(myId)) { if (undoingIdRef.current === myBirthKey) undoingIdRef.current = null; if (bannerActionBusyRef.current === myBirthKey) bannerActionBusyRef.current = null; setUndoingId((cur) => (cur === myBirthKey ? null : cur)); }
                 }
                 catch (err) {
-                  if (undoingIdRef.current === myId) undoingIdRef.current = null;
+                  if (undoingIdRef.current === myBirthKey) undoingIdRef.current = null;
                   if (bannerActionBusyRef.current === myBirthKey) bannerActionBusyRef.current = null;
-                  setUndoingId((cur) => (cur === myId ? null : cur));
+                  setUndoingId((cur) => (cur === myBirthKey ? null : cur));
                   safeToastError(err, 'Undo failed');
                   // Re-enabling Undo must hand its dropped focus back, so the
                   // failure stays keyboard-retryable in place. The failure
@@ -2069,7 +2089,7 @@ export const StatusBanner: React.FC = () => {
             // progress (undoingIdRef set synchronously at its entry,
             // before state renders) or a first Close landing this
             // tick blocks a second dismissal of this same banner.
-            if (undoingIdRef.current !== null || bannerActionBusyRef.current === myBirthKey) return;
+            if (undoingIdRef.current === myBirthKey || bannerActionBusyRef.current === myBirthKey) return;
             if (bannerActionBlocked(e.detail)) return;
             bannerActionBusyRef.current = myBirthKey;
             if (!dismiss(shown.id) && bannerActionBusyRef.current === myBirthKey) bannerActionBusyRef.current = null;

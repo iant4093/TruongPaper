@@ -3103,6 +3103,12 @@ pub(crate) struct LiveResetSnapshot {
     pub entryless_playlist_restart_pending: bool,
     /// A restart note still queued in `MANUAL_NOTES`, not yet drained.
     pub queued_playlist_restart_pending: bool,
+    /// A restart note for this monitor drained earlier this tick and still
+    /// in the drained window (`LIVE_DRAINED_MANUAL_NOTES`): its first-item
+    /// reset is pending even where neither mirror flag carries it (no live
+    /// mirror was updated and the entry-less set was overwritten), the same
+    /// lifecycle stage the queued flag covers before the drain.
+    pub drained_playlist_restart_pending: bool,
     /// Index a queued manual note will revert this entry to when drained
     /// (`position_prev`, the displayed rollback base): a non-restart note
     /// for this monitor, or any note for a routed sibling sharing its
@@ -3200,6 +3206,9 @@ pub(crate) fn live_reset_snapshot(
         let queued_playlist_restart_pending = queued
             .iter()
             .any(|note| note.restart_playlist && note.monitor_id.as_deref() == Some(monitor_id));
+        let drained_playlist_restart_pending = drained_notes
+            .iter()
+            .any(|(id, restart)| *restart && id == monitor_id);
         // Final-read note ids (queued + drained-this-tick), sorted for a
         // stable comparison against the ids the group was computed from.
         let mut ids: Vec<String> = queued
@@ -3262,6 +3271,7 @@ pub(crate) fn live_reset_snapshot(
                     live: live_state,
                     entryless_playlist_restart_pending,
                     queued_playlist_restart_pending,
+                    drained_playlist_restart_pending,
                     manual_revert_index,
                 };
             }
@@ -9414,6 +9424,43 @@ mod tests {
         assert!(!snap.queued_playlist_restart_pending);
         assert!(snap.entryless_playlist_restart_pending);
         LIVE_PENDING_PLAYLIST_RESTARTS.lock().remove(id);
+    }
+
+    #[test]
+    fn live_reset_snapshot_reports_drained_unmirrored_restart() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let id = "SNAPSHOT-DRAINED-RESTART-MON";
+        // A restart note drained this tick but carried by neither mirror
+        // (recorded only in the drained window): the snapshot still
+        // reports the pending first-item reset for controls.
+        LIVE_DRAINED_MANUAL_NOTES
+            .lock()
+            .insert((id.to_string(), true));
+        let snap = live_reset_snapshot(
+            &crate::host::WallpaperHost::new(),
+            id,
+            &WallpaperSource::PhotoApi,
+        );
+        assert!(snap.live.is_none());
+        assert!(snap.drained_playlist_restart_pending);
+        assert!(!snap.queued_playlist_restart_pending);
+        assert!(!snap.entryless_playlist_restart_pending);
+        LIVE_DRAINED_MANUAL_NOTES
+            .lock()
+            .remove(&(id.to_string(), true));
+        // A drained non-restart note is not a restart reset.
+        LIVE_DRAINED_MANUAL_NOTES
+            .lock()
+            .insert((id.to_string(), false));
+        let snap = live_reset_snapshot(
+            &crate::host::WallpaperHost::new(),
+            id,
+            &WallpaperSource::PhotoApi,
+        );
+        assert!(!snap.drained_playlist_restart_pending);
+        LIVE_DRAINED_MANUAL_NOTES
+            .lock()
+            .remove(&(id.to_string(), false));
     }
 
     #[test]

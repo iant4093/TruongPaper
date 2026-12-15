@@ -118,15 +118,18 @@ function rustTrim(value: string): string {
 }
 
 /** Union trim for guard comparison: the Rust trim set PLUS U+FEFF (which
- *  JS `trim()` removes but Rust keeps). A FEFF-padded marker segment
- *  (`\uFEFFfiledetails\uFEFF`, or its `%EF%BB%BF` spelling once decoded)
- *  must still compare equal to its marker instead of slipping past the
- *  guard on spelling alone. One regex pass over the union class also
- *  trims alternating FEFF/Rust-whitespace edges. */
+ *  JS `trim()` removes but Rust keeps) PLUS the remaining C0 controls
+ *  (U+0000–U+001F beyond tab/LF/VT/FF/CR — a percent-decoded `%00`/`%01`
+ *  padding a marker segment must not slip it past the guard either). A
+ *  FEFF-padded marker segment (`\uFEFFfiledetails\uFEFF`, or its
+ *  `%EF%BB%BF` spelling once decoded) must still compare equal to its
+ *  marker instead of slipping past the guard on spelling alone. One
+ *  regex pass over the union class also trims alternating
+ *  FEFF/Rust-whitespace/C0 edges. */
 const unionTrimGuardPart = (part: string): string =>
   part
-    .replace(/^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+/, '')
-    .replace(/[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+$/, '');
+    .replace(/^[\u0000-\u001f \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+/, '')
+    .replace(/[\u0000-\u001f \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+$/, '');
 
 /** One guard segment normalized for marker comparison: percent-decode it
  *  FIRST (so `%73haredfiles`, `file%64etails` and `%20`-padded spellings

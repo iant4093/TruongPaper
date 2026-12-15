@@ -2705,6 +2705,10 @@ function gatheredPortaledPopoverRoots(root: HTMLElement): Element[] {
 }
 
 function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null, insideCache?: InsideCheckCache): HTMLElement[] {
+  try { return tabbableInInner(root, includeForOrder, insideCache); } catch { return []; }
+}
+
+function tabbableInInner(root: HTMLElement, includeForOrder?: HTMLElement | null, insideCache?: InsideCheckCache): HTMLElement[] {
   // Per-element guarded isTabbable: one element whose tabbability
   // reads throw (foreign stub/mocked getter) is SKIPPED instead of
   // aborting the whole filter (and the tab order with it).
@@ -3659,6 +3663,31 @@ function ensureFocusOutsideTracker(): void {
           // in this dialog: none of these focusins is an outside opener.
           if (elementInsideRoot(scopeDialog, el, insideCache)) return;
         }
+        // Pending dialog roots (round-54): a dialog mounted in this
+        // commit whose layout registration has not landed yet — a
+        // descendant autoFocus/layout focus fires BEFORE the ancestor
+        // dialog's own layout effect registers its scope, so the
+        // registered-scope scan above misses it and the inside focus
+        // would clobber the true pre-mount opener. Consult the
+        // queued-but-unflushed escape layers' roots, then query the
+        // dialog roots present in the document for containment.
+        try {
+          for (const pendingEntry of pendingEscapeLayers) {
+            try {
+              if (pendingEntry.cancelled) continue;
+              const pendingRoot = safeDialogRefElement(pendingEntry.dialogRef);
+              if (pendingRoot && elementInsideRoot(pendingRoot, el, insideCache)) return;
+            } catch { /* skip the unreadable pending entry */ }
+          }
+        } catch { /* pending scan unavailable: registered scopes stand */ }
+        try {
+          const pendingRoots = document.querySelectorAll('[role="dialog"], [role="alertdialog"], dialog, [aria-modal="true"], .modal-backdrop');
+          for (const pendingRoot of pendingRoots) {
+            try {
+              if (elementInsideRoot(pendingRoot, el, insideCache)) return;
+            } catch { /* skip the unreadable root */ }
+          }
+        } catch { /* document scan unavailable: registered scopes stand */ }
         // Direct layers (round-51): focus inside a direct escape layer's
         // anchor territory (dropdown trigger/menu, context-menu list,
         // color-picker panel pushed via pushEscapeLayer outside any modal
@@ -3682,7 +3711,11 @@ function ensureFocusOutsideTracker(): void {
 }
 try { ensureFocusOutsideTracker(); } catch { /* tracker installs lazily on first modal mount */ }
 /** The tracked pre-mount opener when it is usable as a restore fallback for
- *  `dialog`: connected, not body/html, and outside the dialog itself. */
+ *  `dialog`: connected, not body/html, outside the dialog itself, and
+ *  programmatically FOCUSABLE right now (round-54) — a candidate
+ *  disabled/inert/hidden since it was tracked would silently no-op
+ *  its restore focus() and strand focus on <body>, so it reads as no
+ *  fallback (the caller falls through) instead of a false promise. */
 function focusOutsideDialogFallback(dialog: Element | null): HTMLElement | null {
   const candidate = lastFocusOutsideDialog;
   if (!candidate) return null;
@@ -3693,6 +3726,7 @@ function focusOutsideDialogFallback(dialog: Element | null): HTMLElement | null 
     if (!candidate.isConnected) { lastFocusOutsideDialog = null; return null; }
     if (candidate === document.body || candidate === document.documentElement) return null;
     if (dialog && composedContains(dialog, candidate)) return null;
+    try { if (!isProgrammaticallyFocusable(candidate)) return null; } catch { return null; }
   } catch {
     try { if (!candidate.isConnected) lastFocusOutsideDialog = null; } catch { /* keep */ }
     return null;
@@ -5317,7 +5351,18 @@ export function useModalFocus(
               // as disconnected (restore now) instead of escaping
               // into the catch and stranding the tracker fallback.
               if (modalMountedRef.current && safeIsConnected(closingDialog)) return;
-              focusOutsideDialogFallback(closingDialog)?.focus();
+              // Verified final restore (round-54): the tracker
+              // candidate is focusability-gated by the fallback read
+              // above; focus() it and VERIFY the focus landed (deep
+              // active element) — a silent no-op falls through by
+              // clearing the stale tracked candidate so it cannot
+              // shadow the next modal's restore either.
+              const trackerCandidate = focusOutsideDialogFallback(closingDialog);
+              if (!trackerCandidate) return;
+              try { trackerCandidate.focus(); } catch { return; }
+              let trackerLanded = false;
+              try { trackerLanded = deepActiveElement(document) === trackerCandidate || document.activeElement === trackerCandidate; } catch { trackerLanded = false; }
+              if (!trackerLanded && lastFocusOutsideDialog === trackerCandidate) lastFocusOutsideDialog = null;
             } catch { /* stranded: best-effort tracker */ }
           };
           if (!prev || prev === cleanupBody || prev === cleanupDocumentElement) {

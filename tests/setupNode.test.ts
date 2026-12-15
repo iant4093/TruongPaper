@@ -1206,4 +1206,128 @@ describe('round-52 #98 cf:false defineProperty matrix (BOTH providers)', () => {
       expect(s.getItem('r53delaccs')).toBeNull(); // item removed by the delete leg, shadow stands
     });
   });
+
+  it('round-54 #98 STUB symbol writable:false cf write-after: assignment REFUSES without landing (strict TypeError, read + descriptor unchanged — no getItem escape hatch exists for symbols, so the side entry must not desync from the non-writable backing); the cf:true twin lands cleanly', async () => {
+    await withStub((s) => {
+      const sym = Symbol('r54symwf');
+      Object.defineProperty(s, sym, { value: 'one54', writable: false, configurable: false, enumerable: true });
+      expect(s[sym]).toBe('one54');
+      expect(() => { s[sym] = 'two54'; }).toThrow(TypeError);
+      expect(s[sym]).toBe('one54'); // unchanged: refused, not landed
+      expect(Object.getOwnPropertyDescriptor(s, sym))
+        .toMatchObject({ value: 'one54', writable: false, enumerable: true, configurable: false });
+      expect(() => Object.keys(s)).not.toThrow(); // enumeration unpoisoned
+      // cf:true writable:false twin: no shadow — assignment lands like a
+      // plain item write with all-true descriptor (native parity).
+      const symC = Symbol('r54symwfc');
+      Object.defineProperty(s, symC, { value: 'one54c', writable: false, configurable: true, enumerable: true });
+      expect(() => { s[symC] = 'two54c'; }).not.toThrow();
+      expect(s[symC]).toBe('two54c');
+      expect(Object.getOwnPropertyDescriptor(s, symC))
+        .toMatchObject({ value: 'two54c', writable: true, enumerable: true, configurable: true });
+    });
+  });
+
+  it('round-54 #98 STUB set-only accessor cf read-after-write: the user setter is DISCARDED (never called — native accessor defines are no-ops); assignment + setItem land for getItem, while the named read stays undefined (forced: the [[Get]] invariant requires undefined for a getter-less accessor backing — reporting the landed item would THROW on read); descriptor stays accessor-shaped', async () => {
+    await withStub((s) => {
+      let setterCalls = 0;
+      Object.defineProperty(s, 'r54setonly', {
+        configurable: false,
+        enumerable: true,
+        set() { setterCalls += 1; },
+      });
+      expect(s.r54setonly).toBeUndefined();
+      expect(s.getItem('r54setonly')).toBeNull();
+      expect(() => { s.r54setonly = 'landed54'; }).not.toThrow();
+      expect(s.r54setonly).toBeUndefined(); // frozen read (forced, see title) — must NOT throw
+      expect(s.getItem('r54setonly')).toBe('landed54');
+      expect(setterCalls).toBe(0); // user's setter never invoked through the proxy
+      const d = Object.getOwnPropertyDescriptor(s, 'r54setonly');
+      expect(d?.configurable).toBe(false); // accessor-shaped backing (forced divergence)
+      expect(typeof d?.set).toBe('function');
+      expect(d?.get).toBeUndefined();
+      // setItem also lands in the same item store; the read stays frozen.
+      s.setItem('r54setonly', 'via-setitem54');
+      expect(s.r54setonly).toBeUndefined();
+      expect(s.getItem('r54setonly')).toBe('via-setitem54');
+      expect(setterCalls).toBe(0);
+    });
+  });
+
+  it('round-54 #98 STUB generic writable:false cf write-after: assignment raises the strict read-only TypeError only AFTER the item lands for getItem (forced: the invariant backing is writable:false), while the named read + descriptor stay frozen at the backing value (undefined) instead of throwing the [[Get]] invariant', async () => {
+    await withStub((s) => {
+      Object.defineProperty(s, 'r54genwf', { writable: false, configurable: false, enumerable: true });
+      expect(s.r54genwf).toBeUndefined();
+      expect(s.getItem('r54genwf')).toBeNull();
+      expect(() => { s.r54genwf = 'landed54'; }).toThrow(TypeError);
+      expect(s.getItem('r54genwf')).toBe('landed54'); // item landed despite the refusal
+      expect(s.r54genwf).toBeUndefined(); // frozen named read — must NOT throw
+      expect(Object.getOwnPropertyDescriptor(s, 'r54genwf'))
+        .toMatchObject({ value: undefined, writable: false, enumerable: true, configurable: false });
+      // setItem twin: never throws, lands, named read still frozen.
+      expect(() => { s.setItem('r54genwf', 'via-setitem54'); }).not.toThrow();
+      expect(s.getItem('r54genwf')).toBe('via-setitem54');
+      expect(s.r54genwf).toBeUndefined();
+      expect(() => Object.keys(s)).not.toThrow();
+    });
+  });
+
+  it('round-54 #98 STUB receiver-child ACCESSOR writes: a write through a child inheriting from the stub lands as an OWN data property on the CHILD (native parity) — the accessor shadow never intercepts it (user setter uncalled, storage item/read untouched); get-only accessor twin included', async () => {
+    await withStub((s) => {
+      let setterCalls = 0;
+      Object.defineProperty(s, 'r54accchild', {
+        configurable: false,
+        enumerable: true,
+        get() { return 'GET54'; },
+        set() { setterCalls += 1; },
+      });
+      const child = Object.create(s) as Record<string, unknown>;
+      expect(child.r54accchild).toBeUndefined();
+      expect(() => { child.r54accchild = 'childval54'; }).not.toThrow();
+      expect(child.r54accchild).toBe('childval54');
+      expect(Object.getOwnPropertyDescriptor(child, 'r54accchild'))
+        .toMatchObject({ value: 'childval54', writable: true, enumerable: true, configurable: true });
+      expect(setterCalls).toBe(0); // backing/user setter never invoked for a child write
+      expect(s.r54accchild).toBeUndefined(); // storage itself untouched
+      expect(s.getItem('r54accchild')).toBeNull();
+      // Get-only accessor shadow twin (default backing setter that would
+      // otherwise store into the stub Map): same child-own landing.
+      Object.defineProperty(s, 'r54getonlychild', {
+        configurable: false,
+        enumerable: true,
+        get() { return 'GETONLY54'; },
+      });
+      const child2 = Object.create(s) as Record<string, unknown>;
+      expect(() => { child2.r54getonlychild = 'child2val54'; }).not.toThrow();
+      expect(child2.r54getonlychild).toBe('child2val54');
+      expect(Object.getOwnPropertyDescriptor(child2, 'r54getonlychild'))
+        .toMatchObject({ value: 'child2val54', writable: true, configurable: true });
+      expect(s.getItem('r54getonlychild')).toBeNull();
+      expect(s.r54getonlychild).toBeUndefined();
+    });
+  });
+
+  it('round-54 #98 STUB child writable:false writes: a child inheriting from the stub lands a writable:false cf:false shadowed name as an OWN data property on the child (native target shape) — the assignment expression raises the strict TypeError (forced: a truish trap report would trip the [[Set]] invariant against the non-writable target backing, which the trap honestly refuses) but the child own value sticks and the storage read/getItem are unchanged; symbol twin included', async () => {
+    await withStub((s) => {
+      Object.defineProperty(s, 'r54wfchild', { value: 'one54', writable: false, configurable: false });
+      const child = Object.create(s) as Record<string, unknown>;
+      expect(child.r54wfchild).toBe('one54'); // inherited read
+      expect(() => { child.r54wfchild = 'two54'; }).toThrow(TypeError);
+      expect(child.r54wfchild).toBe('two54'); // landed as child's OWN property despite the refusal
+      expect(Object.getOwnPropertyDescriptor(child, 'r54wfchild'))
+        .toMatchObject({ value: 'two54', writable: true, enumerable: true, configurable: true });
+      expect(s.r54wfchild).toBe('one54'); // storage shadow untouched
+      expect(s.getItem('r54wfchild')).toBe('one54');
+      // Symbol writable:false shadow twin.
+      const sym = Symbol('r54symwfchild');
+      Object.defineProperty(s, sym, { value: 'symone54', writable: false, configurable: false, enumerable: true });
+      const childSym = Object.create(s) as Record<symbol, unknown>;
+      expect(childSym[sym]).toBe('symone54');
+      expect(() => { childSym[sym] = 'symtwo54'; }).toThrow(TypeError);
+      expect(childSym[sym]).toBe('symtwo54');
+      expect(Object.getOwnPropertyDescriptor(childSym, sym))
+        .toMatchObject({ value: 'symtwo54', writable: true, configurable: true });
+      expect(s[sym]).toBe('symone54');
+    });
+  });
 });

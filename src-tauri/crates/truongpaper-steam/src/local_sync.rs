@@ -900,6 +900,7 @@ pub fn read_item_dir(dir_path: &Path, folder_name: &str) -> Option<DiscoveredWor
         .get("type")
         .and_then(|v| v.as_str())
         .unwrap_or("scene")
+        .trim()
         .to_ascii_lowercase();
     // Unknown types are normalized to "scene" at scan time (the frontend type union is
     // closed; an arbitrary string breaks its label/search records).
@@ -1810,6 +1811,32 @@ mod tests {
             .canonicalize()
             .unwrap()
             .starts_with(&real_item));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_item_dir_trims_padded_project_type() {
+        // Parity with the guest/local_import project-type reads: a
+        // padded `" Video "` classifies as video (not the scene
+        // fallback an untrimmed match produced).
+        let root =
+            std::env::temp_dir().join(format!("truongpaper-steam-typetrim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let item = root.join("444");
+        std::fs::create_dir_all(&item).unwrap();
+        std::fs::write(
+            item.join("project.json"),
+            r#"{"title":"Padded","type":" Video "}"#,
+        )
+        .unwrap();
+        let found = read_item_dir(&item, "444").expect("padded-type item reads");
+        assert_eq!(found.r#type, "video");
+        std::fs::write(
+            item.join("project.json"),
+            r#"{"title":"Padded","type":"\tWEB\n"}"#,
+        )
+        .unwrap();
+        assert_eq!(read_item_dir(&item, "444").unwrap().r#type, "web");
         let _ = std::fs::remove_dir_all(&root);
     }
 

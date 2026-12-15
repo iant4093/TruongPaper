@@ -62,6 +62,14 @@ mkdirSync(downloadsDir, { recursive: true });
  * temp suffix is excluded (sequential downloads in this run reuse
  * it), and every failure is best-effort: a locked or racing temp
  * must never abort the bundle before it starts.
+ *
+ * AGE guard: a fresh temp (mtime within the last two stall timeouts)
+ * is skipped — a CONCURRENT bundle run may be writing it right now
+ * (its chunks arrive at least every DOWNLOAD_STALL_TIMEOUT_MS, so a
+ * live temp's mtime is never that old), and sweeping it out from
+ * under that run corrupts its download. Only temps idle past the
+ * guard are orphans of a dead run. (Mirrors the texture sweep's age
+ * guard in generate-core-asset-textures.mjs.)
  * @param {string} dir
  */
 function sweepStaleTemps(dir) {
@@ -77,7 +85,9 @@ function sweepStaleTemps(dir) {
     if (!/\.tmp-\d+$/.test(entry) || entry.endsWith(ownSuffix)) continue;
     const path = join(dir, entry);
     try {
-      if (!statSync(path).isFile()) continue;
+      const stat = statSync(path);
+      if (!stat.isFile()) continue;
+      if (Date.now() - stat.mtimeMs < DOWNLOAD_STALL_TIMEOUT_MS * 2) continue;
       unlinkSync(path);
     } catch { /* best effort: racing removal / locked temp */ }
   }

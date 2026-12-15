@@ -162,40 +162,62 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
   // into an inert drawer) can delete the selected/applied id, and keeping
   // it leaves a phantom Dropdown value whose apply always fails and rolls
   // back to the same dead id.
-  const prevPresetIdsRef = useRef<string | null>(null);
-  useEffect(() => {
-    // Guarded reconcile: a non-array list or a malformed entry (null,
-    // non-string/throwing presetId) is skipped instead of throwing
-    // out of the effect — only string ids can match the selection.
-    // LIVE = usable id AND non-blank name (round-50): a preset whose
-    // name was blanked no longer counts, and the signature carries
-    // each entry's name VALIDITY so a name blanking/restoring (same
-    // ids, validity flip) still re-runs the reconcile instead of
-    // early-returning on an unchanged id signature. presetId/name are
-    // read ONCE each per entry.
-    const ids: string[] = [];
-    const sigParts: string[] = [];
+  // ONE shared plain snapshot for reconcile + options (round-54):
+  // presetId/name are read ONCE per entry here (index loop with a
+  // per-index try — a throwing index read drops only that index,
+  // which for-of would escape), and both consumers below derive from
+  // these plain copies, so a per-read-varying getter can no longer
+  // pair the reconcile's live-id ruling with a different options
+  // ruling in the same render.
+  const presetSnapshot = useMemo<Array<{ presetId: unknown; name: unknown }>>(() => {
+    const entries: Array<{ presetId: unknown; name: unknown }> = [];
     try {
       if (Array.isArray(presets)) {
-        for (const p of presets) {
-          try {
-            const pid: unknown = (p as { presetId?: unknown } | null)?.presetId;
-            const pname: unknown = (p as { name?: unknown } | null)?.name;
-            const usableId = typeof pid === 'string' && rustTrim(pid) !== '';
-            const nameValid = typeof pname === 'string' && rustTrim(pname) !== '';
-            sigParts.push(`${typeof pid === 'string' ? pid : '<non-string>'}\u0001${usableId ? 1 : 0}\u0001${nameValid ? 1 : 0}`);
-            if (usableId && nameValid) ids.push(pid as string);
-          } catch { /* skip the malformed entry */ }
+        let rawLength = 0;
+        try { rawLength = presets.length; } catch { return entries; }
+        const count = typeof rawLength === 'number' && Number.isFinite(rawLength) && rawLength > 0 ? Math.floor(rawLength) : 0;
+        for (let presetIndex = 0; presetIndex < count; presetIndex += 1) {
+          let entry: unknown;
+          try { entry = presets[presetIndex]; } catch { continue; }
+          let pid: unknown;
+          try { pid = (entry as { presetId?: unknown } | null)?.presetId; } catch { pid = undefined; }
+          let pname: unknown;
+          try { pname = (entry as { name?: unknown } | null)?.name; } catch { pname = undefined; }
+          entries.push({ presetId: pid, name: pname });
         }
       }
-    } catch { /* unreadable list: ids stay empty */ }
-    const sig = sigParts.join('\u0000');
+    } catch { /* unreadable list: keep the accumulated prefix */ }
+    return entries;
+  }, [presets]);
+  const prevPresetIdsRef = useRef<string | null>(null);
+  useEffect(() => {
+    // Guarded reconcile over the shared snapshot: only string ids can
+    // match the selection. LIVE = usable id AND non-blank name
+    // (round-50): a preset whose name was blanked no longer counts,
+    // and the signature carries each entry's name VALIDITY so a name
+    // blanking/restoring (same ids, validity flip) still re-runs the
+    // reconcile instead of early-returning on an unchanged signature.
+    const ids: string[] = [];
+    const sigParts: string[] = [];
+    for (const e of presetSnapshot) {
+      const pid: unknown = e.presetId;
+      const pname: unknown = e.name;
+      const usableId = typeof pid === 'string' && rustTrim(pid) !== '';
+      const nameValid = typeof pname === 'string' && rustTrim(pname) !== '';
+      sigParts.push(`${typeof pid === 'string' ? pid : '<non-string>'}\u0001${usableId ? 1 : 0}\u0001${nameValid ? 1 : 0}`);
+      if (usableId && nameValid) ids.push(pid as string);
+    }
+    // Unambiguous signature (round-54): JSON encoding escapes any
+    // separator bytes inside an id, so two different id lists can
+    // never collide onto one joined signature (the old \u0000 join
+    // let an id containing \u0000 shift entry boundaries).
+    const sig = JSON.stringify(sigParts);
     if (prevPresetIdsRef.current === sig) return;
     prevPresetIdsRef.current = sig;
     const idSet = new Set(ids);
     if (selectedRef.current && !idSet.has(selectedRef.current)) setSelected('');
     if (appliedIdRef.current && !idSet.has(appliedIdRef.current)) appliedIdRef.current = '';
-  }, [presets]);
+  }, [presetSnapshot]);
   // Applies are serialized through this chain (see onApply below).
   const applyChainRef = useRef<Promise<unknown>>(Promise.resolve());
   // Focus recovery: saving/applying disables the name input + save button,
@@ -375,9 +397,25 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
         // Live = usable id AND non-blank name (round-50, livePresetIdOf):
         // a wholesale replacement blanking the saved preset's name
         // during the flight must not leave it as the applied target.
-        if (Array.isArray(livePresets) && livePresets.some((p) => livePresetIdOf(p) === savedPresetId)) {
-          appliedIdRef.current = savedPresetId;
-          savedPresetStillLive = true;
+        // Index loop with a per-index try (round-54): a throwing index
+        // read drops only that index instead of escaping the whole
+        // live check (forEach/.some iteration would throw past the
+        // per-entry guard in livePresetIdOf).
+        if (Array.isArray(livePresets)) {
+          let liveLength = 0;
+          try { liveLength = livePresets.length; } catch { liveLength = 0; }
+          const liveCount = typeof liveLength === 'number' && Number.isFinite(liveLength) && liveLength > 0 ? Math.floor(liveLength) : 0;
+          for (let liveIndex = 0; liveIndex < liveCount; liveIndex += 1) {
+            let liveEntry: unknown;
+            try { liveEntry = livePresets[liveIndex]; } catch { continue; }
+            let liveId: string | null = null;
+            try { liveId = livePresetIdOf(liveEntry); } catch { liveId = null; }
+            if (liveId === savedPresetId) {
+              appliedIdRef.current = savedPresetId;
+              savedPresetStillLive = true;
+              break;
+            }
+          }
         }
       } catch { /* unreadable list: leave the applied target unchanged */ }
       if (savedPresetStillLive && selectedRef.current === selectedAtStart) setSelected(savedPresetId);
@@ -451,8 +489,22 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
           // Live = usable id AND non-blank name (round-50 parity with
           // the selection reconcile): a name-blanked replacement
           // during the flight is not an applied rollback target.
-          if (Array.isArray(livePresets) && livePresets.some((p) => livePresetIdOf(p) === presetId)) {
-            appliedIdRef.current = presetId;
+          // Index loop with a per-index try (round-54, save-complete
+          // parity): a throwing index read drops only that index.
+          if (Array.isArray(livePresets)) {
+            let liveLength = 0;
+            try { liveLength = livePresets.length; } catch { liveLength = 0; }
+            const liveCount = typeof liveLength === 'number' && Number.isFinite(liveLength) && liveLength > 0 ? Math.floor(liveLength) : 0;
+            for (let liveIndex = 0; liveIndex < liveCount; liveIndex += 1) {
+              let liveEntry: unknown;
+              try { liveEntry = livePresets[liveIndex]; } catch { continue; }
+              let liveId: string | null = null;
+              try { liveId = livePresetIdOf(liveEntry); } catch { liveId = null; }
+              if (liveId === presetId) {
+                appliedIdRef.current = presetId;
+                break;
+              }
+            }
           }
         } catch { /* unreadable list: leave the applied target unchanged */ }
       })
@@ -487,25 +539,22 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
     // rendered two options with the SAME dropdown value — the later
     // one unreachable. First exact spelling wins.
     const seenPresetIds = new Set<string>();
-    try {
-      if (Array.isArray(presets)) {
-        for (const preset of presets) {
-          try {
-            const pid: unknown = (preset as { presetId?: unknown } | null)?.presetId;
-            const pname: unknown = (preset as { name?: unknown } | null)?.name;
-            // Rust-trim-empty id/name skip (round-49): a whitespace-only
-            // id/name poses as an unselectable/blank option today.
-            if (typeof pid === 'string' && rustTrim(pid) !== '' && typeof pname === 'string' && rustTrim(pname) !== '') {
-              if (seenPresetIds.has(pid)) continue;
-              seenPresetIds.add(pid);
-              options.push([pid, `Preset: ${pname}`] as const);
-            }
-          } catch { /* skip the malformed entry */ }
-        }
+    // Shared snapshot (round-54): options derive from the same plain
+    // presetId/name copies the reconcile effect judged, never a
+    // second read of the raw entries in this render.
+    for (const e of presetSnapshot) {
+      const pid: unknown = e.presetId;
+      const pname: unknown = e.name;
+      // Rust-trim-empty id/name skip (round-49): a whitespace-only
+      // id/name poses as an unselectable/blank option today.
+      if (typeof pid === 'string' && rustTrim(pid) !== '' && typeof pname === 'string' && rustTrim(pname) !== '') {
+        if (seenPresetIds.has(pid)) continue;
+        seenPresetIds.add(pid);
+        options.push([pid, `Preset: ${pname}`] as const);
       }
-    } catch { /* unreadable list: placeholder option only */ }
+    }
     return options;
-  }, [presets]);
+  }, [presetSnapshot]);
 
   return (
     <div className="preset-bar" ref={barRef}>

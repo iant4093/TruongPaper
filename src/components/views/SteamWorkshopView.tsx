@@ -60,6 +60,24 @@ const safeFocusElement = (el: unknown): boolean => {
     return true;
   } catch { return false; }
 };
+/** Guarded `document.activeElement` read: a throwing getter reads as null
+ *  (no active element) instead of escaping the away/reveal trackers. */
+const safeActiveElement = (): unknown => {
+  try { return document.activeElement; } catch { return null; }
+};
+/** Guarded `document.body` read: a throwing getter reads as null. */
+const safeDocumentBody = (): unknown => {
+  try { return document.body; } catch { return null; }
+};
+/** Guarded `closest`: a non-Element or a throwing `closest` reads as no
+ *  match (null) instead of escaping the tracker that consulted it. */
+const safeClosestElement = (el: unknown, selector: string): Element | null => {
+  try { return el instanceof Element ? el.closest?.(selector) ?? null : null; } catch { return null; }
+};
+/** Guarded `getAttribute`: a non-Element or a throwing read reads as null. */
+const safeGetAttribute = (el: unknown, name: string): string | null => {
+  try { return el instanceof Element ? el.getAttribute(name) : null; } catch { return null; }
+};
 
 export type WorkshopFilter =
   | 'all'
@@ -357,8 +375,10 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     // focus is inside a download card, or when the scroll target is the
     // scroller ancestor of the last-focused card.
     const isRevealScroll = (target: EventTarget | null): boolean => {
-      const activeEl = document.activeElement;
-      if (activeEl instanceof Element && activeEl.closest?.('.download-card')) return true;
+      // Guarded activeElement/closest reads: a throwing document getter
+      // or closest reads as "no card focus proof" instead of escaping
+      // the scroll tracker.
+      if (safeClosestElement(safeActiveElement(), '.download-card')) return true;
       const focusedId = focusedDownloadIdRef.current;
       if (!focusedId || !(target instanceof Node)) return false;
       let card: Element | null = downloadCardElRef.current.get(focusedId) ?? null;
@@ -366,7 +386,7 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
         card = liveCardForId(focusedId);
         if (card) downloadCardElRef.current.set(focusedId, card);
       }
-      return !!card && target.contains(card);
+      try { return !!card && target.contains(card); } catch { return false; }
     };
     const isRevealScrollFor = (id: string, target: EventTarget | null): boolean => {
       // Focus-caused only (AllWallpapersView parity): a recent focus
@@ -379,16 +399,16 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       if (landingAt === undefined || landingSeq === undefined) return false;
       if (Date.now() - landingAt > 1000) return false;
       if ((downloadUserScrollSeqByIdRef.current.get(id) ?? 0) > landingSeq) return false;
-      const activeEl = document.activeElement;
-      const activeCard = activeEl instanceof Element ? activeEl.closest?.('.download-card') : null;
-      if (activeCard && (activeCard.getAttribute('data-workshop-id') === id || activeCard.getAttribute('data-workshop-id') === null)) return true;
+      const activeCard = safeClosestElement(safeActiveElement(), '.download-card');
+      const activeCardId = safeGetAttribute(activeCard, 'data-workshop-id');
+      if (activeCard && (activeCardId === id || activeCardId === null)) return true;
       if (!(target instanceof Node)) return false;
       let card: Element | null = downloadCardElRef.current.get(id) ?? null;
       if (!card || !card.isConnected) {
         card = liveCardForId(id);
         if (card) downloadCardElRef.current.set(id, card);
       }
-      return !!card && target.contains(card);
+      try { return !!card && target.contains(card); } catch { return false; }
     };
     const clearIfOutside = (event: Event) => {
       if (event.type === 'scroll' && isRevealScroll(event.target)) return;
@@ -501,12 +521,17 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       // delete the away record (AllWallpapersView parity) — for a flight
       // card focused (or its scroller focused/receiving the key), and
       // for the body-away path below.
-      const activeEl = document.activeElement;
-      const bodyAway = activeEl === document.body && event.target === document.body;
+      // Guarded activeElement/body reads, captured ONCE for this event: a
+      // throwing document getter reads as "not body" (null) instead of
+      // escaping the keyboard-scroll tracker, and every comparison below
+      // (incl. the closing body-away gate) reuses these captures.
+      const activeEl = safeActiveElement();
+      const bodyEl = safeDocumentBody();
+      const bodyAway = activeEl === bodyEl && bodyEl !== null && event.target === bodyEl;
       for (const id of downloadInFlightRef.current) {
         if (!bodyAway) {
-          const activeCard = activeEl instanceof Element ? activeEl.closest?.('.download-card') : null;
-          const activeCardId = activeCard?.getAttribute('data-workshop-id') ?? activeCard?.getAttribute('data-download-id') ?? null;
+          const activeCard = safeClosestElement(activeEl, '.download-card');
+          const activeCardId = safeGetAttribute(activeCard, 'data-workshop-id') ?? safeGetAttribute(activeCard, 'data-download-id');
           const thisCardFocused = !!activeCard && (activeCardId === id || activeCardId === null);
           const targetInThisCard = insideCardFor(id, event.target);
           let scrollerHasCard = false;
@@ -516,15 +541,17 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
               cardEl = liveCardForId(id);
               if (cardEl) downloadCardElRef.current.set(id, cardEl);
             }
-            const hasCard = (el: EventTarget | null): boolean =>
-              !!cardEl && el instanceof Node && el !== document.body && el.contains(cardEl);
-            scrollerHasCard = hasCard(event.target) || hasCard(activeEl);
+            const hasCard = (el: EventTarget | null): boolean => {
+              try { return !!cardEl && el instanceof Node && el !== bodyEl && el.contains(cardEl); }
+              catch { return false; }
+            };
+            scrollerHasCard = hasCard(event.target) || hasCard(activeEl as EventTarget | null);
           }
           if (!thisCardFocused && !targetInThisCard && !scrollerHasCard) continue;
         }
         downloadUserScrollSeqByIdRef.current.set(id, ++downloadRevealSeqRef.current);
       }
-      if (document.activeElement !== document.body && event.target !== document.body) return;
+      if (activeEl !== bodyEl && event.target !== bodyEl) return;
       clearIfOutside(event);
       awayIfOutside(event);
     };
@@ -726,13 +753,14 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
         return prev && typeof prev === 'object' && !Array.isArray(prev) ? Object.keys(prev as Record<string, unknown>) : [];
       } catch { return []; }
     })();
-    const settlingIds = prevKeys.filter((id) => stateOfDownload(downloadsById, id) !== stateOfDownload(prev, id));
-    // Retain a SANITIZED snapshot, never the live map: each entry's state is
-    // read ONCE into a plain `{ state }` copy (per-entry guarded; a
-    // non-object/array map snapshots as empty). A live-map reference would
-    // read MUTATED values next commit (in-place download updates), pairing
-    // the settle scan against itself.
-    prevDownloadsRef.current = ((): Record<string, { state: unknown }> => {
+    // SINGLE-READ current snapshot, reused for BOTH the settling scan and
+    // the retained previous-map below: each entry's state is read ONCE
+    // into a plain `{ state }` copy (per-entry guarded; a non-object/array
+    // map snapshots as empty). Re-reading `downloadsById` for the scan and
+    // again for the snapshot gave a changing getter two different values
+    // for one commit (scan vs. retained), and retaining the live map would
+    // read MUTATED values next commit, pairing the scan against itself.
+    const currentSnapshot: Record<string, { state: unknown }> = ((): Record<string, { state: unknown }> => {
       const out: Record<string, { state: unknown }> = {};
       try {
         const map: unknown = downloadsById;
@@ -750,6 +778,11 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       } catch { /* keep the collected prefix */ }
       return out;
     })();
+    const stateOfSnapshot = (snap: Record<string, { state: unknown }>, id: string): unknown => {
+      try { return snap[id]?.state; } catch { return undefined; }
+    };
+    const settlingIds = prevKeys.filter((id) => stateOfSnapshot(currentSnapshot, id) !== stateOfDownload(prev, id));
+    prevDownloadsRef.current = currentSnapshot;
     // Only reclaim focus lost FROM a download card (had-focus record above,
     // cleared on any move away): a background settle while the user keyboard-
     // scrolls (focus on <body>) must not yank focus to search. And only for
@@ -862,12 +895,29 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     // selector escape must read as "no focus proof" (false) instead of
     // escaping the caller before beginDownloadFlight can register the
     // flight (stranding cancel/retry/dismiss with no mark and no action).
+    // Recorded had-focus proof FIRST, before any activeElement read: a
+    // throwing document.activeElement getter must not discard an already
+    // recorded this-card focus proof (it returns true below without ever
+    // reading the active element; only the card-element refresh, itself
+    // guarded, still runs).
+    let recordedForThisCard = false;
     try {
-      const activeEl = document.activeElement;
-      const activeCard = activeEl instanceof Element ? activeEl.closest?.('.download-card') : null;
-      const activeCardId = activeCard?.getAttribute('data-workshop-id') ?? activeCard?.getAttribute('data-download-id') ?? null;
+      recordedForThisCard = !!downloadHadFocusRef.current && focusedDownloadIdRef.current === workshopId;
+    } catch { recordedForThisCard = false; }
+    if (recordedForThisCard) {
+      downloadHadFocusRef.current = true;
+      focusedDownloadIdRef.current = workshopId;
+      try {
+        const escaped = escapeCssAttributeValue(workshopId);
+        const live = safeQuerySelector(`.download-card[data-workshop-id="${escaped}"], .download-card[data-download-id="${escaped}"]`);
+        if (live) downloadCardElRef.current.set(workshopId, live);
+      } catch { /* card refresh is best-effort */ }
+      return true;
+    }
+    try {
+      const activeCard = safeClosestElement(safeActiveElement(), '.download-card');
+      const activeCardId = safeGetAttribute(activeCard, 'data-workshop-id') ?? safeGetAttribute(activeCard, 'data-download-id');
       const insideThisCard = !!activeCard && (activeCardId === workshopId || activeCardId === null);
-      const recordedForThisCard = downloadHadFocusRef.current && focusedDownloadIdRef.current === workshopId;
       const refreshThisCardEl = () => {
         if (insideThisCard && activeCard) {
           downloadCardElRef.current.set(workshopId, activeCard);
@@ -1217,20 +1267,30 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   // nor make the canApply/active derivations disagree.
   const activeMonitorSnapshot = ((): { monitorId: string | null; activeSource: { kind: string; wallpaperId?: string; playlistId?: string } | undefined } => {
     let found: unknown;
-    for (const m of safeMonitors) {
-      try {
-        if (!m || typeof m !== 'object') continue;
-        const mid: unknown = (m as { monitorId?: unknown }).monitorId;
-        if (mid === selectedMonitorId) { found = m; break; }
-        if (found === undefined) found = m;
-      } catch { /* skip this entry */ }
-    }
-    if (!found || typeof found !== 'object') return { monitorId: null, activeSource: undefined };
-    let monitorId: string | null = null;
+    // Single-read monitorId: the id captured during the scan IS the
+    // snapshot's monitorId — the found entry is never re-read, so a
+    // getter that flips/throws on a second read cannot make the scan
+    // verdict and the snapshot disagree.
+    let foundMonitorId: string | null = null;
     try {
-      const raw: unknown = (found as { monitorId?: unknown }).monitorId;
-      monitorId = typeof raw === 'string' && raw ? raw : null;
-    } catch { monitorId = null; }
+      for (const m of safeMonitors) {
+        try {
+          if (!m || typeof m !== 'object') continue;
+          const mid: unknown = (m as { monitorId?: unknown }).monitorId;
+          if (mid === selectedMonitorId) {
+            found = m;
+            foundMonitorId = typeof mid === 'string' && mid ? mid : null;
+            break;
+          }
+          if (found === undefined) {
+            found = m;
+            foundMonitorId = typeof mid === 'string' && mid ? mid : null;
+          }
+        } catch { /* skip this entry */ }
+      }
+    } catch { /* hostile iteration: keep the entry captured so far */ }
+    if (!found || typeof found !== 'object') return { monitorId: null, activeSource: undefined };
+    const monitorId: string | null = foundMonitorId;
     let activeSource: { kind: string; wallpaperId?: string; playlistId?: string } | undefined;
     try {
       const src: unknown = (found as { activeSource?: unknown }).activeSource;
@@ -1384,9 +1444,13 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   // ends its right to reclaim focus to search.
   useEffect(() => {
     const insideRetryBlock = (target: EventTarget | null) =>
-      target instanceof Element && !!target.closest?.('[data-focus-block="load-retry"]');
-    const insideSyncBtn = (target: EventTarget | null) =>
-      !!syncBtnRef.current && target instanceof Node && syncBtnRef.current.contains(target);
+      safeClosestElement(target, '[data-focus-block="load-retry"]') !== null;
+    const insideSyncBtn = (target: EventTarget | null): boolean => {
+      try {
+        const btn = syncBtnRef.current;
+        return !!btn && target instanceof Node && btn.contains(target);
+      } catch { return false; }
+    };
     const onAway = (event: Event) => {
       // Reveal-scroll exemption (mirroring AllWallpapersView's load-retry
       // tracker): tabbing to a below-fold Retry makes the browser scroll
@@ -1399,11 +1463,17 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
       // on <body>. Only a scroll while focus/a press record is outside
       // every load-retry block clears.
       if (event.type === 'scroll') {
-        const activeEl = document.activeElement;
-        if (activeEl instanceof Element && activeEl.closest?.('[data-focus-block="load-retry"]')) return;
+        // Guarded activeElement/closest reads: a throwing document
+        // getter or closest reads as no in-block focus proof instead of
+        // escaping the scroll tracker.
+        if (safeClosestElement(safeActiveElement(), '[data-focus-block="load-retry"]')) return;
         if (loadRetryHadFocusRef.current || loadRetryInitiationHadFocusRef.current) {
           const block = safeQuerySelector('[data-focus-block="load-retry"]');
-          if (block && event.target instanceof Node && event.target.contains(block)) return;
+          const targetContainsBlock = ((): boolean => {
+            try { return !!block && event.target instanceof Node && event.target.contains(block); }
+            catch { return false; }
+          })();
+          if (targetContainsBlock) return;
         }
       }
       // A PRESS inside the load-retry block mints its had-focus record: a
@@ -1432,7 +1502,12 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
       const key = (event as KeyboardEvent).key;
       if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
         && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
-      if (document.activeElement !== document.body && event.target !== document.body) return;
+      // Guarded body verdicts: a throwing activeElement/body read reads
+      // as "not provably body" instead of escaping the scroll-key tracker.
+      const targetIsBody = ((): boolean => {
+        try { return event.target === document.body; } catch { return false; }
+      })();
+      if (!safeFocusIsBody() && !targetIsBody) return;
       loadRetryHadFocusRef.current = false;
       loadRetryInitiationHadFocusRef.current = false;
       syncPointerHadFocusRef.current = false;
@@ -1556,15 +1631,21 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   const wasLoadFailed = useRef(false);
   useEffect(() => {
     if (wasLoadFailed.current && !loadFailed) {
+      // safeFocusIsBody FIRST (guarded): when focus is provably stranded
+      // on <body> the reclaim below fires and no closest proof is needed
+      // (body is never inside the block); only a non-body verdict needs
+      // the guarded closest read to decide whether the records survive.
+      const strandedOnBody = safeFocusIsBody();
       // Only clear when the focused control actually unmounted: the empty
       // block can persist after a successful load (filtered no-match) with
       // e.g. Browse Discover still focused inside it.
-      const activeEl = document.activeElement;
-      const focusStillInBlock = activeEl instanceof Element && !!activeEl.closest?.('[data-focus-block="load-retry"]');
+      const focusStillInBlock = strandedOnBody
+        ? false
+        : safeClosestElement(safeActiveElement(), '[data-focus-block="load-retry"]') !== null;
       // Judge by the initiation snapshot OR the live record: the live record
       // is cleared by a focusin-outside (the disable/unmount drop itself),
       // which must not self-cancel a Retry-initiated recovery.
-      if ((loadRetryInitiationHadFocusRef.current || loadRetryHadFocusRef.current) && active && safeFocusIsBody()) safeFocusElement(searchRef.current);
+      if ((loadRetryInitiationHadFocusRef.current || loadRetryHadFocusRef.current) && active && strandedOnBody) safeFocusElement(searchRef.current);
       if (!focusStillInBlock) { loadRetryHadFocusRef.current = false; loadRetryInitiationHadFocusRef.current = false; }
     }
     wasLoadFailed.current = loadFailed;
@@ -1607,11 +1688,15 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     // focused — clearing here would strand that control when ITS block
     // later unmounts. Focus still inside a mounted load-retry block means
     // the control survived; keep the record for that later unmount.
-    const activeEl = document.activeElement;
-    if (activeEl instanceof Element && activeEl.closest?.('[data-focus-block="load-retry"]')) return;
+    // safeFocusIsBody FIRST (guarded): a provably stranded-on-<body>
+    // verdict reclaims below with no closest read needed (body is never
+    // inside the block); only a non-body verdict consults the guarded
+    // closest proof that would keep the records for a later unmount.
+    const strandedOnBody = safeFocusIsBody();
+    if (!strandedOnBody && safeClosestElement(safeActiveElement(), '[data-focus-block="load-retry"]')) return;
     loadRetryHadFocusRef.current = false;
     loadRetryInitiationHadFocusRef.current = false;
-    if (active && safeFocusIsBody()) safeFocusElement(searchRef.current);
+    if (active && strandedOnBody) safeFocusElement(searchRef.current);
   }, [loadFailed, workshopCount, renderItems.length, loaded, active]);
   // Refresh library is disabled while syncing, which drops its focus to
   // <body>: on settle, mirror the Retry recovery above and land on search —

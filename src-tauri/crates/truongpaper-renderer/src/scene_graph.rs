@@ -21,6 +21,7 @@
 //! - Objects without an image/particle/sound/text payload are kept as transform-only nodes so
 //!   they still work as parents, but they are not exposed as layers.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use glam::{DMat4, Mat4, Vec2, Vec3, Vec4};
@@ -1601,6 +1602,8 @@ fn sole_entry_unwrapped<'a>(mut v: &'a Value) -> &'a Value {
                 "padding",
                 "effects",
                 "animation",
+                "animationlayers",
+                "instanceoverride",
                 "parallaxDepth",
                 "colorBlendMode",
                 "attachment",
@@ -1628,8 +1631,11 @@ fn sole_entry_unwrapped<'a>(mut v: &'a Value) -> &'a Value {
 /// array wrappers (`[{"value": […objects…]}]`, `[[…objects…]]`), mirroring
 /// `collect_camera_objects`' `unwrap_objects`: a one-element array only
 /// unwraps when its sole element unwraps to an ARRAY (a genuine
-/// one-object scene keeps its array).
-fn sole_objects_array<'a>(v: &'a Value) -> Option<&'a Vec<Value>> {
+/// one-object scene keeps its array). A bare object (`objects` held as
+/// a single entry, or behind a wrapper whose `value` is one entry)
+/// wraps as a one-object list — the raw-object scans below indexed
+/// entries by position, so a bare object lost every object.
+fn sole_objects_array<'a>(v: &'a Value) -> Option<Cow<'a, Vec<Value>>> {
     let mut v = sole_value_unwrapped(v);
     loop {
         match v {
@@ -1647,7 +1653,7 @@ fn sole_objects_array<'a>(v: &'a Value) -> Option<&'a Vec<Value>> {
                         continue;
                     }
                 }
-                return Some(a);
+                return Some(Cow::Borrowed(a));
             }
             // Multi-key whole-field failure-unwrap: `objects` held as
             // `{"value":[…objects…],"extra":…}` unwraps to its
@@ -1658,6 +1664,11 @@ fn sole_objects_array<'a>(v: &'a Value) -> Option<&'a Vec<Value>> {
                 if failed.as_array().is_some() {
                     v = failed;
                     continue;
+                }
+                // Bare-object wrap: the failure landing (or the raw
+                // value itself) is a single object entry — index 0.
+                if matches!(failed, Value::Object(_)) {
+                    return Some(Cow::Owned(vec![failed.clone()]));
                 }
                 return None;
             }
@@ -1691,24 +1702,38 @@ fn view_matrix_sane(m: &Mat4) -> bool {
 /// are no name at all.
 fn condition_name_string(v: &Value) -> Option<String> {
     let mut v = v;
+    // Sole-`value` wrappers and sole-element arrays unwrap together
+    // (`["x"]`, `[{"value": "x"}]` name the same property as `"x"` —
+    // the sole-array spelling was dropped to no-name, losing the
+    // whole binding); after a failure-unwrap lands, the sole steps
+    // run again (its `value` member may itself be `["x"]`).
     loop {
-        match v {
-            Value::Object(entries)
-                if !entries.is_empty() && entries.iter().all(|(k, _)| k == "value") =>
-            {
-                match entries.last() {
-                    // Duplicate `value` keys: unwrap the last-wins entry.
-                    Some((_, inner)) => v = inner,
-                    _ => return None,
+        loop {
+            match v {
+                Value::Object(entries)
+                    if !entries.is_empty() && entries.iter().all(|(k, _)| k == "value") =>
+                {
+                    match entries.last() {
+                        // Duplicate `value` keys: unwrap the last-wins entry.
+                        Some((_, inner)) => v = inner,
+                        _ => return None,
+                    }
                 }
+                Value::Array(items) if items.len() == 1 => {
+                    v = &items[0];
+                }
+                _ => break,
             }
-            _ => break,
         }
+        // Failure-unwrap (mirrors `de_condition`/`de_condition_name`): a
+        // non-scalar here can only be a (multi-key) wrapper object — its
+        // `value` member is the authored scalar.
+        let failed = crate::scene_assets::failure_value_member_unwrap(v);
+        if std::ptr::eq(failed, v) {
+            break;
+        }
+        v = failed;
     }
-    // Failure-unwrap (mirrors `de_condition`/`de_condition_name`): a
-    // non-scalar here can only be a (multi-key) wrapper object — its
-    // `value` member is the authored scalar.
-    let v = crate::scene_assets::failure_value_member_unwrap(v);
     match v {
         Value::String(s) => Some(s.clone()),
         Value::Bool(b) => Some(b.to_string()),
@@ -1871,11 +1896,37 @@ where
                                 // Failure-unwrap: a still-object condition
                                 // can only be a multi-key wrapper — its
                                 // `value` member is the authored condition.
-                                let v = if matches!(v, Value::Object(_)) {
+                                // Sole re-unwrap after the failure landing:
+                                // a `value` member held as `[1]` /
+                                // `[{"value": 1}]` is the same sole-array
+                                // condition spelling the loop above handles,
+                                // and failed the whole spec without it.
+                                let mut v = if matches!(v, Value::Object(_)) {
                                     crate::scene_assets::failure_value_member_unwrap(v)
                                 } else {
                                     v
                                 };
+                                loop {
+                                    match v {
+                                        Value::Array(items) if items.len() == 1 => {
+                                            v = &items[0];
+                                            continue;
+                                        }
+                                        Value::Object(entries)
+                                            if !entries.is_empty()
+                                                && entries.iter().all(|(k, _)| k == "value") =>
+                                        {
+                                            match entries.last() {
+                                                Some((_, inner)) => {
+                                                    v = inner;
+                                                    continue;
+                                                }
+                                                _ => break,
+                                            }
+                                        }
+                                        _ => break,
+                                    }
+                                }
                                 match v {
                                     Value::Null => Some(None),
                                     Value::String(s) => Some(Some(s.clone())),
@@ -3423,7 +3474,16 @@ impl SceneGraph {
     ) -> Result<LoadedKind, String> {
         let norm = normalize_path(model_path);
         let is_solid_model = norm == SOLID_MODEL_PATH || norm == SOLID_DEPTHTEST_MODEL_PATH;
-        let stock_utility = is_solid_model || COMPOSITION_MODEL_PATHS.contains(&norm.as_str());
+        // Segment-suffix like the solid/composition classification
+        // below: a prefixed stock path (`assets/models/util/
+        // solidlayer.json`) classified solid but errored on a missing
+        // file instead of taking the default-model stand-in.
+        let stock_utility = is_solid_model
+            || path_ends_with_segment(&norm, SOLID_MODEL_PATH)
+            || path_ends_with_segment(&norm, SOLID_DEPTHTEST_MODEL_PATH)
+            || COMPOSITION_MODEL_PATHS
+                .iter()
+                .any(|p| path_ends_with_segment(&norm, p));
         let model = match vfs.read_string(model_path) {
             Ok(text) => ModelJsonFile::from_json_str(&text)
                 .map_err(|e| format!("invalid model {model_path}: {e}"))?,
@@ -5632,5 +5692,93 @@ mod round52_tests {
         collect_raw_bound_user_names(&v, &mut keys, 0);
         assert!(keys.contains("outer"), "{keys:?}");
         assert!(!keys.contains("inner-scalar"), "{keys:?}");
+    }
+}
+
+#[cfg(test)]
+mod round54_tests {
+    use super::*;
+
+    #[test]
+    fn round54_sole_objects_bare_object_wrap_and_entry_keys() {
+        // Bare single object (`objects` held as one entry) wraps as
+        // a one-object list at index 0.
+        let v = Value::parse(r#"{"id":7,"visible":true}"#).unwrap();
+        let objects = sole_objects_array(&v).expect("bare object wraps");
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0].get("id").and_then(Value::as_f64), Some(7.0));
+        // Failure wrapper whose value is one entry wraps that entry.
+        let v = Value::parse(r#"{"value":{"id":9},"extra":1}"#).unwrap();
+        let objects = sole_objects_array(&v).expect("wrapper entry wraps");
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0].get("id").and_then(Value::as_f64), Some(9.0));
+        // A genuine array stays borrowed/verbatim.
+        let v = Value::parse(r#"[{"id":1},{"id":2}]"#).unwrap();
+        let objects = sole_objects_array(&v).expect("array");
+        assert_eq!(objects.len(), 2);
+        // `animationlayers`/`instanceoverride` are real entry keys:
+        // a wrapper carrying them is data, not a placeholder to unwrap.
+        let v = Value::parse(r#"{"value":{"id":1},"animationlayers":[]}"#).unwrap();
+        let kept = sole_entry_unwrapped(&v);
+        assert!(kept.get("animationlayers").is_some(), "{kept:?}");
+        let v = Value::parse(r#"{"value":{"id":1},"instanceoverride":{}}"#).unwrap();
+        let kept = sole_entry_unwrapped(&v);
+        assert!(kept.get("instanceoverride").is_some(), "{kept:?}");
+    }
+
+    #[test]
+    fn round54_condition_name_sole_array_and_raw_bound_failure_reunwrap() {
+        // Sole-element array names read as the bare scalar.
+        assert_eq!(
+            condition_name_string(&Value::parse(r#"["x"]"#).unwrap()),
+            Some("x".to_string())
+        );
+        assert_eq!(
+            condition_name_string(&Value::parse(r#"[[{"value":"y"}]]"#).unwrap()),
+            Some("y".to_string())
+        );
+        // Failure wrapper whose value member is a sole array.
+        assert_eq!(
+            condition_name_string(&Value::parse(r#"{"value":["z"],"extra":1}"#).unwrap()),
+            Some("z".to_string())
+        );
+        // Multi-element arrays are still no name.
+        assert_eq!(
+            condition_name_string(&Value::parse(r#"["a","b"]"#).unwrap()),
+            None
+        );
+        // raw_bound: a condition held behind a multi-key failure
+        // wrapper whose value is a sole-element array still resolves
+        // (sole re-unwrap after the failure landing).
+        let props = UserPropertyMap::new();
+        let v = Value::parse(
+            r#"{"user":{"name":"p","condition":{"value":["on"],"extra":1}},"value":3}"#,
+        )
+        .unwrap();
+        let bound = raw_bound(Some(&v), value_to_f32, &props, 0.0).expect("bound retained");
+        match bound {
+            UserBoundValue::Bound { user, .. } => {
+                assert!(matches!(user, Some(UserConditionSpec::Conditional { .. })));
+            }
+            other => panic!("expected Bound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn round54_stock_utility_segment_suffix() {
+        // Prefixed stock paths classify as stock utilities (the
+        // segment-suffix match the solid/composition checks use).
+        assert!(path_ends_with_segment(
+            "assets/models/util/solidlayer.json",
+            SOLID_MODEL_PATH
+        ));
+        assert!(path_ends_with_segment(
+            "assets/models/util/composelayer.json",
+            "models/util/composelayer.json"
+        ));
+        assert!(!path_ends_with_segment(
+            "mymodels/util/solidlayer.json",
+            SOLID_MODEL_PATH
+        ));
     }
 }

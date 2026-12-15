@@ -338,6 +338,33 @@ fn png_growth_peak(len: u64) -> u64 {
     cap.saturating_add(cap / 2)
 }
 
+/// Peak allocation of png's keyword `String` (`decode_iso_8859_1`
+/// collect over the Latin-1 keyword bytes), for a keyword of
+/// `keyword_len` bytes with `high` bytes >= 0x80 (each expands to a
+/// 2-byte UTF-8 char, so the decoded length is `keyword_len + high`).
+/// The collect's size-hint reserve is the Latin-1 length — NOT the
+/// expanded length — so the String starts at capacity
+/// `max(keyword_len, 8)` (the Vec minimum allocation) and, when the
+/// expanded length exceeds that, doubles exactly once to
+/// `2 * initial`: the growth peak is the old buffer and the new one
+/// coexisting (`initial + 2*initial`), where charging
+/// `png_growth_peak(expanded)` (next-pow2 of the EXPANDED length)
+/// undercharged sparse-high keywords (79-byte keyword, 1 high byte:
+/// peaks at 237, not 192) and overcharged dense ones (79 all-high:
+/// 237, not 384).
+fn png_keyword_string_peak(keyword_len: u64, high: u64) -> u64 {
+    if keyword_len == 0 {
+        return 0;
+    }
+    let initial = keyword_len.max(8);
+    let expanded = keyword_len.saturating_add(high);
+    if expanded > initial {
+        initial.saturating_mul(3)
+    } else {
+        initial
+    }
+}
+
 /// Peak element slots while a push-grown Vec of entry structs reaches
 /// `count` entries: at the final doubling growth the old
 /// (half-capacity) buffer coexists with the new `next_pow2(count)`
@@ -933,24 +960,26 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                         itxt_entries = itxt_entries.saturating_add(1);
                     }
                     // Retained text copy (whole-chunk proxy above) PLUS
-                    // the keyword `String`'s doubling-GROWTH PEAK
+                    // the keyword `String`'s growth PEAK
                     // (`decode_iso_8859_1` collect), net of its Latin-1
                     // length: every keyword byte >= 0x80 becomes a 2-byte
                     // UTF-8 char, so the decoded keyword is
                     // `keyword_len + high_count` bytes — and that
                     // Latin-1 length is already inside the whole-chunk
-                    // copy above. The String is built by doubling
-                    // growth, so its allocation peaks at
-                    // `png_growth_peak(expanded)` (capacity + half
-                    // capacity coexisting at the final growth), not at
-                    // its exact expanded length: charging only the
-                    // high-byte count undercharged that peak (a 79-byte
-                    // all-high keyword expands to 158 B but peaks at
-                    // 384 B). Charge `peak(expanded) - keyword_len` on
-                    // top of the chunk copy. A parse failure, or an
-                    // `Unknown` (truncated) validity where the keyword
-                    // cannot be trusted, keeps the fail-closed
-                    // 2 * chunk_len bound.
+                    // copy above. The collect reserves its size hint
+                    // (the Latin-1 length) first and doubles once past
+                    // it, so the peak is `png_keyword_string_peak`
+                    // (3 * max(keyword_len, 8) with any growth past the
+                    // initial capacity, else that capacity) — NOT
+                    // `png_growth_peak(expanded)`: the next-pow2 model
+                    // of the expanded length undercharged sparse-high
+                    // keywords (79 B with 1 high byte peaks at 237 B,
+                    // not 192 B) and overcharged dense ones (79 B
+                    // all-high also peaks at 237 B, not 384 B). Charge
+                    // `peak - keyword_len` on top of the chunk copy. A
+                    // parse failure, or an `Unknown` (truncated)
+                    // validity where the keyword cannot be trusted,
+                    // keeps the fail-closed 2 * chunk_len bound.
                     let keyword_growth = if validity == PngTextValidity::Valid {
                         png_text_keyword_high_count(
                             reader,
@@ -958,8 +987,8 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                             chunk_len,
                         )
                         .map(|(keyword_len, high)| {
-                            let expanded = keyword_len as u64 + high as u64;
-                            png_growth_peak(expanded).saturating_sub(keyword_len as u64)
+                            png_keyword_string_peak(keyword_len as u64, high as u64)
+                                .saturating_sub(keyword_len as u64)
                         })
                         .unwrap_or_else(|| chunk_len.saturating_mul(2))
                     } else {
@@ -1146,16 +1175,21 @@ fn gif_subframe_retained_bytes<R: BufRead + Seek>(
     // the same kind, each capped at the gif crate's per-Vec limit).
     let mut xmp_peak = 0u64;
     let mut icc_peak = 0u64;
-    // Charge Vec CAPACITY, not length: the gif crate grows these Vecs
-    // with `try_reserve(additional)` per sub-block — the first
-    // allocation is exactly the first chunk, later growth doubles —
-    // so the capacity a final length `len` can hold is the
-    // amortized-doubling WORST case (~2*len from a non-power-of-two
-    // first chunk), not the next power of two (a 6.5 MiB-length Vec
-    // can hold a ~13 MiB buffer). The XMP terminator sub-block is
-    // counted in `xmp_peak` (its `try_reserve(1)` + length-byte push
-    // can itself trigger the final doubling when len == capacity).
-    // Small Vecs floor at the 8-byte minimum allocation.
+    // Charge the growth TRANSIENT, not just retained capacity: the
+    // gif crate grows these Vecs with `try_reserve(additional)` per
+    // sub-block — the first allocation is exactly the first chunk,
+    // later growth doubles — so the capacity a final length `len`
+    // can hold is the amortized-doubling WORST case (~2*len from a
+    // non-power-of-two first chunk), not the next power of two (a
+    // 6.5 MiB-length Vec can hold a ~13 MiB buffer). At that final
+    // growth the old (~len) and new (~2*len) buffers coexist, so the
+    // peak is 1.5x the capacity bound (~3*len worst case, e.g. len
+    // 256 grown in 255-byte chunks peaks at 255 + 510 = 765) —
+    // charging only the 2*len capacity undercounted the transient
+    // the decoder actually allocates. The XMP terminator sub-block
+    // is counted in `xmp_peak` (its `try_reserve(1)` + length-byte
+    // push can itself trigger the final doubling when len ==
+    // capacity). Small Vecs floor at the 8-byte minimum allocation.
     let extension_total = |xmp_peak: u64, icc_peak: u64| -> u64 {
         let capacity_bound = |len: u64| -> u64 {
             let len = len.min(GIF_VEC_CAP);
@@ -1165,7 +1199,11 @@ fn gif_subframe_retained_bytes<R: BufRead + Seek>(
                 len.saturating_mul(2).max(8)
             }
         };
-        capacity_bound(xmp_peak).saturating_add(capacity_bound(icc_peak))
+        let transient = |len: u64| -> u64 {
+            let cap = capacity_bound(len);
+            cap.saturating_add(cap / 2)
+        };
+        transient(xmp_peak).saturating_add(transient(icc_peak))
     };
     let mut budget = 1usize << 20;
     loop {
@@ -1415,7 +1453,18 @@ fn tga_expansion_bound<R: BufRead + Seek>(reader: &mut R, start: u64) -> u64 {
     // raw 2 bytes undercounted ~128 KiB at the maximum map length);
     // 24/32-bit entries retain their raw byte count. The retained
     // Vec's capacity is the next power of two at/above its length
-    // (the doubling-growth capacity model used for the PNG Vecs).
+    // (2^k in `png_capacity_bound` terms).
+    //
+    // Charge 3 * 2^k, not just the retained capacity 2^k: for
+    // 15/16-bit entries the RAW map Vec (2 bytes/entry, exact
+    // `try_reserve` length) coexists with the expanded Vec through
+    // its growth, whose transient is capacity + half capacity
+    // (1.5 * 2^k) — the construction peak is raw + transient, up to
+    // (2/3 + 1.5) * 2^k < 3 * 2^k (raw is 2/3 of the 3-byte retained
+    // length, which is <= 2^k). For 24/32-bit entries there is no
+    // expansion and the peak is the raw length alone (<= 2^k), so
+    // 3 * 2^k remains a safe envelope there too. Charging 2^k alone
+    // undercounted the 15/16-bit construction peak by over half.
     // Charged only when the map is actually consumed (a colour-mapped
     // image with a map present): a non-colour-mapped Rgb5x1 header that
     // merely declares `map_type == 1` never reads/retains a map in the
@@ -1426,7 +1475,7 @@ fn tga_expansion_bound<R: BufRead + Seek>(reader: &mut R, start: u64) -> u64 {
         } else {
             info.map_entry_size.div_ceil(8)
         };
-        png_capacity_bound(info.map_length.saturating_mul(retained_entry_bytes))
+        png_capacity_bound(info.map_length.saturating_mul(retained_entry_bytes)).saturating_mul(3)
     } else {
         0
     };
@@ -2584,6 +2633,15 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
         let mut run_bytes: u64 = 0;
         let mut segments_in_run = 0usize;
         let mut total_segments = 0usize;
+        // Baseline `advance_to_next_sos` subsequent-marker state: set
+        // by the first setup marker (DHT/DQT/DRI/COM/APP) of an
+        // inter-scan run, cleared at each SOS. While set, zune's
+        // advance loop length-skips `other` markers (DAC/DNL/dup-SOF/
+        // unknown) instead of parsing them — see the DAC arm and the
+        // `seg_len < 2` resync below. Progressive frames never enter
+        // the advance loop (their markers all parse), so SOF2 never
+        // sets it.
+        let mut in_advance_next_sos = false;
         while run_bytes <= MAX_DECODE_BYTES {
             segments_in_run += 1;
             total_segments += 1;
@@ -2651,6 +2709,17 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
             {
                 acc.caps_exceeded = true;
             }
+            // Subsequent-marker snapshot for this iteration, then the
+            // state update: a setup marker entering `advance_to_next_sos`
+            // (baseline only, after a SOS) arms the length-skip path for
+            // the markers that follow it in this run.
+            let advance_subsequent = in_advance_next_sos;
+            if acc.saw_sos
+                && acc.sof_marker != Some(0xC2)
+                && matches!(marker, 0xC4 | 0xDB | 0xDD | 0xFE | 0xE0..=0xEF)
+            {
+                in_advance_next_sos = true;
+            }
             match marker {
                 0xD9 => {
                     // EOI before any SOS: zune's header decode fails
@@ -2663,9 +2732,17 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                     break;
                 }
                 0xCC | 0xDC => {
-                    // DAC/DNL: zune errors in header decode instead of
-                    // length-skipping them like unknown markers.
-                    acc.header_rejected = true;
+                    // DAC/DNL: zune's header decode (and its baseline
+                    // first-inter-scan-marker / progressive marker
+                    // parsing) errors on these instead of length-
+                    // skipping them like unknown markers — EXCEPT as a
+                    // subsequent marker inside baseline
+                    // `advance_to_next_sos`, whose `other` arm
+                    // length-skips them. Skip-by-length there (the
+                    // generic skip below); reject everywhere else.
+                    if !advance_subsequent {
+                        acc.header_rejected = true;
+                    }
                 }
                 0xDA => {
                     // SOS before any SOF: zune's header decode errors
@@ -2726,6 +2803,22 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
             }
             let seg_len = u64::from(u16::from_be_bytes(len_bytes));
             if seg_len < 2 {
+                // Baseline `advance_to_next_sos` `other` arm: an
+                // unknown marker with `length < 2` skips NOTHING and
+                // the scan resyncs from the current position (just
+                // past the length bytes) — mirror that here instead
+                // of aborting the walk, but only for `other` markers:
+                // the explicitly parsed setup/APP/SOS markers error
+                // in zune on a short length. Everywhere else this
+                // remains the fail-closed walk abort below.
+                if advance_subsequent
+                    && !matches!(
+                        marker,
+                        0xDA | 0xD9 | 0xC4 | 0xDB | 0xDD | 0xFE | 0xE0..=0xEF
+                    )
+                {
+                    continue;
+                }
                 return Some(acc);
             }
             let payload_len = seg_len - 2;
@@ -2741,21 +2834,50 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                 0xE1 => payload_len.min(EXT_XMP_PREFIX.len() as u64) as usize,
                 0xE2 => payload_len.min(HDR_META_PREFIX.len() as u64) as usize,
                 0xED => payload_len.min(IPTC_PREFIX.len() as u64) as usize,
-                // APP14: "Adobe" identifier plus the transform byte(s)
-                // zune/spec read (payload offsets 11/12) for validation.
-                // Peek the WHOLE input from the payload start (13 bytes
-                // regardless of the declared segment length), mirroring
-                // zune's stream `peek_at(0, 5)` Adobe check: a short
-                // declared segment whose following input bytes spell
-                // "Adobe" across the segment boundary is still an Adobe
-                // APP14 to zune, and its `seg_len < 14` rejection (and
-                // post-SOF colour overwrite) applies. Capping the peek
-                // at the declared payload missed exactly those.
-                0xEE => 13,
+                // APP14: peek exactly what zune reads — 5 bytes for
+                // its stream `peek_at(0, 5)` Adobe check, plus (only
+                // when `seg_len >= 14`, where payload offset 11 is
+                // inside the declared segment) the transform byte at
+                // payload offset 11, 12 bytes total. A short declared
+                // segment whose following input bytes spell "Adobe"
+                // across the segment boundary is still an Adobe APP14
+                // to zune (its whole-stream peek ignores the declared
+                // length), and its `seg_len < 14` rejection applies —
+                // capping the peek at the declared payload missed
+                // those. The old fixed 13-byte peek read one byte past
+                // a minimum-size APP14 payload and aborted the whole
+                // walk on a short read zune's 5-byte peek survives;
+                // the fill below now tolerates short reads (a peek
+                // under 5 bytes is zune's peek error: header rejected).
+                0xEE => {
+                    if seg_len >= 14 {
+                        12
+                    } else {
+                        5
+                    }
+                }
                 _ => 0,
             };
             let mut peek = vec![0u8; peek_len];
-            if peek_len > 0 && reader.read_exact(&mut peek).is_err() {
+            if marker == 0xEE {
+                // Short-read-tolerant APP14 peek (see above): fill
+                // what the input actually has; fewer than 5 bytes is
+                // zune's `peek_at(0, 5)` error (header rejected), not
+                // a walk abort. A transform byte missing from a
+                // truncated segment reads as zune's `read_u8()` = 0.
+                let mut filled = 0usize;
+                while filled < peek_len {
+                    match reader.read(&mut peek[filled..]) {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(_) => break,
+                    }
+                }
+                peek.truncate(filled);
+                if filled < 5 {
+                    acc.header_rejected = true;
+                }
+            } else if peek_len > 0 && reader.read_exact(&mut peek).is_err() {
                 return Some(acc);
             }
             if marker == 0xDA {
@@ -3069,7 +3191,11 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                 }
                 _ => {}
             }
-            if matches!(marker, 0xC0 | 0xC1 | 0xC2) {
+            // In baseline `advance_to_next_sos` subsequent position a
+            // (duplicate) SOF is an `other` marker: length-skipped by
+            // the generic skip below, never re-parsed — zune's
+            // two-SOF error only fires on the parse paths.
+            if matches!(marker, 0xC0 | 0xC1 | 0xC2) && !advance_subsequent {
                 // SOF payload: precision(1) height(2 BE) width(2 BE)
                 // num_components(1), then per component id/sampling/qt.
                 // Only SOF0/SOF1/SOF2 record a frame in zune: an earlier
@@ -3175,6 +3301,7 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                         pending_marker = Some(next);
                         segments_in_run = 0;
                         run_bytes = 0;
+                        in_advance_next_sos = false;
                         continue;
                     }
                     None => return Some(acc),
@@ -4161,9 +4288,10 @@ mod tests {
             .saturating_add(png_growth_peak(700_000))
             .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
             .saturating_add(ztxt_len as u64)
-            // Keyword String peak: the keyword is "k" (expanded length
-            // 1, growth peak 1, net of its Latin-1 length 1), so the
-            // keyword charge on top of the chunk copy is 0 here.
+            // Keyword String peak: the keyword is "k" (Latin-1 length
+            // 1, no high bytes; collect capacity is the 8-byte Vec
+            // minimum, net of its Latin-1 length 1 → +7 here).
+            .saturating_add(png_keyword_string_peak(1, 0).saturating_sub(1))
             .saturating_add(png_growth_peak(2000))
             .saturating_add(4000)
             .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
@@ -4177,12 +4305,24 @@ mod tests {
 
     #[test]
     fn png_keyword_string_charges_capacity_doubling_peak() {
+        // The collect reserves the LATIN-1 length first, then doubles
+        // once past it: peak = 3 * max(keyword_len, 8) whenever the
+        // expanded length exceeds that initial capacity, else the
+        // capacity itself. (The old next-pow2-of-expanded model
+        // charged png_growth_peak(80) = 192 for a 79-byte keyword
+        // with a single high byte — its real peak is 79 + 158 = 237 —
+        // and 384 for a 79-byte all-high keyword, also really 237.)
+        assert_eq!(png_keyword_string_peak(79, 1), 237);
+        assert_eq!(png_keyword_string_peak(79, 79), 237);
+        assert_eq!(png_keyword_string_peak(79, 0), 79);
+        assert_eq!(png_keyword_string_peak(9, 1), 27);
+        assert_eq!(png_keyword_string_peak(5, 5), 24);
         // Keyword [0xE9, 0xE9, 'k']: Latin-1 length 3, high count 2, so
-        // the decoded String is 5 bytes but its doubling-growth PEAK is
-        // png_growth_peak(5) = 12; net of the 3 Latin-1 bytes already
-        // inside the whole-chunk copy charge, the keyword adds 9 —
-        // not its exact byte growth (2) and not its exact expanded
-        // length (5).
+        // the decoded String is 5 bytes, within the 8-byte minimum
+        // initial capacity — peak 8; net of the 3 Latin-1 bytes
+        // already inside the whole-chunk copy charge, the keyword
+        // adds 5 — not its exact byte growth (2) and not its exact
+        // expanded length (5).
         let mut ztxt_data = vec![0xE9u8, 0xE9, b'k', 0, 0];
         ztxt_data.extend_from_slice(&vec![b'z'; 100]);
         let chunk_len = ztxt_data.len() as u64;
@@ -4196,7 +4336,7 @@ mod tests {
         let bound = png_ancillary_retained_bound(&mut cursor, 0, Some(png.len() as u64));
         let expected = png_growth_peak(chunk_len)
             .saturating_add(chunk_len)
-            .saturating_add(png_growth_peak(5).saturating_sub(3))
+            .saturating_add(png_keyword_string_peak(3, 2).saturating_sub(3))
             .saturating_add(png_capacity_bound(1).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES));
         assert_eq!(
             bound, expected,
@@ -4429,21 +4569,24 @@ mod tests {
         let hdr = tga_header(2, 0, 0, 100, 50, 16);
         assert_eq!(tga_expansion_bound(&mut Cursor::new(&hdr), 0), 100 * 50 * 2);
         // Colour map retained alongside the copy: 256 entries x 3 B
-        // (24-bit entries) charged at the retained Vec's pow2 capacity
-        // (768 -> 1024) on top of the 100*50 raw copy.
+        // (24-bit entries) charged at 3 * 2^k (retained length 768 ->
+        // pow2 capacity 1024 -> charge 3072) on top of the 100*50 raw
+        // copy — the envelope covering the raw map Vec plus the
+        // expanded Vec's growth transient (see `tga_expansion_bound`).
         let mut hdr = tga_header(1, 1, 24, 100, 50, 8);
         hdr[5..7].copy_from_slice(&256u16.to_le_bytes());
         assert_eq!(
             tga_expansion_bound(&mut Cursor::new(&hdr), 0),
-            100 * 50 + png_capacity_bound(256 * 3)
+            100 * 50 + 3 * png_capacity_bound(256 * 3)
         );
         // 15-bit entries retain the vendored decoder's 3 B/entry
-        // pre-expansion (not the raw ceil(15/8) = 2 B/entry).
+        // pre-expansion (not the raw ceil(15/8) = 2 B/entry), charged
+        // the same 3 * 2^k envelope (raw Vec + growth transient).
         let mut hdr = tga_header(1, 1, 15, 100, 50, 8);
         hdr[5..7].copy_from_slice(&256u16.to_le_bytes());
         assert_eq!(
             tga_expansion_bound(&mut Cursor::new(&hdr), 0),
-            100 * 50 + png_capacity_bound(256 * 3)
+            100 * 50 + 3 * png_capacity_bound(256 * 3)
         );
         // Non-colour-mapped Rgb5x1 (true-colour type 2, 16-bit) that
         // merely DECLARES a colour map (`map_type == 1`): the vendored
@@ -5014,6 +5157,79 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_prescan_advance_next_sos_skips_other_markers_by_length() {
+        fn seg(marker: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![0xFF, marker];
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+        // 1-component SOF (800x800), SOS, entropy prefix.
+        fn sof(marker: u8) -> Vec<u8> {
+            seg(marker, &[8u8, 0x03, 0x20, 0x03, 0x20, 1, 1, 0x11, 0])
+        }
+        fn app2() -> Vec<u8> {
+            let mut p = b"ICC_PROFILE\0".to_vec();
+            p.extend_from_slice(&[1, 1]);
+            p.extend_from_slice(&[b'y'; 4]);
+            seg(0xE2, &p)
+        }
+        let sos = seg(0xDA, &[1u8, 1, 0, 0, 0, 0]);
+        let dac = seg(0xCC, &[1, 2, 3, 4]);
+        let dnl = seg(0xDC, &[0, 16]);
+        // Unknown marker (0xF0) with seg_len 1 (< 2): no payload.
+        let short_unknown = vec![0xFFu8, 0xF0, 0x00, 0x01];
+        let build = |sof_marker: u8, inter: &[Vec<u8>]| {
+            let mut jpg = vec![0xFF, 0xD8];
+            jpg.extend(sof(sof_marker));
+            jpg.extend(sos.clone());
+            jpg.extend_from_slice(&[0x11, 0x22]);
+            for part in inter {
+                jpg.extend(part);
+            }
+            jpg.extend(sos.clone());
+            jpg.extend_from_slice(&[0x11, 0xFF, 0xD9]);
+            jpg
+        };
+        // Baseline `advance_to_next_sos`: after the APP2 setup marker,
+        // DAC/DNL/duplicate-SOF length-skip and a short unknown
+        // marker resyncs into the next SOS — dims survive.
+        let info = jpeg_prescan(
+            &mut Cursor::new(&build(
+                0xC0,
+                &[
+                    app2(),
+                    dac.clone(),
+                    dnl.clone(),
+                    sof(0xC0),
+                    short_unknown.clone(),
+                ],
+            )),
+            0,
+        );
+        assert_eq!(
+            info.dims,
+            Some((800, 800)),
+            "advance-subsequent other markers skip by length / resync"
+        );
+        // DAC as the FIRST inter-scan marker: parsed (and rejected)
+        // on the baseline first-marker path — dims must not answer.
+        let info = jpeg_prescan(&mut Cursor::new(&build(0xC0, &[dac.clone(), app2()])), 0);
+        assert_eq!(info.dims, None, "first-position DAC rejects");
+        // Duplicate SOF as the first inter-scan marker: two-SOF error.
+        let info = jpeg_prescan(&mut Cursor::new(&build(0xC0, &[sof(0xC0), app2()])), 0);
+        assert_eq!(info.dims, None, "first-position duplicate SOF rejects");
+        // Progressive: markers always parse, so even a subsequent DAC
+        // (after APP2) rejects — advance_to_next_sos is baseline-only.
+        let info = jpeg_prescan(
+            &mut Cursor::new(&build(0xC2, &[app2(), dac.clone(), dnl])),
+            0,
+        );
+        assert_eq!(info.dims, None, "progressive subsequent DAC rejects");
+        let _ = short_unknown;
+    }
+
+    #[test]
     fn jpeg_prescan_records_only_post_sof_app14() {
         fn seg(marker: u8, payload: &[u8]) -> Vec<u8> {
             let mut out = vec![0xFF, marker];
@@ -5166,16 +5382,16 @@ mod tests {
         let (subframe, extension) =
             gif_subframe_retained_bytes(&mut Cursor::new(&gif), 0, Some(gif.len() as u64));
         assert_eq!(subframe, 100 * 100);
-        // XMP length 32 + terminator byte = 33 charges the
-        // amortized-doubling worst-case capacity (2*33); ICC length
-        // 30 charges 2*30.
-        assert_eq!(extension, 66 + 60);
+        // XMP length 32 + terminator byte = 33 charges the growth
+        // TRANSIENT at the amortized-doubling worst-case capacity
+        // (1.5 * 2*33 = 99); ICC length 30 charges 1.5 * 2*30 = 90.
+        assert_eq!(extension, 99 + 90);
         // Direct interlaced: one indexed row only.
         let gif = gif_with(0, 0x40);
         let (subframe, extension) =
             gif_subframe_retained_bytes(&mut Cursor::new(&gif), 0, Some(gif.len() as u64));
         assert_eq!(subframe, 100);
-        assert_eq!(extension, 66 + 60);
+        assert_eq!(extension, 99 + 90);
         // Non-direct non-interlaced: 4 B/px subframe + 1 B/px staging.
         let gif = gif_with(10, 0);
         let (subframe, _) =

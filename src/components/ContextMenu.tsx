@@ -765,6 +765,11 @@ export function contextMenuItems(
             } catch { /* caret placement best-effort */ }
           } catch (err) {
             if (!hostStillEditable()) return;
+            // Drift-check before the toast (round-54): a rejection
+            // landing after the selection moved during the clipboard
+            // await must not toast over whatever replaced the paste
+            // target (success-path parity at the snapshot recheck).
+            try { if (startSnap && !windowSelectionMatches(startSnap)) return; } catch { /* check unavailable: toast stands */ }
             toast.error(err, 'Could not paste');
             return;
           }
@@ -1116,8 +1121,17 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
         }
         let changed = false;
         const nextItems = currentSel.items.map((it) => {
-          if (it.label !== 'Copy' && it.label !== 'Cut') return it;
-          const disabled = hasCutItem ? (drifted || ceSelectionEmpty || ceInertNow) : drifted;
+          if (it.label !== 'Copy' && it.label !== 'Cut' && it.label !== 'Paste' && it.label !== 'Select all') return it;
+          // CE drift disables Paste/Select-all too (round-54): on a CE
+          // menu, drifted window selection or a now-inert host means
+          // the Paste/Select-all runs would act on a host/selection
+          // the user has moved away from — disable them alongside
+          // Cut/Copy (selection-emptiness alone does not disable
+          // them: Paste/Select-all need no existing selection).
+          // Plain-selection menus (Copy only) keep the drift-only rule.
+          const disabled = it.label === 'Paste' || it.label === 'Select all'
+            ? (hasCutItem ? (drifted || ceInertNow) : it.disabled)
+            : (hasCutItem ? (drifted || ceSelectionEmpty || ceInertNow) : drifted);
           if (it.disabled === disabled) return it;
           changed = true;
           return { ...it, disabled };
@@ -1439,10 +1453,14 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
           || fieldIsInert(ceHost as unknown as Editable);
       } catch { ceBlocked = true; }
       if (ceBlocked) return;
-      // Cut/Copy content is build-time (drift blocks); Paste/Select-all
-      // act on current state (field parity above), so drift alone
-      // does not block them — only the host-state leg does.
-      if ((item.label === 'Cut' || item.label === 'Copy') && drifted) return;
+      // Verify-first on drift for ALL CE commands (round-54): a
+      // drifted window selection aborts Paste/Select-all too, before
+      // any close/restore — their content is NOT purely current-state
+      // here, because the refresh above has just disabled them on
+      // drift, and activating the stale item object must not run
+      // them against the moved selection/host. (Field menus keep
+      // their current-state Paste/Select-all rule above.)
+      if (drifted) return;
     } else if (item.label === 'Cut' || item.label === 'Copy') {
       if (refreshMenuForFieldDrift()) return;
     }
@@ -1588,7 +1606,13 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
             && monitorsRaw.every((m) => { try { return !!m?.userPaused; } catch { return false; } });
         } catch { return false; }
       })();
-      const items = contextMenuItems(event.target, {
+      // Entry target via composedPath retarget (round-54): event.target
+      // is retargeted to the shadow host for shadow-internal targets —
+      // the composed path's first element is the real (deep) target
+      // the opener walk above already resolved, so field/CE detection
+      // sees the actual editable instead of its host.
+      const entryTarget: EventTarget | null = targetEl ?? event.target;
+      const items = contextMenuItems(entryTarget, {
         // Disabled while a shared Next advance is already in flight for
         // this monitor (another surface owns it): choosing it would
         // silently no-op at the claim instead of advancing.
@@ -1611,7 +1635,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
         },
         openSettings: onOpenSettings,
       });
-      const buildField = editableTarget(event.target);
+      const buildField = editableTarget(entryTarget);
       if (buildField) {
         // Null sentinel on a throwing value getter (round-52): ''
         // would pose as the build value and make every later read
@@ -1639,7 +1663,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
         // even when empty) so activateMenuItem can verify-first —
         // a caret/selection drift or a host flip behind the menu
         // aborts BEFORE close, not silently inside run() after it.
-        const ceHostAtBuild = contentEditableHostOf(event.target);
+        const ceHostAtBuild = contentEditableHostOf(entryTarget);
         buildCeHostRef.current = ceHostAtBuild;
         buildSelectionSnapshotRef.current = selSnap && (selSnap.text || ceHostAtBuild) ? selSnap : null;
       }

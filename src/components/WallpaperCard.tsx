@@ -388,13 +388,26 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
   // are merely suppressed while the modal is open. DOM presence of any
   // open modal counts, not only the focused element being inside it.
   const inModal = (node: Node | null | undefined): boolean => {
+    // Guarded reads (round-54 hostile activeElement): a throwing
+    // document.activeElement getter, a throwing contains/closest, or a
+    // throwing modal query must read as "no focus-in-card proof" / no
+    // modal ancestry instead of escaping the card's capture handlers
+    // (pointerdown/focusin) into the event dispatch.
+    const modalAncestry = (n: Node | null | undefined): boolean => {
+      try { return n instanceof Element && !!n.closest?.('[aria-modal="true"], .modal-backdrop'); }
+      catch { return false; }
+    };
+    let activeEl: unknown = null;
+    try { activeEl = document.activeElement; } catch { activeEl = null; }
+    let focusInThisCard = false;
+    try { focusInThisCard = activeEl instanceof Node && !!cardRef.current?.contains(activeEl); }
+    catch { focusInThisCard = false; }
     // Early-out before the document query: focus inside THIS card means no
     // modal owns focus, so only the node's own modal ancestry can count.
-    const activeEl = document.activeElement;
-    if (activeEl instanceof Node && cardRef.current?.contains(activeEl)) {
-      return node instanceof Element && !!node.closest?.('[aria-modal="true"], .modal-backdrop');
-    }
-    return anyModalOpenInDomCached() || (node instanceof Element && !!node.closest?.('[aria-modal="true"], .modal-backdrop'));
+    if (focusInThisCard) return modalAncestry(node);
+    let anyOpen = false;
+    try { anyOpen = anyModalOpenInDomCached(); } catch { anyOpen = false; }
+    return anyOpen || modalAncestry(node);
   };
   // Recovery rights end when focus leaves this card entirely for a real
   // control: Apply's own blur only sees the first hop (often to an in-card

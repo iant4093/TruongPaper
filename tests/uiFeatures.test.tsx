@@ -3868,6 +3868,9 @@ describe('Workshop page', () => {
     await goto('Workshop', /^Workshop$/);
     const input = await screen.findByRole('searchbox', { name: 'Search Steam Workshop' });
     const original = useAppStore.getState().inspectWorkshopUrl;
+    // Round-54 #92: whole-leg try/finally — the stub install itself is
+    // inside the try (an assert throw above the old inner try leaked it).
+    try {
     useAppStore.setState({ inspectWorkshopUrl: async () => { throw new Error('Steam login required'); } });
     fireEvent.change(input, { target: { value: '2841928371' } });
     await act(async () => { fireEvent.submit(input.closest('form')!); });
@@ -3880,12 +3883,13 @@ describe('Workshop page', () => {
     const errorBox = screen.getByText('Steam login required').closest('.workshop-error')! as HTMLElement;
     expect(errorBox).toBeTruthy();
     const errorSignIn = within(errorBox).getByRole('button', { name: 'Sign in' });
-    try {
-      await act(async () => { fireEvent.click(errorSignIn); });
-      expect(useAppStore.getState().authModalOpen).toBe(true);
+    await act(async () => { fireEvent.click(errorSignIn); });
+    expect(useAppStore.getState().authModalOpen).toBe(true);
     } finally {
       // Round-47 #92: stub-restore act-wrapped in its OWN try.
+      // Round-54 #92: identity-verified gone (the stub must not survive).
       try { await act(async () => { useAppStore.setState({ inspectWorkshopUrl: original }); }); } catch { /* keep cleaning up */ }
+      expect(useAppStore.getState().inspectWorkshopUrl).toBe(original);
       await act(async () => { useAppStore.getState().closeSteamAuthModal(); });
     }
   });
@@ -4533,6 +4537,9 @@ describe('round-43 #92 drives', () => {
         try { await act(async () => { await useAppStore.getState().deletePlaylist(createdId!); }); } catch { /* keep cleaning up */ }
         const listed = await invoke<Array<{ playlistId: string }>>('playlist_list');
         expect(listed.some((p) => p.playlistId === createdId)).toBe(false);
+        // Round-54 #92: LOCAL absence too — the cleanup delete must also
+        // land in the local store (backend absence alone leaves a ghost row).
+        expect(useAppStore.getState().playlists.map((p) => p.playlistId)).not.toContain(createdId);
       }
     }
   }, 15000);
@@ -4580,6 +4587,11 @@ describe('Tray popover', () => {
     expect(ruleBodies('.tray-wallpaper-preview .thumbnail').at(-1) ?? '').toMatch(/height:\s*100%\s*!important/);
     expect(winningDecl('.tray-wallpaper-error', '-webkit-line-clamp')).toBe('3');
     expect(winningDecl('.tray-wallpaper-error', 'overflow-wrap')).toBe('anywhere');
+    // Round-54 #92: offline-retry whole-leg try/finally — retryPhotoNow
+    // and refreshLive stubs restore (identity-verified) on any throw.
+    const originalRetryPhotoNow = useAppStore.getState().retryPhotoNow;
+    const originalRefreshLiveTop = useAppStore.getState().refreshLive;
+    try {
     const retry = vi.fn(async () => {});
     await act(async () => { useAppStore.setState({ retryPhotoNow: retry, photoStatus: { ...useAppStore.getState().photoStatus!, offline: true } }); });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry now' })); });
@@ -4644,6 +4656,11 @@ describe('Tray popover', () => {
     expect(useAppStore.getState().photoStatus!.offline).toBe(false);
     expect(document.querySelector('.tray-wallpaper-error')).toBeNull();
     await act(async () => { useAppStore.setState({ refreshLive: originalRefreshLive }); });
+    } finally {
+      try { await act(async () => { useAppStore.setState({ retryPhotoNow: originalRetryPhotoNow, refreshLive: originalRefreshLiveTop }); }); } catch { /* keep cleaning up */ }
+      expect(useAppStore.getState().retryPhotoNow).toBe(originalRetryPhotoNow);
+      expect(useAppStore.getState().refreshLive).toBe(originalRefreshLiveTop);
+    }
   });
 });
 
@@ -5158,6 +5175,9 @@ describe('status banner and photo timer', () => {
         // playlist_list must no longer carry the created row.
         const listed = await invoke<Array<{ playlistId: string }>>('playlist_list');
         expect(listed.some((p) => p.playlistId === createdId)).toBe(false);
+        // Round-54 #92: LOCAL absence too — the cleanup delete must also
+        // land in the local store (backend absence alone leaves a ghost row).
+        expect(useAppStore.getState().playlists.map((p) => p.playlistId)).not.toContain(createdId);
       }
     }
   }, 15000);
@@ -5261,6 +5281,9 @@ describe('playlist form', () => {
         // playlist_list must no longer carry the created row.
         const listed = await invoke<Array<{ playlistId: string }>>('playlist_list');
         expect(listed.some((p) => p.playlistId === createdId)).toBe(false);
+        // Round-54 #92: LOCAL absence too — the cleanup delete must also
+        // land in the local store (backend absence alone leaves a ghost row).
+        expect(useAppStore.getState().playlists.map((p) => p.playlistId)).not.toContain(createdId);
       }
     }
   }, 15000);

@@ -87,6 +87,39 @@ fn clear_quiet_filters(state: &PhotoServiceState) {
     QUIET_FILTER_CLEAR_GENERATION.fetch_add(1, Ordering::SeqCst);
     state.quiet_filters.lock().clear();
 }
+
+/// The quiet-filter insert at a refill's completion (see the
+/// generation docs on [`QUIET_FILTER_CLEAR_GENERATION`]): if a
+/// photo-command clear landed while the refill was downloading
+/// (`local_clear_generation` no longer current), the verdict is
+/// stale — discard the insert (and skip the remove, which could
+/// otherwise drop an entry a post-clear refill just inserted) so
+/// the cleared filter is not resurrected for the quiet period. The
+/// generation is re-checked UNDER the lock: the outer check and
+/// the insert are not atomic, and holding the lock across the
+/// re-check serializes against the clear's lock acquisition (its
+/// generation bump precedes its lock attempt in
+/// [`clear_quiet_filters`]), so either the re-check sees the bump
+/// and skips, or the insert lands first and the clear then removes
+/// it.
+fn insert_quiet_filter_verdict(
+    state: &PhotoServiceState,
+    key: String,
+    outcome: &PhotoApiResult<RefillOutcome>,
+    refill_generation: u64,
+    local_clear_generation: u64,
+) {
+    if quiet_filter_clear_generation() == local_clear_generation {
+        let mut filters = state.quiet_filters.lock();
+        if quiet_filter_clear_generation() == local_clear_generation {
+            if let Some(quiet) = outcome.as_ref().ok().and_then(quiet_period) {
+                filters.insert(key, (std::time::Instant::now() + quiet, refill_generation));
+            } else if outcome.is_ok() {
+                filters.remove(&key);
+            }
+        }
+    }
+}
 /// Photos kept on disk per filter and display orientation before the daily download budget
 /// applies (a new install or a new album is not stuck on one photo for a day).
 const MIN_CACHED_PHOTOS: usize = 3;
@@ -765,32 +798,18 @@ impl PhotoServiceState {
             force_deck_refresh,
         )
         .await;
-        // Generation-check on insert: if a photo-command clear landed
-        // while this refill was downloading, its quiet verdict is
-        // stale — discard the insert (and skip the remove, which could
-        // otherwise drop an entry a post-clear refill just inserted)
-        // so the cleared filter is not resurrected for the quiet
-        // period. The settings budget bump's own deferred clear still
-        // governs entries stamped with `refill_generation`.
-        if quiet_filter_clear_generation() == local_clear_generation {
-            // Re-check the generation *under* the lock at the insert:
-            // the check above and the insert below are not atomic, so
-            // a clear landing between them (bump + clear) would be
-            // resurrected by this insert. Holding the lock across the
-            // re-check serializes against the clear's lock acquisition
-            // (its generation bump precedes its lock attempt in
-            // `clear_quiet_filters`), so either the re-check sees the
-            // bump and skips, or the insert lands first and the clear
-            // then removes it.
-            let mut filters = self.quiet_filters.lock();
-            if quiet_filter_clear_generation() == local_clear_generation {
-                if let Some(quiet) = outcome.as_ref().ok().and_then(quiet_period) {
-                    filters.insert(key, (std::time::Instant::now() + quiet, refill_generation));
-                } else if outcome.is_ok() {
-                    filters.remove(&key);
-                }
-            }
-        }
+        // Generation-check on insert (see
+        // `insert_quiet_filter_verdict`): a clear landing while this
+        // refill downloaded discards its quiet insert; the settings
+        // budget bump's own deferred clear still governs entries
+        // stamped with `refill_generation`.
+        insert_quiet_filter_verdict(
+            self,
+            key,
+            &outcome,
+            refill_generation,
+            local_clear_generation,
+        );
         outcome
     }
 }
@@ -4173,17 +4192,48 @@ pub async fn photo_apply_favorite(
     }
     // Manual bump under the still-held apply locks, covering every monitor
     // sharing the drawn runtime (target, routed span source, siblings routed
-    // to the same source), restricted to the monitors locked above — see the
-    // matching bump in `rotate_photo_next`.
-    for id in manual_note_ids(
+    // to the same source) — mirroring `rotate_photo_next`'s settle: the
+    // note set is RE-DERIVED at settle time from the CURRENT live
+    // monitors, so a hot-plug joiner that connected (sharing the drawn
+    // spanned runtime) while this favorite was being prepared is noted
+    // too instead of redrawing over the manual favorite. Joiners'
+    // apply locks are taken here (bounded 30s wait each, mirroring the
+    // rotate settle: holding the entry locks while acquiring another
+    // monitor's lock out of sorted order could deadlock against a
+    // sorted multi-lock acquisition, so a timeout notes without the
+    // lock rather than parking — the generation bump still supersedes
+    // its stamped plans).
+    let settle_candidates: Vec<String> = live_monitor_orientations(&app)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let settle_ids = manual_note_ids(
         Some(&*runtime.host),
         std::slice::from_ref(&monitor_id),
-        &favorite_candidates,
-    )
-    .into_iter()
-    .filter(|id| locked_ids.contains(id))
-    {
-        crate::scheduler::note_manual_rotation(Some(&id), true);
+        &settle_candidates,
+    );
+    let mut _joiner_guards: Vec<tokio::sync::OwnedMutexGuard<()>> = Vec::new();
+    for id in &settle_ids {
+        if locked_ids.contains(id) {
+            continue;
+        }
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            crate::commands::monitor::lock_monitor_apply(id),
+        )
+        .await
+        {
+            Ok(guard) => _joiner_guards.push(guard),
+            Err(_) => {
+                tracing::warn!(
+                    "favorite apply for {photo_id}: display {id} joined during the apply \
+                     and stayed busy; noting its manual rotation without its apply lock"
+                );
+            }
+        }
+    }
+    for id in &settle_ids {
+        crate::scheduler::note_manual_rotation(Some(id), true);
     }
     state.emit_status(&app);
     Ok(())
@@ -5265,6 +5315,52 @@ mod tests {
         assert!(quiet_filter_clear_generation() > in_flight_capture);
         assert_ne!(in_flight_capture, quiet_filter_clear_generation());
         assert!(svc.quiet_filters.lock().is_empty());
+    }
+
+    #[test]
+    fn quiet_insert_from_a_refill_in_flight_during_clear_is_discarded() {
+        // Slice-97 leg (through the prod insert helper): a refill
+        // that captured its generation before a clear must not
+        // resurrect the cleared entry when it completes, and its
+        // non-quiet completion must not remove a post-clear entry.
+        let svc = service();
+        let key = "k".to_string();
+        let settings_generation = crate::commands::settings::quiet_filter_clear_generation();
+        let in_flight_capture = quiet_filter_clear_generation();
+        clear_quiet_filters(&svc);
+        insert_quiet_filter_verdict(
+            &svc,
+            key.clone(),
+            &Ok(RefillOutcome::FilterExhaustedHoldingLast),
+            settings_generation,
+            in_flight_capture,
+        );
+        assert!(
+            svc.quiet_filters.lock().is_empty(),
+            "in-flight insert after the clear is discarded"
+        );
+        // A refill that started after the clear inserts normally...
+        insert_quiet_filter_verdict(
+            &svc,
+            key.clone(),
+            &Ok(RefillOutcome::FilterExhaustedHoldingLast),
+            settings_generation,
+            quiet_filter_clear_generation(),
+        );
+        assert!(svc.quiet_filters.lock().contains_key(&key));
+        // ...and the stale in-flight refill's later non-quiet
+        // completion does not remove that post-clear entry.
+        insert_quiet_filter_verdict(
+            &svc,
+            key.clone(),
+            &Ok(RefillOutcome::Offline),
+            settings_generation,
+            in_flight_capture,
+        );
+        assert!(
+            svc.quiet_filters.lock().contains_key(&key),
+            "stale completion must not drop the post-clear entry"
+        );
     }
 
     #[test]

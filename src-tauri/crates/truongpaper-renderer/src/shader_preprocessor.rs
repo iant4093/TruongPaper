@@ -4884,7 +4884,24 @@ fn texcoord_left_operand_width(
     let bytes = t.as_bytes();
     let last = bytes[bytes.len() - 1];
     if last.is_ascii_digit() {
-        return Some(1);
+        // Whole-token numeric check: only a token that STARTS with a
+        // digit is a numeric literal (`2`, `0.5`, `1e3`, `2u`). An
+        // identifier ending in a digit (`uv1`, `color2`, a swizzle-free
+        // name from `widths`) used to read as scalar width 1 here,
+        // truncating a neighbouring texcoord beside a vec operand.
+        let mut start = t.len();
+        while start > 0
+            && (bytes[start - 1].is_ascii_alphanumeric()
+                || bytes[start - 1] == b'_'
+                || bytes[start - 1] == b'.')
+        {
+            start -= 1;
+        }
+        if bytes[start].is_ascii_digit() {
+            return Some(1);
+        }
+        // Identifier-shaped token ending in a digit: fall through to
+        // the identifier/swizzle handling below.
     }
     if last == b')' {
         let open = matching_open_before(bytes, bytes.len() - 1, b'(', b')')?;
@@ -8349,16 +8366,26 @@ fn right_operand_end(s: &str) -> usize {
     if pos >= bytes.len() {
         return 0;
     }
-    // A unary sign belongs to the operand (`% -b`).
-    if bytes[pos] == b'-' || bytes[pos] == b'+' {
+    // Unary signs belong to the operand (`% -b`): a RUN of signs with
+    // whitespace/comments between them (`% - -b`, `% /*c*/ + -b`)
+    // extracts whole instead of failing at the second sign (the
+    // single-sign version returned 0 for every multi-sign operand).
+    loop {
+        if bytes[pos] != b'-' && bytes[pos] != b'+' {
+            break;
+        }
         let after_sign = skip_ws_and_comments(bytes, pos + 1);
         if after_sign < bytes.len()
             && (bytes[after_sign].is_ascii_alphanumeric()
                 || bytes[after_sign] == b'_'
                 || bytes[after_sign] == b'('
-                || bytes[after_sign] == b'[')
+                || bytes[after_sign] == b'['
+                || bytes[after_sign] == b'-'
+                || bytes[after_sign] == b'+')
         {
             pos = after_sign;
+        } else {
+            break;
         }
     }
     let first = bytes[pos];
@@ -8379,6 +8406,12 @@ fn right_operand_end(s: &str) -> usize {
             end += 1;
         }
     } else if first.is_ascii_digit() {
+        // Exponent signs belong to a DECIMAL literal only: in a hex
+        // literal the `e` is a hex digit (`0x1e+2` is `0x1e` then the
+        // binary `+`), and a second `e` in one token (`1e2e+3`) is
+        // not an exponent either. Gate on a non-hex prefix and a
+        // single exponent marker seen so far in the token.
+        let is_hex = bytes.get(pos + 1) == Some(&b'x') || bytes.get(pos + 1) == Some(&b'X');
         end = pos;
         while end < bytes.len() {
             let b = bytes[end];
@@ -8386,6 +8419,12 @@ fn right_operand_end(s: &str) -> usize {
                 end += 1;
             } else if (b == b'-' || b == b'+')
                 && end > pos
+                && !is_hex
+                && bytes[pos..end]
+                    .iter()
+                    .filter(|&&c| c == b'e' || c == b'E')
+                    .count()
+                    == 1
                 && (bytes[end - 1] == b'e' || bytes[end - 1] == b'E')
             {
                 end += 1;
@@ -9399,16 +9438,73 @@ pub struct TranslatedWeShaderPair {
 const MAX_SHADER_NESTING: usize = 256;
 
 /// Deepest bracket nesting in `src` (unbalanced closers are ignored).
+/// Masked scan: brackets inside `//`/`/* … */` comments and string
+/// literals never count — a comment or string carrying a few hundred
+/// bracket characters used to trip the nesting guard and reject an
+/// otherwise shallow shader (and a bracket in a string could also
+/// mask real depth by closing phantom levels).
 fn max_bracket_depth(src: &str) -> usize {
+    let bytes = src.as_bytes();
     let (mut depth, mut max) = (0usize, 0usize);
-    for b in src.bytes() {
+    let (mut i, mut in_line_comment, mut in_block_comment, mut in_string) =
+        (0usize, false, false, false);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                // Nested opener inside a block comment: still comment.
+                i += 2;
+                continue;
+            }
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_string {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
         match b {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                in_line_comment = true;
+                i += 2;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                in_block_comment = true;
+                i += 2;
+            }
+            b'"' => {
+                in_string = true;
+                i += 1;
+            }
             b'(' | b'[' | b'{' => {
                 depth += 1;
                 max = max.max(depth);
+                i += 1;
             }
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => i += 1,
         }
     }
     max
@@ -12535,7 +12631,15 @@ fn upgrade_to_naga_glsl450(
     // copy element-by-element with nested loops (flattened packed
     // index) — trimming trailing `]`s turned the packed length into
     // the invalid `2][3`.
-    let scalar_arrays: Vec<(String, String, Vec<String>)> = uniform_fields
+    // `(name, backing vec4 type, private element type, dims)`. Bool
+    // and bvec arrays pack u32-backed too: naga rejects `bool`/
+    // `bvecN` array elements in a std140 block (WGSL uniforms have no
+    // bool-vector representation), so `bool g_B[N]` and
+    // `bvec2 g_V[N]` live in the block as `uvec4 <name>_WeArr[N]` and
+    // convert back to `bool`/`bvecN` in the private copy at `main`
+    // (see the `array_init` conversion below). Byte layout is the
+    // same 16-byte stride either way.
+    let scalar_arrays: Vec<(String, String, String, Vec<String>)> = uniform_fields
         .iter()
         .filter_map(|f| {
             let (name, _) = f.name.split_once('[')?;
@@ -12546,15 +12650,21 @@ fn upgrade_to_naga_glsl450(
             if dims.is_empty() {
                 return None;
             }
-            let vec = match normalize_glsl_type(&f.glsl_type) {
-                "float" => "vec4",
-                "int" => "ivec4",
+            let (vec, scalar) = match normalize_glsl_type(&f.glsl_type) {
+                "float" => ("vec4", "float"),
+                "int" => ("ivec4", "int"),
                 // `uint` scalar arrays hit the same naga std140 stride rejection
                 // as float/int ones, so they pack into `uvec4` slots too.
-                "uint" => "uvec4",
+                "uint" => ("uvec4", "uint"),
+                // Bool scalar/vector arrays: u32-backed `uvec4` slots
+                // (a bool component is one u32 in std140).
+                "bool" => ("uvec4", "bool"),
+                "bvec2" => ("uvec4", "bvec2"),
+                "bvec3" => ("uvec4", "bvec3"),
+                "bvec4" => ("uvec4", "bvec4"),
                 _ => return None,
             };
-            Some((name.to_string(), vec.to_string(), dims))
+            Some((name.to_string(), vec.to_string(), scalar.to_string(), dims))
         })
         .collect();
 
@@ -12760,9 +12870,9 @@ fn upgrade_to_naga_glsl450(
             for f in &uniform_fields {
                 let packed = scalar_arrays
                     .iter()
-                    .find(|(name, _, _)| f.name.split('[').next() == Some(name.as_str()));
+                    .find(|(name, _, _, _)| f.name.split('[').next() == Some(name.as_str()));
                 match packed {
-                    Some((name, vec, dims)) => {
+                    Some((name, vec, _, dims)) => {
                         // Flat packed array: size is the product of
                         // the dimension expressions (a single
                         // dimension keeps its bare length text).
@@ -12786,23 +12896,34 @@ fn upgrade_to_naga_glsl450(
                 }
             }
             out.push_str("};\n");
-            for (name, vec, dims) in &scalar_arrays {
-                let scalar = match vec.as_str() {
-                    "ivec4" => "int",
-                    "uvec4" => "uint",
-                    _ => "float",
-                };
+            for (name, _, scalar, dims) in &scalar_arrays {
                 let suffix: String = dims.iter().map(|d| format!("[{d}]")).collect();
                 out.push_str(&format!("{scalar} {name}{suffix};\n"));
             }
         }
+        // Backing-slot -> private-element conversion for one packed
+        // element expression. Bool vectors compare against a zero
+        // uvec (nonzero u32 = true, the std140 bool encoding);
+        // scalar bool casts through `bool(…)`; numeric scalars read
+        // `.x` directly as before.
+        let packed_elem = |name: &str, scalar: &str, idx: &str| -> String {
+            let slot = format!("{name}_WeArr[{idx}]");
+            match scalar {
+                "bool" => format!("bool({slot}.x)"),
+                "bvec2" => format!("({slot}.xy != uvec2(0u))"),
+                "bvec3" => format!("({slot}.xyz != uvec3(0u))"),
+                "bvec4" => format!("({slot} != uvec4(0u))"),
+                _ => format!("{slot}.x"),
+            }
+        };
         let array_init: String = scalar_arrays
             .iter()
-            .map(|(name, _, dims)| {
+            .map(|(name, _, scalar, dims)| {
                 if dims.len() == 1 {
                     let len = &dims[0];
+                    let elem = packed_elem(name, scalar, "we_i");
                     format!(
-                        "for (int we_i = 0; we_i < {len}; ++we_i) {{ {name}[we_i] = {name}_WeArr[we_i].x; }}\n"
+                        "for (int we_i = 0; we_i < {len}; ++we_i) {{ {name}[we_i] = {elem}; }}\n"
                     )
                 } else {
                     // Nested loops over every dimension, copying via
@@ -12811,16 +12932,15 @@ fn upgrade_to_naga_glsl450(
                     let loops: String = dims
                         .iter()
                         .enumerate()
-                        .map(|(k, d)| {
-                            format!("for (int we_i{k} = 0; we_i{k} < {d}; ++we_i{k}) ")
-                        })
+                        .map(|(k, d)| format!("for (int we_i{k} = 0; we_i{k} < {d}; ++we_i{k}) "))
                         .collect();
                     let idx: String = (0..dims.len()).map(|k| format!("[we_i{k}]")).collect();
                     let mut flat = String::from("we_i0");
                     for k in 1..dims.len() {
                         flat = format!("{flat} * ({}) + we_i{k}", dims[k]);
                     }
-                    format!("{loops}{{ {name}{idx} = {name}_WeArr[{flat}].x; }}\n")
+                    let elem = packed_elem(name, scalar, &flat);
+                    format!("{loops}{{ {name}{idx} = {elem}; }}\n")
                 }
             })
             .collect();
@@ -17231,5 +17351,97 @@ mod round52_tests {
             resumed_decl_prefix("float g; uniform"),
             Some("float g; uniform ".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod round54_tests {
+    use super::*;
+
+    #[test]
+    fn round54_texcoord_width_whole_token_numeric() {
+        // Identifier ending in a digit reads its declared width, not
+        // scalar 1; a numeric literal still reads scalar.
+        let widths: HashMap<String, usize> = [("uv1".to_string(), 2usize)].into_iter().collect();
+        let empty: HashMap<String, usize> = HashMap::new();
+        let no_elems: HashMap<String, (usize, usize)> = HashMap::new();
+        assert_eq!(
+            texcoord_left_operand_width("uv1", &widths, &empty, &no_elems),
+            Some(2)
+        );
+        assert_eq!(
+            texcoord_left_operand_width("2", &widths, &empty, &no_elems),
+            Some(1)
+        );
+        assert_eq!(
+            texcoord_left_operand_width("0.5", &widths, &empty, &no_elems),
+            Some(1)
+        );
+        assert_eq!(
+            texcoord_left_operand_width("1e3", &widths, &empty, &no_elems),
+            Some(1)
+        );
+        // Unknown digit-ending identifier is unknown, not scalar.
+        assert_eq!(
+            texcoord_left_operand_width("other7", &widths, &empty, &no_elems),
+            None
+        );
+    }
+
+    #[test]
+    fn round54_right_operand_unary_runs_and_hex_exponent() {
+        // Multiple unary signs (with comments between) extract whole.
+        assert!(right_operand_end("- -b") > 0);
+        assert_eq!(&"- -b"[..right_operand_end("- -b")], "- -b");
+        assert_eq!(&"% - -b"[2..2 + right_operand_end("- -b")], "- -b");
+        assert_eq!(
+            &"- /*c*/ + b"[..right_operand_end("- /*c*/ + b")],
+            "- /*c*/ + b"
+        );
+        // Hex `e` is a digit, not an exponent marker: the operand
+        // ends before the binary `+`.
+        assert_eq!(&"0x1e+2"[..right_operand_end("0x1e+2")], "0x1e");
+        // Decimal exponent signs stay inside the operand.
+        assert_eq!(&"1e+3 + 4"[..right_operand_end("1e+3 + 4")], "1e+3");
+        assert_eq!(&"1.5e-3x"[..right_operand_end("1.5e-3x")], "1.5e-3x");
+    }
+
+    #[test]
+    fn round54_max_bracket_depth_masked() {
+        // Brackets in comments/strings do not count.
+        assert_eq!(max_bracket_depth("// ((((((((\na"), 0);
+        assert_eq!(max_bracket_depth("/* {{{{{ */ a"), 0);
+        assert_eq!(max_bracket_depth("\"((((\" a"), 0);
+        assert_eq!(max_bracket_depth("a /* ( */ (b)"), 1);
+        assert_eq!(
+            max_bracket_depth(format!("{}x", "(".repeat(300)).as_str()),
+            300
+        );
+        // A real deep nest still trips the guard.
+        assert!(max_bracket_depth(&"(".repeat(300)) > MAX_SHADER_NESTING);
+    }
+
+    #[test]
+    fn round54_bool_arrays_pack_uvec4_backed() {
+        let vert =
+            "uniform bool g_B[4];\nuniform bvec2 g_V[3];\nuniform float g_F[2];\nvoid main() {}\n";
+        let frag =
+            "uniform bool g_B[4];\nuniform bvec2 g_V[3];\nuniform float g_F[2];\nvoid main() {}\n";
+        let (v450, f450, _, _) = upgrade_to_naga_glsl450(vert, frag);
+        for out in [&v450, &f450] {
+            assert!(out.contains("uvec4 g_B_WeArr[4];"), "{out}");
+            assert!(out.contains("uvec4 g_V_WeArr[3];"), "{out}");
+            assert!(out.contains("bool g_B[4];"), "{out}");
+            assert!(out.contains("bvec2 g_V[3];"), "{out}");
+            assert!(
+                out.contains("g_B[we_i] = bool(g_B_WeArr[we_i].x);"),
+                "{out}"
+            );
+            assert!(
+                out.contains("g_V[we_i] = (g_V_WeArr[we_i].xy != uvec2(0u));"),
+                "{out}"
+            );
+            assert!(out.contains("vec4 g_F_WeArr[2];"), "{out}");
+        }
     }
 }

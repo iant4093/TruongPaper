@@ -1500,4 +1500,49 @@ describe('round-52 #95/#96 updates legs', () => {
     expect(installReceiver).toBe(update);
     expect(invokeMock.mock.calls.some(([c]) => c === 'restart_app_after_update')).toBe(true);
   });
+
+  it('round-55 #95: duplicate-null suppression — a check in flight while an install gate drops the pending update (already notified null) publishes NO second null when it resolves null; the ordinary recheck-to-null twin still notifies null exactly once', async () => {
+    const m = await freshModule();
+    const update = fakeUpdate();
+    checkMock.mockResolvedValueOnce(update);
+    await m.checkForUpdate(); // pending = update, listeners told [update]
+    const heard: Array<string | null> = [];
+    m.onUpdateChange((u) => heard.push(u?.version ?? null));
+    // Arm a logger from now so we count only the gate/check notifications.
+    heard.length = 0;
+    // Start check #2 (gated): its snapshot captures previous = update.
+    let releaseCheck!: (v: unknown) => void;
+    const checkGate = new Promise<unknown>((resolve) => { releaseCheck = resolve; });
+    checkMock.mockImplementationOnce(() => checkGate);
+    const checking = m.checkForUpdate();
+    // While check #2 is in flight, an install gate drops the pending
+    // update (install method removed during download — the round-53
+    // Phase A shape): pending clears and listeners are told null THEN.
+    update.download.mockImplementationOnce(async (cb: (e: unknown) => void) => {
+      delete (update as unknown as Record<string, unknown>).install;
+      cb({ event: 'Started', data: { contentLength: 10 } });
+    });
+    await expect(m.installUpdate(() => {})).rejects.toThrow('No update available');
+    expect(heard).toEqual([null]); // the gate's single null
+    // Check #2 now resolves null: the publish tail must SUPPRESS the
+    // duplicate null (previous non-null, last notified already null).
+    releaseCheck(null);
+    await expect(checking).resolves.toBeNull();
+    expect(heard).toEqual([null]); // still exactly ONE null — no duplicate
+    expect(m.availableUpdate()).toBeNull();
+    // Ordinary recheck-to-null twin (fresh module): pending update, then a
+    // plain check resolving null with NO install drop in between — the
+    // null MUST be published exactly once.
+    const m2 = await freshModule();
+    const update2 = fakeUpdate();
+    checkMock.mockResolvedValueOnce(update2);
+    await m2.checkForUpdate();
+    const heard2: Array<string | null> = [];
+    m2.onUpdateChange((u) => heard2.push(u?.version ?? null));
+    heard2.length = 0;
+    checkMock.mockResolvedValueOnce(null);
+    await expect(m2.checkForUpdate()).resolves.toBeNull();
+    expect(heard2).toEqual([null]);
+    expect(m2.availableUpdate()).toBeNull();
+  });
 });

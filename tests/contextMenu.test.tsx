@@ -2660,6 +2660,62 @@ describe('round-54 #95 ContextMenu CE rendered-menu verify-first', () => {
     }
   });
 
+  it('round-55 #95: SHADOW-DOM composedPath ENTRY RETARGET — a contextmenu on a contentEditable deep inside a shadow root resolves the CE host via composedPath (event.target retargets to the shadow host): CE items offered, Copy copies the shadow selection; a NON-composed dispatch (target = shadow host only) sees no CE host and offers no editing items', async () => {
+    const writeText = vi.fn(async () => {});
+    setClipboard({ writeText, readText: vi.fn(async () => '') });
+    const shadowHost = document.createElement('div');
+    document.body.appendChild(shadowHost);
+    const shadow = shadowHost.attachShadow({ mode: 'open' });
+    const ceHost = document.createElement('div');
+    ceHost.setAttribute('contenteditable', 'true');
+    const ceSpan = document.createElement('span');
+    ceSpan.textContent = 'shadow brave words';
+    ceHost.appendChild(ceSpan);
+    shadow.appendChild(ceHost);
+    render(<ContextMenu onOpenSettings={vi.fn()} />);
+    // jsdom's window selection drops shadow-tree ranges (rangeCount 0);
+    // real browsers hold them document-globally. Back window.getSelection
+    // with a facade over the real shadow Range for this leg only.
+    const shadowRange = document.createRange();
+    shadowRange.setStart(ceSpan.firstChild!, 0);
+    shadowRange.setEnd(ceSpan.firstChild!, 6);
+    const fakeSelection = {
+      rangeCount: 1,
+      getRangeAt: () => shadowRange,
+      toString: () => shadowRange.toString(),
+      removeAllRanges: () => undefined,
+      addRange: () => undefined,
+    };
+    const selSpy = vi.spyOn(window, 'getSelection').mockImplementation(() => fakeSelection as unknown as Selection);
+    try {
+      const textNode = ceSpan.firstChild!;
+      selectRange(textNode, 0, 6);
+      // Composed dispatch (real right-clicks compose out of shadow trees):
+      // the document handler's composedPath first element is the deep span,
+      // so entry-target CE detection resolves the shadow-internal host.
+      const composed = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, composed: true, clientX: 10, clientY: 10 });
+      await act(async () => { ceSpan.dispatchEvent(composed); });
+      expect(screen.getByRole('menu')).toBeTruthy();
+      const copyItem = screen.getByRole('menuitem', { name: 'Copy' });
+      expect(copyItem.className).not.toContain('is-disabled');
+      expect(screen.getByRole('menuitem', { name: 'Cut' }).className).not.toContain('is-disabled');
+      await act(async () => { fireEvent.click(copyItem); });
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith('shadow'));
+      // NON-composed twin: a dispatch that does not cross the shadow
+      // boundary retargets to the shadow HOST (outside the CE subtree) —
+      // no CE host resolves, so no editing items are offered.
+      const plainDispatch = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, composed: false, clientX: 10, clientY: 10 });
+      await act(async () => { ceSpan.dispatchEvent(plainDispatch); });
+      if (screen.queryByRole('menu')) {
+        expect(screen.queryByRole('menuitem', { name: 'Copy' })).toBeNull();
+        expect(screen.queryByRole('menuitem', { name: 'Paste' })).toBeNull();
+      }
+    } finally {
+      selSpy.mockRestore();
+      shadowHost.remove();
+    }
+  });
+
 });
 
 describe('round-46 #95 ContextMenu Next claim + field flips', () => {
@@ -2748,9 +2804,10 @@ describe('round-46 #95 ContextMenu Next claim + field flips', () => {
       const nextItem = screen.getByRole('menuitem', { name: 'Next wallpaper' });
       await act(async () => { fireEvent.click(nextItem); });
       // Keyed on the carrier (M2) this would have advanced; keyed on the
-      // drawn span source (M1) it must refuse with the busy toast.
+      // drawn span source (M1) the item renders disabled (round-55):
+      // clicking it is an inert no-op — no advance, no busy toast.
       expect(playbackNext).not.toHaveBeenCalled();
-      expect(useFeedback.getState().toasts.some((t) => t.tone === 'error' && t.message.includes('already in progress'))).toBe(true);
+      expect(useFeedback.getState().toasts.some((t) => t.tone === 'error' && t.message.includes('already in progress'))).toBe(false);
       // Release the drawn claim: the same menu Next now advances — still
       // TARGETING the carrier M2 (only the claim keys on the drawn entry).
       endPlaybackNext('M1', token);
@@ -3152,6 +3209,37 @@ describe('round-53 #95 ContextMenu CE branch legs', () => {
       await byLabel(contextMenuItems(span, actions()), 'Paste').run();
       expect(host.textContent).toBe('helloPASTE54 brave world');
       expect(inputs).toHaveLength(1);
+    } finally {
+      host.remove();
+    }
+  });
+
+  it('round-55 #95 CE paste REJECTING-read drift twin: a clipboard read that REJECTS after the caret moved during the await surfaces NO toast (drift-check in the rejection leg); the unmoved control twin toasts the failure', async () => {
+    const { host, span, textNode } = makeHost('hello brave world');
+    try {
+      useFeedback.setState({ toasts: [] });
+      let rejectRead!: (e: unknown) => void;
+      const readGate = new Promise<string>((_resolve, reject) => { rejectRead = reject; });
+      const readText = vi.fn(() => readGate);
+      setClipboard({ writeText: vi.fn(async () => {}), readText });
+      selectRange(textNode, 5, 5);
+      const pasting = byLabel(contextMenuItems(span, actions()), 'Paste').run() as unknown as Promise<void>;
+      await vi.waitFor(() => expect(readText).toHaveBeenCalledTimes(1));
+      selectRange(textNode, 11, 11); // caret drifts during the read
+      rejectRead(new Error('clipboard read exploded55'));
+      await pasting;
+      expect(host.textContent).toBe('hello brave world');
+      expect(useFeedback.getState().toasts.some((t) => t.message.includes('clipboard read exploded55'))).toBe(false); // NO toast over drift
+      // Control: same rejection with the caret unmoved DOES toast.
+      useFeedback.setState({ toasts: [] });
+      selectRange(textNode, 5, 5);
+      setClipboard({
+        writeText: vi.fn(async () => {}),
+        readText: vi.fn(async () => { throw new Error('clipboard read exploded55'); }),
+      });
+      await byLabel(contextMenuItems(span, actions()), 'Paste').run();
+      expect(useFeedback.getState().toasts.some((t) => t.message.includes('clipboard read exploded55'))).toBe(true);
+      expect(host.textContent).toBe('hello brave world');
     } finally {
       host.remove();
     }

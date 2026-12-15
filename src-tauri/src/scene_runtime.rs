@@ -1681,7 +1681,24 @@ impl SceneRuntime {
         }
         let mut group_keys: HashMap<usize, String> = HashMap::new();
         {
-            let mut group_used = used.clone();
+            // Reserve BEFORE any fallback assignment: every layer key
+            // (`used`) plus every literal (non-empty) group name. A
+            // fallback `#p`/`#p#`… handed out before a later group
+            // claimed its literal name (a group literally named `#5`,
+            // or an unnamed group's `#5` colliding with a later
+            // literal) stole the bare name graph-pull must resolve to
+            // that later group. Primary keys are still handed out in
+            // scene-object order below (first same-named group wins
+            // the bare name); only fallbacks consult the reservation.
+            let mut reserved = used.clone();
+            for &p in &group_ancestors {
+                if let Some((name, _t)) = self.graph.object_node(p) {
+                    if !name.is_empty() {
+                        reserved.insert(name.to_string());
+                    }
+                }
+            }
+            let mut assigned: HashSet<String> = HashSet::new();
             let mut ordered: Vec<usize> = group_ancestors.iter().copied().collect();
             ordered.sort_unstable();
             for p in ordered {
@@ -1693,15 +1710,26 @@ impl SceneRuntime {
                 } else {
                     name.to_string()
                 };
-                if !group_used.insert(key.clone()) {
-                    // Recheck `group_used` for the fallback too: a
-                    // literal layer keyed `#p` must not alias this
-                    // unnamed/duplicate group.
+                // A named group's primary is its literal name: only a
+                // layer-key collision or an earlier same-named group
+                // (already assigned) forces the fallback. An unnamed
+                // group's `#p` primary must additionally dodge every
+                // reserved literal/layer key.
+                let primary_free = if name.is_empty() {
+                    !reserved.contains(&key)
+                } else {
+                    !used.contains(&key)
+                };
+                if !primary_free || assigned.contains(&key) {
+                    // Recheck the reservation + assigned set for the
+                    // fallback too: a literal layer/group keyed `#p`
+                    // (or `#p#`, …) must not alias this group.
                     key = format!("#{p}");
-                    while !group_used.insert(key.clone()) {
+                    while reserved.contains(&key) || assigned.contains(&key) {
                         key.push('#');
                     }
                 }
+                assigned.insert(key.clone());
                 group_keys.insert(p, key);
             }
         }

@@ -691,4 +691,24 @@ describe('round-54 #95 evaluatePropertyCondition length cap boundary', () => {
     expect(evaluatePropertyCondition(falseOver, values)).toBe(true);
     expect(evaluatePropertyCondition(negOver, values)).toBe(true);
   });
+
+  it('round-55 #95: over-cap INVALID syntax also fails OPEN (the length gate runs before any parse — a malformed over-cap condition never evaluates to false)', () => {
+    const invalidOver = padSpaces('a.value ==== ', 10001);
+    const brokenOver = padSpaces('(((a.value', 10001);
+    expect(invalidOver.length).toBe(10001);
+    expect(evaluatePropertyCondition(invalidOver, values)).toBe(true);
+    expect(evaluatePropertyCondition(brokenOver, values)).toBe(true);
+  });
+
+  it('round-55 #95: cap boundary counts UTF-16 code units — a string-literal condition at exactly 10000 units (surrogate-pair content) still EVALUATES by content; one unit over fails open even when the content would be false', () => {
+    const emoji = '😀'; // 2 UTF-16 code units
+    const atCapFiller = `${emoji.repeat(4993)}x`; // prefix "a.value == '" (12) + 2*4993 + 1 + "'" (1) = 10000 units
+    const atCap = `a.value == '${atCapFiller}'`;
+    expect(atCap.length).toBe(10000);
+    expect(evaluatePropertyCondition(atCap, { a: atCapFiller })).toBe(true);
+    expect(evaluatePropertyCondition(atCap, { a: 'different' })).toBe(false);
+    const overByOne = `a.value == '${atCapFiller}x'`;
+    expect(overByOne.length).toBe(10001);
+    expect(evaluatePropertyCondition(overByOne, { a: 'different' })).toBe(true); // fail-open, never evaluated
+  });
 });

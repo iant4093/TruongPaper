@@ -168,4 +168,53 @@ describe('boot (src/main.tsx) DEV-import rejection', () => {
     expect(document.body.textContent).not.toContain('tray could not start');
   });
 
+  it('round-55 #95: main boot ROOT-REMOVED-while-pending ordering — removing #root during the gated installer settle paints NO error UI and mounts nothing while pending; after the settle, boot fails at the missing root and the last-resort error paints into <body> (never a white screen, never a shell)', async () => {
+    vi.doMock('../src/dev/mockTauri', () => ({
+      installBrowserPreviewMocksIfNeeded: (label?: string) => installSpy(label),
+      createMockBackend: () => { throw new Error('createMockBackend must not be reached by boot'); },
+      buildDemoQrMatrix: () => [],
+    }));
+    document.body.innerHTML = '<div id="root"></div>';
+    vi.resetModules();
+    installSpy.mockClear();
+    let releaseInstall!: () => void;
+    const installGate = new Promise<void>((resolve) => { releaseInstall = resolve; });
+    installSpy.mockImplementationOnce(() => installGate as never);
+    await import('../src/main');
+    await vi.waitFor(() => expect(installSpy).toHaveBeenCalledTimes(1));
+    document.getElementById('root')?.remove();
+    await new Promise((r) => { setTimeout(r, 20); });
+    // While pending: no mount attempt, no error paint — the settle gates both.
+    expect(document.querySelector('.studio-shell')).toBeNull();
+    expect(document.body.textContent).not.toContain('could not start');
+    releaseInstall();
+    await vi.waitFor(() => expect(document.body.textContent).toContain('TruongPaper could not start'));
+    expect(document.querySelector('.studio-shell')).toBeNull();
+    expect(document.body.textContent).toContain('The app root element is missing.');
+  });
+
+  it('round-55 #95: tray boot ROOT-REMOVED-while-pending ordering — the popover mounts nothing and paints no error while the installer is pending; after the settle the missing tray-root fails closed into the tray boot-error UI', async () => {
+    vi.doMock('../src/dev/mockTauri', () => ({
+      installBrowserPreviewMocksIfNeeded: (label?: string) => installSpy(label),
+      createMockBackend: () => { throw new Error('createMockBackend must not be reached by boot'); },
+      buildDemoQrMatrix: () => [],
+    }));
+    document.body.innerHTML = '<div id="tray-root"></div>';
+    vi.resetModules();
+    installSpy.mockClear();
+    let releaseInstall!: () => void;
+    const installGate = new Promise<void>((resolve) => { releaseInstall = resolve; });
+    installSpy.mockImplementationOnce(() => installGate as never);
+    await import('../src/tray/tray-main');
+    await vi.waitFor(() => expect(installSpy).toHaveBeenCalledWith('tray-popover'));
+    document.getElementById('tray-root')?.remove();
+    await new Promise((r) => { setTimeout(r, 20); });
+    expect(document.querySelector('.tray-shell')).toBeNull();
+    expect(document.body.textContent).not.toContain('could not start');
+    releaseInstall();
+    await vi.waitFor(() => expect(document.body.textContent).toContain('TruongPaper tray could not start'));
+    expect(document.querySelector('.tray-shell')).toBeNull();
+    expect(document.body.textContent).toContain('The tray root element is missing.');
+  });
+
 });

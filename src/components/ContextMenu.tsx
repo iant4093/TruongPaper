@@ -41,11 +41,21 @@ export function editableTarget(target: EventTarget | null): Editable | null {
  *  (inherited through ancestors), OR — for engines/fixtures that do
  *  not implement it (jsdom) — a non-`false` `contenteditable`
  *  attribute / `contentEditable` property on the element itself. */
+/** Valid contenteditable attribute VALUES only (round-55): the
+ *  enumerated attribute's true states are '' (true), 'true' and
+ *  'plaintext-only' (ASCII case-insensitive) — any other spelling
+ *  ('false', 'yes', a host's arbitrary token) is NOT an editable
+ *  claim in the fallback legs below. */
+function contentEditableAttrIsValid(attr: unknown): boolean {
+  if (typeof attr !== 'string') return false;
+  const v = attr.trim().toLowerCase();
+  return v === '' || v === 'true' || v === 'plaintext-only';
+}
 function elementIsContentEditable(el: Element): boolean {
   try { if ((el as HTMLElement).isContentEditable === true) return true; } catch { /* fall through */ }
   try {
     const attr = (el as HTMLElement).getAttribute?.('contenteditable');
-    if (attr !== null && attr !== undefined) return attr.toLowerCase() !== 'false';
+    if (attr !== null && attr !== undefined) return contentEditableAttrIsValid(attr);
   } catch { /* fall through */ }
   try {
     const prop: unknown = (el as HTMLElement).contentEditable;
@@ -92,7 +102,7 @@ function contentEditableHostOf(target: EventTarget | null): HTMLElement | null {
           // claiming host too (round-53): a false ancestor between
           // the editable element and the host voids the claim.
           if (elementExplicitlyNonEditable(host)) return null;
-          if (attr !== null && attr.toLowerCase() !== 'false') return host as HTMLElement;
+          if (attr !== null && contentEditableAttrIsValid(attr)) return host as HTMLElement;
           try { host = host.parentElement; } catch { break; }
         }
         return el as HTMLElement;
@@ -460,7 +470,15 @@ export function contextMenuItems(
     // readOnly/disabled/type getter must not escape contextMenuItems
     // (the menu would never open) — unreadable reads fail CLOSED
     // (disabled/readOnly, non-password type) for the build snapshot.
-    const buildFieldDisabled = ((): boolean => { try { return !!field.disabled; } catch { return true; } })();
+    // Fieldset-disabled counts as disabled (round-55): the `disabled`
+    // IDL reflects only the field's OWN attribute, so a field inside a
+    // disabled <fieldset> (past its first legend) read enabled here —
+    // `:disabled` matching accounts for fieldset disabling. Guarded
+    // fall back to the IDL read, then fail closed.
+    const buildFieldDisabled = ((): boolean => {
+      try { return field.matches(':disabled'); } catch { /* fall through to the IDL read */ }
+      try { return !!field.disabled; } catch { return true; }
+    })();
     const buildFieldReadOnly = ((): boolean => { try { return !!field.readOnly; } catch { return true; } })();
     const buildFieldType = ((): string => { try { return field.type ?? ''; } catch { return ''; } })();
     const readOnly = buildFieldReadOnly || buildFieldDisabled || inert;
@@ -1378,21 +1396,6 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     // must not close/restore/run underneath it. A null token (first
     // commit, before the passive push lands) still activates.
     if (layerRef.current && !isTopEscapeLayer(layerRef.current)) return;
-    // Live Next recheck before anything closes: a claim begun meanwhile
-    // (another surface advanced first) must toast instead of silently
-    // closing+returning at the claim. The refresh effect above normally
-    // disables the item first (menu stays open); this covers the race
-    // where activation lands before that refresh.
-    if (item.label === 'Next wallpaper') {
-      try {
-        const mid = menuRef.current?.wallpaperMonitorId ?? null;
-        const drawnMid = mid ? (drawnRoutingSnapshotForMonitor(useAppStore.getState(), mid).drawnMonitorId ?? mid) : null;
-        if (drawnMid && isPlaybackNextPending(drawnMid)) {
-          toast.error(new Error('A wallpaper advance is already in progress for this display.'), 'Next wallpaper');
-          return;
-        }
-      } catch { /* fall through to the disabled/field checks */ }
-    }
     // Verify-first refresh BEFORE the disabled return: the item object
     // may be stale-disabled from build time (the field/selection behind
     // the menu changed with no input/selectionchange to refresh it).
@@ -1401,6 +1404,24 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     // the item stayed disabled-looking forever with no event to retry.
     refreshMenuForFieldDrift();
     if (item.disabled) return;
+    // Live Next recheck AFTER the disabled return (round-55): a claim
+    // begun meanwhile (another surface advanced first) must toast
+    // instead of silently closing+returning at the claim. The refresh
+    // effect above normally disables the item first (menu stays open);
+    // this covers the race where activation lands before that refresh.
+    // Checking it before the disabled return toasted a pending advance
+    // even for an item disabled for an unrelated reason and skipped
+    // the verify-first refresh repair above.
+    if (item.label === 'Next wallpaper') {
+      try {
+        const mid = menuRef.current?.wallpaperMonitorId ?? null;
+        const drawnMid = mid ? (drawnRoutingSnapshotForMonitor(useAppStore.getState(), mid).drawnMonitorId ?? mid) : null;
+        if (drawnMid && isPlaybackNextPending(drawnMid)) {
+          toast.error(new Error('A wallpaper advance is already in progress for this display.'), 'Next wallpaper');
+          return;
+        }
+      } catch { /* fall through to the field checks */ }
+    }
     // Verify-first for ALL field commands (Cut/Copy/Paste/Select all): the
     // field may have become disabled/readOnly/detached (or, for Select all,
     // lost selection support) behind the menu with NO input/selectionchange
@@ -1805,6 +1826,12 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     const capturedSnap = buildFieldSnapshotRef.current;
     const capturedSelSnap = buildSelectionSnapshotRef.current;
     const capturedCeHost = buildCeHostRef.current;
+    // Generation token for the CE-host cleanup below (round-55): the
+    // menu-instance sequence at capture. A reopen on the SAME host
+    // element bumps the sequence before its effect runs, so identity
+    // alone (=== capturedCeHost) would let this instance's cleanup
+    // null the NEW build's host ref — the token distinguishes them.
+    const capturedCeInstance = menuInstanceSeqRef.current;
     const onFieldDriftEvent = () => { refreshMenuForFieldDrift(); };
     document.addEventListener('input', onFieldDriftEvent, true);
     document.addEventListener('selectionchange', onFieldDriftEvent);
@@ -1857,7 +1884,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       document.removeEventListener('selectionchange', onFieldDriftEvent);
       if (buildFieldSnapshotRef.current === capturedSnap) buildFieldSnapshotRef.current = null;
       if (buildSelectionSnapshotRef.current === capturedSelSnap) buildSelectionSnapshotRef.current = null;
-      if (buildCeHostRef.current === capturedCeHost) buildCeHostRef.current = null;
+      if (buildCeHostRef.current === capturedCeHost && menuInstanceSeqRef.current === capturedCeInstance) buildCeHostRef.current = null;
       window.removeEventListener('pointerdown', onPointer, true);
       window.removeEventListener('keydown', onKey, true);
       document.removeEventListener('keydown', onNavKey, true);

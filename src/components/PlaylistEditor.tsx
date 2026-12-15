@@ -1054,8 +1054,20 @@ export const playlistIsValid = (p: Playlist) => {
     // for workshop picks only (a photo draw never reads it, so a
     // throwing wallpaperId getter there stays valid as before). An
     // unreadable kind snapshots as an invalid sentinel item.
+    // Length-bounded index loop BEFORE the cap check (round-55): the
+    // snapshot length is read ONCE and an over-cap list refuses up front,
+    // so a hostile/huge items array (a sparse length-1e9 array, a proxy
+    // length) cannot spin the traversal before the cap verdict. Per-index
+    // reads are guarded like the per-item kind reads below.
+    let itemsLength: unknown;
+    try { itemsLength = itemsRaw.length; } catch { return false; }
+    if (typeof itemsLength !== 'number' || !Number.isFinite(itemsLength) || itemsLength < 0) return false;
+    if (itemsLength > MAX_PLAYLIST_ITEMS) return false;
+    const itemsCount = Math.floor(itemsLength);
     const items: Array<{ kind: unknown; wallpaperId: unknown }> = [];
-    for (const rawItem of itemsRaw) {
+    for (let itemIndex = 0; itemIndex < itemsCount; itemIndex += 1) {
+      let rawItem: unknown;
+      try { rawItem = itemsRaw[itemIndex]; } catch { rawItem = undefined; }
       let kind: unknown;
       try { kind = (rawItem as PlaylistItem | null)?.kind; } catch { kind = undefined; }
       let wallpaperId: unknown;
@@ -1091,9 +1103,10 @@ export const playlistIsValid = (p: Playlist) => {
         return wallpaperId !== '' && [...wallpaperId].length <= 512;
       });
     // Transition shape (backend save parity): when present it must be
-    // an object with a known type (legacy spellings included) and a
-    // finite numeric duration — a string/array/null-ish transition or
-    // a non-numeric duration is unsavable, not silently dropped here.
+    // an object with a string type (unknown type strings fall back to
+    // the liquid_glass default on save) and a finite numeric duration —
+    // a string/array/null-ish transition or a non-numeric duration is
+    // unsavable, not silently dropped here.
     let transitionOk = true;
     if (rawTransition !== undefined && rawTransition !== null) {
       if (!rawTransition || typeof rawTransition !== 'object' || Array.isArray(rawTransition)) {
@@ -1102,8 +1115,11 @@ export const playlistIsValid = (p: Playlist) => {
         const tr = rawTransition as { type?: unknown; durationSeconds?: unknown };
         const typeSnapshot: unknown = tr.type;
         const durationSnapshot: unknown = tr.durationSeconds;
-        const typeOk = typeSnapshot === 'crossfade' || typeSnapshot === 'smooth_crossfade'
-          || typeSnapshot === 'blur_dissolve' || typeSnapshot === 'liquid_glass' || typeSnapshot === 'liquid_glass_morph';
+        // Backend fallback parity (round-55): unknown transition TYPE
+        // strings canonicalize to the liquid_glass default on save (only
+        // a non-string type fails the backend's typed deserialize), so
+        // any string type is savable here — legacy spellings included.
+        const typeOk = typeof typeSnapshot === 'string';
         transitionOk = typeOk && typeof durationSnapshot === 'number' && Number.isFinite(durationSnapshot);
       }
     }

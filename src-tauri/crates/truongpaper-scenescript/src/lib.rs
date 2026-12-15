@@ -4519,18 +4519,46 @@ globalThis.__WEColor = {
                 // comment to whatever precedes it. A */ met before
                 // any /* while searching backward means this */ is
                 // not a comment end at all (operators), so no skip.
+                // Round-55 #1: the opener search continues past a
+                // fake /* inside the comment body to the real opener
+                // (the leftmost candidate before a previous */, a
+                // quote/backtick, a // start, or BOF), recording the
+                // terminator flag for the segment between the best
+                // opener found so far and this close at the moment
+                // that opener is found. A terminator between the
+                // real opener and a fake /* (/*a\nb/*c*/-->) therefore
+                // counts, while a terminator before the real opener
+                // is left to the outer scan (it checks whatever
+                // precedes the accepted opener, so a string or line
+                // comment containing /* before the real comment does
+                // not by itself make --> an HTML-close comment).
                 if (c50 === '/' && k50 >= 1 && src[k50 - 1] === '*') {
                     let j50 = k50 - 2;
                     let hadLT50 = false;
                     let open50 = -1;
+                    let openHadLT50 = false;
+                    // Best opener/segment at the most recent
+                    // LineTerminator crossed backward: a // or <!--
+                    // start reached after crossing one belongs to a
+                    // line comment on an earlier line, so candidates
+                    // found beyond that terminator (inside its text)
+                    // are discarded in favour of this snapshot.
+                    let snapOpen50 = -1;
+                    let snapHadLT50 = false;
                     while (j50 >= 0) {
-                        if (isLineTerm43(src[j50])) hadLT50 = true;
-                        if (src[j50] === '/' && src[j50 + 1] === '*') { open50 = j50; break; }
-                        if (src[j50] === '*' && src[j50 + 1] === '/') break;
+                        const cj50 = src[j50];
+                        if (isLineTerm43(cj50)) { snapOpen50 = open50; snapHadLT50 = openHadLT50; hadLT50 = true; j50--; continue; }
+                        if (cj50 === '\'' || cj50 === '"' || cj50 === '`') break;
+                        if ((cj50 === '/' && src[j50 + 1] === '/') || (cj50 === '<' && src[j50 + 1] === '!' && src[j50 + 2] === '-' && src[j50 + 3] === '-')) {
+                            if (snapOpen50 >= 0) { open50 = snapOpen50; openHadLT50 = snapHadLT50; }
+                            break;
+                        }
+                        if (cj50 === '/' && src[j50 + 1] === '*') { open50 = j50; openHadLT50 = hadLT50; j50--; continue; }
+                        if (cj50 === '*' && src[j50 + 1] === '/') break;
                         j50--;
                     }
                     if (open50 < 0) return false;
-                    if (hadLT50) return true;
+                    if (openHadLT50) return true;
                     k50 = open50 - 1;
                     continue;
                 }
@@ -4953,10 +4981,19 @@ globalThis.__WEColor = {
         // identifier are complete values (prevIsValue43 true), so
         // they pop normally instead of keeping the frame for a
         // following `{`/identifier operand that does not exist.
+        // Round-55 #3: the genuine-keyword test is made before the
+        // expression-complete gate and again in the continuation
+        // clauses, so a member `typeof`/`extends` (prevIsValue43
+        // true) can never be kept as a typeof/extends head -- it
+        // pops like any other complete value -- while a genuine
+        // keyword head never pops at this terminator.
         const __declAsiPop52 = (from52, hadLTBefore52) => {
             if (!__declStack35.length) return;
             const ctxN = __declStack35[__declStack35.length - 1];
             if (ctxN.brackets.length || !(ctxN.mode === 'afterBinding' || ctxN.mode === 'initializer')) return;
+            const typeofHead52 = prevSig === 'typeof' && !prevIsValue43;
+            const extendsHead54 = prevSig === 'extends' && !prevIsValue43;
+            if (typeofHead52 || extendsHead54) return;
             const lastCh = prevSig ? prevSig[prevSig.length - 1] : '';
             const complete52 = prevIsValue43 && !!lastCh && (isIdChar(lastCh.charCodeAt(0)) || lastCh === ')' || lastCh === ']' || lastCh === '}' || lastCh === '\'' || lastCh === '"' || lastCh === '`' || prevSig === '++' || prevSig === '--' || prevSig === '/');
             if (!complete52) return;
@@ -4985,8 +5022,6 @@ globalThis.__WEColor = {
             const classHead48 = __classHeadTop46();
             const classHeadPending48 = !!classHead48 && classHead48.braceDepth === __braceDepth46 && classHead48.bracketDepth === __bracketDepth45 && classHead48.tplDepth === tplBrace.length;
             const awaitOperand49 = prevSig === 'await' && !__awaitMember49;
-            const typeofHead52 = prevSig === 'typeof' && !prevIsValue43;
-            const extendsHead54 = prevSig === 'extends' && !prevIsValue43;
             const cont52 = (nc === '.' && !(src[j2 + 1] >= '0' && src[j2 + 1] <= '9')) || nc === ',' || nc === '=' || nc === '?' || nc === ':' || (nc === '+' && src[j2 + 1] !== '+') || (nc === '-' && src[j2 + 1] !== '-') || nc === '*' || nc === '/' || nc === '%' || nc === '<' || nc === '>' || nc === '&' || nc === '|' || nc === '^' || (nc === '!' && src[j2 + 1] === '=') || nc === '(' || nc === '[' || nc === '`'
                 || (nc === '{' && (fnBodyPending48 || classHeadPending48 || typeofHead52 || awaitOperand49))
                 || (nextIsId52 && (fnHeadPending48 || classHeadPending48 || typeofHead52 || extendsHead54 || awaitOperand49))
@@ -5064,8 +5099,15 @@ globalThis.__WEColor = {
             // ltBeforeThis48 still sees a terminator that preceded
             // the comment -- every consumer (bare `extends`, the
             // computed-element charge) reads the restored flag.
+            // Round-55 #2: the restore is for ALL consumers of the
+            // next token's ltBeforeThis48 (the --> HTML-close check,
+            // bare `extends`, the computed-element charge), not only
+            // for the __declAsiPop52 evaluated here, and the pending
+            // return/yield restricted-production flag is restored
+            // alongside it so a following `{` after
+            // `return /*c\n*/` / `return\n/*c*/` stays a block.
             if (mode === 'lineComment') { if (isLineTerm43(ch)) { mode = 'code'; __sawLTsinceToken48 = true; if (__restricted46) __restrictedLT46 = true; __declAsiPop52(i); if (ch === '\r' && src[i + 1] === '\n') i++; } i++; continue; }
-            if (mode === 'blockComment') { if (isLineTerm43(ch)) { __sawLTsinceToken48 = true; if (__restricted46) __restrictedLT46 = true; __blockCommentHadLT52 = true; } if (ch === '*' && src[i + 1] === '/') { mode = 'code'; i += 2; const hadLT52 = __blockCommentHadLT52; __blockCommentHadLT52 = false; const hadLTBefore53 = __blockCommentHadLTBefore53; __blockCommentHadLTBefore53 = false; __sawLTsinceToken48 = hadLT52 || hadLTBefore53; if (hadLT52 || hadLTBefore53) __declAsiPop52(i, true); continue; } i++; continue; }
+            if (mode === 'blockComment') { if (isLineTerm43(ch)) { __sawLTsinceToken48 = true; if (__restricted46) __restrictedLT46 = true; __blockCommentHadLT52 = true; } if (ch === '*' && src[i + 1] === '/') { mode = 'code'; i += 2; const hadLT52 = __blockCommentHadLT52; __blockCommentHadLT52 = false; const hadLTBefore53 = __blockCommentHadLTBefore53; __blockCommentHadLTBefore53 = false; __sawLTsinceToken48 = hadLT52 || hadLTBefore53; if (hadLT52 || hadLTBefore53) { if (__restricted46) __restrictedLT46 = true; __declAsiPop52(i, true); } continue; } i++; continue; }
             if (mode === 'regex') {
                 // Round-51 #1: a regex ends (natively, with an error)
                 // at ANY LineTerminator, not just \n: \r, U+2028 and
@@ -5106,6 +5148,24 @@ globalThis.__WEColor = {
             // block comment whose backward opener search stops at a
             // nested-looking /*; a plain /*c*/--> with neither stays
             // operators via __isHtmlClose50 returning false.
+            // Round-55 #79: `<<`/`<<=` are ONE operator token
+            // (QuickJS TOK_SHL/TOK_SHL_ASSIGN, maximal munch), consumed
+            // before the HTML-open check. Scanning `<` one char at a
+            // time let `<<!--` fire the HTML-open check at the second
+            // `<`, hiding the rest of the line (declarators included)
+            // as a comment: `let a=16<<!--c54,a0,...` is the shift
+            // `16 << !--c54`, not a `<` followed by an HTML comment.
+            // State updates mirror the generic operator fallthrough
+            // (the `=` of `<<=` also puts a declaration frame in
+            // initializer mode, as the old per-char `=` branch did).
+            // Genuine `<!--` at a token boundary is unaffected, and
+            // module scans keep the native-rejection behavior above.
+            if (ch === '<' && src[i + 1] === '<') {
+                __paramPendingFn44 = false; __paramMark44(); __pendingDeclName45 = ''; __arrowBody45 = false;
+                if (src[i + 2] === '=') { if (src[i + 3] !== '=') __declEquals35(); prevSig = '<<='; i += 3; }
+                else { prevSig = '<<'; i += 2; }
+                regexAllowed = true; prevIsValue43 = false; continue;
+            }
             if (__isHtmlOpen50(i)) { mode = 'lineComment'; i += 4; continue; }
             if (__isHtmlClose50(i) || (!isModule50 && (ltBeforeThis48 || (!paramString44 && prevSig === '')) && ch === '-' && src[i + 1] === '-' && src[i + 2] === '>')) { mode = 'lineComment'; i += 3; continue; }
             if (ch === '/' && src[i + 1] === '/') { mode = 'lineComment'; i += 2; continue; }
@@ -22595,6 +22655,233 @@ export function update(v) { return v; }",
         )
         .unwrap();
         assert_eq!(step(&e)["ok54"], "18function:5");
+    }
+
+    #[test]
+    fn round55_shift_operator_before_html_open_caps() {
+        // Round-55 #79: `<<` is one operator token (QuickJS
+        // TOK_SHL), consumed before the HTML-open check. Scanning
+        // `<` one char at a time fired `<!--` at the second `<` of
+        // `<<!--`, hiding the rest of the line (2000 declarators)
+        // from the cap. `let a=16<<!--c54,a0,...` is the shift
+        // `16 << !--c54` followed by declarators and must cap in
+        // eval/Function; genuine `<!--` at a token boundary is
+        // still an HTML-open comment in script scans, and module
+        // prescans still leave HTML comments to native rejection.
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(30));
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 parts.push(att(() => String(eval('let a=16<<!--c54,' + names(2000) + ';a'))));
+                 parts.push(att(() => String(Function('let a=16<<!--c54,' + names(2000) + ';return a')())));
+                 parts.push(att(() => String(eval('let a=16<<=!--c54,' + names(2000) + ';a'))));
+                 parts.push(String(eval('let c54=2; let a=16<<!--c54; a')));
+                 parts.push(String(eval('let a=1<<2; a')));
+                 parts.push(String(eval('let a=1; a<<=2; a')));
+                 parts.push(String(eval('let a=2 <!--x\n+3; a')));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(out, "XRangeError|XRangeError|XRangeError|16|4|4|5");
+        // Module prescan: a genuine HTML-open comment at a token
+        // boundary stays native-rejected (SyntaxError), never a
+        // scanner RangeError charge.
+        let decl_names55 = (0..2000)
+            .map(|i| format!("a{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let err = e
+            .register_property_script(
+                "modhtml55",
+                "L",
+                &format!("let<!--\n{decl_names55}; export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(!err.to_string().contains("RangeError"), "{err}");
+    }
+
+    #[test]
+    fn round55_html_close_block_comments_asi_typeof_extends() {
+        // Round-55 scanner cap bypasses:
+        // #1 `-->` after a block comment is an HTML-close comment
+        // when a LineTerminator precedes the comment or is anywhere
+        // inside it, including before a fake `/*` in its body
+        // (/*a\nb/*c*/-->, \n/*a/*b*/-->, /*a\nb/**/-->, chains), in
+        // the backward scan (__isHtmlClose50 continues past fake
+        // openers to the real opener, recording the terminator flag
+        // for the accepted opener's segment), the forward lookahead
+        // (__paramLookaheadAfter44 hadLT across comment interiors),
+        // and the main scan (ltBeforeThis48 restored at the close).
+        // A plain /*c*/--> with no terminator either side, and a
+        // string/line comment containing /* before a plain real
+        // comment, leave --> as operators.
+        // #2 __sawLTsinceToken48 is restored at a block comment's
+        // close for every consumer of the next token's
+        // ltBeforeThis48 (the --> check, bare `extends`, the
+        // computed-element charge), not only __declAsiPop52.
+        // #3 the typeof/extends ASI continuation requires a genuine
+        // keyword (!prevIsValue43); member forms o.typeof/o.extends
+        // (including ?. and dot-on-next-line forms) and a bare
+        // `extends` identifier are complete values and pop.
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(30));
+        let out1 = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 parts.push(att(() => String(eval('let o={m(' + names(2000) + ')/*a\nb/*c*/-->c\n{return a0}}; typeof o.m'))));
+                 parts.push(att(() => String(eval('let o={m(' + names(2000) + ')\n/*a/*b*/-->c\n{return a0}}; typeof o.m'))));
+                 parts.push(att(() => String(eval('let o={m(' + names(2000) + ')/*a/*\nb*/-->c\n{return a0}}; typeof o.m'))));
+                 parts.push(att(() => String(eval('let o={m(' + names(2000) + ')/*a\nb/*c*/ /*d*/-->c\n{return a0}}; typeof o.m'))));
+                 parts.push(att(() => String(eval('let o={m(' + names(2000) + ')/*a\nb/**/-->c\n{return a0}}; typeof o.m'))));
+                 parts.push(att(() => String(eval('let o={m(' + names(2000) + ')/*a\nb//*/-->c\n{return a0}}; typeof o.m'))));
+                 parts.push(att(() => String(eval('let o={m(' + names(2000) + ')/*a*/ /*b\nc/*d*/-->c\n{return a0}}; typeof o.m'))));
+                 parts.push(att(() => String(eval('let o={m(' + names(2000) + ')/*a\nb*/ /*c/*d*/-->c\n{return a0}}; typeof o.m'))));
+                 parts.push(att(() => String(eval('let o={m(' + names(2000) + ')\r/*a/*b*/-->c\n{return a0}}; typeof o.m'))));
+                 parts.push(att(() => String(eval('let o={m(' + names(2000) + ')/*a\u2028b/*c*/-->c\n{return a0}}; typeof o.m'))));
+                 parts.push(att(() => String(eval('let o={m(' + names(2000) + ')/*a/*b*/-->c\n{return a0}}; typeof o.m'))));
+                 parts.push(att(() => String(eval('let a55=1/*a\nb/*c*/-->c\nx,let{' + names(2000) + '}={};1'))));
+                 parts.push(att(() => String(eval('let a55=1\n/*a/*b*/-->c\nx,let{' + names(2000) + '}={};1'))));
+                 parts.push(att(() => String(eval('let a55=1/*a\nb/*c*/ /*d*/-->c\nx,let{' + names(2000) + '}={};1'))));
+                 parts.push(att(() => String(eval('let f55=(' + names(2000) + ')/*a\nb/*c*/-->c\n=>1; typeof f55'))));
+                 parts.push(att(() => String(eval('class C55{m(' + names(2000) + ')/*a\nb/*c*/-->c\n{return a0}} typeof C55'))));
+                 parts.push(att(() => String(eval(Array.from({ length: 2000 }, (_, i) => 'function/*a\nb/*c*/-->c\nfoo' + i + '(){} ').join('') + 'typeof foo0'))));
+                 parts.push(String(eval('var a55=8; let b55=a55/*c*/-->0,c55=3; a55+b55+c55')));
+                 parts.push(String(eval('let s55="/*";\nvar a55=8; let b55=a55 /*x /*y*/-->0,c55=3; s55.length+a55+b55+c55')));
+                 parts.push(String(eval('// /*x\nvar a55=8; let b55=a55 /*y /*z*/-->0,c55=3; a55+b55+c55')));
+                 parts.push(String(eval('let o55={m(a,b)/*c\n*/-->c\n{return a}}; o55.m(2,3)')));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out1,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XSyntaxError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|11|13|11|2"
+        );
+        let out2 = run(
+            &e,
+            "r",
+            "L2",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 parts.push(att(() => String(eval('var extends=8; var q55=extends\n/*a/*b*/extends/2; let ' + names(2000) + ';1'))));
+                 parts.push(att(() => String(eval('var extends=8; var q55=extends/*a\nb/*c*/extends/2; let ' + names(2000) + ';1'))));
+                 parts.push(att(() => String(eval('var extends=8; var q55=extends/*a\nb/**/extends/2; let ' + names(2000) + ';1'))));
+                 parts.push(att(() => String(eval('var extends=8; var q55=extends/*a\nb//*/extends/2; let ' + names(2000) + ';1'))));
+                 parts.push(att(() => String(eval('var extends=8; var q55=extends\n/*a*/ /*b/*c*/extends/2; let ' + names(2000) + ';1'))));
+                 parts.push(att(() => String(eval('var extends=8; var q55=extends/*a\n*/ /*b*/ /*c*/extends/2; let ' + names(2000) + ';1'))));
+                 parts.push(att(() => String(eval('var extends=8; var q55=extends\r/*a/*b*/extends/2; let ' + names(2000) + ';1'))));
+                 parts.push(att(() => String(eval('class C55{' + Array.from({ length: 2000 }, (_, i) => 'f' + i + '={}\n/*a/*b*/[k' + i + ']=0;').join('') + '} typeof C55'))));
+                 parts.push(att(() => String(eval('class C55{' + Array.from({ length: 2000 }, (_, i) => 'f' + i + '={}/*a\nb/*c*/[k' + i + ']=0;').join('') + '} typeof C55'))));
+                 parts.push(att(() => String(eval('class C55{' + Array.from({ length: 2000 }, (_, i) => 'f' + i + '={}/*a\n*/ /*b*/ /*c*/[k' + i + ']=0;').join('') + '} typeof C55'))));
+                 parts.push(att(() => String(eval('class C55{' + Array.from({ length: 2000 }, (_, i) => 'f' + i + '={}/*a/*b*/[k' + i + ']=0;').join('') + '} typeof C55'))));
+                 parts.push(String(eval('let C55=class C55\n/*a\nb/*c*/extends Object{}; typeof C55')));
+                 parts.push(String(eval('class C55{["x55"]=5; m(){return this.x55}}; new C55().m()')));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out2,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|function|function|5"
+        );
+        let out3 = run(
+            &e,
+            "r",
+            "L3",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 const pat = (n) => '{' + names(n) + '}';
+                 parts.push(att(() => String(eval('let o55={typeof:8}; let a55=o55.typeof\nfoo,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let o55={typeof:8}; let a55=o55.typeof/*a\nb/*c*/foo,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let o55={typeof:8}; let a55=o55?.typeof/*a\nb/*c*/foo,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let o55={typeof:8}; let a55=o55\n.typeof\nfoo,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let o55={extends:8}; let a55=o55.extends\nfoo,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let o55={extends:8}; let a55=o55?.extends/*a\nb/*c*/foo,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('var extends=8; let a55=extends/*a\nb/*c*/foo,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a55=typeof\nObject,' + names(2000) + ';a55'))));
+                 parts.push(att(() => String(eval('let a55=typeof/*a\nb/*c*/{},' + names(2000) + ';a55'))));
+                 parts.push(att(() => String(eval('let C55=class extends\nObject,' + names(2000) + ';1'))));
+                 parts.push(att(() => String(eval('let C55=class Foo55/*a\nb/*c*/extends\nObject,' + names(2000) + ';1'))));
+                 parts.push(String(eval('let o55={typeof:8}; let a55=o55.typeof\n{}; a55')));
+                 parts.push(String(eval('let o55={typeof:8}; let a55=o55.typeof/*a\nb/*c*/{}; a55')));
+                 parts.push(String(eval('let o55={extends:8}; let a55=o55.extends\n{}; a55')));
+                 parts.push(String(eval('let a55=typeof\nObject; a55')));
+                 parts.push(String(eval('let C55=class extends\nObject{}; typeof C55')));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out3,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|8|8|8|function|function"
+        );
+        // #1/#2/#3 through the registration prescan. The module
+        // prescan leaves --> as operators (native rejection, never
+        // a scanner charge), while the restored terminator flag
+        // and the typeof/extends guard charge there exactly as in
+        // eval scans.
+        let joined55 = |n: usize, f: &dyn Fn(usize) -> String| -> String {
+            (0..n).map(|i| f(i)).collect::<Vec<_>>().join(",")
+        };
+        let decl_names55 = joined55(2000, &|i| format!("a{i}"));
+        let err = e
+            .register_property_script(
+                "modhtml55b",
+                "L",
+                &format!("export const o55={{m({decl_names55})/*a\nb/*c*/-->c\n{{return a0}}}}; export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(!err.to_string().contains("RangeError"), "{err}");
+        let err = e
+            .register_property_script(
+                "bigextends55",
+                "L",
+                &format!("var extends=8; var q55=extends/*a\nb/*c*/extends/2; let {decl_names55}; export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let mut comp55 = String::from("class C55 { ");
+        for i in 0..2000 {
+            comp55.push_str(&format!("f{i}={{}}/*a\nb/*c*/[k{i}]=0;"));
+        }
+        comp55.push_str("} export function update(v) { return v; }");
+        let err = e
+            .register_property_script("bigcomp55", "L", &comp55, "0")
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let err = e
+            .register_property_script(
+                "bigtypeof55",
+                "L",
+                &format!("let o55={{typeof:8}}; let a55=o55.typeof/*a\nb/*c*/foo,let{{{decl_names55}}}={{}}; export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        // Small legit forms of #1/#2/#3 register and run cleanly.
+        e.register_property_script(
+            "ok55",
+            "L",
+            "let o55={typeof:8,extends:9};\nlet a55=o55.typeof;\nlet b55=o55?.extends;\nvar e55=8;\nvar c55=e55/*x /*y*/-->0;\nlet s55=\"/*\";\nlet C55=class C55\n/*x*/extends Object{};\nclass D55{['x55']=5; m(){return this.x55}}\nexport function update(v){ return a55+b55+(c55?1:0)+s55.length+typeof C55+':'+new D55().m(); }",
+            "0",
+        )
+        .unwrap();
+        assert_eq!(step(&e)["ok55"], "20function:5");
     }
 
     #[test]

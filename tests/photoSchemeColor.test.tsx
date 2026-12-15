@@ -383,4 +383,44 @@ describe('PhotoSchemeColorControls', () => {
     await pick('Don’t change');
     expect(onChange).toHaveBeenCalledWith({ photoSchemeColor: '' });
   });
+
+  it('round-55 #95: NON-STRING stored photoSchemeColor (number/object/array/boolean/null) reads as unset Don\'t-change without throwing; picking Custom from it starts at the Windows blue', async () => {
+    const onChange = vi.fn();
+    for (const bad of [42, { hex: '#1e90ff' }, ['#1e90ff'], true, null] as never[]) {
+      const view = render(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: bad })} onChange={onChange} />);
+      expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent, JSON.stringify(bad)).toContain('Don’t change');
+      expect(screen.queryByRole('button', { name: /^Color(:|$)/ }), JSON.stringify(bad)).toBeNull();
+      view.unmount();
+      cleanup();
+    }
+    const view = render(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: 42 } as never)} onChange={onChange} />);
+    await pick('Custom color');
+    expect(onChange).toHaveBeenCalledWith({ photoSchemeColor: '#0078D4' });
+    view.unmount();
+  });
+
+  it('round-55 #95: THROWING photoSchemeColor and adjustWindowsColor getters degrade to unset/not-off instead of throwing the controls render', () => {
+    const onChange = vi.fn();
+    const hostileScheme = { adjustWindowsColor: true } as Record<string, unknown>;
+    Object.defineProperty(hostileScheme, 'photoSchemeColor', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('photoSchemeColor getter exploded55'); },
+    });
+    expect(() => render(<PhotoSchemeColorControls settings={hostileScheme as never} onChange={onChange} />)).not.toThrow();
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Don’t change');
+    expect(screen.queryByRole('button', { name: /^Color(:|$)/ })).toBeNull();
+    cleanup();
+    // Throwing adjustWindowsColor getter: reads as NOT turned off —
+    // no turned-off note, controls enabled (never poses as off).
+    const hostileFlag = { photoSchemeColor: 'auto' } as Record<string, unknown>;
+    Object.defineProperty(hostileFlag, 'adjustWindowsColor', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('adjustWindowsColor getter exploded55'); },
+    });
+    expect(() => render(<PhotoSchemeColorControls settings={hostileFlag as never} onChange={onChange} />)).not.toThrow();
+    expect(screen.queryByText('Turned off in Settings › Windows color.')).toBeNull();
+    const combo = screen.getByRole('combobox', { name: 'Windows color for photos' }) as HTMLButtonElement;
+    expect(combo.textContent).toContain('Match each photo');
+    expect(combo.disabled).toBe(false);
+  });
 });

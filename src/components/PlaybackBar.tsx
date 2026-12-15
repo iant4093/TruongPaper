@@ -9,7 +9,7 @@ import type { WallpaperChangedPayload } from '../types/ipc';
 import { LoadErrorCard } from './LoadErrorCard';
 import { Thumb } from './ui';
 import { endPlaybackNext, isPlaybackNextPending, tryBeginPlaybackNext, usePlaybackNextPending } from './SourceDetails';
-import { isBackupImporting } from './settingsBusy';
+import { isBackupImporting, useSettingsBusy } from './settingsBusy';
 import { geometryOriginMonitor, isSpanEligibleMonitor, routedSpanPhoto, spanSourceMonitor } from './views/MonitorsView';
 
 type PlaybackState = ReturnType<typeof useAppStore.getState>;
@@ -580,6 +580,10 @@ const LoadErrors: React.FC<{
 
 export const PlaybackBar: React.FC = () => {
   const info = usePlaybackInfo();
+  // Reactive settingsBusy subscription: an import starting/ending on
+  // another surface re-renders the bar (disabled props below), instead of
+  // the backup gate only ever re-reading at click time.
+  const settingsBusyState = useSettingsBusy();
   const setPlaybackPaused = useAppStore((s) => s.setPlaybackPaused);
   const playbackNext = useAppStore((s) => s.playbackNext);
   const [pending, setPending] = useState(false);
@@ -654,13 +658,14 @@ export const PlaybackBar: React.FC = () => {
   // Backup-restore gate: while a backup import replaces settings/monitors
   // wholesale, retry/pause/Next/remove must not fire (their writes would
   // race the restore and be overwritten, or verify against a snapshot the
-  // restore is about to replace). Render-time snapshot for the disabled
-  // props, live guarded read for the click-time gates (the registry can
+  // restore is about to replace). Reactive subscription snapshot for the
+  // disabled props (useSettingsBusy above re-renders on registry flips),
+  // plus a live guarded read for the click-time gates (the registry can
   // flip between the last render and the click; a throwing read fails
   // OPEN here only in the sense of "not provably importing" — the
   // registry read itself is a plain module-state check).
   const backupImportingNow = ((): boolean => {
-    try { return isBackupImporting() === true; } catch { return false; }
+    try { return settingsBusyState.backupAction === 'import'; } catch { return false; }
   })();
   const backupImportingAtClick = (): boolean => {
     try { return isBackupImporting() === true; } catch { return false; }
@@ -787,6 +792,9 @@ export const PlaybackBar: React.FC = () => {
       nextSnapshotRef.current = null;
       setNextPending(false);
       releaseNextClaim();
+      // Invalidate the still-in-flight attempt's catch (failsafe parity):
+      // a late rejection must not toast over this clearance.
+      nextAttemptRef.current += 1;
     }
   }, [info, nextPending]);
   // Clearance for the SNAPSHOT monitor regardless of which display is
@@ -810,6 +818,7 @@ export const PlaybackBar: React.FC = () => {
       nextSnapshotRef.current = null;
       setNextPending(false);
       releaseNextClaim();
+      nextAttemptRef.current += 1;
       return;
     }
     // Drawn-entry disconnect: the DRAWN monitor (span source when routed)
@@ -822,6 +831,10 @@ export const PlaybackBar: React.FC = () => {
       nextSnapshotRef.current = null;
       setNextPending(false);
       releaseNextClaim();
+      // Drawn-disconnect release invalidates the attempt token (failsafe
+      // parity): the still-in-flight playbackNext catch must go stale
+      // instead of toasting/looping over this disconnect clearance.
+      nextAttemptRef.current += 1;
       return;
     }
     // Captured-routing identity: resolve the item of the entry captured at
@@ -832,6 +845,7 @@ export const PlaybackBar: React.FC = () => {
       nextSnapshotRef.current = null;
       setNextPending(false);
       releaseNextClaim();
+      nextAttemptRef.current += 1;
     }
   }), []);
   const runNext = () => {

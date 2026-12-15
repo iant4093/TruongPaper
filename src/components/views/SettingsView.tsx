@@ -618,13 +618,16 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
   // missingWorkshopIds/refreshFailures, hostile entries/getters) must
   // never enter the shared registry, where every later render would
   // read it. Arrays are snapshotted to plain string lists; a non-object
-  // summary stores nothing.
+  // summary CLEARS any prior summary instead of leaving a stale one
+  // standing over this restore.
   const setSummary = (next: BackupImportSummary | null, snapshot?: { settings: unknown; hotkeysSkipped: unknown; autostartSkipped: unknown; refreshFailures?: unknown }) => {
     if (next === null) { setSettingsBusy({ backupSummary: null }); return; }
     try {
       // An array is not a summary: storing its (absent) fields would plant a
       // bogus all-zero "Restored 0 playlists…" summary over a malformed result.
-      if (!next || typeof next !== 'object' || Array.isArray(next)) return;
+      // Clear any PRIOR summary instead: leaving it standing would keep
+      // showing an earlier restore's "Restored …" banner over this one.
+      if (!next || typeof next !== 'object' || Array.isArray(next)) { setSettingsBusy({ backupSummary: null }); return; }
       // Per-field guarded reads (no spread): a throwing/changing getter on
       // one field must not lose the whole summary, and the three snapshot
       // fields (when the caller took a single guarded snapshot before this
@@ -1420,6 +1423,19 @@ export const SettingsView: React.FC = () => {
     );
   }
 
+  // Guarded fpsCap conversion: only string / finite-number primitives
+  // stringify (the shapes the picker values can take); a throwing getter,
+  // a hostile toString, or a non-finite/object/symbol value degrades to
+  // the '60' default instead of throwing out of render.
+  const fpsCapValue = ((): string => {
+    try {
+      const raw: unknown = settings.fpsCap;
+      if (typeof raw === 'string') return raw;
+      if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+      return '60';
+    } catch { return '60'; }
+  })();
+
   return (
     <div className="settings-view">
       <ViewHeader title="Settings" subtitle={version ? `TruongPaper v${version}` : undefined} />
@@ -1430,7 +1446,7 @@ export const SettingsView: React.FC = () => {
         <div className="view-subtitle" style={{ marginTop: 0, marginBottom: 8 }}>Higher uses more power.</div>
         <SegmentedControl
           label="Animation smoothness"
-          value={String(settings.fpsCap)}
+          value={fpsCapValue}
           options={FPS_OPTIONS}
           disabled={controlsDisabled}
           onChange={(next) => void updateSettings({ fpsCap: parseFps(next) })}

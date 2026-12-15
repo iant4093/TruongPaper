@@ -2462,7 +2462,11 @@ pub fn apply_backup(
                     deferred_truncated = true;
                     continue;
                 }
-                seen.insert(seen_key);
+                // No seen-claim yet: it lands only after a SUCCESSFUL
+                // charge below, so an over-budget padded twin (charged
+                // by its longer spelling) never claims the canonical
+                // key against a later valid twin that fits — the same
+                // claim-after-charge order the properties pass uses.
                 if deferred_favorites.len() >= MAX_PENDING_WALLPAPER_CUSTOMIZATIONS {
                     deferred_truncated = true;
                 } else {
@@ -2478,6 +2482,7 @@ pub fn apply_backup(
                         id,
                         |entry| entry.favorite = true,
                     ) {
+                        seen.insert(seen_key);
                         deferred_favorites.insert(id.to_string());
                     } else {
                         deferred_truncated = true;
@@ -3339,6 +3344,15 @@ pub fn apply_backup(
             continue;
         };
         let stripped = trimmed.trim_start_matches('0');
+        // Candidate existence check: the entry's own `wallpaper_id`
+        // spelling may not be the stored row's spelling (a local id
+        // carrying a `workshop_id`), so also skip when the candidate
+        // workshop id itself already exists in the destination —
+        // otherwise it is reported missing and offered for re-download
+        // although it is present.
+        if existing.contains_key(&format!("workshop:{stripped}")) {
+            continue;
+        }
         if !seen_missing.insert(stripped.to_string()) {
             continue;
         }

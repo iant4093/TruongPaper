@@ -499,6 +499,12 @@ struct SpanSourceSnapshot {
     runtime_wallpaper_id: Option<String>,
     uniforms: CompositorUniforms,
     transition_secs: Option<f32>,
+    /// Provenance of `transition_secs` (see
+    /// `MonitorRuntime::transition_secs_direct`): carried so a restore
+    /// reinstalls not just the value but whether it was this monitor's
+    /// own direct set — the entry-less restore's reset-preserving
+    /// decision keys on it.
+    transition_secs_direct: bool,
     generation: u64,
     active: ActiveRuntime,
     /// Adjustments the entry carried: a routed write clobbers the source's uniforms but
@@ -517,6 +523,7 @@ impl SpanSourceSnapshot {
             runtime_wallpaper_id: rt.runtime_wallpaper_id.clone(),
             uniforms: rt.uniforms,
             transition_secs: rt.transition_secs,
+            transition_secs_direct: rt.transition_secs_direct,
             generation: rt.generation,
             active: rt.active.clone(),
             adjustments: rt.adjustments,
@@ -540,6 +547,7 @@ impl SpanSourceSnapshot {
                 (None, None) => true,
                 _ => false,
             }
+            && self.transition_secs_direct == other.transition_secs_direct
             && self.generation == other.generation
             && self.active == other.active
             && adjustments_equal(&self.adjustments, &other.adjustments)
@@ -698,6 +706,7 @@ fn restore_clobbered_entry(
             rt.runtime_wallpaper_id = previous.runtime_wallpaper_id;
             rt.uniforms = previous.uniforms;
             rt.transition_secs = previous.transition_secs;
+            rt.transition_secs_direct = previous.transition_secs_direct;
             rt.adjustments = previous.adjustments;
             true
         }
@@ -2405,10 +2414,12 @@ impl WallpaperHost {
                         .map(SpanSourceSnapshot::of)
                         .unwrap_or_else(|| entry.landing_snapshot());
                     fields.transition_secs = entry.written.transition_secs;
+                    fields.transition_secs_direct = entry.written.transition_secs_direct;
                     paired_fields = Some(fields);
                 } else if !standing || paired_diverged {
                     let mut fields = entry.landing_snapshot();
                     fields.transition_secs = entry.written.transition_secs;
+                    fields.transition_secs_direct = entry.written.transition_secs_direct;
                     paired_fields = Some(fields);
                 }
             } else if let Some(target_rt) = monitors.get(monitor_id) {
@@ -2458,6 +2469,7 @@ impl WallpaperHost {
             // with the old snapshot's landed wallpaper until then.
             rt.uniforms = fields.uniforms;
             rt.transition_secs = fields.transition_secs;
+            rt.transition_secs_direct = fields.transition_secs_direct;
         }
         rt.generation = generation;
         rt.adjustments = adjustments;
@@ -3996,6 +4008,7 @@ impl WallpaperHost {
                         // the target must carry the transition this call set,
                         // not the stale one from its routed write.
                         entry.get_mut().written.transition_secs = secs;
+                        entry.get_mut().written.transition_secs_direct = false;
                         refresh_standing = true;
                     }
                 }
@@ -4012,6 +4025,7 @@ impl WallpaperHost {
                     if is_successor {
                         if let Some(previous) = &mut other.previous {
                             previous.transition_secs = secs;
+                            previous.transition_secs_direct = false;
                         }
                     }
                 }
@@ -4059,6 +4073,7 @@ impl WallpaperHost {
             for ((_, target), entry) in stash.iter_mut() {
                 if target == monitor_id {
                     entry.written.transition_secs = secs;
+                    entry.written.transition_secs_direct = true;
                 }
             }
             // Source-chain `previous` snapshots of this monitor likewise:
@@ -4082,12 +4097,14 @@ impl WallpaperHost {
                 }
                 if let Some(previous) = &mut entry.previous {
                     previous.transition_secs = secs;
+                    previous.transition_secs_direct = true;
                 }
                 if source_previous_before
                     .iter()
                     .any(|previous| entry.written.matches_snapshot(previous))
                 {
                     entry.written.transition_secs = secs;
+                    entry.written.transition_secs_direct = true;
                 }
             }
         }

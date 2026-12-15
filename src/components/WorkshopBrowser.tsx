@@ -507,7 +507,14 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   // with an uncommitted typed page must step from that committed page, not
   // from the stale fetched page the click handlers closed over.
   const [jumpDraft, setJumpDraft] = useState('');
-  const displayedPage = data ? (error ? query.page : data.page) : query.page;
+  // Render-path page-positive guard (round-54 fetch guard parity): the
+  // FETCH path rejects page < 1, but the DISPLAY path must clamp too —
+  // a 0/negative/fractional/non-finite page (query state or a foreign
+  // data shape) displays as page 1, never "Page 0" or a stale draft.
+  const displayedPage = ((): number => {
+    const raw: unknown = data ? (error ? query.page : data.page) : query.page;
+    return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(1, Math.floor(raw)) : 1;
+  })();
   // Load identity (shop/sort/filter epoch): a filter/sort change that
   // lands back on the SAME page number must still resync the jump draft
   // to that page — keying the resync on the page number alone left a
@@ -697,7 +704,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
           the loading-disable it triggers) from pre-empting the click —
           the click handler flushes the typed page first, then steps. */}
       <button className="button" aria-label="Previous Workshop page" disabled={loading || paginationBasePage <= 1} onMouseDown={(e) => e.preventDefault()} onBlur={commitJumpIfLeavingPager} onClick={() => stepPage(-1)}><ChevronLeft size={15} />Previous</button>
-      <PageJump page={error || !data ? query.page : data.page} totalPages={pagerTotalPages} disabled={loading || !!error} onGo={changePage} value={jumpDraft} onValueChange={setJumpDraft} />
+      <PageJump page={displayedPage} totalPages={pagerTotalPages} disabled={loading || !!error} onGo={changePage} value={jumpDraft} onValueChange={setJumpDraft} />
       <button className="button" aria-label="Next Workshop page" disabled={loading || !!error || paginationBasePage >= pagerTotalPages} onMouseDown={(e) => e.preventDefault()} onBlur={commitJumpIfLeavingPager} onClick={() => stepPage(1)}>Next<ChevronRight size={15} /></button>
     </div>}
   </div>;
@@ -705,8 +712,11 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
 
 /** "Page [n] of N": type a page number and press Enter (or leave the box) to go there. */
 export const PageJump: React.FC<{ page: number; totalPages: number; disabled?: boolean; onGo: (page: number) => void; value?: string; onValueChange?: (next: string) => void }> = ({ page, totalPages, disabled, onGo, value, onValueChange }) => {
-  const [internalDraft, setInternalDraft] = useState(String(page));
-  useEffect(() => { if (value === undefined) setInternalDraft(String(page)); }, [page, value]);
+  // Render-path positive-page display guard (fetch-guard parity): a
+  // 0/negative/fractional/non-finite page prop displays (and resets) as 1.
+  const displayPage = typeof page === 'number' && Number.isFinite(page) ? Math.max(1, Math.floor(page)) : 1;
+  const [internalDraft, setInternalDraft] = useState(String(displayPage));
+  useEffect(() => { if (value === undefined) setInternalDraft(String(displayPage)); }, [displayPage, value]);
   const draft = value ?? internalDraft;
   const setDraft = (next: string) => {
     if (value === undefined) setInternalDraft(next);
@@ -714,12 +724,12 @@ export const PageJump: React.FC<{ page: number; totalPages: number; disabled?: b
   };
   const go = () => {
     const wanted = Math.round(Number(draft));
-    if (!draft.trim() || !Number.isFinite(wanted)) { setDraft(String(page)); return; }
+    if (!draft.trim() || !Number.isFinite(wanted)) { setDraft(String(displayPage)); return; }
     const next = Math.min(totalPages, Math.max(1, wanted));
     setDraft(String(next));
     // Only navigate when the value actually changed from the displayed page:
     // leaving the box (blur) with the same page must not refetch/navigate.
-    if (next === page) return;
+    if (next === displayPage) return;
     onGo(next);
   };
   return <form className="workshop-page-jump" onSubmit={(e) => { e.preventDefault(); go(); }}>

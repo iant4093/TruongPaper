@@ -95,24 +95,43 @@ const toastBirthKeyForEntry = (entry: unknown, snapshotId: number): string | nul
 };
 /** safeToasts parity (batch dedupe by id, first wins) paired with each
  *  surviving snapshot's birth key. */
-const safeToastSnapshotsWithBirth = (list: unknown): Array<{ snap: Toast; birth: string }> => {
+const safeToastSnapshotsWithBirth = (list: unknown): Array<{ snap: Toast; birth: string }> =>
+  safeToastWalkWithBirth(list).entries;
+/** ONE walk carrying every derivation the banner needs (round-55): the
+ *  deduped display entries, the FULL present-birth set (duplicate-id
+ *  successors and invalid-but-id-carrying entries included — the
+ *  locally-dismissed prune judges presence against this), and whether
+ *  the walk COMPLETED (a throwing iterator or the examination cap
+ *  leaves a prefix only, which must never license pruning). The banner
+ *  derives display list and prune presence from this single pass
+ *  instead of a second walk whose per-read-varying getters could pair
+ *  different births than the render walk saw. */
+const safeToastWalkWithBirth = (list: unknown): { entries: Array<{ snap: Toast; birth: string }>; presentBirths: Set<string>; complete: boolean } => {
   const out: Array<{ snap: Toast; birth: string }> = [];
+  const presentBirths = new Set<string>();
   const seenIds = new Set<number>();
+  let complete = false;
   try {
-    if (!Array.isArray(list)) return out;
+    if (!Array.isArray(list)) return { entries: out, presentBirths, complete };
     let examined = 0;
     for (const entry of list) {
       examined += 1;
       if (examined > MAX_FOREIGN_LIST_ITEMS) break;
       const snap = snapshotToast(entry);
+      const presentId = snap ? snap.id : safeToastId(entry);
+      if (presentId !== null) {
+        const presentBirth = toastBirthKeyForEntry(entry, presentId);
+        if (presentBirth !== null) presentBirths.add(presentBirth);
+      }
       if (!snap || seenIds.has(snap.id)) continue;
       seenIds.add(snap.id);
       const birth = toastBirthKeyForEntry(entry, snap.id);
       if (birth === null) continue;
       out.push({ snap, birth });
     }
-  } catch { /* preserve the yielded prefix below */ }
-  return out;
+    complete = examined <= MAX_FOREIGN_LIST_ITEMS;
+  } catch { /* preserve the yielded prefix; the walk is incomplete */ }
+  return { entries: out, presentBirths, complete };
 };
 /** Single-read confirm snapshot: the id and the render shape are decided by
  *  ONE pass over the entry, so a malformed entry's authoritative id (used
@@ -1508,10 +1527,14 @@ export const StatusBanner: React.FC = () => {
   // Snapshot+birth pairs from the RAW list (snapshots minted by
   // safeToasts carry no birth identity): one derivation drives both
   // the locally-filtered toast list and the birth-by-id map below.
-  const toastEntriesWithBirth = useMemo(
-    () => safeToastSnapshotsWithBirth(toastsRaw),
+  // Single walk (round-55): display entries, present births and walk
+  // completeness all derive from THIS pass — the prune effect below
+  // judges presence against the same births the render saw.
+  const toastWalk = useMemo(
+    () => safeToastWalkWithBirth(toastsRaw),
     [toastsRaw],
   );
+  const toastEntriesWithBirth = toastWalk.entries;
   // Birth keys by toast id (round-51): the shown-set below keys by
   // id#birthSeq (store-object identity) so a foreign store reusing a shown
   // numeric id for a NEW toast still shows it, instead of reading it as an
@@ -1558,25 +1581,17 @@ export const StatusBanner: React.FC = () => {
     // the banner/root, and a partially-walked present-set would prune
     // births still in the list. Past the iteration cap the walk is
     // likewise incomplete, so skip. Only a FULL walk licenses pruning.
-    // Present births from the SAME walk (round-54): each entry's
-    // snapshot+birth is captured in this one pass (no dedupe — a
+    // Present births from the SAME single walk as the render
+    // derivation (round-55): captured in that one pass (no dedupe — a
     // duplicate-id successor's birth counts as present too), instead
-    // of testing completeness on one walk and pruning against a
-    // second derivation whose reads could pair different births.
-    const presentBirths = new Set<string>();
-    try {
-      let examined = 0;
-      for (const entry of toastsRaw) {
-        examined += 1;
-        if (examined > MAX_FOREIGN_LIST_ITEMS) return;
-        const snap = snapshotToast(entry);
-        const birthId = snap ? snap.id : safeToastId(entry);
-        if (birthId !== null) {
-          const birth = toastBirthKeyForEntry(entry, birthId);
-          if (birth !== null) presentBirths.add(birth);
-        }
-      }
-    } catch { return; }
+    // of pruning against a second derivation whose reads could pair
+    // different births.
+    // Single walk (round-55): present births + completeness come from
+    // the render derivation's one pass (toastWalk), not a second walk
+    // here whose per-read-varying getters could mint different births
+    // than the render walk minted for the dismissal.
+    if (!toastWalk.complete) return;
+    const presentBirths = toastWalk.presentBirths;
     setLocallyDismissedBirths((prev) => {
       if (prev.size === 0) return prev;
       let pruned = false;
@@ -1587,7 +1602,7 @@ export const StatusBanner: React.FC = () => {
       }
       return pruned ? next : prev;
     });
-  }, [toastsRaw]);
+  }, [toastWalk]);
   const latest = toasts[toasts.length - 1];
   // A non-array `toasts` slot (foreign seeded state) is UNREADABLE, not a
   // readable empty list: safeToasts derives [] from it either way, so
@@ -1613,7 +1628,13 @@ export const StatusBanner: React.FC = () => {
   // successor banner has since taken focus during the flight (its focusin
   // re-tags the record to the successor) — clearing it unconditionally left
   // the NEXT supersession with no refocus and focus stranded on <body>.
-  const bannerFocusHeldForRef = useRef<number | null>(null);
+  const bannerFocusHeldForRef = useRef<string | null>(null);
+  // Live mirror of the shown banner's BIRTH (round-55): dismiss and the
+  // focusin tagger read the birth through this ref — the very birth
+  // the display derivation minted — instead of re-deriving a birth by
+  // rescanning the store (a per-read-varying entry could mint a
+  // different birth on the rescan than the one on screen).
+  const shownBirthRef = useRef<string | null>(null);
   const shownIdRef = useRef<number | null>(null);
   // Safe-call wrapper: read `dismiss` fresh through guarded getState(); a
   // foreign/non-function dismiss (or one that throws) must never escape
@@ -1622,25 +1643,32 @@ export const StatusBanner: React.FC = () => {
   // it, or the local identity fallback dismissed it): Undo success only
   // clears its in-flight latch then, so a banner that somehow remains
   // stays disabled against a double-run instead of re-enabling Undo.
-  const dismiss = useCallback((id: number): boolean => {
+  const dismiss = useCallback((id: number, birthHint?: string | null): boolean => {
+    // Shown-birth-first (round-55): the banner's own birth — the
+    // caller's shownBirth hint, else the live shownBirthRef for the
+    // currently shown id — is the dismissal identity. No re-derive
+    // scan and NO bare-id fallback: a bare `${id}` never matches the
+    // derived list's id#birth filter, so recording it only pretended
+    // the banner was gone while it stayed on screen.
+    let dismissBirth: string | null = birthHint ?? (shownIdRef.current === id ? shownBirthRef.current : null);
+    let dismissBirthCaptured = dismissBirth !== null;
     // Only clear the held-focus record if it is still held for THIS
-    // toast/banner generation.
-    if (bannerFocusHeldForRef.current === id) {
-      bannerFocusHeldRef.current = false;
-      bannerFocusHeldForRef.current = null;
-    }
+    // banner birth (round-55): the record is birth-tagged, so a stale
+    // dismiss for a predecessor sharing the numeric id must not clear
+    // a successor's record (and vice versa below when the birth is
+    // captured during the scan).
+    const clearHeldFocusFor = (birth: string | null): void => {
+      if (birth !== null && bannerFocusHeldForRef.current === birth) {
+        bannerFocusHeldRef.current = false;
+        bannerFocusHeldForRef.current = null;
+      }
+    };
+    clearHeldFocusFor(dismissBirth);
     try {
       const fresh = safeFeedbackState()?.dismiss;
       if (typeof fresh === 'function') fresh(id);
     } catch { /* dismiss guarded: fall through to the local fallback */ }
     let gone = false;
-    // Birth captured for the local fallback (round-52): the matching
-    // entry's id#birthSeq from the SAME single snapshot read below
-    // (WeakMap-keyed by the store object, so it is the very birth the
-    // derived list above filtered by). Bare `${id}` only when no
-    // matching valid entry could be read.
-    let dismissBirth = `${id}`;
-    let dismissBirthCaptured = false;
     try {
       // Unknown state (getState threw → null, a non-array list, a throwing
       // iterator, or ANY unreadable/invalid entry) is NOT gone: the old
@@ -1679,22 +1707,27 @@ export const StatusBanner: React.FC = () => {
             // would dismiss the successor and resurrect this banner.
             if (!dismissBirthCaptured) {
               const birth = toastBirthKeyForEntry(entry, snap.id);
-              if (birth !== null) { dismissBirth = birth; dismissBirthCaptured = true; }
+              if (birth !== null) { dismissBirth = birth; dismissBirthCaptured = true; clearHeldFocusFor(birth); }
             }
           }
         }
       }
     } catch { gone = false; }
-    if (!gone) {
+    if (!gone && dismissBirth !== null) {
       // Local fallback dismissal (birth-keyed, round-52): record THIS
       // toast's birth so the derived list drops it even when the store
       // dismiss never fires — without hiding a successor that reuses
-      // the same numeric id under a new birth.
+      // the same numeric id under a new birth. No birth captured (no
+      // shown birth, no readable matching entry): the local fallback
+      // cannot identify the incarnation, so gone honestly stays false
+      // (the banner remains, Undo stays latched) instead of recording
+      // a bare id that never matches the derived filter (round-55).
+      const localBirth: string = dismissBirth;
       try {
         setLocallyDismissedBirths((prev) => {
-          if (prev.has(dismissBirth)) return prev;
+          if (prev.has(localBirth)) return prev;
           const next = new Set(prev);
-          next.add(dismissBirth);
+          next.add(localBirth);
           return next;
         });
         gone = true;
@@ -1734,7 +1767,7 @@ export const StatusBanner: React.FC = () => {
       bannerFocusHeldRef.current = inside;
       // Tag the record with the banner generation that now holds focus, so
       // a stale dismiss for an older id cannot clear a successor's record.
-      bannerFocusHeldForRef.current = inside ? shownIdRef.current : null;
+      bannerFocusHeldForRef.current = inside ? shownBirthRef.current : null;
     };
     const onPointerDown = (event: Event) => {
       if (!(event.target instanceof Node && slot()?.contains(event.target))) {
@@ -1846,7 +1879,11 @@ export const StatusBanner: React.FC = () => {
     if (!wasShown) {
       setShownId(latest.id);
       setShownBirth(birthKeyOfToast(latest));
-    } else if (shownId === null || !toasts.some((t) => t.id === shownId)) {
+    } else if (shownBirth === null || !visibleToastEntries.some((e) => e.birth === shownBirth)) {
+      // Reselection judged by BIRTH (round-55): a successor reusing the
+      // shown numeric id read as "still shown" under the old id check,
+      // stranding the predecessor's selection (and its timer) on the
+      // successor's incarnation.
       const undo = [...toasts].reverse().find((t) => t.undo);
       // On RECOVERY from an unreadable stretch the latest plain toast is
       // reselected (it is the toast that was on screen when the getter
@@ -1858,10 +1895,11 @@ export const StatusBanner: React.FC = () => {
       setShownId(nextShown ? nextShown.id : null);
       setShownBirth(nextShown ? birthKeyOfToast(nextShown) : null);
     }
-  }, [toasts, latest, shownId]);
+  }, [toasts, latest, shownId, shownBirth, visibleToastEntries]);
   const shownEntry = shownBirth !== null ? (visibleToastEntries.find((e) => e.birth === shownBirth) ?? null) : null;
   const shown = shownEntry?.snap ?? null;
   shownIdRef.current = shownId;
+  shownBirthRef.current = shownBirth;
   // Successor-mount stamp for the Close/Undo double-click guard below:
   // when the shown banner REPLACES a previous one, a detail>=2 click
   // landing within the guard window after that mount is the second
@@ -1994,7 +2032,7 @@ export const StatusBanner: React.FC = () => {
         // Hovered/focused at fire time: re-check after a short grace, not
         // another full duration (a just-unhovered banner would otherwise
         // linger a whole TOAST_MS past the pointer leaving).
-        if (hoverPausedRef.current || focusPausedRef.current) arm(TOAST_REARM_GRACE_MS); else dismiss(shownIdNow);
+        if (hoverPausedRef.current || focusPausedRef.current) arm(TOAST_REARM_GRACE_MS); else dismiss(shownIdNow, shownBannerBirth);
       }, delay);
     };
     arm();
@@ -2031,7 +2069,7 @@ export const StatusBanner: React.FC = () => {
                 // Await first; dismiss only on success so a failed undo stays retryable.
                 // Keyed by this toast's id: a stale catch (shown changed meanwhile)
                 // must not clear the new toast's undoing state.
-                const myBirthKey = shownBirth ?? `${shown.id}`;
+                const myBirthKey = shownBirth;
                 // Synchronous busy refs (round-53): undoingIdRef is set
                 // synchronously below (the `undoing` state closure lags
                 // a same-tick second click), and bannerActionBusyRef
@@ -2053,7 +2091,7 @@ export const StatusBanner: React.FC = () => {
                   // dismissed: clearing it while the (still failing to
                   // dismiss) banner remains would re-enable Undo for a
                   // double-run of an already-applied undo.
-                  if (dismiss(myId)) { if (undoingIdRef.current === myBirthKey) undoingIdRef.current = null; if (bannerActionBusyRef.current === myBirthKey) bannerActionBusyRef.current = null; setUndoingId((cur) => (cur === myBirthKey ? null : cur)); }
+                  if (dismiss(myId, myBirthKey)) { if (undoingIdRef.current === myBirthKey) undoingIdRef.current = null; if (bannerActionBusyRef.current === myBirthKey) bannerActionBusyRef.current = null; setUndoingId((cur) => (cur === myBirthKey ? null : cur)); }
                 }
                 catch (err) {
                   if (undoingIdRef.current === myBirthKey) undoingIdRef.current = null;
@@ -2084,7 +2122,7 @@ export const StatusBanner: React.FC = () => {
             </button>
           )}
           <button type="button" className="status-banner-close" aria-label="Dismiss message" disabled={undoing} onClick={(e) => {
-            const myBirthKey = shownBirth ?? `${shown.id}`;
+            const myBirthKey = shownBirth;
             // Synchronous busy refs (round-53): an Undo flight in
             // progress (undoingIdRef set synchronously at its entry,
             // before state renders) or a first Close landing this
@@ -2092,7 +2130,7 @@ export const StatusBanner: React.FC = () => {
             if (undoingIdRef.current === myBirthKey || bannerActionBusyRef.current === myBirthKey) return;
             if (bannerActionBlocked(e.detail)) return;
             bannerActionBusyRef.current = myBirthKey;
-            if (!dismiss(shown.id) && bannerActionBusyRef.current === myBirthKey) bannerActionBusyRef.current = null;
+            if (!dismiss(shown.id, myBirthKey) && bannerActionBusyRef.current === myBirthKey) bannerActionBusyRef.current = null;
           }}><X size={12} /></button>
         </div>
       )}

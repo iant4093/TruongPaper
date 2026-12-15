@@ -116,6 +116,17 @@ pub fn rasterize_overlay(
     if text.is_empty() || width == 0 || height == 0 {
         return None;
     }
+    // Whitespace-only fields are absent fields: they draw nothing,
+    // but as raw `Some` values they still consumed their line slot
+    // (shifting the clock up / the album down a line) and inflated
+    // the left-column width (shrinking the room beside the clock).
+    fn present<'a>(field: &'a Option<String>) -> Option<&'a str> {
+        field.as_deref().filter(|s| !s.trim().is_empty())
+    }
+    let time = present(&text.time);
+    let date = present(&text.date);
+    let exif = present(&text.exif);
+    let album = present(&text.album);
     let fonts = fonts()?;
     let layout = OverlayLayout::for_display(width, height);
     // The strip is several full-width float/byte buffers; refuse absurd sizes instead
@@ -136,19 +147,13 @@ pub fn rasterize_overlay(
     let right = width as f32 - layout.margin;
 
     // Left: clock above the date.
-    let left_column = text
-        .time
-        .as_deref()
+    let left_column = time
         .map_or(0.0, |t| line_width(&fonts.serif, layout.time_px, t))
-        .max(
-            text.date
-                .as_deref()
-                .map_or(0.0, |d| line_width(&fonts.sans, layout.date_px, d)),
-        );
+        .max(date.map_or(0.0, |d| line_width(&fonts.sans, layout.date_px, d)));
     // Shared raster budget across every line of the strip (see `draw_line`).
     let mut draw_budget: u64 = crate::text::MAX_TOTAL_RASTER_PIXELS;
     let mut y = bottom;
-    if let Some(date) = &text.date {
+    if let Some(date) = date {
         draw_line(
             &mut cover,
             w,
@@ -163,7 +168,7 @@ pub fn rasterize_overlay(
         );
         y -= layout.date_px * 1.7;
     }
-    if let Some(time) = &text.time {
+    if let Some(time) = time {
         draw_line(
             &mut cover,
             w,
@@ -186,7 +191,7 @@ pub fn rasterize_overlay(
         right - left
     };
     let mut y = bottom;
-    if let Some(exif) = &text.exif {
+    if let Some(exif) = exif {
         // The camera-settings line is clamped to the room with an ellipsis
         // (one line via `wrap_words`, like the album text below) instead of
         // running unwrapped over the clock column. With no room beside the
@@ -214,12 +219,9 @@ pub fn rasterize_overlay(
         }
         y -= layout.exif_px * 1.9;
     }
-    if let Some(album) = &text.album {
+    if let Some(album) = album {
         // Long album names wrap onto lines stacked upwards, so they never run into the clock.
-        let exif_width = text
-            .exif
-            .as_deref()
-            .map_or(0.0, |e| line_width(&fonts.sans, layout.exif_px, e));
+        let exif_width = exif.map_or(0.0, |e| line_width(&fonts.sans, layout.exif_px, e));
         let max_width = album_wrap_width(width as f32, exif_width, room);
         let lines = if max_width > 0.0 {
             wrap_words(album, max_width, ALBUM_MAX_LINES, |s| {
@@ -1028,5 +1030,31 @@ mod tests {
         };
         assert!(lit(0, 400));
         assert!(lit(1500, 1920));
+    }
+
+    #[test]
+    fn blank_whitespace_fields_match_absent_fields() {
+        if fonts().is_none() {
+            return; // CI images without fonts.
+        }
+        // Whitespace-only date/exif occupy no line slot and no
+        // left-column width: the strip is byte-identical to the
+        // fields being absent.
+        let blanked = OverlayText {
+            time: Some("1:07 PM".into()),
+            date: Some("   ".into()),
+            album: Some("Day 6 - Dresden".into()),
+            exif: Some(" \t ".into()),
+        };
+        let absent = OverlayText {
+            time: Some("1:07 PM".into()),
+            date: None,
+            album: Some("Day 6 - Dresden".into()),
+            exif: None,
+        };
+        assert_eq!(
+            rasterize_overlay(&blanked, 1920, 1080),
+            rasterize_overlay(&absent, 1920, 1080)
+        );
     }
 }

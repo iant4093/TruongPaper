@@ -1084,6 +1084,11 @@ struct SceneNode {
     /// moving bone instead of the bind pose.
     attachment_name: Option<String>,
     attachment_rig: Option<usize>,
+    /// Raw authored `"attachment"` value (binding spellings kept):
+    /// a user-bound attachment name re-resolves against the live
+    /// properties in `apply_user_properties` (through the rig
+    /// loaded at load), instead of freezing at the load-time name.
+    attachment_binding: Option<Value>,
 }
 
 /// A puppet rig referenced by at least one `"attachment"` object: the
@@ -1231,6 +1236,16 @@ fn finite_or_vec3(v: Vec3, default: Vec3) -> Vec3 {
 /// `resolve_general`, so property changes move the projection), falling
 /// back to the binding's `value` default — the old object arm unwrapped
 /// `value` only, freezing bound fovs at their editor defaults.
+/// String general/camera field (`eye`/`center`/`up`) resolved
+/// against the live user properties, like [`raw_number`]: the
+/// schema stores these as plain strings (a user binding is stripped
+/// to its authored default at load), so a bound eye froze at the
+/// editor value until reload.
+fn raw_string(v: &Value, key: &str, props: &UserPropertyMap) -> Option<String> {
+    let raw: serde_json::Value = serde_json::from_str(&v.get(key)?.to_json_string()).ok()?;
+    resolve_bound_string(&raw, props)
+}
+
 fn raw_number(v: &Value, key: &str, props: &UserPropertyMap) -> Option<f32> {
     let raw: serde_json::Value = serde_json::from_str(&v.get(key)?.to_json_string()).ok()?;
     // Mirror `scene_camera::fov_value`/`resolve_bound_value`: user
@@ -2350,6 +2365,30 @@ fn solid_as_image(model_path: &str) -> SceneLayerKind {
     }
 }
 
+/// Attachment point name for one authored `"attachment"` value,
+/// resolved against the live user properties: a user-bound name
+/// (`{"user": "point", "value": "head"}`) takes the property's
+/// current value (falling back to the binding's authored default
+/// inside `resolve_bound_string`, like `raw_string`), and plain /
+/// `{value}`-wrapped / sole-array spellings read their authored
+/// string through the scalar unwrap chain.
+fn resolve_attachment_name(v: &Value, props: &UserPropertyMap) -> Option<String> {
+    let raw: serde_json::Value = serde_json::from_str(&v.to_json_string()).ok()?;
+    if let Some(s) = resolve_bound_string(&raw, props) {
+        return Some(s);
+    }
+    let mut u = crate::scene_assets::scalar_unwrapped(v);
+    loop {
+        match u {
+            Value::Array(items) if items.len() == 1 => {
+                u = crate::scene_assets::scalar_unwrapped(&items[0]);
+            }
+            _ => break,
+        }
+    }
+    u.as_str().map(str::to_string)
+}
+
 impl SceneGraph {
     /// Loads `scene_path` (normally `"scene.json"`) through `vfs`.
     ///
@@ -2756,19 +2795,43 @@ impl SceneGraph {
                     .filter(|v| *v > nearz)
                     .unwrap_or_else(|| farz_fallback(nearz)),
                 view_matrix: asset.and_then(|a| a.view_matrix),
+                // Live raw resolution first (user-bound eye/center/up
+                // re-resolve on every `apply_user_properties`, like
+                // fov/nearz above); the schema-parsed strings are the
+                // authored fallback when the raw field is absent.
                 eye: finite_or_vec3(
                     asset.map_or_else(
-                        || parse_vec3_or(&cam.eye, Vec3::new(0.0, 0.0, 1.0)),
+                        || {
+                            raw_string(raw, "eye", props)
+                                .map(|s| parse_vec3_or(&s, Vec3::new(0.0, 0.0, 1.0)))
+                                .unwrap_or_else(|| {
+                                    parse_vec3_or(&cam.eye, Vec3::new(0.0, 0.0, 1.0))
+                                })
+                        },
                         |a| a.eye,
                     ),
                     Vec3::new(0.0, 0.0, 1.0),
                 ),
                 center: finite_or_vec3(
-                    asset.map_or_else(|| parse_vec3_or(&cam.center, Vec3::ZERO), |a| a.center),
+                    asset.map_or_else(
+                        || {
+                            raw_string(raw, "center", props)
+                                .map(|s| parse_vec3_or(&s, Vec3::ZERO))
+                                .unwrap_or_else(|| parse_vec3_or(&cam.center, Vec3::ZERO))
+                        },
+                        |a| a.center,
+                    ),
                     Vec3::ZERO,
                 ),
                 up: finite_or_vec3(
-                    asset.map_or_else(|| parse_vec3_or(&cam.up, Vec3::Y), |a| a.up),
+                    asset.map_or_else(
+                        || {
+                            raw_string(raw, "up", props)
+                                .map(|s| parse_vec3_or(&s, Vec3::Y))
+                                .unwrap_or_else(|| parse_vec3_or(&cam.up, Vec3::Y))
+                        },
+                        |a| a.up,
+                    ),
                     Vec3::Y,
                 ),
             }
@@ -3061,6 +3124,7 @@ impl SceneGraph {
                 has_attachment: false,
                 attachment_name: None,
                 attachment_rig: None,
+                attachment_binding: None,
             };
             if let Some((kind, _)) = loaded {
                 let layer_index = self.layers.len();
@@ -3152,31 +3216,7 @@ impl SceneGraph {
         let mut wanted: Vec<(usize, String, String)> = Vec::new();
         for (i, obj) in objects.iter().enumerate().take(self.nodes.len()) {
             let obj = sole_entry_unwrapped(obj);
-            // Leaf unwrap: the attachment name itself may sit behind
-            // a `{value}`/binding wrapper (`"attachment":
-            // {"value": "head"}`), which the object-level unwrap
-            // above does not reach — scalar-position failure-unwrap
-            // covers the multi-key spelling too (`{"value": "head",
-            // "extra": …}`), since a name leaf cannot be an object.
-            let Some(name) = obj
-                .get("attachment")
-                .map(|v| {
-                    // Sole-element array unwrap too (`["head"]`,
-                    // `[{"value": "head"}]`): scalar unwrapping alone
-                    // leaves the array and the name read fails.
-                    let mut v = crate::scene_assets::scalar_unwrapped(v);
-                    loop {
-                        match v {
-                            Value::Array(items) if items.len() == 1 => {
-                                v = crate::scene_assets::scalar_unwrapped(&items[0]);
-                            }
-                            _ => break,
-                        }
-                    }
-                    v
-                })
-                .and_then(Value::as_str)
-            else {
+            let Some(attachment_value) = obj.get("attachment") else {
                 continue;
             };
             let Some(parent) = self.nodes[i].parent else {
@@ -3194,7 +3234,14 @@ impl SceneGraph {
             else {
                 continue;
             };
-            wanted.push((i, name.to_string(), path));
+            // Retain the raw binding so a user-bound name
+            // re-resolves live in `apply_user_properties` through
+            // the rig loaded below (the graph keeps no VFS).
+            self.nodes[i].attachment_binding = Some(attachment_value.clone());
+            let Some(name) = resolve_attachment_name(attachment_value, &self.user_props) else {
+                continue;
+            };
+            wanted.push((i, name, path));
         }
         let mut rig_by_path: HashMap<String, Option<usize>> = HashMap::new();
         let mut changed = false;
@@ -3245,6 +3292,32 @@ impl SceneGraph {
     /// cached per (rig, parent puppet) within the call (several objects
     /// may hang off one puppet; duplicate instances of one rig use
     /// their own parent's animation layers).
+    /// Re-resolves user-bound attachment names against the current
+    /// properties for nodes whose rig loaded at load (the graph
+    /// keeps no VFS, so a binding that never resolved at load stays
+    /// unresolved): the posed-point refresh that follows
+    /// re-evaluates the possibly-new point, and a name change
+    /// clears the stored point first so a point that no longer
+    /// resolves cannot linger.
+    fn re_resolve_attachment_names(&mut self) {
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].attachment_rig.is_none() {
+                continue;
+            }
+            let Some(binding) = self.nodes[i].attachment_binding.clone() else {
+                continue;
+            };
+            let Some(name) = resolve_attachment_name(&binding, &self.user_props) else {
+                continue;
+            };
+            if self.nodes[i].attachment_name.as_deref() != Some(name.as_str()) {
+                self.nodes[i].attachment_name = Some(name);
+                self.nodes[i].attachment = Vec3::ZERO;
+                self.nodes[i].has_attachment = false;
+            }
+        }
+    }
+
     fn refresh_attachment_points(&mut self, seconds: f32) -> bool {
         if self.attachment_rigs.is_empty() {
             return false;
@@ -4808,9 +4881,12 @@ impl SceneGraph {
         for li in 0..self.layers.len() {
             self.resolve_layer_values(li);
         }
-        // Attachment poses resolve against the just-updated properties
-        // (animation-layer visibility/blend/rate) at the last stepped
-        // scene time, before the camera reads attachment offsets.
+        // User-bound attachment names re-resolve against the
+        // just-updated properties first, then attachment poses
+        // (animation-layer visibility/blend/rate) resolve at the
+        // last stepped scene time, before the camera reads
+        // attachment offsets.
+        self.re_resolve_attachment_names();
         let _ = self.refresh_attachment_points(self.last_animation_seconds);
         let perspective = self.camera.projection.is_perspective();
         self.resolve_general(perspective);
@@ -5609,6 +5685,7 @@ mod round2_tests {
             has_attachment: false,
             attachment_name: None,
             attachment_rig: None,
+            attachment_binding: None,
         };
         let mut nodes: Vec<SceneNode> = (0..4).map(|_| node(None)).collect();
         nodes[2].parent = Some(0);
@@ -5780,5 +5857,111 @@ mod round54_tests {
             "mymodels/util/solidlayer.json",
             SOLID_MODEL_PATH
         ));
+    }
+}
+
+#[cfg(test)]
+mod round55_tests {
+    use super::*;
+
+    #[test]
+    fn round55_raw_string_user_bound_camera_fields() {
+        // Bound camera strings re-resolve live; the authored default
+        // carries when the property is unset.
+        let v = Value::parse(r#"{"eye":{"user":"cam_eye","value":"0 5 3"}}"#).unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert("cam_eye".into(), serde_json::json!("1 2 3"));
+        assert_eq!(raw_string(&v, "eye", &props).as_deref(), Some("1 2 3"));
+        assert_eq!(
+            raw_string(&v, "eye", &UserPropertyMap::new()).as_deref(),
+            Some("0 5 3")
+        );
+        assert_eq!(raw_string(&v, "missing", &props), None);
+        let v = Value::parse(r#"{"eye":"9 9 9"}"#).unwrap();
+        assert_eq!(raw_string(&v, "eye", &props).as_deref(), Some("9 9 9"));
+    }
+
+    #[test]
+    fn round55_user_bound_attachment_name_re_resolves() {
+        let scene: SceneFile = serde_json::from_str(r#"{"objects":[{},{}]}"#).unwrap();
+        let node = |parent: Option<usize>| SceneNode {
+            transform: crate::scene_math::LayerTransform::default(),
+            parent,
+            world: Mat4::IDENTITY,
+            layer: None,
+            script_visible: None,
+            script_driven: false,
+            fallback_size: Vec2::ZERO,
+            attachment: Vec3::ZERO,
+            has_attachment: false,
+            attachment_name: None,
+            attachment_rig: None,
+            attachment_binding: None,
+        };
+        let mut nodes = vec![node(None), node(Some(0))];
+        nodes[1].attachment_name = Some("head".to_string());
+        nodes[1].attachment_rig = Some(0);
+        nodes[1].attachment_binding =
+            Some(Value::parse(r#"{"user":"ap","value":"head"}"#).unwrap());
+        nodes[1].attachment = Vec3::new(9.0, 9.0, 9.0);
+        nodes[1].has_attachment = true;
+        // A rig-less node keeps its load-time name (no VFS to load
+        // a rig when the property later resolves).
+        nodes[0].attachment_name = Some("head".to_string());
+        nodes[0].attachment_binding =
+            Some(Value::parse(r#"{"user":"ap","value":"head"}"#).unwrap());
+        let skeleton = crate::puppet::PuppetSkeleton {
+            version: 4,
+            bones: vec![crate::puppet::PuppetBone {
+                name: String::new(),
+                parent: None,
+                transform: Mat4::IDENTITY,
+            }],
+            animations: Vec::new(),
+            offsets: vec![Mat4::IDENTITY],
+        };
+        let mut graph = SceneGraph {
+            scene_path: String::new(),
+            scene,
+            general_raw: Value::Null,
+            user_props: UserPropertyMap::new(),
+            monitor_size: Vec2::ZERO,
+            scene_size: Vec2::new(100.0, 100.0),
+            camera: CameraRuntime::default(),
+            clear_color: Vec3::ZERO,
+            clear_enabled: true,
+            layers: Vec::new(),
+            warnings: Vec::new(),
+            diagnostics: DiagnosticsLog::default(),
+            nodes,
+            particles: Vec::new(),
+            render_bound_keys: HashSet::new(),
+            render_epoch: 0,
+            animations: Vec::new(),
+            zoom_timeline: None,
+            effect_overrides: HashMap::new(),
+            camera_objects: Vec::new(),
+            animated_objects: HashSet::new(),
+            raw_object_bounds: HashMap::new(),
+            raw_object_string_bounds: HashMap::new(),
+            raw_object_sound_bounds: HashMap::new(),
+            sound_schema_values: Vec::new(),
+            general_schema_colors: (None, None),
+            raw_object_copybackground: HashMap::new(),
+            any_object_has_script: false,
+            attachment_rigs: vec![PuppetAttachmentRig {
+                skeleton,
+                attachments: Vec::new(),
+            }],
+            last_animation_seconds: 0.0,
+        };
+        graph
+            .user_props
+            .insert("ap".into(), serde_json::json!("leg"));
+        graph.re_resolve_attachment_names();
+        assert_eq!(graph.nodes[1].attachment_name.as_deref(), Some("leg"));
+        assert!(!graph.nodes[1].has_attachment);
+        assert_eq!(graph.nodes[1].attachment, Vec3::ZERO);
+        assert_eq!(graph.nodes[0].attachment_name.as_deref(), Some("head"));
     }
 }

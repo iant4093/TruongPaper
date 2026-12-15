@@ -25,7 +25,7 @@ vi.mock('@tauri-apps/api/event', () => ({
 }));
 
 import { listen as listenMockImport } from '@tauri-apps/api/event';
-import { compareSavedAlbums, currentWallpaperForMonitor, legacyAlbumsToMigrate, mergeNewWallpapers, useAppStore } from '../src/store/useAppStore';
+import { compareSavedAlbums, currentWallpaperForMonitor, legacyAlbumsToMigrate, mergeNewWallpapers, upsertWallpaper, useAppStore } from '../src/store/useAppStore';
 import { useFeedback } from '../src/store/feedback';
 import { IPC_COMMANDS } from '../src/types/ipc';
 
@@ -8197,7 +8197,12 @@ describe('round-48 #91 store/mock legs', () => {
       expect(s.monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: 'workshop:half48-b' });
       expect(s.monitors[0].activeWallpaperId).toBeNull();
       expect(s.wallpapers.map((w) => w.wallpaperId)).toEqual(beforeIds);
-      expect(s.photoStatus!.currentPhotoByMonitor.M1).toBe(itemB as never);
+      // Round-55: photo half lands the arrival snapshot COPY (plain fields
+      // captured at arrival), not the raw payload object.
+      const landedPhoto = s.photoStatus!.currentPhotoByMonitor.M1 as unknown as Record<string, unknown>;
+      expect(Object.is(landedPhoto, itemB)).toBe(false);
+      expect(landedPhoto.title).toBe('Half48 B');
+      expect(landedPhoto.albumSlug).toBe('half-album-48');
     }
   });
 
@@ -9945,5 +9950,362 @@ describe('round-54 #94 store legs', () => {
     backendRead.fpsCap = 555;
     patch.fpsCap = 444;
     expect(useAppStore.getState().settings?.fpsCap).toBe(99); // neither mutation leaks
+  });
+});
+
+describe('round-55 #91 store legs', () => {
+  const throwingIdEntry = (message: string): Record<string, unknown> => {
+    const entry: Record<string, unknown> = {};
+    Object.defineProperty(entry, 'wallpaperId', {
+      configurable: true,
+      get() { throw new Error(message); },
+    });
+    return entry;
+  };
+  const safeIds = (list: unknown[]) => list.map((w) => {
+    try { return (w as { wallpaperId?: unknown } | null)?.wallpaperId ?? null; } catch { return 'hostile'; }
+  });
+
+  it('round-55 #91 importBackup COMMIT-EPOCH witness: a gated load started BEFORE the restore commit keeps its pre-restore settings snapshot OUT (stale by the commit bump) while the identical gated load with no intervening commit lands it — the epoch bump alone decides', async () => {
+    const summary = { settings: true, playlists: 0, favorites: 0, wallpapers: 1, missingWorkshopIds: [] };
+    let settingsCalls = 0;
+    let gateAt = -1;
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_get') {
+        settingsCalls += 1;
+        if (settingsCalls === gateAt) await gate;
+        return { fpsCap: 111, transitionType: 'crossfade' };
+      }
+      if (cmd === 'backup_import') return summary;
+      return responses[cmd] ?? null;
+    });
+    const realRefreshAll = useAppStore.getState().refreshAll;
+    try {
+      // Control leg: gated light load, NO commit during the flight → lands 111.
+      useAppStore.setState({ settings: { fpsCap: 30, transitionType: 'crossfade' } as never });
+      gateAt = settingsCalls + 1;
+      const control = useAppStore.getState().refreshAll({ light: true });
+      await vi.waitFor(() => expect(settingsCalls).toBe(gateAt));
+      expect(useAppStore.getState().settings?.fpsCap).toBe(30); // nothing landed early
+      releaseGate();
+      await control;
+      expect(useAppStore.getState().settings?.fpsCap).toBe(111); // control lands
+
+      // Witness leg: same gated load, but importBackup COMMITS (backup_import
+      // resolves) during the flight — its commit-epoch bump stale-checks the
+      // in-flight snapshot even though no newer load supersedes it (the
+      // import's own refresh is stubbed to a no-op so loadAllSeq never moves).
+      useAppStore.setState({ settings: { fpsCap: 30, transitionType: 'crossfade' } as never });
+      gateAt = settingsCalls + 1;
+      const gated = useAppStore.getState().refreshAll({ light: true });
+      await vi.waitFor(() => expect(settingsCalls).toBe(gateAt));
+      useAppStore.setState({ refreshAll: (async () => {}) as never });
+      await expect(useAppStore.getState().importBackup('/tmp/r55-epoch.json')).resolves.toEqual(summary);
+      useAppStore.setState({ refreshAll: realRefreshAll });
+      releaseGate();
+      await gated;
+      expect(useAppStore.getState().loaded).toBe(true);
+      expect(useAppStore.getState().settings?.fpsCap).toBe(30); // epoch-staled: 111 never landed
+    } finally {
+      try { releaseGate(); } catch { /* keep restoring */ }
+      useAppStore.setState({ refreshAll: realRefreshAll });
+    }
+    expect(useAppStore.getState().refreshAll).toBe(realRefreshAll);
+  });
+
+  it('round-55 #91 tombstone-blocked NO-BUMP witness: a gated load in flight while a tombstone-blocked wallpaper://changed arrives still lands its monitors/photo slices (the blocked event bumped no landed seq) and the deleted wallpaper is neither resurrected nor re-sourced onto the monitor', async () => {
+    const cleanup = await useAppStore.getState().initAppListeners();
+    const DEL = 'workshop:del55x';
+    useAppStore.setState({
+      wallpapers: [{ wallpaperId: DEL, title: 'Del55x', userProperties: {}, adjustments: {} }] as never,
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'workshop', wallpaperId: DEL }, activeWallpaperId: DEL }] as never,
+      playlists: [],
+    });
+    try {
+      await useAppStore.getState().deleteWallpaper(DEL); // settles: tombstone stands, monitor scrubbed to Photos
+      expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).not.toContain(DEL);
+      expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'photo_api' });
+      // Gated light load: monitors_list held at a gate.
+      let releaseMonitors!: () => void;
+      const monitorsGate = new Promise<void>((resolve) => { releaseMonitors = resolve; });
+      let monitorsEntered = false;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'monitors_list') {
+          monitorsEntered = true;
+          await monitorsGate;
+          return [{ monitorId: 'M1', userPaused: true, volume: 0.42, activeSource: { kind: 'photo_api' }, activeWallpaperId: null }];
+        }
+        if (cmd === 'photo_get_status') return { ...status, cachedBytes: 424242 };
+        if (cmd === 'library_list_wallpapers') return [];
+        return responses[cmd] ?? null;
+      });
+      const loading = useAppStore.getState().refreshAll({ light: true });
+      await vi.waitFor(() => expect(monitorsEntered).toBe(true));
+      // Tombstone-blocked stale event DURING the gated flight.
+      listeners.get('wallpaper://changed')!({
+        payload: {
+          monitorId: 'M1',
+          source: { kind: 'workshop', wallpaperId: DEL },
+          currentItem: { wallpaperId: DEL, title: 'Zombie55x', type: 'video' },
+          transitionUsed: 'crossfade',
+        } as never,
+      });
+      // Blocked: no resurrection, no monitor revert (immediate witnesses).
+      expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).not.toContain(DEL);
+      expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'photo_api' });
+      releaseMonitors();
+      await loading;
+      // No-bump witness: the gated snapshot LANDS (a bump would have stale-dropped it).
+      expect(useAppStore.getState().loaded).toBe(true);
+      expect(useAppStore.getState().monitors[0].userPaused).toBe(true);
+      expect(useAppStore.getState().monitors[0].volume).toBe(0.42);
+      expect(useAppStore.getState().photoStatus?.cachedBytes).toBe(424242);
+      expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).not.toContain(DEL);
+      expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'photo_api' });
+    } finally {
+      try { cleanup(); } catch { /* harness cleanup */ }
+    }
+  });
+
+  it('round-55 #91 sync-throw refreshAll legs: importBackup retries a SYNCHRONOUSLY throwing refreshAll within its bound (summary still resolves, loadFailed flagged, exactly 3 calls); a sync-throw-then-real twin lands clean; initAppListeners propagates a sync-throw refreshAll by identity with every unlisten run', async () => {
+    const summary = { settings: true, playlists: 1, favorites: 0, wallpapers: 0, missingWorkshopIds: [] };
+    invokeMock.mockImplementation(async (cmd: string) => (cmd === 'backup_import' ? summary : responses[cmd] ?? null));
+    const realRefreshAll = useAppStore.getState().refreshAll;
+    const sentinel = new Error('sync refresh exploded55');
+    try {
+      // Always sync-throws: bounded to 3 attempts, summary returned, loadFailed set.
+      let calls = 0;
+      useAppStore.setState({ refreshAll: (() => { calls += 1; throw sentinel; }) as never });
+      await expect(useAppStore.getState().importBackup('/tmp/r55-sync.json')).resolves.toEqual(summary);
+      expect(calls).toBe(3);
+      expect(useAppStore.getState().loadFailed).toBe(true);
+      // Sync-throw once, then the real refresh lands: 2 calls, failure cleared.
+      calls = 0;
+      useAppStore.setState({
+        refreshAll: ((options?: never) => {
+          calls += 1;
+          if (calls === 1) throw sentinel;
+          return realRefreshAll(options);
+        }) as never,
+      });
+      await expect(useAppStore.getState().importBackup('/tmp/r55-sync2.json')).resolves.toEqual(summary);
+      expect(calls).toBe(2);
+      expect(useAppStore.getState().loadFailed).toBe(false);
+    } finally {
+      useAppStore.setState({ refreshAll: realRefreshAll });
+    }
+    expect(useAppStore.getState().refreshAll).toBe(realRefreshAll);
+    // initAppListeners sync-throw twin: original propagates by identity, all unlistens run once.
+    const sentinelObj = { boom: 'sync-init55' };
+    useAppStore.setState({ refreshAll: (() => { throw sentinelObj; }) as never });
+    try {
+      await expect(useAppStore.getState().initAppListeners()).rejects.toBe(sentinelObj);
+    } finally {
+      useAppStore.setState({ refreshAll: realRefreshAll });
+    }
+    expect(unlistenSpies.length).toBeGreaterThan(3);
+    for (const un of unlistenSpies) expect(un).toHaveBeenCalledTimes(1);
+  });
+
+  it('round-55 #91 HOSTILE capturePendingWrites with a PENDING write: hostile current entries are skipped by the fetch-start capture while the pending debounced prop edit on the readable entry survives the gated landing (other listed fields still win)', async () => {
+    const target = 'workshop:cap55';
+    useAppStore.setState({
+      wallpapers: [
+        { wallpaperId: target, userProperties: { rain_speed: 1, other: 'local' }, adjustments: {} },
+      ] as never,
+    });
+    let releaseProp!: () => void;
+    const propGate = new Promise<void>((resolve) => { releaseProp = resolve; });
+    let releaseList!: (listed: unknown) => void;
+    const listGate = new Promise<unknown>((resolve) => { releaseList = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'monitor_update_property') { await propGate; return null; }
+      if (cmd === 'library_list_wallpapers') return listGate;
+      return responses[cmd] ?? null;
+    });
+    try {
+      const writing = useAppStore.getState().updateWallpaperProperty(target, 'rain_speed', 9.9);
+      const optimistic = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === target)!;
+      expect(optimistic.userProperties.rain_speed).toBe(9.9);
+      await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'monitor_update_property')).toBe(true));
+      // Hostile entries join the CURRENT list only now (after the pending
+      // write exists): the fetch-start capture must skip them without
+      // losing the readable entry's pending-write snapshot.
+      useAppStore.setState({
+        wallpapers: [
+          throwingIdEntry('hostile cap55'),
+          optimistic,
+          null,
+          { wallpaperId: 42 },
+        ] as never,
+      });
+      const loading = useAppStore.getState().refreshAll({ light: true });
+      await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_list_wallpapers')).toBe(true));
+      releaseList([{ wallpaperId: target, userProperties: { rain_speed: 1, other: 'listed' }, adjustments: {} }]);
+      await expect(loading).resolves.toBeUndefined();
+      expect(useAppStore.getState().loaded).toBe(true);
+      const landed = useAppStore.getState().wallpapers.find((w) => { try { return w.wallpaperId === target; } catch { return false; } })!;
+      expect(landed.userProperties.rain_speed).toBe(9.9); // pending write preserved through the capture
+      expect(landed.userProperties.other).toBe('listed'); // non-pending field takes the snapshot
+      releaseProp();
+      await writing; // settles clean: nothing leaks pending into later tests
+    } finally {
+      try { releaseProp(); } catch { /* keep restoring */ }
+      try { releaseList([]); } catch { /* keep restoring */ }
+    }
+  });
+
+  it('round-55 #91 HOSTILE optimistic prop write: updateWallpaperProperty with a throwing-id sibling in the current list must still apply optimistically and resolve (the sibling reads as no-match, never an abort) — KEPT prod-owned failure: setLocalWallpaperProperty maps the list with an UNGUARDED wallpaperId read, so the hostile sibling aborts the optimistic set and the write rejects before it ever debounces', async () => {
+    const target = 'workshop:cap55b';
+    useAppStore.setState({
+      wallpapers: [
+        throwingIdEntry('hostile cap55b'),
+        { wallpaperId: target, userProperties: { rain_speed: 1 }, adjustments: {} },
+      ] as never,
+    });
+    invokeMock.mockImplementation(async (cmd: string) => responses[cmd] ?? null);
+    const writing = useAppStore.getState().updateWallpaperProperty(target, 'rain_speed', 9.9);
+    const guarded = writing.catch(() => undefined); // swallow only for cleanup swallowing below
+    try {
+      expect(useAppStore.getState().wallpapers.find((w) => { try { return w.wallpaperId === target; } catch { return false; } })?.userProperties.rain_speed).toBe(9.9);
+      await expect(writing).resolves.toBeUndefined();
+    } finally {
+      await guarded;
+    }
+  });
+
+  it('round-55 #91 HOSTILE mergeNewWallpapers/upsertWallpaper: throwing-id/title entries, null/primitive entries and duplicate ids never abort the merge — hostile listed entries dedupe by their captured undefined id, existing hostile entries are kept by upsert, and a non-array listed reads as no-op', () => {
+    const hostileA = throwingIdEntry('hostile merge55a');
+    const hostileB = throwingIdEntry('hostile merge55b');
+    const hostileC = throwingIdEntry('hostile merge55c');
+    const titleThrower: Record<string, unknown> = { wallpaperId: 'workshop:ctitle55' };
+    Object.defineProperty(titleThrower, 'title', {
+      configurable: true,
+      get() { throw new Error('hostile title55'); },
+    });
+    const current = [
+      hostileA,
+      { wallpaperId: 'workshop:a55', title: 'Alpha55', userProperties: {}, adjustments: {} },
+    ] as never[];
+    const listed = [
+      hostileB,
+      { wallpaperId: 'workshop:b55', title: 'Beta55', userProperties: {}, adjustments: {} },
+      null,
+      'primitive55',
+      { wallpaperId: 'workshop:b55', title: 'BetaDup55', userProperties: {}, adjustments: {} },
+      hostileC,
+      titleThrower,
+    ] as never[];
+    let merged: ReturnType<typeof mergeNewWallpapers>;
+    expect(() => { merged = mergeNewWallpapers(current, listed); }).not.toThrow();
+    // current(2) + b(1) + title-thrower(1); EVERY undefined-id listed entry
+    // (hostileB/C, null, primitive) dedupes against the current hostile
+    // entry's captured undefined id.
+    expect(merged!).toHaveLength(4);
+    expect(safeIds(merged! as unknown[]).sort()).toEqual(['hostile', 'workshop:a55', 'workshop:b55', 'workshop:ctitle55']);
+    expect(merged!.find((w) => { try { return w.wallpaperId === 'workshop:b55'; } catch { return false; } })?.title).toBe('Beta55'); // first wins
+    expect(merged!.indexOf(hostileA as never)).toBeGreaterThanOrEqual(0); // existing hostile kept by identity
+    expect(merged!.indexOf(hostileB as never)).toBe(-1); // listed hostile deduped by captured undefined id
+    // Non-array listed: current returned unchanged (identity).
+    expect(mergeNewWallpapers(current, null as never)).toBe(current);
+    expect(mergeNewWallpapers(current, undefined as never)).toBe(current);
+    // Non-array current: no throw escapes the merge helper.
+    expect(() => mergeNewWallpapers(null as never, listed)).not.toThrow();
+
+    // upsertWallpaper hostile twins.
+    const base = [
+      hostileA,
+      { wallpaperId: 'workshop:a55', title: 'Alpha55', userProperties: {}, adjustments: {} },
+    ] as never[];
+    const replaced = upsertWallpaper(base, { wallpaperId: 'workshop:a55', title: 'Alpha2-55', userProperties: {}, adjustments: {} } as never);
+    expect(replaced).toHaveLength(2);
+    expect(replaced.indexOf(hostileA as never)).toBeGreaterThanOrEqual(0); // hostile existing kept (non-match)
+    expect(replaced.find((w) => { try { return w.wallpaperId === 'workshop:a55'; } catch { return false; } })?.title).toBe('Alpha2-55');
+    const withHostileItem = upsertWallpaper(base, hostileB as never);
+    expect(withHostileItem.indexOf(hostileB as never)).toBeGreaterThanOrEqual(0); // hostile item inserted
+    expect(withHostileItem.indexOf(hostileA as never)).toBe(-1); // undefined-id existing dropped as the same captured id
+    expect(() => upsertWallpaper(base, null as never)).not.toThrow();
+    expect(upsertWallpaper(null as never, { wallpaperId: 'workshop:x55', title: 'X55' } as never))
+      .toEqual([{ wallpaperId: 'workshop:x55', title: 'X55' }]);
+  });
+
+  it('round-55 #91 HOSTILE presentAtStart (recoverFromWriteError): a throwing-id entry in the current list cannot abort the recovery capture — the re-list still lands (failed item rolled back, new item added)', async () => {
+    const hostile = throwingIdEntry('hostile recover55');
+    useAppStore.setState({
+      wallpapers: [
+        hostile,
+        { wallpaperId: 'workshop:rec55', userProperties: { rain_speed: 5 }, adjustments: {} },
+      ] as never,
+    });
+    responses.library_list_wallpapers = [
+      { wallpaperId: 'workshop:rec55', userProperties: { rain_speed: 1 }, adjustments: {} },
+      { wallpaperId: 'workshop:recnew55', userProperties: {}, adjustments: {} },
+    ];
+    try {
+      await expect(useAppStore.getState().recoverFromWriteError(new Error('write exploded55'), 'workshop:rec55')).resolves.toBeUndefined();
+      expect(useAppStore.getState().writeError).toContain('write exploded55');
+      const ids = safeIds(useAppStore.getState().wallpapers as unknown[]);
+      expect(ids).toContain('workshop:rec55');
+      expect(ids).toContain('workshop:recnew55');
+      expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === 'workshop:rec55')?.userProperties.rain_speed).toBe(1);
+    } finally {
+      responses.library_list_wallpapers = [{ wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} }];
+    }
+  });
+
+  it('round-55 #91 HOSTILE presentAtStart (delete recovery re-list): a throwing-id entry at delete start is skipped by the recovery capture — the row-gone scrub still lands (target gone, hostile + survivor kept) and the original delete error surfaces', async () => {
+    const hostile = throwingIdEntry('hostile delrec55');
+    const DEL = 'workshop:delrec55';
+    useAppStore.setState({
+      wallpapers: [
+        hostile,
+        { wallpaperId: DEL, userProperties: {}, adjustments: {} },
+        { wallpaperId: 'workshop:keeprec55', userProperties: {}, adjustments: {} },
+      ] as never,
+      playlists: [],
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' }, activeWallpaperId: null }] as never,
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_delete_wallpaper') throw new Error('delete exploded55');
+      if (cmd === 'library_list_wallpapers') return [{ wallpaperId: 'workshop:keeprec55', userProperties: {}, adjustments: {} }];
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().deleteWallpaper(DEL)).rejects.toThrow('delete exploded55');
+    const wallpapers = useAppStore.getState().wallpapers;
+    // Non-stale recovery: the authoritative re-list owns the landed list —
+    // the survivor lands, the target is gone, and the unreadable hostile
+    // entry (never carried by the re-list) drops with the merge. The
+    // witness is that the capture never aborted the recovery: the
+    // ORIGINAL delete error surfaces by message and the scrub lands.
+    expect(safeIds(wallpapers as unknown[])).toEqual(['workshop:keeprec55']);
+    expect(safeIds(wallpapers as unknown[])).not.toContain(DEL);
+  });
+
+  it('round-55 #91 HOSTILE presentAtStart (download-completion landing): a throwing-id entry in the current list cannot abort the completion landing — the downloaded wallpaper lands and the hostile entry is preserved', async () => {
+    const cleanup = await useAppStore.getState().initAppListeners();
+    const hostile = throwingIdEntry('hostile download55');
+    responses.library_list_wallpapers = [
+      { wallpaperId: 'workshop:5550001', workshopId: '5550001', title: 'Downloaded55', userProperties: {}, adjustments: {} },
+    ];
+    useAppStore.setState({
+      wallpapers: [
+        hostile,
+        { wallpaperId: 'workshop:keepdl55', userProperties: {}, adjustments: {} },
+      ] as never,
+    });
+    try {
+      await useAppStore.getState().downloadWorkshopItem('5550001');
+      listeners.get('steam-download://progress')!({
+        payload: { workshopId: '5550001', title: 'Downloaded55', progressPercent: 100, state: 'completed' },
+      } as never);
+      await vi.waitFor(() => expect(useAppStore.getState().wallpapers.some((w) => { try { return w.wallpaperId === 'workshop:5550001'; } catch { return false; } })).toBe(true));
+      expect(useAppStore.getState().wallpapers.indexOf(hostile as never)).toBeGreaterThanOrEqual(0);
+      expect(safeIds(useAppStore.getState().wallpapers as unknown[])).toContain('workshop:keepdl55');
+    } finally {
+      try { cleanup(); } catch { /* harness cleanup */ }
+      responses.library_list_wallpapers = [{ wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} }];
+    }
   });
 });

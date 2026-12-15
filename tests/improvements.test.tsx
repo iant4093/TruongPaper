@@ -355,6 +355,10 @@ describe('wallpaper load errors', () => {
     const originalMonitors = useAppStore.getState().monitors;
     const nextBtn = () => document.querySelector('[data-playback-action="next"]') as HTMLButtonElement;
     const nowPlayingTitle = () => document.querySelector('.now-playing-title')?.textContent;
+    // Round-55 #92: whole-leg try/finally heal — a mid-leg assert failure
+    // must restore the real monitors even if the in-body heal (Phase C)
+    // never runs, or the hostile seed leaks into later tests.
+    try {
     // Phase A — throwing activeSource getter on the selected monitor.
     {
       const hostile = { ...originalMonitors[0] };
@@ -393,6 +397,10 @@ describe('wallpaper load errors', () => {
     await act(async () => {});
     await vi.waitFor(() => expect(nextBtn().disabled).toBe(false));
     expect(nowPlayingTitle()).not.toBe('No wallpaper selected');
+    } finally {
+      try { await act(async () => { useAppStore.setState({ monitors: originalMonitors }); }); } catch { /* keep cleaning up */ }
+      expect(useAppStore.getState().monitors).toBe(originalMonitors);
+    }
   });
 
   it('round-47 #96: App surviving-entry THROWING MESSAGE — an entry whose message getter throws renders its card with the fallback text while the good entry’s card renders verbatim (2 cards, no throw)', async () => {
@@ -403,6 +411,10 @@ describe('wallpaper load errors', () => {
       configurable: true, enumerable: true,
       get() { throw new Error('message getter exploded96'); },
     });
+    const originalErrors = useAppStore.getState().wallpaperErrors;
+    // Round-55 #92: whole-leg try/finally heal (twin above) — the hostile
+    // wallpaperErrors seed must be restored even on a mid-leg failure.
+    try {
     await act(async () => {
       useAppStore.setState({
         wallpaperErrors: {
@@ -420,6 +432,10 @@ describe('wallpaper load errors', () => {
     expect(screen.getByText('GPU lost app47')).toBeTruthy();
     expect(screen.getAllByRole('button', { name: /^Try again:/ })).toHaveLength(2);
     expect(screen.getByRole('button', { name: 'Details for Neon Rain City' })).toBeTruthy();
+    } finally {
+      try { await act(async () => { useAppStore.setState({ wallpaperErrors: originalErrors }); }); } catch { /* keep cleaning up */ }
+      expect(useAppStore.getState().wallpaperErrors).toBe(originalErrors);
+    }
   });
 
   it('shows the same line in the tray popover and its Try again retries the display source', async () => {
@@ -911,6 +927,37 @@ describe('tray settle witnesses (round-44)', () => {
       await act(async () => {
         useAppStore.setState({ playbackNext: realNext, applyMonitorSource: realApply, setPlaybackPaused: realPause, refreshLive: realRefreshLive });
       });
+    }
+  });
+
+  it('round-55 #96: Tray Hide CancelledError twin — Hide (blacklistAndSkipPhoto) suppresses a CancelledError (no action error, switching mark cleared) while a generic rejection on the same button surfaces after the no-advance re-read', async () => {
+    const { CancelledError } = await import('../src/store/feedback');
+    await act(async () => { render(<TrayApp />); });
+    await screen.findByRole('button', { name: 'Next photo' });
+    const realHide = useAppStore.getState().blacklistAndSkipPhoto;
+    const realRefreshLive = useAppStore.getState().refreshLive;
+    const noopRefresh = vi.fn(async () => {});
+    const errorText = () => document.querySelector('.tray-wallpaper-error')?.textContent ?? '';
+    const hideBtn = () => screen.getByRole('button', { name: 'Hide' }) as HTMLButtonElement;
+    try {
+      await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-1'); });
+      const cancelledHide = vi.fn(async () => { throw new CancelledError(); });
+      await act(async () => { useAppStore.setState({ blacklistAndSkipPhoto: cancelledHide, refreshLive: noopRefresh }); });
+      await act(async () => { fireEvent.click(hideBtn()); });
+      await vi.waitFor(() => expect(cancelledHide).toHaveBeenCalledTimes(1));
+      await act(async () => {});
+      expect(errorText(), 'Hide CancelledError must not publish').toBe('');
+      expect(hideBtn().disabled).toBe(false); // switching mark cleared in finally
+      // Generic control on the same button DOES surface (photo did not advance).
+      const failingHide = vi.fn(async () => { throw new Error('hide backend down55'); });
+      await act(async () => { useAppStore.setState({ blacklistAndSkipPhoto: failingHide }); });
+      await act(async () => { fireEvent.click(hideBtn()); });
+      await vi.waitFor(() => expect(errorText()).toContain('hide backend down55'));
+      expect(hideBtn().disabled).toBe(false);
+    } finally {
+      await act(async () => { useAppStore.setState({ blacklistAndSkipPhoto: realHide, refreshLive: realRefreshLive }); });
+      expect(useAppStore.getState().blacklistAndSkipPhoto).toBe(realHide);
+      expect(useAppStore.getState().refreshLive).toBe(realRefreshLive);
     }
   });
 });

@@ -174,19 +174,48 @@ const sanitizeStoredValue = (prop: SanitizePropShape, value: unknown): string | 
     // ruling" (null) and a scalar then passes verbatim.
     const rawOptions: unknown = safeFieldRead(prop, 'options');
     let optionValues: Array<string | number | boolean> | null = null;
-    if (Array.isArray(rawOptions)) {
+    // Guarded Array.isArray (round-55): it THROWS on a revoked proxy,
+    // which must read as "no options ruling" (null) here instead of
+    // escaping sanitizeStoredValue into render/visibility checks.
+    let rawOptionsIsArray = false;
+    try { rawOptionsIsArray = Array.isArray(rawOptions); } catch { rawOptionsIsArray = false; }
+    if (rawOptionsIsArray) {
       optionValues = [];
+      const optionsList = rawOptions as unknown[];
       let optLength = 0;
-      try { optLength = rawOptions.length; } catch { optLength = 0; }
-      const optCount = typeof optLength === 'number' && Number.isFinite(optLength)
-        ? Math.min(10000, Math.max(0, Math.floor(optLength))) : 0;
+      try { optLength = optionsList.length; } catch { optLength = 0; }
+      // Infinity length caps at 10000 (round-55): a hostile length
+      // getter reading +Infinity is a LARGE list verdict (capped),
+      // not an empty one — the old finite-only leg read it as zero
+      // options and let every scalar pass verbatim.
+      const optCount = optLength === Infinity ? 10000
+        : typeof optLength === 'number' && Number.isFinite(optLength)
+          ? Math.min(10000, Math.max(0, Math.floor(optLength))) : 0;
       for (let optIndex = 0; optIndex < optCount; optIndex += 1) {
         let opt: unknown;
-        try { opt = rawOptions[optIndex]; } catch { continue; }
+        try { opt = optionsList[optIndex]; } catch { continue; }
         let optValue: unknown;
         try { optValue = (opt as { value?: unknown } | null)?.value; } catch { continue; }
         const scalar = scalarOf(optValue);
-        if (scalar !== undefined) optionValues.push(scalar);
+        if (scalar === undefined) continue;
+        // Backend-legal scalars only (round-55, picker parity): string
+        // options past the 4096-code-point cap and numbers outside
+        // finite f32 range (fround reads Infinity) are DROPPED from
+        // the ruling — a stored value matching only a dropped option
+        // must not sanitize as a picker/backend-legal option.
+        if (typeof scalar === 'string') {
+          let codePoints = 0;
+          let overCap = false;
+          for (let i = 0; i < scalar.length;) {
+            i += (scalar.codePointAt(i) ?? 0) > 0xffff ? 2 : 1;
+            codePoints += 1;
+            if (codePoints > 4096) { overCap = true; break; }
+          }
+          if (overCap) continue;
+        } else if (typeof scalar === 'number' && !Number.isFinite(Math.fround(scalar))) {
+          continue;
+        }
+        optionValues.push(scalar);
       }
     }
     const matchOption = (v: unknown): string | number | boolean | undefined => {
@@ -1694,7 +1723,7 @@ export function resolveLocalizedText(
   // fires (prop.key for labels, the option value for combo labels)
   // instead of String()-ifying to '[object Object]'.
   if (typeof rawText === 'object') return '';
-  if (typeof rawText !== 'string') return boundLocalizedLabel(stripTagsSinglePass(String(rawText)).trim());
+  if (typeof rawText !== 'string') return boundLocalizedLabel(stripTagsSinglePass(safeString(rawText)).trim());
   if (!rawText) return '';
   // Guarded localization read (round-50): a null/non-object project (or
   // a throwing `general`/`localization` getter) degrades to "no
@@ -3055,8 +3084,12 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
             // render down. Snapshot the array + length in guarded legs
             // (unreadable → no options), then read each index in its
             // own guarded leg below.
+            let comboOptionsIsArray = false;
             const comboSnapshot: unknown[] = ((): unknown[] => {
-              try { return Array.isArray(rawComboOptions) ? rawComboOptions : []; } catch { return []; }
+              try {
+                comboOptionsIsArray = Array.isArray(rawComboOptions);
+                return comboOptionsIsArray ? rawComboOptions as unknown[] : [];
+              } catch { comboOptionsIsArray = false; return []; }
             })();
             // Clamped finite cap (round-53): a hostile length getter
             // (huge / non-finite / negative / fractional) must not spin
@@ -3117,10 +3150,28 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                 dedupedComboOptions[existingIndex] = option;
               }
             }
-            // Sanitize parity (round-54): the picker shows the same
-            // normalized value conditions judge (unmatched/invalid
-            // stored -> definition default's matched option, else '').
-            const comboDisplayValue = sanitizeStoredValue(prop, currentVal) ?? currentVal;
+            // Sanitize parity from the SNAPSHOT options only (round-55):
+            // sanitizeStoredValue re-reads prop.options, so a
+            // per-read-varying options getter could pair the display
+            // value with a DIFFERENT option set than the picker renders
+            // below (this snapshot). Match the stored/default scalar
+            // against the deduped snapshot values instead — typed match
+            // first, then string match, like the sanitize ruling; a
+            // non-array options read keeps the no-ruling verbatim
+            // scalar semantics sanitize uses for unreadable options.
+            const comboDisplayValue: string | number | boolean = ((): string | number | boolean => {
+              const scalarOfCombo = (v: unknown): string | number | boolean | undefined =>
+                typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v)) ? v : undefined;
+              const matchSnapshot = (v: unknown): string | number | boolean | undefined => {
+                const scalar = scalarOfCombo(v);
+                if (scalar === undefined) return undefined;
+                if (!comboOptionsIsArray) return scalar;
+                const typed = dedupedComboOptions.find((o) => typeof o.value === typeof scalar && o.value === scalar);
+                if (typed !== undefined) return typed.value;
+                return dedupedComboOptions.find((o) => safeString(o.value) === safeString(scalar))?.value;
+              };
+              return matchSnapshot(currentVal) ?? matchSnapshot(safeFieldRead(prop, 'value')) ?? '';
+            })();
             const currentTypedKey = typedComboKey(comboDisplayValue ?? '');
             const typedCurrentOption = dedupedComboOptions.find((o) => typedComboKey(o.value) === currentTypedKey);
             const stringCurrentOption = typedCurrentOption ?? dedupedComboOptions.find((o) => safeString(o.value) === safeString(comboDisplayValue));

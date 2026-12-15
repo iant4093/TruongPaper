@@ -1460,6 +1460,44 @@ export const App: React.FC = () => {
   }, [canInspect, detailsOpen]);
   const wasInspectorOpen = useRef(false);
   const pendingNavFocusRef = useRef(false);
+  // A drawer-hide restore that could not land yet (the view was dormant /
+  // unmounted, or its heading had not mounted): retained until it lands on
+  // remount, mirroring the boot-retry refs above — the hide transition
+  // itself passes only once, so discarding the attempt there stranded
+  // focus on <body> after the view came back.
+  const drawerHideRestorePendingRef = useRef(false);
+  const prevDormantForDrawerHideRef = useRef(effectiveDormant);
+  // One verified drawer-hide restore attempt: returns true when focus has
+  // landed (opener, or the heading fallback verified off <body>/the
+  // inspector) or is no longer stranded (nothing left to restore), false
+  // while focus is still stranded. Every read is individually guarded: an
+  // unreadable activeElement degrades to not-stranded instead of escaping.
+  const attemptDrawerHideRestore = useCallback((): boolean => {
+    let active: Element | null;
+    try { active = document.activeElement; } catch { return true; }
+    let inInspector = false;
+    try {
+      inInspector = !!active && active instanceof Node && !!(inspectorSlotRef.current?.contains(active));
+    } catch { inInspector = false; }
+    let body: HTMLElement | null = null;
+    try { body = document.body; } catch { body = null; }
+    if (!((body !== null && active === body) || inInspector)) return true;
+    // Shared verified restore (see restoreOpenerFocus): a focus() that
+    // no-ops on the hidden opener (or had no opener at all) falls back
+    // to the view heading instead of stranding focus on <body>.
+    if (restoreOpenerFocus()) return true;
+    focusViewHeading();
+    // Verify the heading landing: focus must have moved off <body> and out
+    // of the (hidden/inert) inspector — a no-op focus() leaves it there.
+    let now: Element | null;
+    try { now = document.activeElement; } catch { return false; }
+    if (!now) return false;
+    try { if (body !== null && now === body) return false; } catch { return false; }
+    try {
+      if (now instanceof Node && inspectorSlotRef.current?.contains(now)) return false;
+    } catch { return false; }
+    return true;
+  }, [restoreOpenerFocus, focusViewHeading]);
   useEffect(() => {
     // Guarded ref reads/writes: a throwing ref proxy degrades to the
     // not-open/no-pending defaults instead of escaping the effect.
@@ -1467,6 +1505,9 @@ export const App: React.FC = () => {
     try { wasOpen = !!wasInspectorOpen.current; } catch { wasOpen = false; }
     try { wasInspectorOpen.current = showInspector; } catch { /* ref write guarded */ }
     if (showInspector && !wasOpen) {
+      // A (re)open owns focus again (Close button below): any retained
+      // hide-restore from an earlier hide is spent, never owed twice.
+      try { drawerHideRestorePendingRef.current = false; } catch { /* ref write guarded */ }
       // Guarded: a throwing ref read or focus() must never escape the
       // drawer-open effect into the root boundary.
       try { closeButtonRef.current?.focus(); } catch { /* close focus is best-effort */ }
@@ -1476,26 +1517,47 @@ export const App: React.FC = () => {
       // detailsOpen=false): focus was on the close button or dropped to
       // <body>. Restore it to the opener, falling back to the view heading
       // when the opener unmounted with the selection. A close via
-      // closeDetails already focused the opener, so it is left alone.
-      // Every read is individually guarded: an unreadable activeElement /
-      // body / inspector slot degrades to not-stranded (no restore)
-      // instead of escaping the effect into the root boundary.
-      let active: Element | null = null;
-      try { active = document.activeElement; } catch { active = null; }
-      let inInspector = false;
-      try {
-        inInspector = !!active && active instanceof Node && !!(inspectorSlotRef.current?.contains(active));
-      } catch { inInspector = false; }
-      let body: HTMLElement | null = null;
-      try { body = document.body; } catch { body = null; }
-      if ((body !== null && active === body) || inInspector) {
-        // Shared verified restore (see restoreOpenerFocus): a focus() that
-        // no-ops on the hidden opener (or had no opener at all) falls back
-        // to the view heading instead of stranding focus on <body>.
-        if (!restoreOpenerFocus()) focusViewHeading();
-      }
+      // closeDetails already focused the opener, so this attempt reads as
+      // not-stranded and is spent. Retained (not discarded) while still
+      // stranded — the dormant→visible effect below re-attempts it on
+      // remount (see drawerHideRestorePendingRef).
+      let landed = true;
+      try { landed = attemptDrawerHideRestore(); } catch { landed = false; }
+      try { drawerHideRestorePendingRef.current = !landed; } catch { /* ref write guarded */ }
     }
-  }, [showInspector, restoreOpenerFocus, focusViewHeading]);
+  }, [showInspector, attemptDrawerHideRestore]);
+  // Drawer-hide restore on remount (mirrors the boot-retry success landing):
+  // re-attempt ONLY on the dormant→visible transition (the view-mount
+  // transition; the prev ref gates every other rerun, so a mid-flight render
+  // can never consume the retained restore early) and consume it once it
+  // lands — or when focus is no longer stranded (the user, a reopened
+  // drawer, or a pending drawer navigation owns focus by then).
+  useEffect(() => {
+    let wasDormant = false;
+    try { wasDormant = !!prevDormantForDrawerHideRef.current; } catch { wasDormant = effectiveDormant; }
+    try { prevDormantForDrawerHideRef.current = effectiveDormant; } catch { /* ref write guarded */ }
+    if (!wasDormant || effectiveDormant) return;
+    let pendingHide = false;
+    try { pendingHide = !!drawerHideRestorePendingRef.current; } catch { pendingHide = false; }
+    if (!pendingHide) return;
+    if (showInspector) {
+      try { drawerHideRestorePendingRef.current = false; } catch { /* ref write guarded */ }
+      return;
+    }
+    let pendingNavNow = false;
+    try { pendingNavNow = !!pendingNavFocusRef.current; } catch { pendingNavNow = false; }
+    if (pendingNavNow) {
+      try { drawerHideRestorePendingRef.current = false; } catch { /* ref write guarded */ }
+      return;
+    }
+    let landed = false;
+    try { landed = attemptDrawerHideRestore(); } catch { landed = false; }
+    if (landed) {
+      try { drawerHideRestorePendingRef.current = false; } catch { /* ref write guarded */ }
+    }
+    // Still stranded (heading not mounted yet): the ref stays set for the
+    // next dormant→visible remount, exactly like the boot-retry refs.
+  }, [effectiveDormant, showInspector, attemptDrawerHideRestore]);
   // A drawer navigation (e.g. "All playlists…") switches views: the outgoing
   // opener is in the old view and may unmount, so focus lands on the
   // destination heading instead (waiting out a lazily loaded chunk).

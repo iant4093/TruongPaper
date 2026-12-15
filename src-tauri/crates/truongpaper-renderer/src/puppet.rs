@@ -458,7 +458,12 @@ fn parse_mdla(
         if b_num != bones_num {
             tracing::warn!("animation {id} has {b_num} bone tracks for {bones_num} bones");
         }
-        let mut bone_frames = Vec::with_capacity(b_num);
+        // Tracks past the skeleton's bone count are consumed (to
+        // stay in sync) but never stored: clip application indexes
+        // tracks by bone, so extras were pure retained memory
+        // (and ate the shared frame budget) with no reader.
+        let stored_tracks = b_num.min(bones_num);
+        let mut bone_frames = Vec::with_capacity(stored_tracks);
         for b in 0..b_num {
             let _unk = r.i32("bone track unknown")?;
             let size = r.u32("bone track size")?;
@@ -471,21 +476,32 @@ fn parse_mdla(
             }
             let n = (size / MDLA_FRAME_BYTES) as usize;
             r.check_count(n, MDLA_FRAME_BYTES as usize, "frame")?;
-            frames_left = frames_left
-                .checked_sub(n)
-                .ok_or(PuppetError::CountTooLarge {
-                    what: "total frame",
-                    count: n,
-                })?;
-            let mut frames = Vec::with_capacity(n);
+            let keep = b < bones_num;
+            if keep {
+                frames_left = frames_left
+                    .checked_sub(n)
+                    .ok_or(PuppetError::CountTooLarge {
+                        what: "total frame",
+                        count: n,
+                    })?;
+            }
+            let mut frames = Vec::new();
+            if keep {
+                frames.reserve(n);
+            }
             for _ in 0..n {
-                frames.push(PuppetFrame {
+                let frame = PuppetFrame {
                     position: r.vec3("frame position", Vec3::ZERO)?,
                     angle: r.vec3("frame angle", Vec3::ZERO)?,
                     scale: r.vec3("frame scale", Vec3::ONE)?,
-                });
+                };
+                if keep {
+                    frames.push(frame);
+                }
             }
-            bone_frames.push(frames);
+            if keep {
+                bone_frames.push(frames);
+            }
         }
         let tracks_end = r.pos;
         let standard = skip_mdla_trailer(&mut r, version, extended_layout);
@@ -3897,5 +3913,53 @@ mod tests {
     fn header_scan_is_bounded() {
         let bytes = vec![0u8; MAX_HEADER_SCAN + 4096];
         assert!(find_next_header(&bytes, 0).is_none());
+    }
+
+    #[test]
+    fn round55_mdla_bone_tracks_capped_at_bones_num() {
+        // Clip 1 authors 5 tracks for a 2-bone skeleton: stored
+        // tracks cap at 2 (extras consumed, not retained), and the
+        // standard trailer still lands clip 2 in sync.
+        fn clip(id: i32, name: &[u8], tracks: u32, frames_per_track: u32) -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend(id.to_le_bytes());
+            b.extend(0i32.to_le_bytes());
+            b.extend(name);
+            b.push(0);
+            b.extend(b"loop\0");
+            b.extend(30.0f32.to_le_bytes());
+            b.extend(10i32.to_le_bytes());
+            b.extend(0i32.to_le_bytes());
+            b.extend(tracks.to_le_bytes());
+            for _ in 0..tracks {
+                b.extend(0i32.to_le_bytes());
+                b.extend((frames_per_track * 36).to_le_bytes());
+                for _ in 0..frames_per_track {
+                    for v in [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0] {
+                        b.extend(v.to_le_bytes());
+                    }
+                }
+            }
+            b.extend(0u32.to_le_bytes()); // trailer event count
+            b
+        }
+        let mut bytes = Vec::new();
+        bytes.extend(b"MDLA0004\0");
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(2u32.to_le_bytes());
+        bytes.extend(clip(1, b"one", 5, 1));
+        bytes.extend(clip(2, b"two", 2, 2));
+        let clips = parse_mdla(&bytes, 0, 2, false).expect("clips parse");
+        assert_eq!(clips.len(), 2, "{clips:?}");
+        assert_eq!(clips[0].id, 1);
+        assert_eq!(
+            clips[0].bone_frames.len(),
+            2,
+            "stored tracks cap at bones_num"
+        );
+        assert_eq!(clips[0].bone_frames[0].len(), 1);
+        assert_eq!(clips[1].id, 2);
+        assert_eq!(clips[1].bone_frames.len(), 2);
+        assert_eq!(clips[1].bone_frames[0].len(), 2);
     }
 }

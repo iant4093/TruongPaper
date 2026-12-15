@@ -585,6 +585,16 @@ pub async fn download_guest_workshop(
             }
         }
     }
+    // A cancel that lands during the LAST mirror (download, validate or
+    // unpack) never reaches the loop-top check above: its failure is
+    // recorded as that mirror's `last_error` (corrupt/unpack/cancelled
+    // text) and the loop simply ends. Surface the cancellation as such —
+    // not as "no server could deliver" — with the same wording every
+    // other cancel checkpoint in this fn bails with.
+    ensure!(
+        !cancelled.load(std::sync::atomic::Ordering::Relaxed),
+        "Download cancelled."
+    );
     ensure!(
         downloaded,
         "None of GGNetwork's file servers could deliver this wallpaper. Try again later or use Steam. ({last_error})"
@@ -2386,6 +2396,20 @@ fn unpack_archive(
             "The wallpaper archive exceeds the 4 GiB extraction limit."
         );
         fs::create_dir_all(path.parent().context("Missing archive parent")?)?;
+        // Duplicate entries are last-wins: a path an earlier entry already
+        // extracted is removed (without following it — a symlink there is
+        // unlinked as a link, a real directory tree goes away as a tree)
+        // so the `create_new` below writes the LAST entry's bytes instead
+        // of failing the whole unpack on `AlreadyExists`.
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                fs::remove_dir_all(&path)?;
+            } else if fs::remove_file(&path).is_err() {
+                // Windows directory symlink/reparse point: `remove_dir`
+                // unlinks the reparse point itself, never its target.
+                fs::remove_dir(&path)?;
+            }
+        }
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -2750,6 +2774,54 @@ mod tests {
         )
         .is_err());
         assert!(!stage.path().join("outside").exists());
+    }
+
+    #[test]
+    fn unpack_duplicate_entries_are_last_wins() {
+        // The same path twice in one archive: the later entry's bytes win
+        // (the earlier extraction is removed before the `create_new`), in
+        // a plain file and under a subdirectory alike. `ZipWriter`
+        // refuses duplicate names at write time, so the second entries
+        // are written under same-length placeholder names and patched in
+        // place (local + central headers alike; CRCs cover data only).
+        let stage = tempfile::tempdir().unwrap();
+        let archive = stage.path().join("dup.zip");
+        let mut writer = ZipWriter::new(File::create(&archive).unwrap());
+        let options = SimpleFileOptions::default();
+        writer.start_file("aaaa.txt", options).unwrap();
+        writer.write_all(b"first").unwrap();
+        writer.start_file("sub/one.txt", options).unwrap();
+        writer.write_all(b"first-b").unwrap();
+        writer.start_file("bbbb.txt", options).unwrap();
+        writer.write_all(b"second-wins").unwrap();
+        writer.start_file("sub/two.txt", options).unwrap();
+        writer.write_all(b"second-b").unwrap();
+        writer.finish().unwrap();
+        let mut bytes = fs::read(&archive).unwrap();
+        let patch = |bytes: &mut Vec<u8>, from: &[u8], to: &[u8]| {
+            assert_eq!(from.len(), to.len());
+            let mut i = 0;
+            while i + from.len() <= bytes.len() {
+                if &bytes[i..i + from.len()] == from {
+                    bytes[i..i + from.len()].copy_from_slice(to);
+                    i += to.len();
+                } else {
+                    i += 1;
+                }
+            }
+        };
+        patch(&mut bytes, b"bbbb.txt", b"aaaa.txt");
+        patch(&mut bytes, b"sub/two.txt", b"sub/one.txt");
+        fs::write(&archive, &bytes).unwrap();
+        let output = stage.path().join("unpacked");
+        unpack_archive(
+            &archive,
+            &output,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(fs::read(output.join("aaaa.txt")).unwrap(), b"second-wins");
+        assert_eq!(fs::read(output.join("sub/one.txt")).unwrap(), b"second-b");
     }
 
     #[test]

@@ -34,9 +34,33 @@ const escapeCssAttributeValue = (value: string): string => {
   return out;
 };
 
+/** Guarded DOM reads: a throwing `document.activeElement`/`document.body`
+ *  getter or `closest`/`contains` reads as no element / not-body /
+ *  not-contained instead of escaping the away/pending/rewindow/blur
+ *  trackers. Recovery only fires on a POSITIVE body verdict. */
+const safeActiveElement = (): unknown => {
+  try { return document.activeElement; } catch { return null; }
+};
+const safeDocumentBody = (): unknown => {
+  try { return document.body; } catch { return null; }
+};
+const safeFocusIsBody = (): boolean => {
+  try { return document.body !== null && document.activeElement === document.body; } catch { return false; }
+};
+const safeClosestElement = (el: unknown, selector: string): Element | null => {
+  try { return el instanceof Element ? el.closest?.(selector) ?? null : null; } catch { return null; }
+};
+const safeContains = (container: unknown, node: unknown): boolean => {
+  try { return container instanceof Node && node instanceof Node && container.contains(node); } catch { return false; }
+};
+
 function scrollParent(node: HTMLElement | null): HTMLElement | null {
   for (let el = node?.parentElement ?? null; el; el = el.parentElement) {
-    const overflowY = getComputedStyle(el).overflowY;
+    // Guarded computed-style read: getComputedStyle can throw on a hostile/
+    // detached ancestor — that ancestor reads as a non-scroller and the
+    // walk continues instead of escaping measure()/move().
+    let overflowY = '';
+    try { overflowY = getComputedStyle(el).overflowY; } catch { overflowY = ''; }
     // An overflow:auto/scroll ancestor that cannot actually scroll right
     // now (content fits) is not the scroller — keep walking to an ancestor
     // that is scrollable, or the window-scroll fallback.
@@ -238,8 +262,10 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
   // jump target are the no-scroller branches, which set jumpTopRef right after.
   const setPendingFocus = (key: string) => { pendingFocus.current = key; jumpTopRef.current = null; };
   const focusIsSelectTile = () => {
-    const active = document.activeElement;
-    return active instanceof HTMLElement && !!active.closest?.('[data-grid-select]') && !!ref.current?.contains(active);
+    try {
+      const active = safeActiveElement();
+      return active instanceof HTMLElement && !!safeClosestElement(active, '[data-grid-select]') && safeContains(ref.current, active);
+    } catch { return false; }
   };
 
   // Recovery rights end when focus settles anywhere that is not a select
@@ -251,9 +277,8 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     const onFocusIn = (event: FocusEvent) => {
       const target = event.target;
       if (!(target instanceof Node) || !ref.current) return;
-      if (!ref.current.contains(target)) { hadFocusInGridRef.current = false; return; }
-      const el = target as HTMLElement;
-      if (!el.closest?.('[data-grid-select]')) hadFocusInGridRef.current = false;
+      if (!safeContains(ref.current, target)) { hadFocusInGridRef.current = false; return; }
+      if (!safeClosestElement(target, '[data-grid-select]')) hadFocusInGridRef.current = false;
     };
     document.addEventListener('focusin', onFocusIn);
     return () => document.removeEventListener('focusin', onFocusIn);
@@ -273,12 +298,14 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     const onAwayInput = (event: Event) => {
       if (!pendingFocus.current) return;
       if (event.type === 'pointerdown') {
-        if (event.target instanceof Node && ref.current?.contains(event.target)) return;
+        if (event.target instanceof Node && safeContains(ref.current, event.target)) return;
       } else if (event.type === 'keydown') {
         const key = (event as KeyboardEvent).key;
         if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
           && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
-        if (document.activeElement !== document.body) return;
+        const activeEl = safeActiveElement();
+        const bodyEl = safeDocumentBody();
+        if (!(bodyEl !== null && activeEl === bodyEl)) return;
       }
       clearPendingFocus();
       // Away expiry abandons the jump entirely: also drop the roving
@@ -321,15 +348,17 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
       // focus to a real control outside the select tiles (search, a star/Apply
       // button, anywhere not lost to <body>), the pending jump has expired —
       // expire it instead of stealing focus back.
-      const active = document.activeElement;
+      const active = safeActiveElement();
+      const bodyEl = safeDocumentBody();
+      const focusOnBody = bodyEl !== null && active === bodyEl;
       // Expiry abandons the jump entirely (the away-input path above does
       // the same): also drop the roving focus key, or it stays parked at
       // the never-focused target and a later rewindow can resurrect it.
-      if (active !== document.body && !focusIsSelectTile()) { clearPendingFocus(); setFocusKey(null); measure(); return; }
+      if (!focusOnBody && !focusIsSelectTile()) { clearPendingFocus(); setFocusKey(null); measure(); return; }
       // Focus lost to <body> is reclaimable only if it was lost FROM this
       // grid: a pending jump whose focus was already abandoned (blur to
       // <body> cleared hadFocus) must expire, not steal focus back.
-      if (active === document.body && !hadFocusInGridRef.current) { clearPendingFocus(); setFocusKey(null); measure(); return; }
+      if (focusOnBody && !hadFocusInGridRef.current) { clearPendingFocus(); setFocusKey(null); measure(); return; }
       clearPendingFocus(); target.focus(); return;
     }
     // The wanted tile was filtered out of the list: forget it instead of pending forever.
@@ -388,12 +417,14 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     prevRowHeightRef.current = rowHeight;
     prevHeightRef.current = effectiveHeight;
     if (!rewindowed || !focusKey || !hadFocusInGridRef.current) return;
-    const activeEl = document.activeElement;
+    const activeEl = safeActiveElement();
+    const bodyEl = safeDocumentBody();
+    const focusOnBody = bodyEl !== null && activeEl === bodyEl;
     // focusKey ownership counts only while focus is on a select tile (or lost
     // to <body>): a non-select control inside the grid (star, Apply) owns
     // focus and must not be overridden by the stale roving key.
     const inGrid = focusIsSelectTile();
-    if (activeEl !== document.body && !inGrid) return;
+    if (!focusOnBody && !inGrid) return;
     setPendingFocus(focusKey);
     // If the tile is not currently rendered, move the window/scroller to its row
     // so the pending-focus effect can find it (mirrors move()'s jump path).
@@ -488,8 +519,8 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
         // this subtree, so recovery there is unaffected.)
         const next = event.relatedTarget as Node | null;
         if (next) {
-          if (ref.current && !ref.current.contains(next)) hadFocusInGridRef.current = false;
-        } else if (document.activeElement === document.body) {
+          if (ref.current && !safeContains(ref.current, next)) hadFocusInGridRef.current = false;
+        } else if (safeFocusIsBody()) {
           hadFocusInGridRef.current = false;
           clearPendingFocus();
           // Same jump-expiry recompute: viewport.top must fall back to

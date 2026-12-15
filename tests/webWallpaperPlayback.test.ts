@@ -12681,3 +12681,176 @@ it('round-54 #93: thaw OWN-PROPERTY play rejection cleanup — an own-property p
     expect(idle.paused).toBe(false); // replayed at the next thaw through the wrap
   }
 });
+
+// Round-55 #93 twins (final): resume-fail retention variants (resolving
+// promise drops, hostile thenable retains, stale resolve after a
+// re-recorded suspend keeps the fresh record), WAAPI pause()-throw that
+// never lands, transitionrun with a hostile-rate sibling, deferred
+// play() rate-sync timing, and a sync-throwing own play() at thaw.
+it('round-55 #93: AudioContext thaw resume retention twins — resolving promise DROPS on settle; hostile thenable (throwing .then) RETAINS; a stale resolve landing after a re-pause re-record (stamp moved) keeps the fresh record for the next thaw', async () => {
+  type CtxInst = InstanceType<ReturnType<typeof page>['FakeAudioContext']>;
+  // Leg A — resolving promise: dropped once settled, never retried.
+  {
+    const p = page();
+    const { win } = p;
+    const Ctx = (win as unknown as { AudioContext: new () => CtxInst }).AudioContext;
+    win.__truongpaper_set_paused(true);
+    const ctx = new Ctx();
+    let calls = 0;
+    (ctx as unknown as Record<string, unknown>).resume = () => { calls += 1; return Promise.resolve(); };
+    win.__truongpaper_set_paused(false);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(calls).toBe(1);
+    delete (ctx as unknown as Record<string, unknown>).resume;
+    win.__truongpaper_set_paused(true);
+    win.__truongpaper_set_paused(false);
+    expect(calls).toBe(1); // dropped on resolve: the next cycle never re-calls the own resume
+    expect(ctx.resumeCalls).toBe(0); // native untouched (record gone, nothing to retry)
+  }
+  // Leg B — hostile thenable whose .then throws: retained for the next thaw.
+  {
+    const p = page();
+    const { win } = p;
+    const Ctx = (win as unknown as { AudioContext: new () => CtxInst }).AudioContext;
+    win.__truongpaper_set_paused(true);
+    const ctx = new Ctx();
+    let calls = 0;
+    (ctx as unknown as Record<string, unknown>).resume = () => {
+      calls += 1;
+      return { then() { throw new Error('hostile then55'); } };
+    };
+    expect(() => win.__truongpaper_set_paused(false)).not.toThrow();
+    expect(calls).toBe(1);
+    delete (ctx as unknown as Record<string, unknown>).resume;
+    win.__truongpaper_set_paused(true);
+    win.__truongpaper_set_paused(false);
+    expect(ctx.resumeCalls).toBe(1); // retained → retried natively and healed
+    expect(ctx.state).toBe('running');
+  }
+  // Leg C — gated resolve landing AFTER a re-pause re-record: the stale
+  // success must not delete the fresh host-suspended record (stamp moved).
+  {
+    const p = page();
+    const { win } = p;
+    const Ctx = (win as unknown as { AudioContext: new () => CtxInst }).AudioContext;
+    win.__truongpaper_set_paused(true);
+    const ctx = new Ctx();
+    let resolveResume!: () => void;
+    const gate = new Promise<void>((resolve) => { resolveResume = resolve; });
+    let calls = 0;
+    (ctx as unknown as Record<string, unknown>).resume = () => { calls += 1; return gate; };
+    win.__truongpaper_set_paused(false); // thaw replay starts, pending on the gate
+    expect(calls).toBe(1);
+    // Re-pause, heal the own override, and record a FRESH deferred resume
+    // intent through the wrap (re-stamps the suspended record).
+    win.__truongpaper_set_paused(true);
+    delete (ctx as unknown as Record<string, unknown>).resume;
+    await ctx.resume(); // paused branch: joins the host-suspended set (new stamp)
+    resolveResume(); // stale success lands now — must NOT drop the fresh record
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    win.__truongpaper_set_paused(false);
+    expect(ctx.resumeCalls).toBe(1); // fresh record survived → thaw resumed natively
+    expect(ctx.state).toBe('running');
+  }
+});
+
+it('round-55 #93: WAAPI pause()-THROW that never LANDS (playState stays running) — record-first still preserves the resume intent without a spurious replay play(): the thaw skips the already-running animation and the sibling resumes normally', () => {
+  const p = page();
+  const { win } = p;
+  const bad = {
+    id: 'bad-pause55',
+    playState: 'running' as string,
+    playbackRate: 1,
+    pauseCalls: 0,
+    playCalls: 0,
+    pause() { this.pauseCalls += 1; this.playState = 'paused'; },
+    play() { this.playCalls += 1; this.playState = 'running'; },
+  };
+  const good = {
+    id: 'good-pause55',
+    playState: 'running' as string,
+    playbackRate: 1,
+    pauseCalls: 0,
+    playCalls: 0,
+    pause() { this.pauseCalls += 1; this.playState = 'paused'; },
+    play() { this.playCalls += 1; this.playState = 'running'; },
+  };
+  (p.document.getAnimations() as unknown[]).push(bad, good);
+  bad.pause = () => {
+    bad.pauseCalls += 1;
+    throw new Error('animation pause exploded55'); // throw BEFORE landing paused
+  };
+  expect(() => win.__truongpaper_set_paused(true)).not.toThrow();
+  expect(bad.pauseCalls).toBe(1);
+  expect(bad.playState).toBe('running'); // never landed
+  expect(good.pauseCalls).toBe(1); // sweep continued past the thrower
+  expect(good.playState).toBe('paused');
+  win.__truongpaper_set_paused(false);
+  expect(bad.playCalls).toBe(0); // already running at thaw: no spurious replay needed
+  expect(bad.playState).toBe('running');
+  expect(good.playCalls).toBe(1);
+  expect(good.playState).toBe('running');
+});
+
+it('round-55 #93: document transitionrun with a HOSTILE-rate sibling first — the throwing playbackRate getter is skipped per-animation and the good animation still rate-syncs at host rate ≠ 1 while unpaused', () => {
+  const p = page();
+  const { win, fire, animation } = p;
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2.5 });
+  const hostile: Record<string, unknown> = { id: 'hostile-rate55', playState: 'running' };
+  Object.defineProperty(hostile, 'playbackRate', {
+    configurable: true,
+    get() { throw new Error('playbackRate getter exploded55'); },
+    set() { throw new Error('playbackRate setter exploded55'); },
+  });
+  (p.document.getAnimations() as unknown[]).unshift(hostile);
+  animation.playbackRate = 1; // stale
+  expect(() => fire('transitionrun', p.idle)).not.toThrow();
+  expect(animation.playbackRate).toBe(2.5); // synced despite the hostile sibling ahead of it
+  expect(animation.playState).toBe('running');
+});
+
+it('round-55 #93: WRAPPED play() while PAUSED defers the rate sync — a deferred play() on a stale-rate element does NOT syncRate during the pause; the thaw replay syncs it', async () => {
+  const { win, playing } = page();
+  await playing.play();
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2.5 });
+  expect(playing.playbackRate).toBe(2.5);
+  (playing as unknown as { rateLevel: number }).rateLevel = 7;
+  win.__truongpaper_set_paused(true);
+  expect(playing.paused).toBe(true);
+  await playing.play(); // deferred branch while paused
+  expect(playing.paused).toBe(true); // still deferred, not sounded
+  expect(playing.playbackRate).toBe(7); // NOT syncRate'd during the pause
+  win.__truongpaper_set_paused(false);
+  expect(playing.paused).toBe(false);
+  expect(playing.playbackRate).toBe(2.5); // thaw replay synced the host rate
+});
+
+it('round-55 #93: thaw OWN-PROPERTY play SYNC-THROW cleanup — an own play() that throws synchronously at thaw drops the element via the deferred-clear catch (rate sweep with the document query suppressed cannot reach it) while the animation replay still runs', async () => {
+  const p = page();
+  const { win, playing, animation } = p;
+  await playing.play();
+  win.__truongpaper_set_paused(true);
+  expect(playing.paused).toBe(true);
+  expect(animation.playState).toBe('paused');
+  let ownCalls = 0;
+  (playing as unknown as Record<string, unknown>).play = () => {
+    ownCalls += 1;
+    throw new Error('own play exploded55');
+  };
+  expect(() => win.__truongpaper_set_paused(false)).not.toThrow(); // thaw survives the sync throw
+  expect(ownCalls).toBe(1);
+  expect(animation.playState).toBe('running'); // replay continued past the throwing media entry
+  (playing as unknown as { rateLevel: number }).rateLevel = 7;
+  const realQsa = p.document.querySelectorAll;
+  p.document.querySelectorAll = (() => []) as never;
+  try {
+    win.__truongpaper_apply_web_adjustments({ playbackSpeed: 3 });
+  } finally {
+    p.document.querySelectorAll = realQsa;
+  }
+  expect(playing.playbackRate).toBe(7); // DROPPED from activeMedia by the sync-throw clear
+});

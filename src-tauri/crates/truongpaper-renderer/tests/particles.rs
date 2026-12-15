@@ -57,7 +57,7 @@ fn particle_json_decodes_with_spec_defaults() {
     assert_eq!(f.emitter.len(), 1);
     assert_eq!(f.emitter[0].name, "boxrandom");
     assert_eq!(f.emitter[0].instantaneous, 20);
-    assert_eq!(f.emitter[0].directions, "1 1 1"); // default
+    assert_eq!(f.emitter[0].directions, "1 1 0"); // WE filler default (planar)
     assert_eq!(f.initializer.len(), 4);
     assert_eq!(f.operator.len(), 2);
     assert_eq!(f.renderer[0].name, "sprite");

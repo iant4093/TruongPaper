@@ -4865,6 +4865,20 @@ fn texcoord_right_operand_width(
             }
             return postfix_chain_width(Some(elem_w), r);
         }
+        if widths.contains_key(word) {
+            // Indexing a declared *vector* value (`color[i]` over a
+            // vec4) scalarizes, mirroring
+            // `texcoord_left_operand_width`: falling through to the
+            // declared width read the vec4 itself, so a neighbouring
+            // texcoord beside `v_TexCoord * color[i]` kept vec4 width
+            // instead of truncating to `.xy` for the scalar operand.
+            // Further postfix (`[j]`, `.x`) walks the scalar through
+            // the same chain helper.
+            let Some(close) = matching_close_after(rest.as_bytes(), 0, b'[', b']') else {
+                return None;
+            };
+            return postfix_chain_width(Some(1), &rest[close + 1..]);
+        }
     }
     widths.get(word).copied()
 }
@@ -7923,6 +7937,90 @@ fn is_numeric_exponent_sign(bytes: &[u8], i: usize) -> bool {
         && mantissa.iter().all(|b| b.is_ascii_digit() || *b == b'.')
 }
 
+/// Start of any whitespace/`//`/`/* */` run ending at `pos` (the
+/// backwards twin of [`skip_ws_and_comments`]): `pos` moved back over
+/// trailing whitespace, then over a trailing block comment (its
+/// opener found by a forward stateful scan, so a `/*` inside a line
+/// comment or string never poses as the opener) or a trailing line
+/// comment on the current line, repeatedly. An unterminated block
+/// comment ending at `pos` has no opener landing — the scan stops
+/// at the comment start the forward walk reached, if any.
+fn skip_ws_and_comments_backwards(bytes: &[u8], mut pos: usize) -> usize {
+    loop {
+        while pos > 0 && bytes[pos - 1].is_ascii_whitespace() {
+            pos -= 1;
+        }
+        // Trailing block comment `/* … */` ending exactly at `pos`.
+        if pos >= 2 && &bytes[pos - 2..pos] == b"*/" {
+            if let Some(open_at) = block_comment_open_at(bytes, pos) {
+                pos = open_at;
+                continue;
+            }
+        }
+        // Trailing line comment on the current line (`// …` up to
+        // `pos`, the newline having been trimmed above): the first
+        // `//` on the line opens it (a `//` pair cannot be code).
+        if pos > 0 && bytes[pos - 1] != b'\n' {
+            let line_start = bytes[..pos]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |at| at + 1);
+            if let Some(rel) = bytes[line_start..pos].windows(2).position(|w| w == b"//") {
+                pos = line_start + rel;
+                continue;
+            }
+        }
+        return pos;
+    }
+}
+
+/// Opener index of the block comment ending exactly at `end`
+/// (`bytes[end - 2..end] == "*/"`), found by a forward stateful
+/// scan so openers inside line comments/strings never pose as the
+/// opener. `None` when the closer is stray text.
+fn block_comment_open_at(bytes: &[u8], end: usize) -> Option<usize> {
+    let (mut i, mut in_line, mut in_string) = (0usize, false, false);
+    let mut block_start: Option<usize> = None;
+    while i < bytes.len() {
+        if let Some(start) = block_start {
+            if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                if i + 2 == end {
+                    return Some(start);
+                }
+                block_start = None;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_line {
+            if bytes[i] == b'\n' {
+                in_line = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_string {
+            match bytes[i] {
+                b'\\' => i += 1,
+                b'"' | b'\n' => in_string = false,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => in_string = true,
+            b'/' if bytes.get(i + 1) == Some(&b'*') => block_start = Some(i),
+            b'/' if bytes.get(i + 1) == Some(&b'/') => in_line = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Byte index where the operand ending at the end of `s` starts. Handles calls
 /// (`f(x)`), grouping (`(g + 1)`), indexing (`a[0]`), member chains (`a.b[0]`,
 /// `get().x`) and plain identifiers/numbers.
@@ -7934,25 +8032,34 @@ fn left_operand_start(s: &str) -> usize {
     // identifier ending in `e` are not signs of this operand.
     fn extend_sign(bytes: &[u8], mut start: usize) -> usize {
         loop {
-            if start == 0 {
+            // Separators between a unary sign and its operand are
+            // skipped backwards (whitespace and comments, repeated
+            // signs included): `- x`, `- /*c*/ x` and `-/*c*/-x` all
+            // extend to the first sign, where the immediate-byte
+            // check stopped at the separator and left the sign (and
+            // for spaced multi-signs, every earlier sign) outside
+            // the operand the modulo rewrite wraps.
+            let sign_at = skip_ws_and_comments_backwards(bytes, start);
+            if sign_at == 0 {
                 return start;
             }
-            let sign = bytes[start - 1];
+            let sign = bytes[sign_at - 1];
             if sign != b'-' && sign != b'+' {
                 return start;
             }
-            if start >= 2 && matches!(bytes[start - 2], b'e' | b'E') {
+            let sign_idx = sign_at - 1;
+            if sign_idx >= 1 && matches!(bytes[sign_idx - 1], b'e' | b'E') {
                 // Exponent only when the token STARTED as a number:
                 // scan the token start back from the `e` and require a
                 // digit-start mantissa (digits with at most one dot).
                 // An identifier ending in digit+`e` (`a1e-3`, where the
                 // `-` is a binary minus after the identifier `a1e`)
                 // must not be read as a numeric literal extremum.
-                let mut tok = start - 2;
+                let mut tok = sign_idx - 1;
                 while tok > 0 && is_ident_byte(bytes[tok - 1]) {
                     tok -= 1;
                 }
-                let mantissa = &bytes[tok..start - 2];
+                let mantissa = &bytes[tok..sign_idx - 1];
                 let starts_number = mantissa
                     .first()
                     .is_some_and(|b| b.is_ascii_digit() || *b == b'.')
@@ -7964,14 +8071,22 @@ fn left_operand_start(s: &str) -> usize {
                     continue;
                 }
             }
-            if start == 1 {
+            if sign_idx == 0 {
                 return 0;
             }
-            let before = bytes[start - 2];
+            // Binary-sign test on the last significant byte before
+            // the sign (separators skipped): an operand char there
+            // (`a -x`, `a /*c*/ - x`, `f(x) -y`) makes this sign
+            // binary, so the operand starts after it.
+            let before_at = skip_ws_and_comments_backwards(bytes, sign_idx);
+            if before_at == 0 {
+                return 0;
+            }
+            let before = bytes[before_at - 1];
             if is_ident_byte(before) || before == b')' || before == b']' {
                 return start;
             }
-            return start - 1;
+            start = sign_idx;
         }
     }
     let mut end = s.len();
@@ -10782,6 +10897,217 @@ pub fn we_extra_sampler_slots(sources: &[&str]) -> HashMap<String, u32> {
         .collect()
 }
 
+/// Sequential preprocessor activity for the define/const collectors
+/// below: conditional frames with tri-state branch knowledge
+/// (definitely-active / possibly-active / provably-dead, plus whether
+/// an earlier branch of the same conditional was definitely taken),
+/// tri-state macro definedness (defined / known-undefined / unknown —
+/// a never-mentioned name stays unknown, since combo defines may
+/// exist outside the scanned source), and sequential int-define
+/// values. Conditions are evaluated with the same
+/// [`simple_preproc_cond`] activity evaluator the 450 rewrite uses;
+/// `defined(X)` on an unknown-state macro is unprovable (`None`)
+/// instead of reading false. A provably-dead branch contributes
+/// nothing (no collected value, no varying mark, no macro state
+/// change); a definitely-active branch behaves like depth 0.
+struct CondActivity {
+    frames: Vec<CondFrame>,
+    defined: HashSet<String>,
+    known_undefined: HashSet<String>,
+    int_values: HashMap<String, i64>,
+}
+
+struct CondFrame {
+    parent_collect: bool,
+    parent_definite: bool,
+    collect: bool,
+    definite: bool,
+    taken: Option<bool>,
+}
+
+impl CondActivity {
+    fn new() -> Self {
+        Self {
+            frames: Vec::new(),
+            defined: HashSet::new(),
+            known_undefined: HashSet::new(),
+            int_values: HashMap::new(),
+        }
+    }
+
+    fn possibly_active(&self) -> bool {
+        self.frames.iter().all(|f| f.collect)
+    }
+
+    fn definitely_active(&self) -> bool {
+        self.frames.iter().all(|f| f.definite)
+    }
+
+    fn definedness(&self, name: &str) -> Option<bool> {
+        if self.defined.contains(name) {
+            Some(true)
+        } else if self.known_undefined.contains(name) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn eval_if(&self, arg: &str) -> Option<bool> {
+        // `defined(X)` on an unknown-state macro is unprovable here:
+        // `simple_preproc_cond` would read it as false (absent from
+        // both maps), silently activating the wrong branch.
+        let bytes = arg.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if &arg[start..i] == "defined" {
+                    let mut j = i;
+                    while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b'(') {
+                        j += 1;
+                    }
+                    let name_start = j;
+                    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                    {
+                        j += 1;
+                    }
+                    if j > name_start && self.definedness(&arg[name_start..j]).is_none() {
+                        return None;
+                    }
+                    i = j;
+                }
+                continue;
+            }
+            i += 1;
+        }
+        simple_preproc_cond(arg, &self.defined, &self.int_values)
+    }
+
+    fn begin_conditional(&mut self, kw: &str, arg: &str) {
+        // `directive_rest` leaves the leading separator in place;
+        // the first-word/name reads below need the trimmed arg.
+        let arg = arg.trim();
+        match kw {
+            "if" | "ifdef" | "ifndef" => {
+                let (pc, pd) = self
+                    .frames
+                    .last()
+                    .map(|f| (f.collect, f.definite))
+                    .unwrap_or((true, true));
+                let first = arg
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("");
+                let cond = match kw {
+                    "ifdef" => self.definedness(first),
+                    "ifndef" => self.definedness(first).map(|b| !b),
+                    _ => self.eval_if(arg),
+                };
+                let (collect, definite, taken) = if !pc {
+                    (false, false, Some(true))
+                } else {
+                    match cond {
+                        Some(true) => (true, pd, Some(true)),
+                        Some(false) => (false, false, Some(false)),
+                        None => (true, false, None),
+                    }
+                };
+                self.frames.push(CondFrame {
+                    parent_collect: pc,
+                    parent_definite: pd,
+                    collect,
+                    definite,
+                    taken,
+                });
+            }
+            "elif" => {
+                let (pc, pd, taken) = match self.frames.last() {
+                    Some(f) => (f.parent_collect, f.parent_definite, f.taken),
+                    None => return,
+                };
+                let cond = self.eval_if(arg);
+                if let Some(f) = self.frames.last_mut() {
+                    if !pc || taken == Some(true) {
+                        f.collect = false;
+                        f.definite = false;
+                    } else {
+                        match cond {
+                            Some(true) => {
+                                f.collect = true;
+                                f.definite = pd && taken == Some(false);
+                                f.taken = Some(true);
+                            }
+                            Some(false) => {
+                                f.collect = false;
+                                f.definite = false;
+                            }
+                            None => {
+                                f.collect = true;
+                                f.definite = false;
+                                f.taken = None;
+                            }
+                        }
+                    }
+                }
+            }
+            "else" => {
+                if let Some(f) = self.frames.last_mut() {
+                    if !f.parent_collect || f.taken == Some(true) {
+                        f.collect = false;
+                        f.definite = false;
+                    } else {
+                        f.collect = true;
+                        f.definite = f.parent_definite && f.taken == Some(false);
+                        f.taken = Some(true);
+                    }
+                }
+            }
+            "endif" => {
+                self.frames.pop();
+            }
+            _ => {}
+        }
+    }
+
+    fn note_define(&mut self, name: &str, expr: Option<&str>, definite: bool) {
+        if definite {
+            self.defined.insert(name.to_string());
+            self.known_undefined.remove(name);
+            match expr.and_then(|e| eval_int_expr(e, &self.int_values)) {
+                Some(v) => {
+                    self.int_values.insert(name.to_string(), v);
+                }
+                None => {
+                    self.int_values.remove(name);
+                }
+            }
+        } else {
+            // A possibly-active define of a known-undefined name makes
+            // its definedness (and any int value) unknown; a name
+            // already definitely defined stays defined.
+            if !self.defined.contains(name) {
+                self.known_undefined.remove(name);
+            }
+            self.int_values.remove(name);
+        }
+    }
+
+    fn note_undef(&mut self, name: &str, definite: bool) {
+        if definite {
+            self.defined.remove(name);
+            self.known_undefined.insert(name.to_string());
+            self.int_values.remove(name);
+        } else if self.defined.remove(name) {
+            // Possibly-undefined: definedness and int value unknown.
+            self.int_values.remove(name);
+        }
+    }
+}
+
 /// Integer `#define NAME value` constants (parenthesised values allowed) from the
 /// preprocessed sources, for resolving non-literal array lengths. The UBO block is
 /// emitted before the body, so a macro length must be both looked up here and
@@ -10805,23 +11131,35 @@ fn collect_int_defines(sources: &[&str]) -> HashMap<String, usize> {
         // clear a real definition — the old raw-line scan counted them.
         // `strip_comments` preserves newlines, so lines stay aligned.
         let masked_src = strip_comments(src);
-        let mut cond_depth = 0usize;
+        // Provable conditions decide activity (see `CondActivity`):
+        // a define under a provably-dead branch (`#if 0`, `#ifdef X`
+        // after a definite `#undef X`, …) contributes nothing, and a
+        // define under a definitely-active branch replaces like an
+        // unconditional one — the plain depth counter treated both
+        // as conditional, dropping names whose only "variants" sat
+        // in dead branches.
+        let mut activity = CondActivity::new();
         for line in masked_src.lines() {
             let trimmed = line.trim();
-            match directive_keyword(trimmed) {
-                Some("if" | "ifdef" | "ifndef") => cond_depth += 1,
-                Some("endif") => cond_depth = cond_depth.saturating_sub(1),
-                _ => {}
+            if let Some(kw) = directive_keyword(trimmed) {
+                if matches!(kw, "if" | "ifdef" | "ifndef" | "elif" | "else" | "endif") {
+                    let arg = directive_rest(trimmed, kw).unwrap_or("");
+                    activity.begin_conditional(kw, arg);
+                    continue;
+                }
             }
+            let possibly_active = activity.possibly_active();
+            let definitely_active = activity.definitely_active();
             if let Some(rest) = directive_rest(trimmed, "undef") {
                 if let Some(name) = rest.trim().split_whitespace().next() {
-                    if is_valid_define_name(name) {
-                        if cond_depth == 0 {
+                    if is_valid_define_name(name) && possibly_active {
+                        if definitely_active {
                             raw.remove(name);
                             varying.remove(name);
                         } else {
                             varying.insert(name.to_string());
                         }
+                        activity.note_undef(name, definitely_active);
                     }
                 }
                 continue;
@@ -10830,33 +11168,57 @@ fn collect_int_defines(sources: &[&str]) -> HashMap<String, usize> {
                 continue;
             };
             let trimmed = rest.trim_start();
-            let mut parts = trimmed.split_whitespace();
-            let Some(name) = parts.next() else { continue };
-            if !is_valid_define_name(name) {
+            // Macro name as an identifier token (function-like
+            // defines name their macro too — tracked for later
+            // `#ifdef` provability even though they carry no int
+            // value to collect).
+            let ident_end = trimmed
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(trimmed.len());
+            let ident_name = &trimmed[..ident_end];
+            if ident_name.is_empty()
+                || !ident_name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                || !possibly_active
+            {
                 continue;
             }
-            // Slice after the name in the *trimmed* remainder: `rest` still carries the
-            // whitespace after `#define`, so `rest[name.len()..]` lands mid-name whenever
-            // that leading whitespace is longer than the name is short.
-            // Strip block comments too (`#define COUNT 64 /*bands*/`
-            // failed evaluation with the comment tail attached);
-            // `strip_comments` blanks `//` tails as well.
-            let no_comments = strip_comments(&trimmed[name.len()..]);
-            let expr = no_comments.trim().trim_end_matches(';').trim();
-            if expr.is_empty() {
-                continue;
-            }
-            if cond_depth == 0 {
-                // Last active definition wins: an unconditional define
-                // supersedes every earlier (including conditional) one.
-                raw.insert(name.to_string(), vec![expr.to_string()]);
-                varying.remove(name);
-            } else {
-                let exprs = raw.entry(name.to_string()).or_default();
-                if !exprs.iter().any(|e| e == expr) {
-                    exprs.push(expr.to_string());
+            let function_like = trimmed.as_bytes().get(ident_name.len()) == Some(&b'(');
+            let mut seq_expr: Option<String> = None;
+            if !function_like {
+                let ws_name = trimmed.split_whitespace().next().unwrap_or("");
+                if is_valid_define_name(ws_name) {
+                    // Slice after the name in the *trimmed* remainder:
+                    // `rest` still carries the whitespace after
+                    // `#define`, so `rest[name.len()..]` lands
+                    // mid-name whenever that leading whitespace is
+                    // longer than the name is short. Strip block
+                    // comments too (`#define COUNT 64 /*bands*/`
+                    // failed evaluation with the comment tail
+                    // attached); `strip_comments` blanks `//` tails
+                    // as well.
+                    let no_comments = strip_comments(&trimmed[ws_name.len()..]);
+                    let expr = no_comments.trim().trim_end_matches(';').trim();
+                    if !expr.is_empty() {
+                        seq_expr = Some(expr.to_string());
+                        if definitely_active {
+                            // Last active definition wins: an
+                            // unconditional define supersedes every
+                            // earlier (including conditional) one.
+                            raw.insert(ws_name.to_string(), vec![expr.to_string()]);
+                            varying.remove(ws_name);
+                        } else {
+                            let exprs = raw.entry(ws_name.to_string()).or_default();
+                            if !exprs.iter().any(|e| e == expr) {
+                                exprs.push(expr.to_string());
+                            }
+                        }
+                    }
                 }
             }
+            activity.note_define(ident_name, seq_expr.as_deref(), definitely_active);
         }
     }
     let mut out: HashMap<String, usize> = HashMap::new();
@@ -11997,6 +12359,12 @@ fn collect_global_const_ints(
         let masked_logical = strip_comments(&logical.join("\n"));
         let masked_lines: Vec<&str> = masked_logical.split('\n').collect();
         let logical_in_block = line_block_comment_starts(&logical.join("\n"));
+        // Provable-condition activity (see `CondActivity`): a global
+        // const under a provably-dead branch (`#if 0`, a definite
+        // `#undef`'d `#ifdef`, …) is not a declaration of this stage
+        // and must not drag its name into the branch-varying set
+        // beside the live branch's value.
+        let mut activity = CondActivity::new();
         let mut depth = 0i32;
         for (line_idx, line) in logical.iter().enumerate() {
             let code = split_real_line_comment(
@@ -12017,6 +12385,62 @@ fn collect_global_const_ints(
             // tracked per segment so that const counts as global
             // (depth 0 after the `}`), while a function-local shadow
             // (depth > 0 at its segment start) still does not.
+            // Directive activity on the comment-masked line:
+            // conditional directives drive the frames, and
+            // define/undef lines update the sequential macro state
+            // (only when possibly active — a dead branch's defines
+            // never reach the stage).
+            {
+                let masked_line = masked_lines.get(line_idx).copied().unwrap_or("").trim();
+                if let Some(kw) = directive_keyword(masked_line) {
+                    match kw {
+                        "if" | "ifdef" | "ifndef" | "elif" | "else" | "endif" => {
+                            let arg = directive_rest(masked_line, kw).unwrap_or("");
+                            activity.begin_conditional(kw, arg);
+                        }
+                        "define" if activity.possibly_active() => {
+                            let rest = directive_rest(masked_line, "define")
+                                .unwrap_or("")
+                                .trim_start();
+                            let ident_end = rest
+                                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                                .unwrap_or(rest.len());
+                            let ident_name = &rest[..ident_end];
+                            if !ident_name.is_empty()
+                                && ident_name
+                                    .chars()
+                                    .next()
+                                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                            {
+                                let function_like =
+                                    rest.as_bytes().get(ident_name.len()) == Some(&b'(');
+                                let expr = if function_like {
+                                    None
+                                } else {
+                                    Some(rest[ident_name.len()..].trim())
+                                };
+                                activity.note_define(
+                                    ident_name,
+                                    expr,
+                                    activity.definitely_active(),
+                                );
+                            }
+                        }
+                        "undef" if activity.possibly_active() => {
+                            let name = directive_rest(masked_line, "undef")
+                                .unwrap_or("")
+                                .trim()
+                                .split_whitespace()
+                                .next()
+                                .unwrap_or("");
+                            if is_valid_define_name(name) {
+                                activity.note_undef(name, activity.definitely_active());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let mut seg_depth = depth;
             // Segment boundaries from the MASKED line, not the raw
             // code: a `;`/`}` inside a block comment (blanked in the
@@ -12033,7 +12457,7 @@ fn collect_global_const_ints(
                 let seg_depth_before = seg_depth;
                 seg_depth += masked_segment.matches('{').count() as i32
                     - masked_segment.matches('}').count() as i32;
-                if seg_depth_before == 0 {
+                if seg_depth_before == 0 && activity.possibly_active() {
                     // Head-parse the comment-MASKED segment: a leading
                     // block comment (`/* note */ const int N = 4;`)
                     // read as the decl head on the raw text and the
@@ -12668,6 +13092,31 @@ fn upgrade_to_naga_glsl450(
         })
         .collect();
 
+    // Scalar (non-array) bool/bvec uniforms pack u32-backed too, for
+    // the same reason: a bare `bool`/`bvecN` field in the std140
+    // block is rejected by naga (WGSL uniforms have no bool-vector
+    // representation) at every width, not only as an array element.
+    // `uint`/`uvecN` backing keeps the exact std140 layout of the
+    // bool spellings (4/8/12/16-byte components), and the private
+    // global below converts back at `main` like the array copy.
+    // `(name, backing type, private bool-family type)`.
+    let scalar_bools: Vec<(String, String, String)> = uniform_fields
+        .iter()
+        .filter_map(|f| {
+            if f.name.contains('[') {
+                return None;
+            }
+            let (backing, private) = match normalize_glsl_type(&f.glsl_type) {
+                "bool" => ("uint", "bool"),
+                "bvec2" => ("uvec2", "bvec2"),
+                "bvec3" => ("uvec3", "bvec3"),
+                "bvec4" => ("uvec4", "bvec4"),
+                _ => return None,
+            };
+            Some((f.name.clone(), backing.to_string(), private.to_string()))
+        })
+        .collect();
+
     // Macro array lengths used by the block/global declarations above: the block is
     // emitted before the body (where the `#define` lives), so re-emit those defines
     // first, in sorted order. Unresolvable lengths keep the legacy behaviour.
@@ -12871,34 +13320,43 @@ fn upgrade_to_naga_glsl450(
                 let packed = scalar_arrays
                     .iter()
                     .find(|(name, _, _, _)| f.name.split('[').next() == Some(name.as_str()));
-                match packed {
-                    Some((name, vec, _, dims)) => {
-                        // Flat packed array: size is the product of
-                        // the dimension expressions (a single
-                        // dimension keeps its bare length text).
-                        let len = dims
-                            .iter()
-                            .map(|d| format!("({d})"))
-                            .collect::<Vec<_>>()
-                            .join("*");
-                        let len = if dims.len() == 1 {
-                            dims[0].clone()
-                        } else {
-                            len
-                        };
-                        out.push_str(&format!("    {vec} {name}_WeArr[{len}];\n"));
+                let packed_bool = scalar_bools.iter().find(|(name, _, _)| name == &f.name);
+                match packed_bool {
+                    Some((name, backing, _)) => {
+                        out.push_str(&format!("    {backing} {name}_WePack;\n"));
                     }
-                    None => out.push_str(&format!(
-                        "    {} {};\n",
-                        normalize_glsl_type(&f.glsl_type),
-                        f.name
-                    )),
+                    None => match packed {
+                        Some((name, vec, _, dims)) => {
+                            // Flat packed array: size is the product of
+                            // the dimension expressions (a single
+                            // dimension keeps its bare length text).
+                            let len = dims
+                                .iter()
+                                .map(|d| format!("({d})"))
+                                .collect::<Vec<_>>()
+                                .join("*");
+                            let len = if dims.len() == 1 {
+                                dims[0].clone()
+                            } else {
+                                len
+                            };
+                            out.push_str(&format!("    {vec} {name}_WeArr[{len}];\n"));
+                        }
+                        None => out.push_str(&format!(
+                            "    {} {};\n",
+                            normalize_glsl_type(&f.glsl_type),
+                            f.name
+                        )),
+                    },
                 }
             }
             out.push_str("};\n");
             for (name, _, scalar, dims) in &scalar_arrays {
                 let suffix: String = dims.iter().map(|d| format!("[{d}]")).collect();
                 out.push_str(&format!("{scalar} {name}{suffix};\n"));
+            }
+            for (name, _, private) in &scalar_bools {
+                out.push_str(&format!("{private} {name};\n"));
             }
         }
         // Backing-slot -> private-element conversion for one packed
@@ -12944,6 +13402,25 @@ fn upgrade_to_naga_glsl450(
                 }
             })
             .collect();
+        // Scalar bool/bvec backing conversions ride the same
+        // main-entry init block: `bool(name_WePack)`, and bool
+        // vectors compare against the zero uvec (nonzero u32 = true,
+        // the std140 bool encoding), mirroring `packed_elem`.
+        let scalar_bool_init: String = scalar_bools
+            .iter()
+            .map(|(name, _, private)| {
+                let slot = format!("{name}_WePack");
+                let conv = match private.as_str() {
+                    "bool" => format!("bool({slot})"),
+                    "bvec2" => format!("({slot} != uvec2(0u))"),
+                    "bvec3" => format!("({slot} != uvec3(0u))"),
+                    "bvec4" => format!("({slot} != uvec4(0u))"),
+                    _ => slot,
+                };
+                format!("{name} = {conv};\n")
+            })
+            .collect();
+        let array_init = format!("{array_init}{scalar_bool_init}");
         let mut main_pending = !array_init.is_empty();
         let mut in_main_signature = false;
         // A lone `void` at end of line may be `main` split onto the
@@ -17443,5 +17920,141 @@ mod round54_tests {
             );
             assert!(out.contains("vec4 g_F_WeArr[2];"), "{out}");
         }
+    }
+
+    #[test]
+    fn round55_scalar_bool_bvec_std140_packing() {
+        // Scalar (non-array) bool/bvec uniforms pack u32-backed like
+        // the arrays: a bare `bool`/`bvecN` field in the std140 block
+        // is rejected by naga at every width. Layout is unchanged
+        // (`uint`/`uvecN` sizes match the bool spellings).
+        let src = "uniform bool g_Flag;\nuniform bvec3 g_V;\nuniform float g_X;\nvoid main() {}\n";
+        let (v450, f450, fields, _) = upgrade_to_naga_glsl450(src, src);
+        for out in [&v450, &f450] {
+            let block_start = out.find("layout(std140").expect("ubo block");
+            let block_end = out.find("};").expect("ubo block end");
+            let block = &out[block_start..block_end];
+            assert!(block.contains("uint g_Flag_WePack;"), "{block}");
+            assert!(block.contains("uvec3 g_V_WePack;"), "{block}");
+            assert!(!block.contains("bool g_Flag;"), "{block}");
+            assert!(!block.contains("bvec3 g_V;"), "{block}");
+            assert!(out.contains("bool g_Flag;"), "{out}");
+            assert!(out.contains("bvec3 g_V;"), "{out}");
+            assert!(out.contains("g_Flag = bool(g_Flag_WePack);"), "{out}");
+            assert!(out.contains("g_V = (g_V_WePack != uvec3(0u));"), "{out}");
+        }
+        let off = |name: &str| {
+            fields
+                .iter()
+                .find(|f| f.name == name)
+                .map(|f| (f.byte_offset, f.byte_size))
+        };
+        assert_eq!(off("g_Flag"), Some((0, 4)), "{fields:?}");
+        assert_eq!(off("g_X"), Some((28, 4)), "{fields:?}");
+        assert_eq!(off("g_V"), Some((16, 12)), "{fields:?}");
+    }
+
+    #[test]
+    fn round55_provably_dead_branches_in_collectors() {
+        // `#if 0` branch contributes nothing; the `#else` value is
+        // the only live one.
+        let d = collect_int_defines(&["#if 0\n#define N 4\n#else\n#define N 8\n#endif\n"]);
+        assert_eq!(d.get("N"), Some(&8), "{d:?}");
+        // A definite `#undef` makes a later `#ifdef` provably false.
+        let d = collect_int_defines(&[
+            "#define X 1\n#undef X\n#ifdef X\n#define N 4\n#else\n#define N 8\n#endif\n",
+        ]);
+        assert_eq!(d.get("N"), Some(&8), "{d:?}");
+        // A definitely-true branch replaces like depth 0.
+        let d = collect_int_defines(&["#define N 2\n#if 1\n#define N 4\n#endif\n"]);
+        assert_eq!(d.get("N"), Some(&4), "{d:?}");
+        // Sequential int value decides `#if FLAG`.
+        let d = collect_int_defines(&[
+            "#define FLAG 0\n#if FLAG\n#define N 4\n#else\n#define N 8\n#endif\n",
+        ]);
+        assert_eq!(d.get("N"), Some(&8), "{d:?}");
+        // A conditionally-defined macro makes a later `#ifdef`
+        // unprovable: both branches collect and the name drops.
+        let d = collect_int_defines(&[
+            "#if UNKNOWN\n#define X 1\n#endif\n#ifdef X\n#define N 4\n#else\n#define N 8\n#endif\n",
+        ]);
+        assert!(!d.contains_key("N"), "{d:?}");
+        // Global consts: the dead branch's value must not drag the
+        // name into the branch-varying set.
+        let (consts, varying) = collect_global_const_ints(
+            &["#if 0\nconst int N = 4;\n#else\nconst int N = 8;\n#endif\n"],
+            &HashMap::new(),
+        );
+        assert_eq!(consts.get("N"), Some(&8), "{consts:?} {varying:?}");
+        assert!(!varying.contains("N"), "{varying:?}");
+        // Unknown conditions still vary (never-mentioned macros may
+        // be combo-defined outside this source).
+        let (consts, varying) = collect_global_const_ints(
+            &["#ifdef X\nconst int N = 4;\n#else\nconst int N = 8;\n#endif\n"],
+            &HashMap::new(),
+        );
+        assert!(!consts.contains_key("N"), "{consts:?}");
+        assert!(varying.contains("N"), "{varying:?}");
+    }
+
+    #[test]
+    fn round55_texcoord_right_vec_index_scalarizes() {
+        // Indexing a declared vec4 value on the RIGHT of an operator
+        // reads scalar width (mirroring the left-operand scan):
+        // `v_TexCoord * g_V[i]` must truncate for the scalar operand,
+        // not keep vec4 width from the fallthrough.
+        let widths: HashMap<String, usize> = [("g_V".to_string(), 4)].into_iter().collect();
+        assert_eq!(
+            texcoord_right_operand_width("g_V[0]", &widths, &HashMap::new(), &HashMap::new()),
+            Some(1)
+        );
+        assert_eq!(
+            texcoord_right_operand_width("g_V[i].x", &widths, &HashMap::new(), &HashMap::new()),
+            Some(1)
+        );
+        // Array-of-vectors still reads its element width.
+        let arr_src = "vec4 arr[4];\n";
+        let arr_widths = declared_vector_widths(arr_src);
+        let arr_elems = declared_array_element_widths(arr_src);
+        assert_eq!(
+            texcoord_right_operand_width("arr[i]", &arr_widths, &HashMap::new(), &arr_elems),
+            Some(4)
+        );
+        assert_eq!(
+            texcoord_right_operand_width("arr[i][j]", &arr_widths, &HashMap::new(), &arr_elems),
+            Some(1)
+        );
+        // An unknown indexed name stays unknown (no invented scalar).
+        assert_eq!(
+            texcoord_right_operand_width("unknown[i]", &widths, &HashMap::new(), &HashMap::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn round55_left_operand_multi_sign_and_comment_skip() {
+        // Repeated unary signs extend to the first sign, with or
+        // without whitespace/comments between them and the operand.
+        assert_eq!(left_operand_start("--x"), 0);
+        assert_eq!(left_operand_start("-+x"), 0);
+        assert_eq!(left_operand_start("- -x"), 0);
+        assert_eq!(left_operand_start("- /*c*/ x"), 0);
+        assert_eq!(left_operand_start("-/*c*/-x"), 0);
+        // A comment before the first sign rides along inside the
+        // operand span (nothing precedes the sign but the comment).
+        assert_eq!(left_operand_start("/*c*/-x"), 0);
+        // Unary sign after an operator extends; after an operand it
+        // is binary and stays outside.
+        assert_eq!(left_operand_start("a * -x"), 4);
+        assert_eq!(left_operand_start("a -x"), 3);
+        assert_eq!(left_operand_start("a /*c*/ -x"), 9);
+        // The modulo rewrite wraps the whole signed operand.
+        let out = rewrite_modulo_typed_dims(
+            "vec2 a = - /*c*/ -x % y;",
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert!(out.contains("mod(float(- /*c*/ -x)"), "{out}");
     }
 }

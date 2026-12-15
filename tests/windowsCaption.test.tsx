@@ -1058,3 +1058,35 @@ describe('WindowsCaptionButtons', () => {
     });
   });
 });
+
+describe('round-55 #96 caption unlisten-throw legs', () => {
+  it('round-55 #96: WindowsCaptionButtons UNMOUNT with a THROWING resize unlisten — cleanup must not throw out of unmount (the component already rendered and synced fine); KEPT prod-owned failure: the layout-effect cleanup calls `unlisten?.()` unguarded (WindowControls.tsx), so a throwing unlisten escapes the unmount', async () => {
+    resizeUnlisten.mockImplementation(() => { throw new Error('resize unlisten exploded55'); });
+    const view = await act(async () => render(<WindowsCaptionButtons />));
+    expect(await screen.findByRole('button', { name: 'Minimize window' })).toBeTruthy();
+    expect(() => view.unmount()).not.toThrow();
+    expect(resizeUnlisten).toHaveBeenCalledTimes(1);
+  });
+
+  it('round-55 #96: WindowControls UNMOUNT with a THROWING resize unlisten — same guarded-cleanup expectation for the traffic-light twin; KEPT prod-owned failure (unguarded `unlisten?.()` in the cleanup)', async () => {
+    resizeUnlisten.mockImplementation(() => { throw new Error('resize unlisten exploded55-wc'); });
+    const view = await act(async () => render(<WindowControls />));
+    expect(await screen.findByRole('button', { name: 'Minimize window' })).toBeTruthy();
+    expect(() => view.unmount()).not.toThrow();
+    expect(resizeUnlisten).toHaveBeenCalledTimes(1);
+  });
+
+  it('round-55 #96: onResized resolving AFTER unmount with a THROWING unlisten — the late fn() call is contained by the chained catch (no throw escapes, no unhandled rejection surfaces)', async () => {
+    let releaseResize!: (fn: () => void) => void;
+    const resizeGate = new Promise<() => void>((resolve) => { releaseResize = resolve; });
+    win.onResized.mockImplementationOnce((async () => resizeGate) as never);
+    const view = await act(async () => render(<WindowsCaptionButtons />));
+    expect(await screen.findByRole('button', { name: 'Minimize window' })).toBeTruthy();
+    await act(async () => { view.unmount(); });
+    const throwingLate = vi.fn(() => { throw new Error('late unlisten exploded55'); });
+    await act(async () => { releaseResize(throwingLate); });
+    await act(async () => {});
+    expect(throwingLate).toHaveBeenCalledTimes(1); // late cleanup attempted and contained
+    expect(screen.queryByRole('button', { name: 'Minimize window' })).toBeNull();
+  });
+});

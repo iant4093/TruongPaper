@@ -314,27 +314,45 @@ jobs:
           fi
           exclude_args=(--exclude "v${version}")
           head_tags=()
+          # Round-55 #100: capture + check the exit code — a process
+          # substitution's failure is invisible to the while loop (its
+          # exit status is the loop's, not git's), so a failing
+          # `git tag --points-at` silently read as "no tags on HEAD" and
+          # could mis-pick the predecessor. Fail closed instead.
+          if ! head_tags_output=$(git tag --points-at HEAD --list 'v*' 2>/dev/null); then
+            echo "::error::git tag --points-at HEAD failed; cannot determine which v* tags point at HEAD."
+            exit 1
+          fi
           while IFS= read -r head_tag; do
             [ -n "$head_tag" ] || continue
             head_tags+=("$head_tag")
             if [ "$head_tag" != "v${version}" ]; then
               exclude_args+=(--exclude "$head_tag")
             fi
-          done < <(git tag --points-at HEAD --list 'v*' 2>/dev/null)
+          done <<< "$head_tags_output"
           if ! prev=$(git describe --tags --abbrev=0 --match 'v*' "${exclude_args[@]}" HEAD 2>/dev/null); then
             # Genuine failure unless every existing v* tag is either this
             # run's tag or another tag on HEAD itself (first release, or
             # only same-commit rerun tags): then there is no predecessor
             # and prev="" is correct.
             other_tag=""
-            for candidate in $(git tag -l 'v*'); do
+            # Round-55 #100: same fail-closed capture for the tag listing
+            # below — an unchecked `$(git tag -l 'v*')` read a git failure
+            # as "no other tags exist" and let the notes publish with an
+            # empty predecessor. Fail the step on a genuine git error.
+            if ! all_tags_output=$(git tag -l 'v*' 2>/dev/null); then
+              echo "::error::git tag -l failed while looking for other v* tags; refusing to publish release notes without a previous-release range."
+              exit 1
+            fi
+            while IFS= read -r candidate; do
+              [ -n "$candidate" ] || continue
               [ "$candidate" = "v${version}" ] && continue
               at_head=0
               for ht in "${head_tags[@]}"; do
                 if [ "$candidate" = "$ht" ]; then at_head=1; break; fi
               done
               if [ "$at_head" = "0" ]; then other_tag="$candidate"; break; fi
-            done
+            done <<< "$all_tags_output"
             if [ -n "$other_tag" ]; then
               echo "::error::git describe failed although other v* tags exist; refusing to publish release notes without a previous-release range."
               exit 1

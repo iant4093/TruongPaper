@@ -457,13 +457,23 @@ fn remove_marker_path(path: &Path) -> std::io::Result<()> {
 /// `create_new` — a symlink planted in the unlink/create gap makes the
 /// create fail instead of truncating its target.
 fn write_marker_no_follow(marker: &Path) -> Result<()> {
+    write_bytes_no_follow(marker, b"installing")
+}
+
+/// Same no-follow write as [`write_marker_no_follow`] with caller-supplied
+/// contents (the core-assets filelist / bootstrap-complete marker in
+/// `commands`): any existing entry is unlinked without following it, then
+/// the file is created with `create_new`, so a planted symlink at the
+/// destination is replaced by a regular file instead of truncating its
+/// target.
+pub(crate) fn write_bytes_no_follow(path: &Path, contents: &[u8]) -> Result<()> {
     use std::io::Write as _;
-    remove_marker_path(marker)?;
+    remove_marker_path(path)?;
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(marker)?;
-    file.write_all(b"installing")?;
+        .open(path)?;
+    file.write_all(contents)?;
     file.flush()?;
     Ok(())
 }

@@ -640,18 +640,29 @@ fn sweep_stale_backup_temps(db_path: &Path) {
 /// the paths are treated as distinct (the pre-existing behavior for
 /// odd layouts).
 fn backup_is_distinct_from_live(backup: &Path, db_path: &Path) -> bool {
-    if let (Ok(canon_backup), Ok(canon_db)) = (backup.canonicalize(), db_path.canonicalize()) {
-        if canon_backup == canon_db {
+    paths_are_distinct_files(backup, db_path)
+}
+
+/// Whether `backup` is a *distinct file* from `other` (the identity
+/// test behind [`backup_is_distinct_from_live`], reused for the
+/// publication temp: a kept-backup recheck that resolves onto the
+/// temp file itself — a symlink/hard link planted at the backup name
+/// pointing at the fresh copy — would `remove_file(&tmp)` the very
+/// file the backup name resolves to, leaving a dangling/no snapshot
+/// while reporting the backup kept).
+fn paths_are_distinct_files(backup: &Path, other: &Path) -> bool {
+    if let (Ok(canon_backup), Ok(canon_other)) = (backup.canonicalize(), other.canonicalize()) {
+        if canon_backup == canon_other {
             return false;
         }
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        if let (Ok(backup_meta), Ok(db_meta)) =
-            (std::fs::metadata(backup), std::fs::metadata(db_path))
+        if let (Ok(backup_meta), Ok(other_meta)) =
+            (std::fs::metadata(backup), std::fs::metadata(other))
         {
-            if backup_meta.dev() == db_meta.dev() && backup_meta.ino() == db_meta.ino() {
+            if backup_meta.dev() == other_meta.dev() && backup_meta.ino() == other_meta.ino() {
                 return false;
             }
         }
@@ -663,11 +674,10 @@ fn backup_is_distinct_from_live(backup: &Path, db_path: &Path) -> bool {
         // file on one volume. `GetFileInformationByHandle`'s
         // (volume serial, file index) pair is the Windows file
         // identity — equal pairs are the same file however spelled.
-        if let (Some(backup_id), Some(db_id)) = (
-            windows_file_identity(backup),
-            windows_file_identity(db_path),
-        ) {
-            if backup_id == db_id {
+        if let (Some(backup_id), Some(other_id)) =
+            (windows_file_identity(backup), windows_file_identity(other))
+        {
+            if backup_id == other_id {
                 return false;
             }
         }
@@ -775,12 +785,22 @@ fn backup_before_migration(
     let mut backup_name = name.to_os_string();
     backup_name.push(format!(".bak-v{old_version}"));
     let backup = db_path.with_file_name(backup_name);
+    // Publication temp name, computed up front so every kept-snapshot
+    // recheck below can also require distinctness from the temp file
+    // itself (see `paths_are_distinct_files`).
+    let mut tmp_name = backup.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = db_path.with_file_name(tmp_name);
     // Distinct-file gate: a backup path resolving to the live DB
     // itself (symlink/hard link planted at the backup name) is never
     // a kept snapshot — it is replaced with a distinct copy by the
-    // publication below instead of being kept and migrated over.
+    // publication below instead of being kept and migrated over. The
+    // same gate applies against the publication temp: a backup name
+    // resolving onto the (possibly stale, same-pid) temp file would
+    // be kept as a snapshot that temp cleanup/rename then destroys.
     if backup.exists()
         && backup_is_distinct_from_live(&backup, db_path)
+        && paths_are_distinct_files(&backup, &tmp)
         && backup_is_valid(&backup, old_version)
     {
         return Ok(()); // Keep the first (oldest) valid snapshot.
@@ -810,9 +830,6 @@ fn backup_before_migration(
     // `.bak` name would leave a partial file that every later startup treats as the kept
     // oldest snapshot (the `exists()` check above). The temp file is never mistaken for
     // a backup, and the rename publishes the snapshot atomically.
-    let mut tmp_name = backup.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(format!(".tmp-{}", std::process::id()));
-    let tmp = db_path.with_file_name(tmp_name);
     // Heal a directory planted at the temp name before copying into it
     // (a plain `remove_file` fails on directories and wedged the backup).
     remove_stale_backup_temp(&tmp);
@@ -848,6 +865,7 @@ fn backup_before_migration(
     }
     if backup.exists()
         && backup_is_distinct_from_live(&backup, db_path)
+        && paths_are_distinct_files(&backup, &tmp)
         && backup_is_valid(&backup, old_version)
     {
         let _ = std::fs::remove_file(&tmp);
@@ -885,13 +903,15 @@ fn backup_before_migration(
                     }
                     Ok(_)
                         if backup_is_distinct_from_live(&candidate, db_path)
+                            && paths_are_distinct_files(&candidate, &tmp)
                             && backup_is_valid(&candidate, old_version) =>
                     {
                         // A valid snapshot already published under this
                         // alternate name: keep it (oldest wins, exactly
                         // like the primary-name fast path above — including
-                        // the distinct-from-live gate, so an alternate name
-                        // hard/symlinked to the live DB is never kept as the
+                        // the distinct-from-live/-tmp gates, so an alternate
+                        // name hard/symlinked to the live DB (or to the
+                        // temp about to be removed) is never kept as the
                         // snapshot while the migration proceeds over it).
                         let _ = std::fs::remove_file(&tmp);
                         return Ok(());

@@ -1381,10 +1381,23 @@
           if (state) state.endedDeferredRestart = false;
         } catch {}
         try { element.currentTime = 0; } catch {}
+        // Play-gen guarded rejection (round-55, twin of the wrapped
+        // `play()` leg): a deferred play recorded while this replay
+        // was in flight (stamp advanced, element re-tracked) must not
+        // be dropped from `activeMedia` by this stale rejection.
+        let playGenAtPlayEnded = 0;
+        try { playGenAtPlayEnded = mediaIntentStates.get(element)?.playGen || 0; } catch {}
         try {
-          element.play()?.catch(() => { try { if (element.paused) activeMedia.delete(element); } catch {} });
+          element.play()?.catch(() => {
+            try {
+              if (element.paused
+                && ((mediaIntentStates.get(element))?.playGen || 0) === playGenAtPlayEnded) activeMedia.delete(element);
+            } catch {}
+          });
         } catch {
-          activeMedia.delete(element);
+          try {
+            if (((mediaIntentStates.get(element))?.playGen || 0) === playGenAtPlayEnded) activeMedia.delete(element);
+          } catch {}
         }
         return;
       }
@@ -1413,10 +1426,24 @@
           const state = mediaIntentStates.get(element);
           if (state) state.endedDeferredRestart = false;
         } catch {}
+        // Play-gen guarded rejection (round-55, twin of the wrapped
+        // `play()` leg and the ended-reattach replay above): a
+        // deferred play recorded while this replay was in flight
+        // (stamp advanced, element re-tracked) must not be dropped
+        // from `activeMedia` by this stale rejection.
+        let playGenAtPlayReplay = 0;
+        try { playGenAtPlayReplay = mediaIntentStates.get(element)?.playGen || 0; } catch {}
         try {
-          element.play()?.catch(() => { try { if (element.paused) activeMedia.delete(element); } catch {} });
+          element.play()?.catch(() => {
+            try {
+              if (element.paused
+                && ((mediaIntentStates.get(element))?.playGen || 0) === playGenAtPlayReplay) activeMedia.delete(element);
+            } catch {}
+          });
         } catch {
-          activeMedia.delete(element);
+          try {
+            if (((mediaIntentStates.get(element))?.playGen || 0) === playGenAtPlayReplay) activeMedia.delete(element);
+          } catch {}
         }
       }
     } catch {
@@ -1881,17 +1908,30 @@
       return Promise.resolve();
     }
     trackMedia(this);
+    // Play-generation stamp at call time (round-55): the sync-throw
+    // and rejection cleanups below drop this element from
+    // `activeMedia` only if the stamp is unchanged — a deferred
+    // `play()` recorded while this call was in flight (a re-pause +
+    // page play bumps `playGen` and re-tracks the element) supersedes
+    // this call, and its stale failure must not drop the freshly
+    // tracked element. Mirrors the thaw replay legs (round-54).
+    let playGenAtPlay = 0;
+    try { playGenAtPlay = mediaIntentStates.get(this)?.playGen || 0; } catch {}
     // Sync native throw (round-49): a native `play()` that throws
     // synchronously instead of returning a rejected promise must not
     // leave this element in `activeMedia` (added by `trackMedia`
     // above) as if it were playing — clean it out, then rethrow so
     // the page still sees the native failure. Mirrors the internal
-    // replay sites' catch-delete.
+    // replay sites' catch-delete. Stamp-checked (round-55, above):
+    // a fresh deferred play recorded during the throwing call keeps
+    // its tracking.
     let result;
     try {
       result = play.call(this);
     } catch (err) {
-      activeMedia.delete(this);
+      try {
+        if (((mediaIntentStates.get(this))?.playGen || 0) === playGenAtPlay) activeMedia.delete(this);
+      } catch {}
       throw err;
     }
     // Rate sync for this element (round-53): the `play` event's
@@ -1906,8 +1946,17 @@
     // Guarded `paused` read in the rejection leg (round-49, mirroring
     // the internal replay sites): a throwing getter must not escape
     // the rejection handler as an unhandled rejection; on throw the
-    // element simply stays tracked for this sweep.
-    result?.catch(() => { try { if (this.paused) activeMedia.delete(this); } catch {} });
+    // element simply stays tracked for this sweep. Play-gen guarded
+    // (round-55): the rejection lands asynchronously, so a deferred
+    // play recorded since this call (stamp advanced, element
+    // re-tracked and now paused awaiting the thaw) must not be
+    // dropped by this stale rejection.
+    result?.catch(() => {
+      try {
+        if (this.paused
+          && ((mediaIntentStates.get(this))?.playGen || 0) === playGenAtPlay) activeMedia.delete(this);
+      } catch {}
+    });
     return result;
   };
 
@@ -3876,18 +3925,38 @@
   let nextTimerId = 0;
   function scheduleTimer(entry) {
     if (entry.handle !== null || paused) return;
+    // Arm generation (round-55, mirroring the idle-timeout generation
+    // leg): advanced on every arm and captured by the native callback
+    // below, so `fireTimer` can tell a stale callback (queued when
+    // its arm was cancelled/frozen, firing after a thaw re-armed the
+    // entry) from the live arm — the stale one must not null the LIVE
+    // handle or run the handler a second time. The arm holder also
+    // captures this arm's own handle for the identity check there.
+    const generation = (entry.timerGeneration = (entry.timerGeneration || 0) + 1);
+    const arm = { handle: null };
     // Guarded native arm (round-39): a throwing `realSetTimeout` skips
     // only this op — the entry stays pending with a null handle (a
     // later thaw/rearm retries it) instead of aborting the caller's
     // sweep (thaw, rate change, interval rearm) mid-loop.
     try {
       const remainingReal = Math.max(0, (entry.duePage - pageClock(realPerfNow())) / rate);
-      entry.handle = realSetTimeout(() => fireTimer(entry), remainingReal);
+      arm.handle = realSetTimeout(() => fireTimer(entry, generation, arm.handle), remainingReal);
+      entry.handle = arm.handle;
     } catch {
       entry.handle = null;
     }
   }
-  function fireTimer(entry) {
+  function fireTimer(entry, generation, handle) {
+    // Generation/handle check (round-55): a native callback already
+    // queued when this arm was frozen/cancelled (or superseded by a
+    // thaw re-arm) carries an old generation/handle. Firing it must
+    // not null the CURRENT arm's handle (losing the live timer), run
+    // the handler early/duplicately, or re-arm a duplicate interval
+    // in the finally leg below — bail out untouched, leaving the
+    // live arm (or the thaw re-arm) to fire. A callback with no
+    // captured generation (legacy direct calls) checks handle only.
+    if (generation !== undefined && entry.timerGeneration !== generation) return;
+    if (handle !== undefined && entry.handle !== handle) return;
     entry.handle = null;
     if (!pendingTimers.has(entry.id)) return;
     // A native callback already queued when pause froze timers must not run its
@@ -3936,7 +4005,7 @@
     validateTimerHandler(handler, intervalMs === null ? 'setTimeout' : 'setInterval');
     const id = ++nextTimerId;
     const ms = Math.max(0, Number(delay) || 0);
-    const entry = { id, handler, args, intervalMs, duePage: pageClock(realPerfNow()) + ms, handle: null };
+    const entry = { id, handler, args, intervalMs, duePage: pageClock(realPerfNow()) + ms, handle: null, timerGeneration: 0 };
     pendingTimers.set(id, entry);
     scheduleTimer(entry);
     return id;
@@ -4445,6 +4514,24 @@
           // element) supersedes this replay, and its stale rejection
           // must not drop the freshly tracked element.
           const playGenAtReplay = state?.playGen || 0;
+          // Intent-generation stamp at replay time (round-55): the
+          // SUCCESS removal below drops the element from
+          // `playingMedia` only if BOTH stamps are unchanged — a
+          // fresh intent recorded while this replay was in flight (a
+          // re-pause sweep's `pauseMedia` bumps `gen` only; a deferred
+          // page `play()` bumps both) supersedes this replay and must
+          // survive for the next thaw. The old unconditional
+          // `playingMedia.clear()` after this loop wiped any such
+          // fresh intent recorded during ANY replay, leaving the
+          // element natively paused with no resume intent at all.
+          const genAtReplay = state?.gen || 0;
+          const removeReplayedIntentIfCurrent = () => {
+            try {
+              const current = mediaIntentStates.get(element);
+              if (((current?.gen) || 0) === genAtReplay
+                && ((current?.playGen) || 0) === playGenAtReplay) playingMedia.delete(element);
+            } catch {}
+          };
           if (restartEnded && ended) {
             try { element.currentTime = 0; } catch {}
             // Rejection cleanup (round-53): a rejected thaw replay
@@ -4458,26 +4545,37 @@
                 if (((mediaIntentStates.get(element))?.playGen || 0) === playGenAtReplay) activeMedia.delete(element);
               } catch {}
             });
+            // Reached only on a synchronous (non-throwing) replay:
+            // drop the spent intent stamp-checked (round-55, above).
+            removeReplayedIntentIfCurrent();
           } else if (!ended) {
             element.play()?.catch(() => {
               try {
                 if (((mediaIntentStates.get(element))?.playGen || 0) === playGenAtReplay) activeMedia.delete(element);
               } catch {}
             });
+            removeReplayedIntentIfCurrent();
           } else {
             // Ended without a deferred-restart intent: the replay is
             // skipped and the intent is spent (round-49), but no
             // `ended` event will refire to drop this element from
             // `activeMedia` — delete it here, mirroring the
             // ended-reattach cleanup, instead of leaving it tracked
-            // for every later volume/rate sweep.
+            // for every later volume/rate sweep. The spent intent is
+            // dropped stamp-checked too (round-55): a fresh intent
+            // recorded during the reads above supersedes this skip.
             activeMedia.delete(element);
+            removeReplayedIntentIfCurrent();
           }
         } catch {
           clearDeferredPlay(element);
         }
       }
-      playingMedia.clear();
+      // No unconditional `playingMedia.clear()` (round-55): each
+      // replayed element's intent was removed stamp-checked inside
+      // the loop above, so intents recorded DURING this thaw (a
+      // re-pause sweep, a deferred page play) survive in
+      // `playingMedia` for the next thaw instead of being wiped.
       // Per-animation guard: a stale entry whose `play()` throws (e.g.
       // `timeline === null` while paused, permitted by the seek traps)
       // must not abort the loop — remaining animations, SMIL resume and

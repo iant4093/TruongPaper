@@ -522,6 +522,10 @@ describe('toasts and confirmations', () => {
       expect(screen.queryByText('Dismissable36')).toBeNull();
       expect(useFeedback.getState().toasts).toEqual([]); // store entry gone, not just host-hidden
     } finally {
+      // Round-55 #92: settle-flush FIRST — let the click's dismiss settle
+      // land fully (act flush) before restoring the spy, so no late settle
+      // can sneak a dismiss call in after the identity verify below.
+      try { await act(async () => {}); } catch { /* keep cleaning up */ }
       // Round-47 #92: stub-restore act-wrapped in its OWN try — a naked
       // setState outside act warns, and a throw would mask the failure.
       // Round-49 #92: identity-verify the restore — a swallowed restore
@@ -550,6 +554,8 @@ describe('toasts and confirmations', () => {
       expect(dismissSpy).toHaveBeenCalledWith(toastId);
       expect(useFeedback.getState().toasts).toEqual([]); // store entry gone, not just hidden
     } finally {
+      // Round-55 #92: settle-flush first (twin above), then restore.
+      try { await act(async () => {}); } catch { /* keep cleaning up */ }
       // Round-47 #92: stub-restore act-wrapped in its OWN try (twin above).
       // Round-49 #92: identity-verify the restore (twin above).
       try { await act(async () => { useFeedback.setState({ dismiss: realDismiss }); }); } catch { /* keep cleaning up */ }
@@ -1749,7 +1755,7 @@ describe('Application trust declines (round-27 #18)', () => {
       return realApply(monitorId, source);
     });
     return {
-      invokeSpy, setTrustedCalls, orderLog, realApply, reviewedFingerprint,
+      invokeSpy, setTrustedCalls, orderLog, realApply, reviewedFingerprint, realInvoke, internals,
       armLanding: async () => { await act(async () => { useAppStore.setState({ applyMonitorSource: landingApply }); }); },
     };
   };
@@ -1947,7 +1953,11 @@ describe('Application trust declines (round-27 #18)', () => {
       await act(async () => { fireEvent.click(picker2); });
       expect(await screen.findByRole('option', { name: /Desktop Aquarium \(EXE\) \(Application — not trusted\)/ })).toBeTruthy();
     } finally {
-      invokeSpy.mockRestore();
+      // Round-55 #92: own-try restore + invoke identity verify (was a naked
+      // mockRestore — a throwing restore would mask the leg failure and a
+      // swallowed one would strand the spy intercept).
+      try { invokeSpy.mockRestore(); } catch { /* keep cleaning up */ }
+      expect(internals.invoke).toBe(realInvoke);
     }
   });
 
@@ -1966,11 +1976,15 @@ describe('Application trust declines (round-27 #18)', () => {
       await expectGranted(intercept);
     } finally {
       // Round-48 #92: own-try restores + backend verify (grant twin above).
+      // Round-55 #92: invoke identity verified LAST — after the spy
+      // restore, `internals.invoke` must be the pre-spy real invoke again
+      // (a swallowed restore would strand the spy's intercept into later tests).
       try { intercept.invokeSpy.mockRestore(); } catch { /* keep cleaning up */ }
       try { await act(async () => { useAppStore.setState({ applyMonitorSource: intercept.realApply }); }); } catch { /* keep cleaning up */ }
       try { await act(async () => { await intercept.realApply('DISPLAY-1', before[0]); }); } catch { /* keep cleaning up */ }
       const listed = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
       expect(listed.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(before[0]);
+      expect(intercept.internals.invoke).toBe(intercept.realInvoke);
     }
   });
 
@@ -1987,11 +2001,15 @@ describe('Application trust declines (round-27 #18)', () => {
       await expectGranted(intercept);
     } finally {
       // Round-48 #92: own-try restores + backend verify (grant twin above).
+      // Round-55 #92: invoke identity verified LAST — after the spy
+      // restore, `internals.invoke` must be the pre-spy real invoke again
+      // (a swallowed restore would strand the spy's intercept into later tests).
       try { intercept.invokeSpy.mockRestore(); } catch { /* keep cleaning up */ }
       try { await act(async () => { useAppStore.setState({ applyMonitorSource: intercept.realApply }); }); } catch { /* keep cleaning up */ }
       try { await act(async () => { await intercept.realApply('DISPLAY-1', before[0]); }); } catch { /* keep cleaning up */ }
       const listed = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
       expect(listed.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(before[0]);
+      expect(intercept.internals.invoke).toBe(intercept.realInvoke);
     }
   });
 
@@ -2009,11 +2027,15 @@ describe('Application trust declines (round-27 #18)', () => {
       await expectGranted(intercept);
     } finally {
       // Round-48 #92: own-try restores + backend verify (grant twin above).
+      // Round-55 #92: invoke identity verified LAST — after the spy
+      // restore, `internals.invoke` must be the pre-spy real invoke again
+      // (a swallowed restore would strand the spy's intercept into later tests).
       try { intercept.invokeSpy.mockRestore(); } catch { /* keep cleaning up */ }
       try { await act(async () => { useAppStore.setState({ applyMonitorSource: intercept.realApply }); }); } catch { /* keep cleaning up */ }
       try { await act(async () => { await intercept.realApply('DISPLAY-1', before[0]); }); } catch { /* keep cleaning up */ }
       const listed = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
       expect(listed.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(before[0]);
+      expect(intercept.internals.invoke).toBe(intercept.realInvoke);
     }
   });
 });
@@ -2622,9 +2644,14 @@ describe('Settings: backup & restore', () => {
       expect(importCalls).toBe(0);
       expect(useFeedback.getState().toasts).toEqual([]);
     } finally {
-      invokeSpy.mockRestore();
+      // Round-55 #92: spy restore in its OWN try + BOTH identities verified
+      // (invoke back to the real function, importBackup back to the real
+      // action) — a naked restore could swallow/throw behind a green leg.
+      try { invokeSpy.mockRestore(); } catch { /* keep cleaning up */ }
       // Round-47 #92: stub-restore act-wrapped in its OWN try.
       try { await act(async () => { useAppStore.setState({ importBackup: realImportBackup }); }); } catch { /* keep cleaning up */ }
+      expect(internals.invoke).toBe(realInvoke);
+      expect(useAppStore.getState().importBackup).toBe(realImportBackup);
     }
   });
 
@@ -2847,8 +2874,10 @@ describe('Settings: backup & restore', () => {
       // Round-41 #24 (slice96): release the gate in FINALLY — a failed
       // mid-leg assert above must never strand the 6 in-flight downloads
       // (and with them the downloadingMissing gate) into later tests.
-      releaseGate();
-      await restoreReal();
+      // Round-55 #92: per-op tries — a throwing release must not skip the
+      // restore (and vice versa).
+      try { releaseGate(); } catch { /* keep restoring */ }
+      try { await restoreReal(); } catch { /* keep restoring */ }
     }
   });
 
@@ -2909,8 +2938,9 @@ describe('Settings: backup & restore', () => {
     } finally {
       // Round-41 #24 (slice96) twin: the same-tick leg's gate releases in
       // finally too, never stranding the batch (and its busy gate).
-      releaseGate();
-      await restoreReal();
+      // Round-55 #92: per-op tries (twin above).
+      try { releaseGate(); } catch { /* keep restoring */ }
+      try { await restoreReal(); } catch { /* keep restoring */ }
     }
   });
 
@@ -2990,8 +3020,10 @@ describe('Settings: backup & restore', () => {
         t.tone === 'success' && t.message === 'Downloaded 2 wallpapers')).toBe(true));
       expect(attempts).toHaveLength(2);
     } finally {
-      releaseGate();
-      await restoreReal();
+      // Round-55 #92: per-op tries — release and restore each in their OWN
+      // try so neither can skip the other behind a failure.
+      try { releaseGate(); } catch { /* keep restoring */ }
+      try { await restoreReal(); } catch { /* keep restoring */ }
     }
     } finally {
       try { releaseGate(); } catch { /* keep restoring */ }
@@ -3857,6 +3889,12 @@ describe('Workshop page', () => {
       expect(await screen.findByText('Library refreshed from the Steam app')).toBeTruthy();
       await waitFor(() => expect((refreshBtn() as HTMLButtonElement).disabled).toBe(false));
     } finally {
+      // Round-55 #92: reject the gate FIRST (own try) + settle-flush, so a
+      // mid-leg assert failure that skipped the in-body rejectSync can
+      // never strand the gated sync flight (and its busy mark) into later
+      // tests; rejecting an already-settled gate is a no-op.
+      try { rejectSync(new Error('cleanup55: releasing sync gate')); } catch { /* already settled */ }
+      try { await act(async () => {}); } catch { /* keep cleaning up */ }
       // Round-48 #92: stub restore in its OWN try, then identity-verified.
       try { await act(async () => { useAppStore.setState({ syncLocalSteamFolders: originalSync }); }); } catch { /* keep cleaning up */ }
       expect(useAppStore.getState().syncLocalSteamFolders).toBe(originalSync);

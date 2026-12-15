@@ -1263,13 +1263,119 @@ fn undef_shadowed_macros_from(
 }
 
 /// Applies every source-level fix to an include-expanded shader body.
+/// Typedef alias -> immediate base type spelling, from every
+/// `typedef` in the (comment-stripped) body: `typedef bool myb;`
+/// maps `myb -> bool`, `typedef struct S Alias;` maps `Alias -> S`,
+/// `typedef float myf[4];` maps `myf -> float`. Shared by the early
+/// bool/decl-type/width scans and the later shadow-known-types scan
+/// so both resolve aliases identically.
+fn typedef_type_aliases(body: &str) -> HashMap<String, String> {
+    let mut aliases: HashMap<String, String> = HashMap::new();
+    let tbodytes = body.as_bytes();
+    for m in re!(r"\btypedef\b").find_iter(body) {
+        let start = m.end();
+        let mut depth = 0i32;
+        let mut semi = body.len();
+        let mut i = start;
+        while i < tbodytes.len() {
+            match tbodytes[i] {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                b';' if depth <= 0 => {
+                    semi = i;
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let seg = &body[start..semi];
+        let (alias_text, has_brace) = match seg.rfind('}') {
+            Some(close) => (&seg[close + 1..], true),
+            None => (seg, false),
+        };
+        // Base type spelling this typedef aliases: the first
+        // non-qualifier token before the declarator list (or
+        // before the struct body): `bool`, `bvec2`, `S` for
+        // `struct S`, another alias for chained typedefs.
+        let base_ty: Option<String> = {
+            let head = if has_brace {
+                seg.split('{').next().unwrap_or(seg)
+            } else {
+                seg
+            };
+            let mut toks = head
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|t| !t.is_empty())
+                .filter(|t| !matches!(*t, "const" | "static" | "unsigned" | "signed"));
+            match toks.next() {
+                Some("struct") => toks.next().map(str::to_string),
+                Some(first) => Some(first.to_string()),
+                None => None,
+            }
+        };
+        for (idx, part) in split_top_level(alias_text).into_iter().enumerate() {
+            let idents: Vec<&str> = part
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|t| !t.is_empty())
+                .collect();
+            let alias = if has_brace || idx > 0 {
+                idents.first().copied()
+            } else {
+                // `<base-type-words> <alias>`: the alias is the
+                // last identifier before any `(`/`[` declarator
+                // tail (`typedef float myf[4];` aliases `myf`, not
+                // the `4` size token that followed it).
+                let head = part.split(['(', '[']).next().unwrap_or(part);
+                head.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .filter(|t| !t.is_empty())
+                    .last()
+            };
+            if let Some(alias) = alias {
+                if !matches!(
+                    alias,
+                    "struct" | "typedef" | "const" | "static" | "unsigned" | "signed"
+                ) {
+                    if let Some(base) = &base_ty {
+                        aliases.insert(alias.to_string(), base.clone());
+                    }
+                }
+            }
+        }
+    }
+    aliases
+}
+
+/// Ultimate canonical spelling of a (possibly typedef-aliased) type
+/// name, following alias chains (`Other -> Alias -> bool`); cycles
+/// stop at the current spelling.
+fn resolve_typedef_alias(ty: &str, aliases: &HashMap<String, String>) -> String {
+    let mut cur = ty.to_string();
+    for _ in 0..16 {
+        match aliases.get(&cur) {
+            Some(base) if base != &cur => cur = base.clone(),
+            _ => break,
+        }
+    }
+    cur
+}
+
 pub fn fixup_hlsl_source(body: &str) -> String {
     let uniforms: HashSet<String> = uniform_names(body);
-    let (mut widths, elem_widths, nested_widths) = vector_and_indexed_widths(body);
     // Comment-stripped body for the initial declaration scans (both
     // `//` and `/* */`, string-aware): declarations inside block
     // comments previously counted as code.
     let comment_stripped_body = strip_comments(body);
+    // Typedef aliases resolved up front: the bool / decl-type /
+    // width / function-return scans below key off declared type
+    // spellings, and an alias (`typedef bool myb;`, `typedef vec2
+    // v2;`) read as an unknown custom type at every one of them —
+    // bool variables, `vec2` widths and vector returns declared
+    // through aliases were all missed until the late shadow scan
+    // built its alias map.
+    let early_aliases = typedef_type_aliases(&comment_stripped_body);
+    let (mut widths, elem_widths, nested_widths) =
+        vector_and_indexed_widths_with_aliases(body, &early_aliases);
     // One paren-match table for the whole-body scans below (the bool /
     // decl-type / struct / declared-name / main-variable paren-list
     // walks, which run on clones of this same text): each `(` lookup is
@@ -1279,19 +1385,41 @@ pub fn fixup_hlsl_source(body: &str) -> String {
     // (consumed only by `convert_vector_statement_typed` below, whose
     // splat classification reads a width-1 callee as a scalar call):
     // `vec2 d = getS();` splats through `vec2(getS())`.
-    for name in scalar_returning_fn_names(&comment_stripped_body) {
+    for name in scalar_returning_fn_names_with_aliases(&comment_stripped_body, &early_aliases) {
         widths.entry(name).or_insert(1);
     }
     // Vector-returning declared functions record their return width the
     // same way, so a wider call result truncates at its call site
     // (`vec2 d = getWide();` -> `getWide().xy`).
-    for (name, w) in vector_returning_fn_widths(&comment_stripped_body) {
+    for (name, w) in vector_returning_fn_widths_with_aliases(&comment_stripped_body, &early_aliases)
+    {
         widths.entry(name).or_insert(w);
     }
     let mut bools: HashSet<String> = re!(r"\bbool\s+(\w+)")
         .captures_iter(&comment_stripped_body)
         .map(|c| c[1].to_string())
         .collect();
+    // Typedef-alias bools (`typedef bool myb; myb flag;`,
+    // `typedef bvec2 mbv; mbv v;`): the regex above only sees the
+    // canonical spelling, so alias-typed bool variables converted
+    // through the float family. Each alias resolves by its
+    // canonical family, like the segment scans below.
+    {
+        let bool_alt = alias_alt_suffix(&early_aliases, |r| {
+            matches!(
+                r,
+                "bool" | "bvec2" | "bvec3" | "bvec4" | "bool2" | "bool3" | "bool4"
+            )
+        });
+        if !bool_alt.is_empty() {
+            let names = bool_alt.trim_start_matches('|');
+            if let Ok(alias_re) = Regex::new(&format!(r"\b(?:{names})\s+(\w+)")) {
+                for c in alias_re.captures_iter(&comment_stripped_body) {
+                    bools.insert(c[1].to_string());
+                }
+            }
+        }
+    }
     // Grouped continuators (`bool a, b = flag;`, `bool a,\n b;`) and grouped
     // parameters (`float f(bool a, b)`): the regex above only sees the first
     // declarator, so later names converted through the wrong family. Scan
@@ -1345,9 +1473,10 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             let Some((ty, declarators)) = rest.split_once(char::is_whitespace) else {
                 continue;
             };
-            if ty != "bool"
+            let ty_r = resolve_typedef_alias(ty, &early_aliases);
+            if ty_r != "bool"
                 && !matches!(
-                    ty,
+                    ty_r.as_str(),
                     "bvec2" | "bvec3" | "bvec4" | "bool2" | "bool3" | "bool4"
                 )
             {
@@ -1412,9 +1541,10 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                             let Some(first) = toks.next() else {
                                 continue;
                             };
-                            if first == "bool"
+                            let first_r = resolve_typedef_alias(first, &early_aliases);
+                            if first_r == "bool"
                                 || matches!(
-                                    first,
+                                    first_r.as_str(),
                                     "bvec2" | "bvec3" | "bvec4" | "bool2" | "bool3" | "bool4"
                                 )
                             {
@@ -1538,8 +1668,12 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         }
     };
     let is_decl_type_name = |ty: &str| {
+        // Typedef aliases count by their canonical type (`typedef
+        // vec2 v2; v2 d;` records `d` at vec2) — the raw spelling
+        // matched no builtin type below.
+        let r = resolve_typedef_alias(ty, &early_aliases);
         matches!(
-            ty,
+            r.as_str(),
             "vec2"
                 | "vec3"
                 | "vec4"
@@ -1609,15 +1743,51 @@ pub fn fixup_hlsl_source(body: &str) -> String {
     // with the first does not resurrect the entry.
     let mut decl_type_conflicts: HashSet<String> = HashSet::new();
     let mut decl_types: HashMap<String, &'static str> = HashMap::new();
-    for c in re!(
-        r"(?m)\b(vec[234]|float[234]|ivec[234]|uvec[234]|bvec[234]|bool[234]|int[234]|uint[234]|float|int|uint)\s+(\w+)\s*[\[;=,]"
-    )
+    let decl_type_alias_pipe = alias_alt_suffix(&early_aliases, |r| {
+        matches!(
+            r,
+            "vec2"
+                | "vec3"
+                | "vec4"
+                | "float2"
+                | "float3"
+                | "float4"
+                | "ivec2"
+                | "ivec3"
+                | "ivec4"
+                | "uvec2"
+                | "uvec3"
+                | "uvec4"
+                | "bvec2"
+                | "bvec3"
+                | "bvec4"
+                | "bool2"
+                | "bool3"
+                | "bool4"
+                | "int2"
+                | "int3"
+                | "int4"
+                | "uint2"
+                | "uint3"
+                | "uint4"
+                | "float"
+                | "int"
+                | "uint"
+        )
+    });
+    for c in Regex::new(&format!(
+        r"(?m)\b(vec[234]|float[234]|ivec[234]|uvec[234]|bvec[234]|bool[234]|int[234]|uint[234]|float|int|uint{decl_type_alias_pipe})\s+(\w+)\s*[\[;=,]"
+    ))
+    .expect("valid regex")
     .captures_iter(&comment_stripped_body)
     {
         if c.get(2).is_some_and(|m| in_struct_body(m.start(), &struct_body_ranges)) {
             continue;
         }
-        let (name, conv) = (c[2].to_string(), conv_of_type(&c[1]));
+        let (name, conv) = (
+            c[2].to_string(),
+            conv_of_type(&resolve_typedef_alias(&c[1], &early_aliases)),
+        );
         if decl_type_conflicts.contains(&name) {
             continue;
         }
@@ -1697,7 +1867,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                     .chars()
                     .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
             {
-                let conv = conv_of_type(ty);
+                let conv = conv_of_type(&resolve_typedef_alias(ty, &early_aliases));
                 if decl_type_conflicts.contains(name) {
                     return;
                 }
@@ -1926,16 +2096,24 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             conflicts: &mut HashSet<String>,
             name: &str,
             ty: &str,
+            alias_canonical: &HashMap<String, String>,
         ) {
             if conflicts.contains(name) {
                 return;
             }
+            // Canonicalize inside the recorder: an alias spelling and
+            // its canonical struct name are the SAME type, so a var
+            // declared `S s;` in one scope and `Alias s;` in another
+            // must not conflict-cancel — every caller canonicalizing
+            // on its own left any missed caller path comparing raw
+            // spellings.
+            let canon = canonical_struct_ty(alias_canonical, ty);
             match map.entry(name.to_string()) {
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(ty.to_string());
+                    e.insert(canon);
                 }
                 std::collections::hash_map::Entry::Occupied(e) => {
-                    if e.get() != ty {
+                    if e.get() != &canon {
                         e.remove();
                         conflicts.insert(name.to_string());
                     }
@@ -2061,6 +2239,11 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                     };
                     (first.to_string(), after_first)
                 };
+                // Typedef-bool/struct field types store their canonical
+                // spelling (`myb ok;` records `bool`): member typing
+                // (bare-bool indices, member conversions) keys off the
+                // raw field type and missed alias spellings.
+                let raw_ty = resolve_typedef_alias(&raw_ty, &early_aliases);
                 for declarator in split_top_level(declarators.trim()) {
                     let name = clean_sv_name(declarator);
                     if is_sv_ident(name) {
@@ -2117,6 +2300,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                             &mut struct_var_conflicts,
                                             name,
                                             &name_key,
+                                            &struct_alias_canonical,
                                         );
                                     }
                                 }
@@ -2255,6 +2439,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                         &mut struct_var_conflicts,
                         name,
                         &canon_ty,
+                        &struct_alias_canonical,
                     );
                 }
             }
@@ -2289,6 +2474,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                                 &mut struct_var_conflicts,
                                                 name,
                                                 &canon_sn,
+                                                &struct_alias_canonical,
                                             );
                                         }
                                         inherited = Some(canon_sn);
@@ -2305,6 +2491,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                             &mut struct_var_conflicts,
                                             name,
                                             &canon_first,
+                                            &struct_alias_canonical,
                                         );
                                     }
                                     inherited = Some(canon_first);
@@ -2319,6 +2506,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                         &mut struct_var_conflicts,
                                         name,
                                         ty,
+                                        &struct_alias_canonical,
                                     );
                                 }
                             }
@@ -3077,81 +3265,9 @@ pub fn fixup_hlsl_source(body: &str) -> String {
     let (shadow_known_types, type_aliases): (HashSet<String>, HashMap<String, String>) = {
         let mut known: HashSet<String> = struct_fields.keys().cloned().collect();
         known.extend(struct_var_types.values().cloned());
-        let mut aliases: HashMap<String, String> = HashMap::new();
-        let typedef_body = comment_stripped_body.as_str();
-        let tbodytes = typedef_body.as_bytes();
-        for m in re!(r"\btypedef\b").find_iter(typedef_body) {
-            let start = m.end();
-            let mut depth = 0i32;
-            let mut semi = typedef_body.len();
-            let mut i = start;
-            while i < tbodytes.len() {
-                match tbodytes[i] {
-                    b'{' => depth += 1,
-                    b'}' => depth -= 1,
-                    b';' if depth <= 0 => {
-                        semi = i;
-                        break;
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
-            let seg = &typedef_body[start..semi];
-            let (alias_text, has_brace) = match seg.rfind('}') {
-                Some(close) => (&seg[close + 1..], true),
-                None => (seg, false),
-            };
-            // Base type spelling this typedef aliases: the first
-            // non-qualifier token before the declarator list (or
-            // before the struct body): `bool`, `bvec2`, `S` for
-            // `struct S`, another alias for chained typedefs.
-            let base_ty: Option<String> = {
-                let head = if has_brace {
-                    seg.split('{').next().unwrap_or(seg)
-                } else {
-                    seg
-                };
-                let mut toks = head
-                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .filter(|t| !t.is_empty())
-                    .filter(|t| !matches!(*t, "const" | "static" | "unsigned" | "signed"));
-                match toks.next() {
-                    Some("struct") => toks.next().map(str::to_string),
-                    Some(first) => Some(first.to_string()),
-                    None => None,
-                }
-            };
-            for (idx, part) in split_top_level(alias_text).into_iter().enumerate() {
-                let idents: Vec<&str> = part
-                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .filter(|t| !t.is_empty())
-                    .collect();
-                let alias = if has_brace || idx > 0 {
-                    idents.first().copied()
-                } else {
-                    // `<base-type-words> <alias>`: the alias is the
-                    // last identifier before any `(`/`[` declarator
-                    // tail (`typedef float myf[4];` aliases `myf`, not
-                    // the `4` size token that followed it).
-                    let head = part.split(['(', '[']).next().unwrap_or(part);
-                    head.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                        .filter(|t| !t.is_empty())
-                        .last()
-                };
-                if let Some(alias) = alias {
-                    if !matches!(
-                        alias,
-                        "struct" | "typedef" | "const" | "static" | "unsigned" | "signed"
-                    ) {
-                        known.insert(alias.to_string());
-                        if let Some(base) = &base_ty {
-                            aliases.insert(alias.to_string(), base.clone());
-                        }
-                    }
-                }
-            }
-        }
+        // Same typedef scan the early alias resolution uses.
+        let aliases = typedef_type_aliases(comment_stripped_body.as_str());
+        known.extend(aliases.keys().cloned());
         (known, aliases)
     };
     // Ultimate canonical spelling of a (possibly typedef-aliased)
@@ -4210,7 +4326,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 current_fn_ret_ty.as_deref(),
                 &struct_fields,
                 &struct_var_types,
-            );
+                &type_aliases);
             l = negate_non_bool_typed(
                 &l,
                 &bools,
@@ -4220,7 +4336,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 &decl_types,
                 &struct_fields,
                 &struct_var_types,
-            );
+                &type_aliases);
             l = ternary_condition_bool(&l, &bools);
             l = for_loop_int_bounds_typed(&l, &decl_types);
             l = convert_vector_statement_typed(
@@ -4550,6 +4666,23 @@ fn vector_and_indexed_widths(
     HashMap<String, usize>,
     HashMap<String, usize>,
 ) {
+    vector_and_indexed_widths_with_aliases(body, &HashMap::new())
+}
+
+/// [`vector_and_indexed_widths`] with typedef-alias resolution: a
+/// declarator through an alias (`typedef vec2 v2; v2 d;`, `typedef
+/// mat3 m3; m3 a[2];`) records the width of its canonical type —
+/// the alias spelling alone matched no builtin type token in any
+/// sub-scan and the variable stayed widthless (no truncation /
+/// splat typing at its uses).
+fn vector_and_indexed_widths_with_aliases(
+    body: &str,
+    aliases: &HashMap<String, String>,
+) -> (
+    HashMap<String, usize>,
+    HashMap<String, usize>,
+    HashMap<String, usize>,
+) {
     // Every scan in this fn runs on the comment-stripped body: a
     // commented declaration (`// vec2 v;` cancelling a real `vec4 v;`
     // as an ambiguous width, a `/* … */` parameter list) is not code.
@@ -4585,9 +4718,22 @@ fn vector_and_indexed_widths(
         ranges
     };
     let in_struct_body = |pos: usize| struct_body_ranges.iter().any(|&(a, b)| pos >= a && pos < b);
-    let decl = re!(
-        r"(?m)^\s*(?:(?:layout\s*\([^)]*\)\s*)?(?:varying|uniform|in|out|attribute|const|static|flat|smooth|centroid|noperspective|sample)\s+|layout\s*\([^)]*\)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?(?:x[234])?|int[234]?(?:x[234])?|uint[234]?(?:x[234])?|bool[234]?(?:x[234])?|[ibu]?mat[234](?:x[234])?)\s+(\w+)\s*[;=,]"
-    );
+    // Typedef aliases whose canonical type is a known builtin type
+    // join the type alternation (sorted for a stable pattern);
+    // dynamically compiled (the cached `re!` would freeze the
+    // first caller's alias set).
+    let alias_pipe = {
+        let mut names: Vec<&String> = aliases
+            .keys()
+            .filter(|a| is_known_type_token(&resolve_typedef_alias(a, aliases)))
+            .collect();
+        names.sort();
+        names.iter().map(|n| format!("|{n}")).collect::<String>()
+    };
+    let decl = Regex::new(&format!(
+        r"(?m)^\s*(?:(?:layout\s*\([^)]*\)\s*)?(?:varying|uniform|in|out|attribute|const|static|flat|smooth|centroid|noperspective|sample)\s+|layout\s*\([^)]*\)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?(?:x[234])?|int[234]?(?:x[234])?|uint[234]?(?:x[234])?|bool[234]?(?:x[234])?|[ibu]?mat[234](?:x[234])?{alias_pipe})\s+(\w+)\s*[;=,]"
+    ))
+    .expect("valid regex");
     let mut widths: HashMap<String, Option<usize>> = HashMap::new();
     let mut elem_widths: HashMap<String, Option<usize>> = HashMap::new();
     // Width after TWO indexes (2D arrays keep their element width,
@@ -4611,10 +4757,11 @@ fn vector_and_indexed_widths(
         // Scalars and matrices are recorded too so a shadowing declaration cancels the entry.
         // Every `*vecN`/`floatN` type takes its width from the trailing digit; the previous
         // match only recognised float vectors, leaving ivec/bvec/uvec at width 0.
-        let width = decl_indexed_width(&c[1]);
+        let ty_r = resolve_typedef_alias(&c[1], aliases);
+        let width = decl_indexed_width(&ty_r);
         record(&c[2], width, &mut widths);
         let is_array = c[0].ends_with('[');
-        record(&c[2], indexed_elem_width(&c[1], is_array), &mut elem_widths);
+        record(&c[2], indexed_elem_width(&ty_r, is_array), &mut elem_widths);
         let nest = top_level_bracket_groups(
             &c[0][c
                 .get(2)
@@ -4622,21 +4769,23 @@ fn vector_and_indexed_widths(
         );
         record(
             &c[2],
-            width_after_indices(&c[1], nest.max(usize::from(is_array)), 2),
+            width_after_indices(&ty_r, nest.max(usize::from(is_array)), 2),
             &mut nested_widths,
         );
     }
     // Grouped declarators (`vec2 a = x, b = y;`): record every name, not just the first.
-    let grouped = re!(
-        r"(?m)^\s*(?:(?:layout\s*\([^)]*\)\s*)?(?:varying|uniform|in|out|attribute|const|static|flat|smooth|centroid|noperspective|sample)\s+|layout\s*\([^)]*\)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?(?:x[234])?|int[234]?(?:x[234])?|uint[234]?(?:x[234])?|bool[234]?(?:x[234])?|[ibu]?mat[234](?:x[234])?)\s+(.+?);\s*(?://.*)?$"
-    );
+    let grouped = Regex::new(&format!(
+        r"(?m)^\s*(?:(?:layout\s*\([^)]*\)\s*)?(?:varying|uniform|in|out|attribute|const|static|flat|smooth|centroid|noperspective|sample)\s+|layout\s*\([^)]*\)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?(?:x[234])?|int[234]?(?:x[234])?|uint[234]?(?:x[234])?|bool[234]?(?:x[234])?|[ibu]?mat[234](?:x[234])?{alias_pipe})\s+(.+?);\s*(?://.*)?$"
+    ))
+    .expect("valid regex");
     for c in grouped.captures_iter(&stripped_body) {
         if c.get(2).is_some_and(|m| in_struct_body(m.start()))
             || c.get(1).is_some_and(|m| in_struct_body(m.start()))
         {
             continue;
         }
-        let width = decl_indexed_width(&c[1]);
+        let ty_r = resolve_typedef_alias(&c[1], aliases);
+        let width = decl_indexed_width(&ty_r);
         for declarator in split_top_level(&c[2]) {
             let declarator = declarator.trim();
             // A `(` before any `=`/`[` is a function declarator, not a variable.
@@ -4653,10 +4802,10 @@ fn vector_and_indexed_widths(
                     record(name, width, &mut widths);
                     let decl_head = declarator.split('=').next().unwrap_or(declarator);
                     let is_array = decl_head.contains('[');
-                    record(name, indexed_elem_width(&c[1], is_array), &mut elem_widths);
+                    record(name, indexed_elem_width(&ty_r, is_array), &mut elem_widths);
                     record(
                         name,
-                        width_after_indices(&c[1], top_level_bracket_groups(decl_head), 2),
+                        width_after_indices(&ty_r, top_level_bracket_groups(decl_head), 2),
                         &mut nested_widths,
                     );
                 }
@@ -4766,7 +4915,8 @@ fn vector_and_indexed_widths(
             let (Some(ty), Some(declarators)) = (parts.next(), parts.next()) else {
                 continue;
             };
-            if !is_known_type_token(ty) {
+            let ty_r = resolve_typedef_alias(ty, aliases);
+            if !is_known_type_token(&ty_r) {
                 continue;
             }
             // Struct fields (`struct S { vec4 v; }`) are not variables:
@@ -4776,7 +4926,7 @@ fn vector_and_indexed_widths(
             if in_struct_body(ty_pos) {
                 continue;
             }
-            let width = decl_indexed_width(ty);
+            let width = decl_indexed_width(&ty_r);
             for declarator in split_top_level(declarators) {
                 let cut = declarator.find(['=', '[', '(']).unwrap_or(declarator.len());
                 if declarator[..cut].contains('(') || declarator[cut..].starts_with('(') {
@@ -4791,10 +4941,10 @@ fn vector_and_indexed_widths(
                         record(name, width, &mut widths);
                         let decl_head = declarator.split('=').next().unwrap_or(declarator);
                         let is_array = decl_head.contains('[');
-                        record(name, indexed_elem_width(ty, is_array), &mut elem_widths);
+                        record(name, indexed_elem_width(&ty_r, is_array), &mut elem_widths);
                         record(
                             name,
-                            width_after_indices(ty, top_level_bracket_groups(decl_head), 2),
+                            width_after_indices(&ty_r, top_level_bracket_groups(decl_head), 2),
                             &mut nested_widths,
                         );
                     }
@@ -4828,7 +4978,7 @@ fn vector_and_indexed_widths(
             // element/nested widths derive from the TYPE plus their OWN
             // bracket nesting (`mat3 a, b[2]` vs `mat3 a[4], b`), not
             // from the first declarator's bracket shape.
-            let mut inherited_ty: Option<&str> = None;
+            let mut inherited_ty: Option<String> = None;
             for segment in split_top_level(&stripped_body[i + 1..close]) {
                 // Only the first `;` clause of a segment can declare (a
                 // for-header's init); later clauses are cond/increment.
@@ -4868,9 +5018,10 @@ fn vector_and_indexed_widths(
                 // `type_width` also returns > 0 for any digit-ending token
                 // (`v_TexCoord2`, `g_Texture1`), which in a call-argument
                 // list is a variable, not a type.
-                let first_is_type = is_known_type_token(first);
+                let first_r = resolve_typedef_alias(first, aliases);
+                let first_is_type = is_known_type_token(&first_r);
                 let width = if first_is_type {
-                    decl_indexed_width(first)
+                    decl_indexed_width(&first_r)
                 } else {
                     0
                 };
@@ -4890,11 +5041,11 @@ fn vector_and_indexed_widths(
                             && name
                                 .chars()
                                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-                            && !is_known_type_token(&name)
+                            && !is_known_type_token(&resolve_typedef_alias(&name, aliases))
                     });
                     if valid_decl {
                         inherited = Some(width);
-                        inherited_ty = Some(first);
+                        inherited_ty = Some(first_r.clone());
                         // `tokens` was consumed by the probe above via a
                         // fresh iterator in the closure; re-derive the
                         // name from the segment instead of recording
@@ -4910,12 +5061,12 @@ fn vector_and_indexed_widths(
                             // bracket groups before the `=` of the clause.
                             let decl_head = clause.split('=').next().unwrap_or(clause);
                             let nest = top_level_bracket_groups(decl_head);
-                            let elem = indexed_elem_width(first, nest > 0);
+                            let elem = indexed_elem_width(&first_r, nest > 0);
                             inherited_elem = Some(elem);
                             record(&name, elem, &mut elem_widths);
                             record(
                                 &name,
-                                width_after_indices(first, nest, 2),
+                                width_after_indices(&first_r, nest, 2),
                                 &mut nested_widths,
                             );
                         }
@@ -4952,7 +5103,7 @@ fn vector_and_indexed_widths(
                         // of a scalar component; matrix continuators
                         // landed on scalar at the second index instead of
                         // a column (`mat3 a, b[2]` → vec3).
-                        let (elem, nested) = match inherited_ty {
+                        let (elem, nested) = match inherited_ty.as_deref() {
                             Some(ty) => (
                                 indexed_elem_width(ty, nest > 0),
                                 width_after_indices(ty, nest, 2),
@@ -5553,8 +5704,17 @@ fn fix_mixed_ternary_for_bool(
     decl_types: &HashMap<String, &'static str>,
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
+    type_aliases: &HashMap<String, String>,
 ) -> Option<String> {
-    fix_mixed_ternary_for_bool_depth(s, bools, decl_types, struct_fields, var_structs, 0)
+    fix_mixed_ternary_for_bool_depth(
+        s,
+        bools,
+        decl_types,
+        struct_fields,
+        var_structs,
+        0,
+        type_aliases,
+    )
 }
 
 fn fix_mixed_ternary_for_bool_depth(
@@ -5564,6 +5724,7 @@ fn fix_mixed_ternary_for_bool_depth(
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
     nest_depth: usize,
+    type_aliases: &HashMap<String, String>,
 ) -> Option<String> {
     if nest_depth >= 64 {
         return None;
@@ -5616,12 +5777,20 @@ fn fix_mixed_ternary_for_bool_depth(
                     struct_fields,
                     var_structs,
                     nest_depth + 1,
+                    type_aliases,
                 )
                 .unwrap_or_else(|| b.to_string()),
             )
         } else if rhs_is_numeric_rvalue(b, bools, decl_types) {
-            let converted =
-                convert_bool_rvalue_typed(b, bools, "float", struct_fields, var_structs, None);
+            let converted = convert_bool_rvalue_typed(
+                b,
+                bools,
+                "float",
+                struct_fields,
+                var_structs,
+                None,
+                type_aliases,
+            );
             let ct = converted.trim();
             if ct.starts_with("bool(") && call_spans_whole_expression(ct) {
                 BranchKind::Numeric(converted)
@@ -6039,6 +6208,7 @@ fn bool_rvalue_conversion(
         None,
         &HashMap::new(),
         &HashMap::new(),
+        &HashMap::new(),
     )
 }
 
@@ -6056,6 +6226,7 @@ fn bool_rvalue_conversion_typed(
     fn_ret_ty: Option<&str>,
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
+    type_aliases: &HashMap<String, String>,
 ) -> String {
     // Runs even with zero declared bool variables: a comparison/logical
     // rvalue needs conversion on its own (`float x = a > b;` ->
@@ -6067,8 +6238,11 @@ fn bool_rvalue_conversion_typed(
         None => (line, String::new()),
     };
     let is_decl_type = |t: &str| {
+        // Alias-typed declarations (`myb b = …`, `myi x = …`) count
+        // by their canonical type.
+        let r = resolve_typedef_alias(t, type_aliases);
         matches!(
-            t,
+            r.as_str(),
             "bool"
                 | "float"
                 | "int"
@@ -6103,12 +6277,18 @@ fn bool_rvalue_conversion_typed(
                 | "mat4"
         )
     };
-    let is_bool_type =
-        |t: &str| t == "bool" || t.starts_with("bvec") || (t.starts_with("bool") && t.len() > 4);
+    let is_bool_type = |t: &str| {
+        let r = resolve_typedef_alias(t, type_aliases);
+        r == "bool" || r.starts_with("bvec") || (r.starts_with("bool") && r.len() > 4)
+    };
     // Target conversion family: an `int`/`uint` target takes `int(flag)` /
     // `uint(flag)` (a `float(flag)` store is rejected by naga there); every
     // other numeric target takes `float(flag)`.
     let conv_of_decl_type = |t: &str| -> &'static str {
+        // Alias-typed targets (`myi x = flag;`) convert through
+        // their canonical family, like the builtin spellings.
+        let r = resolve_typedef_alias(t, type_aliases);
+        let t = r.as_str();
         if t == "int" || t.starts_with("ivec") || t.starts_with("int") {
             "int"
         } else if t == "uint" || t.starts_with("uvec") || t.starts_with("uint") {
@@ -6533,6 +6713,7 @@ fn bool_rvalue_conversion_typed(
                         "float",
                         struct_fields,
                         var_structs,
+                        type_aliases,
                     )
                 } else {
                     trimmed.to_string()
@@ -6557,6 +6738,7 @@ fn bool_rvalue_conversion_typed(
                     struct_fields,
                     var_structs,
                     a.target_ty.as_deref().or(Some(cast)),
+                    type_aliases,
                 );
                 format!("{cast}({inner})")
             } else if whole_cast_ctor(trimmed, cast) {
@@ -6585,6 +6767,7 @@ fn bool_rvalue_conversion_typed(
                     struct_fields,
                     var_structs,
                     Some(cast),
+                    type_aliases,
                 )
             } else if rhs_is_bool_producing(trimmed, bools) {
                 match fix_mixed_ternary_for_bool(
@@ -6593,6 +6776,7 @@ fn bool_rvalue_conversion_typed(
                     decl_types,
                     struct_fields,
                     var_structs,
+                    type_aliases,
                 ) {
                     // Rescan interiors of the fixed ternary too: a bool
                     // branch carrying call/bracket arithmetic
@@ -6606,6 +6790,7 @@ fn bool_rvalue_conversion_typed(
                             "float",
                             struct_fields,
                             var_structs,
+                            type_aliases
                         )
                     ),
                     // Rescan call/bracket interiors (`isEnabled(flag *
@@ -6619,6 +6804,7 @@ fn bool_rvalue_conversion_typed(
                             "float",
                             struct_fields,
                             var_structs,
+                            type_aliases
                         )
                     ),
                 }
@@ -6630,6 +6816,7 @@ fn bool_rvalue_conversion_typed(
                     struct_fields,
                     var_structs,
                     Some(cast),
+                    type_aliases,
                 );
                 let inner_trim = inner.trim();
                 if whole_cast_ctor(inner_trim, cast) {
@@ -6646,6 +6833,7 @@ fn bool_rvalue_conversion_typed(
                         "float",
                         struct_fields,
                         var_structs,
+                        type_aliases
                     )
                 )
             }
@@ -6667,6 +6855,7 @@ fn bool_rvalue_conversion_typed(
                     decl_types,
                     struct_fields,
                     var_structs,
+                    type_aliases,
                 ) {
                     // Rescan the fixed ternary's call/bracket interiors
                     // like the verbatim arm below: branch unification
@@ -6683,6 +6872,7 @@ fn bool_rvalue_conversion_typed(
                         bools,
                         struct_fields,
                         var_structs,
+                        type_aliases,
                     ),
                     None => {
                         // Verbatim except for rescanning call/bracket
@@ -6709,6 +6899,7 @@ fn bool_rvalue_conversion_typed(
                             bools,
                             struct_fields,
                             var_structs,
+                            type_aliases,
                         );
                         if rescanned.trim() == trimmed {
                             continue;
@@ -6731,6 +6922,7 @@ fn bool_rvalue_conversion_typed(
                     bools,
                     struct_fields,
                     var_structs,
+                    type_aliases,
                 );
                 if rescanned.trim() == trimmed {
                     continue;
@@ -6744,6 +6936,7 @@ fn bool_rvalue_conversion_typed(
                     struct_fields,
                     var_structs,
                     a.target_ty.as_deref(),
+                    type_aliases,
                 );
                 let inner_trim = inner.trim();
                 if inner_trim.starts_with("bool(") && call_spans_whole_expression(inner_trim) {
@@ -6760,6 +6953,7 @@ fn bool_rvalue_conversion_typed(
                 struct_fields,
                 var_structs,
                 a.target_ty.as_deref(),
+                type_aliases,
             )
         };
         if converted == rhs.trim() {
@@ -6782,8 +6976,13 @@ fn bool_rvalue_conversion_typed(
     // RHS ranges are already wrapped and the pass is idempotent
     // there (`int(…)` contents are left alone).
     out.push_str(&code[last..]);
-    let wrapped =
-        wrap_bool_producing_bracket_indices_typed(&out, bools, struct_fields, var_structs);
+    let wrapped = wrap_bool_producing_bracket_indices_typed(
+        &out,
+        bools,
+        struct_fields,
+        var_structs,
+        type_aliases,
+    );
     if !changed && wrapped == out {
         return line.to_string();
     }
@@ -6797,7 +6996,13 @@ fn bool_rvalue_conversion_typed(
 /// innermost-first; a content that is already a whole `int(...)` call
 /// (or a plain numeric/identifier index) is left alone.
 fn wrap_bool_producing_bracket_indices(s: &str) -> String {
-    wrap_bool_producing_bracket_indices_typed(s, &HashSet::new(), &HashMap::new(), &HashMap::new())
+    wrap_bool_producing_bracket_indices_typed(
+        s,
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
 }
 
 /// [`wrap_bool_producing_bracket_indices`] with the caller's bool/struct
@@ -6810,6 +7015,7 @@ fn wrap_bool_producing_bracket_indices_typed(
     bools: &HashSet<String>,
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
+    type_aliases: &HashMap<String, String>,
 ) -> String {
     // Depth-capped recursion (like the negate passes): one level per
     // nested `[`, so a crafted `a[[[[…` thousands deep overflowed
@@ -6821,6 +7027,7 @@ fn wrap_bool_producing_bracket_indices_typed(
         bools: &HashSet<String>,
         struct_fields: &StructFieldTypes,
         var_structs: &StructVarTypes,
+        type_aliases: &HashMap<String, String>,
     ) -> String {
         if depth >= 64 {
             return s.to_string();
@@ -6858,6 +7065,7 @@ fn wrap_bool_producing_bracket_indices_typed(
                 bools,
                 struct_fields,
                 var_structs,
+                type_aliases,
             );
             // Detection strips grouping parens around the whole content.
             let mut probe = inner.trim();
@@ -6896,8 +7104,8 @@ fn wrap_bool_producing_bracket_indices_typed(
                 j += 1;
             }
             out.push_str(&s[last..=i]);
-            let bare_bool =
-                !already_int && is_bare_bool_index(probe, bools, struct_fields, var_structs);
+            let bare_bool = !already_int
+                && is_bare_bool_index(probe, bools, struct_fields, var_structs, type_aliases);
             if (found || bare_bool) && !already_int {
                 out.push_str("int(");
                 out.push_str(&inner);
@@ -6912,7 +7120,7 @@ fn wrap_bool_producing_bracket_indices_typed(
         out.push_str(&s[last..]);
         out
     }
-    process(s, 0, bools, struct_fields, var_structs)
+    process(s, 0, bools, struct_fields, var_structs, type_aliases)
 }
 
 /// Whether a paren-stripped bracket content is a bare bool: a
@@ -6929,6 +7137,7 @@ fn is_bare_bool_index(
     bools: &HashSet<String>,
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
+    type_aliases: &HashMap<String, String>,
 ) -> bool {
     if matches!(probe, "true" | "false") {
         return true;
@@ -6977,10 +7186,19 @@ fn is_bare_bool_index(
                 let Some(cur) = elem_ty.as_deref() else {
                     return false;
                 };
-                let Some(raw) = struct_field_raw_type(struct_fields, cur, field) else {
+                // Typedef spellings resolve at every step: a field
+                // typed through an alias (`myb ok;`, `Alias inner;`)
+                // stores/loads its canonical type, and an indexed
+                // intermediate (`s.items[0].ok`) keeps the element
+                // type through the bracket where the next member
+                // step reads it.
+                let cur_r = resolve_typedef_alias(cur, type_aliases);
+                let Some(raw) = struct_field_raw_type(struct_fields, &cur_r, field)
+                    .or_else(|| struct_field_raw_type(struct_fields, cur, field))
+                else {
                     return false;
                 };
-                elem_ty = Some(raw.to_string());
+                elem_ty = Some(resolve_typedef_alias(raw, type_aliases));
                 pos = field_end;
             }
             b'[' => {
@@ -6994,14 +7212,28 @@ fn is_bare_bool_index(
             _ => return false,
         }
     }
-    saw_step && matches!(elem_ty.as_deref(), Some("bool" | "bool1"))
+    saw_step
+        && matches!(
+            elem_ty
+                .as_deref()
+                .map(|t| resolve_typedef_alias(t, type_aliases)),
+            Some(ref t) if t == "bool" || t == "bool1"
+        )
 }
 
 /// Converts one rvalue: comparison/logical groups via [`wrap_compound_rhs`],
 /// then bare known-bool operands in arithmetic position.
 #[allow(dead_code)] // test/entry compat wrapper
 fn convert_bool_rvalue(rhs: &str, bools: &HashSet<String>, conv: &str) -> String {
-    convert_bool_rvalue_typed(rhs, bools, conv, &HashMap::new(), &HashMap::new(), None)
+    convert_bool_rvalue_typed(
+        rhs,
+        bools,
+        conv,
+        &HashMap::new(),
+        &HashMap::new(),
+        None,
+        &HashMap::new(),
+    )
 }
 
 fn convert_bool_rvalue_typed(
@@ -7014,6 +7246,7 @@ fn convert_bool_rvalue_typed(
     // brace-initializer elements per struct field / element type
     // (bool fields stay bool) in the passes below.
     target_ty: Option<&str>,
+    type_aliases: &HashMap<String, String>,
 ) -> String {
     let trimmed = rhs.trim();
     if trimmed.is_empty() {
@@ -7028,8 +7261,23 @@ fn convert_bool_rvalue_typed(
     // bare bool arguments are handled by the call-frame logic below.
     out = wrap_numeric_ctor_comparison_args(&out, struct_fields, 0);
     out = wrap_brace_init_comparison_elements(&out, conv, struct_fields, target_ty, 0);
-    out = wrap_bool_producing_bracket_indices_typed(&out, bools, struct_fields, var_structs);
-    wrap_bare_bool_operands_typed_depth(&out, bools, conv, struct_fields, var_structs, target_ty, 0)
+    out = wrap_bool_producing_bracket_indices_typed(
+        &out,
+        bools,
+        struct_fields,
+        var_structs,
+        type_aliases,
+    );
+    wrap_bare_bool_operands_typed_depth(
+        &out,
+        bools,
+        conv,
+        struct_fields,
+        var_structs,
+        target_ty,
+        0,
+        type_aliases,
+    )
 }
 
 /// Rescans the index brackets inside an already-wrapped bool chain
@@ -7047,7 +7295,14 @@ fn wrap_bool_chain_indices_typed(
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
 ) -> String {
-    wrap_bool_chain_indices_conv(chain, bools, "float", struct_fields, var_structs)
+    wrap_bool_chain_indices_conv(
+        chain,
+        bools,
+        "float",
+        struct_fields,
+        var_structs,
+        &HashMap::new(),
+    )
 }
 
 /// [`wrap_bool_chain_indices_typed`] with the caller's conversion for
@@ -7063,8 +7318,17 @@ fn wrap_bool_chain_indices_conv(
     conv: &str,
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
+    type_aliases: &HashMap<String, String>,
 ) -> String {
-    wrap_bool_chain_indices_conv_depth(chain, bools, conv, struct_fields, var_structs, 0)
+    wrap_bool_chain_indices_conv_depth(
+        chain,
+        bools,
+        conv,
+        struct_fields,
+        var_structs,
+        0,
+        type_aliases,
+    )
 }
 fn wrap_bool_chain_indices_conv_depth(
     chain: &str,
@@ -7074,6 +7338,7 @@ fn wrap_bool_chain_indices_conv_depth(
     var_structs: &StructVarTypes,
     // Named unlike the bracket-depth local below, which shadows it.
     rec_depth: usize,
+    type_aliases: &HashMap<String, String>,
 ) -> String {
     // Paren-interior recursion (and the mutual bool-call recursion
     // through `wrap_bare_bool_operands_typed_depth`) is one frame per
@@ -7105,6 +7370,7 @@ fn wrap_bool_chain_indices_conv_depth(
                         var_structs,
                         None,
                         rec_depth + 1,
+                        type_aliases,
                     );
                     let inner = wrapped
                         .strip_prefix("__tp_bool_call__(")
@@ -7119,6 +7385,7 @@ fn wrap_bool_chain_indices_conv_depth(
                         bools,
                         struct_fields,
                         var_structs,
+                        type_aliases,
                     );
                     out.push_str(&inner);
                 } else {
@@ -7129,6 +7396,7 @@ fn wrap_bool_chain_indices_conv_depth(
                         struct_fields,
                         var_structs,
                         rec_depth + 1,
+                        type_aliases,
                     ));
                 }
                 out.push(')');
@@ -7163,6 +7431,7 @@ fn wrap_bool_chain_indices_conv_depth(
                     var_structs,
                     None,
                     rec_depth + 1,
+                    type_aliases,
                 );
                 // Bool-producing index interiors (`arr[a && b]`) wrap
                 // through `int(…)` after the bare-operand rescan (which
@@ -7174,6 +7443,7 @@ fn wrap_bool_chain_indices_conv_depth(
                     bools,
                     struct_fields,
                     var_structs,
+                    type_aliases,
                 );
                 let interior = seg
                     .strip_prefix('[')
@@ -7551,7 +7821,16 @@ fn wrap_bare_bool_operands_typed(
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
 ) -> String {
-    wrap_bare_bool_operands_typed_depth(s, bools, conv, struct_fields, var_structs, None, 0)
+    wrap_bare_bool_operands_typed_depth(
+        s,
+        bools,
+        conv,
+        struct_fields,
+        var_structs,
+        None,
+        0,
+        &HashMap::new(),
+    )
 }
 fn wrap_bare_bool_operands_typed_depth(
     s: &str,
@@ -7564,6 +7843,7 @@ fn wrap_bare_bool_operands_typed_depth(
     // rvalue conversion (rescans type elements by `conv` as before).
     brace_target: Option<&str>,
     depth: usize,
+    type_aliases: &HashMap<String, String>,
 ) -> String {
     // Mutual recursion with `wrap_bool_chain_indices_conv_depth`
     // (extended-chain rescans): past the shared cap, fail soft to
@@ -7995,6 +8275,7 @@ fn wrap_bare_bool_operands_typed_depth(
                         struct_fields,
                         var_structs,
                         depth + 1,
+                        type_aliases,
                     ))
                 } else {
                     None
@@ -8203,6 +8484,7 @@ fn wrap_bare_bool_operands_typed_depth(
                         struct_fields,
                         var_structs,
                         depth + 1,
+                        type_aliases,
                     )),
                 }
                 out.push(')');
@@ -9488,6 +9770,7 @@ fn negate_non_bool(
         decl_types,
         &HashMap::new(),
         &HashMap::new(),
+        &HashMap::new(),
     )
 }
 
@@ -9501,6 +9784,7 @@ fn negate_non_bool_typed(
     decl_types: &HashMap<String, &'static str>,
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
+    type_aliases: &HashMap<String, String>,
 ) -> String {
     negate_non_bool_inner(
         line,
@@ -9512,6 +9796,7 @@ fn negate_non_bool_typed(
         struct_fields,
         var_structs,
         0,
+        type_aliases,
     )
 }
 
@@ -9526,6 +9811,7 @@ fn negate_non_bool_inner(
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
     depth: usize,
+    type_aliases: &HashMap<String, String>,
 ) -> String {
     // Cap the per-`!()`-nesting recursion: `!(!(!…))` thousands deep
     // recursed once per layer before any bracket guard ran and
@@ -9673,6 +9959,7 @@ fn negate_non_bool_inner(
                     struct_fields,
                     var_structs,
                     depth + 1,
+                    type_aliases,
                 );
                 &operand_owned
             } else {
@@ -9963,13 +10250,18 @@ fn negate_non_bool_inner(
                             | "mat4"
                     )
                 };
-                if tokens.len() - type_idx >= 2 && type_tok.is_some_and(|t| is_decl_type(t)) {
+                let type_r = type_tok.map(|t| resolve_typedef_alias(t, type_aliases));
+                if tokens.len() - type_idx >= 2
+                    && type_r.as_deref().is_some_and(|t| is_decl_type(t))
+                {
                     // Declaration: `bool b = …` / `const bool b = …` / `float x = …`.
                     // An `int`/`uint` declaration takes `int(!bool(h))` /
                     // `uint(!bool(h))`, not the float form (naga rejects a
                     // float store into an integer target).
-                    let is_bool_ty = type_tok.is_some_and(|t| is_bool_type_name(t, struct_fields));
-                    let conv = match type_tok.unwrap_or("float") {
+                    let is_bool_ty = type_r
+                        .as_deref()
+                        .is_some_and(|t| is_bool_type_name(t, struct_fields));
+                    let conv = match type_r.as_deref().unwrap_or("float") {
                         t if t == "int" || t.starts_with("ivec") || t.starts_with("int") => "int",
                         t if t == "uint" || t.starts_with("uvec") || t.starts_with("uint") => {
                             "uint"
@@ -10854,6 +11146,26 @@ fn is_scalar_typed_expr_depth(
 /// classification reads a width-1 callee as a scalar call (a variable
 /// can never be called, so the encoding cannot alias a variable use).
 fn scalar_returning_fn_names(body: &str) -> HashSet<String> {
+    scalar_returning_fn_names_with_aliases(body, &HashMap::new())
+}
+
+/// `|alias1|alias2` (sorted) for the aliases in `aliases` whose
+/// canonical type satisfies `pred` — the suffix joining a regex
+/// type alternation so alias-typed declarations match beside the
+/// builtin spellings.
+fn alias_alt_suffix(aliases: &HashMap<String, String>, pred: impl Fn(&str) -> bool) -> String {
+    let mut names: Vec<&String> = aliases
+        .keys()
+        .filter(|a| pred(&resolve_typedef_alias(a, aliases)))
+        .collect();
+    names.sort();
+    names.iter().map(|n| format!("|{n}")).collect()
+}
+
+fn scalar_returning_fn_names_with_aliases(
+    body: &str,
+    aliases: &HashMap<String, String>,
+) -> HashSet<String> {
     let collect = |pat: &str, set: &mut HashSet<String>| {
         if let Ok(re) = Regex::new(pat) {
             for c in re.captures_iter(body) {
@@ -10866,15 +11178,21 @@ fn scalar_returning_fn_names(body: &str) -> HashSet<String> {
     // ends in neither `;` nor `}`) was never recorded.
     let quals =
         r"(?m)(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*";
+    // Typedef-alias returns count by their canonical family
+    // (`typedef float myf; myf getS()` is a scalar return).
+    let scalar_alt = alias_alt_suffix(aliases, |r| matches!(r, "float" | "int" | "uint" | "bool"));
+    let vector_alt = alias_alt_suffix(aliases, |r| {
+        type_width(r) > 1 || crate::shader_preprocessor::parse_matrix_dims(r).is_some()
+    });
     let mut scalar = HashSet::new();
     let mut other = HashSet::new();
     collect(
-        &format!(r"{quals}(?:float|int|uint|bool)\s+(\w+)\s*\("),
+        &format!(r"{quals}(?:float|int|uint|bool{scalar_alt})\s+(\w+)\s*\("),
         &mut scalar,
     );
     collect(
         &format!(
-            r"{quals}(?:vec[234]|ivec[234]|uvec[234]|bvec[234]|float[234]|int[234]|uint[234]|bool[234]|mat[234])\s+(\w+)\s*\("
+            r"{quals}(?:vec[234]|ivec[234]|uvec[234]|bvec[234]|float[234]|int[234]|uint[234]|bool[234]|mat[234]{vector_alt})\s+(\w+)\s*\("
         ),
         &mut other,
     );
@@ -10903,17 +11221,30 @@ fn scalar_returning_fn_names(body: &str) -> HashSet<String> {
 /// a scalar return, or with two different vector widths, is excluded as
 /// ambiguous.
 fn vector_returning_fn_widths(body: &str) -> HashMap<String, usize> {
+    vector_returning_fn_widths_with_aliases(body, &HashMap::new())
+}
+
+fn vector_returning_fn_widths_with_aliases(
+    body: &str,
+    aliases: &HashMap<String, String>,
+) -> HashMap<String, usize> {
     let quals =
         r"(?m)(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*";
+    // Alias returns count by canonical family on both sides of the
+    // scalar/vector ambiguity split.
+    let scalar_alt = alias_alt_suffix(aliases, |r| matches!(r, "float" | "int" | "uint" | "bool"));
+    let vector_alt = alias_alt_suffix(aliases, |r| type_width(r) > 1);
     let mut scalar_all: HashSet<String> = HashSet::new();
-    if let Ok(re) = Regex::new(&format!(r"{quals}(?:float|int|uint|bool)\s+(\w+)\s*\(")) {
+    if let Ok(re) = Regex::new(&format!(
+        r"{quals}(?:float|int|uint|bool{scalar_alt})\s+(\w+)\s*\("
+    )) {
         for c in re.captures_iter(body) {
             scalar_all.insert(c[1].to_string());
         }
     }
     let mut widths: HashMap<String, Option<usize>> = HashMap::new();
     if let Ok(re) = Regex::new(&format!(
-        r"{quals}(vec[234]|ivec[234]|uvec[234]|bvec[234]|float[234]|int[234]|uint[234]|bool[234])\s+(\w+)\s*\("
+        r"{quals}(vec[234]|ivec[234]|uvec[234]|bvec[234]|float[234]|int[234]|uint[234]|bool[234]{vector_alt})\s+(\w+)\s*\("
     )) {
         for c in re.captures_iter(body) {
             let name = &c[2];
@@ -10922,7 +11253,7 @@ fn vector_returning_fn_widths(body: &str) -> HashMap<String, usize> {
             {
                 continue;
             }
-            let w = type_width(&c[1]);
+            let w = type_width(&resolve_typedef_alias(&c[1], aliases));
             if w <= 1 {
                 continue;
             }
@@ -14192,10 +14523,25 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
         // Stopping at `out vec4 out_FragColor;` (the first non-directive) would
         // put the globals before body `#define`s they may depend on.
         let code = t.split("//").next().unwrap_or(t).trim();
+        // Comment-masked twin of this line for the struct checks
+        // below: a comment-led header (`/*c*/ struct S {`), a
+        // trailing block comment carrying braces/semicolons
+        // (`struct /* { ; */ S`), or a trailing unterminated block
+        // comment all defeated the raw-text checks (the bare-start
+        // test read comment braces as code and stopped; a
+        // comment-led definition never matched at all). Masking
+        // starts outside a block comment (the branches above
+        // consumed in-comment lines); the end state seeds the peek
+        // below so peeked lines inside this line's trailing comment
+        // stay masked there too.
+        let mut line_mask_in_block = false;
+        let masked_code_full = mask_comments_line_stateful(line, &mut line_mask_in_block);
+        let masked_code = masked_code_full.trim();
         if in_struct_def {
             globals_at += line.len();
-            struct_depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
-            if code.contains('{') {
+            struct_depth +=
+                masked_code.matches('{').count() as i32 - masked_code.matches('}').count() as i32;
+            if masked_code.contains('{') {
                 struct_opened = true;
             }
             if struct_opened && struct_depth <= 0 {
@@ -14205,16 +14551,17 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
             }
             continue;
         }
-        if struct_def_brace(code) {
+        if struct_def_brace(masked_code) {
             globals_at += line.len();
-            struct_depth = code.matches('{').count() as i32 - code.matches('}').count() as i32;
+            struct_depth =
+                masked_code.matches('{').count() as i32 - masked_code.matches('}').count() as i32;
             if struct_depth > 0 {
                 in_struct_def = true;
                 struct_opened = true;
             }
             continue;
         }
-        if struct_bare_start(code) {
+        if struct_bare_start(masked_code) {
             // Peek the following code lines: only a following `{`
             // (after the optional struct name) makes this a definition
             // to skip — a wrapped struct-returning header stays a stop.
@@ -14225,9 +14572,9 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
             // a name/brace split across blank/comment lines or wrapped
             // (`struct\nS\n{`) still lands the brace — stopping at the
             // first `{`/`;` line, which decides the shape.
-            let mut probe = code.to_string();
+            let mut probe = masked_code.to_string();
             let mut peeked = 0usize;
-            let mut peek_in_block_comment = false;
+            let mut peek_in_block_comment = line_mask_in_block;
             for ahead in scan_lines[line_idx..].iter() {
                 let masked = mask_comments_line_stateful(ahead, &mut peek_in_block_comment);
                 let ahead_code = masked.trim();
@@ -14239,7 +14586,7 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
                 peeked += 1;
                 if ahead_code.contains('{')
                     || ahead_code.contains(';')
-                    || peeked >= 8
+                    || peeked >= 64
                     || struct_def_brace(&probe)
                 {
                     break;
@@ -17300,6 +17647,7 @@ mod tests {
             "float",
             &HashMap::new(),
             &HashMap::new(),
+            &HashMap::new(),
         );
         assert_eq!(out, deep_paren, "{out}");
         let deep_call = format!("{}flag * 2.0{}", "isEnabled(".repeat(200), ")".repeat(200));
@@ -17938,12 +18286,48 @@ mod round54_tests {
         );
         let mut vs: StructVarTypes = HashMap::new();
         vs.insert("b".to_string(), "Bag".to_string());
-        assert!(is_bare_bool_index("b.items[0].ok", &bools, &sf, &vs));
-        assert!(is_bare_bool_index("b.flags[i]", &bools, &sf, &vs));
-        assert!(is_bare_bool_index("flags[i]", &bools, &sf, &vs));
-        assert!(!is_bare_bool_index("b.vals[i]", &bools, &sf, &vs));
-        assert!(!is_bare_bool_index("b.items[0]", &bools, &sf, &vs));
-        let out = wrap_bool_producing_bracket_indices_typed("arr[b.items[0].ok]", &bools, &sf, &vs);
+        assert!(is_bare_bool_index(
+            "b.items[0].ok",
+            &bools,
+            &sf,
+            &vs,
+            &HashMap::new()
+        ));
+        assert!(is_bare_bool_index(
+            "b.flags[i]",
+            &bools,
+            &sf,
+            &vs,
+            &HashMap::new()
+        ));
+        assert!(is_bare_bool_index(
+            "flags[i]",
+            &bools,
+            &sf,
+            &vs,
+            &HashMap::new()
+        ));
+        assert!(!is_bare_bool_index(
+            "b.vals[i]",
+            &bools,
+            &sf,
+            &vs,
+            &HashMap::new()
+        ));
+        assert!(!is_bare_bool_index(
+            "b.items[0]",
+            &bools,
+            &sf,
+            &vs,
+            &HashMap::new()
+        ));
+        let out = wrap_bool_producing_bracket_indices_typed(
+            "arr[b.items[0].ok]",
+            &bools,
+            &sf,
+            &vs,
+            &HashMap::new(),
+        );
         assert_eq!(out, "arr[int(b.items[0].ok)]");
     }
 
@@ -17985,5 +18369,62 @@ mod round54_tests {
         let global_at = out.find("tp_local").expect("localized global inserted");
         assert!(global_at > def_at, "{out}");
         assert!(out.find("S {").expect("brace kept") < global_at, "{out}");
+    }
+
+    #[test]
+    fn round55_localize_peek_comment_led_and_trailing_comment_structs() {
+        let vert = "varying vec4 v_P;\nvoid main() { v_P = vec4(1.0); }\n";
+        // Comment-led definition on one line: the raw-text struct
+        // checks never matched `/*c*/ struct …`, so globals landed
+        // before the definition.
+        let frag = "#version 450\n/*c*/ struct S { float f; };\nvarying vec2 v_P;\nvoid main() { v_P = vec2(1.0); }\n";
+        let out = localize_fragment_varyings(vert, frag);
+        let global_at = out.find("tp_local").expect("localized global inserted");
+        assert!(global_at > out.find("};").expect("struct close"), "{out}");
+        assert!(
+            out.find("struct S {").expect("def kept") < global_at,
+            "{out}"
+        );
+        // Trailing unterminated block comment on the bare-start
+        // line: the name/brace sit after the comment closes on the
+        // next line; the peek inherits the in-comment state.
+        let frag = "#version 450\nstruct /* open\nstill comment */ S {\n float f;\n};\nvarying vec2 v_P;\nvoid main() { v_P = vec2(1.0); }\n";
+        let out = localize_fragment_varyings(vert, frag);
+        let global_at = out.find("tp_local").expect("localized global inserted");
+        assert!(global_at > out.find("};").expect("struct close"), "{out}");
+    }
+
+    #[test]
+    fn round55_alias_typed_decls_and_split_alias_headers() {
+        // Alias-typed bool variable: the bare-bool conversion sees
+        // it (bools scan resolves the alias).
+        let out = fixup_hlsl_source("typedef bool myb;\nmyb flag;\nfloat x = flag * 2.0;\n");
+        assert!(out.contains("float(flag)"), "{out}");
+        // Alias-typed int declaration target: `int(!bool(h))`, not
+        // the float form.
+        let out = fixup_hlsl_source("typedef int myi;\nmyi x = !h;\n");
+        assert!(out.contains("int(!bool(h))"), "{out}");
+        // Split alias header (`myb\nf()`): the return stays
+        // bool-typed through the pending-header path.
+        let out = fixup_hlsl_source("typedef bool myb;\nmyb\nf() { return !h; }\n");
+        assert!(out.contains("return !bool(h);"), "{out}");
+        // Alias widths: variables and function returns declared
+        // through typedef aliases record their canonical widths.
+        let aliases = typedef_type_aliases("typedef vec2 v2;\ntypedef vec4 v4;\n");
+        let (widths, _, _) =
+            vector_and_indexed_widths_with_aliases("typedef vec2 v2;\nv2 d;\nv2 e, f;\n", &aliases);
+        assert_eq!(widths.get("d"), Some(&2), "{widths:?}");
+        assert_eq!(widths.get("e"), Some(&2), "{widths:?}");
+        assert_eq!(widths.get("f"), Some(&2), "{widths:?}");
+        let fw = vector_returning_fn_widths_with_aliases(
+            "typedef vec4 v4;\nv4 getW() { return vec4(1.0); }\n",
+            &aliases,
+        );
+        assert_eq!(fw.get("getW"), Some(&4), "{fw:?}");
+        let sc = scalar_returning_fn_names_with_aliases(
+            "typedef float myf;\nmyf getS() { return 1.0; }\n",
+            &typedef_type_aliases("typedef float myf;\n"),
+        );
+        assert!(sc.contains("getS"), "{sc:?}");
     }
 }

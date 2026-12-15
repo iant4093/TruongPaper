@@ -392,6 +392,56 @@ describe('SettingsView updates (round-37 #14)', () => {
     await vi.waitFor(() => expect(getSettingsBusyState().progress).toBeNull());
   });
 
+  it('round-55 #96: HOSTILE progress KB/total twins — negative and string totals fall back to the KB line, null/object downloaded reads as 0, and KB values round (1536→2 KB, 512→1 KB, negative→0 KB); never NaN/Infinity text', async () => {
+    availableMock.mockReturnValue(FAKE_UPDATE);
+    let progressCb: ((downloaded: number, total: number | null) => void) | null = null;
+    let releaseInstall!: () => void;
+    const installGate = new Promise<void>((resolve) => { releaseInstall = resolve; });
+    installMock.mockImplementation(((cb: (downloaded: number, total: number | null) => void) => {
+      progressCb = cb;
+      return installGate;
+    }) as never);
+    await renderSettings();
+    const installBtn = () => screen.getByRole('button', { name: /Install 9\.9\.9/ }) as HTMLButtonElement;
+    await act(async () => { fireEvent.click(installBtn()); });
+    expect(typeof progressCb).toBe('function');
+    const fire = async (downloaded: unknown, total: unknown) => {
+      await act(async () => { (progressCb as unknown as (d: unknown, t: unknown) => void)(downloaded, total); });
+    };
+    try {
+      // Negative total → KB fallback.
+      await fire(2048, -100);
+      expect(screen.getByText('2 KB downloaded')).toBeTruthy();
+      // String total → KB fallback (non-number total sanitizes to null).
+      await fire(2048, '100');
+      expect(screen.getByText('2 KB downloaded')).toBeTruthy();
+      // Null total → KB fallback (the documented unknown-total shape).
+      await fire(2048, null);
+      expect(screen.getByText('2 KB downloaded')).toBeTruthy();
+      // KB rounding: 1536 B = 1.5 KB → 2 KB; 512 B = 0.5 KB → 1 KB.
+      await fire(1536, null);
+      expect(screen.getByText('2 KB downloaded')).toBeTruthy();
+      await fire(512, null);
+      expect(screen.getByText('1 KB downloaded')).toBeTruthy();
+      // Negative downloaded in KB mode → clamped 0 KB (never "-0 KB"/negative).
+      await fire(-50, null);
+      expect(screen.getByText('0 KB downloaded')).toBeTruthy();
+      // Null/object downloaded with a sane total → 0%.
+      await fire(null, 100);
+      expect(screen.getByText('0% downloaded')).toBeTruthy();
+      await fire({}, 100);
+      expect(screen.getByText('0% downloaded')).toBeTruthy();
+      await fire(undefined, 100);
+      expect(screen.getByText('0% downloaded')).toBeTruthy();
+      // Sane percent still exact after the hostile run.
+      await fire(250, 1000);
+      expect(screen.getByText('25% downloaded')).toBeTruthy();
+    } finally {
+      await act(async () => { releaseInstall(); });
+    }
+    await vi.waitFor(() => expect(getSettingsBusyState().progress).toBeNull());
+  });
+
   it('round-42 #96: subscription callback capture — found flow asserts Install button, notes <pre>, progress percentage + KB subtitle, and null clears both', async () => {
     let captured: ((u: unknown) => void) | null = null;
     onUpdateChangeMock.mockImplementation(((fn: (u: unknown) => void) => {

@@ -129,6 +129,29 @@ describe('replaceWallpaper', () => {
     expect(moved.map((w) => w.wallpaperId)).toEqual(['a', 'c', 'b']);
     expect(moved.map((w) => w.title)).toEqual(['Alpha', 'Charlie', 'Zebra']);
   });
+
+  it('round-55 #94 HOSTILE replaceWallpaper: hostile CURRENT entries are kept (upsert guard, passes today), but hostile LISTED entries and a non-array listed must degrade to no-match — currently `listed.find((w) => w.wallpaperId === id)` reads ids UNGUARDED, so a throwing/null entry ahead of the target (or a null listed) throws out of the replacer instead of replacing — KEPT prod-owned failure', () => {
+    const throwingEntry: Record<string, unknown> = { title: 'Hostile55' };
+    Object.defineProperty(throwingEntry, 'wallpaperId', {
+      configurable: true,
+      get() { throw new Error('hostile replace55'); },
+    });
+    const current = [throwingEntry, item('a', 'Alpha'), item('b', 'Bravo')] as never[];
+    // Hostile in CURRENT: upsert's guarded filter keeps it (this leg passes).
+    const kept = replaceWallpaper(current as never, [item('b', 'BravoNew')], 'b');
+    expect(kept.indexOf(throwingEntry as never)).toBeGreaterThanOrEqual(0);
+    expect(kept.map((w) => { try { return w.wallpaperId; } catch { return 'hostile'; } }))
+      .toEqual(expect.arrayContaining(['hostile', 'a', 'b']));
+    expect(kept.find((w) => { try { return w.wallpaperId === 'b'; } catch { return false; } })?.title).toBe('BravoNew');
+    // Hostile in LISTED ahead of the target: must read as no-match and still replace.
+    const replaced = replaceWallpaper(current as never, [throwingEntry, item('b', 'BravoNew2')] as never, 'b');
+    expect(replaced.find((w) => { try { return w.wallpaperId === 'b'; } catch { return false; } })?.title).toBe('BravoNew2');
+    // Null/primitive listed entries ahead of the target: skipped, target replaced.
+    const skipped = replaceWallpaper(current as never, [null, 'primitive55', item('b', 'BravoNew3')] as never, 'b');
+    expect(skipped.find((w) => { try { return w.wallpaperId === 'b'; } catch { return false; } })?.title).toBe('BravoNew3');
+    // Non-array listed: current returned unchanged (identity, like the empty-list leg).
+    expect(replaceWallpaper(current as never, null as never, 'b')).toBe(current);
+  });
 });
 
 describe('load', () => {
@@ -246,7 +269,7 @@ describe('load', () => {
     invokeMock.mockImplementation(async (cmd) => { if (cmd === 'settings_get') throw new Error('boom'); return []; });
     await expect(useAppStore.getState().refreshAll()).rejects.toThrow('boom');
     expect(useAppStore.getState().loadFailed).toBe(true);
-    invokeMock.mockImplementation(async () => []);
+    invokeMock.mockImplementation(async (cmd) => (cmd === 'settings_get' ? { fpsCap: 60 } : []));
     await useAppStore.getState().refreshAll();
     expect(useAppStore.getState().loadFailed).toBe(false);
   });

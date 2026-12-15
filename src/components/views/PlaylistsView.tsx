@@ -29,6 +29,7 @@ export interface PlaylistExportFile {
   invalidPlaylists?: number;
   duplicatePlaylists?: number;
   invalidPresets?: number;
+  duplicatePresets?: number;
   overBudgetPresets?: number;
   /** Album sections dropped by the parser: a present-but-non-array
    *  `albumSlugs` section counts as one invalid/dropped entry instead of
@@ -657,10 +658,16 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
     return true;
   });
   const seenSlugs = new Set<string>();
+  // Canonical-null slugs are DROPPED (round-55): normalizeAlbumSlug's
+  // trimmed/lowercase fallback kept an unparseable slug ('a--b', '!!!',
+  // a trailing '/album/') as a usable albumSlugs entry that addAlbum
+  // would reject downstream — parseCanonicalAlbumSlug's null is the
+  // drop verdict, and the droppedAlbumSlugs count below (raw length
+  // minus kept) discloses it like every other per-entry drop.
   const albumSlugs = (Array.isArray(data.albumSlugs) ? data.albumSlugs : [])
     .filter((s): s is string => typeof s === 'string')
-    .map(normalizeAlbumSlug)
-    .filter((s) => s !== '' && !seenSlugs.has(s) && (seenSlugs.add(s), true));
+    .map((s) => parseCanonicalAlbumSlug(s))
+    .filter((s): s is string => s !== null && s !== '' && !seenSlugs.has(s) && (seenSlugs.add(s), true));
   return {
     format: 'truongpaper-playlists',
     version: 1,
@@ -673,6 +680,10 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
     invalidPlaylists: data.playlists.length - validPlaylistsRaw.length,
     duplicatePlaylists: validPlaylistsRaw.length - playlists.length,
     invalidPresets: invalidPresetsSection + (rawPresets.length - validPresets.length),
+    // Trimmed-presetId duplicates (valid-but-deduped, like duplicate
+    // playlists): counted separately so the import summary can disclose
+    // them in EVERY mix, not only when nothing else dropped.
+    duplicatePresets: validPresets.length - dedupedPresets.length,
     overBudgetPresets: dedupedPresets.length - presets.length,
     droppedAlbumSlugs: invalidAlbumsSection + ((Array.isArray(data.albumSlugs) ? data.albumSlugs.length : 0) - albumSlugs.length),
     invalidAlbumSlugs: invalidAlbumsSection,
@@ -875,7 +886,16 @@ export const PlaylistsView: React.FC<{
     // Shape-guarded (storedPlaylistExists): a non-array/throwing store
     // list or a throwing `original.playlistId` getter reads as not-existed
     // instead of throwing out of the initializer.
-    try { return draftState?.existed ?? (draftState?.original ? storedPlaylistExists(draftState.original.playlistId) : false); }
+    try {
+      // Store-existence fallback (round-55): a lifted draft WITHOUT its
+      // original snapshot (original=null) derives existence from the
+      // DRAFT's own id in the store — an existing playlist lifted that
+      // way read existed=false, so its later absence looked like a
+      // brand-new draft (delete-elsewhere guard bypassed, dirty checks
+      // lost their store baseline).
+      const fallbackId = draftState?.original?.playlistId ?? draftState?.draft?.playlistId;
+      return draftState?.existed ?? (fallbackId ? storedPlaylistExists(fallbackId) : false);
+    }
     catch { return false; }
   });
   // Saving/importing flags live in the module registry above, surviving a
@@ -1039,7 +1059,15 @@ export const PlaylistsView: React.FC<{
       setDraft(draftState.draft);
       setDraftOriginal(draftState.original);
       setDraftStash(draftState.stash ?? null);
-      setDraftExisted(draftState.existed ?? false);
+      // Store-existence fallback parity with the initializer (round-55):
+      // an externally lifted draft with existed unset derives it from
+      // the draft/original id in the store instead of reading false.
+      setDraftExisted(draftState.existed ?? (() => {
+        try {
+          const fallbackId = draftState.original?.playlistId ?? draftState.draft?.playlistId;
+          return fallbackId ? storedPlaylistExists(fallbackId) : false;
+        } catch { return false; }
+      })());
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftState]);
@@ -1054,12 +1082,26 @@ export const PlaylistsView: React.FC<{
   // kind-filtered lists, photosExplicit = any photo pick or a mixed mode);
   // a null/stale-playlist stash is that derived seed (no recorded changes).
   const draftDirty = ((): boolean => {
-    if (!draft || !draftOriginal) return false;
+    if (!draft) return false;
+    // Original=null compares against the STORE copy (round-55): a draft
+    // lifted without its original snapshot (foreign/host-supplied draft
+    // state) read clean unconditionally, so Cancel/Edit/import silently
+    // discarded its edits with no discard prompt. The live store copy
+    // is the baseline (saveDraft's effectiveOriginal derivation); no
+    // store copy means no baseline to diverge from (a new draft).
+    let effectiveOriginal: Playlist | null = draftOriginal;
+    if (!effectiveOriginal) {
+      try {
+        const storeCopy = findStoredPlaylist(draft.playlistId) as Playlist | undefined;
+        if (storeCopy) effectiveOriginal = storeCopy;
+      } catch { effectiveOriginal = null; }
+      if (!effectiveOriginal) return false;
+    }
     // Guarded stringify (a circular/throwing-getter draft must never throw
     // out of render): an unstringifiable side can never read as unchanged,
     // so it counts dirty (the safe direction: discard prompts still fire).
     const draftJson = safeJsonStringify(draft);
-    const originalJson = safeJsonStringify(draftOriginal);
+    const originalJson = safeJsonStringify(effectiveOriginal);
     if (draftJson === undefined || originalJson === undefined) return true;
     if (draftJson !== originalJson) return true;
     // Guarded stash snapshot: read the stash fields ONCE here (a throwing
@@ -1075,7 +1117,7 @@ export const PlaylistsView: React.FC<{
       let stashPlaylistId: unknown;
       let originalPlaylistId: unknown;
       try { stashPlaylistId = draftStash.playlistId; } catch { return true; }
-      try { originalPlaylistId = draftOriginal.playlistId; } catch { return true; }
+      try { originalPlaylistId = effectiveOriginal.playlistId; } catch { return true; }
       if (stashPlaylistId !== originalPlaylistId) return false;
       stashWorkshop = draftStash.workshop;
       stashPhotos = draftStash.photos;
@@ -1088,8 +1130,8 @@ export const PlaylistsView: React.FC<{
     // of throwing out of render. Both reads are snapshotted ONCE here.
     let originalItems: unknown;
     let originalMode: unknown;
-    try { originalItems = draftOriginal.items; } catch { return true; }
-    try { originalMode = draftOriginal.mode; } catch { return true; }
+    try { originalItems = effectiveOriginal.items; } catch { return true; }
+    try { originalMode = effectiveOriginal.mode; } catch { return true; }
     if (!Array.isArray(originalItems)) return true;
     const itemKind = (i: unknown): unknown => { try { return (i as { kind?: unknown } | null)?.kind; } catch { return undefined; } };
     const derivedPhotosExplicit = originalItems.some((i) => itemKind(i) === 'photo_api_draw') || originalMode === 'mixed';
@@ -1575,6 +1617,15 @@ export const PlaylistsView: React.FC<{
     if (!Array.isArray(livePlaylists)) {
       throw new Error('The playlists list itself is invalid, so no playlists file could be saved. Reload and try again.');
     }
+    // Raw-length pre-check BEFORE any traversal (round-55): the cap
+    // verdict below used to run only after canonicalizing every entry
+    // (and gathering referenced presets), so an over-cap library paid
+    // the full traversal — hostile entries included — before refusing.
+    // The raw length alone decides it.
+    if (livePlaylists.length > MAX_IMPORT_PLAYLISTS) {
+      toast.error(new Error(`Too many playlists to export (${livePlaylists.length}, limit ${MAX_IMPORT_PLAYLISTS}): this file could not be loaded back. Remove some playlists first.`), 'Could not save the playlists');
+      return;
+    }
     // Canonicalize BEFORE anything reads ids/items (round-48): a
     // seq-form playlist/item (`[id, name, …, items, …]` /
     // `['workshop', wid]`) carries no `.playlistId`/`.kind` fields, so
@@ -1651,6 +1702,13 @@ export const PlaylistsView: React.FC<{
     }
     if (!Array.isArray(liveSavedAlbums)) {
       throw new Error('The albums list is invalid, so no playlists file could be saved. Reload and try again.');
+    }
+    // Raw-length pre-check BEFORE the album traversal (round-55, the
+    // playlists pre-check above): an over-cap albums list refuses on
+    // its raw length instead of after walking every entry.
+    if (liveSavedAlbums.length > MAX_IMPORT_ALBUMS) {
+      toast.error(new Error(`Too many albums to export (${liveSavedAlbums.length}, limit ${MAX_IMPORT_ALBUMS}): this file could not be loaded back. Remove some albums first.`), 'Could not save the playlists');
+      return;
     }
     // Canonical-key set for the duplicate-slug refusal below: distinct
     // raw spellings ('Foo', 'foo', a URL ending '/album/Foo') canonicalize
@@ -1882,6 +1940,32 @@ export const PlaylistsView: React.FC<{
       const hiddenCount = Math.max(0, duplicatePresetLabels.length - shownLabels.length);
       const extra = hiddenCount > 0 ? ` +${hiddenCount} more` : '';
       toast.error(new Error(`Duplicate preset names could not be saved to a file that can be loaded back (${shown}${extra}): presets with the same name for the same wallpaper would be deduped on load, losing one. Rename ${duplicatePresetCount === 1 ? 'it' : 'them'} first.`), 'Could not save the playlists');
+      return;
+    }
+    // Duplicate presetIds (round-55): parsePlaylistExport dedupes by
+    // TRIMMED presetId (first wins), so two presets sharing a trimmed
+    // id — under different wallpapers/names the name check above cannot
+    // see — would lose one on re-import behind a success toast. Key
+    // the refusal on the trimmed presetId itself and refuse up front.
+    const seenExportPresetIds = new Set<string>();
+    const duplicatePresetIdLabels: string[] = [];
+    let duplicatePresetIdCount = 0;
+    for (const preset of exportPresets) {
+      const trimmedPresetId = rustTrim(preset.presetId);
+      if (seenExportPresetIds.has(trimmedPresetId)) {
+        duplicatePresetIdCount += 1;
+        const label = `“${rustTrim(preset.name)}” (${trimmedPresetId})`;
+        if (!duplicatePresetIdLabels.includes(label)) duplicatePresetIdLabels.push(label);
+      } else {
+        seenExportPresetIds.add(trimmedPresetId);
+      }
+    }
+    if (duplicatePresetIdLabels.length > 0) {
+      const shownIdLabels = duplicatePresetIdLabels.slice(0, 5);
+      const shown = shownIdLabels.join(', ');
+      const hiddenCount = Math.max(0, duplicatePresetIdLabels.length - shownIdLabels.length);
+      const extra = hiddenCount > 0 ? ` +${hiddenCount} more` : '';
+      toast.error(new Error(`Duplicate preset ids could not be saved to a file that can be loaded back (${shown}${extra}): presets with the same id would be deduped on load, losing one. Remove or rename ${duplicatePresetIdCount === 1 ? 'it' : 'them'} first.`), 'Could not save the playlists');
       return;
     }
     // Index-looped file build (round-49): a null/hole slot must refuse
@@ -2360,7 +2444,15 @@ export const PlaylistsView: React.FC<{
             try {
               const freshUserProperties = safeUserProperties(fresh);
               freshValue = Object.hasOwn(freshUserProperties, key) ? freshUserProperties[key] : undefined;
-            } catch { continue; }
+            } catch {
+              // Fresh-read throw counts the key missing (round-55): the
+              // seeded target stands, and a written key with no seeded
+              // rollback target keeps its imported value live — skipping
+              // it here undercounted rollbackMissingKeys (the disclosure
+              // and restored-except verdict both judge this count).
+              if (!Object.hasOwn(effectiveRollback, key)) effectiveMissing += 1;
+              continue;
+            }
             if (freshValue !== undefined
               && (typeof freshValue === 'string' || typeof freshValue === 'number' || typeof freshValue === 'boolean')
               && !sameValue(freshValue, importedProps[key]) && !sameValue(freshValue, rollbackProps[key])) {
@@ -2978,9 +3070,20 @@ export const PlaylistsView: React.FC<{
       if (parsed.duplicatePlaylists) problems.push(`${plural(parsed.duplicatePlaylists, 'duplicate playlist')} skipped`);
       if (!parsed.invalidPlaylists && !parsed.duplicatePlaylists && parsed.droppedPlaylists) problems.push(`${plural(parsed.droppedPlaylists, 'playlist')} skipped`);
       if (parsed.invalidPresets) problems.push(`${plural(parsed.invalidPresets, 'invalid preset')} skipped`);
+      // Duplicate-preset disclosure in ALL mixes (round-55): the old
+      // generic droppedPresets line only fired when nothing invalid or
+      // over-budget had dropped, hiding the duplicate count whenever it
+      // co-occurred with either. Duplicates are their own cause (valid
+      // entries deduped by trimmed presetId), named unconditionally.
+      if (parsed.duplicatePresets) problems.push(`${plural(parsed.duplicatePresets, 'duplicate preset')} skipped`);
       if (parsed.overBudgetPresets) problems.push(`${plural(parsed.overBudgetPresets, 'preset')} skipped over the file's property budget`);
       if (duplicatePresetKeysTotal > 0) problems.push(`${plural(duplicatePresetKeysTotal, 'duplicate preset key')} differing only by padding collapsed to the last value`);
-      if (!parsed.invalidPresets && !parsed.overBudgetPresets && parsed.droppedPresets) problems.push(`${plural(parsed.droppedPresets, 'preset')} skipped`);
+      // Generic remainder only (round-55): whatever droppedPresets still
+      // holds beyond the named causes — never a double-count of the
+      // invalid/duplicate/over-budget lines above.
+      const remainingDroppedPresets = (parsed.droppedPresets ?? 0)
+        - (parsed.invalidPresets ?? 0) - (parsed.duplicatePresets ?? 0) - (parsed.overBudgetPresets ?? 0);
+      if (remainingDroppedPresets > 0) problems.push(`${plural(remainingDroppedPresets, 'preset')} skipped`);
       if (parsed.invalidAlbumSlugs) problems.push(`${plural(parsed.invalidAlbumSlugs, 'invalid album')} skipped`);
       // Per-entry drops (non-string / empty / duplicate slugs) are counted
       // in droppedAlbumSlugs but NOT in invalidAlbumSlugs (which only counts

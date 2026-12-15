@@ -66,8 +66,14 @@ export const TrayApp: React.FC = () => {
   const switchAttemptSeqRef = useRef(0);
   const switchFailsafeTimersRef = useRef(new Map<string, number>());
   useEffect(() => () => {
-    switchFailsafeTimersRef.current.forEach((timer) => window.clearTimeout(timer));
-    switchFailsafeTimersRef.current.clear();
+    // Per-timer guarded cleanup: one throwing `clearTimeout` (or a hostile
+    // map read/clear) must not skip the remaining timers or escape unmount.
+    let timers: Array<[string, number]> = [];
+    try { timers = [...switchFailsafeTimersRef.current.entries()]; } catch { timers = []; }
+    for (const [, timer] of timers) {
+      try { window.clearTimeout(timer); } catch { /* per-timer isolation */ }
+    }
+    try { switchFailsafeTimersRef.current.clear(); } catch { /* map already gone */ }
   }, []);
   const itemTuple = (m: MonitorInfo | undefined, ps: PhotoStatus | null | undefined): string => {
     // Guarded: a hostile monitor/photo entry (throwing `activeSource` /
@@ -252,7 +258,11 @@ export const TrayApp: React.FC = () => {
       if (!promptOpen) {
         try { promptOpen = !!document.querySelector('.tray-shell .modal-backdrop'); } catch { promptOpen = false; }
       }
-      if (!promptOpen) nextRef.current?.focus();
+      if (!promptOpen) {
+        // Guarded: a throwing ref read or `focus()` must never escape the
+        // focus handler (it would skip the remaining focus handling).
+        try { nextRef.current?.focus(); } catch { /* focus is best-effort */ }
+      }
     };
     // DOM-focus fallback registration, shared by the asynchronous
     // registration-failure path below and the synchronous one: a
@@ -649,15 +659,28 @@ export const TrayApp: React.FC = () => {
       // Failsafe: if the item never changes (identical next item, backend
       // no-op), the watcher can never fire — clear the mark after a bound
       // instead of stranding Next disabled forever (mirrors PlaybackBar).
-      const prevTimer = switchFailsafeTimersRef.current.get(monitorId);
-      if (prevTimer !== undefined) window.clearTimeout(prevTimer);
-      switchFailsafeTimersRef.current.set(monitorId, window.setTimeout(() => {
-        switchFailsafeTimersRef.current.delete(monitorId);
-        if (pendingSwitchTuplesRef.current.get(monitorId)?.token === attemptToken) {
-          pendingSwitchTuplesRef.current.delete(monitorId);
-          setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
+      // Guarded timer calls: a throwing map read, `clearTimeout`, or
+      // `setTimeout` must not escape `showPhotos` before `playbackNext`
+      // runs — the failsafe is best-effort, the advance is not.
+      try {
+        const prevTimer = switchFailsafeTimersRef.current.get(monitorId);
+        if (prevTimer !== undefined) {
+          try { window.clearTimeout(prevTimer); } catch { /* previous failsafe stays armed */ }
         }
-      }, 8000));
+      } catch { /* hostile timer map: arm a fresh failsafe below */ }
+      try {
+        switchFailsafeTimersRef.current.set(monitorId, window.setTimeout(() => {
+          try {
+            try { switchFailsafeTimersRef.current.delete(monitorId); } catch { /* map gone */ }
+            let token: number | undefined;
+            try { token = pendingSwitchTuplesRef.current.get(monitorId)?.token; } catch { token = undefined; }
+            if (token === attemptToken) {
+              try { pendingSwitchTuplesRef.current.delete(monitorId); } catch { /* map gone */ }
+              setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
+            }
+          } catch { /* a failsafe callback never escapes the timer */ }
+        }, 8000));
+      } catch { /* no failsafe armed: the watcher/catch below still clear the mark */ }
       const clearSwitchMark = () => {
         if (pendingSwitchTuplesRef.current.get(monitorId)?.token === attemptToken) {
           pendingSwitchTuplesRef.current.delete(monitorId);

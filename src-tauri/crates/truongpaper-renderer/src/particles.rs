@@ -3,7 +3,7 @@
 //! Deviations from the doc listing:
 //! - `serde`/`serde_json` are not dependencies of this crate, so the `#[derive(Serialize,
 //!   Deserialize)]` + `#[serde(default = ...)]` attributes are replaced by hand-written
-//!   `from_json` constructors that apply the same defaults (`rate = 10`, `directions = "1 1 1"`,
+//!   `from_json` constructors that apply the same defaults (`rate = 10`, `directions = "1 1 0"`,
 //!   `length = 1`, `maxlength = 10`, everything else `Default`), and `serde_json::Value` is
 //!   replaced by `crate::json::Value`.
 //! - Unused `Vec2`/`Vec4` imports were dropped.
@@ -244,7 +244,7 @@ impl ParticleEmitterSpec {
     fn directions_vec3(&self) -> Vec3 {
         *self
             .directions_vec3_cache
-            .get_or_init(|| parse_vec3_str(&self.directions, Vec3::ONE))
+            .get_or_init(|| parse_vec3_str(&self.directions, Vec3::new(1.0, 1.0, 0.0)))
     }
 
     fn distancemin_vec3(&self) -> Vec3 {
@@ -256,7 +256,11 @@ impl ParticleEmitterSpec {
     fn distancemax_vec3(&self) -> Vec3 {
         *self
             .distancemax_vec3_cache
-            .get_or_init(|| parse_vec3_json_saturating(Some(&self.distancemax), Vec3::splat(100.0)))
+            // WE filler default: an absent `distancemax` is the
+            // planar (256, 256, 0) box, not a 100-unit cube.
+            .get_or_init(|| {
+                parse_vec3_json_saturating(Some(&self.distancemax), Vec3::new(256.0, 256.0, 0.0))
+            })
     }
 }
 
@@ -415,13 +419,15 @@ fn parse_sign_json(v: Option<&Value>) -> Vec3 {
 }
 
 impl Default for ParticleEmitterSpec {
-    /// Mirrors the doc's `#[serde(default = ...)]` values (`rate = 10`, `directions = "1 1 1"`).
+    /// Mirrors the doc's `#[serde(default = ...)]` values (`rate = 10`, `directions = "1 1 0"`).
     fn default() -> Self {
         Self {
             name: String::new(),
             rate: 10.0,
             instantaneous: 0,
-            directions: "1 1 1".into(),
+            // WE filler default is planar (1, 1, 0): absent
+            // `directions` zeroes the z spawn offset.
+            directions: "1 1 0".into(),
             distancemin: Value::Null,
             distancemax: Value::Null,
             origin: String::new(),
@@ -4630,7 +4636,11 @@ impl CompiledInitializer {
                         restart_with_periodic,
                         axis: parse_vec3_json(init.get("axis"), Vec3::Z),
                         speed_min: parse_vec3_json(init.get("speedmin"), Vec3::ZERO),
-                        speed_max: parse_vec3_json(init.get("speedmax"), Vec3::splat(100.0)),
+                        // Absent speeds default to zero for both
+                        // mapsequence initializers: placed particles
+                        // do not move on their own (the Around 100
+                        // splat sent every placed particle flying).
+                        speed_max: parse_vec3_json(init.get("speedmax"), Vec3::ZERO),
                     }
                 } else {
                     Self::MapSequenceBetween {
@@ -7443,7 +7453,7 @@ mod round54_tests {
         // Every component stays outside its OWN per-axis minimum
         // (not just outside the inner box as a whole point).
         let mut sys = system(
-            r#"{"maxcount":200,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":200,"distancemin":"50 60 70","distancemax":"100 110 120"}]}"#,
+            r#"{"maxcount":200,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":200,"directions":"1 1 1","distancemin":"50 60 70","distancemax":"100 110 120"}]}"#,
         );
         sys.step(0.016, Vec3::ZERO);
         assert_eq!(sys.particles.len(), 200);
@@ -7558,5 +7568,47 @@ mod round54_tests {
                 .map(|p| (p.initial_position, p.velocity))
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn round55_particle_we_filler_defaults_and_sphere_scalar_radius() {
+        // WE filler defaults: absent distancemax is (256, 256, 0),
+        // absent directions is (1, 1, 0).
+        let file = ParticleFile::from_json_str(
+            r#"{"maxcount":10,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":1}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            file.emitter[0].distancemax_vec3(),
+            Vec3::new(256.0, 256.0, 0.0)
+        );
+        assert_eq!(file.emitter[0].directions_vec3(), Vec3::new(1.0, 1.0, 0.0));
+        // Scalar sphere bound (string spelling) is the radius:
+        // every spawn stays within it.
+        let mut sys = system(
+            r#"{"maxcount":200,"emitter":[{"name":"sphererandom","rate":0,"instantaneous":200,"distancemax":"10"}]}"#,
+        );
+        sys.step(0.016, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 200);
+        assert!(
+            sys.particles
+                .iter()
+                .all(|p| p.initial_position.length() <= 10.01),
+            "scalar sphere radius must bound every spawn"
+        );
+        // MapSequenceAround absent speeds default to zero (placed
+        // particles do not move), like Between.
+        let init = Value::parse(r#"{"name":"mapsequencearoundcontrolpoint"}"#).unwrap();
+        match CompiledInitializer::compile(&init) {
+            CompiledInitializer::MapSequenceAround {
+                speed_min,
+                speed_max,
+                ..
+            } => {
+                assert_eq!(speed_min, Vec3::ZERO);
+                assert_eq!(speed_max, Vec3::ZERO);
+            }
+            other => panic!("expected MapSequenceAround, got {other:?}"),
+        }
     }
 }

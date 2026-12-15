@@ -470,6 +470,18 @@
       // wrapper, so watcher/setter replays resolving to the unwrapped fn
       // match this delivery. Call sites that resolve the wrapper here
       // before calling pass the resolved fn already (no-op then).
+      // Sequence captured BEFORE the fallback identity read (round-55):
+      // that read (`fn[MARK]`/`fn[PREV]`, possibly through a hostile
+      // accessor/Proxy) can run page code that reentrantly RECORDS this
+      // same payload (a nested delivery, `called: true`, seq after this
+      // capture). Splicing every payload-identical entry afterwards
+      // deleted that nested record and replaced it with this call's
+      // (possibly never-called in-flight) entry, losing the delivery
+      // the nested call made. The splice below therefore only removes
+      // entries recorded up to the capture — the entries that existed
+      // before the identity read ran — and any nested record made
+      // during the read survives alongside this entry.
+      const seqBeforeFallbackRead = deliverySeq;
       let keyFn = fn;
       if (isFallbackWrapper(fn)) {
         const unwrapped = unwrapFallbackWrapper(fn);
@@ -488,7 +500,8 @@
         rec[name] = entries;
       }
       for (let i = entries.length - 1; i >= 0; i--) {
-        if (entries[i].payload === payload) entries.splice(i, 1);
+        if (entries[i].payload === payload
+          && ((entries[i].seq ?? 0) <= seqBeforeFallbackRead)) entries.splice(i, 1);
       }
       entries.push({ payload, seq: ++deliverySeq, gen: payloadGeneration(name), called: !!called });
       while (entries.length > DELIVERED_SET_LIMIT) entries.shift();
@@ -1916,6 +1929,14 @@
           // re-deliver) the set it already received.
           const boundAdopted = !!prior
             && (prior.fn === directoryAddedFnBound || !!prior.boundAdopted);
+          // Staleness recheck before recording (round-55): the
+          // throwing read above ran page code (the getter's own
+          // throw path) that can switch the listener or assign a
+          // newer snapshot, whose reconcile already adopted/recorded
+          // state for this pass — recording the unknown sentinel now
+          // would clobber that fresh record. Abort this stale pass
+          // (the nested reconcile already delivered its diffs).
+          if (reconciliationStale()) return false;
           directoryAddedFnByListener.set(listener, {
             fn: directoryAddedFnUnknown, lastKnownFn, boundAdopted,
           });
@@ -1941,6 +1962,15 @@
           const clearDelivered = adoptedFromUnknown
             ? recorded.lastKnownFn !== addedFnNow
             : (!recorded || recorded.fn !== addedFnNow);
+          // Staleness recheck before clear/record (round-55): the
+          // reads above (first resolve + re-resolve) ran page getters
+          // that can switch the listener or assign a newer snapshot,
+          // whose own reconcile already cleared/delivered/recorded
+          // for the fresh state. Clearing this pass's delivered set
+          // now would wipe the nested marks (re-delivering them next
+          // pass), and recording `addedFnNow` would clobber the fresh
+          // adoption. Abort the stale pass before either mutation.
+          if (reconciliationStale()) return false;
           if (clearDelivered) delivered.clear();
           directoryAddedFnByListener.set(listener, { fn: addedFnNow });
         } else if (reresolveKnown && freshPerAccess) {
@@ -1965,12 +1995,25 @@
           const recorded = directoryAddedFnByListener.get(listener);
           const alreadyBoundAdopted = !!recorded
             && (recorded.fn === directoryAddedFnBound || !!recorded.boundAdopted);
+          // Staleness recheck before clear/record (round-55, twin of
+          // the stable branch above): the resolve/re-resolve reads
+          // ran page getters that can switch the listener or assign
+          // a newer snapshot whose reconcile already ran — clearing
+          // the delivered-known marks or recording the bound adoption
+          // now would clobber that fresh state. Abort stale.
+          if (reconciliationStale()) return false;
           if (!alreadyBoundAdopted) delivered.clear();
           directoryAddedFnByListener.set(listener, {
             fn: directoryAddedFnBound, boundAdopted: true,
           });
         }
       } else if (addedFnKnown) {
+        // Staleness recheck before recording (round-55, twin above):
+        // the read that found no handler ran a page getter that can
+        // switch the listener/snapshot, whose reconcile already
+        // recorded its own adoption — a stale `undefined` record here
+        // would clobber it (forcing a spurious clear+replay later).
+        if (reconciliationStale()) return false;
         directoryAddedFnByListener.set(listener, { fn: undefined });
       }
     } catch (err) { /* best-effort */ }
@@ -2010,16 +2053,20 @@
       // computation below: holes/null skipped, deduped), and update the
       // recorded fn to the fn actually invoked (applied only after the
       // rechecks below pass — an aborted delivery must not adopt it).
-      // The forget itself is likewise deferred until after every
-      // recheck below (round-53): clearing here, before the handler /
-      // post-copy / staleness rechecks, left every delivered set wiped
-      // when one of those rechecks aborted the delivery (its undo only
-      // reversed this property's record), so the retry re-delivered
-      // other properties' files the old fn had already received. The
-      // snapshot below (`deliveredSnapshot`) additionally lets the undo
-      // restore ALL delivered sets (not only this property's) to their
-      // pre-record state — the record-before-invoke above may already
-      // have mutated this set by the time a recheck aborts.
+      // The forget itself runs BEFORE the final handler / post-copy /
+      // staleness rechecks below (round-55; round-53 deferred it until
+      // after them): the clear/add steps can themselves run page code
+      // (a replaced `Set` primitive), and as the last step before
+      // invocation a switch made during the clear went unchecked —
+      // the stale full-snapshot delivery then invoked anyway. Moved
+      // before the rechecks, any such switch is caught by them and
+      // aborts with the record undone, and the snapshot below
+      // (`deliveredSnapshot`, round-53) lets that undo restore ALL
+      // delivered sets (not only this property's) to their pre-record
+      // state — the record-before-invoke mutation and the clear may
+      // already have changed them by the time a recheck aborts. Only
+      // the recorded-fn adoption stays deferred until after the
+      // rechecks (an aborted delivery must not adopt the new fn).
       // A bound-getter adoption (sentinel/`boundAdopted`) is the same
       // slot, not a replacement; a fresh-per-access re-read likewise
       // proves no stable replacement, so the diff proceeds unchanged.
@@ -2027,9 +2074,9 @@
       // (round-44); a `undefined` record is a first appearance.
       let effectiveFiles = files;
       let pendingRecordedFn;
-      // Deferred replacement forget (round-53, see above): set only
-      // when the replacement branch below fires; applied after every
-      // recheck passes, immediately before invocation.
+      // Replacement forget (see above): set only when the replacement
+      // branch below fires; applied before the final rechecks
+      // (round-55), with the snapshot undo covering an abort.
       let pendingReplacementClear = false;
       // Snapshot of every delivered set taken when the replacement
       // branch fires (before the record-before-invoke mutation), so an
@@ -2059,11 +2106,11 @@
                 fullFiles.push(file);
               }
               if (fullFiles.length) {
-                // Snapshot every delivered set for the undo below, but
-                // do NOT clear them yet (round-53): the clear is
-                // deferred until after the rechecks pass, so an aborted
-                // delivery leaves the delivered sets exactly as they
-                // were instead of wiped.
+                // Snapshot every delivered set for the undo below: the
+                // clear is applied before the final rechecks
+                // (round-55, see the note above), so an aborted
+                // delivery restores every set from this snapshot
+                // instead of leaving them wiped.
                 try {
                   deliveredSnapshot = new Map();
                   for (const [existingProperty, existingSet] of delivered) {
@@ -2130,6 +2177,23 @@
           for (const file of effectiveFiles) set.add(file);
         }
       };
+      // Replacement forget before the final rechecks (round-55, see
+      // the round-52 note above): forget every delivered set (in
+      // place) and re-add this delivery's full snapshot to this
+      // property's set (the record-before-invoke above added it
+      // already; the clear wipes it along with the rest). An abort in
+      // any recheck below restores every set from `deliveredSnapshot`
+      // via `undoRecord` — now defined above this clear — so no
+      // delivered mark is lost, while a listener/snapshot switch or
+      // handler replacement made BY the clear/add steps themselves
+      // (a replaced `Set` primitive) is caught by the rechecks below
+      // instead of reaching invocation unchecked.
+      if (pendingReplacementClear) {
+        try {
+          for (const existingSet of delivered.values()) existingSet.clear();
+          for (const file of effectiveFiles) set.add(file);
+        } catch (err) { /* best-effort, as above */ }
+      }
       // Stale-handler recheck before invoking (round-44): re-read the
       // handler after recording — record-time page code (a replaced
       // `Set` primitive, a hostile `files` array) may have swapped the
@@ -2189,24 +2253,35 @@
           return typeof currentFnAfterCopy === 'function' ? null : false;
         }
       }
-      if (reconciliationStale()) { undoRecord(); return null; }
-      // Delivering to a new Added fn (above): forget every delivered
-      // set and update its record now — after every recheck,
-      // immediately before invocation (no page code runs between), so
-      // a reentrant reconcile during the callback sees the recipient
-      // the record names instead of clearing+replaying the set this
-      // delivery just recorded. The deferred clear (round-53) runs
-      // here, not at replacement detection: every abort above left the
-      // sets untouched (its undo restoring the snapshot). The
-      // record-before-invoke added `effectiveFiles` (the full
-      // snapshot for a replacement) to this property's set already;
-      // the clear wipes it along with the rest, so re-add it after.
-      if (pendingReplacementClear) {
-        try {
-          for (const existingSet of delivered.values()) existingSet.clear();
-          for (const file of effectiveFiles) set.add(file);
-        } catch (err) { /* best-effort, as above */ }
+      // Removed-leg Added-handler replacement recheck after the
+      // reads above (round-55): the callers' round-53 check
+      // (`addedHandlerStablyReplaced`, below) ran BEFORE this
+      // delivery's own reads — the Removed handler read at entry,
+      // the record mutations, the `slice()` copy and the handler
+      // re-reads above can each run page code that stably replaces
+      // the Added handler since that check. The Removed diff is
+      // still computed against the OLD Added fn's delivered set, so
+      // delivering it now would notify a replacement Added fn of
+      // removals it never received Added for (its full-snapshot
+      // replacement delivery supersedes any Removed). Abort with
+      // the record undone (`null`: the caller aborts this reconcile
+      // and the retry's identity check adopts the new fn). Placed
+      // before the staleness check so that check still runs LAST,
+      // covering listener/snapshot switches made by THIS recheck's
+      // own reads. (`addedHandlerStablyReplaced` is defined below,
+      // before any `deliverFiles` call runs.)
+      if (name === 'userDirectoryFilesRemoved' && addedHandlerStablyReplaced()) {
+        undoRecord();
+        return null;
       }
+      if (reconciliationStale()) { undoRecord(); return null; }
+      // Delivering to a new Added fn (above): update its record now —
+      // after every recheck, immediately before invocation (no page
+      // code runs between), so a reentrant reconcile during the
+      // callback sees the recipient the record names instead of
+      // clearing+replaying the set this delivery just recorded. The
+      // delivered-set forget itself already ran before the rechecks
+      // (round-55, above); every abort above restored the snapshot.
       if (pendingRecordedFn) {
         try {
           directoryAddedFnByListener.set(listener, { fn: pendingRecordedFn });
@@ -3680,6 +3755,19 @@
               // nested delivery stands; suppress this duplicate apply
               // (records stay called: the target did receive it).
               if (args.length && deliveredMatchesSince(listener, name, target, canonicalDeliveredPayload(args[0]), seqAfterRecord)) return undefined;
+              // Generation/listener recheck AFTER that final check
+              // (round-55): `deliveredMatchesSince` itself reads the
+              // fallback identity / payload keys, which can run page
+              // getters dispatching a newer generation (or switching
+              // the listener) — applying now would resurrect the stale
+              // `args` after the fresh payload. Suppress and roll this
+              // call's record back to never-called (the target was
+              // never invoked with it), as the rechecks above do.
+              if (args.length && (propertyListener !== listener
+                  || payloadGeneration(name) !== generationAtEntry)) {
+                markDeliveryCalled(listener, name, target, canonicalDeliveredPayload(args[0]), false);
+                return undefined;
+              }
               const result = target.apply(this, args);
               return result;
             } catch (err) {
@@ -3800,6 +3888,20 @@
               // delivery stands; suppress this duplicate apply
               // (records stay called: the target did receive it).
               if (args.length && deliveredMatchesSince(listener, name, target, canonicalDeliveredPayload(args[0]), seqAfterRecord)) return undefined;
+              // Generation/listener recheck AFTER that final check
+              // (round-55, twin above): `deliveredMatchesSince` itself
+              // reads the fallback identity / payload keys, which can
+              // run page getters dispatching a newer generation (or
+              // switching the listener) — applying now would resurrect
+              // the stale `args` after the fresh payload. Suppress and
+              // roll this call's record back to never-called (the
+              // target was never invoked with it), as the rechecks
+              // above do.
+              if (args.length && (propertyListener !== listener
+                  || payloadGeneration(name) !== generationAtEntry)) {
+                markDeliveryCalled(listener, name, target, canonicalDeliveredPayload(args[0]), false);
+                return undefined;
+              }
               const result = target.apply(this, args);
               return result;
             } catch (err) {

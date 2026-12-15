@@ -170,7 +170,13 @@ export class WriteQueue {
 
   /** True when `key`'s latest write was scheduled after `sinceSeq` (see above). */
   scheduledSince(key: string, sinceSeq: number): boolean {
-    return (this.lastScheduleSeqByKey.get(key) ?? 0) > sinceSeq;
+    // Also accept the separator-terminated form of the key: manual exact-key
+    // lookups built without the trailing separator (legacy callers) must
+    // still see a write scheduled under `propertyWriteKey`'s terminated key.
+    return Math.max(
+      this.lastScheduleSeqByKey.get(key) ?? 0,
+      this.lastScheduleSeqByKey.get(`${key}:`) ?? 0,
+    ) > sinceSeq;
   }
 
   /** Current failure generation: bumped on every latest-write failure. */
@@ -246,9 +252,16 @@ export class WriteQueue {
   }
 }
 
-/** Shared by the store and the property inspector so both coalesce into the same slot. */
+/** Shared by the store and the property inspector so both coalesce into the same slot.
+ *  Trailing separator (like `adj:` below): a full key used as a `flush(prefix)` /
+ *  `pendingKeys(prefix)` prefix can then match only its OWN write, never a sibling
+ *  property whose key merely starts with this one (`rain` vs `rainIntensity`).
+ *  Prefix callers audit: `flush('prop:<id>:')` / `drain('prop:<id>:')` still match
+ *  every property write for the wallpaper; exact-key `flush(propertyWriteKey(...))`
+ *  matches only that property. Consumers slicing a key back to its property name
+ *  must strip the trailing separator. */
 export const wallpaperWrites = new WriteQueue(150);
-export const propertyWriteKey = (wallpaperId: string, propKey: string) => `prop:${wallpaperId}:${propKey}`;
+export const propertyWriteKey = (wallpaperId: string, propKey: string) => `prop:${wallpaperId}:${propKey}:`;
 // Trailing separator so prefix matching cannot confuse `adj:workshop:123:` with
 // `adj:workshop:1234:` (property keys already carry the same separator).
 export const adjustmentWriteKey = (wallpaperId: string) => `adj:${wallpaperId}:`;

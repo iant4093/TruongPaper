@@ -911,6 +911,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
+            // Progress 0.25 distinguishes the mix weight: quarter
+            // progress keeps 75% of the from-blur (bright right of
+            // the split), so it must land strictly between the 0.5
+            // mix and the sharp pattern. A progress-blind kawase
+            // path would reproduce the 0.5 value exactly.
+            let mut quarter_uniforms = uniforms;
+            quarter_uniforms.progress = 0.25;
+            quarter_uniforms.transition_mode = 1;
+            let mut pat_encoder_quarter = device.create_command_encoder(&Default::default());
+            pipeline.render_frame(
+                &device,
+                &queue,
+                &mut pat_encoder_quarter,
+                &pat_view,
+                &to_pat_view,
+                &dest_view,
+                &quarter_uniforms,
+            );
+            let quarter_centre = read_centre_right(pat_encoder_quarter);
+            if !(quarter_centre[0] > blur_centre[0] + 10
+                && quarter_centre[1] > blur_centre[1] + 10
+                && quarter_centre[2] > blur_centre[2] + 10
+                && quarter_centre[0] < sharp_centre[0]
+                && quarter_centre[1] < sharp_centre[1]
+                && quarter_centre[2] < sharp_centre[2])
+            {
+                return Err(format!(
+                    "compositor blur-dissolve at progress 0.25 must sit between the 0.5 blur {blur_centre:?} and sharp {sharp_centre:?}, got {quarter_centre:?}"
+                )
+                .into());
+            }
         }
         // Model3d (production `ensure_pipeline`: bounded variant
         // module, explicit BGL, additive OVER blend — colour
@@ -1224,8 +1255,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &view,
                             resolve_target: None,
+                            // Bright red backdrop: a culled triangle
+                            // must show red (not the old black clear,
+                            // which a black/broken draw also matched),
+                            // and a drawn white triangle must cover it.
                             ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: 1.0,
+                                    g: 0.0,
+                                    b: 0.0,
+                                    a: 1.0,
+                                }),
                                 store: wgpu::StoreOp::Store,
                             },
                         })],
@@ -1280,6 +1320,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if lit != *expect_lit {
                     return Err(format!(
                         "production ModelResources draw {label}: centre {centre:?} lit={lit}, expected lit={expect_lit}"
+                    )
+                    .into());
+                }
+                if !expect_lit && !(centre[0] > 200 && centre[1] < 100 && centre[2] < 100) {
+                    return Err(format!(
+                        "production ModelResources draw {label}: culled centre must show the bright backdrop, got {centre:?}"
                     )
                     .into());
                 }
@@ -2031,7 +2077,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             b.extend(1u32.to_le_bytes());
             b.extend(0i32.to_le_bytes());
             b.extend(36u32.to_le_bytes());
-            for v in [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0] {
+            // Non-identity posed frame: scale 0.5 (the bind pose is
+            // scale 1), so a render that ignores the clip draws the
+            // full-size triangle and fails the bbox/count asserts
+            // below instead of passing on the centre pixel alone.
+            for v in [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5] {
                 b.extend(v.to_le_bytes());
             }
             b.extend(0u32.to_le_bytes());
@@ -2160,10 +2210,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let i = ((32 * 64 + 32) * 8) as usize;
             let center = f16_to_f32(u16::from_le_bytes([data[i], data[i + 1]]));
             let mut max_lum = 0.0f32;
-            for px in data.chunks_exact(8) {
+            let mut lit_count = 0usize;
+            let (mut min_x, mut min_y, mut max_x, mut max_y) =
+                (usize::MAX, usize::MAX, 0usize, 0usize);
+            for (idx, px) in data.chunks_exact(8).enumerate() {
                 let r = f16_to_f32(u16::from_le_bytes([px[0], px[1]]));
-                if r.is_finite() && r > max_lum {
+                if !r.is_finite() {
+                    continue;
+                }
+                if r > max_lum {
                     max_lum = r;
+                }
+                if r > 0.3 {
+                    lit_count += 1;
+                    let (x, y) = (idx % 64, idx / 64);
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
                 }
             }
             // Centre-specific and finite: a NaN centre passed the old
@@ -2172,6 +2236,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !center.is_finite() || center < 0.3 {
                 return Err(format!(
                     "puppet GPU render must draw at the centre (center={center}, max={max_lum})"
+                )
+                .into());
+            }
+            // Multi-pixel posed-frame assert: scale 0.5 shrinks the
+            // bind triangle to a quarter of its area inside a tight
+            // central box. The unposed (identity) triangle covers
+            // roughly 4x the pixels out to the layer edges.
+            if !(60..=300).contains(&lit_count)
+                || min_x < 18
+                || max_x > 46
+                || min_y < 18
+                || max_y > 46
+            {
+                return Err(format!(
+                    "puppet posed frame (scale 0.5) must draw a shrunken multi-pixel triangle near the centre (lit={lit_count}, bbox x[{min_x}..={max_x}] y[{min_y}..={max_y}], center={center}, max={max_lum})"
                 )
                 .into());
             }

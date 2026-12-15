@@ -255,6 +255,13 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       throw new TypeError('Cannot prevent extensions');
     },
     get(target, prop, receiver) {
+      // Round-55 #98: a SET-ONLY symbol accessor shadow's named read must
+      // stay undefined even after a value landed on the side map — the
+      // [[Get]] invariant requires undefined for a getter-less accessor
+      // backing (reporting the landed value THROWS on read, the symbol
+      // twin of the string set-only fix below).
+      if (typeof prop === 'symbol' && symbolAccessorShadows.has(prop)
+        && symbolAccessorShadows.get(prop)!.get === undefined) return undefined;
       if (typeof prop === 'symbol' && symbolData.has(prop)) return symbolData.get(prop);
       // Round-48 #98: reserved names read the INTERFACE member even
       // when a non-configurable shadow backing exists on the target
@@ -274,19 +281,26 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
         const member = interfaceMemberOnChain(target, prop, receiver);
         if (member.found) return member.value;
       }
-      // nc-shadow backing values are suppressed once the item itself is
-      // gone (removeItem/clear): the stale target value must not resurface
-      // as a named read after the item left the Map.
-      if (typeof prop === 'string' && shadowProps.has(prop) && !data.has(prop)) return undefined;
       // Round-53 #98: a writable:false shadow's named READ is frozen at the
       // target shadow's value (the Proxy [[Get]] invariant forbids reporting
       // the fresher Map value: setItem/assignment land in the Map — getItem
       // reads them — but the target prop is non-writable, so only its actual
       // value may be reported, exactly the round-47 shadow trade).
+      // Round-55 #98: this frozen check must run BEFORE the
+      // item-gone suppression below — after removeItem/clear drops the
+      // Map entry, reporting undefined for a non-writable backing THROWS
+      // the [[Get]] invariant (the read must return the backing's actual
+      // value). The frozen read therefore survives item removal (forced
+      // divergence from the native undefined read, same trade as above).
       if (typeof prop === 'string' && shadowProps.has(prop) && shadowMeta.get(prop)?.writable === false) {
         const targetDesc = Object.getOwnPropertyDescriptor(target, prop);
         return targetDesc && 'value' in targetDesc ? targetDesc.value : shadowProps.get(prop);
       }
+      // nc-shadow backing values are suppressed once the item itself is
+      // gone (removeItem/clear): the stale target value must not resurface
+      // as a named read after the item left the Map. (Writable shadows
+      // only — writable:false shadows are frozen above.)
+      if (typeof prop === 'string' && shadowProps.has(prop) && !data.has(prop)) return undefined;
       // Round-52 #98: invariant-only shadows (cf:false generic/accessor
       // defines) hold no item — reads stay undefined like the native
       // no-op define, never the backing's placeholder value.
@@ -441,6 +455,17 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       // no item (Node-native behavior). Symbol value descriptors store
       // the raw value on the side map (round-47 #98, set-trap parity).
       if (typeof prop === 'symbol') {
+        // Round-55 #98: a data REDEFINE carrying a different value over a
+        // writable:false cf:false SYMBOL shadow is REFUSED with an
+        // ordinary TypeError BEFORE the side map moves (the symbol twin
+        // of the string guard below): landing first desynced the side
+        // entry from the non-writable backing, and every later read /
+        // descriptor then threw the Proxy invariant.
+        if (descriptor && 'value' in descriptor
+          && symbolShadows.get(prop)?.writable === false
+          && descriptor.value !== symbolData.get(prop)) {
+          throw new TypeError('Cannot redefine property');
+        }
         if (descriptor && 'value' in descriptor) symbolData.set(prop, descriptor.value);
         // Round-48 #98: a symbol ACCESSOR/generic descriptor defines
         // like the native legacy platform object: the accessor is
@@ -515,6 +540,22 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
         return true;
       }
       const coerced = toDomString(descriptor.value);
+      // Round-55 #98: a data REDEFINE carrying a different value over a
+      // writable:false cf:false shadow is REFUSED with an ordinary
+      // TypeError BEFORE anything lands. Previously the value landed in
+      // the Map, the shadow sync copied it into `shadowProps`, and the
+      // trap's true return then tripped the Proxy [[DefineOwnProperty]]
+      // invariant — worse, the desynced shadow made EVERY later
+      // descriptor read and enumeration throw. Refusing cleanly keeps
+      // getItem/read/descriptor mutually consistent (the value, like the
+      // native item write's coerced form, simply never lands).
+      if (shadowProps.has(prop) && shadowMeta.get(prop)?.writable === false) {
+        const targetDesc = Object.getOwnPropertyDescriptor(_target, prop);
+        const targetValue = targetDesc && 'value' in targetDesc ? targetDesc.value : shadowProps.get(prop);
+        if (coerced !== targetValue) {
+          throw new TypeError(`Cannot redefine property: ${prop}`);
+        }
+      }
       data.set(prop, coerced);
       // Round-53 #98: generic-shadow PROMOTION bookkeeping — a data define
       // over a cf:false GENERIC (data-backed, writable) invariant shadow
@@ -551,8 +592,11 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       if (descriptor.configurable === false) {
         try {
           if (shadowProps.has(prop)) {
-            Reflect.defineProperty(_target, prop, { value: coerced });
-            shadowProps.set(prop, coerced);
+            // Round-55 #98: sync the shadow metadata only when the target
+            // actually took the value — an unconditional set desynced the
+            // shadow from a non-writable backing and poisoned every
+            // later descriptor read with the invariant.
+            if (Reflect.defineProperty(_target, prop, { value: coerced })) shadowProps.set(prop, coerced);
           } else if (invariantShadows.has(prop) && !accessorShadows.has(prop)) {
             // Promote an invariant-only GENERIC shadow (a cf:false generic
             // define landed first) to an item shadow. Round-53 #98:
@@ -563,9 +607,13 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
             // the descriptor invariant then threw on for every later
             // enumeration. Accessor promotions keep the accessor backing
             // (the data already landed in the Map above).
-            Reflect.defineProperty(_target, prop, { value: coerced });
-            invariantShadows.delete(prop);
-            shadowProps.set(prop, coerced);
+            // Round-55 #98: promote the metadata only when the target
+            // took the value (a writable:false generic backing refuses,
+            // and promoting anyway desyncs the descriptor trap).
+            if (Reflect.defineProperty(_target, prop, { value: coerced })) {
+              invariantShadows.delete(prop);
+              shadowProps.set(prop, coerced);
+            }
           } else if (!accessorShadows.has(prop)) {
             const writable = descriptor.writable ?? true;
             const enumerable = descriptor.enumerable ?? true;
@@ -576,8 +624,8 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
         } catch { /* shadow best-effort: the item itself is already stored */ }
       } else if (shadowProps.has(prop)) {
         try {
-          Reflect.defineProperty(_target, prop, { value: coerced });
-          shadowProps.set(prop, coerced);
+          // Round-55 #98: result-gated shadow sync (see the cf twin above).
+          if (Reflect.defineProperty(_target, prop, { value: coerced })) shadowProps.set(prop, coerced);
         } catch { /* shadow best-effort: the item itself is already stored */ }
       }
       return true;

@@ -6412,3 +6412,98 @@ describe('round-52 #91 mockTauri legs', () => {
     expect(cred.value).toBe('gamma53');
   });
 });
+
+describe('round-55 #91 mockTauri legs (span delete-scrub twin + failed-draw index restore)', () => {
+  const NEON = 'workshop:2841928371';
+  const LOFI = 'workshop:1966389027';
+  const ORB = 'workshop:2504133121';
+  const monitorsOf = (backend: ReturnType<typeof createMockBackend>) =>
+    backend.handle('monitors_list') as Array<Record<string, unknown>>;
+  const monitorOf = (backend: ReturnType<typeof createMockBackend>, id: string) =>
+    monitorsOf(backend).find((m) => m.monitorId === id)!;
+  const currentOf = (backend: ReturnType<typeof createMockBackend>, monitorId = 'DISPLAY-1') =>
+    (backend.handle('photo_get_status') as { currentPhotoByMonitor: Record<string, Record<string, unknown> | null> })
+      .currentPhotoByMonitor[monitorId];
+  // No-drawable recipe (albums filter, no enabled album, no favorites).
+  const makeNoDrawable = (backend: ReturnType<typeof createMockBackend>) => {
+    for (const album of backend.handle('photo_list_albums') as Array<{ albumSlug: string; isEnabled: boolean }>) {
+      if (album.isEnabled) backend.handle('photo_toggle_album', { albumSlug: album.albumSlug, enabled: false });
+    }
+    const favs = (backend.handle('photo_get_status') as { favoritePhotos: Array<{ id: string }> }).favoritePhotos;
+    for (const fav of [...favs]) backend.handle('photo_set_favorite', { photoId: fav.id, favorite: false });
+    backend.handle('photo_set_filter', { mode: 'albums', featuredOnly: false });
+  };
+
+  it('round-55 #91 mock SPAN delete-scrub twin: deleting the span-routed playlist wallpaper scrubs the playlist item and advances BOTH entries (the span-shadowed secondary mirrors the drawn entry — no NEON left on either row)', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    backend.handle('playlist_save', {
+      playlist: { playlistId: 'pl-span55', name: 'Span55', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'workshop', wallpaperId: NEON }, { kind: 'photo_api_draw' }] },
+    });
+    backend.handle('settings_update', { settings: { multiMonitorMode: 'span' } });
+    // Apply on the SECONDARY: the Scene installs on the span source and
+    // both entries record the playlist source + NEON.
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-2', source: { kind: 'playlist', playlistId: 'pl-span55' } });
+    expect(monitorOf(backend, 'DISPLAY-1').activeWallpaperId).toBe(NEON);
+    expect(monitorOf(backend, 'DISPLAY-2').activeWallpaperId).toBe(NEON);
+    // Delete NEON: playlist item scrubbed (photo item survives), the drawn
+    // entry advances to the photo item, and the shadowed secondary mirrors
+    // that advance instead of stranding NEON in its row.
+    expect(backend.handle('library_delete_wallpaper', { wallpaperId: NEON })).toBeNull();
+    const playlists = backend.handle('playlist_list') as Array<{ playlistId: string; items: Array<Record<string, unknown>> }>;
+    expect(playlists.find((p) => p.playlistId === 'pl-span55')?.items).toEqual([{ kind: 'photo_api_draw' }]);
+    for (const id of ['DISPLAY-1', 'DISPLAY-2']) {
+      expect(monitorOf(backend, id).activeWallpaperId, id).not.toBe(NEON);
+      expect(monitorOf(backend, id).activeSource, id).toEqual({ kind: 'playlist', playlistId: 'pl-span55' });
+      expect(monitorOf(backend, id).activeWallpaperId, id).toBeNull();
+    }
+    expect(currentOf(backend, 'DISPLAY-1')).not.toBeNull(); // advanced photo actually drawn on the source
+  });
+
+  it('round-55 #91 failed-draw index-restore THROW witness (apply path): a playlist re-apply whose photo draw fails over the still-showing NEON runtime (no drawable photo, carrier retired by the workshop show) THROWS and restores the pre-show stored position (index 2) — the healed retry advances from the restored index, not the failed show index (0)', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const save55 = (items: Array<Record<string, unknown>>) => backend.handle('playlist_save', {
+      playlist: { playlistId: 'pl-idx55a', name: 'Idx55a', mode: 'mixed', intervalSeconds: 60, items },
+    });
+    save55([{ kind: 'photo_api_draw' }, { kind: 'photo_api_draw' }, { kind: 'workshop', wallpaperId: NEON }]);
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'playlist', playlistId: 'pl-idx55a' } });
+    backend.handle('playback_next', { monitorId: 'DISPLAY-1' }); // index 1 (photo)
+    backend.handle('playback_next', { monitorId: 'DISPLAY-1' }); // index 2 (NEON; carrier retired)
+    expect(monitorOf(backend, 'DISPLAY-1').activeWallpaperId).toBe(NEON);
+    expect(currentOf(backend)).toBeNull();
+    // Re-apply targets firstPlayable (index 0, a photo item): the draw fails
+    // over the NEON runtime (no drawable, no current fallback) → entries
+    // restored, stored position restored to index 2, error surfaces.
+    makeNoDrawable(backend);
+    expect(() => backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'playlist', playlistId: 'pl-idx55a' } })).toThrow();
+    expect(monitorOf(backend, 'DISPLAY-1').activeWallpaperId).toBe(NEON); // previous runtime kept
+    expect(monitorOf(backend, 'DISPLAY-1').activeSource).toEqual({ kind: 'playlist', playlistId: 'pl-idx55a' });
+    // Heal + swap the slots for distinct workshop ids: from the RESTORED
+    // index 2 the advance wraps to index 0 (LOFI); from an unrestored
+    // failed-show index 0 it would land on index 1 (ORB) instead.
+    backend.handle('photo_set_filter', { mode: 'all', featuredOnly: false });
+    save55([{ kind: 'workshop', wallpaperId: LOFI }, { kind: 'workshop', wallpaperId: ORB }, { kind: 'workshop', wallpaperId: NEON }]);
+    backend.handle('playback_next', { monitorId: 'DISPLAY-1' });
+    expect(monitorOf(backend, 'DISPLAY-1').activeWallpaperId).toBe(LOFI);
+  });
+
+  it('round-55 #91 failed-draw index-restore witness (photo draw fails over a previous runtime): the advance silently keeps the previous wallpaper AND its playlist position — the healed retry draws the photo item instead of wrapping to the workshop item', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    backend.handle('playlist_save', {
+      playlist: { playlistId: 'pl-idx55b', name: 'Idx55b', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'workshop', wallpaperId: NEON }, { kind: 'photo_api_draw' }] },
+    });
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'playlist', playlistId: 'pl-idx55b' } });
+    expect(monitorOf(backend, 'DISPLAY-1').activeWallpaperId).toBe(NEON); // index 0
+    makeNoDrawable(backend);
+    // Advance: the photo draw fails over the still-showing NEON runtime —
+    // forced-Next never throws, entries + position are restored.
+    expect(() => backend.handle('playback_next', { monitorId: 'DISPLAY-1' })).not.toThrow();
+    expect(monitorOf(backend, 'DISPLAY-1').activeWallpaperId).toBe(NEON); // previous wallpaper kept
+    expect(monitorOf(backend, 'DISPLAY-1').activeSource).toEqual({ kind: 'playlist', playlistId: 'pl-idx55b' });
+    // Heal the pool: the retry draws the photo item at index 1. An
+    // unrestored position (stuck at 1) would wrap back to NEON at index 0.
+    backend.handle('photo_set_filter', { mode: 'all', featuredOnly: false });
+    backend.handle('playback_next', { monitorId: 'DISPLAY-1' });
+    expect(monitorOf(backend, 'DISPLAY-1').activeWallpaperId).not.toBe(NEON);
+    expect(currentOf(backend)).not.toBeNull();
+  });
+});

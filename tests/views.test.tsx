@@ -368,6 +368,12 @@ describe('Main studio window', () => {
         const savedScene = await invoke<Array<{ wallpaperId: string; adjustments: { fitMode?: string } }>>('library_list_wallpapers');
         expect(savedScene.find((w) => w.wallpaperId === scene.wallpaperId)?.adjustments.fitMode).toBe(scene.adjustments.fitMode);
       });
+      // Round-55 #92: wrapper-restore identity — both stubbed actions (the
+      // rejecting adjustments stub and the recording updateSettings
+      // wrapper) must be back to the REAL fns by identity, verified last
+      // so a swallowed restore cannot strand them into later tests.
+      expect(useAppStore.getState().updateWallpaperAdjustments).toBe(realAdjustments);
+      expect(useAppStore.getState().updateSettings).toBe(realSettings);
     }
   });
 

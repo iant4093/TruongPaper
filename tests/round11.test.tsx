@@ -4089,4 +4089,119 @@ describe('round-52 #94 legs', () => {
     expect(exported.presets).toEqual([]);
     expect(exported.albumSlugs).toEqual([]);
   });
+
+  it('round-55 #94: parse NULL-section taxonomy — present-but-null presets/albumSlugs sections count as ONE invalid/dropped entry each (corrupt, not empty), while a null playlists section throws the intended export error (never a TypeError)', () => {
+    const base = { format: 'truongpaper-playlists', version: 1, exportedAt: 0 };
+    const parsed = parsePlaylistExport(JSON.stringify({
+      ...base,
+      playlists: [{ playlistId: 'pl-null55', name: 'Null55', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] }],
+      presets: null,
+      albumSlugs: null,
+    }));
+    expect(parsed.playlists.map((p) => p.playlistId)).toEqual(['pl-null55']);
+    expect(parsed.presets).toEqual([]);
+    expect(parsed.albumSlugs).toEqual([]);
+    expect(parsed.invalidPresets).toBe(1); // null section = one invalid entry
+    expect(parsed.droppedPresets).toBe(1);
+    expect(parsed.invalidAlbumSlugs).toBe(1);
+    expect(parsed.droppedAlbumSlugs).toBe(1);
+    expect(parsed.invalidPlaylists).toBe(0);
+    expect(parsed.duplicatePlaylists).toBe(0);
+    // Playlists null: the root guard rejects with the intended message.
+    expect(() => parsePlaylistExport(JSON.stringify({ ...base, playlists: null })))
+      .toThrow('Not a TruongPaper playlist export file');
+  });
+
+  it('round-55 #94: parse NEL/FEFF padding dedupe — NEL-padded (U+0085) playlist/preset ids Rust-trim and dedupe against the plain spelling (first wins), while FEFF-padded (U+FEFF) ids keep their padding and stay DISTINCT entries', () => {
+    const nel = (s: string) => `\u0085${s}\u0085`;
+    const feff = (s: string) => `\uFEFF${s}\uFEFF`;
+    const playlist = (id: string, name: string) => ({ playlistId: id, name, mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] });
+    const preset = (id: string, name: string) => ({ presetId: id, wallpaperId: 'workshop:1', name, properties: {}, adjustments: {} });
+    const parsed = parsePlaylistExport(JSON.stringify({
+      format: 'truongpaper-playlists', version: 1, exportedAt: 0,
+      playlists: [
+        playlist(nel('pl-nel55'), 'NelFirst55'),
+        playlist('pl-nel55', 'PlainDup55'), // NEL duplicate of the first → dropped
+        playlist(feff('pl-feff55'), 'Feff55'),
+        playlist('pl-feff55', 'Plain55'), // FEFF twin stays distinct → kept
+      ],
+      presets: [
+        preset(nel('p-nel55'), 'NelPreset55'),
+        preset('p-nel55', 'DupPreset55'), // NEL duplicate → dropped
+        preset(feff('p-feff55'), 'FeffPreset55'),
+        preset('p-feff55', 'PlainPreset55'), // FEFF twin distinct → kept
+      ],
+      albumSlugs: [nel('slug-nel55'), 'slug-nel55', feff('slug-feff55'), 'slug-feff55'],
+    }));
+    expect(parsed.playlists.map((p) => [p.playlistId, p.name])).toEqual([
+      ['pl-nel55', 'NelFirst55'],
+      [feff('pl-feff55'), 'Feff55'],
+      ['pl-feff55', 'Plain55'],
+    ]);
+    expect(parsed.duplicatePlaylists).toBe(1);
+    expect(parsed.invalidPlaylists).toBe(0);
+    expect(parsed.presets.map((p) => [p.presetId, p.name])).toEqual([
+      ['p-nel55', 'NelPreset55'],
+      [feff('p-feff55'), 'FeffPreset55'],
+      ['p-feff55', 'PlainPreset55'],
+    ]);
+    expect(parsed.droppedPresets).toBe(1);
+    expect(parsed.invalidPresets).toBe(0);
+    // Slugs run through parseCanonicalAlbumSlug (round-55): the NEL-padded
+    // spelling canonicalizes to the plain slug and dedupes; the FEFF-padded
+    // spelling is canonical-NULL (FEFF is not Rust whitespace and not
+    // slug-legal) and drops as a counted per-entry drop.
+    expect(parsed.albumSlugs).toEqual(['slug-nel55', 'slug-feff55']);
+    expect(parsed.droppedAlbumSlugs).toBe(2); // NEL duplicate + FEFF canonical-null
+    expect(parsed.invalidAlbumSlugs).toBe(0);
+  });
+
+  it('round-55 #94: parse dedupe STAGE-ORDERING — canonicalize/validity runs BEFORE dedupe in every section: an invalid first occurrence (playlist with a canonicalize-rejected workshop: item; preset with a blank name) claims NO dedupe slot, so the valid same-id twin LANDS and the taxonomy counts the first as invalid, never duplicate', () => {
+    const parsed = parsePlaylistExport(JSON.stringify({
+      format: 'truongpaper-playlists', version: 1, exportedAt: 0,
+      playlists: [
+        // Canonicalize-invalid: 'workshop:' has an empty remainder → the
+        // whole playlist reads null at the canonicalize stage.
+        { playlistId: 'pl-stage55', name: 'BadItems55', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'workshop', wallpaperId: 'workshop:' }] },
+        { playlistId: 'pl-stage55', name: 'ValidTwin55', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] },
+      ],
+      presets: [
+        // Invalid first (blank name): filtered before the dedupe stage.
+        { presetId: 'p-stage55', wallpaperId: 'workshop:1', name: '   ', properties: {}, adjustments: {} },
+        { presetId: 'p-stage55', wallpaperId: 'workshop:1', name: 'ValidPreset55', properties: {}, adjustments: {} },
+      ],
+      albumSlugs: [],
+    }));
+    expect(parsed.playlists.map((p) => [p.playlistId, p.name])).toEqual([['pl-stage55', 'ValidTwin55']]);
+    expect(parsed.invalidPlaylists).toBe(1); // the canonicalize-rejected first
+    expect(parsed.duplicatePlaylists).toBe(0); // nothing reached dedupe twice
+    expect(parsed.droppedPlaylists).toBe(1);
+    // Preset twin: same stage order (validity → dedupe), valid twin lands.
+    expect(parsed.presets.map((p) => [p.presetId, p.name])).toEqual([['p-stage55', 'ValidPreset55']]);
+    expect(parsed.invalidPresets).toBe(1);
+    expect(parsed.droppedPresets).toBe(1);
+    expect(parsed.duplicatePresets).toBe(0);
+  });
+
+  it('round-55 #94: parse dedupe GLOBAL legs — presetId dedupe is global across wallpapers (same presetId for a different wallpaper still dedupes, first wins), while playlist/preset/album namespaces are independent (one shared spelling lands in every section)', () => {
+    const parsed = parsePlaylistExport(JSON.stringify({
+      format: 'truongpaper-playlists', version: 1, exportedAt: 0,
+      playlists: [{ playlistId: 'shared55', name: 'Shared55', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] }],
+      presets: [
+        { presetId: 'p-global55', wallpaperId: 'workshop:1', name: 'First55', properties: { a: 1 }, adjustments: {} },
+        { presetId: 'p-global55', wallpaperId: 'workshop:2', name: 'OtherWallpaper55', properties: { b: 2 }, adjustments: {} },
+        { presetId: 'shared55', wallpaperId: 'workshop:1', name: 'SharedPreset55', properties: {}, adjustments: {} },
+      ],
+      // URL and bare spellings of one album dedupe AFTER normalization (global slug stage).
+      albumSlugs: ['https://iantruongphotography.com/album/cape-horn-11-7', 'cape-horn-11-7', 'shared55'],
+    }));
+    expect(parsed.playlists.map((p) => p.playlistId)).toEqual(['shared55']);
+    expect(parsed.presets.map((p) => [p.presetId, p.wallpaperId, p.name])).toEqual([
+      ['p-global55', 'workshop:1', 'First55'],
+      ['shared55', 'workshop:1', 'SharedPreset55'],
+    ]);
+    expect(parsed.droppedPresets).toBe(1); // the cross-wallpaper duplicate only
+    expect(parsed.albumSlugs).toEqual(['cape-horn-11-7', 'shared55']);
+    expect(parsed.droppedAlbumSlugs).toBe(1);
+  });
 });

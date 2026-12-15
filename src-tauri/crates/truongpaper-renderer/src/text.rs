@@ -1766,6 +1766,13 @@ fn font_key_tables_hash_with_work(data: &[u8]) -> (u64, u64) {
         const FINGERPRINT_BUDGET_BYTES: usize = 1 << 20;
         let mut fp: u64 = 0xcbf2_9ce4_8422_2325;
         fnv1a_update(&mut fp, &(ranges.len() as u64).to_le_bytes());
+        // Per-range shares of the shared budget (mirroring the gvar
+        // fingerprint above): the sequential shared budget starved
+        // every range after the first ~40 tables to tag/offset/len
+        // only, so fonts differing only in a late table collided on
+        // the memo key. Each range samples within its share, with
+        // the shared remainder as the rounding backstop.
+        let per_range = (FINGERPRINT_BUDGET_BYTES / ranges.len().max(1)).max(1);
         let mut budget = FINGERPRINT_BUDGET_BYTES;
         let mut read: u64 = 0;
         for (tag, off, len) in ranges.iter() {
@@ -1775,36 +1782,46 @@ fn font_key_tables_hash_with_work(data: &[u8]) -> (u64, u64) {
             if budget == 0 {
                 continue;
             }
+            let mut range_budget = per_range;
             let table = &data[*off..*off + *len];
-            let head = HEAD_SAMPLE_BYTES.min(*len).min(budget);
+            let head = HEAD_SAMPLE_BYTES.min(*len).min(range_budget).min(budget);
             fnv1a_update(&mut fp, &table[..head]);
             budget -= head;
+            range_budget -= head;
             read += head as u64;
-            let tail_len = HEAD_SAMPLE_BYTES.min(len.saturating_sub(head)).min(budget);
+            let tail_len = HEAD_SAMPLE_BYTES
+                .min(len.saturating_sub(head))
+                .min(range_budget)
+                .min(budget);
             // Strided middle blocks between head and tail.
             let middle_end = len.saturating_sub(tail_len);
-            if middle_end > head && budget > 0 {
+            if middle_end > head && range_budget > 0 && budget > 0 {
                 let blocks = 16usize;
                 let stride = (((middle_end - head) / blocks).max(1)).max(BLOCK_SAMPLE_BYTES);
                 let mut at = head;
                 for _ in 0..blocks {
-                    if at >= middle_end || budget == 0 {
+                    if at >= middle_end || range_budget == 0 || budget == 0 {
                         break;
                     }
-                    let take = BLOCK_SAMPLE_BYTES.min(middle_end - at).min(budget);
+                    let take = BLOCK_SAMPLE_BYTES
+                        .min(middle_end - at)
+                        .min(range_budget)
+                        .min(budget);
                     fnv1a_update(&mut fp, &(at as u64).to_le_bytes());
                     fnv1a_update(&mut fp, &table[at..at + take]);
                     budget -= take;
+                    range_budget -= take;
                     read += take as u64;
                     at += stride;
                 }
             }
-            if tail_len > 0 && budget > 0 {
-                let take = tail_len.min(budget);
+            if tail_len > 0 && range_budget > 0 && budget > 0 {
+                let take = tail_len.min(range_budget).min(budget);
                 let start = len - tail_len;
                 fnv1a_update(&mut fp, &(start as u64).to_le_bytes());
                 fnv1a_update(&mut fp, &table[start..start + take]);
                 budget -= take;
+                range_budget -= take;
                 read += take as u64;
             }
         }

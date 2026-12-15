@@ -168,6 +168,27 @@ export function availableUpdate(): AvailableUpdate | null {
 
 export function onUpdateChange(fn: (u: AvailableUpdate | null) => void) {
   listeners.add(fn);
+  // Replay the current value on subscribe when there IS one to replay (a live
+  // pending update, or a value already notified before this subscription):
+  // a subscriber that mounted after a check landed (or between the check's
+  // publish and its own effect) must not miss that landed state until the
+  // next check. A fresh module that has never notified has no current value
+  // beyond the implicit null every subscriber already starts from, so no
+  // replay fires then. The replay is this listener's own clone/summary,
+  // sync-throw and async-rejection guarded exactly like `notify`.
+  let shouldReplay = false;
+  try { shouldReplay = pending !== null || lastNotifiedUpdate !== undefined; } catch { shouldReplay = false; }
+  if (shouldReplay) {
+    try {
+      let stillSubscribed = false;
+      try { stillSubscribed = listeners.has(fn); } catch { stillSubscribed = false; }
+      if (stillSubscribed) {
+        let current: AvailableUpdate | null = null;
+        try { current = availableUpdate(); } catch { current = null; }
+        swallowAsyncResult(fn(current ? { ...current } : null));
+      }
+    } catch { /* one broken listener must not break subscribing */ }
+  }
   return () => listeners.delete(fn);
 }
 
@@ -189,7 +210,20 @@ function notify(info: AvailableUpdate | null): void {
   // Track the last notified value (a clone, so a listener mutating its
   // copy cannot rewrite history) before any listener runs.
   lastNotifiedUpdate = info ? { ...info } : null;
+  // Pending identity at notify entry: when a listener synchronously
+  // supersedes this value (an install gate dropping `pending`, a reentrant
+  // landing replacing it — its own nested `notify` already delivered the
+  // newer value to every listener), the OUTER loop must stop instead of
+  // delivering this now-stale summary to the remaining listeners after
+  // the newer one.
+  let pendingAtNotify: Update | null = null;
+  try { pendingAtNotify = pending; } catch { pendingAtNotify = null; }
+  // The exact clone object this notify recorded: a nested notify (even for
+  // the SAME pending object) replaces it, marking this loop superseded.
+  const notifiedCloneAtEntry = lastNotifiedUpdate;
+  let superseded = false;
   for (const fn of [...listeners]) {
+    if (superseded) break;
     try {
       // Membership recheck per listener: a listener removed (by an earlier
       // listener in this same notify, or by itself) before its turn must
@@ -197,6 +231,17 @@ function notify(info: AvailableUpdate | null): void {
       let stillSubscribed = false;
       try { stillSubscribed = listeners.has(fn); } catch { stillSubscribed = false; }
       if (!stillSubscribed) continue;
+      // Supersession recheck per listener (identity against `pending`, the
+      // object `availableUpdate()` summarizes — never its summary text): a
+      // newer pending landed during an earlier listener's synchronous turn.
+      let currentPending: Update | null = null;
+      let pendingReadOk = true;
+      try { currentPending = pending; } catch { pendingReadOk = false; }
+      let lastNotifiedNow: AvailableUpdate | null | undefined;
+      let lastNotifiedReadOk = true;
+      try { lastNotifiedNow = lastNotifiedUpdate; } catch { lastNotifiedReadOk = false; }
+      if ((pendingReadOk && currentPending !== pendingAtNotify)
+        || (lastNotifiedReadOk && lastNotifiedNow !== notifiedCloneAtEntry)) { superseded = true; break; }
       swallowAsyncResult(fn(info ? { ...info } : null));
     } catch {
       // One broken listener must not break the check or the other listeners.
@@ -319,6 +364,34 @@ async function checkForUpdateSnapshot(): Promise<AvailableUpdate | null> {
     if (!previousAlreadyClosed) {
       if (installingUpdate === previous) deferredClose.add(previous);
       else closeUpdate(previous);
+    }
+  }
+  // Publish-tail revalidation after a possible `closeUpdate` reentrancy: the
+  // replaced update's `close()` runs user/plugin code synchronously and can
+  // supersede this check before it publishes (an install gate dropping
+  // `pending`, a reentrant landing replacing it). This check's `info` is
+  // then stale — publishing it would revert listeners to a superseded
+  // update, and returning it would hand the caller a value that is no
+  // longer pending. Return the CURRENT pending summary instead, exactly
+  // like the closed-re-offer path above, and spend nothing on its behalf.
+  {
+    let pendingNow: Update | null = null;
+    let pendingNowReadOk = true;
+    try { pendingNow = pending; } catch { pendingNowReadOk = false; }
+    if (pendingNowReadOk && pendingNow !== resolved) {
+      const current = availableUpdate();
+      return current ? { ...current } : null;
+    }
+    // Still the live pending object, but a reentrant close closed it: drop
+    // it (telling listeners `null` only if it was actually set — it is,
+    // by the identity check above — and they have not just been told).
+    let resolvedNowClosed = false;
+    try { resolvedNowClosed = !!resolved && closedUpdates.has(resolved); } catch { resolvedNowClosed = false; }
+    if (resolvedNowClosed) {
+      pending = null;
+      const current = availableUpdate();
+      if (lastNotifiedUpdate !== null) notify(null);
+      return current ? { ...current } : null;
     }
   }
   // A check RE-OFFERED the very object an in-flight install deferred a

@@ -1330,4 +1330,125 @@ describe('round-52 #98 cf:false defineProperty matrix (BOTH providers)', () => {
       expect(s[sym]).toBe('symone54');
     });
   });
+
+  it('round-55 #98 STUB wf-cf REDEFINE legs: a different-value data redefine over a writable:false cf:false shadow REFUSES cleanly (ordinary TypeError, nothing lands) and same-value redefines succeed; writable:true / accessor / enumerable:false redefines likewise refuse with the shadow + descriptor untouched and enumeration unpoisoned (previously the desynced shadow made every later descriptor read and Object.keys throw the Proxy invariant)', async () => {
+    await withStub((s) => {
+      Object.defineProperty(s, 'r55wf', { value: 'one55', writable: false, configurable: false, enumerable: true });
+      expect(s.r55wf).toBe('one55');
+      // Same-value redefine: succeeds (the value already matches the backing).
+      expect(() => Object.defineProperty(s, 'r55wf', { value: 'one55', writable: false, configurable: false })).not.toThrow();
+      expect(s.r55wf).toBe('one55');
+      expect(s.getItem('r55wf')).toBe('one55');
+      // Different-value redefine: ordinary TypeError BEFORE landing —
+      // getItem/read/descriptor all keep the original value.
+      expect(() => Object.defineProperty(s, 'r55wf', { value: 'two55', writable: false, configurable: false })).toThrow(TypeError);
+      expect(s.r55wf).toBe('one55');
+      expect(s.getItem('r55wf')).toBe('one55'); // NOT landed (clean refusal)
+      expect(Object.getOwnPropertyDescriptor(s, 'r55wf'))
+        .toMatchObject({ value: 'one55', writable: false, enumerable: true, configurable: false });
+      // Shape-changing redefines refuse too, shadow untouched.
+      expect(() => Object.defineProperty(s, 'r55wf', { writable: true })).toThrow(TypeError);
+      expect(() => Object.defineProperty(s, 'r55wf', { get: () => 'ACC55' })).toThrow(TypeError);
+      expect(() => Object.defineProperty(s, 'r55wf', { enumerable: false })).toThrow(TypeError);
+      expect(s.r55wf).toBe('one55');
+      expect(Object.getOwnPropertyDescriptor(s, 'r55wf'))
+        .toMatchObject({ value: 'one55', writable: false, enumerable: true, configurable: false });
+      // Enumeration survived every refused redefine.
+      expect(() => Object.keys(s)).not.toThrow();
+      expect(Object.keys(s)).toContain('r55wf');
+      // A plain {value} redefine (cf omitted) with a different value refuses the same way.
+      expect(() => Object.defineProperty(s, 'r55wf', { value: 'three55' })).toThrow(TypeError);
+      expect(s.getItem('r55wf')).toBe('one55');
+    });
+  });
+
+  it('round-55 #98 STUB symbol wf-cf REDEFINE leg: a different-value redefine over a writable:false cf:false symbol shadow refuses cleanly (ordinary TypeError before the side map moves — read + descriptor keep the original, enumeration unpoisoned); same-value redefine succeeds', async () => {
+    await withStub((s) => {
+      const sym = Symbol('r55symwf');
+      Object.defineProperty(s, sym, { value: 'one55', writable: false, configurable: false, enumerable: true });
+      expect(s[sym]).toBe('one55');
+      expect(() => Object.defineProperty(s, sym, { value: 'two55', writable: false, configurable: false })).toThrow(TypeError);
+      expect(s[sym]).toBe('one55'); // side entry unmoved (previously desynced: reads threw)
+      expect(Object.getOwnPropertyDescriptor(s, sym))
+        .toMatchObject({ value: 'one55', writable: false, enumerable: true, configurable: false });
+      expect(() => Object.keys(s)).not.toThrow();
+      expect(() => Object.defineProperty(s, sym, { value: 'one55', writable: false, configurable: false })).not.toThrow();
+      expect(s[sym]).toBe('one55');
+    });
+  });
+
+  it('round-55 #98 STUB symbol SET-ONLY accessor leg: assignment lands on the side map (user setter uncalled) while every named read stays undefined without throwing (the [[Get]] invariant requires undefined for a getter-less backing — reporting the landed side value threw on read); descriptor stays accessor-shaped and delete reports false honestly', async () => {
+    await withStub((s) => {
+      const sym = Symbol('r55symsetonly');
+      let setterCalls = 0;
+      Object.defineProperty(s, sym, {
+        configurable: false,
+        enumerable: true,
+        set() { setterCalls += 1; },
+      });
+      expect(s[sym]).toBeUndefined();
+      expect(() => { s[sym] = 'landed55'; }).not.toThrow();
+      expect(s[sym]).toBeUndefined(); // must NOT throw (forced frozen read)
+      expect(setterCalls).toBe(0); // user's setter never invoked through the proxy
+      const d = Object.getOwnPropertyDescriptor(s, sym);
+      expect(d?.configurable).toBe(false); // accessor-shaped backing (forced divergence)
+      expect(typeof d?.set).toBe('function');
+      expect(d?.get).toBeUndefined();
+      // A second assignment likewise lands invisibly; reads stay undefined.
+      expect(() => { s[sym] = 'landed55b'; }).not.toThrow();
+      expect(s[sym]).toBeUndefined();
+      expect(setterCalls).toBe(0);
+      // Delete reports false honestly and the accessor shadow persists.
+      expect(Reflect.deleteProperty(s, sym)).toBe(false);
+      expect(s[sym]).toBeUndefined();
+      expect(() => Object.keys(s)).not.toThrow();
+    });
+  });
+
+  it('round-55 #98 STUB removal-after-wf legs: removeItem/clear after a writable:false cf:false define drop the ITEM (getItem null, length falls) while the frozen named read + descriptor persist (forced: the non-configurable backing cannot leave, and reporting undefined for it throws the [[Get]] invariant); deleteProperty reports false and enumeration keeps working throughout', async () => {
+    await withStub((s) => {
+      Object.defineProperty(s, 'r55wfrem', { value: 'one55', writable: false, configurable: false, enumerable: true });
+      s.setItem('r55wfother', 'x55');
+      expect(s.length).toBe(2);
+      expect(s.r55wfrem).toBe('one55');
+      // removeItem: item gone, backing frozen.
+      s.removeItem('r55wfrem');
+      expect(s.getItem('r55wfrem')).toBeNull();
+      expect(s.length).toBe(1);
+      expect(s.r55wfrem).toBe('one55'); // frozen read survives removal (forced, must not throw)
+      expect('r55wfrem' in s).toBe(true); // shadow stands (forced divergence from native false)
+      expect(Object.getOwnPropertyDescriptor(s, 'r55wfrem'))
+        .toMatchObject({ value: 'one55', writable: false, enumerable: true, configurable: false });
+      // deleteProperty: honest false, shadow + frozen read persist.
+      expect(Reflect.deleteProperty(s, 'r55wfrem')).toBe(false);
+      expect(s.r55wfrem).toBe('one55');
+      expect(s.getItem('r55wfrem')).toBeNull();
+      // clear(): every item drops; the frozen shadow read still persists.
+      s.clear();
+      expect(s.getItem('r55wfother')).toBeNull();
+      expect(s.length).toBe(0);
+      expect(s.r55wfrem).toBe('one55');
+      expect(() => Object.keys(s)).not.toThrow();
+      expect(Object.keys(s)).toContain('r55wfrem'); // non-configurable shadow key (forced)
+      // setItem after removal re-lands the item for getItem; the named read stays frozen.
+      s.setItem('r55wfrem', 'back55');
+      expect(s.getItem('r55wfrem')).toBe('back55');
+      expect(s.length).toBe(1);
+      expect(s.r55wfrem).toBe('one55');
+    });
+  });
+
+  it('round-55 #98 STUB data define over a writable:false GENERIC cf shadow: the define throws the Proxy invariant AFTER the value landed for getItem (pinned forced shape, twin of the round-53 promotion leg) — the named read stays frozen at undefined and the descriptor/enumeration stay consistent', async () => {
+    await withStub((s) => {
+      Object.defineProperty(s, 'r55genwf', { writable: false, configurable: false, enumerable: true });
+      expect(s.r55genwf).toBeUndefined();
+      expect(s.getItem('r55genwf')).toBeNull();
+      expect(() => Object.defineProperty(s, 'r55genwf', { value: 'landed55', writable: true, configurable: false })).toThrow(TypeError);
+      expect(s.getItem('r55genwf')).toBe('landed55'); // landed before the forced throw
+      expect(s.r55genwf).toBeUndefined(); // frozen read (must not throw)
+      expect(Object.getOwnPropertyDescriptor(s, 'r55genwf'))
+        .toMatchObject({ writable: false, enumerable: true, configurable: false });
+      expect(Object.keys(s)).toContain('r55genwf');
+    });
+  });
 });

@@ -12,7 +12,10 @@ void main() {
 	vec4 color = texSample2D(g_Texture0, v_TexCoord);
 	float below = v_TexCoord.y - g_Offset;
 	if (below > 0.0) {
-		vec4 mirrored = texSample2D(g_Texture0, vec2(v_TexCoord.x, g_Offset - below));
+		// Clamp the mirrored coordinate into the texture: past the
+		// mirror edge (`below > g_Offset`) the raw coordinate leaves
+		// [0, 1] and samples wrap/edge garbage per sampler state.
+		vec4 mirrored = texSample2D(g_Texture0, vec2(v_TexCoord.x, clamp(g_Offset - below, 0.0, 1.0)));
 		float fade = 1.0 - saturate(below / max(1.0 - g_Offset, 0.0001)) * g_Fade;
 		float amount = g_ReflectionAlpha * fade * texSample2D(g_Texture1, v_TexCoord).r;
 		color = mix(color, mirrored, amount);

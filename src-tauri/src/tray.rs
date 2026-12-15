@@ -1218,6 +1218,12 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
                             }
                             Err(err) => {
                                 tracing::warn!("tray popover: rebuilt show also failed: {err}");
+                                // Double-failure teardown (like the first
+                                // failed show): a window whose show failed
+                                // twice is presumably broken — close it so
+                                // the next click rebuilds a fresh one
+                                // instead of retrying this handle.
+                                let _ = fresh.close();
                             }
                         }
                     }

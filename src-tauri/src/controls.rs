@@ -723,6 +723,37 @@ fn playlist_next_target_still_current(
         )
 }
 
+/// The pending reset and effective live index a forced Next must be
+/// simulated from, derived from one atomic `live_reset_snapshot`: a
+/// first-item reset (source change / playlist restart / restore) reseeds
+/// the entry before the forced Next applies, and a queued non-restart
+/// manual note reverts the entry to the displayed rollback base when the
+/// next tick drains it (unless a first-item reset overwrites the revert),
+/// so the simulation starts from the reverted index, not the live
+/// mirror's advanced (unshown) one.
+fn pending_reset_and_effective_index(
+    reset_snapshot: &crate::scheduler::LiveResetSnapshot,
+) -> (PendingReset, Option<usize>) {
+    let live_state = reset_snapshot.live;
+    let pending_reset = match live_state {
+        Some(s) if s.source_changed || s.restart_playlist_pending => PendingReset::FirstItem,
+        Some(s) if s.restore_pending => PendingReset::RestoreCurrent,
+        _ if reset_snapshot.entryless_playlist_restart_pending => PendingReset::FirstItem,
+        _ if reset_snapshot.queued_playlist_restart_pending => PendingReset::FirstItem,
+        _ if reset_snapshot.drained_playlist_restart_pending => PendingReset::FirstItem,
+        _ => PendingReset::None,
+    };
+    let effective_live_index = if pending_reset == PendingReset::FirstItem {
+        live_state.map(|s| s.playlist_index)
+    } else {
+        reset_snapshot
+            .manual_revert_index
+            .map(Some)
+            .unwrap_or_else(|| live_state.map(|s| s.playlist_index))
+    };
+    (pending_reset, effective_live_index)
+}
+
 /// Next photo, or next playlist item, on one display.
 pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), String> {
     let state = app.try_state::<AppState>().ok_or("App is starting")?;
@@ -786,31 +817,8 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
                     playlist_id: playlist_id.clone(),
                 },
             );
-            let live_state = reset_snapshot.live;
-            let pending_reset = match live_state {
-                Some(s) if s.source_changed || s.restart_playlist_pending => {
-                    PendingReset::FirstItem
-                }
-                Some(s) if s.restore_pending => PendingReset::RestoreCurrent,
-                _ if reset_snapshot.entryless_playlist_restart_pending => PendingReset::FirstItem,
-                _ if reset_snapshot.queued_playlist_restart_pending => PendingReset::FirstItem,
-                _ if reset_snapshot.drained_playlist_restart_pending => PendingReset::FirstItem,
-                _ => PendingReset::None,
-            };
-            // A queued non-restart manual note (own or routed) reverts the
-            // entry to the displayed rollback base when the next tick
-            // drains it, and the forced Next is requeued from there — so
-            // unless a first-item reset overwrites the revert, the
-            // simulation must start from the reverted index, not the live
-            // mirror's advanced (unshown) one.
-            let effective_live_index = if pending_reset == PendingReset::FirstItem {
-                live_state.map(|s| s.playlist_index)
-            } else {
-                reset_snapshot
-                    .manual_revert_index
-                    .map(Some)
-                    .unwrap_or_else(|| live_state.map(|s| s.playlist_index))
-            };
+            let (pending_reset, effective_live_index) =
+                pending_reset_and_effective_index(&reset_snapshot);
             let can_advance = forced_next_can_advance(
                 &state,
                 &playlist,
@@ -841,6 +849,47 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
             {
                 return Err("This playlist has nothing to advance".into());
             }
+            // The connected/source recheck alone is not enough: the
+            // simulation's awaits also span playlist-content edits and
+            // scheduler reset/index changes, so the `can_advance`
+            // validated above may describe contents (or a reset/index)
+            // that no longer exist. Re-derive it from fresh contents,
+            // reset state and index before queueing the forced Next.
+            let (fresh_playlist, fresh_current) = {
+                let conn = state.db.lock();
+                let playlist = crate::db::get_playlist(&conn, playlist_id.as_str())?;
+                let current = crate::db::load_playlist_positions(&conn)?
+                    .get(monitor_id)
+                    .filter(|(id, _)| id.as_str() == playlist_id.as_str())
+                    .map(|(_, index)| *index);
+                (playlist, current)
+            };
+            let Some(fresh_playlist) = fresh_playlist else {
+                return Err("This playlist has nothing to advance".into());
+            };
+            let fresh_reset_snapshot = crate::scheduler::live_reset_snapshot(
+                &state.host,
+                monitor_id,
+                &WallpaperSource::Playlist {
+                    playlist_id: playlist_id.clone(),
+                },
+            );
+            let (fresh_pending_reset, fresh_effective_live_index) =
+                pending_reset_and_effective_index(&fresh_reset_snapshot);
+            let can_advance_now = forced_next_can_advance(
+                &state,
+                &fresh_playlist,
+                fresh_current,
+                fresh_effective_live_index,
+                fresh_pending_reset,
+            )
+            .await;
+            if !can_advance_now {
+                return Err("This playlist has nothing to advance".into());
+            }
+            // The re-derivation above awaits again: an updater shutdown
+            // may have begun meanwhile.
+            crate::commands::updater::ensure_not_updater_shutdown()?;
             crate::scheduler::request_next(monitor_id);
             Ok(())
         }

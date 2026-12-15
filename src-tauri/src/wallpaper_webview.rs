@@ -201,27 +201,68 @@ fn ready_token_script() -> String {
     // other, `scheduled` latches only after both legs were attempted and
     // at least one armed (neither armed throws for the host's retry), and
     // `sent` latches only AFTER the href assignment succeeds (a throwing
-    // setter must not consume the one send behind the latch).
+    // setter must not consume the one send behind the latch). Native
+    // timers/frames are captured at script build (like the stage twin),
+    // so the playback preload's later freeze-aware wraps of
+    // `window.setTimeout`/`requestAnimationFrame` cannot strand this
+    // handshake; and `scheduled` clears again once every armed attempt
+    // has exhausted unsent (token poll exhausted, or the send threw), so
+    // a host re-signal can re-arm instead of no-opping behind the latch.
     "(() => { let scheduled = false, sent = false, token = null, locked = false; \
+     let nativeSetTimeout; \
+     try { nativeSetTimeout = typeof setTimeout === 'function' ? setTimeout : undefined; } catch { nativeSetTimeout = undefined; } \
+     let nativeRequestAnimationFrame; \
+     try { nativeRequestAnimationFrame = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : undefined; } catch { nativeRequestAnimationFrame = undefined; } \
+     let tries = 0; let pendingAttempts = 0; \
+     const noteAttemptExhausted = () => { \
+       pendingAttempts = Math.max(0, pendingAttempts - 1); \
+       if (!sent && pendingAttempts === 0) { scheduled = false; tries = 0; } \
+     }; \
+     const attemptSend = () => { \
+       if (sent) { noteAttemptExhausted(); return; } \
+       if (!token) { \
+         if (++tries < 240) { \
+           try { \
+             if (typeof nativeSetTimeout !== 'function') throw new TypeError('setTimeout unavailable'); \
+             nativeSetTimeout.call(window, attemptSend, 50); \
+           } catch (err) { noteAttemptExhausted(); throw err; } \
+           return; \
+         } \
+         noteAttemptExhausted(); \
+         return; \
+       } \
+       try { \
+         window.location.href = 'wpe://localhost/__truongpaper_ready__?t=' + token; \
+       } catch (err) { noteAttemptExhausted(); throw err; } \
+       sent = true; \
+       noteAttemptExhausted(); \
+     }; \
      const setToken = (t) => { if (!locked && typeof t === 'string' && t) { token = t; locked = true; } }; \
      try { Object.defineProperty(window, '__truongpaper_set_ready_token', \
        { configurable: false, writable: false, enumerable: false, value: setToken }); } \
      catch { window.__truongpaper_set_ready_token = setToken; } \
      window.__truongpaper_signal_ready = () => { \
-       if (scheduled) return; let tries = 0; \
-       const send = () => { \
-         if (sent) return; \
-         if (!token) { if (++tries < 240) setTimeout(send, 50); return; } \
-         window.location.href = 'wpe://localhost/__truongpaper_ready__?t=' + token; \
-         sent = true; \
-       }; \
+       if (scheduled) return; \
        let firstError; let hasError = false; let armed = false; \
-       try { setTimeout(send, 200); armed = true; } \
-       catch (err) { if (!hasError) { firstError = err; hasError = true; } } \
-       try { requestAnimationFrame(() => requestAnimationFrame(send)); armed = true; } \
-       catch (err) { if (!hasError) { firstError = err; hasError = true; } } \
+       pendingAttempts += 1; \
+       try { \
+         if (typeof nativeSetTimeout !== 'function') throw new TypeError('setTimeout unavailable'); \
+         nativeSetTimeout.call(window, attemptSend, 200); armed = true; \
+       } catch (err) { pendingAttempts = Math.max(0, pendingAttempts - 1); if (!hasError) { firstError = err; hasError = true; } } \
+       pendingAttempts += 1; \
+       try { \
+         if (typeof nativeRequestAnimationFrame !== 'function') throw new TypeError('requestAnimationFrame unavailable'); \
+         nativeRequestAnimationFrame.call(window, () => { \
+           try { \
+             if (typeof nativeRequestAnimationFrame !== 'function') throw new TypeError('requestAnimationFrame unavailable'); \
+             nativeRequestAnimationFrame.call(window, attemptSend); \
+           } catch (err) { noteAttemptExhausted(); throw err; } \
+         }); \
+         armed = true; \
+       } catch (err) { pendingAttempts = Math.max(0, pendingAttempts - 1); if (!hasError) { firstError = err; hasError = true; } } \
        if (!armed) throw firstError; \
        scheduled = true; \
+       if (!sent && pendingAttempts === 0) scheduled = false; \
      }; })();"
         .to_string()
 }

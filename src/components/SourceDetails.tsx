@@ -472,14 +472,17 @@ const hasStrongSpanEvidence = (state: ReturnType<typeof useAppStore.getState>, s
         } catch { return false; }
       }).length
     : 0;
-  // Non-undefined guard on the geometry clause: an unreadable origin
-  // (or an origin/source monitor without an id) must never read as a
-  // match — undefined === undefined would otherwise manufacture
-  // strong span evidence out of two missing ids.
+  // Non-empty-string guard on the geometry clause (round-55): an
+  // unreadable origin (or an origin/source monitor without an id, or
+  // with an EMPTY-string id) must never read as a match — undefined ===
+  // undefined (and '' === '') would otherwise manufacture strong span
+  // evidence out of two missing ids.
   let geometryOriginId: unknown;
   try { geometryOriginId = geometryOriginMonitor(state.monitors)?.monitorId; } catch { geometryOriginId = undefined; }
   return backendStampMatches
-    || (geometryOriginId !== undefined && geometryOriginId !== null && geometryOriginId === spanSource.monitorId)
+    || (typeof geometryOriginId === 'string' && geometryOriginId !== ''
+      && typeof spanSource.monitorId === 'string' && spanSource.monitorId !== ''
+      && geometryOriginId === spanSource.monitorId)
     || routedGroupSize >= 2;
 };
 
@@ -593,7 +596,15 @@ export const drawnRoutingSnapshotForMonitor = (state: ReturnType<typeof useAppSt
     }
     let drawnMonitorId: string | null = null;
     let itemId: string | null = null;
-    try { drawnMonitorId = drawn.monitorId ?? null; } catch { drawnMonitorId = null; }
+    // '' fallback to the carrier (round-55, PlaybackBar parity): an
+    // empty/non-string drawn monitorId would ride through every
+    // consumer's `?? carrier` fallback verbatim ('' never falls back),
+    // keying the Next claim on '' — which tryBeginPlaybackNext refuses
+    // — instead of the clicked carrier monitorId.
+    try {
+      const rawDrawnId: unknown = drawn.monitorId;
+      drawnMonitorId = typeof rawDrawnId === 'string' && rawDrawnId !== '' ? rawDrawnId : monitorId;
+    } catch { drawnMonitorId = monitorId; }
     // Blank active id falls through to the photo id (round-54): a
     // blank '' activeWallpaperId captured verbatim could never match
     // a later cleared identity and falsely released/held the claim.
@@ -1604,6 +1615,11 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     const wasDisabled = prevNextDisabledRef.current;
     prevNextDisabledRef.current = disabledNow;
     if (!wasDisabled || disabledNow || !nextHadFocusRef.current) return;
+    // Still focused on Next: preserve the record (round-55, DetailsDrawer
+    // Apply/Favorite settle parity) — clearing it here ate the recovery a
+    // later disable-drop/external flip needs, since no onFocus re-arms a
+    // button that simply stayed focused.
+    if (nextBtnRef.current && document.activeElement === nextBtnRef.current) return;
     nextHadFocusRef.current = false;
     if (document.activeElement !== document.body) return;
     const btn = nextBtnRef.current;
@@ -1643,6 +1659,9 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     const wasDisabled = prevDeleteDisabledRef.current;
     prevDeleteDisabledRef.current = panelDisabled;
     if (!wasDisabled || panelDisabled || !deleteHadFocusRef.current) return;
+    // Still focused on Delete: preserve the record (round-55 parity
+    // with the Next settle above).
+    if (deleteBtnRef.current && document.activeElement === deleteBtnRef.current) return;
     deleteHadFocusRef.current = false;
     if (document.activeElement !== document.body) return;
     const btn = deleteBtnRef.current;
@@ -1656,6 +1675,12 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     if (!wasDisabled || panelDisabled) return;
     const hadSave = saveHadFocusRef.current;
     const hadPanel = panelHadFocusRef.current;
+    // Still focused: preserve the records (round-55 parity with the
+    // Next/Delete settles above) — Save still holding focus (or focus
+    // still inside the panel) at settle must not consume the recovery
+    // a later disable-drop needs.
+    if (hadSave && saveBtnRef.current && document.activeElement === saveBtnRef.current) return;
+    if (hadPanel && rootRef.current && document.activeElement instanceof Node && rootRef.current.contains(document.activeElement)) return;
     saveHadFocusRef.current = false;
     panelHadFocusRef.current = false;
     if ((!hadSave && !hadPanel) || document.activeElement !== document.body) return;
@@ -2385,7 +2410,15 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         // re-saved — never the possibly-stale render object.
         const currentCopy = findStoredPlaylistById(deletingFor);
         if (currentCopy) {
-          if (capturedDeleteFingerprint !== undefined) {
+          // Current-or-captured (round-55): the current copy is only
+          // re-saved when its fingerprint PROVES it is the deleted
+          // incarnation — an unprovable capture (undefined) must not
+          // blind-save a possibly-recreated playlist over itself, so
+          // it refuses like the fail-closed existence leg below.
+          if (capturedDeleteFingerprint === undefined) {
+            throw new Error(`“${deletingName}” already exists again, so undo did not overwrite it.`);
+          }
+          {
             let currentFingerprint: string | undefined;
             try { currentFingerprint = fingerprintOfPlaylist(currentCopy); } catch { currentFingerprint = undefined; }
             if (currentFingerprint !== capturedDeleteFingerprint) {

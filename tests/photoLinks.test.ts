@@ -318,4 +318,55 @@ describe('round-54 #96 offlinePhotosForDisplay isPortrait', () => {
     expect(ids(offlinePhotosForDisplay(statusWith(queue), { isPortrait: true } as never, true)))
       .toEqual(['p-portrait']);
   });
+
+  it('round-55 #96: queue sanitization — non-array queues (null status, missing/null/string/object unusedQueue, throwing unusedQueue getter) all read as EMPTY, never a throw', () => {
+    const monitor = { isPortrait: true } as never;
+    expect(offlinePhotosForDisplay(null, monitor, true)).toEqual([]);
+    expect(offlinePhotosForDisplay(undefined as never, monitor, true)).toEqual([]);
+    expect(offlinePhotosForDisplay(statusWith(null as never), monitor, true)).toEqual([]);
+    expect(offlinePhotosForDisplay(statusWith(undefined as never), monitor, true)).toEqual([]);
+    expect(offlinePhotosForDisplay(statusWith('not-a-queue' as never), monitor, true)).toEqual([]);
+    expect(offlinePhotosForDisplay(statusWith({ 0: portrait, length: 1 } as never), monitor, true)).toEqual([]);
+    const hostileStatus: Record<string, unknown> = {};
+    Object.defineProperty(hostileStatus, 'unusedQueue', {
+      configurable: true,
+      get() { throw new Error('unusedQueue getter exploded55'); },
+    });
+    expect(() => offlinePhotosForDisplay(hostileStatus as never, monitor, true)).not.toThrow();
+    expect(offlinePhotosForDisplay(hostileStatus as never, monitor, true)).toEqual([]);
+  });
+
+  it('round-55 #96: row sanitization — null/primitive/array/class-instance/revoked-proxy rows are SKIPPED (plain siblings kept by identity), and a hostile iteration step keeps only the prefix read before it', () => {
+    const plain = { id: 'p-plain55', width: 100, height: 200 };
+    class FakePhoto { id = 'p-class55'; width = 100; height = 200; }
+    const { proxy: revoked, revoke } = Proxy.revocable({ id: 'p-revoked55' }, {});
+    revoke();
+    const queue = [null, 42, 'row55', [portrait], new FakePhoto(), revoked, plain] as never[];
+    const out = offlinePhotosForDisplay(statusWith(queue), undefined, false);
+    expect(out).toEqual([plain]);
+    expect(out[0]).toBe(plain);
+    // Hostile iteration step: index 1 getter throws mid-iteration — prefix kept.
+    const hostileQueue: unknown[] = [plain, portrait];
+    Object.defineProperty(hostileQueue, '1', {
+      configurable: true,
+      get() { throw new Error('queue index exploded55'); },
+    });
+    (hostileQueue as unknown[]).length = 2;
+    expect(() => offlinePhotosForDisplay(statusWith(hostileQueue), undefined, false)).not.toThrow();
+    expect(offlinePhotosForDisplay(statusWith(hostileQueue), undefined, false)).toEqual([plain]);
+  });
+
+  it('round-55 #96: dimension sanitization — NaN/string dimensions read as UNKNOWN size (kept for both orientations), while Infinity dimensions are KNOWN sizes that filter by the comparison', () => {
+    const nanRow = { id: 'p-nan55', width: Number.NaN, height: 100 };
+    const stringRow = { id: 'p-string55', width: '100', height: 200 };
+    const infWidth = { id: 'p-inf55', width: Number.POSITIVE_INFINITY, height: 100 };
+    const queue = [nanRow, stringRow, infWidth, portrait, landscape];
+    // Portrait monitor: unknown-size rows pass; Infinity-width (height>width
+    // false) reads landscape and drops.
+    expect(ids(offlinePhotosForDisplay(statusWith(queue), { isPortrait: true } as never, true)))
+      .toEqual(['p-nan55', 'p-string55', 'p-portrait']);
+    // Landscape monitor: unknown pass; Infinity-width kept as landscape.
+    expect(ids(offlinePhotosForDisplay(statusWith(queue), { isPortrait: false } as never, true)))
+      .toEqual(['p-nan55', 'p-string55', 'p-inf55', 'p-landscape']);
+  });
 });

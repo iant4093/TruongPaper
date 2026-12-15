@@ -201,11 +201,25 @@ pub fn core_assets_bootstrap_args(
     ]))
 }
 
-/// Writes `assets_only.txt` into `dir` (created if missing) and returns its path.
+/// Maps the shared no-follow writer's `anyhow` error back to `io` for this
+/// module's `io::Result` surface, preserving the underlying io error kind
+/// (the writer's failures are plain io errors with no context added).
+fn io_from_anyhow(err: anyhow::Error) -> std::io::Error {
+    match err.downcast::<std::io::Error>() {
+        Ok(io_err) => io_err,
+        Err(other) => std::io::Error::other(other),
+    }
+}
+
+/// Writes `assets_only.txt` into `dir` (created if missing) and returns its
+/// path. Written through [`crate::local_import::write_bytes_no_follow`] so a
+/// planted symlink at the filelist path is unlinked and replaced instead of
+/// truncating whoever it points at.
 pub fn write_core_assets_filelist(dir: &Path) -> std::io::Result<std::path::PathBuf> {
     std::fs::create_dir_all(dir)?;
     let path = dir.join(CORE_ASSETS_FILELIST_NAME);
-    std::fs::write(&path, CORE_ASSETS_FILELIST_CONTENT)?;
+    crate::local_import::write_bytes_no_follow(&path, CORE_ASSETS_FILELIST_CONTENT.as_bytes())
+        .map_err(io_from_anyhow)?;
     Ok(path)
 }
 
@@ -224,7 +238,12 @@ pub const CORE_ASSETS_COMPLETE_MARKER: &str = ".core-assets-bootstrap-complete";
 /// successfully — never before or during one.
 pub fn mark_core_assets_bootstrapped(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    std::fs::write(dir.join(CORE_ASSETS_COMPLETE_MARKER), b"complete")
+    // No-follow write (see `write_core_assets_filelist`): a symlink planted
+    // at the marker path must not redirect the completion marker's bytes
+    // into its target (and, conversely, a marker symlink must not make a
+    // not-yet-bootstrapped dir read as bootstrapped through its target).
+    crate::local_import::write_bytes_no_follow(&dir.join(CORE_ASSETS_COMPLETE_MARKER), b"complete")
+        .map_err(io_from_anyhow)
 }
 
 /// Whether `path` (a regular file of length `len`) holds any nonzero byte.
@@ -531,5 +550,50 @@ mod tests {
         mark_core_assets_bootstrapped(&dir2).unwrap();
         assert!(core_assets_bootstrapped(&dir2));
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn filelist_and_marker_writes_do_not_follow_symlinks() {
+        // Both writes go through the shared no-follow writer: a symlink
+        // planted at the destination is unlinked and replaced by a regular
+        // file; its target keeps its bytes (`fs::write` would have
+        // truncated straight through the link).
+        let dir =
+            std::env::temp_dir().join(format!("truongpaper-steam-test3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"keep me").unwrap();
+        let plant = |link: &Path| {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&victim, link).unwrap();
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_file(&victim, link).unwrap();
+            #[cfg(not(any(unix, windows)))]
+            let _ = link;
+        };
+        let filelist = dir.join(CORE_ASSETS_FILELIST_NAME);
+        plant(&filelist);
+        let written = write_core_assets_filelist(&dir).unwrap();
+        assert_eq!(written, filelist);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+        assert!(!std::fs::symlink_metadata(&filelist)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&filelist).unwrap(),
+            CORE_ASSETS_FILELIST_CONTENT
+        );
+        let marker = dir.join(CORE_ASSETS_COMPLETE_MARKER);
+        plant(&marker);
+        mark_core_assets_bootstrapped(&dir).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+        assert!(!std::fs::symlink_metadata(&marker)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"complete");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

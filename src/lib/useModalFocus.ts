@@ -2033,7 +2033,14 @@ function isScrollContainerStop(el: HTMLElement): boolean {
     // tab stop and must not suppress the scroll container's own stop.
     scrollStopChecksInProgress.add(el);
     try {
-      return !tabbableIn(el).some((descendant) => descendant !== el);
+      // Nested call via the INNER fn (round-55): this descendant test
+      // runs INSIDE an outer tabbableIn (via isTabbable), whose wrapper
+      // catches throws to []. Calling the wrapper here swallowed a
+      // throwing nested gather as "no tabbable descendants" — a false
+      // scroll-stop. The inner fn propagates the throw to this
+      // function's catch (not a scroll stop); entry-point calls keep
+      // the wrapper's catch-to-[] outside.
+      return !tabbableInInner(el).some((descendant) => descendant !== el);
     } finally {
       scrollStopChecksInProgress.delete(el);
     }
@@ -3681,11 +3688,33 @@ function ensureFocusOutsideTracker(): void {
           }
         } catch { /* pending scan unavailable: registered scopes stand */ }
         try {
-          const pendingRoots = document.querySelectorAll('[role="dialog"], [role="alertdialog"], dialog, [aria-modal="true"], .modal-backdrop');
-          for (const pendingRoot of pendingRoots) {
-            try {
-              if (elementInsideRoot(pendingRoot, el, insideCache)) return;
-            } catch { /* skip the unreadable root */ }
+          // Pending-root scan via isModalDialogStop semantics (round-55):
+          // the old flat querySelectorAll('[role="dialog"], …') missed
+          // multi-token roles (role="banner dialog"), shadow-root
+          // dialogs, and case-variant aria-modal, and wrongly claimed
+          // non-modal dialogs/backdrops. Walk the FLAT tree (shadow
+          // roots included) and keep only true modal stops — the same
+          // classification the ancestor walk above uses — then test
+          // containment through the per-event insideCache shared with
+          // the scope/pending/layer scans of this focusin.
+          const rootEl = document.documentElement;
+          if (rootEl) {
+            for (const pendingRoot of flatElements(rootEl)) {
+              try {
+                // Cheap prefilter: only DIALOG tags or role carriers can
+                // be modal stops; isModalDialogStop decides the rest
+                // (multi-token first-valid role + aria-modal=true).
+                let tagName = '';
+                try { tagName = pendingRoot.tagName; } catch { continue; }
+                if (tagName !== 'DIALOG') {
+                  let roleAttr: string | null = null;
+                  try { roleAttr = pendingRoot.getAttribute?.('role') ?? null; } catch { continue; }
+                  if (roleAttr === null) continue;
+                }
+                if (!isModalDialogStop(pendingRoot)) continue;
+                if (elementInsideRoot(pendingRoot, el, insideCache)) return;
+              } catch { /* skip the unreadable root */ }
+            }
           }
         } catch { /* document scan unavailable: registered scopes stand */ }
         // Direct layers (round-51): focus inside a direct escape layer's
@@ -5359,7 +5388,15 @@ export function useModalFocus(
               // shadow the next modal's restore either.
               const trackerCandidate = focusOutsideDialogFallback(closingDialog);
               if (!trackerCandidate) return;
-              try { trackerCandidate.focus(); } catch { return; }
+              try { trackerCandidate.focus(); } catch {
+                // Focus throw clears the candidate (round-55): a
+                // throwing focus() is a stale/unusable tracked opener —
+                // keeping it would shadow the next modal's restore and
+                // re-throw at every later final restore (silent no-op
+                // parity with the landed check below).
+                if (lastFocusOutsideDialog === trackerCandidate) lastFocusOutsideDialog = null;
+                return;
+              }
               let trackerLanded = false;
               try { trackerLanded = deepActiveElement(document) === trackerCandidate || document.activeElement === trackerCandidate; } catch { trackerLanded = false; }
               if (!trackerLanded && lastFocusOutsideDialog === trackerCandidate) lastFocusOutsideDialog = null;

@@ -1711,9 +1711,14 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
             // workshop target), and the stale-sibling loop would
             // clear a stale marker as a non-directory occupant.
             .filter(|e| {
-                !e.file_name()
-                    .to_string_lossy()
-                    .ends_with(".deleted-generation")
+                let file_name = e.file_name();
+                let name = file_name.to_string_lossy();
+                // `<id>.deleted-generation.tmp-<pid>-<n>` temp markers
+                // (the `write_backup_completed_generation` temp+rename
+                // staging files) are excluded too: a temp still being
+                // written by marker publication must never be treated
+                // as a backup/stale occupant and deleted under it.
+                !name.ends_with(".deleted-generation") && !name.contains(".deleted-generation.tmp-")
             })
             .collect::<Vec<_>>()
     };
@@ -1777,12 +1782,17 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
             // cleanup) owns this sibling.
             continue;
         }
-        if truongpaper_steam::local_sync::read_item_dir(&entry.path(), id).is_none() {
-            // A non-directory stale occupant (regular file, dangling
-            // link) can never be the preserved item copy: clear it
-            // (claimed like every other entry) instead of leaking it
-            // on every pass. A real directory that merely fails to
-            // parse stays for the next pass.
+        // Newest-readable-or-none (`valid_stale_sibling`): only the
+        // newest preserved sibling may be restored to the free backup
+        // slot, and only when it is readable. Restoring whichever
+        // readable sibling this iteration reached first (the old
+        // per-entry check) could install an OLDER copy over a newer
+        // unreadable one — a downgrade the backup loop then treats as
+        // the copy of record. A non-chosen real directory stays for
+        // the next pass; a non-directory stale occupant (regular
+        // file, dangling link) can never be the preserved item copy
+        // and is cleared (claimed) instead of leaking every pass.
+        if valid_stale_sibling(&backup, id).as_deref() != Some(entry.path().as_path()) {
             let is_real_dir = std::fs::symlink_metadata(entry.path())
                 .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
             if !is_real_dir {
@@ -1979,13 +1989,20 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                         }
                     }
                 } else if backup_is_dir {
-                    // No valid sibling: preserve the previous behavior
-                    // for an unreadable-but-real backup directory —
-                    // rename it onto the target rather than deleting
-                    // the only remaining copy unread.
-                    let _ = std::fs::create_dir_all(workshop_root);
-                    remove_dangling_link(&target);
-                    consumed = std::fs::rename(path, &target).is_ok();
+                    // Unreadable newest backup and no readable sibling:
+                    // do NOT install the unreadable folder onto the
+                    // absent target (it would land as a broken workshop
+                    // item), and do not consume the slot — returning
+                    // `false` keeps the caller's sibling cleanup off,
+                    // so the preserved siblings stay untouched too for
+                    // the next pass to re-examine as-is.
+                    tracing::warn!(
+                        "backup {} is not a readable item and no readable stale \
+                         sibling exists; keeping it and its siblings untouched \
+                         instead of installing it over absent target {}",
+                        path.display(),
+                        target.display()
+                    );
                 } else {
                     // A non-directory backup occupant (regular file, link)
                     // can never be a restorable item folder: clear it
@@ -2379,7 +2396,25 @@ fn restore_first_stale_sibling(backup: &Path) {
     // `backup` (a file where the next pass expects a folder). Marker files
     // of non-restored siblings are still removed in the loop below.
     let siblings = stale_backup_siblings(backup);
-    let first_dir = siblings.iter().find(|path| path.is_dir()).cloned();
+    // Newest-readable-or-none (the backup's folder name is the
+    // workshop id): restoring the path-sorted FIRST directory (the
+    // old pick) could put an older copy back as the backup of record
+    // over a newer preserved copy — and the drop loop below then
+    // deleted that newer copy unread. When the newest sibling is
+    // unreadable, restore nothing and drop nothing: every sibling
+    // stays for the next pass to re-examine.
+    let name = backup
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let first_dir = valid_stale_sibling(backup, &name);
+    if first_dir.is_none()
+        && siblings
+            .iter()
+            .any(|path| path.is_dir() && !path.to_string_lossy().ends_with(".deleted-generation"))
+    {
+        return;
+    }
     if let Some(first) = &first_dir {
         match std::fs::rename(first, backup) {
             Ok(()) => {
@@ -4783,6 +4818,11 @@ mod tests {
         ] {
             std::fs::create_dir_all(base.join(d)).unwrap();
         }
+        // The vanishing item's backup is a readable item folder, so
+        // recovery restores it (an UNREADABLE backup over an absent
+        // target is kept at its slot instead — see
+        // `absent_target_unreadable_backup_is_not_installed_and_siblings_kept`).
+        std::fs::write(base.join("workshop-backup/lost/project.json"), "{}").unwrap();
         recover_install_leftovers(&root, |name| name == "live", None, None, None, None);
         assert!(
             root.join("lost").is_dir(),
@@ -4991,14 +5031,14 @@ mod tests {
         std::fs::write(&stray_marker, "7\n").unwrap();
         let stale_dir = backup_parent.join(".42.stale-1-1");
         std::fs::create_dir_all(&stale_dir).unwrap();
-        std::fs::write(stale_dir.join("project.json"), "old").unwrap();
+        std::fs::write(stale_dir.join("project.json"), "{}").unwrap();
         let stale_marker = backup_generation_marker_path(&stale_dir);
         std::fs::write(&stale_marker, "3\n").unwrap();
         restore_first_stale_sibling(&backup);
         assert!(backup.is_dir());
         assert_eq!(
             std::fs::read_to_string(backup.join("project.json")).unwrap(),
-            "old"
+            "{}"
         );
         assert_eq!(
             std::fs::read_to_string(backup_generation_marker_path(&backup))
@@ -5045,6 +5085,144 @@ mod tests {
     }
 
     #[test]
+    fn absent_target_unreadable_backup_is_not_installed_and_siblings_kept() {
+        // Slice-97 leg: absent target + unreadable newest backup + no
+        // readable sibling — recovery must neither install the
+        // unreadable folder onto the target nor consume the slot
+        // (which would cleanup-delete the preserved siblings unread).
+        let base =
+            std::env::temp_dir().join(format!("tp-absent-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("workshop");
+        std::fs::create_dir_all(&root).unwrap();
+        let backup_parent = base.join("workshop-backup");
+        let backup = backup_parent.join("42");
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("project.json"), "not json").unwrap();
+        let sibling = backup_parent.join(".42.stale-99-0");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("project.json"), "also not json").unwrap();
+        recover_install_leftovers(&root, |_| false, None, None, None, None);
+        assert!(
+            !root.join("42").exists(),
+            "the unreadable backup is not installed onto the absent target"
+        );
+        assert!(
+            backup.is_dir(),
+            "the unreadable backup is kept for the next pass"
+        );
+        assert!(
+            sibling.is_dir(),
+            "the preserved sibling is not cleanup-deleted"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn consumed_gate_failed_sibling_rename_keeps_preserved_sibling() {
+        // Slice-97 leg (consumed gate): absent target, invalid backup
+        // occupant discarded, then the valid stale sibling's rename
+        // onto the target FAILS (read-only workshop root) — recover
+        // must report not-consumed so the caller does not clean up
+        // (delete) the very sibling whose rename just failed, marker
+        // included.
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = std::env::temp_dir().join(format!("tp-consumed-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("workshop");
+        std::fs::create_dir_all(&root).unwrap();
+        let backup_parent = base.join("workshop-backup");
+        let backup = backup_parent.join("42");
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("project.json"), "not json").unwrap();
+        let sibling = backup_parent.join(".42.stale-99-0");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("project.json"), "{}").unwrap();
+        let sibling_marker = backup_generation_marker_path(&sibling);
+        // Generation 0 (= the fresh test DB's current generation): a
+        // higher value would read as a completed user delete of the
+        // sibling and legitimately discard everything.
+        std::fs::write(&sibling_marker, "0\n").unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+        recover_install_leftovers(&root, |_| false, None, None, None, None);
+        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755));
+        assert!(
+            !root.join("42").exists(),
+            "the failed sibling rename installs nothing"
+        );
+        assert!(
+            sibling.join("project.json").is_file(),
+            "the preserved sibling survives the failed rename (consumed gate)"
+        );
+        assert!(
+            sibling_marker.exists(),
+            "the sibling's generation marker survives with it"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stale_prescan_unreadable_newest_blocks_older_restore() {
+        // Slice-97 leg: with the backup slot free, the pre-scan must
+        // not restore an OLDER readable sibling when the NEWEST
+        // preserved sibling is unreadable (newest-readable-or-none);
+        // both copies stay put and the target stays absent.
+        let base = std::env::temp_dir().join(format!("tp-prescan-block-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("workshop");
+        std::fs::create_dir_all(&root).unwrap();
+        let backup_parent = base.join("workshop-backup");
+        let older = backup_parent.join(".42.stale-99-0");
+        std::fs::create_dir_all(&older).unwrap();
+        std::fs::write(older.join("project.json"), "{}").unwrap();
+        let old_at = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        let _ = std::fs::File::open(&older).map(|f| f.set_modified(old_at));
+        let newest = backup_parent.join(".42.stale-99-1");
+        std::fs::create_dir_all(&newest).unwrap();
+        std::fs::write(newest.join("project.json"), "not json").unwrap();
+        recover_install_leftovers(&root, |_| false, None, None, None, None);
+        assert!(
+            !backup_parent.join("42").exists(),
+            "no older copy is restored over the unreadable newest sibling"
+        );
+        assert!(!root.join("42").exists(), "the target stays absent");
+        assert!(older.is_dir(), "the older sibling is kept untouched");
+        assert!(
+            newest.is_dir(),
+            "the unreadable newest sibling is kept untouched"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recovery_entries_exclude_deleted_generation_tmp_markers() {
+        // `<id>.deleted-generation.tmp-*` staging files are marker
+        // evidence in flight, never recovery entries: recovery leaves
+        // them untouched (a backup-slot temp and a stale-sibling temp).
+        let base = std::env::temp_dir().join(format!("tp-tmp-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("workshop");
+        std::fs::create_dir_all(&root).unwrap();
+        let backup_parent = base.join("workshop-backup");
+        std::fs::create_dir_all(&backup_parent).unwrap();
+        let backup_tmp = backup_parent.join("42.deleted-generation.tmp-123-0");
+        std::fs::write(&backup_tmp, "0\n").unwrap();
+        let stale_tmp = backup_parent.join(".42.stale-9-0.deleted-generation.tmp-123-1");
+        std::fs::write(&stale_tmp, "0\n").unwrap();
+        recover_install_leftovers(&root, |_| false, None, None, None, None);
+        assert!(
+            backup_tmp.exists(),
+            "the backup temp marker is not a recovery entry"
+        );
+        assert!(
+            stale_tmp.exists(),
+            "the stale temp marker is not a recovery entry"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn restore_first_stale_sibling_preserves_copy_when_rename_fails() {
         let base =
             std::env::temp_dir().join(format!("tp-restore-stale-fail-{}", std::process::id()));
@@ -5058,7 +5236,7 @@ mod tests {
         std::fs::write(backup.join("project.json"), "occupant").unwrap();
         let stale_dir = backup_parent.join(".42.stale-9-0");
         std::fs::create_dir_all(&stale_dir).unwrap();
-        std::fs::write(stale_dir.join("project.json"), "preserved").unwrap();
+        std::fs::write(stale_dir.join("project.json"), "{}").unwrap();
         let stale_marker = backup_generation_marker_path(&stale_dir);
         std::fs::write(&stale_marker, "4\n").unwrap();
         restore_first_stale_sibling(&backup);
@@ -5066,7 +5244,7 @@ mod tests {
         // not delete the preserved dir it resolves to.
         assert_eq!(
             std::fs::read_to_string(stale_dir.join("project.json")).unwrap(),
-            "preserved"
+            "{}"
         );
         assert!(stale_marker.exists());
         assert_eq!(

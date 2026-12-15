@@ -1635,4 +1635,38 @@ describe('round-52 #95 LocalImport CLOSED-trigger drag-off (touch/pen arm + thro
     expect(trigger.getAttribute('aria-expanded')).toBe('false');
     expect(screen.queryByRole('menu')).toBeNull();
   });
+
+  it('round-55 #95: closed-trigger VISIBILITYCHANGE to VISIBLE between press and release — becoming visible does NOT drop the pending press (only hidden does): the outside release still arms suppression and the retargeted click is swallowed', async () => {
+    render(<LocalImport />);
+    const trigger = screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    dispatchPointer52('pointerdown', trigger, { pointerId: 100, clientX: 10, clientY: 10, pointerType: 'touch' });
+    Object.defineProperty(document, 'hidden', { configurable: true, get() { return false; } });
+    try {
+      await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    } finally {
+      Reflect.deleteProperty(document, 'hidden');
+    }
+    dispatchPointer52('pointerup', document.body, { pointerId: 100, clientX: 500, clientY: 50, pointerType: 'touch' });
+    dispatchClick52(trigger);
+    await act(async () => {});
+    expect(trigger.getAttribute('aria-expanded')).toBe('false'); // swallowed: pending survived the visible transition
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('round-55 #95: closed-trigger POINTERCANCEL arriving AFTER the outside release already armed suppression — the late cancel is a no-op (pending already consumed): the retargeted click is still swallowed', async () => {
+    render(<LocalImport />);
+    const trigger = screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    dispatchPointer52('pointerdown', trigger, { pointerId: 101, clientX: 10, clientY: 10, pointerType: 'touch' });
+    dispatchPointer52('pointerup', document.body, { pointerId: 101, clientX: 500, clientY: 50, pointerType: 'touch' });
+    dispatchPointer52('pointercancel', document.body, { pointerId: 101, clientX: 500, clientY: 50, pointerType: 'touch' });
+    dispatchClick52(trigger);
+    await act(async () => {});
+    expect(trigger.getAttribute('aria-expanded')).toBe('false'); // suppression survived the late cancel
+    expect(screen.queryByRole('menu')).toBeNull();
+    // And the next genuine click still opens (suppression was consumed once).
+    await act(async () => { fireEvent.click(trigger); });
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+  });
 });

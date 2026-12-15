@@ -2432,3 +2432,89 @@ it('round-54 #95: cancel EAGER-CLEAR during starting — a not-found ack (and a 
     clearDownloadCancelling('1234567890');
   }
 });
+
+it('round-55 #95: browse page:0 leg — a page-0 success payload is MALFORMED (pages are 1-based): "Unexpected response"+Retry, no tiles, results line never renders Page 0; healed Retry browses', async () => {
+  let payload: unknown = { ...page, page: 0 };
+  invokeMock.mockImplementation(async (cmd: string) => (cmd === 'steam_browse_workshop' ? payload : { residentBytes: 32 * 1024 * 1024 }));
+  render(<WorkshopBrowser />);
+  const browses = () => invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop').length;
+  expect((await screen.findByRole('alert')).textContent).toContain('Unexpected response from Steam Workshop.');
+  expect(screen.queryByRole('button', { name: 'Preview Test mountain' })).toBeNull();
+  expect(document.querySelector('.workshop-browse-grid')?.getAttribute('aria-busy')).toBe('false');
+  expect(document.querySelector('.workshop-results-info')?.textContent ?? '').not.toContain('Page 0');
+  payload = page;
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })); });
+  expect(await screen.findByRole('button', { name: 'Preview Test mountain' })).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(browses()).toBe(2);
+});
+
+it('round-55 #95: BLANK/THROWING label before a valid same-tag entry — the blank/throwing first entry does NOT claim the dedupe slot: the later valid entry for the same tag still enters (its label shows in Filters); a blank-only tag never renders', async () => {
+  const throwingEntry: Record<string, unknown> = { tag: 'Horror' };
+  Object.defineProperty(throwingEntry, 'label', {
+    configurable: true, enumerable: true,
+    get() { throw new Error('tag label exploded55'); },
+  });
+  invokeMock.mockImplementation(async (cmd: string) => (cmd === 'steam_browse_workshop'
+    ? {
+      ...page,
+      tagGroups: [{
+        name: 'Miscellaneous',
+        tags: [
+          { tag: 'Scene', label: '   ' },
+          { tag: 'Scene', label: 'Scene Label' },
+          { tag: 'OnlyBlank', label: '  ' },
+          throwingEntry,
+          { tag: 'Horror', label: 'Horror Label' },
+        ],
+      }],
+    }
+    : { residentBytes: 32 * 1024 * 1024 }));
+  render(<WorkshopBrowser />);
+  expect(await screen.findByRole('button', { name: 'Preview Test mountain' })).toBeTruthy();
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Filters/ })); });
+  // Blank-first twin resolved by the later valid Scene entry.
+  expect(screen.getByLabelText('Scene Label')).toBeTruthy();
+  // Throwing-first twin resolved by the later valid Horror entry.
+  expect(screen.getByLabelText('Horror Label')).toBeTruthy();
+  // Blank-only tag: skipped entirely (no dedupe slot, no filter row).
+  expect(screen.queryByLabelText('OnlyBlank')).toBeNull();
+});
+
+it('round-55 #95: BEYOND-LAST + typed draft stepping combined — on a beyond-last page (reported totalPages below the actual page), a typed jump draft flushes clamped against max(pagerTotal, actualPage), so Prev steps back from the actual page and Next-after-draft-1 lands on page 2 (never clamped to the shrunk reported total)', async () => {
+  invokeMock.mockImplementation(async (cmd: string, args?: { query?: { page: number } }) => {
+    if (cmd === 'steam_browse_workshop') {
+      const p = args?.query?.page ?? 1;
+      return p > 2
+        ? { ...page, items: [], page: p, totalPages: 1 }
+        : { ...page, page: p };
+    }
+    if (cmd === 'steam_guest_availability') return {};
+    return { residentBytes: 32 * 1024 * 1024 };
+  });
+  render(<WorkshopBrowser />);
+  expect(await screen.findByRole('button', { name: 'Preview Test mountain' })).toBeTruthy();
+  // To beyond-last page 3 (retained pager total 3 from pages 1-2).
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Next Workshop page' })); });
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Next Workshop page' })); });
+  expect(await screen.findByText(/No wallpapers match these filters/)).toBeTruthy();
+  const box = screen.getByRole('textbox', { name: 'Workshop page number' }) as HTMLInputElement;
+  expect(box.value).toBe('3');
+  // Typed draft 9 (uncommitted) + Previous: flushed draft clamps to
+  // max(pagerTotal 3, actualPage 3) = 3 (never below the actual page, and
+  // never the shrunk reported total 1) → Prev steps 3 → 2.
+  fireEvent.change(box, { target: { value: '9' } });
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Previous Workshop page' })); });
+  expectLastBrowse({ query: { search: '', sort: 'trending', page: 2, days: 7, tags: [] } });
+  expect(await screen.findByRole('button', { name: 'Preview Test mountain' })).toBeTruthy();
+  // Back beyond-last: Next to page 3 again, then draft 1 + Next steps
+  // FROM the flushed 1 → page 2 (from the stale displayed 3 it would
+  // wrongly land on 4).
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Next Workshop page' })); });
+  expect(await screen.findByText(/No wallpapers match these filters/)).toBeTruthy();
+  const boxAgain = screen.getByRole('textbox', { name: 'Workshop page number' }) as HTMLInputElement;
+  expect(boxAgain.value).toBe('3');
+  fireEvent.change(boxAgain, { target: { value: '1' } });
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Next Workshop page' })); });
+  expectLastBrowse({ query: { search: '', sort: 'trending', page: 2, days: 7, tags: [] } });
+});

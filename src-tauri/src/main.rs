@@ -82,6 +82,10 @@ fn split_directives(raw: &str) -> Vec<&str> {
             if ch == ',' && stack.is_empty() {
                 let backslash_at = i.wrapping_sub(1);
                 parts.push(&raw[start..backslash_at]);
+                // Depth-zero directive boundary: a `(?x)` flag directive in
+                // the piece just split must not leak verbose (`#` comment)
+                // handling into the next directive.
+                base_verbose = false;
                 start = i + ch.len_utf8();
                 prev_significant = Some(',');
                 escaped = false;
@@ -215,6 +219,11 @@ fn split_directives(raw: &str) -> Vec<&str> {
                 prev_significant = Some(ch);
             }
             ',' if stack.is_empty() => {
+                // Depth-zero directive boundary: reset the inline `(?x)`
+                // verbose state so a flag set in the piece just split does
+                // not turn the next directive's `#` into a comment (each
+                // directive is its own regex).
+                base_verbose = false;
                 parts.push(&raw[start..i]);
                 start = i + ch.len_utf8();
                 prev_significant = Some(ch);
@@ -1248,10 +1257,13 @@ fn fresh_bracketed_directive_piece(piece: &str) -> bool {
         // (`[a-z]}…`, `[^a-z]…`, `[0-9]…`) is still never a directive
         // start there.
         // Balance ordinary `[` inside the name candidate: a nested
-        // `]`/`{`/`}` is name content until its `[` closes, so the
-        // delimiter is the first `]`/`{`/`}` at bracket depth zero
+        // `]`/`}` is name content until its `[` closes, so those
+        // delimiters only count at bracket depth zero
         // (`[a[b]c]=debug` is a span named `a[b]c`, not a class ending
-        // at the inner `]`).
+        // at the inner `]`). A `{` is different: it opens the fields
+        // list, so it ends the span name at ANY bracket depth
+        // (`[a[b{c]=…` is a span named `a[b` with fields, not a name
+        // swallowing the brace as nested content).
         let mut bracket_depth = 0usize;
         let Some((name_end, delimiter)) = after_open.char_indices().find(|&(_, c)| match c {
             '[' => {
@@ -1262,7 +1274,8 @@ fn fresh_bracketed_directive_piece(piece: &str) -> bool {
                 bracket_depth -= 1;
                 false
             }
-            ']' | '{' | '}' => bracket_depth == 0,
+            '{' => true,
+            ']' | '}' => bracket_depth == 0,
             _ => false,
         }) else {
             return false;
@@ -3397,6 +3410,11 @@ mod tests {
             split_directives(r"t[{msg=a\{b}]=info, a=debug"),
             vec![r"t[{msg=a\{b}]=info", " a=debug"]
         );
+        // A depth-zero `(?x)` flag in one directive must not leak verbose
+        // comment handling across the directive comma: the `#` in the
+        // next directive is a literal, so its following comma still
+        // splits.
+        assert_eq!(split_directives("a(?x)b,c#d,e"), vec!["a(?x)b", "c#d", "e"]);
     }
 
     #[test]
@@ -3510,6 +3528,10 @@ mod tests {
             "[a[b]c]=debug",
             "[a[b]c{y=2}]=debug",
             "valid[a[b]c]=debug",
+            // A `{` opens the fields list at any bracket depth: the
+            // span name is `a[b`, not a name swallowing the brace.
+            "[a[b{y=2}]=debug",
+            "valid[a[b{y=2}]=debug",
         ] {
             assert!(fresh_bracketed_directive_piece(piece), "{piece:?}");
         }

@@ -123,7 +123,7 @@ export const WindowControls: React.FC = () => {
     try {
       void getCurrentWindow().onResized(sync).then((fn) => { if (alive) unlisten = fn; else fn(); }).catch(() => {});
     } catch { /* sync-throwing getter: stay in the unknown state, no resize sync */ }
-    return () => { alive = false; unlisten?.(); };
+    return () => { alive = false; try { unlisten?.(); } catch { /* a throwing/non-function unlisten must not escape effect cleanup */ } };
   }, []);
   return (
     <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
@@ -166,7 +166,7 @@ export const WindowsCaptionButtons: React.FC = () => {
     try {
       void getCurrentWindow().onResized(sync).then((fn) => { if (alive) unlisten = fn; else fn(); }).catch(() => {});
     } catch { /* sync-throwing getter: stay in the unknown state, no resize sync */ }
-    return () => { alive = false; unlisten?.(); };
+    return () => { alive = false; try { unlisten?.(); } catch { /* a throwing/non-function unlisten must not escape effect cleanup */ } };
   }, []);
   return (
     <div className="caption-buttons">

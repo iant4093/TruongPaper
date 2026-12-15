@@ -234,7 +234,8 @@ describe('round-43 #96 WriteQueue second-prefix isolation', () => {
 
 describe('round-44 #96 WriteQueue sibling-prefix boundary + key constructors', () => {
   it('key constructors are separator-terminated: adj:…123: cannot prefix-match …1234:, monitor-volume DISPLAY-1 cannot prefix-match DISPLAY-12', () => {
-    expect(propertyWriteKey('workshop:1', 'rain_speed')).toBe('prop:workshop:1:rain_speed');
+    expect(propertyWriteKey('workshop:1', 'rain_speed')).toBe('prop:workshop:1:rain_speed:');
+    expect(propertyWriteKey('workshop:1', 'rain_speed').startsWith(propertyWriteKey('workshop:1', 'rain'))).toBe(false);
     expect(adjustmentWriteKey('workshop:123')).toBe('adj:workshop:123:');
     expect(adjustmentWriteKey('workshop:1234').startsWith(adjustmentWriteKey('workshop:123'))).toBe(false);
     expect(monitorVolumeWriteKey('DISPLAY-1')).toBe('monitor-volume:DISPLAY-1:');

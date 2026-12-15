@@ -2851,14 +2851,18 @@ fn embedded_gif_retained_bound(raw: &[u8], cap: u64) -> u64 {
     let mut icc_peak = 0u64;
     let extension_total = |xmp_peak: u64, icc_peak: u64| -> u64 {
         // Charge Vec CAPACITY at the amortized-doubling worst case
-        // (~2×len), mirroring photo-api's GIF prescan: the gif crate
+        // (~2×len), then the 1.5× GROWTH TRANSIENT on top of that
+        // capacity, mirroring photo-api's GIF prescan: the gif crate
         // grows these Vecs with `try_reserve` per sub-block — the first
         // allocation is exactly the first chunk, later growth doubles —
         // so a final length `len` from a non-power-of-two first chunk
         // can hold a ~2·len buffer (a 6.5 MiB-length Vec can hold a
-        // ~13 MiB buffer), which the next-pow2-based growth peak
-        // (capacity + capacity/2 = 12 MiB there) undercharges. Small
-        // Vecs floor at the 8-byte minimum allocation.
+        // ~13 MiB buffer). At that final growth the old (~len) and new
+        // (~2·len) buffers coexist, so the peak is 1.5× the capacity
+        // bound (~3·len worst case, e.g. len 256 grown in 255-byte
+        // chunks peaks at 255 + 510 = 765) — charging only the 2·len
+        // capacity undercounted the transient the decoder allocates.
+        // Small Vecs floor at the 8-byte minimum allocation.
         let capacity_bound = |len: u64| -> u64 {
             let len = len.min(GIF_VEC_CAP);
             if len == 0 {
@@ -2867,7 +2871,11 @@ fn embedded_gif_retained_bound(raw: &[u8], cap: u64) -> u64 {
                 len.saturating_mul(2).max(8)
             }
         };
-        capacity_bound(xmp_peak).saturating_add(capacity_bound(icc_peak))
+        let transient = |len: u64| -> u64 {
+            let cap = capacity_bound(len);
+            cap.saturating_add(cap / 2)
+        };
+        transient(xmp_peak).saturating_add(transient(icc_peak))
     };
     let mut budget = 1usize << 20;
     loop {
@@ -3163,19 +3171,51 @@ fn embedded_png_text_valid(data: &[u8], ty: &[u8]) -> bool {
     }
 }
 
-/// Actual Latin-1 -> UTF-8 expansion GROWTH of a text chunk's keyword:
-/// the count of bytes >= 0x80 before the keyword's NUL terminator
-/// (each becomes a 2-byte UTF-8 char in png's `decode_iso_8859_1`
-/// keyword `String`, growing it by one byte over its Latin-1 length —
-/// and that length is already inside the whole-chunk copy charge, so
-/// only this growth is charged on top). With no NUL in the first 79
-/// bytes (a truncated chunk whose keyword is not yet readable) the
-/// maximum valid-keyword growth (79) is charged fail-closed.
+/// Peak allocation of png's keyword `String` (`decode_iso_8859_1`
+/// collect over the Latin-1 keyword bytes), for a keyword of
+/// `keyword_len` bytes with `high` bytes >= 0x80 (each expands to a
+/// 2-byte UTF-8 char, so the decoded length is `keyword_len + high`).
+/// The collect's size-hint reserve is the Latin-1 length — NOT the
+/// expanded length — so the String starts at capacity
+/// `max(keyword_len, 8)` (the Vec minimum allocation) and, when the
+/// expanded length exceeds that, doubles exactly once to
+/// `2 * initial`: the growth peak is the old buffer and the new one
+/// coexisting (`initial + 2*initial`). Twin of photo-api's
+/// `png_keyword_string_peak` (79-byte keyword with 1 high byte peaks
+/// at 237, not the next-pow2-of-expanded 192; 79 all-high also peaks
+/// at 237, not 384).
+fn embedded_png_keyword_string_peak(keyword_len: u64, high: u64) -> u64 {
+    if keyword_len == 0 {
+        return 0;
+    }
+    let initial = keyword_len.max(8);
+    let expanded = keyword_len.saturating_add(high);
+    if expanded > initial {
+        initial.saturating_mul(3)
+    } else {
+        initial
+    }
+}
+
+/// Extra charge for a text chunk's keyword `String` ON TOP OF the
+/// whole-chunk copy charge (which already contains the keyword's
+/// Latin-1 bytes): the keyword String's doubling-growth PEAK
+/// ([`embedded_png_keyword_string_peak`]) net of its Latin-1 length —
+/// NOT merely its exact byte growth (the high-byte count, which
+/// undercharged sparse-high keywords: a 79-byte keyword with one high
+/// byte peaks at 237 B, i.e. +158 over its Latin-1 length inside the
+/// copy, not +1). With no NUL in the first 79 bytes (a truncated
+/// chunk whose keyword is not yet readable) the maximum
+/// valid-keyword peak net of its length (79 all-high: 237 − 79) is
+/// charged fail-closed.
 fn embedded_png_keyword_growth(data: &[u8]) -> u64 {
     let scan = &data[..data.len().min(79)];
     match scan.iter().position(|&b| b == 0) {
-        Some(nul) => scan[..nul].iter().filter(|&&b| b >= 0x80).count() as u64,
-        None => 79,
+        Some(nul) => {
+            let high = scan[..nul].iter().filter(|&&b| b >= 0x80).count() as u64;
+            embedded_png_keyword_string_peak(nul as u64, high).saturating_sub(nul as u64)
+        }
+        None => embedded_png_keyword_string_peak(79, 79).saturating_sub(79),
     }
 }
 
@@ -3191,9 +3231,10 @@ fn embedded_png_keyword_growth(data: &[u8]) -> u64 {
 /// peaks (both buffers coexist through the inflate; after IDAT begins
 /// png rejects it, so it charges the raw-buffer growth delta alone),
 /// `zTXt`/`iTXt` at raw growth delta + retained compressed copy at its
-/// exact length plus the keyword String's actual expansion growth
-/// (high-byte count before the keyword NUL; no phantom whole-chunk
-/// capacity charge), `tEXt` at raw growth delta + retained-text growth
+/// exact length plus the keyword String's doubling-growth PEAK net
+/// of its Latin-1 length (see [`embedded_png_keyword_growth`]; no
+/// phantom whole-chunk capacity charge), `tEXt` at raw growth
+/// delta + retained-text growth
 /// peak (up to 2 B/byte expanded), `eXIf` at raw growth delta + TWO
 /// copies (retained buffer + `orientation()` clone), the fixed-size
 /// Process chunks at raw growth delta alone — every counted entry also charged
@@ -3406,9 +3447,8 @@ pub fn embedded_retained_bound_capped(raw: &[u8], cap: u64) -> u64 {
             // Raw chunk buffer growth delta + retained compressed copy
             // at its exact length (the keyword slice is part of that
             // copy — no phantom whole-chunk capacity charge) + the
-            // keyword String's actual Latin-1 -> UTF-8 expansion growth
-            // (high-byte count before the keyword NUL; its Latin-1
-            // length is already inside the copy above); the entry
+            // keyword String's doubling-growth peak net of its
+            // Latin-1 length (already inside the copy above); the entry
             // overhead is capacity-bound for the whole Vec after the
             // walk (like iTXt). Invalid: compressed growth peak only.
             b"zTXt" => {
@@ -5163,11 +5203,13 @@ mod tests {
         gif.extend_from_slice(&100u16.to_le_bytes());
         gif.extend_from_slice(&100u16.to_le_bytes());
         gif.push(0);
-        // XMP/ICC charged at 2x-length capacity (photo-api mirror): XMP
-        // length is 33 (11 + 21 data/length bytes + 1 terminator byte,
-        // which the gif crate still pushes through its XMP arm) -> 66;
-        // ICC length 30 (no terminator byte) -> 60.
-        assert_eq!(embedded_retained_bound(&gif), 100 * 100 + 66 + 60);
+        // XMP/ICC charged at the 1.5x growth transient over the
+        // 2x-length capacity bound (photo-api mirror): XMP length is 33
+        // (11 + 21 data/length bytes + 1 terminator byte, which the gif
+        // crate still pushes through its XMP arm) -> capacity 66,
+        // transient 66 + 33 = 99; ICC length 30 (no terminator byte) ->
+        // capacity 60, transient 60 + 30 = 90.
+        assert_eq!(embedded_retained_bound(&gif), 100 * 100 + 99 + 90);
         // PNG: iCCP at compressed + decompressed, zTXt at 2x, pre-IDAT only.
         fn chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
             out.extend_from_slice(&(data.len() as u32).to_be_bytes());
@@ -5209,9 +5251,24 @@ mod tests {
             png_growth_peak(1234)
                 + iccp_inflate_peak(50_000)
                 + 2 * PNG_ENTRY_OVERHEAD_BYTES
-                + 1234,
-            "iCCP inflate + telescoped raw delta/zTXt exact copy (+112/entry), post-final-IDAT ignored"
+                + 1234
+                // Keyword String peak net of Latin-1 length: "key" is
+                // 3 bytes, no high bytes — collect capacity is the
+                // 8-byte Vec minimum -> +5 over the copy charge.
+                + embedded_png_keyword_string_peak(3, 0).saturating_sub(3),
+            "iCCP inflate + telescoped raw delta/zTXt exact copy + keyword peak (+112/entry), post-final-IDAT ignored"
         );
+        // Keyword-string peak model (photo-api twin values): a sparse-
+        // high 79-byte keyword peaks at 237 (not next-pow2-of-expanded
+        // 192), an all-high one also at 237 (not 384), and growth is
+        // charged net of the Latin-1 length already inside the copy.
+        assert_eq!(embedded_png_keyword_string_peak(79, 1), 237);
+        assert_eq!(embedded_png_keyword_string_peak(79, 79), 237);
+        assert_eq!(embedded_png_keyword_string_peak(79, 0), 79);
+        assert_eq!(embedded_png_keyword_string_peak(9, 1), 27);
+        assert_eq!(embedded_png_keyword_string_peak(5, 5), 24);
+        assert_eq!(embedded_png_keyword_growth(b"key\0\0"), 5);
+        assert_eq!(embedded_png_keyword_growth(&[0xE9, 0xE9, b'k', 0, 0]), 5);
         // Bad-CRC text chunks (tEXt/zTXt/iTXt): png skips the ancillary
         // parse entirely on a CRC mismatch, so each charges ONLY its
         // compressed growth peak — no retained copy/capacity, no entry

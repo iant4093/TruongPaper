@@ -209,6 +209,26 @@ const guardedPhotoStatusScalars = (status: unknown): {
   blacklistCount: guardedFiniteField(status, 'blacklistCount', 0),
 });
 
+/** Live photoStatus snapshot: ONE guarded `getState().photoStatus` read,
+ *  with the `isRefilling`/`cachedBytes`/`downloadsToday` scalars captured
+ *  from that single status object (literal-true boolean, finite-or-NaN
+ *  numbers) — a throwing getState/status/field read snapshots as
+ *  not-refilling + NaN counts instead of escaping a click-time recheck or
+ *  making two rechecks disagree between separate live reads. */
+const livePhotoStatusSnapshot = (): { status: PhotoStatus | null; isRefilling: boolean; cachedBytes: number; downloadsToday: number } => {
+  try {
+    const status: unknown = useAppStore.getState().photoStatus;
+    const obj = status && typeof status === 'object' ? status : null;
+    return {
+      status: obj as PhotoStatus | null,
+      isRefilling: guardedBooleanField(obj, 'isRefilling'),
+      cachedBytes: guardedFiniteField(obj, 'cachedBytes', Number.NaN),
+      downloadsToday: guardedFiniteField(obj, 'downloadsToday', Number.NaN),
+    };
+  } catch { return { status: null, isRefilling: false, cachedBytes: Number.NaN, downloadsToday: Number.NaN }; }
+};
+const liveIsRefilling = (): boolean => livePhotoStatusSnapshot().isRefilling;
+
 /** Guarded settings scalar SNAPSHOT: `multiMonitorMode`/`defaultFitMode`
  *  read once as strings (non-string/throwing reads as ''), and the boolean
  *  fields (`skipMismatchedOrientation`/`exhaustionAutoReset`, both
@@ -238,6 +258,26 @@ const guardedSettingsScalars = (settings: unknown): {
     exhaustionAutoReset: boolOrFallbackTrue('exhaustionAutoReset'),
     defaultFitMode: safeStringField(settings, 'defaultFitMode'),
   };
+};
+
+/** Guarded caption reads (CaptionControls): a throwing `captionFor` /
+ *  `hasOwnCaption` (hostile settings getters, a non-object overrides map)
+ *  reads as all-false parts / no own caption instead of throwing render;
+ *  part values count only literal `true` — a non-boolean part (string/
+ *  number/object from a malformed settings shape) must never pose as a
+ *  checked toggle, and one throwing part degrades only itself. */
+const guardedCaptionParts = (s: AppSettings | null, monitorId: string): PhotoCaptionParts => {
+  try {
+    const raw: unknown = captionFor(s, monitorId);
+    if (!raw || typeof raw !== 'object') return { time: false, album: false, exif: false };
+    const boolPart = (field: keyof PhotoCaptionParts): boolean => {
+      try { return (raw as Record<string, unknown>)[field] === true; } catch { return false; }
+    };
+    return { time: boolPart('time'), album: boolPart('album'), exif: boolPart('exif') };
+  } catch { return { time: false, album: false, exif: false }; }
+};
+const guardedHasOwnCaption = (s: AppSettings | null, monitorId: string): boolean => {
+  try { return hasOwnCaption(s, monitorId) === true; } catch { return false; }
 };
 
 /** Plain-record shape probe (format.ts `isPlainPhotoEntry` parity): a
@@ -458,10 +498,10 @@ export const CaptionControls: React.FC<{
   // several displays, an unplugged selection falls back to "All displays".
   const firstMonitorId = safeMonitors.length === 1 ? guardedMonitorIdOf(safeMonitors[0]) : null;
   const current = safeMonitors.length === 1 && firstMonitorId
-    ? (hasOwnCaption(settings, firstMonitorId) ? firstMonitorId : ALL_DISPLAYS)
+    ? (guardedHasOwnCaption(settings, firstMonitorId) ? firstMonitorId : ALL_DISPLAYS)
     : safeMonitors.some((m) => guardedMonitorIdOf(m) === scope) ? scope : ALL_DISPLAYS;
-  const parts = captionFor(settings, current);
-  const own = hasOwnCaption(settings, current);
+  const parts = guardedCaptionParts(settings, current);
+  const own = guardedHasOwnCaption(settings, current);
   const nameOf = (id: string) => {
     try {
       const found = safeMonitors.find((m) => guardedMonitorIdOf(m) === id);
@@ -791,27 +831,24 @@ export const PhotosApiView: React.FC = () => {
       try { drawnId = drawn.monitor?.monitorId; } catch { drawnId = undefined; }
       if (typeof drawnId !== 'string' || !drawnId) return null;
       // Item-id normalization parity with `capturedDrawnItemId`
-      // (SourceDetails, the clearance this snapshot is compared against):
-      // ANY non-nullish activeWallpaperId wins verbatim — including ''
-      // and non-string values, exactly as the clearance re-read returns
-      // them — and only a nullish/throwing active read falls through to
-      // the photo id, likewise captured verbatim when present. Capturing
-      // only a non-empty string here (the old read) made the snapshot
-      // disagree with every later clearance read for those shapes, so an
-      // unrelated store emission falsely released the Next claim.
+      // (SourceDetails, the clearance this snapshot is compared against,
+      // round-54): only a NON-BLANK string is an identity — a blank
+      // ('')/whitespace-only/non-string activeWallpaperId reads as ABSENT
+      // and falls through to the photo id (likewise non-blank-only), exactly
+      // as the clearance re-read normalizes it. Capturing a blank/non-string
+      // active id verbatim (the pre-R54 read) made the snapshot disagree
+      // with every later clearance read for those shapes, so an unrelated
+      // store emission falsely released the Next claim.
+      const nonBlankItemId = (value: unknown): string | null => {
+        try { return typeof value === 'string' && rustTrim(value) !== '' ? value : null; } catch { return null; }
+      };
       let itemId: string | null = null;
-      let activeCaptured = false;
       try {
-        const activeId: unknown = drawn.monitor?.activeWallpaperId;
-        if (activeId !== null && activeId !== undefined) {
-          itemId = activeId as string;
-          activeCaptured = true;
-        }
-      } catch { /* fall through to the photo leg */ }
-      if (!activeCaptured) {
+        itemId = nonBlankItemId(drawn.monitor?.activeWallpaperId);
+      } catch { itemId = null; }
+      if (itemId === null) {
         try {
-          const photoId: unknown = drawn.photo?.id;
-          if (photoId !== null && photoId !== undefined) itemId = photoId as string;
+          itemId = nonBlankItemId(drawn.photo?.id);
         } catch { /* no photo identity */ }
       }
       let drawsSpan = false;
@@ -1380,7 +1417,38 @@ export const PhotosApiView: React.FC = () => {
     const guardedResolvedPhotoFor = (m: MonitorInfo): PhotoItem | null => {
       const resolved = currentWallpaperForMonitor(m, wallpapers, photoStatus).photo ?? null;
       if (!resolved) return null;
-      return ownCurrentPhotoFor(guardedMonitorIdOf(m) ?? '') ? resolved : null;
+      if (!ownCurrentPhotoFor(guardedMonitorIdOf(m) ?? '')) return null;
+      // Plain COPY, never the live resolved row: later consumers (tile
+      // badges/meta, Hide/Favorite actions) re-read its fields, and a
+      // throwing/changing getter on the live object must not escape those
+      // reads. The completeness snapshot is the copy when the row is
+      // complete; an incomplete-but-identified row still snapshots
+      // per-field guarded (each field read once, type-coerced) so a usable
+      // string id survives with safe defaults instead of the live row.
+      const plain = completePhotoEntry(resolved);
+      if (plain) return plain;
+      try {
+        const record = resolved as unknown as Record<string, unknown>;
+        const read = (field: string): unknown => { try { return record[field]; } catch { return undefined; } };
+        const pid: unknown = read('id');
+        if (typeof pid !== 'string' || !pid) return null;
+        const strField = (field: string): string => { const v: unknown = read(field); return typeof v === 'string' ? v : ''; };
+        const numOrNull = (field: string): number | null => { const v: unknown = read(field); return typeof v === 'number' && Number.isFinite(v) ? v : null; };
+        const numOrZero = (field: string): number => { const v: unknown = read(field); return typeof v === 'number' && Number.isFinite(v) ? v : 0; };
+        return {
+          id: pid,
+          filePath: strField('filePath'),
+          albumSlug: strField('albumSlug'),
+          albumUrl: strField('albumUrl'),
+          width: numOrNull('width'),
+          height: numOrNull('height'),
+          bytes: numOrZero('bytes'),
+          featured: read('featured') === true,
+          isFavorite: read('isFavorite') === true,
+          downloadedAt: numOrZero('downloadedAt'),
+          lastShownAt: numOrNull('lastShownAt'),
+        };
+      } catch { return null; }
     };
     const partnerPhotos = (partners: MonitorInfo[]): Array<PhotoItem | null> => partners.flatMap((partner) => [
       guardedResolvedPhotoFor(partner),
@@ -1900,8 +1968,10 @@ export const PhotosApiView: React.FC = () => {
     if (settings === null || photoStatus === null) { clearSettleFocusKey('clear-cache'); return; }
     const confirmedCached = cached;
     if (!await confirmAction(`Clear ${formatBytes(confirmedCached)} of cached photos?`, 'Clear cache', 'They will be downloaded again when needed. Favorites stay.')) { clearSettleFocusKey('clear-cache'); return; }
-    // A refill may have started while the confirm was open: recheck at action time.
-    if (useAppStore.getState().photoStatus?.isRefilling) {
+    // A refill may have started while the confirm was open: recheck at action time,
+    // from ONE guarded live snapshot reused for the cached-bytes recheck below.
+    const liveStatus = livePhotoStatusSnapshot();
+    if (liveStatus.isRefilling) {
       clearSettleFocusKey('clear-cache');
       toast.info('Photos are downloading right now — try clearing the cache again in a moment.');
       return;
@@ -1918,8 +1988,8 @@ export const PhotosApiView: React.FC = () => {
     // refilling): the user consented to the amount at click time, so a
     // different amount now is not what they agreed to clear. Re-read it
     // and abort with a try-again message, like the rechecks above.
-    const currentCached = useAppStore.getState().photoStatus?.cachedBytes;
-    if (currentCached !== undefined && currentCached !== confirmedCached) {
+    const currentCached = liveStatus.cachedBytes;
+    if (Number.isFinite(currentCached) && currentCached !== confirmedCached) {
       clearSettleFocusKey('clear-cache');
       toast.info(`Cached photos changed from ${formatBytes(confirmedCached)} to ${formatBytes(currentCached)} while confirming — try clearing the cache again in a moment.`);
       return;
@@ -1931,7 +2001,7 @@ export const PhotosApiView: React.FC = () => {
     if (!await confirmAction(`Remove the album “${name}”?`, 'Remove album', 'It will be removed from your saved albums. Its downloaded photos stay on this computer.')) { clearSettleFocusKey(settleKey); return; }
     // A refill may have started while the confirm was open: recheck at action
     // time, like clearCache, instead of mutating under it.
-    if (useAppStore.getState().photoStatus?.isRefilling) {
+    if (liveIsRefilling()) {
       clearSettleFocusKey(settleKey);
       toast.info('Photos are downloading right now — try removing the album again in a moment.');
       return;
@@ -1971,7 +2041,7 @@ export const PhotosApiView: React.FC = () => {
     // consume it and steal focus to the stale control. The input key
     // covers submits via Enter, where no Add-button record was made.
     const clearSubmitSettleKeys = () => { clearSettleFocusKey('album-add'); clearSettleFocusKey('album-input'); };
-    if (albumSubmitting || photoActionPending || pendingActionsRef.current > 0 || isRefilling || useAppStore.getState().photoStatus?.isRefilling) { clearSubmitSettleKeys(); return; }
+    if (albumSubmitting || photoActionPending || pendingActionsRef.current > 0 || isRefilling || liveIsRefilling()) { clearSubmitSettleKeys(); return; }
     // Backup-restore gate (this path bypasses runPhotoAction): an add landing
     // mid-restore would be overwritten by the restored album list.
     if (isBackupImporting()) {
@@ -2216,7 +2286,7 @@ export const PhotosApiView: React.FC = () => {
           value={mode}
           options={PHOTO_POOL_OPTIONS}
           disabled={!photoStatus || isRefilling || photoActionPending || albumsFeaturedWritePending}
-          onChange={(next) => { if (!photoStatus || useAppStore.getState().photoStatus?.isRefilling || pendingActionsRef.current > 0 || isAlbumsFeaturedWritePending()) return; void runPhotoAction(() => setPhotoFilter(next, albumsFeaturedOnlyAtSend() ?? albumsFeaturedOnly)); }}
+          onChange={(next) => { if (!photoStatus || liveIsRefilling() || pendingActionsRef.current > 0 || isAlbumsFeaturedWritePending()) return; void runPhotoAction(() => setPhotoFilter(next, albumsFeaturedOnlyAtSend() ?? albumsFeaturedOnly)); }}
         />
         {mode === 'albums' && (
           <div style={{ marginTop: 12 }}>
@@ -2230,7 +2300,7 @@ export const PhotosApiView: React.FC = () => {
               checked={albumsFeaturedOnly}
               disabled={isRefilling || photoActionPending || albumsFeaturedWritePending}
               onChange={(next) => {
-                if (useAppStore.getState().photoStatus?.isRefilling || pendingActionsRef.current > 0 || isAlbumsFeaturedWritePending()) return;
+                if (liveIsRefilling() || pendingActionsRef.current > 0 || isAlbumsFeaturedWritePending()) return;
                 // Roll the remembered preference back when the save fails, so it never
                 // diverges from what the backend actually applied. The
                 // rollback is now visible (checked binds the optimistic
@@ -2419,7 +2489,7 @@ export const PhotosApiView: React.FC = () => {
                     data-settle-key={`catalog-add:${album.slug}`}
                     disabled={isSavedCatalogSlug(album.slug) || photoActionPending || isRefilling}
                     onClick={() => {
-                      if (useAppStore.getState().photoStatus?.isRefilling || pendingActionsRef.current > 0) return;
+                      if (liveIsRefilling() || pendingActionsRef.current > 0) return;
                       settleFocusKeyRef.current = `catalog-add:${album.slug}`;
                       void runPhotoAction(async () => {
                       const loadDiscarded = albumsLoadInFlightRef.current;
@@ -2502,7 +2572,7 @@ export const PhotosApiView: React.FC = () => {
                   // over the newer flight). Snap the controlled checkbox
                   // back and refuse; no settle key is recorded, since no
                   // pending action starts here.
-                  if (isRefilling || useAppStore.getState().photoStatus?.isRefilling || pendingActionsRef.current > 0) {
+                  if (isRefilling || liveIsRefilling() || pendingActionsRef.current > 0) {
                     e.currentTarget.checked = previous;
                     return;
                   }
@@ -2794,8 +2864,9 @@ export const PhotosApiView: React.FC = () => {
 
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <button type="button" className="button button-primary" data-settle-key="get-new-photos" disabled={!photoStatus || isRefilling || photoActionPending} onClick={() => { settleFocusKeyRef.current = 'get-new-photos'; void runPhotoAction(async () => {
-            const beforeStatus = useAppStore.getState().photoStatus;
-            const before = beforeStatus?.downloadsToday ?? 0;
+            const beforeSnap = livePhotoStatusSnapshot();
+            const beforeStatus = beforeSnap.status;
+            const before = Number.isFinite(beforeSnap.downloadsToday) ? beforeSnap.downloadsToday : 0;
             const beforeDay = localDayStamp();
             await triggerPhotoRefill();
             // triggerPhotoRefill does not refresh status itself (unlike the
@@ -2804,9 +2875,20 @@ export const PhotosApiView: React.FC = () => {
             // a fresh refresh) before giving the verdict, instead of racing
             // the event and reporting the pre-refill count.
             const settled = await (async (): Promise<{ status: PhotoStatus | null; landed: boolean }> => {
-              const isSettledLanding = (st: PhotoStatus | null | undefined): boolean =>
-                !!st && !st.isRefilling && (st !== beforeStatus || (st.downloadsToday ?? 0) !== before);
-              const immediate = useAppStore.getState().photoStatus;
+              // Guarded landing test: the status scalars come from the
+              // guarded snapshot helper (literal-true isRefilling, finite
+              // downloadsToday), so a throwing/non-boolean/non-finite field
+              // can neither throw the wait nor pose as settled/refilling —
+              // only a positive settled verdict counts as landed.
+              const isSettledLanding = (st: PhotoStatus | null | undefined): boolean => {
+                try {
+                  if (!st || typeof st !== 'object') return false;
+                  const scalars = guardedPhotoStatusScalars(st);
+                  if (scalars.isRefilling) return false;
+                  return st !== beforeStatus || scalars.downloadsToday !== before;
+                } catch { return false; }
+              };
+              const immediate = livePhotoStatusSnapshot().status;
               if (isSettledLanding(immediate)) return { status: immediate, landed: true };
               const subRef: { fn: (() => void) | null } = { fn: null };
               let timer: number | undefined;
@@ -2816,20 +2898,35 @@ export const PhotosApiView: React.FC = () => {
                 const finish = (st: PhotoStatus | null, landed: boolean) => {
                   if (done) return;
                   done = true;
-                  if (timer !== undefined) window.clearTimeout(timer);
+                  if (timer !== undefined && typeof timer === 'number' && Number.isFinite(timer)) {
+                    try { window.clearTimeout(timer); } catch { /* already gone */ }
+                  }
                   try { subRef.fn?.(); } catch { /* already gone */ }
                   resolve({ status: st, landed });
                 };
                 finishRef.fn = finish;
                 try {
                   subRef.fn = useAppStore.subscribe((state) => {
-                    if (isSettledLanding(state.photoStatus)) finish(state.photoStatus, true);
+                    // Guarded listener read: a throwing state/photoStatus
+                    // read must not escape the subscription into the store
+                    // emission (or masquerade as a landing).
+                    try {
+                      const raw: unknown = (state as { photoStatus?: unknown } | null | undefined)?.photoStatus;
+                      const status = raw && typeof raw === 'object' ? raw as PhotoStatus : null;
+                      if (isSettledLanding(status)) finish(status, true);
+                    } catch { /* guarded listener read */ }
                   });
                 } catch { /* fall through to the refresh/timeout below */ }
-                timer = window.setTimeout(() => {
-                  const cur = useAppStore.getState().photoStatus;
-                  finish(cur, isSettledLanding(cur));
-                }, 15000);
+                try {
+                  timer = window.setTimeout(() => {
+                    const cur = livePhotoStatusSnapshot().status;
+                    finish(cur, isSettledLanding(cur));
+                  }, 15000);
+                } catch {
+                  // No timer available: settle un-landed now instead of
+                  // hanging the wait (and the pending counter) forever.
+                  finish(livePhotoStatusSnapshot().status, false);
+                }
               });
               // Kick a fresh status fetch through the store and re-check:
               // a settled refreshed status resolves the wait immediately,
@@ -2840,7 +2937,7 @@ export const PhotosApiView: React.FC = () => {
               // `waited` promise always resolves, so the race (and then the
               // wait below) still finishes.
               try { await Promise.race([(async () => refreshLive())(), waited]); } catch { /* keep waiting below */ }
-              const refreshed = useAppStore.getState().photoStatus;
+              const refreshed = livePhotoStatusSnapshot().status;
               // Only a genuine settled landing may verdict here: the stale
               // pre-refill status (same object, not refilling) after a
               // REJECTED or superseded refresh must keep waiting on the
@@ -2852,7 +2949,7 @@ export const PhotosApiView: React.FC = () => {
               }
               return waited;
             })();
-            const after = settled.status ?? useAppStore.getState().photoStatus;
+            const after = settled.status ?? livePhotoStatusSnapshot().status;
             if (!settled.landed) {
               // Bound expired with no settled landing: no verdict from the
               // stale status — say we could not confirm, nothing more.
@@ -2864,9 +2961,10 @@ export const PhotosApiView: React.FC = () => {
             // would false-report "No new photos" for downloads that landed
             // today. When the day rolled, any post-reset downloads (> 0)
             // prove the refill landed new photos.
-            const afterToday = after?.downloadsToday ?? 0;
+            const afterToday = guardedFiniteField(after, 'downloadsToday', 0);
             if (localDayStamp() !== beforeDay ? afterToday > 0 : afterToday > before) return;
-            toast.info(after?.downloadsPerDay && (after.downloadsToday ?? 0) >= after.downloadsPerDay
+            const downloadsPerDayGuarded = guardedFiniteField(after, 'downloadsPerDay', Number.NaN);
+            toast.info(Number.isFinite(downloadsPerDayGuarded) && downloadsPerDayGuarded > 0 && afterToday >= downloadsPerDayGuarded
               ? 'Today’s new photos are downloaded. More tomorrow, or raise “New photos”.'
               : 'No new photos right now.');
           })}}>

@@ -1309,10 +1309,21 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                     // written to the CACHE row too, not only to the
                     // deck row below — a refresh carrying stale
                     // cached dims would leave orientation/queue
-                    // consumers reading the wrong axes.
+                    // consumers reading the wrong axes. The stored
+                    // `orientation` column derives from those dims
+                    // (`insert_cached`/`upsert_cached_photo` compute it
+                    // from width/height), so it must be rewritten from
+                    // the same inspected dims here — an EXIF-rotated
+                    // refresh swaps the axes but stale `orientation`
+                    // would keep filtering the photo as its old axes.
                     conn.execute(
-                        "UPDATE photos_cache SET width = ?1, height = ?2 WHERE id = ?3",
-                        rusqlite::params![i64::from(width), i64::from(height), cand.entry.id],
+                        "UPDATE photos_cache SET width = ?1, height = ?2, orientation = ?3 WHERE id = ?4",
+                        rusqlite::params![
+                            i64::from(width),
+                            i64::from(height),
+                            Orientation::from_dimensions(width, height).as_str(),
+                            cand.entry.id
+                        ],
                     )?;
                 }
                 {
@@ -4668,7 +4679,8 @@ mod tests {
         // final whose cache row EXISTS takes the refresh shortcut —
         // the inspected dims must land on photos_cache as well as
         // photo_deck (inspect-first over the stale deck dims seeded
-        // below), or queue consumers keep reading the stale axes.
+        // below), or queue consumers keep reading the stale axes; the
+        // stored orientation column must follow those same dims.
         let dir = TempDir::new();
         let db = new_db();
         let (t, counters) = deck_api(|_| 5);
@@ -4677,13 +4689,16 @@ mod tests {
         assert_eq!(out, RefillOutcome::TargetReached { unused_count: 5 });
         assert_eq!(counters.images.load(Ordering::SeqCst), 5);
 
-        // Corrupt both dimension stores and mark everything shown so
-        // the next refill must rescan the deck through the
-        // already-usable refresh path (no downloads).
+        // Corrupt both dimension stores AND the stored orientation, and
+        // mark everything shown so the next refill must rescan the deck
+        // through the already-usable refresh path (no downloads).
         {
             let conn = db.lock();
-            conn.execute("UPDATE photos_cache SET width = 999, height = 888", [])
-                .unwrap();
+            conn.execute(
+                "UPDATE photos_cache SET width = 999, height = 888, orientation = 'portrait'",
+                [],
+            )
+            .unwrap();
             conn.execute("UPDATE photo_deck SET width = 999, height = 888", [])
                 .unwrap();
             conn.execute("UPDATE photos_cache SET last_shown_at = 1", [])
@@ -4703,6 +4718,10 @@ mod tests {
                 (row.width, row.height),
                 (64, 48),
                 "{id} cache row rewritten with inspected dims"
+            );
+            assert_eq!(
+                row.orientation, "landscape",
+                "{id} orientation column rewritten from the inspected dims"
             );
         }
     }

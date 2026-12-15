@@ -47,6 +47,48 @@ fn source_is_deleted_playlist(source: &WallpaperSource, deleted: &WallpaperSourc
     }
 }
 
+/// The persisted successor worth queueing a refresh for after a
+/// span-shadowed deleted-playlist draw: the drawn entry's persisted
+/// source, unless it still names the deleted playlist or is already
+/// the PhotoApi fallback (nothing to re-apply in either case).
+fn successor_refresh_source(
+    persisted: Option<&WallpaperSource>,
+    deleted: &WallpaperSource,
+) -> Option<WallpaperSource> {
+    persisted
+        .filter(|successor| {
+            !source_is_deleted_playlist(successor, deleted)
+                && !crate::scheduler::planned_source_is_current(
+                    Some(successor),
+                    &WallpaperSource::PhotoApi,
+                )
+        })
+        .cloned()
+}
+
+/// Reads the queued-refresh successor for `drawn` under the caller's
+/// EXISTING connection (the caller holds the DB lock): this helper
+/// never locks `state.db` itself, so the successor arm cannot
+/// deadlock re-taking a lock its own hold already owns (the failure
+/// mode the old inline re-read had to hand-drop around). A recreated
+/// playlist reusing the id returns `Ok(None)` — legitimate, nothing
+/// to refresh.
+fn read_successor_refresh_source(
+    conn: &rusqlite::Connection,
+    playlist_id: &str,
+    drawn: &str,
+    deleted: &WallpaperSource,
+) -> Result<Option<WallpaperSource>, String> {
+    if db::get_playlist(conn, playlist_id)
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let sources = db::monitor_sources(conn).map_err(|e| e.to_string())?;
+    Ok(successor_refresh_source(sources.get(drawn), deleted))
+}
+
 #[tauri::command]
 pub async fn playlist_delete(
     app: AppHandle,
@@ -115,7 +157,10 @@ pub async fn playlist_delete(
     // while still re-checking pending/live after the first fallback
     // pass; the final persisted claim-check after the loop is the
     // backstop for anything landing during the last pass.
-    let mut visited: BTreeSet<String> = BTreeSet::new();
+    // Set when the span-shadowed successor arm queued a refresh: the
+    // queue is drained after the passes (below) so the delete does
+    // not return Ok with the successor merely queued.
+    let mut queued_successor_refresh = false;
     let mut pass_monitors: Vec<String> = affected;
     for pass in 0..3 {
         if pass >= 1 {
@@ -164,16 +209,20 @@ pub async fn playlist_delete(
             candidates.extend(
                 crate::commands::monitor::pending_apply_monitors_for_playlist(&playlist_id),
             );
-            pass_monitors = candidates
-                .into_iter()
-                .filter(|monitor_id| !visited.contains(monitor_id))
-                .collect();
+            // No visited-exclusion: a monitor visited in an earlier
+            // pass that resurrects again (a concurrent apply landing
+            // in the install window after its visit) re-derives as a
+            // candidate here and MUST be revisited — filtering it out
+            // as visited left exactly those resurrections persisted
+            // after Ok. The fixed three-pass bound keeps the re-scan
+            // finite; revisiting is idempotent (every branch rechecks
+            // under the apply + DB locks).
+            pass_monitors = candidates.into_iter().collect();
             if pass_monitors.is_empty() {
                 break;
             }
         }
         for monitor_id in &pass_monitors {
-            visited.insert(monitor_id.clone());
             // Per-iteration gate (the entry gate above is not enough): the updater window
             // can open while this delete works through the affected displays, and the
             // PhotoApi fallback below must not spawn a photo/runtime into it. The photo
@@ -330,29 +379,19 @@ pub async fn playlist_delete(
                                     let successor: Result<Option<WallpaperSource>, String> =
                                         (|| {
                                             let conn = state.db.lock();
-                                            if db::get_playlist(&conn, &playlist_id)
-                                                .map_err(|e| e.to_string())?
-                                                .is_some()
-                                            {
-                                                return Ok(None);
-                                            }
-                                            let sources = db::monitor_sources(&conn)
-                                                .map_err(|e| e.to_string())?;
-                                            Ok(sources.get(&drawn).cloned().filter(|successor| {
-                                                !source_is_deleted_playlist(
-                                                    successor,
-                                                    &deleted_source,
-                                                ) && !crate::scheduler::planned_source_is_current(
-                                                    Some(successor),
-                                                    &WallpaperSource::PhotoApi,
-                                                )
-                                            }))
+                                            read_successor_refresh_source(
+                                                &conn,
+                                                &playlist_id,
+                                                &drawn,
+                                                &deleted_source,
+                                            )
                                         })();
                                     match successor {
                                         Ok(Some(successor)) => {
                                             crate::commands::backup::queue_pending_monitor_refresh(
                                                 vec![(drawn, successor)],
                                             );
+                                            queued_successor_refresh = true;
                                         }
                                         Ok(None) => {}
                                         Err(err) => {
@@ -584,27 +623,57 @@ pub async fn playlist_delete(
             }
         }
     }
+    // Drain any successor refresh queued by the span-shadowed arm
+    // BEFORE returning: queued-only left the drawn entry showing the
+    // deleted playlist until some unrelated listing/import drain ran.
+    // Runs here, after every per-monitor apply guard above has
+    // dropped, so the drain's own apply-lock acquisition on the drawn
+    // entry cannot deadlock against this delete's held locks.
+    if queued_successor_refresh {
+        crate::commands::backup::drain_pending_monitor_refresh(&app, &state, &[]).await;
+    }
     // Final claim-check (the backstop for applies landing during the
     // last pass's install window, after its candidate scan): under one
     // DB-lock hold, no persisted source may still name the deleted
     // playlist (while the playlist stays gone — a recreated playlist
-    // reusing the id is legitimate). Anything dangling surfaces as a
-    // failure instead of a false `Ok` over a resurrected source.
+    // reusing the id is legitimate). A dangling source found here is
+    // REWRITTEN to the PhotoApi fallback under this same lock hold
+    // (still-dangling at this point means an apply raced the passes;
+    // leaving it persisted would wedge every later apply on the dead
+    // playlist) — a failed rewrite surfaces as a failure instead.
     if first_error.is_none() {
         let conn = state.db.lock();
         let dangling = db::monitor_sources(&conn).and_then(|sources| {
-            let dangling = sources
-                .values()
-                .any(|s| source_is_deleted_playlist(s, &deleted_source));
-            db::get_playlist(&conn, &playlist_id).map(|p| dangling && p.is_none())
+            let ids: Vec<String> = sources
+                .iter()
+                .filter(|(_, s)| source_is_deleted_playlist(s, &deleted_source))
+                .map(|(id, _)| id.clone())
+                .collect();
+            db::get_playlist(&conn, &playlist_id).map(|p| (ids, p.is_none()))
         });
         match dangling {
-            Ok(true) => {
-                first_error.get_or_insert_with(|| {
-                    "a display source still names the deleted playlist".to_string()
-                });
+            Ok((ids, true)) => {
+                for monitor_id in &ids {
+                    match db::set_monitor_source(&conn, monitor_id, &WallpaperSource::PhotoApi) {
+                        Ok(()) => {
+                            tracing::warn!(
+                                "playlist_delete: rewrote the dangling deleted-playlist \
+                                 source on {monitor_id} to the photo fallback"
+                            );
+                        }
+                        Err(err) => {
+                            let msg = format!(
+                                "a display source still names the deleted playlist and \
+                                 could not be rewritten to photos: {err}"
+                            );
+                            first_error.get_or_insert_with(|| msg.clone());
+                            tracing::warn!("playlist_delete: {msg}");
+                            break;
+                        }
+                    }
+                }
             }
-            Ok(false) => {}
+            Ok(_) => {}
             Err(err) => {
                 let msg = format!(
                     "could not verify no display source still names the deleted playlist: {err}"
@@ -619,5 +688,131 @@ pub async fn playlist_delete(
         // photos; surface the refresh failure instead of claiming full success.
         Some(err) => Err(format!("Playlist deleted, but {err}")),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::PlaylistMode;
+
+    fn deleted() -> WallpaperSource {
+        WallpaperSource::Playlist {
+            playlist_id: "pl-1".into(),
+        }
+    }
+
+    #[test]
+    fn successor_refresh_source_filters_deleted_and_photo_fallback() {
+        // A real successor choice is queued for refresh on the drawn entry.
+        let workshop = WallpaperSource::Workshop {
+            wallpaper_id: "workshop:7".into(),
+        };
+        assert_eq!(
+            successor_refresh_source(Some(&workshop), &deleted()),
+            Some(workshop)
+        );
+        let other_playlist = WallpaperSource::Playlist {
+            playlist_id: "pl-2".into(),
+        };
+        assert_eq!(
+            successor_refresh_source(Some(&other_playlist), &deleted()),
+            Some(other_playlist)
+        );
+        // Still naming the deleted playlist (trim-equivalent included):
+        // nothing to refresh — the fallback passes own that display.
+        assert_eq!(successor_refresh_source(Some(&deleted()), &deleted()), None);
+        let padded = WallpaperSource::Playlist {
+            playlist_id: " pl-1 ".into(),
+        };
+        assert_eq!(successor_refresh_source(Some(&padded), &deleted()), None);
+        // Already the PhotoApi fallback: nothing to re-apply.
+        assert_eq!(
+            successor_refresh_source(Some(&WallpaperSource::PhotoApi), &deleted()),
+            None
+        );
+        assert_eq!(successor_refresh_source(None, &deleted()), None);
+    }
+
+    #[test]
+    fn successor_read_never_relocks_the_db() {
+        // Deadlock leg: the successor read runs under the caller's
+        // already-held DB lock (the helper takes the connection, it
+        // does not lock `state.db` itself) — holding the lock here
+        // and calling it would deadlock a re-locking implementation.
+        let state = AppState::new(
+            crate::state::test_db(),
+            std::env::temp_dir(),
+            reqwest::Client::new(),
+        );
+        {
+            let conn = state.db.lock();
+            db::save_playlist(
+                &conn,
+                Playlist {
+                    playlist_id: "pl-2".into(),
+                    name: "P".into(),
+                    mode: PlaylistMode::Mixed,
+                    interval_seconds: 900,
+                    transition: None,
+                    items: vec![PlaylistItem::PhotoApiDraw],
+                },
+            )
+            .unwrap();
+            db::set_monitor_source(
+                &conn,
+                "SRC",
+                &WallpaperSource::Playlist {
+                    playlist_id: "pl-2".into(),
+                },
+            )
+            .unwrap();
+            // Playlist still exists (pl-2's own id differs from the
+            // deleted pl-1): reading the successor for pl-1's delete
+            // on SRC under the held lock returns its persisted source.
+            let successor =
+                read_successor_refresh_source(&conn, "pl-1", "SRC", &deleted()).unwrap();
+            assert_eq!(
+                successor,
+                Some(WallpaperSource::Playlist {
+                    playlist_id: "pl-2".into()
+                })
+            );
+            // A recreated playlist reusing the deleted id: no refresh.
+            db::save_playlist(
+                &conn,
+                Playlist {
+                    playlist_id: "pl-1".into(),
+                    name: "P".into(),
+                    mode: PlaylistMode::Mixed,
+                    interval_seconds: 900,
+                    transition: None,
+                    items: vec![PlaylistItem::PhotoApiDraw],
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                read_successor_refresh_source(&conn, "pl-1", "SRC", &deleted()).unwrap(),
+                None,
+                "a recreated playlist reusing the id is legitimate — nothing queued"
+            );
+        }
+    }
+
+    #[test]
+    fn deleted_playlist_match_is_trim_equivalent() {
+        let padded = WallpaperSource::Playlist {
+            playlist_id: "  pl-1 ".into(),
+        };
+        assert!(source_is_deleted_playlist(&padded, &deleted()));
+        assert!(source_is_deleted_playlist(&deleted(), &padded));
+        let other = WallpaperSource::Playlist {
+            playlist_id: "pl-2".into(),
+        };
+        assert!(!source_is_deleted_playlist(&other, &deleted()));
+        assert!(!source_is_deleted_playlist(
+            &WallpaperSource::PhotoApi,
+            &deleted()
+        ));
     }
 }

@@ -967,8 +967,9 @@ pub(crate) fn rollback_persisted_monitor_source(
     monitor_id: &str,
     installed: &WallpaperSource,
     rollback: &WallpaperSource,
+    rollback_photo_id: Option<&str>,
 ) {
-    let conn = state.db.lock();
+    let mut conn = state.db.lock();
     let current = match db::monitor_sources(&conn) {
         Ok(sources) => sources.get(monitor_id).cloned().unwrap_or_default(),
         Err(err) => {
@@ -996,7 +997,25 @@ pub(crate) fn rollback_persisted_monitor_source(
     } else {
         &WallpaperSource::PhotoApi
     };
-    if let Err(err) = db::set_monitor_source(&conn, monitor_id, chosen) {
+    // Source AND the predecessor's `current_photo_id` land in ONE
+    // transaction: the installed persist cleared the photo assignment
+    // (`set_monitor_source` clears it for every non-PhotoApi source),
+    // so a source-only rollback stranded the assignment the rollback
+    // was protecting (a Playlist predecessor preserving its drawn
+    // photo, or PhotoApi resuming it). Restoring the captured id
+    // alongside the chosen source mirrors the photo-fallback rollback
+    // in `show_photo_with_fallback`.
+    let rollback_result: Result<(), String> = (|| {
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        db::set_monitor_source(&tx, monitor_id, chosen)?;
+        tx.execute(
+            "UPDATE monitor_assignments SET current_photo_id = ?1 WHERE monitor_id = ?2",
+            rusqlite::params![rollback_photo_id, monitor_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    })();
+    if let Err(err) = rollback_result {
         tracing::warn!(
             "could not roll the persisted source for {monitor_id} back from \
              {installed:?} to {chosen:?}: {err}"
@@ -4718,14 +4737,37 @@ async fn start_wallpaper_runtime(
             // teardown failure below left the new source persisted
             // over a wallpaper that never ran (restart then tried to
             // restore a dead Application source).
-            let rollback_source = expected_source.clone().unwrap_or_else(|| {
-                db::monitor_sources(&state.db.lock())
+            // Captured together with the source, in one DB-lock hold:
+            // the installed persist below clears `current_photo_id`
+            // (non-PhotoApi source), so the rollback must restore the
+            // predecessor's photo assignment from this snapshot, not
+            // just its source.
+            let (rollback_source, rollback_photo_id) = {
+                use rusqlite::OptionalExtension as _;
+                let conn = state.db.lock();
+                let db_source = db::monitor_sources(&conn)
                     .ok()
                     .and_then(|sources| sources.get(monitor_id).cloned())
-                    .unwrap_or_default()
-            });
+                    .unwrap_or_default();
+                let photo_id: Option<String> = conn
+                    .query_row(
+                        "SELECT current_photo_id FROM monitor_assignments WHERE monitor_id = ?1",
+                        rusqlite::params![monitor_id],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten();
+                (expected_source.clone().unwrap_or(db_source), photo_id)
+            };
             let rollback_persist = |state: &AppState| {
-                rollback_persisted_monitor_source(state, monitor_id, source, &rollback_source);
+                rollback_persisted_monitor_source(
+                    state,
+                    monitor_id,
+                    source,
+                    &rollback_source,
+                    rollback_photo_id.as_deref(),
+                );
             };
             // Compare-at-persist succeeds BEFORE the process exists:
             // a candidate superseded (or whose backing row was
@@ -5592,6 +5634,30 @@ pub(crate) async fn show_photo(
                 }
                 crate::commands::updater::ensure_not_updater_shutdown()?;
                 crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
+                // `photo_shown` sampling is a window where routing can
+                // move (a span toggle changes the drawn entry without
+                // taking this apply lock): `set_photo` routes at call
+                // time, so recheck routing — and the on-screen state —
+                // under the routed lock immediately before installing,
+                // and retry on the new routed entry if it moved.
+                if state.host.route_apply(monitor_id, true) != routed_now {
+                    routed_attempts += 1;
+                    if routed_attempts > 4 {
+                        return Err(format!(
+                            "photo routing for {monitor_id} kept changing; show skipped"
+                        ));
+                    }
+                    continue;
+                }
+                let on_screen_after_shown = state.host.monitor(&routed_now).is_some_and(|rt| {
+                    rt.active
+                        == ActiveRuntime::Photo {
+                            path: Some(path.clone()),
+                        }
+                });
+                if on_screen_after_shown {
+                    break;
+                }
                 let decoded_keep = decoded.clone();
                 let path_keep = path.clone();
                 state
@@ -5798,6 +5864,33 @@ pub(crate) async fn show_photo(
                             }
                             crate::commands::updater::ensure_not_updater_shutdown()?;
                             crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
+                            // Recheck routing (and on-screen state) after
+                            // `photo_shown`, under the routed lock and
+                            // immediately before `set_photo` (which routes
+                            // at call time): a routing move during the
+                            // sampling window must retry on the new entry
+                            // instead of installing unlocked onto it.
+                            if state.host.route_apply(monitor_id, true) != routed_locked {
+                                routed_attempts += 1;
+                                if routed_attempts > 4 {
+                                    tracing::warn!(
+                                        "photo routing for {monitor_id} kept changing; \
+                                         fallback restore skipped"
+                                    );
+                                    break;
+                                }
+                                continue;
+                            }
+                            let on_screen_after_shown =
+                                state.host.monitor(&routed_locked).is_some_and(|rt| {
+                                    rt.active
+                                        == ActiveRuntime::Photo {
+                                            path: Some(path.clone()),
+                                        }
+                                });
+                            if on_screen_after_shown {
+                                break;
+                            }
                             let decoded_keep = decoded.clone();
                             let path_keep = path.clone();
                             state
@@ -6587,19 +6680,33 @@ pub async fn monitors_list(
         )
     };
     let live = live_monitors(&app);
+    // Single span capture: the reported `span_source_id` and every
+    // display's routed attribution below derive from THIS one span
+    // read + the one monitors snapshot — never a per-monitor
+    // `routed_entry_id` re-read, which took fresh span/monitors locks
+    // per display and could pair a span attribution from one moment
+    // with the reported span source and snapshot fields of another
+    // when a span toggle or apply landed mid-list.
     let span_source_id = state.host.span_source();
     let host_snapshot: HashMap<String, crate::host::MonitorRuntime> =
         state.host.monitors_snapshot().into_iter().collect();
-    // Captured in the same initial snapshot pass: the routed (span-source)
-    // entry id for every connected display, taken once up front. The
-    // per-monitor loop below derives each display's drawn entry from this
-    // capture + the snapshot (`snapshot_routed_id`) instead of re-reading
-    // live routing per monitor, which could mix a fresh span attribution
-    // with snapshot runtime/source/volume fields when an apply lands
-    // mid-list.
+    let live_ids: std::collections::HashSet<&str> = live.iter().map(|m| m.id.as_str()).collect();
     let routed_ids: HashMap<String, String> = live
         .iter()
-        .map(|m| (m.id.clone(), state.host.routed_entry_id(&m.id)))
+        .map(|m| {
+            // The installed-routing decision for this display over the
+            // captured span + snapshot: drawn via the span source only
+            // when that source is itself connected (present in `live`)
+            // — `snapshot_routed_id` then applies the pinned-own and
+            // span-eligibility checks against the snapshot entries.
+            let captured = match &span_source_id {
+                Some(source) if live_ids.contains(source.as_str()) => {
+                    snapshot_routed_id(&host_snapshot, &m.id, source)
+                }
+                _ => m.id.clone(),
+            };
+            (m.id.clone(), captured)
+        })
         .collect();
     let mut seeded: Vec<(String, bool, Option<f32>)> = Vec::new();
     let mut out = Vec::with_capacity(live.len());
@@ -6782,6 +6889,12 @@ pub async fn monitor_update_property(
     // persisting the raw padded key stored the value where no
     // trimmed-key reader ever finds it.
     let prop_key = prop_key.trim().to_string();
+    // Trim the wallpaper id once at entry too: the write-target locks,
+    // the persisted row key, the still-ours recheck and the forwarded
+    // update must all key off the trimmed spelling (a padded id
+    // locked no in-flight apply and persisted/forwarded where no
+    // trimmed-key reader ever finds it).
+    let wallpaper_id = wallpaper_id.trim().to_string();
     let (known_targets, mut _locks) = lock_wallpaper_write_targets(&state, &wallpaper_id).await;
     {
         let conn = state.db.lock();
@@ -6824,6 +6937,9 @@ pub async fn monitor_update_adjustments(
     adjustments: UniversalAdjustments,
 ) -> Result<(), String> {
     let adjustments = adjustments.sanitized();
+    // Trim the wallpaper id once at entry (see `monitor_update_property`):
+    // locks, persisted row key, recheck and forward all use it.
+    let wallpaper_id = wallpaper_id.trim().to_string();
     // Same serialization as property updates: never let an in-flight apply's stale snapshot
     // overwrite this write (or forward pre-write adjustments after it).
     let (known_targets, mut _locks) = lock_wallpaper_write_targets(&state, &wallpaper_id).await;
@@ -7717,6 +7833,100 @@ mod tests {
                 .unwrap();
             assert_eq!(current, "photo-2");
         }
+    }
+
+    #[test]
+    fn rollback_persisted_monitor_source_restores_source_and_photo() {
+        // Slice-97 leg: the Application-arm rollback restores the
+        // predecessor source AND its captured `current_photo_id` in
+        // one transaction (the installed persist cleared it), while
+        // a newer choice that landed after the install is untouched,
+        // and a predecessor whose backing row is gone falls back to
+        // PhotoApi with the photo id still restored alongside.
+        let state = AppState::new(
+            crate::state::test_db(),
+            std::env::temp_dir(),
+            reqwest::Client::new(),
+        );
+        {
+            let conn = state.db.lock();
+            db::save_playlist(
+                &conn,
+                Playlist {
+                    playlist_id: "pl-rb".into(),
+                    name: "P".into(),
+                    mode: crate::models::PlaylistMode::Mixed,
+                    interval_seconds: 900,
+                    transition: None,
+                    items: vec![PlaylistItem::PhotoApiDraw],
+                },
+            )
+            .unwrap();
+        }
+        let playlist = WallpaperSource::Playlist {
+            playlist_id: "pl-rb".into(),
+        };
+        let installed = WallpaperSource::Workshop {
+            wallpaper_id: "workshop:42".into(),
+        };
+        let seed_installed = |state: &AppState| {
+            let conn = state.db.lock();
+            db::set_monitor_source(&conn, "MON-1", &playlist).unwrap();
+            conn.execute(
+                "UPDATE monitor_assignments SET current_photo_id = 'photo-9' WHERE monitor_id = 'MON-1'",
+                [],
+            )
+            .unwrap();
+            // The Application install persist (clears the photo id).
+            db::set_monitor_source(&conn, "MON-1", &installed).unwrap();
+        };
+        let read_back = |state: &AppState| {
+            let conn = state.db.lock();
+            let source = db::monitor_sources(&conn)
+                .unwrap()
+                .get("MON-1")
+                .cloned()
+                .unwrap_or_default();
+            let photo: Option<String> = conn
+                .query_row(
+                    "SELECT current_photo_id FROM monitor_assignments WHERE monitor_id = 'MON-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (source, photo)
+        };
+        // Happy path: predecessor + its photo both restored.
+        seed_installed(&state);
+        assert_eq!(read_back(&state), (installed.clone(), None));
+        rollback_persisted_monitor_source(&state, "MON-1", &installed, &playlist, Some("photo-9"));
+        assert_eq!(
+            read_back(&state),
+            (playlist.clone(), Some("photo-9".to_string())),
+            "rollback restores the predecessor source and its photo assignment together"
+        );
+        // A newer choice landed after the install: rollback stands down.
+        seed_installed(&state);
+        {
+            let conn = state.db.lock();
+            db::set_monitor_source(&conn, "MON-1", &WallpaperSource::PhotoApi).unwrap();
+        }
+        rollback_persisted_monitor_source(&state, "MON-1", &installed, &playlist, Some("photo-9"));
+        assert_eq!(
+            read_back(&state).0,
+            WallpaperSource::PhotoApi,
+            "a newer persisted choice is never overwritten by the rollback"
+        );
+        // Predecessor backing row gone: PhotoApi fallback, photo restored.
+        seed_installed(&state);
+        let gone = WallpaperSource::Workshop {
+            wallpaper_id: "workshop:gone".into(),
+        };
+        rollback_persisted_monitor_source(&state, "MON-1", &installed, &gone, Some("photo-9"));
+        assert_eq!(
+            read_back(&state),
+            (WallpaperSource::PhotoApi, Some("photo-9".to_string()))
+        );
     }
 
     #[test]

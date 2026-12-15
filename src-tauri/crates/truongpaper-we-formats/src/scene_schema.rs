@@ -1481,10 +1481,22 @@ fn sanitize_unpaired_surrogates(text: &str) -> String {
 /// wrapper whose sole element unwraps to an object/array — including
 /// the multi-key failure-unwrap of that sole element
 /// ([`failure_value_member_unwrap`] after the sole-array step, still
-/// Object/Array-guarded). Returns the candidate plus whether any
-/// sole-`value` step was taken (the masking check in
-/// [`from_value_root`] only applies to those).
-fn sole_root_unwrapped(mut v: serde_json::Value) -> (serde_json::Value, bool) {
+/// Object/Array-guarded). The failure-unwrap after a sole-array step is
+/// placeholder-gated against `T` (same gate as
+/// [`failure_unwrap_tolerant_entry`] / the multi-key branches in
+/// [`from_value_root`] and [`null_as_default`]): it is taken only when
+/// the sole element itself fails to convert to `T` or converts to
+/// exactly `T`'s placeholder/default result — a sole element carrying
+/// real `T` data beside its `value` member (a root/section field, a
+/// map entry literally named `value` with siblings) is DATA, and the
+/// sole-array unwrap yields the element itself, not its `value`
+/// member. Returns the candidate plus whether any sole-`value` step
+/// was taken (the masking check in [`from_value_root`] only applies to
+/// those).
+fn sole_root_unwrapped<T>(mut v: serde_json::Value) -> (serde_json::Value, bool)
+where
+    T: DeserializeOwned + Serialize,
+{
     let mut had_value_step = false;
     loop {
         let unwrapped = unwrap_authored_value(v.clone());
@@ -1500,17 +1512,28 @@ fn sole_root_unwrapped(mut v: serde_json::Value) -> (serde_json::Value, bool) {
                 // element that is a multi-key `{"value": …, "extra": …}`
                 // wrapper unwraps to its `value` member (the authored
                 // candidate), mirroring the sole-array-after-failure
-                // compositions in the scalar paths. The Object/Array
-                // acceptance guard still applies on the result: a
-                // failure-unwrap to a scalar keeps the authored form,
-                // so a legitimately sole-element array of scalars (or
-                // a sole-`"value"` data map with a scalar member) is
-                // never collapsed here.
+                // compositions in the scalar paths — placeholder-gated
+                // against `T` (see the fn doc): only a sole element
+                // whose own parse fails or yields exactly the
+                // placeholder result may collapse to its `value`
+                // member; a sole element carrying real `T` data beside
+                // `value` unwraps (sole-array) to itself. The
+                // Object/Array acceptance guard still applies on the
+                // result: a failure-unwrap to a scalar keeps the
+                // authored form, so a legitimately sole-element array
+                // of scalars (or a sole-`"value"` data map with a
+                // scalar member) is never collapsed here.
                 let failure = failure_value_member_unwrap(authored.clone());
-                let inner = if matches!(
-                    failure,
-                    serde_json::Value::Object(_) | serde_json::Value::Array(_)
-                ) {
+                let placeholder_or_err = match serde_json::from_value::<T>(authored.clone()) {
+                    Ok(parsed) => serde_json::to_value(&parsed)
+                        .is_ok_and(|serialized| serialized_is_placeholder::<T>(&serialized)),
+                    Err(_) => true,
+                };
+                let inner = if placeholder_or_err
+                    && matches!(
+                        failure,
+                        serde_json::Value::Object(_) | serde_json::Value::Array(_)
+                    ) {
                     failure
                 } else {
                     authored
@@ -1571,7 +1594,7 @@ fn from_value_root<T>(value: serde_json::Value) -> serde_json::Result<T>
 where
     T: DeserializeOwned + Serialize,
 {
-    let (candidate, had_value_step) = sole_root_unwrapped(value.clone());
+    let (candidate, had_value_step) = sole_root_unwrapped::<T>(value.clone());
     if candidate == value {
         // Multi-key root wrapper (`{"value": {…}, "extra": …}`): the
         // sole/binding unwrap above leaves it untouched, and parsing it
@@ -1579,7 +1602,8 @@ where
         // the failure-unwrap candidate gets its turn, masked exactly
         // like the sole-`value` case below (an original parse whose
         // serialization carries a `value` key is data, not a wrapper).
-        let failure_candidate = sole_root_unwrapped(failure_value_member_unwrap(value.clone())).0;
+        let failure_candidate =
+            sole_root_unwrapped::<T>(failure_value_member_unwrap(value.clone())).0;
         if failure_candidate != value {
             if let Ok(orig) = serde_json::from_value::<T>(value.clone()) {
                 // Gate (same as `failure_unwrap_tolerant_entry`): the
@@ -1627,9 +1651,29 @@ where
         };
     }
     // Sole-array only: a genuine array root for `T` (a Vec) keeps the
-    // original; the unwrapped candidate is only the fallback.
+    // original; the unwrapped candidate is only the fallback — with
+    // the same placeholder gate as the multi-key branch above: a
+    // struct `T` also parses a sole-element array in SEQ form (the
+    // element read as the first field, the rest defaulted), which can
+    // "succeed" as exactly the placeholder result while the unwrapped
+    // candidate carries the real document. Only a placeholder original
+    // lets a non-placeholder candidate win; a genuine array root (Vec)
+    // has no `{}` placeholder probe and always keeps the original.
     match serde_json::from_value::<T>(value.clone()) {
-        Ok(converted) => Ok(converted),
+        Ok(converted) => {
+            let orig_placeholder = serde_json::to_value(&converted)
+                .is_ok_and(|serialized| serialized_is_placeholder::<T>(&serialized));
+            if orig_placeholder {
+                if let Ok(cand) = serde_json::from_value::<T>(candidate.clone()) {
+                    let cand_placeholder = serde_json::to_value(&cand)
+                        .is_ok_and(|serialized| serialized_is_placeholder::<T>(&serialized));
+                    if !cand_placeholder {
+                        return Ok(cand);
+                    }
+                }
+            }
+            Ok(converted)
+        }
         Err(err) => serde_json::from_value::<T>(candidate).map_err(|_| err),
     }
 }
@@ -2033,7 +2077,7 @@ where
     // value when the original does not convert to `T` at all. A genuine
     // array-typed `T` never reaches this (the original parses first).
     let try_sole_array = |val: &serde_json::Value| -> Option<T> {
-        let (candidate, _) = sole_root_unwrapped(val.clone());
+        let (candidate, _) = sole_root_unwrapped::<T>(val.clone());
         if candidate == *val {
             None
         } else {
@@ -2047,7 +2091,7 @@ where
         // would silently yield the default section — failure-unwrap to
         // the `value` member (masked like the sole-`value` branch below:
         // an original parse re-serializing with a `value` key is data).
-        let failure_candidate = sole_root_unwrapped(failure_value_member_unwrap(v.clone())).0;
+        let failure_candidate = sole_root_unwrapped::<T>(failure_value_member_unwrap(v.clone())).0;
         if failure_candidate != v {
             if let Ok(orig) = serde_json::from_value::<T>(v.clone()) {
                 // Gate (same as `failure_unwrap_tolerant_entry`): only a
@@ -2265,16 +2309,41 @@ where
             // list, repeatedly): without it the inner array became one
             // placeholder entry and every real entry was lost.
             let mut arr = arr;
+            // Placeholder probe for the sole-flatten gate below (same
+            // `T::default()` serialization `failure_unwrap_tolerant_entry`
+            // compares against).
+            let default_json = serde_json::to_value(T::default()).ok();
             loop {
                 if arr.len() == 1 {
                     // Round-47 slice-86: a sole multi-key wrapper
                     // holding the array (`[{"value":[…],"extra":…}]`)
                     // flattens too (failure-unwrap, only taken when
-                    // the candidate actually is an array).
-                    let inner = failure_value_member_unwrap(unwrap_authored_value(arr[0].clone()));
+                    // the candidate actually is an array) — placeholder-
+                    // gated (round-55): a sole element that itself
+                    // parses as a real, non-default `T` entry beside its
+                    // `value` member is DATA (one entry), not a wrapper
+                    // around the list, so the flatten must not discard
+                    // it (the per-entry unwrap below applies the same
+                    // gate). A plain nested array (`[[…]]`, no
+                    // `value` extraction) flattens unconditionally, and
+                    // a sole element whose entry parse fails or yields
+                    // exactly the placeholder default flattens too.
+                    let authored = unwrap_authored_value(arr[0].clone());
+                    let inner = failure_value_member_unwrap(authored.clone());
+                    let extracted = inner != authored;
                     if let serde_json::Value::Array(inner_arr) = inner {
-                        arr = inner_arr;
-                        continue;
+                        let placeholder_or_err = !extracted
+                            || match serde_json::from_value::<T>(authored) {
+                                Ok(parsed) => {
+                                    default_json.is_some()
+                                        && serde_json::to_value(&parsed).ok() == default_json
+                                }
+                                Err(_) => true,
+                            };
+                        if placeholder_or_err {
+                            arr = inner_arr;
+                            continue;
+                        }
                     }
                 }
                 break;
@@ -4484,6 +4553,65 @@ mod tests {
             }
             UserBoundValue::Plain(_) => panic!("expected binding"),
         }
+    }
+
+    #[test]
+    fn round55_sole_array_failure_unwrap_placeholder_gated_at_root_and_section() {
+        // Root sole-array: a sole element carrying real SceneFile data
+        // beside its `value` member is data — the sole-array unwrap
+        // yields the element itself (camera kept, `value` ignored),
+        // not its failure-unwrapped `value` member.
+        let scene = parse_scene_json(
+            r#"[{"value":{"objects":[{"name":"wrapped"}]},"camera":{"center":"9 9 9"}}]"#,
+        )
+        .unwrap();
+        assert_eq!(scene.camera.center, "9 9 9");
+        assert!(
+            scene.objects.is_empty(),
+            "non-placeholder sole element is data"
+        );
+        // Placeholder sole element (no SceneFile fields beside `value`):
+        // the failure-unwrap still wins and recovers the wrapped scene.
+        let scene =
+            parse_scene_json(r#"[{"value":{"objects":[{"name":"wrapped"}]},"extra":1}]"#).unwrap();
+        assert_eq!(scene.objects.len(), 1);
+        assert_eq!(scene.objects[0].name, "wrapped");
+        // Map root in a sole array: a literal `value` entry with a
+        // sibling key survives verbatim (no collapse to the member).
+        let map: std::collections::HashMap<String, serde_json::Value> =
+            parse_value_first(r#"[{"value":{"x":1},"other":2}]"#).unwrap();
+        assert_eq!(map["value"], json!({"x": 1}));
+        assert_eq!(map["other"], json!(2));
+        // Section sole-array (`null_as_default` via `sole_root_unwrapped`):
+        // real section data beside `value` keeps the authored section.
+        let scene =
+            parse_scene_json(r#"{"camera":[{"value":{"center":"5 5 5"},"eye":"8 8 8"}]}"#).unwrap();
+        assert_eq!(scene.camera.eye, "8 8 8");
+        assert_eq!(scene.camera.center, "0 0 0");
+        // Section placeholder sole element still failure-unwraps.
+        let scene =
+            parse_scene_json(r#"{"camera":[{"value":{"center":"5 5 5"},"extra":1}]}"#).unwrap();
+        assert_eq!(scene.camera.center, "5 5 5");
+    }
+
+    #[test]
+    fn round55_tolerant_list_sole_flatten_placeholder_gated() {
+        // A sole element carrying a real entry field (`name`) beside its
+        // `value` list is ONE data entry, not a wrapper around the list:
+        // the field-level sole-flatten must not discard it.
+        let scene =
+            parse_scene_json(r#"{"objects":[{"value":[{"name":"wrapped"}],"name":"real"}]}"#)
+                .unwrap();
+        assert_eq!(scene.objects.len(), 1);
+        assert_eq!(scene.objects[0].name, "real");
+        // Placeholder sole element (no entry fields beside `value`):
+        // the sole-flatten still recovers the wrapped list.
+        let scene =
+            parse_scene_json(r#"{"objects":[{"value":[{"name":"a"},{"name":"b"}],"extra":1}]}"#)
+                .unwrap();
+        assert_eq!(scene.objects.len(), 2);
+        assert_eq!(scene.objects[0].name, "a");
+        assert_eq!(scene.objects[1].name, "b");
     }
 
     #[test]

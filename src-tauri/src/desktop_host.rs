@@ -5379,6 +5379,10 @@ impl MonitorRenderer {
         if scene_blocked(&desc) {
             if let Ok(state) = loaded {
                 drop(state);
+                // Hand the dropped replacement's freed heap pages back
+                // explicitly: with no previous scene installed,
+                // `fail_scene` below performs no trim for this drop.
+                release_free_memory();
             }
             // Clear the dropped scene's UI diagnostics like the
             // load-failure arm below — including a same-wallpaper
@@ -5402,6 +5406,34 @@ impl MonitorRenderer {
                 if let Some(ActiveRuntime::Scene(fresh)) = rt.map(|r| &r.active) {
                     if fresh.user_properties_json != desc.user_properties_json {
                         state.apply_properties(device, queue, &fresh.user_properties_json);
+                        // Recheck currency/blocked after the replay,
+                        // before recording it or swapping the scene in:
+                        // the replay runs scripts and GPU reloads long
+                        // enough for a newer apply to supersede this
+                        // generation, and for its own faults to block
+                        // this scene. Installing either would show a
+                        // superseded/blocked scene and announce it
+                        // loaded (mirrors the post-GPU rechecks above).
+                        // On supersede the previous scene stays
+                        // installed; on blocked it fails like the
+                        // post-GPU blocked arm.
+                        if !photo_done_is_current(
+                            host.photo_done_host_generation(&self.monitor_id),
+                            done_generation,
+                        ) {
+                            drop(state);
+                            release_free_memory();
+                            return;
+                        }
+                        if scene_blocked(&desc) {
+                            drop(state);
+                            release_free_memory();
+                            if let Some(dropped_id) = dropped_wallpaper_id.clone() {
+                                self.diag_clear = Some(dropped_id);
+                            }
+                            self.fail_scene(device, rt, SCENE_BLOCKED_MESSAGE.into());
+                            return;
+                        }
                         // Record this pass's replay (like the keep-path
                         // full apply in `sync_content`): the flush loop
                         // must not re-apply a drained delta repeating any of

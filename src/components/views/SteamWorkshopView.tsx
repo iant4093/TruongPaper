@@ -78,6 +78,17 @@ const safeClosestElement = (el: unknown, selector: string): Element | null => {
 const safeGetAttribute = (el: unknown, name: string): string | null => {
   try { return el instanceof Element ? el.getAttribute(name) : null; } catch { return null; }
 };
+/** Guarded `isConnected`: a throwing read on a captured/live element reads
+ *  as not connected (the live-resolution fallback then re-resolves the
+ *  card) instead of escaping the tracker that consulted it. */
+const safeIsConnected = (el: unknown): boolean => {
+  try { return !!(el as { isConnected?: unknown } | null | undefined)?.isConnected; } catch { return false; }
+};
+/** Guarded `contains`: a non-Node container/child or a throwing read reads
+ *  as not contained instead of escaping the tracker. */
+const safeContains = (container: unknown, node: unknown): boolean => {
+  try { return container instanceof Node && node instanceof Node && container.contains(node); } catch { return false; }
+};
 
 export type WorkshopFilter =
   | 'all'
@@ -166,7 +177,7 @@ export function filterWorkshopItems(
       // Workshop installations: they must not enter the Installed set at
       // all, or they inflate its count/filter and strand the empty state.
       const workshopId = readField('workshopId');
-      if (!workshopId) return false;
+      if (typeof workshopId !== 'string' || !workshopId) return false;
       switch (filter) {
         case 'scene':
         case 'video':
@@ -351,7 +362,7 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   };
   useEffect(() => {
     const insideCard = (target: EventTarget | null) =>
-      target instanceof Element && !!target.closest?.('.download-card');
+      !!safeClosestElement(target, '.download-card');
     // Live card for an id (a captured element goes stale on remount):
     // resolve it from the DOM before trusting the captured reference.
     const liveCardForId = (id: string): Element | null => {
@@ -382,11 +393,11 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       const focusedId = focusedDownloadIdRef.current;
       if (!focusedId || !(target instanceof Node)) return false;
       let card: Element | null = downloadCardElRef.current.get(focusedId) ?? null;
-      if (!card || !card.isConnected) {
+      if (!card || !safeIsConnected(card)) {
         card = liveCardForId(focusedId);
         if (card) downloadCardElRef.current.set(focusedId, card);
       }
-      try { return !!card && target.contains(card); } catch { return false; }
+      return safeContains(target, card);
     };
     const isRevealScrollFor = (id: string, target: EventTarget | null): boolean => {
       // Focus-caused only (AllWallpapersView parity): a recent focus
@@ -404,11 +415,11 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       if (activeCard && (activeCardId === id || activeCardId === null)) return true;
       if (!(target instanceof Node)) return false;
       let card: Element | null = downloadCardElRef.current.get(id) ?? null;
-      if (!card || !card.isConnected) {
+      if (!card || !safeIsConnected(card)) {
         card = liveCardForId(id);
         if (card) downloadCardElRef.current.set(id, card);
       }
-      try { return !!card && target.contains(card); } catch { return false; }
+      return safeContains(target, card);
     };
     const clearIfOutside = (event: Event) => {
       if (event.type === 'scroll' && isRevealScroll(event.target)) return;
@@ -428,8 +439,8 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       // awayIfOutside still reads an in-card wheel/touch as a return for
       // flights already tracking that card.)
       if (event.type === 'pointerdown') {
-        const card = (event.target as Element).closest?.('.download-card');
-        const id = card?.getAttribute('data-workshop-id');
+        const card = safeClosestElement(event.target, '.download-card');
+        const id = safeGetAttribute(card, 'data-workshop-id');
         if (card && id) {
           downloadHadFocusRef.current = true;
           focusedDownloadIdRef.current = id;
@@ -446,9 +457,9 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     // current element ref / a `[data-workshop-id]` query BEFORE deciding.
     const insideCardFor = (id: string, target: EventTarget | null): boolean => {
       if (!(target instanceof Element)) return false;
-      const card = target.closest?.('.download-card');
+      const card = safeClosestElement(target, '.download-card');
       if (card) {
-        const cid = card.getAttribute('data-workshop-id') ?? card.getAttribute('data-download-id');
+        const cid = safeGetAttribute(card, 'data-workshop-id') ?? safeGetAttribute(card, 'data-download-id');
         if (cid === id) { downloadCardElRef.current.set(id, card); return true; }
         // A different IDENTIFIED card is outside this flight — resolved
         // event-target-first, before any capture fallback: for a shared
@@ -474,11 +485,11 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
         return downloadCardElRef.current.get(id) == null;
       }
       let cardEl = downloadCardElRef.current.get(id);
-      if (cardEl && !cardEl.isConnected) {
+      if (cardEl && !safeIsConnected(cardEl)) {
         const live = liveCardForId(id);
         if (live) { downloadCardElRef.current.set(id, live); cardEl = live; }
       }
-      return !!cardEl?.isConnected && cardEl.contains(target);
+      return safeIsConnected(cardEl) && safeContains(cardEl, target);
     };
     const awayIfOutside = (event: Event) => {
       for (const id of downloadInFlightRef.current) {
@@ -500,8 +511,8 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     };
     const onFocusIn = (event: Event) => {
       downloadHadFocusRef.current = insideCard(event.target);
-      const card = event.target instanceof Element ? event.target.closest?.('.download-card') : null;
-      focusedDownloadIdRef.current = card instanceof Element ? card.getAttribute('data-workshop-id') : null;
+      const card = safeClosestElement(event.target, '.download-card');
+      focusedDownloadIdRef.current = safeGetAttribute(card, 'data-workshop-id');
       // Focus RETURNING to a card clears that card's stale away record
       // from a prior flight — without it, a later natural settle reads
       // the retained away flag and strands focus on <body>.
@@ -537,7 +548,7 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
           let scrollerHasCard = false;
           if (!thisCardFocused && !targetInThisCard) {
             let cardEl = downloadCardElRef.current.get(id) ?? null;
-            if (!cardEl || !cardEl.isConnected) {
+            if (!cardEl || !safeIsConnected(cardEl)) {
               cardEl = liveCardForId(id);
               if (cardEl) downloadCardElRef.current.set(id, cardEl);
             }
@@ -1255,7 +1266,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
       // Renderable-valid only (renderItems parity): an entry with no usable
       // string wallpaperId renders no card, so counting it would pose a
       // summary/banner/empty-state count over an empty grid.
-      return canonicalWorkshopWallpaperType(type) !== 'photo' && !!workshopId
+      return canonicalWorkshopWallpaperType(type) !== 'photo' && typeof workshopId === 'string' && !!workshopId
         && typeof wallpaperId === 'string' && !!wallpaperId;
     } catch { return false; }
   }).length, [safeWallpapers]);
@@ -1781,14 +1792,18 @@ function loadWorkshopTab(): 'discover' | 'installed' {
 
 export const SteamWorkshopView: React.FC<{ onOpenDetails?: () => void }> = ({ onOpenDetails = () => {} }) => {
   // Remembered like the Library filters: leaving and coming back keeps the tab you were on.
-  const [tab, setTabState] = useState<'discover' | 'installed'>(loadWorkshopTab);
+  // ONE loadWorkshopTab read feeds both the tab state and the visited seed
+  // below: two reads could disagree (a storage mock/value flipping between
+  // them), leaving the selected tab's content unmounted.
+  const [initialTab] = useState<'discover' | 'installed'>(loadWorkshopTab);
+  const [tab, setTabState] = useState<'discover' | 'installed'>(initialTab);
   const setTab = (next: 'discover' | 'installed') => {
     setTabState(next);
     try { localStorage.setItem(WORKSHOP_TAB_KEY, next); } catch { /* preferences just reset next launch */ }
   };
   // Both tab contents stay mounted (hidden) once visited, so switching tabs preserves the
   // Installed filter/search and any syncing/cancelling state instead of discarding them.
-  const [visited, setVisited] = useState<ReadonlySet<'discover' | 'installed'>>(() => new Set([loadWorkshopTab()]));
+  const [visited, setVisited] = useState<ReadonlySet<'discover' | 'installed'>>(() => new Set([initialTab]));
   useEffect(() => { setVisited((set) => (set.has(tab) ? set : new Set(set).add(tab))); }, [tab]);
   return <div>
     <ViewHeader title="Workshop" subtitle="Find your next wallpaper." actions={<WorkshopImport />} />

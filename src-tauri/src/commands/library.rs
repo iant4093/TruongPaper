@@ -3854,6 +3854,26 @@ fn import_aside_still_pending_for_dir(
     false
 }
 
+/// Retries the completed-delete generation persist for a tombstone
+/// whose delete-time persist may have failed (the non-owned delete
+/// branch leaves the tombstone and logs that the sweep retries it):
+/// when neither the persisted generation nor its seen-marker exists
+/// for this folder's canonical key, note the completed delete again
+/// so the bump is durable. When the markers already persisted, this
+/// is a no-op (re-noting would bump the generation on every startup
+/// for tombstones that legitimately stay forever).
+fn retry_completed_delete_persist(conn: &rusqlite::Connection, dir: &str) {
+    let key = deleting_dir_key(dir);
+    let persisted =
+        truongpaper_core::get_setting::<u64>(conn, &completed_delete_generation_key(&key))
+            .is_ok_and(|generation| generation.is_some())
+            || truongpaper_core::get_setting::<bool>(conn, &completed_delete_seen_key(&key))
+                .is_ok_and(|seen| seen == Some(true));
+    if !persisted {
+        let _ = note_wallpaper_completed_delete(Some(conn), dir);
+    }
+}
+
 /// Startup sweep for [`db::pending_delete_dirs`]: retries folder removals that a crash or a
 /// failed delete left behind, for app-owned folders only. Clears entries whose folder is gone.
 /// Non-owned (Steam-managed) tombstones are *kept*: their files are Steam's to delete, and
@@ -3940,7 +3960,23 @@ pub fn sweep_pending_deletes(conn: &rusqlite::Connection, app_data_dir: &Path) {
             }
         };
         if gone {
-            if lexically_within(&path, &workshop_root) || lexically_direct_child(&path, &local_root)
+            // Owned recognition for a gone folder: lexical containment
+            // of the stored spelling, OR canonical-spelling containment
+            // (`canonical_or_lexical` resolves the deepest existing
+            // ancestor — the parent chain of a gone folder still
+            // exists — so an alias/verbatim/case-spelled owned folder
+            // is still recognized instead of stranding its tombstone
+            // forever).
+            let canonical_gone_owned = {
+                let resolved = canonical_or_lexical(&path);
+                let workshop = canonical_or_lexical(&workshop_root);
+                let local = canonical_or_lexical(&local_root);
+                (resolved != workshop && resolved.starts_with(&workshop))
+                    || resolved.parent() == Some(local.as_path())
+            };
+            if lexically_within(&path, &workshop_root)
+                || lexically_direct_child(&path, &local_root)
+                || canonical_gone_owned
             {
                 // The folder is already gone: this delete has completed, so
                 // record it in the completed generation (same lock the
@@ -3952,6 +3988,12 @@ pub fn sweep_pending_deletes(conn: &rusqlite::Connection, app_data_dir: &Path) {
                     let _ = clear_pending_delete_dir(conn, &dir);
                     let _ = clear_live_row_overrides_canonical(conn, &dir);
                 }
+            } else {
+                // Gone but not owned-recognized (a Steam-managed folder
+                // Steam itself removed): the tombstone stays, but a
+                // delete-time completed-delete persist that failed is
+                // retried here like the existing-folder branch below.
+                retry_completed_delete_persist(conn, &dir);
             }
             continue;
         }
@@ -3959,6 +4001,11 @@ pub fn sweep_pending_deletes(conn: &rusqlite::Connection, app_data_dir: &Path) {
             // Steam-managed folder (or an owned-looking path that resolves outside the
             // owned roots): never delete its files here, and keep the tombstone so
             // syncs/listings continue to hide the deleted row (see `library_delete_wallpaper`).
+            // The delete-time completed-delete persist is retried here
+            // (its failure left the tombstone for exactly this sweep):
+            // without it the generation is in-memory only and resets at
+            // restart, letting a later import commit resurrect the row.
+            retry_completed_delete_persist(conn, &dir);
             continue;
         }
         // Re-check immediately before deleting: a live row denoting this folder (by

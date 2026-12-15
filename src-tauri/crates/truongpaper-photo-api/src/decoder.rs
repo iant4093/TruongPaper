@@ -112,6 +112,16 @@ struct WebpPrescan {
     /// gated PRE-construction (`png_ancillary_transient_over`), because
     /// `into_decoder()` itself performs these allocations.
     png_ancillary_bound: u64,
+    /// Peak retained bytes of the png decoder's `UnfilteringBuffer`
+    /// (vendored png 0.18): its `data_stream` Vec (initial capacity
+    /// capped at 128 KiB, grown in 8 KiB steps until the
+    /// ≥128 KiB / ≥4-row `shift_back_limit` recycle kicks in) plus the
+    /// scratch row buffer, sized from the IHDR raw row length. Held
+    /// alongside the RGBA output through `read_image`, so it is charged
+    /// in the decode retained peak (`check_decoder_limits`). `0` for
+    /// non-PNG inputs; [`MAX_DECODE_BYTES`] fail-closed when the IHDR
+    /// cannot be read or names an invalid color type / bit depth.
+    png_unfilter_bytes: u64,
     /// Retained i16 coefficient-block bytes a PROGRESSIVE (SOF2) JPEG holds
     /// through decode: per component `ceil(w_i/8) * ceil(h_i/8)` DCT blocks
     /// at 128 B/block (64 `i16` coefficients), with component dims scaled
@@ -365,6 +375,54 @@ fn png_keyword_string_peak(keyword_len: u64, high: u64) -> u64 {
     }
 }
 
+/// Peak retained bytes of vendored png's `UnfilteringBuffer` for an
+/// IHDR of `width`×`height` at the given bit depth / color type,
+/// mirroring its construction and growth constants
+/// (`decoder/unfiltering_buffer.rs`):
+/// - `data_stream` starts at
+///   `min(128 KiB, align256(raw_row_length * min(height, 128)))` and
+///   grows by `resize(filled + 8 KiB)` per fill
+///   (`GROWTH_BYTES = 8 * 1024`) until the shift-back recycle fires at
+///   `max(128 KiB, align64(4 * raw_row_length))` discarded bytes — so
+///   its length peaks near `shift_back_limit + one row + one growth
+///   step`, and never past the whole raw frame
+///   (`height * raw_row_length`); its Vec capacity is charged at the
+///   usual doubling-growth peak ([`png_growth_peak`]) over that length.
+/// - `scratch_buffer` holds one unfiltered row (`raw_row_length - 1`,
+///   charged as a full row) when the scratch unfilter path runs.
+/// `raw_row_length = 1 + ceil(width * samples * bit_depth / 8)`
+/// (png's `checked_raw_row_length`, samples by color type: gray/
+/// indexed 1, RGB 3, gray+alpha 2, RGBA 4). An invalid color type or
+/// bit depth (or a zero dimension the decoder would reject before
+/// allocating) fails closed at [`MAX_DECODE_BYTES`].
+fn png_unfilter_buffer_peak(width: u32, height: u32, bit_depth: u64, color_type: u64) -> u64 {
+    let samples: u64 = match color_type {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => return MAX_DECODE_BYTES,
+    };
+    if !matches!(bit_depth, 1 | 2 | 4 | 8 | 16) || width == 0 || height == 0 {
+        return MAX_DECODE_BYTES;
+    }
+    let raw_row = 1u64.saturating_add(
+        u64::from(width)
+            .saturating_mul(samples)
+            .saturating_mul(bit_depth)
+            .div_ceil(8),
+    );
+    let total_raw = raw_row.saturating_mul(u64::from(height));
+    let align64 = |v: u64| v.saturating_add(63) / 64 * 64;
+    let shift_back_limit = (128 * 1024).max(align64(raw_row.saturating_mul(4)));
+    let peak_len = total_raw.min(
+        shift_back_limit
+            .saturating_add(raw_row)
+            .saturating_add(8 * 1024),
+    );
+    png_growth_peak(peak_len).saturating_add(raw_row)
+}
+
 /// Peak element slots while a push-grown Vec of entry structs reaches
 /// `count` entries: at the final doubling growth the old
 /// (half-capacity) buffer coexists with the new `next_pow2(count)`
@@ -410,6 +468,40 @@ enum PngTextValidity {
     Valid,
     Invalid,
     Unknown,
+    /// An iTXt chunk that passed every `parse_itxt` slice gate (keyword
+    /// NUL, flag/method bytes, language-tag and translated-keyword NULs)
+    /// and reached `ITXtChunk::decode`, but was rejected by one of its
+    /// later gates — after png had already allocated some of the decoded
+    /// strings (the keyword String is built BEFORE the flag/method
+    /// checks; the language tag and translated keyword Strings follow;
+    /// the uncompressed text copy is made before its UTF-8 check). The
+    /// chunk is still benignly dropped (no entry retained), but those
+    /// transient string allocations are real peak bytes the caller must
+    /// charge (`stage` = furthest allocation reached; the lengths are
+    /// the slice lengths allocated at that stage).
+    ItxtRejected {
+        keyword_len: u64,
+        keyword_high: u64,
+        language_len: u64,
+        translated_len: u64,
+        text_len: u64,
+        stage: ItxtRejectStage,
+    },
+}
+
+/// Furthest string allocation an iTXt chunk reached inside
+/// `ITXtChunk::decode` before a later gate rejected it.
+#[derive(Clone, Copy, PartialEq)]
+enum ItxtRejectStage {
+    /// Only the keyword String was allocated (bad compression flag,
+    /// bad compressed-method, or a non-ASCII language tag — the tag's
+    /// own String is only built after `decode_ascii` succeeds).
+    KeywordOnly,
+    /// Keyword + language-tag Strings (translated keyword not UTF-8).
+    KeywordAndLanguage,
+    /// Keyword + language-tag + translated-keyword Strings and the
+    /// uncompressed text copy (text not UTF-8).
+    KeywordLanguageTranslatedText,
 }
 
 #[allow(unused_assignments)]
@@ -427,7 +519,7 @@ fn png_text_chunk_validity<R: BufRead + Seek>(
     }
     #[derive(Clone, Copy)]
     enum ScanOutcome {
-        Found { ascii: bool, utf8: bool },
+        Found { ascii: bool, utf8: bool, len: u64 },
         Ended,
         Truncated,
     }
@@ -461,6 +553,9 @@ fn png_text_chunk_validity<R: BufRead + Seek>(
             let mut utf8_pending: Vec<u8> = Vec::new();
             let mut utf8_ok = true;
             let mut outcome = ScanOutcome::Ended;
+            // Bytes before the terminating NUL, across read chunks (the
+            // iTXt rejected-stage charges allocate by slice length).
+            let mut scanned: u64 = 0;
             loop {
                 if remaining == 0 {
                     outcome = ScanOutcome::Ended;
@@ -475,6 +570,7 @@ fn png_text_chunk_validity<R: BufRead + Seek>(
                 remaining -= want as u64;
                 let nul_pos = buf[..want].iter().position(|&b| b == 0);
                 let segment_len = nul_pos.unwrap_or(want);
+                scanned += segment_len as u64;
                 // Accumulate across chunks: a non-ASCII byte in an
                 // EARLIER chunk must not be overwritten by a clean final
                 // chunk (the old per-chunk assignment classified a
@@ -514,6 +610,7 @@ fn png_text_chunk_validity<R: BufRead + Seek>(
                     outcome = ScanOutcome::Found {
                         ascii,
                         utf8: utf8_ok,
+                        len: scanned,
                     };
                     break;
                 }
@@ -521,8 +618,12 @@ fn png_text_chunk_validity<R: BufRead + Seek>(
             outcome
         }};
     }
-    // Keyword: first NUL at length 1..=79 (`split_keyword`).
+    // Keyword: first NUL at length 1..=79 (`split_keyword`). The
+    // Latin-1 length and high-byte count ride along for the iTXt
+    // rejected-stage keyword-String peak charge.
     let mut keyword_done = false;
+    let mut keyword_len: u64 = 0;
+    let mut keyword_high: u64 = 0;
     for i in 0..80u64 {
         match next_byte!() {
             ByteOutcome::ChunkEnded => return PngTextValidity::Invalid,
@@ -531,12 +632,16 @@ fn png_text_chunk_validity<R: BufRead + Seek>(
                 if i == 0 {
                     return PngTextValidity::Invalid;
                 }
+                keyword_len = i;
                 keyword_done = true;
                 break;
             }
-            ByteOutcome::Byte(_) => {
+            ByteOutcome::Byte(b) => {
                 if i == 79 {
                     return PngTextValidity::Invalid;
+                }
+                if b >= 0x80 {
+                    keyword_high += 1;
                 }
             }
         }
@@ -553,35 +658,60 @@ fn png_text_chunk_validity<R: BufRead + Seek>(
             ByteOutcome::Byte(_) => PngTextValidity::Invalid,
         },
         b"iTXt" => {
+            // Slice gates first, in png's `parse_itxt` order (flag byte,
+            // method byte, language-tag NUL, translated-keyword NUL —
+            // values not yet checked): a chunk missing any separator
+            // never reaches `ITXtChunk::decode`, so it allocates no
+            // strings. Only past every slice gate do the decode gates
+            // run, in `decode`'s order, each rejection carrying the
+            // string allocations png already made (see
+            // `PngTextValidity::ItxtRejected`).
             let flag = match next_byte!() {
                 ByteOutcome::ChunkEnded => return PngTextValidity::Invalid,
                 ByteOutcome::Truncated => return PngTextValidity::Unknown,
-                ByteOutcome::Byte(b @ (0 | 1)) => b,
-                ByteOutcome::Byte(_) => return PngTextValidity::Invalid,
+                ByteOutcome::Byte(b) => b,
             };
-            match next_byte!() {
+            let method = match next_byte!() {
                 ByteOutcome::ChunkEnded => return PngTextValidity::Invalid,
                 ByteOutcome::Truncated => return PngTextValidity::Unknown,
-                ByteOutcome::Byte(m) => {
-                    if flag == 1 && m != 0 {
-                        return PngTextValidity::Invalid;
-                    }
-                }
-            }
-            match scan_to_nul!(true, false) {
-                ScanOutcome::Found { ascii: true, .. } => {}
-                ScanOutcome::Found { .. } => return PngTextValidity::Invalid,
+                ByteOutcome::Byte(m) => m,
+            };
+            let (language_ascii, language_len) = match scan_to_nul!(true, false) {
+                ScanOutcome::Found { ascii, len, .. } => (ascii, len),
                 ScanOutcome::Ended => return PngTextValidity::Invalid,
                 ScanOutcome::Truncated => return PngTextValidity::Unknown,
-            }
+            };
             // The translated keyword must be valid UTF-8 (png rejects
             // the chunk benignly otherwise), whether or not the text
             // that follows is compressed.
-            match scan_to_nul!(false, true) {
-                ScanOutcome::Found { utf8: true, .. } => {}
-                ScanOutcome::Found { .. } => return PngTextValidity::Invalid,
+            let (translated_utf8, translated_len) = match scan_to_nul!(false, true) {
+                ScanOutcome::Found { utf8, len, .. } => (utf8, len),
                 ScanOutcome::Ended => return PngTextValidity::Invalid,
                 ScanOutcome::Truncated => return PngTextValidity::Unknown,
+            };
+            let text_len = remaining;
+            // `ITXtChunk::decode` gate order: keyword String allocated,
+            // then flag, then compressed-method, then language tag —
+            // all three rejections leave only the keyword String live.
+            if !matches!(flag, 0 | 1) || (flag == 1 && method != 0) || !language_ascii {
+                return PngTextValidity::ItxtRejected {
+                    keyword_len,
+                    keyword_high,
+                    language_len: 0,
+                    translated_len: 0,
+                    text_len: 0,
+                    stage: ItxtRejectStage::KeywordOnly,
+                };
+            }
+            if !translated_utf8 {
+                return PngTextValidity::ItxtRejected {
+                    keyword_len,
+                    keyword_high,
+                    language_len,
+                    translated_len: 0,
+                    text_len: 0,
+                    stage: ItxtRejectStage::KeywordAndLanguage,
+                };
             }
             if flag == 0 {
                 // Uncompressed text must be valid UTF-8 as a whole
@@ -609,7 +739,17 @@ fn png_text_chunk_validity<R: BufRead + Seek>(
                     }
                 }
                 if !utf8_ok || !pending.is_empty() {
-                    return PngTextValidity::Invalid;
+                    // The text copy (`text_slice.to_vec()`) was allocated
+                    // before its UTF-8 conversion failed: keyword +
+                    // language + translated + text copy were all live.
+                    return PngTextValidity::ItxtRejected {
+                        keyword_len,
+                        keyword_high,
+                        language_len,
+                        translated_len,
+                        text_len,
+                        stage: ItxtRejectStage::KeywordLanguageTranslatedText,
+                    };
                 }
             }
             PngTextValidity::Valid
@@ -916,7 +1056,10 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                 // Structurally invalid text (bad keyword/NUL, zTXt
                 // method, iTXt flag/method/separators) is benignly
                 // rejected by png before retention: reused raw chunk
-                // buffer growth delta only. Otherwise: raw growth delta
+                // buffer growth delta only — except an iTXt rejected
+                // inside `ITXtChunk::decode`, whose already-allocated
+                // strings are charged below (`ItxtRejected`). Otherwise:
+                // raw growth delta
                 // + the retained compressed copy at its exact length
                 // (`to_vec` of the text slice; the keyword is part of
                 // that exact chunk copy) + the keyword String's UTF-8
@@ -953,6 +1096,36 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                 };
                 let extra = if validity == PngTextValidity::Invalid {
                     raw_delta
+                } else if let PngTextValidity::ItxtRejected {
+                    keyword_len,
+                    keyword_high,
+                    language_len,
+                    translated_len,
+                    text_len,
+                    stage,
+                } = validity
+                {
+                    // iTXt rejected INSIDE `ITXtChunk::decode`: no entry
+                    // is retained, but png already allocated the decoded
+                    // strings up to the rejecting gate — the keyword
+                    // String at its full doubling-growth PEAK (its
+                    // Latin-1 bytes sit in the reused raw buffer, whose
+                    // growth delta is charged above; the String is a
+                    // separate allocation), plus the language-tag /
+                    // translated-keyword Strings at their slice lengths
+                    // and the uncompressed text copy at its length,
+                    // per the stage reached. A bad-CRC chunk never
+                    // reaches decode (downgraded to `Invalid` above), so
+                    // it correctly charges none of this.
+                    let strings = png_keyword_string_peak(keyword_len, keyword_high)
+                        .saturating_add(match stage {
+                            ItxtRejectStage::KeywordOnly => 0,
+                            ItxtRejectStage::KeywordAndLanguage => language_len,
+                            ItxtRejectStage::KeywordLanguageTranslatedText => language_len
+                                .saturating_add(translated_len)
+                                .saturating_add(text_len),
+                        });
+                    raw_delta.saturating_add(strings)
                 } else {
                     if ty == b"zTXt" {
                         ztxt_entries = ztxt_entries.saturating_add(1);
@@ -1533,6 +1706,27 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
         // first frame. The reader position is restored either way.
         if &header[..8] == b"\x89PNG\r\n\x1a\n" {
             out.png_ancillary_bound = png_ancillary_retained_bound(reader, start, stream_len_rel);
+            // IHDR data follows the signature + chunk header at
+            // `start + 16`: width(4 BE) height(4 BE) bit_depth(1)
+            // color_type(1) — everything the UnfilteringBuffer peak
+            // model needs. An unreadable IHDR fails closed (a decoder
+            // that cannot construct never reaches the peak check, but
+            // the inspect shortcut must not answer from a short frame).
+            let mut ihdr = [0u8; 10];
+            out.png_unfilter_bytes = if reader
+                .seek(SeekFrom::Start(start.saturating_add(16)))
+                .is_ok()
+                && reader.read_exact(&mut ihdr).is_ok()
+            {
+                png_unfilter_buffer_peak(
+                    u32::from_be_bytes(ihdr[0..4].try_into().unwrap()),
+                    u32::from_be_bytes(ihdr[4..8].try_into().unwrap()),
+                    u64::from(ihdr[8]),
+                    u64::from(ihdr[9]),
+                )
+            } else {
+                MAX_DECODE_BYTES
+            };
         } else if &header[..6] == b"GIF87a" || &header[..6] == b"GIF89a" {
             let (gif_subframe, gif_extension) =
                 gif_subframe_retained_bytes(reader, start, stream_len_rel);
@@ -2243,7 +2437,8 @@ struct JpegPrescanInfo {
 /// repeated APP1 Exif/XMP, APP2 MPF or APP13 IPTC segments inflated the
 /// charge without bound and falsely rejected near-cap JPEGs. Mirrors
 /// we-formats' `OverwrittenCharge`; push-accumulated kinds (ICC chunks,
-/// gain-map infos, Extended-XMP segments) keep the cumulative charge.
+/// gain-map infos) keep the cumulative charge; Extended-XMP resets to
+/// its reassembled copy on each completed assembly (see `jpeg_prescan`).
 #[derive(Debug, Default)]
 struct OverwrittenCharge {
     latest: u64,
@@ -2353,7 +2548,9 @@ fn jpeg_scratch_bytes(w: u32, sampling: &[(u32, u32)]) -> u64 {
         // raw_coeff: one MCU row of i16 coefficients.
         total = total.saturating_add(width_stride.saturating_mul(vs).saturating_mul(8 * 2));
         if interleaved {
-            let ratio = (u64::from(h_max) / hs).saturating_mul(u64::from(v_max) / vs);
+            let h_ratio = u64::from(h_max) / hs;
+            let v_ratio = u64::from(v_max) / vs;
+            let ratio = h_ratio.saturating_mul(v_ratio);
             let fix = if idx > 0 && luma_gt_1 && (hs != 1 || vs != 1) {
                 2
             } else {
@@ -2368,13 +2565,32 @@ fn jpeg_scratch_bytes(w: u32, sampling: &[(u32, u32)]) -> u64 {
                     .saturating_mul(ratio)
                     .saturating_mul(2),
             );
-            // upsample_dest.
-            total = total.saturating_add(
-                width_stride
-                    .saturating_mul(ratio)
-                    .saturating_mul(fix)
-                    .saturating_mul(8 * 2),
-            );
+            // upsample_dest. The H-ratio worker path additionally
+            // `resize(raw_coeff.len() * 2)`s this Vec per MCU row
+            // (zune `worker.rs` SampleRatios::H arm): the resize target
+            // `width_stride * vs * 16` samples exceeds the setup
+            // allocation `width_stride * ratio * fix * 8` whenever
+            // `vs > fix` (e.g. a first component at (1,2) against
+            // h_max/v_max (2,2): fix 1, target 2x the allocation), so
+            // the Vec grows — charge the growth peak (old allocation
+            // plus the amortized-doubling new capacity
+            // `max(target, 2 * allocation)`) instead of the setup
+            // allocation alone.
+            let dest_elems = width_stride
+                .saturating_mul(ratio)
+                .saturating_mul(fix)
+                .saturating_mul(8);
+            let dest_elems = if h_ratio == 2 && v_ratio == 1 {
+                let target = width_stride.saturating_mul(vs).saturating_mul(16);
+                if target > dest_elems {
+                    dest_elems.saturating_add(target.max(dest_elems.saturating_mul(2)))
+                } else {
+                    dest_elems
+                }
+            } else {
+                dest_elems
+            };
+            total = total.saturating_add(dest_elems.saturating_mul(2));
         }
         if total >= MAX_DECODE_BYTES {
             return MAX_DECODE_BYTES;
@@ -2526,12 +2742,13 @@ fn jpeg_exif_orientation<R: BufRead + Seek>(
 /// whose FIRST scan (SOS) carries fewer components than the frame: zune
 /// retains full-frame coefficient vectors on a partial first scan — and
 /// (c) the APP1/APP2/APP13 payload bytes zune-jpeg copies during header
-/// decode (Exif/XMP/Extended-XMP in APP1 — Extended-XMP is copied again
-/// into the reassembled Vec, charged twice — ICC/gain-map/MPF in APP2,
+/// decode (Exif/XMP/Extended-XMP in APP1 — Extended-XMP segments are
+/// reassembled in the header loop and the pending Vec resets to the
+/// single reassembled copy on completion — ICC/gain-map/MPF in APP2,
 /// and IPTC after the `Photoshop 3.0` prefix in APP13). Exif/XMP/MPF/IPTC
 /// are overwritten singletons in zune, charged per kind as latest copy +
 /// old/new transient peak (`OverwrittenCharge`), never cumulatively;
-/// Extended-XMP/ICC/gain-map push-accumulate and stay cumulative.
+/// ICC/gain-map push-accumulate and stay cumulative.
 /// The marker search mirrors zune-jpeg's header loop byte-for-byte:
 /// non-FF junk bytes between segments are skipped (non-strict mode), a
 /// run of FF fill bytes after an FF is skipped, an FF00-stuffed byte
@@ -2544,6 +2761,17 @@ fn jpeg_exif_orientation<R: BufRead + Seek>(
 /// are seeked over except for the short checked prefixes. The reader
 /// position is restored to `start` either way.
 fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInfo {
+    /// One pending Extended-XMP segment as zune pushes it
+    /// (`ExtendedXmpSegment { guid, total_size, offset, data }`): enough
+    /// to replay `reassemble_extended_xmp` exactly — guid/total equality
+    /// against the offset-sorted first segment, offset contiguity, and
+    /// the rolling data length against `total_size`.
+    struct ExtXmpSeg {
+        guid: Vec<u8>,
+        total: u32,
+        offset: u32,
+        data_len: u64,
+    }
     #[derive(Default)]
     struct Acc {
         info: JpegPrescanInfo,
@@ -2590,6 +2818,21 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
         xmp_charge: OverwrittenCharge,
         mpf_charge: OverwrittenCharge,
         iptc_charge: OverwrittenCharge,
+        // Extended-XMP assembly state (zune `reassemble_extended_xmp`,
+        // attempted after every header-phase marker): `assembled` is
+        // the retained reassembled Vec (+ its guid clone) in
+        // after-prefix units; `pending` holds the not-yet-assembled
+        // segments. A completed assembly CLEARS the pending segments
+        // (their data Vecs are dropped), so the charge resets to the
+        // single reassembled copy instead of accumulating 2x per
+        // segment forever; `ext_xmp_peak` keeps the transient moment
+        // (old assembled + pending segments + the new reassembled Vec
+        // coexisting). Charged at finalize as
+        // `max(peak, assembled + pending)`.
+        ext_xmp_assembled: u64,
+        ext_xmp_pending: Vec<ExtXmpSeg>,
+        ext_xmp_pending_bytes: u64,
+        ext_xmp_peak: u64,
     }
     const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
     const EXT_XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
@@ -2831,7 +3074,12 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
             };
             // Short prefix peek for the APP segments zune copies.
             let peek_len = match marker {
-                0xE1 => payload_len.min(EXT_XMP_PREFIX.len() as u64) as usize,
+                // APP1 peeks the Extended-XMP prefix PLUS its 40-byte
+                // segment header (guid+total+offset): the assembly
+                // replay at the charge site needs all three fields,
+                // and the Exif/XMP prefix checks above only read the
+                // head of the same buffer.
+                0xE1 => payload_len.min(EXT_XMP_PREFIX.len() as u64 + 40) as usize,
                 0xE2 => payload_len.min(HDR_META_PREFIX.len() as u64) as usize,
                 0xED => payload_len.min(IPTC_PREFIX.len() as u64) as usize,
                 // APP14: peek exactly what zune reads — 5 bytes for
@@ -3092,7 +3340,8 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                     // charges (latest retained + old/new transient peak,
                     // charged at finalize), never cumulatively — repeated
                     // singleton segments retain only the latest copy.
-                    // Extended-XMP below is push-accumulated instead.
+                    // Extended-XMP below pushes pending segments that
+                    // reset on each completed header-phase assembly.
                     // Prefix-only segments charge nothing and must NOT
                     // observe(0): zune assigns nothing for a segment
                     // carrying exactly its prefix, and observe(0) would
@@ -3119,25 +3368,100 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                     // segment header is a header failure.
                     if payload_len > EXT_XMP_PREFIX.len() as u64 && peek.starts_with(EXT_XMP_PREFIX)
                     {
-                        // Extended-XMP segments PUSH-accumulate (never
-                        // overwritten): charge the segment copy plus the
-                        // reassembled copy — twice the after-prefix payload,
-                        // cumulatively across segments.
-                        acc.info.header_metadata_bytes =
-                            acc.info.header_metadata_bytes.saturating_add(
-                                payload_len
-                                    .saturating_sub(EXT_XMP_PREFIX.len() as u64)
-                                    .saturating_mul(2),
-                            );
+                        // Extended-XMP segments push into
+                        // `extended_xmp_segments`, and zune's header loop
+                        // attempts `reassemble_extended_xmp` after EVERY
+                        // header-phase marker: a completed assembly keeps
+                        // only the reassembled Vec (+ guid clone) and
+                        // CLEARS the segment Vecs, so the charge resets
+                        // instead of accumulating twice the after-prefix
+                        // payload per segment forever (the old model
+                        // falsely rejected near-cap JPEGs carrying repeat
+                        // complete assemblies). Inter-scan segments are
+                        // parsed by `parse_marker_inner` WITHOUT the
+                        // reassembly attempt, so post-SOS segments simply
+                        // accumulate pending. The peek carries the
+                        // 40-byte segment header (guid 32 + total 4 +
+                        // offset 4) for exactly this replay.
+                        let after_prefix = payload_len.saturating_sub(EXT_XMP_PREFIX.len() as u64);
                         // zune pushes an ExtendedXmpSegment only with a
                         // full 40-byte segment header (guid+total+offset)
                         // after the prefix; a shorter Extended-XMP segment
                         // fails its header decode, so no dims from this
                         // walk may be trusted.
-                        if payload_len.saturating_sub(EXT_XMP_PREFIX.len() as u64) >= 40 {
+                        if after_prefix >= 40 {
                             acc.ext_xmp_entries = acc.ext_xmp_entries.saturating_add(1);
+                            let hdr = &peek[EXT_XMP_PREFIX.len()..];
+                            let seg = ExtXmpSeg {
+                                guid: hdr[..32].to_vec(),
+                                total: u32::from_be_bytes(hdr[32..36].try_into().unwrap()),
+                                offset: u32::from_be_bytes(hdr[36..40].try_into().unwrap()),
+                                data_len: after_prefix.saturating_sub(40),
+                            };
+                            acc.ext_xmp_pending.push(seg);
+                            acc.ext_xmp_pending_bytes =
+                                acc.ext_xmp_pending_bytes.saturating_add(after_prefix);
+                            acc.ext_xmp_peak = acc.ext_xmp_peak.max(
+                                acc.ext_xmp_assembled
+                                    .saturating_add(acc.ext_xmp_pending_bytes),
+                            );
+                            if !acc.saw_sos {
+                                // Replay one `reassemble_extended_xmp`
+                                // attempt (equivalent to zune's
+                                // after-every-marker attempt: the outcome
+                                // only changes when the pending set does).
+                                let mut pending = std::mem::take(&mut acc.ext_xmp_pending);
+                                let pending_bytes = acc.ext_xmp_pending_bytes;
+                                pending.sort_by_key(|s| s.offset);
+                                let guid0 = pending[0].guid.clone();
+                                let total0 = pending[0].total;
+                                if pending.iter().any(|s| s.guid != guid0 || s.total != total0) {
+                                    // Inconsistent segments: zune clears
+                                    // the Vec, assembled result untouched.
+                                    acc.ext_xmp_pending_bytes = 0;
+                                } else {
+                                    let mut rolling: u64 = 0;
+                                    let mut complete = true;
+                                    for s in &pending {
+                                        if u64::from(s.offset) != rolling {
+                                            complete = false;
+                                            break;
+                                        }
+                                        rolling = rolling.saturating_add(s.data_len);
+                                    }
+                                    if complete && rolling == u64::from(total0) {
+                                        // Assembly peak: old assembled +
+                                        // pending segments + the new
+                                        // reassembled Vec coexisting; then
+                                        // the segments are dropped and only
+                                        // the result (+ guid clone) is
+                                        // retained (the charge RESET).
+                                        acc.ext_xmp_peak = acc.ext_xmp_peak.max(
+                                            acc.ext_xmp_assembled
+                                                .saturating_add(pending_bytes)
+                                                .saturating_add(rolling),
+                                        );
+                                        acc.ext_xmp_assembled = rolling.saturating_add(32);
+                                        acc.ext_xmp_pending_bytes = 0;
+                                    } else if rolling > u64::from(total0) {
+                                        // Overflow: zune clears the Vec.
+                                        acc.ext_xmp_pending_bytes = 0;
+                                    } else {
+                                        // Incomplete: segments stay pending.
+                                        acc.ext_xmp_pending = pending;
+                                    }
+                                }
+                            }
                         } else {
                             acc.header_rejected = true;
+                            // Malformed short segment: zune errors before
+                            // pushing; keep a conservative transient
+                            // charge (the walk's dims are rejected anyway).
+                            acc.ext_xmp_peak = acc.ext_xmp_peak.max(
+                                acc.ext_xmp_assembled
+                                    .saturating_add(acc.ext_xmp_pending_bytes)
+                                    .saturating_add(after_prefix.saturating_mul(2)),
+                            );
                         }
                     }
                 }
@@ -3335,6 +3659,14 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
         .saturating_add(acc.mpf_charge.charge())
         .saturating_add(acc.iptc_charge.charge());
     info.header_metadata_bytes = info.header_metadata_bytes.saturating_add(overwritten_total);
+    // Extended-XMP: the assembly-aware peak (pending segments reset to
+    // the single reassembled copy on each completed assembly), never
+    // below the finally-retained assembled + pending bytes.
+    let ext_xmp_charge = acc.ext_xmp_peak.max(
+        acc.ext_xmp_assembled
+            .saturating_add(acc.ext_xmp_pending_bytes),
+    );
+    info.header_metadata_bytes = info.header_metadata_bytes.saturating_add(ext_xmp_charge);
     // An unfinished walk that never reached a SOS (EOF, scan/segment
     // budget exhaustion, or a `seg_len < 2` breakdown before any SOS)
     // likewise cannot answer dims: every such exit returns with
@@ -3540,7 +3872,8 @@ fn check_decoder_limits<D: ImageDecoder>(
         // - PNG: pre-IDAT ancillary retention (decompressed `iCCP` profile,
         //   compressed `zTXt`/`iTXt`, 2x `tEXt`/`eXIf` — eXIf counts the
         //   retained copy plus the `orientation()` clone) from the
-        //   prescan's measured chunk walk;
+        //   prescan's measured chunk walk, plus the `UnfilteringBuffer`
+        //   (`data_stream` Vec + scratch row) sized from the IHDR;
         // - GIF: the temporary subframe buffer for a first frame that
         //   cannot be written directly into the canvas output.
         if prescan.is_jpeg {
@@ -3566,6 +3899,10 @@ fn check_decoder_limits<D: ImageDecoder>(
         }
         retained_peak = retained_peak
             .saturating_add(prescan.png_ancillary_bound)
+            // png's UnfilteringBuffer (data_stream Vec + scratch row,
+            // sized from the IHDR raw row length) is held alongside
+            // the output buffer through `read_image`; 0 for non-PNG.
+            .saturating_add(prescan.png_unfilter_bytes)
             .saturating_add(prescan.gif_subframe_bytes)
             .saturating_add(prescan.gif_extension_bytes)
             .saturating_add(prescan.tga_expansion_bytes);
@@ -4345,6 +4682,113 @@ mod tests {
     }
 
     #[test]
+    fn round55_itxt_rejected_inside_decode_charges_allocated_strings() {
+        // png's `ITXtChunk::decode` allocates the keyword String BEFORE
+        // the flag/method/language gates, the language-tag String before
+        // the translated-keyword UTF-8 gate, and the uncompressed text
+        // copy before its UTF-8 gate. A chunk rejected at those gates
+        // retains no entry but DID allocate those strings — charged here
+        // on top of the reused raw-buffer growth (IHDR 13 B is the
+        // running raw maximum in every case below: peak(13) = 24).
+        let bound_of = |data: &[u8]| {
+            let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+            png.extend(png_chunk(b"IHDR", &[0u8; 13]));
+            png.extend(png_chunk(b"iTXt", data));
+            png.extend(png_chunk(b"IDAT", &[]));
+            let mut cursor = Cursor::new(&png);
+            png_ancillary_retained_bound(&mut cursor, 0, Some(png.len() as u64))
+        };
+        // KeywordOnly: bad compression flag (2). Keyword "key" peak 8.
+        let mut data = b"key\0".to_vec();
+        data.extend_from_slice(&[2, 0, 0, 0]);
+        data.extend_from_slice(b"hello");
+        assert_eq!(
+            bound_of(&data),
+            png_growth_peak(13) + png_keyword_string_peak(3, 0),
+            "flag rejection still allocated the keyword String"
+        );
+        // KeywordAndLanguage: translated keyword not UTF-8. Keyword
+        // peak 8 + language "en" (2). Chunk len 16: raw delta over the
+        // IHDR maximum is peak(16)-peak(13) = 0.
+        let mut data = b"key\0".to_vec();
+        data.extend_from_slice(&[0, 0]);
+        data.extend_from_slice(b"en\0");
+        data.extend_from_slice(&[0xFF, 0]);
+        data.extend_from_slice(b"hello");
+        assert_eq!(
+            bound_of(&data),
+            png_growth_peak(16) + png_keyword_string_peak(3, 0) + 2,
+            "translated rejection also allocated the language String"
+        );
+        // All strings: uncompressed text not UTF-8. Keyword [E9 E9 k]
+        // (len 3, high 2) peak 8 + language "en" (2) + translated "t"
+        // (1) + text copy (4).
+        let mut data = vec![0xE9, 0xE9, b'k', 0];
+        data.extend_from_slice(&[0, 0]);
+        data.extend_from_slice(b"en\0");
+        data.extend_from_slice(b"t\0");
+        data.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(
+            bound_of(&data),
+            png_growth_peak(15) + png_keyword_string_peak(3, 2) + 2 + 1 + 4,
+            "text rejection allocated keyword+language+translated+text"
+        );
+        // Slice-gate failure (no translated-keyword NUL): decode is
+        // never reached, no strings — raw growth peak only. Chunk len
+        // 19 sets the raw maximum: peak(19) telescopes over IHDR.
+        let mut data = b"key\0".to_vec();
+        data.extend_from_slice(&[2, 0, 0]);
+        data.extend_from_slice(b"neverminated");
+        assert_eq!(
+            bound_of(&data),
+            png_growth_peak(data.len() as u64),
+            "missing separator allocates no strings"
+        );
+        // Bad CRC: png skips the parse entirely, so even a decode-stage
+        // rejection charges no strings (raw growth only).
+        let mut bad = b"key\0".to_vec();
+        bad.extend_from_slice(&[2, 0, 0, 0]);
+        bad.extend_from_slice(b"hello");
+        let mut chunk = png_chunk(b"iTXt", &bad);
+        *chunk.last_mut().unwrap() ^= 1;
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(png_chunk(b"IHDR", &[0u8; 13]));
+        png.extend(&chunk);
+        png.extend(png_chunk(b"IDAT", &[]));
+        let mut cursor = Cursor::new(&png);
+        assert_eq!(
+            png_ancillary_retained_bound(&mut cursor, 0, Some(png.len() as u64)),
+            png_growth_peak(13),
+            "bad-CRC iTXt never reaches decode"
+        );
+    }
+
+    #[test]
+    fn round55_png_unfilter_buffer_peak_models_vendored_buffer() {
+        // 1x1 grayscale-8: raw row 2 B, whole frame 2 B — peak length
+        // is the frame itself; growth peak(2) = 3, plus the scratch row.
+        assert_eq!(png_unfilter_buffer_peak(1, 1, 8, 0), 3 + 2);
+        // 800x600 RGB-8: raw row 2401 B; frame 1,440,600 B. The
+        // shift-back limit is max(128 KiB, align64(4*2401)) = 128 KiB,
+        // so the length peaks at 128 KiB + row + 8 KiB = 141,665 B,
+        // charged at its doubling-growth peak (next-pow2 262,144 *
+        // 1.5) plus one scratch row.
+        assert_eq!(
+            png_unfilter_buffer_peak(800, 600, 8, 2),
+            png_growth_peak(141_665) + 2401
+        );
+        // Sub-byte packed: 800px grayscale-1 raw row = 1 + ceil(800/8).
+        assert_eq!(
+            png_unfilter_buffer_peak(800, 600, 1, 0),
+            png_growth_peak((128 * 1024 + 101 + 8 * 1024).min(600 * 101)) + 101
+        );
+        // Invalid color type / bit depth / zero dims fail closed.
+        assert_eq!(png_unfilter_buffer_peak(8, 8, 8, 1), MAX_DECODE_BYTES);
+        assert_eq!(png_unfilter_buffer_peak(8, 8, 3, 2), MAX_DECODE_BYTES);
+        assert_eq!(png_unfilter_buffer_peak(0, 8, 8, 2), MAX_DECODE_BYTES);
+    }
+
+    #[test]
     fn png_iccp_empty_name_and_duplicate_match_decoder_retention() {
         let profile = lcg_bytes(100_000);
         let compressed = zlib_compress(&profile);
@@ -4494,6 +4938,77 @@ mod tests {
         // component, all i16, + shared max-stride scratch) = 118400;
         // the final-h_max model undercharged this frame at 96000.
         assert_eq!(jpeg_scratch_bytes(800, &[(1, 1), (2, 1), (2, 1)]), 118_400);
+        // H-ratio resize (round-55): the (1,2) first component against
+        // h_max/v_max (2,2) is SampleRatios::H with fix 1 — its
+        // upsample_dest is allocated at 800*2*8 = 12800 samples but the
+        // H worker resizes it to raw_coeff.len()*2 = 800*2*16 = 25600
+        // samples per MCU row, peaking at old+new = 38400 samples
+        // (76800 B). Total = 188800; the setup-allocation-only model
+        // undercharged this frame at 137600.
+        assert_eq!(jpeg_scratch_bytes(800, &[(1, 2), (2, 2)]), 188_800);
+    }
+
+    #[test]
+    fn round55_extended_xmp_charge_resets_after_assembly() {
+        // zune clears `extended_xmp_segments` on every completed
+        // reassembly, retaining only the reassembled Vec (+ guid): the
+        // prescan charge must reset per assembly (peak = old assembled
+        // + pending + new result), not accumulate 2x per segment.
+        fn seg(marker: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![0xFF, marker];
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+        fn ext_seg(guid: u8, total: u32, offset: u32, data: &[u8]) -> Vec<u8> {
+            let mut p = b"http://ns.adobe.com/xmp/extension/\0".to_vec();
+            p.extend_from_slice(&[guid; 32]);
+            p.extend_from_slice(&total.to_be_bytes());
+            p.extend_from_slice(&offset.to_be_bytes());
+            p.extend_from_slice(data);
+            seg(0xE1, &p)
+        }
+        fn header_with(exts: Vec<Vec<u8>>) -> Vec<u8> {
+            let mut jpg = vec![0xFF, 0xD8];
+            for e in exts {
+                jpg.extend(e);
+            }
+            // SOF0 800x800, 1 component; SOS; one entropy byte; EOI.
+            jpg.extend(seg(0xC0, &[8u8, 0x03, 0x20, 0x03, 0x20, 1, 1, 0x11, 0]));
+            jpg.extend(seg(0xDA, &[1u8, 1, 0, 0, 0, 0]));
+            jpg.extend_from_slice(&[0x11, 0xFF, 0xD9]);
+            jpg
+        }
+        // Two complete single-segment assemblies (after-prefix 50 and
+        // 46; data 10 and 6): assembly 1 peaks at 0+50+10=60 and resets
+        // to assembled 10+32; assembly 2 peaks at 42+46+6=94. Final
+        // charge = peak 94 (+ 2 entries at capacity-bound overhead).
+        // The old cumulative model charged 2*50 + 2*46 = 192.
+        let jpg = header_with(vec![
+            ext_seg(b'g', 10, 0, b"0123456789"),
+            ext_seg(b'h', 6, 0, b"abcdef"),
+        ]);
+        let info = jpeg_prescan(&mut Cursor::new(&jpg), 0);
+        assert_eq!(info.dims, Some((800, 800)));
+        assert_eq!(
+            info.header_metadata_bytes,
+            94 + 2 * PNG_ENTRY_OVERHEAD_BYTES,
+            "second assembly resets the pending charge to its own peak"
+        );
+        // Incomplete-then-complete: seg1 (offset 0, 4 of 10 bytes) stays
+        // pending after its attempt; seg2 (offset 4, 6 bytes) completes
+        // it. Peak = 0 + (44+46) + 10 = 100 (+ 2 entry overheads).
+        let jpg = header_with(vec![
+            ext_seg(b'g', 10, 0, b"abcd"),
+            ext_seg(b'g', 10, 4, b"123456"),
+        ]);
+        let info = jpeg_prescan(&mut Cursor::new(&jpg), 0);
+        assert_eq!(info.dims, Some((800, 800)));
+        assert_eq!(
+            info.header_metadata_bytes,
+            100 + 2 * PNG_ENTRY_OVERHEAD_BYTES,
+            "completed two-segment assembly charges segments+result once"
+        );
     }
 
     #[test]
@@ -4763,8 +5278,10 @@ mod tests {
         // Entropy bytes: plain data, an FF00-stuffed byte, an RST3.
         let entropy: [u8; 6] = [0x11, 0xFF, 0x00, 0x22, 0xFF, 0xD3];
         // Progressive: APP2 ICC (500 B copy) after scan 1, APP1
-        // Extended-XMP (300 B, charged twice: segment + reassembled)
-        // after scan 2, then EOI.
+        // Extended-XMP (300 B after-prefix) after scan 2, then EOI. The
+        // inter-scan segment is never reassembled (zune only attempts
+        // reassembly in its header loop), so it charges once as pending
+        // — not twice.
         let mut prog = vec![0xFF, 0xD8];
         prog.extend(sof(0xC2));
         prog.extend(seg(0xDA, &[1u8, 1, 0, 0, 0, 0]));
@@ -4782,7 +5299,7 @@ mod tests {
         // per-entry overhead (112 B each) on top of the copies.
         assert_eq!(
             info.header_metadata_bytes,
-            500 + 2 * 300 + 2 * PNG_ENTRY_OVERHEAD_BYTES
+            500 + 300 + 2 * PNG_ENTRY_OVERHEAD_BYTES
         );
         // Baseline: same walk after its single SOS (advance_to_next_sos
         // restart): the inter-scan APP2 is counted too.

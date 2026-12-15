@@ -138,6 +138,26 @@ const safeActiveElement = (): Element | null => {
 const safeIsDocumentBody = (el: unknown): boolean => {
   try { return el === document.body; } catch { return false; }
 };
+/** Guarded `closest`: a non-Element or a throwing `closest` reads as no
+ *  match (null) instead of escaping the tracker that consulted it. */
+const safeClosestElement = (el: unknown, selector: string): Element | null => {
+  try { return el instanceof Element ? el.closest?.(selector) ?? null : null; } catch { return null; }
+};
+/** Guarded `getAttribute`: a non-Element or a throwing read reads as null. */
+const safeGetAttribute = (el: unknown, name: string): string | null => {
+  try { return el instanceof Element ? el.getAttribute(name) : null; } catch { return null; }
+};
+/** Guarded `isConnected`: a throwing read on a captured/live element reads
+ *  as not connected (the live-resolution fallback then re-resolves the
+ *  card) instead of escaping the tracker. */
+const safeIsConnected = (el: unknown): boolean => {
+  try { return !!(el as { isConnected?: unknown } | null | undefined)?.isConnected; } catch { return false; }
+};
+/** Guarded `contains`: a non-Node container/child or a throwing read reads
+ *  as not contained instead of escaping the tracker. */
+const safeContains = (container: unknown, node: unknown): boolean => {
+  try { return container instanceof Node && node instanceof Node && container.contains(node); } catch { return false; }
+};
 
 /** Sanitized downloads-by-id snapshot: each map key → a plain `{ state }`
  *  read ONCE (guarded per entry), or `null` for a null/foreign/array
@@ -229,6 +249,37 @@ const safePlaylistName = (state: { playlists?: unknown }, playlistId: string): s
     }
     return 'Playlist';
   } catch { return 'Playlist'; }
+};
+
+/** Guarded wallpaper snapshot for `apply()`: a per-entry guarded find (a
+ *  non-array list, null/foreign entries, or throwing getters are skipped
+ *  per entry — one bad row never aborts the find for the rest) returning a
+ *  plain `{ wallpaperId, title, type }` copy read ONCE from the matching
+ *  entry. Title/type degrade individually (non-string/throwing title reads
+ *  'Wallpaper', type reads '') so the apply toast and the trust gate judge
+ *  this one snapshot instead of re-reading the live row twice. */
+const safeWallpaperSnapshot = (state: { wallpapers?: unknown }, wallpaperId: string): Pick<WallpaperItem, 'wallpaperId' | 'title' | 'type'> | undefined => {
+  try {
+    const list: unknown = state.wallpapers;
+    if (!Array.isArray(list)) return undefined;
+    for (const w of list) {
+      try {
+        if (!w || typeof w !== 'object') continue;
+        const wid: unknown = (w as { wallpaperId?: unknown }).wallpaperId;
+        if (wid !== wallpaperId) continue;
+        let title: unknown;
+        try { title = (w as { title?: unknown }).title; } catch { title = undefined; }
+        let type: unknown;
+        try { type = (w as { type?: unknown }).type; } catch { type = undefined; }
+        return {
+          wallpaperId,
+          title: typeof title === 'string' && title ? title : 'Wallpaper',
+          type: (typeof type === 'string' ? type : '') as WallpaperItem['type'],
+        };
+      } catch { continue; }
+    }
+    return undefined;
+  } catch { return undefined; }
 };
 
 /** Match against title, type (id and label, singular and plural) and Workshop id. */
@@ -349,6 +400,15 @@ export const AllWallpapersView: React.FC<{
   const safePlaylistsCount: number = ((): number => {
     try {
       const len: unknown = (safePlaylistsList as { length?: unknown }).length;
+      return typeof len === 'number' && Number.isFinite(len) && len > 0 ? Math.floor(len) : 0;
+    } catch { return 0; }
+  })();
+  // Guarded wallpapers length snapshot (safePlaylistsCount parity): the
+  // empty-library verdict below must never read `.length` off a hostile
+  // list/proxy (throwing length getter) in render.
+  const safeWallpapersCount: number = ((): number => {
+    try {
+      const len: unknown = (safeWallpapersList as { length?: unknown }).length;
       return typeof len === 'number' && Number.isFinite(len) && len > 0 ? Math.floor(len) : 0;
     } catch { return 0; }
   })();
@@ -564,9 +624,9 @@ export const AllWallpapersView: React.FC<{
     // (data-wallpaper-id / data-workshop-id) matches this flight.
     const insideCardFor = (id: string, target: EventTarget | null): boolean => {
       if (!(target instanceof Element)) return false;
-      const card = target.closest?.('.wallpaper-card');
+      const card = safeClosestElement(target, '.wallpaper-card');
       if (card) {
-        const cid = card.getAttribute('data-wallpaper-id') ?? card.getAttribute('data-workshop-id');
+        const cid = safeGetAttribute(card, 'data-wallpaper-id') ?? safeGetAttribute(card, 'data-workshop-id');
         if (cid === id) { favoriteCardElRef.current.set(id, card); return true; }
         // A different card: inside only under the null-initiation
         // fallback (no card was captured for this flight).
@@ -575,12 +635,12 @@ export const AllWallpapersView: React.FC<{
       // Stale captured element (virtualized remount replaced the node):
       // refresh it from the live card for this id before deciding.
       let cardEl = favoriteCardElRef.current.get(id);
-      if (cardEl && !cardEl.isConnected) {
+      if (cardEl && !safeIsConnected(cardEl)) {
         const escaped = escapeCssAttributeValue(id);
         const live = safeQuerySelector(`.wallpaper-card[data-wallpaper-id="${escaped}"], .wallpaper-card[data-workshop-id="${escaped}"]`);
         if (live) { favoriteCardElRef.current.set(id, live); cardEl = live; }
       }
-      return !!cardEl?.isConnected && cardEl.contains(target);
+      return safeIsConnected(cardEl) && safeContains(cardEl, target);
     };
     // Reveal-scroll for THIS wallpaper's card — focus-caused only (like
     // the download tracker's isRevealScrollFor): a recent focus landing
@@ -597,17 +657,17 @@ export const AllWallpapersView: React.FC<{
       if (Date.now() - landingAt > 1000) return false;
       if ((favoriteUserScrollSeqByIdRef.current.get(id) ?? 0) > landingSeq) return false;
       const activeEl = safeActiveElement();
-      const activeCard = activeEl instanceof Element ? activeEl.closest?.('.wallpaper-card') : null;
-      const activeCardId = activeCard?.getAttribute('data-wallpaper-id') ?? activeCard?.getAttribute('data-workshop-id') ?? null;
+      const activeCard = safeClosestElement(activeEl, '.wallpaper-card');
+      const activeCardId = safeGetAttribute(activeCard, 'data-wallpaper-id') ?? safeGetAttribute(activeCard, 'data-workshop-id');
       if (activeCard && (activeCardId === id || activeCardId === null)) return true;
       if (!(target instanceof Node)) return false;
       let cardEl = favoriteCardElRef.current.get(id) ?? null;
-      if (!cardEl || !cardEl.isConnected) {
+      if (!cardEl || !safeIsConnected(cardEl)) {
         const escaped = escapeCssAttributeValue(id);
         cardEl = safeQuerySelector(`.wallpaper-card[data-wallpaper-id="${escaped}"], .wallpaper-card[data-workshop-id="${escaped}"]`);
         if (cardEl) favoriteCardElRef.current.set(id, cardEl);
       }
-      return !!cardEl && target.contains(cardEl);
+      return safeContains(target, cardEl);
     };
     const onAway = (event: Event) => {
       for (const id of favoriteInFlightRef.current) {
@@ -637,20 +697,20 @@ export const AllWallpapersView: React.FC<{
       const bodyAway = safeIsDocumentBody(activeEl) && safeIsDocumentBody(event.target);
       if (!bodyAway) {
         for (const id of favoriteInFlightRef.current) {
-          const activeCard = activeEl instanceof Element ? activeEl.closest?.('.wallpaper-card') : null;
-          const activeCardId = activeCard?.getAttribute('data-wallpaper-id') ?? activeCard?.getAttribute('data-workshop-id') ?? null;
+          const activeCard = safeClosestElement(activeEl, '.wallpaper-card');
+          const activeCardId = safeGetAttribute(activeCard, 'data-wallpaper-id') ?? safeGetAttribute(activeCard, 'data-workshop-id');
           const thisCardFocused = !!activeCard && (activeCardId === id || activeCardId === null);
           const targetInThisCard = insideCardFor(id, event.target);
           let scrollerHasCard = false;
           if (!thisCardFocused && !targetInThisCard) {
             let cardEl = favoriteCardElRef.current.get(id) ?? null;
-            if (!cardEl || !cardEl.isConnected) {
+            if (!cardEl || !safeIsConnected(cardEl)) {
               const escaped = escapeCssAttributeValue(id);
               cardEl = safeQuerySelector(`.wallpaper-card[data-wallpaper-id="${escaped}"], .wallpaper-card[data-workshop-id="${escaped}"]`);
               if (cardEl) favoriteCardElRef.current.set(id, cardEl);
             }
             const hasCard = (el: EventTarget | null): boolean =>
-              !!cardEl && el instanceof Node && !safeIsDocumentBody(el) && el.contains(cardEl);
+              !safeIsDocumentBody(el) && safeContains(el, cardEl);
             scrollerHasCard = hasCard(event.target) || hasCard(activeEl);
           }
           if (!thisCardFocused && !targetInThisCard && !scrollerHasCard) continue;
@@ -925,7 +985,7 @@ export const AllWallpapersView: React.FC<{
   };
   useEffect(() => {
     const insideDownloadCard = (target: EventTarget | null) =>
-      target instanceof Element && !!target.closest?.('.wallpaper-card.is-downloading');
+      !!safeClosestElement(target, '.wallpaper-card.is-downloading');
     // Live card for an id (a captured element goes stale on remount):
     // resolve it from the DOM before trusting the captured reference.
     const liveCardForId = (id: string): Element | null => {
@@ -953,16 +1013,16 @@ export const AllWallpapersView: React.FC<{
       // target is the scroller ancestor of the last-focused card.
       if (event.type === 'scroll') {
         const activeEl = safeActiveElement();
-        const activeCard = activeEl instanceof Element ? activeEl.closest('.wallpaper-card.is-downloading') : null;
+        const activeCard = safeClosestElement(activeEl, '.wallpaper-card.is-downloading');
         if (activeCard) return;
         const focusedId = focusedDownloadIdRef.current;
         if (focusedId) {
           let focusedCard = downloadCardElRef.current.get(focusedId) ?? null;
-          if (!focusedCard || !focusedCard.isConnected) {
+          if (!focusedCard || !safeIsConnected(focusedCard)) {
             const escaped = escapeCssAttributeValue(focusedId);
             focusedCard = safeQuerySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"]`);
           }
-          if (focusedCard && event.target instanceof Node && event.target.contains(focusedCard)) return;
+          if (safeContains(event.target, focusedCard)) return;
         }
       }
       if (!insideDownloadCard(event.target)) {
@@ -983,8 +1043,8 @@ export const AllWallpapersView: React.FC<{
       // reads an in-card wheel/touch as a return for flights already
       // tracking that card.)
       if (event.type === 'pointerdown' && event.target instanceof Element) {
-        const card = event.target.closest('.wallpaper-card.is-downloading');
-        const id = card?.getAttribute('data-workshop-id');
+        const card = safeClosestElement(event.target, '.wallpaper-card.is-downloading');
+        const id = safeGetAttribute(card, 'data-workshop-id');
         if (card && id) {
           downloadCardHadFocusRef.current = true;
           focusedDownloadIdRef.current = id;
@@ -1000,9 +1060,9 @@ export const AllWallpapersView: React.FC<{
     // inside rather than away.
     const insideCardFor = (id: string, target: EventTarget | null): boolean => {
       if (!(target instanceof Element)) return false;
-      const card = target.closest?.('.wallpaper-card');
+      const card = safeClosestElement(target, '.wallpaper-card');
       if (card) {
-        const cid = card.getAttribute('data-workshop-id') ?? card.getAttribute('data-wallpaper-id');
+        const cid = safeGetAttribute(card, 'data-workshop-id') ?? safeGetAttribute(card, 'data-wallpaper-id');
         if (cid === id) { downloadCardElRef.current.set(id, card); return true; }
         // A different IDENTIFIED card is outside this flight — resolved
         // event-target-first, before any capture fallback: for a shared
@@ -1031,11 +1091,11 @@ export const AllWallpapersView: React.FC<{
       // Stale captured element (virtualized remount): refresh from the
       // live card for this id before deciding.
       let cardEl = downloadCardElRef.current.get(id);
-      if (cardEl && !cardEl.isConnected) {
+      if (cardEl && !safeIsConnected(cardEl)) {
         const live = liveCardForId(id);
         if (live) { downloadCardElRef.current.set(id, live); cardEl = live; }
       }
-      return !!cardEl?.isConnected && cardEl.contains(target);
+      return safeIsConnected(cardEl) && safeContains(cardEl, target);
     };
     // Reveal-scroll for THIS flight's card — FOCUS-CAUSED only: tabbing
     // to a below-fold Cancel/Retry makes the browser scroll its scroller
@@ -1058,15 +1118,16 @@ export const AllWallpapersView: React.FC<{
       if (Date.now() - landingAt > 1000) return false;
       if ((downloadUserScrollSeqByIdRef.current.get(id) ?? 0) > landingSeq) return false;
       const activeEl = safeActiveElement();
-      const activeCard = activeEl instanceof Element ? activeEl.closest('.wallpaper-card.is-downloading') : null;
-      if (activeCard && (activeCard.getAttribute('data-workshop-id') === id || activeCard.getAttribute('data-workshop-id') === null)) return true;
+      const activeCard = safeClosestElement(activeEl, '.wallpaper-card.is-downloading');
+      const activeCardId = safeGetAttribute(activeCard, 'data-workshop-id');
+      if (activeCard && (activeCardId === id || activeCardId === null)) return true;
       if (!(target instanceof Node)) return false;
       let cardEl = downloadCardElRef.current.get(id) ?? null;
-      if (!cardEl || !cardEl.isConnected) {
+      if (!cardEl || !safeIsConnected(cardEl)) {
         const escaped = escapeCssAttributeValue(id);
         cardEl = safeQuerySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"]`);
       }
-      return !!cardEl && target.contains(cardEl);
+      return safeContains(target, cardEl);
     };
     const awayIfOutside = (event: Event) => {
       for (const id of downloadInFlightRef.current) {
@@ -1109,20 +1170,20 @@ export const AllWallpapersView: React.FC<{
       const bodyAway = safeIsDocumentBody(activeEl) && safeIsDocumentBody(event.target);
       for (const id of downloadInFlightRef.current) {
         if (!bodyAway) {
-          const activeCard = activeEl instanceof Element ? activeEl.closest?.('.wallpaper-card.is-downloading') : null;
-          const activeCardId = activeCard?.getAttribute('data-workshop-id') ?? null;
+          const activeCard = safeClosestElement(activeEl, '.wallpaper-card.is-downloading');
+          const activeCardId = safeGetAttribute(activeCard, 'data-workshop-id');
           const thisCardFocused = !!activeCard && (activeCardId === id || activeCardId === null);
           const targetInThisCard = insideCardFor(id, event.target);
           let scrollerHasCard = false;
           if (!thisCardFocused && !targetInThisCard) {
             let cardEl = downloadCardElRef.current.get(id) ?? null;
-            if (!cardEl || !cardEl.isConnected) {
+            if (!cardEl || !safeIsConnected(cardEl)) {
               const escaped = escapeCssAttributeValue(id);
               cardEl = safeQuerySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"]`);
               if (cardEl) downloadCardElRef.current.set(id, cardEl);
             }
             const hasCard = (el: EventTarget | null): boolean =>
-              !!cardEl && el instanceof Node && !safeIsDocumentBody(el) && el.contains(cardEl);
+              !safeIsDocumentBody(el) && safeContains(el, cardEl);
             scrollerHasCard = hasCard(event.target) || hasCard(activeEl);
           }
           if (!thisCardFocused && !targetInThisCard && !scrollerHasCard) continue;
@@ -1149,8 +1210,8 @@ export const AllWallpapersView: React.FC<{
     // reads the retained away flag and strands focus on <body>.
     const onDownloadFocusIn = (event: Event) => {
       clearIfOutside(event);
-      const cardEl = event.target instanceof Element ? event.target.closest('.wallpaper-card.is-downloading') : null;
-      const id = cardEl?.getAttribute?.('data-workshop-id');
+      const cardEl = safeClosestElement(event.target, '.wallpaper-card.is-downloading');
+      const id = safeGetAttribute(cardEl, 'data-workshop-id');
       if (id) {
         downloadAwayByIdRef.current.delete(id);
         if (cardEl) downloadCardElRef.current.set(id, cardEl);
@@ -1589,14 +1650,18 @@ export const AllWallpapersView: React.FC<{
     try {
       const st = useAppStore.getState();
       const playlistId = id.startsWith(PLAYLIST_PREFIX) ? id.slice(PLAYLIST_PREFIX.length) : null;
+      // One guarded snapshot for title + trust (per-entry guarded find):
+      // a throwing/foreign row earlier in the list must not abort the find
+      // for the matching row, and the toast/trust gate judge the same
+      // plain {wallpaperId,title,type} copy (no second live find/read).
+      const wallpaperSnap = id === PHOTOS_ID || playlistId ? undefined : safeWallpaperSnapshot(st, id);
       title = id === PHOTOS_ID ? 'Photography'
         : playlistId ? `playlist “${safePlaylistName(st, playlistId)}”`
-          : st.wallpapers.find((w) => w.wallpaperId === id)?.title ?? 'Wallpaper';
+          : wallpaperSnap?.title ?? 'Wallpaper';
       const source: WallpaperSource = id === PHOTOS_ID ? { kind: 'photo_api' }
         : playlistId ? { kind: 'playlist', playlistId } : { kind: 'workshop', wallpaperId: id };
-      const wallpaper = st.wallpapers.find((w) => w.wallpaperId === id);
-      if (wallpaper && isApplicationWallpaperType(wallpaper.type) && !await ensureApplicationTrusted(wallpaper)) {
-        if (seq === applySeq.current) toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`);
+      if (wallpaperSnap && isApplicationWallpaperType(wallpaperSnap.type) && !await ensureApplicationTrusted(wallpaperSnap)) {
+        if (seq === applySeq.current) toast.info(`“${wallpaperSnap.title}” was not run — it needs your trust first.`);
         return;
       }
       // A newer click may have won while the trust check was in flight:
@@ -1967,7 +2032,7 @@ export const AllWallpapersView: React.FC<{
   const offlineRetryHadFocusRef = useRef(false);
   useEffect(() => {
     const insideNotice = (target: EventTarget | null) =>
-      target instanceof Element && !!target.closest?.('.offline-notice');
+      !!safeClosestElement(target, '.offline-notice');
     const onAway = (event: Event) => {
       if (event.type === 'pointerdown' || event.type === 'focusin') {
         offlineRetryHadFocusRef.current = insideNotice(event.target);
@@ -2018,7 +2083,7 @@ export const AllWallpapersView: React.FC<{
   // Only LIVE downloads (downloading/error, from the sanitized snapshot)
   // keep the library non-empty: a completed/cancelled/unknown entry is
   // terminal and must not suppress the empty state.
-  const emptyLibrary = loaded && !loadFailed && playlistsLoaded && safeWallpapersList.length === 0 && safePlaylistsCount === 0
+  const emptyLibrary = loaded && !loadFailed && playlistsLoaded && safeWallpapersCount === 0 && safePlaylistsCount === 0
     && ![...sanitizedDownloadStates(downloadsById).values()].some((d) => d?.state === 'downloading' || d?.state === 'error');
   // When the empty state unmounts (e.g. after an import from it), focus would fall to
   // <body>; move it to the search box instead.
@@ -2163,7 +2228,7 @@ export const AllWallpapersView: React.FC<{
   };
   useEffect(() => {
     const blockOf = (target: EventTarget | null): string | null =>
-      target instanceof Element ? (target.closest?.('[data-focus-block]')?.getAttribute('data-focus-block') ?? null) : null;
+      target instanceof Element ? safeGetAttribute(safeClosestElement(target, '[data-focus-block]'), 'data-focus-block') : null;
     const clearExcept = (event: Event) => {
       // Reveal-scroll exemption: tabbing to a below-fold Retry makes
       // the browser scroll its scroller (the event target, outside the
@@ -2173,7 +2238,7 @@ export const AllWallpapersView: React.FC<{
       // every focus block clears.
       if (event.type === 'scroll') {
         const activeEl = safeActiveElement();
-        if (activeEl instanceof Element && activeEl.closest?.('[data-focus-block]')) return;
+        if (safeClosestElement(activeEl, '[data-focus-block]')) return;
       }
       const block = blockOf(event.target);
       // A pointer PRESS inside a block counts as that block holding focus
@@ -2377,6 +2442,12 @@ export const AllWallpapersView: React.FC<{
                   // and go to search ONLY on a landed success.
                   if (hadFocus) offlineRetryHadFocusRef.current = true;
                   if (hadFocus) requestAnimationFrame(() => {
+                    // Whole frame guarded with clearMinted in finally
+                    // (recoverDownloadFocus twin): a throwing frame read must
+                    // not strand this flight's minted had-focus record to
+                    // pair with a later unrelated settle.
+                    const clearMinted = () => { offlineRetryHadFocusRef.current = false; };
+                    try {
                     // Recheck the had-focus record at frame time: the flight
                     // flag was cleared above, so a post-settle outside
                     // pointerdown/focusin only clears this ref (the away
@@ -2388,6 +2459,9 @@ export const AllWallpapersView: React.FC<{
                     })();
                     if ((rejected || stillOffline) && safeIsConnectedEnabled(retryButton) && safeFocusElement(retryButton)) { /* handed back to Retry */ }
                     else safeFocusElement(searchRef.current);
+                    } finally {
+                      clearMinted();
+                    }
                   });
                 });
             }}>Retry now</button>
@@ -2440,8 +2514,8 @@ export const AllWallpapersView: React.FC<{
             ? <>No favorites yet. Press the star on a wallpaper to keep it here.</>
             : <>No matches{search ? <> for “{deferredQuery.trim()}”</> : null}.</>}
           <div className="empty-actions">
-            {search && <button type="button" className="button" onClick={() => { setQuery(''); searchRef.current?.focus(); }}>Clear search</button>}
-            {filter !== 'all' && <button type="button" className="button" onClick={() => { setFilter('all'); searchRef.current?.focus(); }}>Show all</button>}
+            {search && <button type="button" className="button" onClick={() => { setQuery(''); safeFocusElement(searchRef.current); }}>Clear search</button>}
+            {filter !== 'all' && <button type="button" className="button" onClick={() => { setFilter('all'); safeFocusElement(searchRef.current); }}>Show all</button>}
           </div>
         </div>
       )}

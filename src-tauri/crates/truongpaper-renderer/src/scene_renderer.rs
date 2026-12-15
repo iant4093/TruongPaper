@@ -1724,6 +1724,13 @@ struct GpuEffectLayer {
     /// A plain image layer (no effect passes) drawn straight into the destination with this
     /// blend, instead of through FBO A and a composite pass. No FBO is allocated for it.
     direct: Option<BlendMode>,
+    /// A retry-populated output ended the load-time direct fallback,
+    /// but the base pass is still the load-time direct pipeline
+    /// (HDR format + direct blend baked in): `direct` stays set
+    /// until `rebind_effect_layer` rebuilds the base pass for FboA
+    /// (or confirms there is no shader base to rebuild), so draws
+    /// never run the direct pipeline into the FBO target.
+    direct_base_pending: bool,
     /// Composition layers with child layers: the children render into this group target
     /// (layer-local space) instead of the scene, and it is the layer's base image.
     group: Option<GpuGroup>,
@@ -3834,6 +3841,25 @@ pub fn predecode_textures(
                     continue;
                 }
             };
+            // Big-texture throttle from the HEADER dims at fetch:
+            // setting the flag only after decode let every worker
+            // start a huge decode concurrently before the first one
+            // finished and raised it.
+            if !big.load(Ordering::Relaxed) {
+                if let Some(dims) =
+                    parse_tex_header_dims_with_cancel(&file_bytes, false, should_continue)
+                {
+                    let area = |w: i32, h: i32| -> u64 {
+                        u64::try_from(w).unwrap_or(0) * u64::try_from(h).unwrap_or(0)
+                    };
+                    if area(dims.texture_width, dims.texture_height) > PREDECODE_BIG_PIXELS
+                        || area(dims.image_width, dims.image_height) > PREDECODE_BIG_PIXELS
+                        || area(dims.mip_width, dims.mip_height) > PREDECODE_BIG_PIXELS
+                    {
+                        big.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
             let pre_estimate =
                 tex_estimated_rgba_bytes_with_cancel(&file_bytes, false, should_continue)
                     .max(file_bytes.len() as u64);
@@ -5212,8 +5238,74 @@ impl SceneRenderer {
             base,
             steps,
             base_default_slots,
+            direct,
+            direct_base_pending,
             ..
         } = fx;
+        // Direct-base rebuild (see `direct_base_pending`): rebuild
+        // the load-time direct base pass for FboA now that the
+        // retry allocated it, and only then clear `direct`. Any
+        // failure (no FboA yet, no shader VFS, no material pass,
+        // compile error) keeps the direct draw and the pending
+        // flag, so the next resize retries instead of drawing the
+        // mismatched pipeline into the FBO.
+        if *direct_base_pending {
+            let fboa_ready = targets.contains_key(&RenderTargetId::FboA)
+                || !plan_uses_target(plan, &RenderTargetId::FboA);
+            let mut cleared = false;
+            if fboa_ready {
+                if base.is_none() {
+                    // Plain-copy base: no baked pipeline format/blend
+                    // to rebuild (its draw rebinds above).
+                    cleared = true;
+                } else if let Some(vfs) = self.shader_vfs.as_deref() {
+                    if let SceneLayerKind::Image {
+                        material,
+                        texture_paths,
+                        ..
+                    } = &layer.kind
+                    {
+                        if let Some(mpass) = material.as_ref().and_then(|m| m.passes.first()) {
+                            let bindings =
+                                self.base_slot_bindings(layer, targets, plan, base_default_slots);
+                            let tex0 = texture_paths
+                                .first()
+                                .cloned()
+                                .flatten()
+                                .and_then(|p| self.textures.get(&p));
+                            let tex0_format = tex0.and_then(|t| t.tex_format);
+                            if let Ok(mut rebuilt) = self.build_we_pass(
+                                device,
+                                vfs,
+                                &mpass.shader,
+                                &mpass.combos,
+                                &mpass.constantshadervalues,
+                                &bindings,
+                                tex0_format,
+                                RenderTargetId::FboA,
+                                FBO_FORMAT,
+                                BlendMode::Normal,
+                            ) {
+                                rebuilt.sprite = tex0.and_then(|t| t.sprite.clone());
+                                if let (Some(d), Some(t)) = (
+                                    plan.all_fbos().find(|f| f.id == RenderTargetId::FboA),
+                                    targets.get(&RenderTargetId::FboA),
+                                ) {
+                                    rebuilt.texel_scale =
+                                        shrink_ratio((d.width, d.height), (t.width, t.height));
+                                }
+                                *base = Some(rebuilt);
+                                cleared = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if cleared {
+                *direct = None;
+                *direct_base_pending = false;
+            }
+        }
         if let Some(pass) = base.as_mut() {
             let bindings = self.base_slot_bindings(layer, targets, plan, base_default_slots);
             self.rebind_pass_texture_bind_group(device, pass, &bindings);
@@ -5716,14 +5808,15 @@ impl SceneRenderer {
                 }
             }
         }
-        // A retry-populated output ends the direct-draw fallback:
-        // clear `fx.direct` now that the layer output exists, and
-        // allocate the plan targets the job build skipped under the
-        // direct gate — leaving `direct` set kept drawing direct
-        // (and skipping targets) forever despite the populated
-        // output, wasting the retry allocation on every resize.
+        // A retry-populated output ends the direct-draw fallback —
+        // but only once the base pass is rebuilt for FboA in the
+        // rebind below: clearing `fx.direct` here drew the
+        // load-time direct pipeline (HDR format + direct blend)
+        // into FboA. Mark pending and allocate the plan targets
+        // the job build skipped under the direct gate; the rebind
+        // rebuilds the base pass and clears `direct` on success.
         if output_retry_populated && fx.direct.is_some() {
-            fx.direct = None;
+            fx.direct_base_pending = true;
             let missing: Vec<(RenderTargetId, u32, u32, wgpu::TextureFormat)> = fx
                 .plan
                 .all_fbos()
@@ -8150,6 +8243,7 @@ impl SceneRenderer {
             base_default_slots,
             fullscreen,
             direct,
+            direct_base_pending: false,
             group: None,
             members_need_full_frame: false,
             output_desired: false,

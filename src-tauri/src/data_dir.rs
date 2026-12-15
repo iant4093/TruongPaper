@@ -1478,11 +1478,19 @@ fn dir_is_under_root(value: &str, root: &str) -> bool {
     // separators keeps its raw form); the root itself then matches via
     // the remainder being the separator alone.
     let folded_root_trimmed = folded_root_raw.trim_end_matches('\\');
-    let folded_root = if folded_root_trimmed.is_empty() {
-        folded_root_raw.as_str()
-    } else {
-        folded_root_trimmed
-    };
+    if folded_root_trimmed.is_empty() {
+        // An all-separator root (`\`, `\\`, `/`): lexical normalization
+        // collapses it to the empty string, which the generic test
+        // below rejected outright — but it is still a real root: the
+        // root itself (normalized empty) and every separator-rooted
+        // value sit under it, while a drive-relative or named value
+        // does not. An empty *spelled* root stays not-a-root.
+        let root_is_all_separators =
+            !root.is_empty() && root.chars().all(|c| c == '\\' || c == '/');
+        return root_is_all_separators
+            && (folded_value.is_empty() || folded_value.starts_with('\\'));
+    }
+    let folded_root = folded_root_trimmed;
     !folded_root.is_empty()
         && (folded_value == folded_root
             || folded_value
@@ -3304,11 +3312,104 @@ fn relative_escaping_link_target(
 /// rewritten, and the rewrite itself still splices the *original*
 /// text (preserving `link\..` tails verbatim, whose physical meaning
 /// the stored-path rewrite accounts for separately).
+/// Verbatim-stripped, separator-unified encoded bytes of `path`
+/// (the byte-level twin of `strip_verbatim_prefix` on `&str`): the
+/// verbatim prefixes are pure ASCII, so byte compares are exact on
+/// both Unix (raw bytes) and Windows (WTF-8 encoded bytes).
+fn verbatim_stripped_encoded_bytes(bytes: &[u8]) -> Vec<u8> {
+    let unified: Vec<u8> = bytes
+        .iter()
+        .map(|&b| if b == b'/' { b'\\' } else { b })
+        .collect();
+    let eq_at = |prefix: &[u8]| {
+        unified.len() >= prefix.len() && unified[..prefix.len()].eq_ignore_ascii_case(prefix)
+    };
+    if eq_at(b"\\\\?\\UNC\\") {
+        let mut rest = vec![b'\\', b'\\'];
+        rest.extend_from_slice(&unified[8..]);
+        rest
+    } else if eq_at(b"\\\\?\\") {
+        unified[4..].to_vec()
+    } else {
+        unified
+    }
+}
+
+/// Builds a path from encoded OsStr bytes losslessly where the
+/// platform exposes the inverse encoding (Unix raw bytes; Windows
+/// WTF-8 → wide, surrogates preserved). `None` elsewhere/undecodable
+/// (callers fall back to the lossy string spelling).
+fn path_from_encoded_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt as _;
+        decode_wtf8_to_wide(&bytes).map(|wide| PathBuf::from(std::ffi::OsString::from_wide(&wide)))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = bytes;
+        None
+    }
+}
+
+/// Rebuilds the `path_with_new_prefix(text, variant, new)` rewrite of
+/// `source` (whose lossy spelling is `text`) byte-preserving: the
+/// matched old-root prefix is replaced by the new root's
+/// verbatim-stripped encoded bytes and the remainder is spliced from
+/// `source`'s ORIGINAL encoded bytes, so a non-UTF-8 tail segment
+/// (a folder name with invalid bytes / unpaired surrogates) survives
+/// instead of collapsing to U+FFFD through the lossy string. The
+/// string rewrite still decides *which* prefix matched and how many
+/// chars it consumed; the byte splice is only taken when the matched
+/// prefix region is byte-identical between `source` and its lossy
+/// spelling (it must be — it fold-matched a valid variant), and
+/// falls back to the lossy rewritten string otherwise.
+fn byte_preserving_prefix_rebuild(
+    source: &Path,
+    text: &str,
+    rewritten: &str,
+    new_root: &Path,
+) -> PathBuf {
+    let fallback = || PathBuf::from(rewritten);
+    let new_normalized = strip_verbatim_prefix(&new_root.display().to_string());
+    let Some(rest) = rewritten.strip_prefix(&new_normalized) else {
+        return fallback();
+    };
+    let normalized = strip_verbatim_prefix(text);
+    let consumed = normalized
+        .chars()
+        .count()
+        .saturating_sub(rest.chars().count())
+        + text
+            .chars()
+            .count()
+            .saturating_sub(normalized.chars().count());
+    let byte_offset = match text.char_indices().nth(consumed) {
+        Some((at, _)) => at,
+        None if consumed >= text.chars().count() => text.len(),
+        None => return fallback(),
+    };
+    let source_bytes = source.as_os_str().as_encoded_bytes();
+    if byte_offset > source_bytes.len()
+        || source_bytes[..byte_offset] != text.as_bytes()[..byte_offset]
+    {
+        return fallback();
+    }
+    let mut rebuilt = verbatim_stripped_encoded_bytes(new_root.as_os_str().as_encoded_bytes());
+    rebuilt.extend_from_slice(&source_bytes[byte_offset..]);
+    path_from_encoded_bytes(rebuilt).unwrap_or_else(fallback)
+}
+
 fn mapped_link_target(target: &Path, old_root: &Path, new_root: &Path) -> Option<PathBuf> {
     let target_text = target.to_string_lossy();
     let new_text = new_root.display().to_string();
     let variants = expanded_dir_variants(&[old_root.display().to_string()]);
-    let map_inside = |text: &str| -> Option<PathBuf> {
+    let map_inside = |source: &Path, text: &str| -> Option<PathBuf> {
         let normalized = lexical_normalize_dir(text);
         let inside = variants
             .iter()
@@ -3319,12 +3420,14 @@ fn mapped_link_target(target: &Path, old_root: &Path, new_root: &Path) -> Option
         for variant in &variants {
             let rewritten = path_with_new_prefix(text, variant, &new_text);
             if rewritten != text {
-                return Some(PathBuf::from(rewritten));
+                return Some(byte_preserving_prefix_rebuild(
+                    source, text, &rewritten, new_root,
+                ));
             }
         }
         None
     };
-    if let Some(mapped) = map_inside(&target_text) {
+    if let Some(mapped) = map_inside(target, &target_text) {
         return Some(mapped);
     }
     // Canonicalized target vs old-root canonical: resolves alias
@@ -3333,7 +3436,7 @@ fn mapped_link_target(target: &Path, old_root: &Path, new_root: &Path) -> Option
     // lexically.
     let canon_target = canonical_dir_string(target);
     if canon_target != target_text {
-        if let Some(mapped) = map_inside(&canon_target) {
+        if let Some(mapped) = map_inside(Path::new(&canon_target), &canon_target) {
             return Some(mapped);
         }
     }
@@ -3397,6 +3500,50 @@ fn junction_absolute_target(target: &Path, link: &Path) -> PathBuf {
     canonical_or_lexical_path(&canonical_parent.join(target))
 }
 
+/// The `(substitute_name, print_name)` wide units a junction at
+/// `link` must store for an absolute target given as wide units:
+/// separators unified to `\`, any verbatim prefix stripped (the
+/// wide twin of `strip_verbatim_prefix`), and the `\??\` / `\??\UNC\`
+/// substitute prefix built. Operating on wide units — never a lossy
+/// string — preserves unpaired surrogates in folder names exactly.
+#[cfg(any(windows, test))]
+fn junction_name_units(absolute_wide: &[u16]) -> (Vec<u16>, Vec<u16>) {
+    fn unit_eq(unit: u16, byte: u8) -> bool {
+        unit == u16::from(byte)
+            || unit == u16::from(byte.to_ascii_uppercase())
+            || unit == u16::from(byte.to_ascii_lowercase())
+    }
+    let unified: Vec<u16> = absolute_wide
+        .iter()
+        .map(|&u| if u == 0x2F { 0x5C } else { u })
+        .collect();
+    let starts_with = |prefix: &[u8]| {
+        unified.len() >= prefix.len()
+            && prefix
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| unit_eq(unified[i], b))
+    };
+    let print_name: Vec<u16> = if starts_with(b"\\\\?\\UNC\\") {
+        let mut rest = vec![0x5C, 0x5C];
+        rest.extend_from_slice(&unified[8..]);
+        rest
+    } else if starts_with(b"\\\\?\\") {
+        unified[4..].to_vec()
+    } else {
+        unified
+    };
+    let mut substitute_name: Vec<u16> = Vec::new();
+    if print_name.len() >= 2 && print_name[0] == 0x5C && print_name[1] == 0x5C {
+        substitute_name.extend(r"\??\UNC\".encode_utf16());
+        substitute_name.extend_from_slice(&print_name[2..]);
+    } else {
+        substitute_name.extend(r"\??\".encode_utf16());
+        substitute_name.extend_from_slice(&print_name);
+    }
+    (substitute_name, print_name)
+}
+
 /// Creates a directory junction at `link` pointing at `target`
 /// (Windows `FSCTL_SET_REPARSE_POINT` with `IO_REPARSE_TAG_MOUNT_POINT`).
 /// A junction needs no privilege (unlike `symlink_dir`, which requires
@@ -3443,14 +3590,11 @@ fn create_junction(target: &Path, link: &Path) -> std::io::Result<()> {
     const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 
     let absolute = junction_absolute_target(target, link);
-    let print_name = strip_verbatim_prefix(&absolute.to_string_lossy());
-    let substitute_name = if let Some(rest) = print_name.strip_prefix(r"\\") {
-        format!(r"\??\UNC\{rest}")
-    } else {
-        format!(r"\??\{print_name}")
-    };
-    let substitute_utf16: Vec<u16> = substitute_name.encode_utf16().collect();
-    let print_utf16: Vec<u16> = print_name.encode_utf16().collect();
+    // Wide-byte names (never a lossy string): an unpaired surrogate in
+    // a folder name must reach the reparse point exactly, not as
+    // U+FFFD (see `junction_name_units`).
+    let absolute_wide: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    let (substitute_utf16, print_utf16) = junction_name_units(&absolute_wide);
     let mut path_buffer: Vec<u16> =
         Vec::with_capacity(substitute_utf16.len() + print_utf16.len() + 2);
     path_buffer.extend(&substitute_utf16);
@@ -6256,6 +6400,56 @@ mod tests {
     }
 
     #[test]
+    fn junction_name_units_preserve_unpaired_surrogates() {
+        // Wide-byte substitute/print names: verbatim prefixes strip,
+        // separators unify, UNC gets the \??\UNC\ substitute, and an
+        // unpaired surrogate in a folder name survives exactly.
+        let wide = |s: &str, extra: &[u16]| -> Vec<u16> {
+            let mut v: Vec<u16> = s.encode_utf16().collect();
+            v.extend_from_slice(extra);
+            v
+        };
+        let (sub, print) = junction_name_units(&wide(r"\\?\C:\dir/", &[0xD800, 0x0041]));
+        assert_eq!(print, wide(r"C:\dir\", &[0xD800, 0x0041]));
+        assert_eq!(sub, wide(r"\??\C:\dir\", &[0xD800, 0x0041]));
+        let (sub, print) = junction_name_units(&wide(r"\\?\UNC\srv\share\dir", &[]));
+        assert_eq!(print, wide(r"\\srv\share\dir", &[]));
+        assert_eq!(sub, wide(r"\??\UNC\srv\share\dir", &[]));
+        let (sub, print) = junction_name_units(&wide(r"C:\plain", &[]));
+        assert_eq!(print, wide(r"C:\plain", &[]));
+        assert_eq!(sub, wide(r"\??\C:\plain", &[]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mapped_link_target_preserves_non_utf8_tail_bytes() {
+        // A target under the old root whose tail segment is not valid
+        // UTF-8: the mapped counterpart must splice the ORIGINAL tail
+        // bytes after the new root, not the lossy U+FFFD spelling.
+        use std::os::unix::ffi::OsStringExt as _;
+        let root = temp("mapped-link-nonutf8");
+        let old = root.join("old");
+        let new = root.join("new");
+        std::fs::create_dir_all(&old).unwrap();
+        let tail = b"wall\xffpaper".to_vec();
+        let mut target_os = old.as_os_str().as_encoded_bytes().to_vec();
+        target_os.push(b'/');
+        target_os.extend_from_slice(&tail);
+        let target = PathBuf::from(std::ffi::OsString::from_vec(target_os));
+        let mapped = mapped_link_target(&target, &old, &new).expect("interior target maps");
+        let mapped_bytes = mapped.as_os_str().as_encoded_bytes();
+        assert!(
+            mapped_bytes.ends_with(&tail),
+            "non-UTF-8 tail preserved byte-exactly: {mapped_bytes:?}"
+        );
+        assert!(
+            mapped.to_string_lossy().contains("wall\u{fffd}paper"),
+            "only the lossy display spelling replaces the byte: {mapped:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn oversized_marker_is_unreadable_not_absent() {
         let root = temp("oversized-marker");
         let new = root.join("Local");
@@ -6283,5 +6477,15 @@ mod tests {
         ));
         assert!(!dir_is_under_root(r"D:\wallpapers\w", r"C:\"));
         assert!(!dir_is_under_root(r"C:\wallpapers2\w", r"C:\wallpapers"));
+        // An all-separator root normalizes to empty but is still a
+        // root: itself and separator-rooted values sit under it,
+        // drive-relative/named values do not, and an empty spelled
+        // root is never a root.
+        assert!(dir_is_under_root(r"\wallpapers\w", "\\"));
+        assert!(dir_is_under_root("\\", "\\"));
+        assert!(dir_is_under_root("/wallpapers/w", "/"));
+        assert!(!dir_is_under_root(r"C:\wallpapers\w", "\\"));
+        assert!(!dir_is_under_root("wallpapers/w", "/"));
+        assert!(!dir_is_under_root(r"\wallpapers\w", ""));
     }
 }

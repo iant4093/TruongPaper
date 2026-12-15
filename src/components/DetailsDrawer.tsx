@@ -259,14 +259,17 @@ const hasStrongSpanEvidence = (state: ReturnType<typeof useAppStore.getState>, s
         } catch { return false; }
       }).length
     : 0;
-  // Non-undefined guard on the geometry clause: an unreadable origin
-  // (or an origin/source monitor without an id) must never read as a
-  // match — undefined === undefined would otherwise manufacture
-  // strong span evidence out of two missing ids.
+  // Non-empty-string guard on the geometry clause (round-55): an
+  // unreadable origin (or an origin/source monitor without an id, or
+  // with an EMPTY-string id) must never read as a match — undefined ===
+  // undefined (and '' === '') would otherwise manufacture strong span
+  // evidence out of two missing ids.
   let geometryOriginId: unknown;
   try { geometryOriginId = geometryOriginMonitor(state.monitors)?.monitorId; } catch { geometryOriginId = undefined; }
   return backendStampMatches
-    || (geometryOriginId !== undefined && geometryOriginId !== null && geometryOriginId === spanSource.monitorId)
+    || (typeof geometryOriginId === 'string' && geometryOriginId !== ''
+      && typeof spanSource.monitorId === 'string' && spanSource.monitorId !== ''
+      && geometryOriginId === spanSource.monitorId)
     || routedGroupSize >= 2;
 };
 
@@ -488,14 +491,18 @@ export const DetailsDrawer: React.FC<{
       // place (an element swapped string<->non-string at the same
       // length) — require element-wise equality with the snapshot
       // taken at filter time.
-      if (cached && cached.wid === wid && cached.source === value && cached.length === value.length
+      if (cached && cached.wid === mapKey && cached.source === value && cached.length === value.length
         && Array.isArray(cached.fingerprint) && cached.fingerprint.length === value.length
         // Object.is (round-51): a NaN element compares equal to itself, so
         // a NaN-carrying array keeps a STABLE fingerprint hit instead of
         // refiltering (and changing identity) on every selector call.
         && value.every((el, i) => Object.is(el, cached.fingerprint[i]))) return cached.result;
       const filtered = value.filter((el): el is string => typeof el === 'string');
-      diagnosticsCacheRef.current = { wid, source: value, length: value.length, fingerprint: [...value], result: filtered };
+      // Cache keyed by the MATCHED map key (round-55), not the raw
+      // selected id: a padded selection (' w1 ') and its trimmed
+      // twin ('w1') resolve to the same map entry, and keying by the
+      // raw spelling missed/refiltered on every spelling flip.
+      diagnosticsCacheRef.current = { wid: mapKey, source: value, length: value.length, fingerprint: [...value], result: filtered };
       return filtered;
     } catch { return undefined; }
   });
@@ -866,7 +873,16 @@ export const DetailsDrawer: React.FC<{
     if (!due) return;
     const outcome = removeOutcomeRef.current;
     removeOutcomeRef.current = null;
-    if (document.activeElement !== document.body) { removeHadFocusRef.current = null; removeAwayRef.current = false; removePreFocusRef.current = null; return; }
+    if (document.activeElement !== document.body) {
+      // Still focused on Remove itself: preserve the had-focus record
+      // (round-55, Apply/Favorite settle parity above) so a later
+      // favorite/apply settle can still reclaim it; a real move
+      // elsewhere clears it as before.
+      if (!(removeBtnRef.current && document.activeElement === removeBtnRef.current)) {
+        removeHadFocusRef.current = null; removeAwayRef.current = false; removePreFocusRef.current = null;
+      }
+      return;
+    }
     // Away-aware: a click/scroll away during the remove flight cancels the
     // refocus (success included — App's drawer-close restore owns that path).
     if (removeAwayRef.current) { removeAwayRef.current = false; removeHadFocusRef.current = null; removePreFocusRef.current = null; return; }
@@ -1137,6 +1153,26 @@ export const DetailsDrawer: React.FC<{
     removingRef.current = true;
     setRemoving(true);
     removeOutcomeRef.current = 'cancel';
+    // Content fingerprint captured AT CONFIRM time (round-55,
+    // SourceDetails playlist-delete parity): the fingerprint of the
+    // LIVE store copy (falling back to the captured render selection —
+    // the current-or-captured copy) lets the post-confirm recheck
+    // below abort when the live entry changed while the confirm was
+    // up (edited/replaced elsewhere) instead of deleting a different
+    // incarnation by id alone. Guarded reads: an unreadable entry
+    // yields no copy / an unprovable (undefined) fingerprint.
+    const findLiveWallpaperById = (id: string): unknown => {
+      try {
+        const list: unknown = useAppStore.getState().wallpapers;
+        if (!Array.isArray(list)) return undefined;
+        return list.find((w) => { try { return !!w && trimmedIdEquals((w as { wallpaperId?: unknown }).wallpaperId, id); } catch { return false; } });
+      } catch { return undefined; }
+    };
+    const fingerprintOfWallpaper = (entry: unknown): string | undefined => {
+      try { return JSON.stringify(entry); } catch { return undefined; }
+    };
+    const liveCopyAtConfirm = findLiveWallpaperById(capturedWallpaperId);
+    const capturedDeleteFingerprint = fingerprintOfWallpaper(liveCopyAtConfirm ?? selected);
     try {
       const ok = await confirmAction(`Remove “${removeTitleSnapshot}” from your library?`, 'Remove', 'This deletes its files from this computer.');
       if (!ok) return;
@@ -1148,6 +1184,35 @@ export const DetailsDrawer: React.FC<{
       // instance's local applying flag (an apply from another surface, or
       // a previous drawer instance, leaves the local flag false).
       if (applyingRenderRef.current || isApplyInFlightForWallpaper(capturedWallpaperId, selectedWorkshopId)) { removeOutcomeRef.current = 'cancel'; return; }
+      // Post-confirm existence recheck (round-55): the wallpaper may
+      // have been removed elsewhere while the confirm was up — abort
+      // BEFORE the backend delete instead of erroring on a missing id.
+      // Only a fully readable list with no trim-match proves absence;
+      // an unreadable/non-array list proves nothing (fail-closed
+      // exists, the backend owns the verdict).
+      let wallpaperProvablyGone = false;
+      try {
+        const liveList: unknown = useAppStore.getState().wallpapers;
+        if (Array.isArray(liveList)) {
+          wallpaperProvablyGone = !liveList.some((w) => { try { return !!w && trimmedIdEquals((w as { wallpaperId?: unknown }).wallpaperId, capturedWallpaperId); } catch { return false; } });
+        }
+      } catch { wallpaperProvablyGone = false; }
+      if (wallpaperProvablyGone) {
+        toast.error(new Error('This wallpaper was already removed from your library, so it was not removed again.'), 'Wallpaper removed elsewhere');
+        return;
+      }
+      // Content-fingerprint recheck (round-55): the live entry changed
+      // under the same id while the confirm was up — abort instead of
+      // deleting an incarnation the user never confirmed against. An
+      // unprovable capture (undefined) keeps the plain existence
+      // semantics above.
+      if (capturedDeleteFingerprint !== undefined) {
+        const liveCopyNow = findLiveWallpaperById(capturedWallpaperId);
+        if (liveCopyNow !== undefined && fingerprintOfWallpaper(liveCopyNow) !== capturedDeleteFingerprint) {
+          toast.error(new Error('This wallpaper was changed elsewhere, so it was not removed.'), 'Wallpaper changed elsewhere');
+          return;
+        }
+      }
       removeOutcomeRef.current = 'failure';
       await deleteWallpaper(capturedWallpaperId);
       removeOutcomeRef.current = 'success';

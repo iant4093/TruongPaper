@@ -283,14 +283,39 @@ pub fn collect_camera_objects(raw_scene: &Value) -> Vec<CameraObjectRef> {
             // authored scene/entry itself — its `value` member (a
             // field value like a property's) must not replace it.
             if matches!(v, Value::Object(_)) {
+                // Complete scene/object key set (mirrors the graph's
+                // `ENTRY_DATA_KEYS`): an authored entry carrying any
+                // of these is data, not a placeholder wrapper — a
+                // missing key let a real entry's `value` member
+                // replace the whole entry.
                 const WRAPPER_DATA_KEYS: &[&str] = &[
                     "general",
                     "objects",
                     "camera",
+                    "orthogonalprojection",
+                    "clearcolor",
+                    "clearenabled",
+                    "clearEnabled",
                     "center",
                     "eye",
                     "up",
                     "fov",
+                    "nearz",
+                    "farz",
+                    "camerashake",
+                    "camerashakeamplitude",
+                    "camerashakeroughness",
+                    "camerashakespeed",
+                    "cameraparallax",
+                    "cameraparallaxamount",
+                    "cameraparallaxdelay",
+                    "cameraparallaxmouseinfluence",
+                    "bloom",
+                    "bloomstrength",
+                    "bloomthreshold",
+                    "ambientcolor",
+                    "skylightcolor",
+                    "zoom",
                     "id",
                     "parent",
                     "name",
@@ -308,12 +333,24 @@ pub fn collect_camera_objects(raw_scene: &Value) -> Vec<CameraObjectRef> {
                     "model",
                     "particle",
                     "sound",
+                    "playbackmode",
                     "volume",
+                    "mintime",
+                    "maxtime",
                     "text",
+                    "pointsize",
                     "font",
+                    "horizontalalign",
+                    "verticalalign",
+                    "anchor",
+                    "padding",
                     "effects",
                     "animation",
-                    "zoom",
+                    "animationlayers",
+                    "instanceoverride",
+                    "parallaxDepth",
+                    "colorBlendMode",
+                    "attachment",
                 ];
                 let failed = crate::scene_assets::failure_unwrap_gated(v, WRAPPER_DATA_KEYS);
                 if !std::ptr::eq(failed, v)
@@ -326,7 +363,7 @@ pub fn collect_camera_objects(raw_scene: &Value) -> Vec<CameraObjectRef> {
             return v;
         }
     }
-    fn unwrap_objects<'a>(mut v: &'a Value) -> Option<&'a Vec<Value>> {
+    fn unwrap_objects<'a>(mut v: &'a Value) -> Option<Vec<&'a Value>> {
         loop {
             v = unwrap_camera_value(v);
             match v {
@@ -344,7 +381,7 @@ pub fn collect_camera_objects(raw_scene: &Value) -> Vec<CameraObjectRef> {
                             continue;
                         }
                     }
-                    return Some(a);
+                    return Some(a.iter().collect());
                 }
                 // Multi-key whole-field unwrap: `objects` held as
                 // `{"value":[…objects…],"extra":…}` failure-unwraps
@@ -355,6 +392,13 @@ pub fn collect_camera_objects(raw_scene: &Value) -> Vec<CameraObjectRef> {
                     if failed.as_array().is_some() {
                         v = failed;
                         continue;
+                    }
+                    // Bare-object wrap: `objects` held as a single
+                    // entry object reads as a one-object list (the
+                    // graph's `sole_objects_array` twin) instead of
+                    // losing every camera object.
+                    if v.is_object() {
+                        return Some(vec![v]);
                     }
                     return None;
                 }
@@ -827,6 +871,16 @@ fn active_camera_inner(
             if v.z.is_finite() { v.z } else { 0.0 },
         )
     };
+    // Authored-path scale: a non-finite component becomes 1 (the
+    // authored default), not 0 — `sane` zeroing a scale collapses
+    // the camera matrix to a point.
+    let sane_scale = |v: Vec3| {
+        Vec3::new(
+            if v.x.is_finite() { v.x } else { 1.0 },
+            if v.y.is_finite() { v.y } else { 1.0 },
+            if v.z.is_finite() { v.z } else { 1.0 },
+        )
+    };
     refs.iter().rev().find_map(|r| {
         // Ancestor chain, camera first: walk the EFFECTIVE parents up to
         // the root (post cycle-rooting, computed above), so composition
@@ -886,7 +940,7 @@ fn active_camera_inner(
                 &resolve_bound_value(&obj.angles, props),
                 Vec3::ZERO,
             ));
-            let scale = sane(parse_vec3_or(
+            let scale = sane_scale(parse_vec3_or(
                 &resolve_bound_value(&obj.scale, props),
                 Vec3::ONE,
             ));
@@ -1652,5 +1706,23 @@ mod round52_tests {
         .unwrap();
         let refs = collect_camera_objects(&raw);
         assert_eq!(refs.iter().map(|r| r.object_index).collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn round55_camera_objects_bare_object_wrap_and_complete_keys() {
+        // Bare single-object `objects` wraps as a one-object list.
+        let raw = Value::parse(r#"{"objects":{"camera":"default","fov":40}}"#).unwrap();
+        let refs = collect_camera_objects(&raw);
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(refs[0].object_index, 0);
+        // An authored entry carrying a now-listed key
+        // (`animationlayers`) is data, not a placeholder wrapper:
+        // its `value` member must not replace it.
+        let raw = Value::parse(
+            r#"{"objects":[{"value":{"camera":"default"},"animationlayers":[],"name":"real"}]}"#,
+        )
+        .unwrap();
+        let refs = collect_camera_objects(&raw);
+        assert!(refs.is_empty(), "{refs:?}");
     }
 }

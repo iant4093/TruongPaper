@@ -11,7 +11,7 @@ import type { AppSettings, MonitorInfo, PhotoItem, PhotoStatus, WallpaperItem, W
 import { monitorVolumeWriteKey, wallpaperWrites } from '../../lib/writeQueue';
 import { Badge, SectionTitle, ToggleRow, ViewHeader } from '../ui';
 import { ensureApplicationTrusted, isApplicationTrusted } from '../applicationTrust';
-import { bumpSavingCount, isBackupImporting } from '../settingsBusy';
+import { bumpSavingCount, isBackupImporting, useSettingsBusy } from '../settingsBusy';
 
 /** Canonical wallpaper-type key: Rust-trimmed and case-folded (mirrors
  *  AllWallpapersView's `canonicalWallpaperType`). Stored types can arrive
@@ -26,6 +26,13 @@ export const canonicalMonitorWallpaperType = (type: unknown): string =>
 const isPinnedNativeWallpaperType = (type: unknown): boolean => {
   const canonical = canonicalMonitorWallpaperType(type);
   return canonical === 'video' || canonical === 'web' || isApplicationWallpaperType(type);
+};
+
+/** Live backup-import read for the picker/clone/lock-screen gates: a
+ *  throwing registry read fails OPEN only as "not provably importing"
+ *  (the module-state check itself cannot throw in practice). */
+const liveBackupImporting = (): boolean => {
+  try { return isBackupImporting() === true; } catch { return false; }
 };
 
 /** One guarded `type` read off a resolved wallpaper item: a throwing
@@ -130,6 +137,9 @@ const snapshotWallpapers = (list: unknown): Array<{ wallpaperId: unknown; type: 
  *  row that count describes. */
 export const snapshotMonitors = (list: unknown): MonitorInfo[] => {
   const out: MonitorInfo[] = [];
+  // Deduped by monitorId (first usable entry wins): duplicate rows for one
+  // display would mint duplicate React keys and double-count displays.
+  const seenIds = new Set<string>();
   try {
     if (!Array.isArray(list)) return out;
     for (const m of list) {
@@ -138,7 +148,7 @@ export const snapshotMonitors = (list: unknown): MonitorInfo[] => {
         const entry = m as Record<string, unknown>;
         const readField = (field: string): unknown => entry[field];
         const monitorId: unknown = readField('monitorId');
-        if (typeof monitorId !== 'string' || !monitorId) continue;
+        if (typeof monitorId !== 'string' || !monitorId || seenIds.has(monitorId)) continue;
         out.push({
           monitorId,
           name: readField('name'),
@@ -173,6 +183,7 @@ export const snapshotMonitors = (list: unknown): MonitorInfo[] => {
           volume: readField('volume'),
           spanSourceId: readField('spanSourceId'),
         } as MonitorInfo);
+        seenIds.add(monitorId);
       } catch { /* skip this entry */ }
     }
   } catch { /* throwing iteration: keep the collected prefix */ }
@@ -857,6 +868,14 @@ export const MonitorsView: React.FC = () => {
   const multiMonitorModeSnap = settingsSnapshot.multiMonitorMode;
   const inSpanModeSnap = multiMonitorModeSnap === 'span';
   const syncLockScreenSnap = settingsSnapshot.syncLockScreen;
+  // Reactive backup-import snapshot for the picker/clone disabled props:
+  // subscribing to the settingsBusy registry re-renders this view when an
+  // import starts/ends on another surface, instead of only ever reading
+  // the registry live at click time.
+  const settingsBusyState = useSettingsBusy();
+  const backupImportingNow = ((): boolean => {
+    try { return settingsBusyState.backupAction === 'import'; } catch { return false; }
+  })();
   const wallpapers = useAppStore((s) => s.wallpapers);
   const photoStatus = useAppStore((s) => s.photoStatus);
   const playlists = useAppStore((s) => s.playlists);
@@ -1222,6 +1241,10 @@ export const MonitorsView: React.FC = () => {
       let list: unknown[] = [];
       try { list = Array.isArray(wallpapers) ? wallpapers : []; } catch { list = []; }
       const out: Array<readonly [string, string]> = [];
+      // Outer iterator guard: a hostile list iterator throwing mid-walk
+      // keeps the collected prefix instead of losing every option (and
+      // throwing out of the useMemo).
+      try {
       for (const w of list) {
         try {
           if (!w || typeof w !== 'object') continue;
@@ -1241,12 +1264,15 @@ export const MonitorsView: React.FC = () => {
           out.push([`w:${wid}`, isApp && untrusted ? `${title} (Application — not trusted)` : title] as const);
         } catch { /* skip this entry */ }
       }
+      } catch { /* hostile iterator: keep the collected prefix */ }
       return out;
     })();
     const playlistOptions: Array<readonly [string, string]> = (() => {
       let list: unknown[] = [];
       try { list = Array.isArray(playlists) ? playlists : []; } catch { list = []; }
       const out: Array<readonly [string, string]> = [];
+      // Outer iterator guard: keep the collected prefix on a hostile walk.
+      try {
       for (const p of list) {
         try {
           let pid: unknown; let pname: unknown;
@@ -1257,6 +1283,7 @@ export const MonitorsView: React.FC = () => {
           out.push([`p:${pid}`, `Playlist: ${typeof pname === 'string' && rustTrim(pname) ? pname : 'Playlist'}`] as const);
         } catch { /* skip this entry */ }
       }
+      } catch { /* hostile iterator: keep the collected prefix */ }
       return out;
     })();
     return [
@@ -1290,6 +1317,12 @@ export const MonitorsView: React.FC = () => {
       } catch { return undefined as unknown as string; }
     })();
     const run = (async (): Promise<void> => {
+    // Backup-import gate BEFORE claiming seq/epoch: a refused pick must
+    // not supersede a running clone or mint a stale picker flight.
+    if (liveBackupImporting()) {
+      toast.error(new Error('A backup is being restored — wait for it to finish before changing wallpapers'));
+      return;
+    }
     const monitorId = capturedMonitorId;
     const seq = (sharedShowsSeqByMonitor.get(monitorId) ?? 0) + 1;
     sharedShowsSeqByMonitor.set(monitorId, seq);
@@ -1355,6 +1388,13 @@ export const MonitorsView: React.FC = () => {
     // while the trust prompt was up supersedes this one (per-display seq, or
     // a clone's epoch bump) and must not be overwritten.
     if (!isCurrent()) return;
+    // Live backup-import gate at apply time: an import that started while
+    // the trust prompt was up must still refuse the apply (its write would
+    // be overwritten by the restore).
+    if (liveBackupImporting()) {
+      if (isCurrent()) toast.error(new Error('A backup is being restored — wait for it to finish before changing wallpapers'));
+      return;
+    }
     try {
       await applyMonitorSource(monitorId, source);
       if (isCurrent()) toast.success(`${name} now shows ${label}`);
@@ -1520,6 +1560,12 @@ export const MonitorsView: React.FC = () => {
   const [cloning, setCloning] = useState(false);
   const cloneToAll = async () => {
     if (!active || cloning) return;
+    // Backup-import gate up front: a refused clone claims nothing (no
+    // cloning state, no epoch bump superseding picker flights).
+    if (liveBackupImporting()) {
+      toast.error(new Error('A backup is being restored — wait for it to finish before changing wallpapers'));
+      return;
+    }
     // Claim the clone synchronously, before any await: a second click during the trust
     // prompt must not start a duplicate clone.
     setCloning(true);
@@ -2051,10 +2097,15 @@ export const MonitorsView: React.FC = () => {
       // display still failing at re-verification must report its original
       // cause, not a synthesized "did not change".
       const errorByMonitor = new Map<string, unknown>();
+      // Set when a backup import starts mid-clone (checked live before
+      // every apply below): the clone then aborts with the refusal toast
+      // instead of tallying unattempted displays as failures.
+      let backupImportBlocked = false;
       const applyTo = async (ids: string[]): Promise<void> => {
         for (const monitorId of ids) {
           if (monitorId === activeId) continue;
           if (seq !== sharedCloneEpoch) return;
+          if (liveBackupImporting()) { backupImportBlocked = true; return; }
           try {
             await applyMonitorSource(monitorId, activeSource);
             // Checked per apply: a newer clone (possibly from a remount,
@@ -2092,6 +2143,10 @@ export const MonitorsView: React.FC = () => {
       };
       await applyTo(targets);
       if (seq !== sharedCloneEpoch) return;
+      if (backupImportBlocked) {
+        toast.error(new Error('A backup is being restored — wait for it to finish before changing wallpapers'));
+        return;
+      }
       // Hot-plugged displays during the apply loop: keep making passes
       // (bounded) until a pass sees no new arrivals, so displays plugged in
       // DURING a late pass are applied too and the all-success toast only
@@ -2115,6 +2170,10 @@ export const MonitorsView: React.FC = () => {
         targets.push(...lateIds);
         await applyTo(lateIds);
         if (seq !== sharedCloneEpoch) return;
+        if (backupImportBlocked) {
+          toast.error(new Error('A backup is being restored — wait for it to finish before changing wallpapers'));
+          return;
+        }
       }
       // Re-verify EVERY display after the loop (not only at apply time and
       // not only the origin): a display cloned early can be rotated or
@@ -2242,6 +2301,10 @@ export const MonitorsView: React.FC = () => {
     setLockScreenPending(true);
     setLockScreenStatus(null);
     try {
+      // Live backup-import gate: preparing the still mid-restore would
+      // capture a picture the restore is about to replace — refuse into
+      // the status line (catch below) instead of invoking.
+      if (liveBackupImporting()) throw new Error('A backup is being restored — wait for it to finish before preparing the lock screen still');
       await invoke('wallpaper_set_lock_screen', { monitorId: active.monitorId });
       if (seq !== lockScreenSeq.current) return;
       setLockScreenStatus(mac
@@ -2331,7 +2394,7 @@ export const MonitorsView: React.FC = () => {
                   )}
                 </div>
                 <Dropdown label={`Shows on ${monitorLabel(m)}`} className="shows-picker" value={guardedSourceKeyOf(m) ?? ''}
-                  options={showsOptions} placeholder="Choose what to show" disabled={cloning} onChange={(key) => void setShows(m, key)} />
+                  options={showsOptions} placeholder="Choose what to show" disabled={cloning || backupImportingNow} onChange={(key) => void setShows(m, key)} />
               </div>
               );
             })}
@@ -2408,7 +2471,7 @@ export const MonitorsView: React.FC = () => {
         <button
           type="button"
           className="button button-primary"
-          disabled={!active || safeMonitors.length < 2 || cloning}
+          disabled={!active || safeMonitors.length < 2 || cloning || backupImportingNow}
           aria-busy={cloning}
           onClick={() => void cloneToAll()}
         >

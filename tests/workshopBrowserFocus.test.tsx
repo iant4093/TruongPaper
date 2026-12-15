@@ -74,6 +74,8 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: (cmd: string, args?: unknown) =
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 import { WorkshopBrowser } from '../src/components/WorkshopBrowser';
 import { WorkshopPreviewModal } from '../src/components/WorkshopPreviewModal';
+import { clearDownloadCancelling, isDownloadCancelling } from '../src/components/WallpaperCard';
+import { useFeedback } from '../src/store/feedback';
 import { useAppStore } from '../src/store/useAppStore';
 import type { WorkshopBrowsePage } from '../src/types/ipc';
 const item = { workshopId: '1234567890', title: 'Test mountain', author: 'Artist', subscribers: 2000, rating: 4, tags: ['Scene'], previewUrl: '', description: '', fileSizeBytes: 1, timeUpdated: 0 };
@@ -787,4 +789,107 @@ it('round-27 #26 failed-start origin clearing: failed GG start → external down
   // the live node, not the dead origin's captured GG button.
   expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Download with Steam' }));
   expect((document.activeElement as HTMLElement).isConnected).toBe(true);
+});
+
+it('round-55 #95: tile-id PER-READ-VARYING twin (two tiles) — two browse items whose workshopId getters return a NEW value on every read each capture ONE agreement id (data-attr = aria-describedby target = click inspect id), and the two tiles never share or swap ids', async () => {
+  const makeVarying = (title: string, base: number) => {
+    let reads = 0;
+    const entry: Record<string, unknown> = { ...item, title };
+    Object.defineProperty(entry, 'workshopId', {
+      configurable: true, enumerable: true,
+      get() { reads += 1; return String(base + reads); },
+    });
+    return { entry, reads: () => reads };
+  };
+  const a = makeVarying('Vary A Mountain', 3100000000);
+  const b = makeVarying('Vary B Mountain', 3200000000);
+  invokeMock.mockImplementation(async (cmd: string, args?: { urlOrId?: string }) => (
+    cmd === 'steam_browse_workshop' ? { ...page, items: [a.entry, b.entry], totalItems: 2 }
+    : cmd === 'steam_inspect_url' ? { ...item, workshopId: args?.urlOrId ?? item.workshopId }
+    : { residentBytes: 32 * 1024 * 1024 }
+  ));
+  render(<WorkshopBrowser />);
+  await screen.findByRole('button', { name: 'Preview Vary A Mountain' });
+  await screen.findByRole('button', { name: 'Preview Vary B Mountain' });
+  expect(a.reads()).toBeGreaterThanOrEqual(2);
+  expect(b.reads()).toBeGreaterThanOrEqual(2);
+  // Agreement poll: within any single render pass, each tile's data-attr,
+  // aria-describedby target and description element agree, and the two
+  // tiles never share an id. (Ids re-snapshot per render as the getters
+  // vary, so click-time ids are read from the DOM at each click below.)
+  await vi.waitFor(() => {
+    const ids: string[] = [];
+    for (const title of ['Vary A Mountain', 'Vary B Mountain']) {
+      const tile = screen.getByRole('button', { name: `Preview ${title}` });
+      const id = tile.getAttribute('data-workshop-tile')!;
+      expect(id).toBeTruthy();
+      expect(tile.getAttribute('aria-describedby')).toBe(`workshop-tile-desc-${id}`);
+      expect(document.getElementById(`workshop-tile-desc-${id}`)).toBeTruthy();
+      ids.push(id);
+    }
+    expect(ids[0]).not.toBe(ids[1]); // never a shared/swapped id
+  });
+  const inspectIds: string[] = [];
+  for (const title of ['Vary A Mountain', 'Vary B Mountain']) {
+    const tile = screen.getByRole('button', { name: `Preview ${title}` });
+    const clickId = tile.getAttribute('data-workshop-tile');
+    expect(clickId).toBeTruthy();
+    expect(tile.getAttribute('aria-describedby')).toBe(`workshop-tile-desc-${clickId}`);
+    await act(async () => { fireEvent.click(tile); });
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd, args]) => cmd === 'steam_inspect_url' && (args as { urlOrId?: string })?.urlOrId === clickId)).toBe(true));
+    inspectIds.push(clickId!);
+    // Close the preview before clicking the next tile (tiles disable while previewing).
+    await act(async () => { useAppStore.setState({ inspectedWorkshop: null }); });
+    await act(async () => {});
+  }
+  expect(new Set(inspectIds).size).toBe(2); // each click inspected its OWN tile's captured id
+});
+
+it('round-55 #95: preview-modal cancel-ACKED + start-RESOLVES twin — the acked-during-starting record clears the Cancelling marks when the start settles successfully (no strand, no error toast), and a SECOND Cancel click while Cancelling… does not re-invoke the cancel', async () => {
+  useFeedback.setState({ toasts: [] });
+  let releaseDownload!: () => void;
+  const downloadGate = new Promise<void>((resolve) => { releaseDownload = resolve; });
+  const downloadStub = vi.fn(async () => { await downloadGate; });
+  const cancelStub = vi.fn(async () => true);
+  const realDownload = useAppStore.getState().downloadWorkshopItem;
+  const realCancel = useAppStore.getState().cancelWorkshopDownload;
+  await act(async () => {
+    useAppStore.setState({
+      inspectedWorkshop: item,
+      guestAvailability: { '1234567890': 'available' },
+      downloadsById: {},
+      downloadWorkshopItem: downloadStub as never,
+      cancelWorkshopDownload: cancelStub as never,
+    });
+  });
+  invokeMock.mockImplementation(async (cmd: string) => cmd === 'steam_guest_availability' ? { '1234567890': 'available' } : {});
+  render(<WorkshopPreviewModal />);
+  try {
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Download with Steam' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Cancel' })); });
+    await act(async () => {});
+    expect(screen.getByRole('button', { name: 'Cancelling…' })).toBeTruthy();
+    expect(isDownloadCancelling('1234567890')).toBe(true);
+    expect(cancelStub).toHaveBeenCalledTimes(1);
+    // Second Cancel activation while Cancelling…: the mark/button state
+    // must not re-enter the cancel flight.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Cancelling…' })); });
+    await act(async () => {});
+    expect(cancelStub).toHaveBeenCalledTimes(1);
+    // The start RESOLVES: the acked record clears both marks in its finally.
+    await act(async () => { releaseDownload(); });
+    await act(async () => {});
+    await vi.waitFor(() => expect(screen.queryByRole('button', { name: 'Cancelling…' })).toBeNull());
+    expect(isDownloadCancelling('1234567890')).toBe(false);
+    expect(screen.queryByRole('button', { name: 'Starting download…' })).toBeNull();
+    expect((screen.getByRole('button', { name: 'Download with Steam' }) as HTMLButtonElement).disabled).toBe(false);
+    expect(useFeedback.getState().toasts.some((t) => t.tone === 'error')).toBe(false);
+  } finally {
+    try { releaseDownload(); } catch { /* already released */ }
+    await act(async () => {});
+    try { await act(async () => { useAppStore.setState({ downloadWorkshopItem: realDownload, cancelWorkshopDownload: realCancel }); }); } catch { /* keep restoring */ }
+    clearDownloadCancelling('1234567890');
+    expect(useAppStore.getState().downloadWorkshopItem).toBe(realDownload);
+    expect(useAppStore.getState().cancelWorkshopDownload).toBe(realCancel);
+  }
 });

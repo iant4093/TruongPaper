@@ -800,9 +800,16 @@ fn parse_constants(v: &Value) -> HashMap<String, Value> {
         Some(Value::Object(entries)) => Some(entries),
         _ => None,
     };
+    // Sole-value gate: a map holding ONLY `value` (no binding key)
+    // is a legit constant literally named `value` — its object
+    // payload is the constant's value, not a wrapper around the
+    // map (the schema side keeps `{"value": 2.5}` as that constant).
+    // The unwrapped preference needs an actual binding key
+    // (`user`/`script`/`scriptproperties`) beside the value.
     let use_unwrapped = raw_entries.is_some_and(|entries| {
         !entries.is_empty()
             && entries.iter().all(|(k, _)| is_binding_key(k))
+            && entries.iter().any(|(k, _)| k.trim() != "value")
             && matches!(
                 get_unwrapped(v, "constantshadervalues"),
                 Some(Value::Object(_))
@@ -830,6 +837,8 @@ fn parse_constants(v: &Value) -> HashMap<String, Value> {
     let cross_entries: Option<&Vec<(String, Value)>> = (|| {
         let mut cur = v.get("constantshadervalues")?;
         let mut stepped = false;
+        let mut via_array = false;
+        let mut failure_stepped = false;
         loop {
             cur = unwrap_value(cur);
             match cur {
@@ -838,17 +847,41 @@ fn parse_constants(v: &Value) -> HashMap<String, Value> {
                     if matches!(inner, Value::Object(_) | Value::Array(_)) {
                         cur = inner;
                         stepped = true;
+                        via_array = true;
                         continue;
                     }
                     break;
                 }
-                Value::Object(_) => {
+                Value::Object(entries) => {
+                    // Sole-value map gate (see `use_unwrapped`): a
+                    // plain authored map reached directly may hold a
+                    // legit `value` constant — failure-unwrapping it
+                    // hijacks that constant and drops its siblings.
+                    // The failure step fires only for binding-shaped
+                    // wrappers, a sole-array crossing (the element
+                    // cannot itself be the authored map, and only
+                    // once: the landing map is the candidate as-is),
+                    // or a sole-element-array `value` payload.
+                    let sole_array_payload = matches!(
+                        entries.iter().rev().find(|(k, _)| k == "value").map(|(_, v)| v),
+                        Some(Value::Array(items)) if items.len() == 1
+                            && matches!(unwrap_value(&items[0]), Value::Object(_) | Value::Array(_))
+                    );
+                    let binding_gated = entries
+                        .iter()
+                        .any(|(k, _)| matches!(k.trim(), "user" | "script" | "scriptproperties"));
+                    if (!via_array && !binding_gated && !sole_array_payload)
+                        || (via_array && failure_stepped)
+                    {
+                        break;
+                    }
                     let failed = failure_value_member_unwrap(cur);
                     if std::ptr::eq(failed, cur) {
                         break;
                     }
                     cur = failed;
                     stepped = true;
+                    failure_stepped = true;
                 }
                 _ => break,
             }
@@ -952,11 +985,14 @@ impl ModelJsonFile {
             // Fractional declared sizes are invalid (like the
             // scale/fit fields): truncating `100.9` to 100 silently
             // overrode the texture-size fallback with a wrong size.
+            // Zero dims are absent dims: a 0 width/height sized the
+            // model to nothing instead of taking the texture-size
+            // fallback.
             width: get_number(v, "width")
-                .filter(|n| *n >= 0.0 && *n <= i32::MAX as f64 && n.fract() == 0.0)
+                .filter(|n| *n > 0.0 && *n <= i32::MAX as f64 && n.fract() == 0.0)
                 .map(|n| n as i32),
             height: get_number(v, "height")
-                .filter(|n| *n >= 0.0 && *n <= i32::MAX as f64 && n.fract() == 0.0)
+                .filter(|n| *n > 0.0 && *n <= i32::MAX as f64 && n.fract() == 0.0)
                 .map(|n| n as i32),
             autosize: get_bool(v, "autosize"),
             fullscreen: get_bool(v, "fullscreen"),
@@ -1057,6 +1093,12 @@ fn condition_number_leaf(v: &Value) -> Option<f64> {
     let mut cur = unwrap_value(v);
     loop {
         match cur {
+            // Sole-element array leaf (`[4]`, `[[4]]`,
+            // `[{"value": 4}]`): flatten like every other scalar
+            // position instead of reading the array as no-value.
+            Value::Array(items) if items.len() == 1 => {
+                cur = unwrap_value(&items[0]);
+            }
             Value::Object(entries) => {
                 if entries.iter().any(|(k, _)| k == "op" || k == "name") {
                     return None;
@@ -2472,5 +2514,44 @@ mod round54_tests {
             out.iter().any(|c| c.name == "BLUR" && c.value == 3.0),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn round55_condition_leaf_sole_array_and_model_dims_and_constants_gate() {
+        // Sole-array leaf members flatten to their scalar.
+        let v = Value::parse(r#"{"op":"in","value":[[4],{"value":5},[["6"]]]}"#).unwrap();
+        let conds = parse_conditions(
+            &Value::parse(r#"{"conditions":[{"X":{"op":"in","value":[[4],[5]]}}]}"#).unwrap(),
+        );
+        assert!(
+            conds
+                .iter()
+                .any(|c| c.values.contains(&4.0) && c.values.contains(&5.0)),
+            "{conds:?}"
+        );
+        let _ = v;
+        assert_eq!(
+            condition_number_leaf(&Value::parse("[[7]]").unwrap()),
+            Some(7.0)
+        );
+        assert_eq!(
+            condition_number_leaf(&Value::parse("[true]").unwrap()),
+            Some(1.0)
+        );
+        assert_eq!(condition_number_leaf(&Value::parse("[1,2]").unwrap()), None);
+        // Model zero dims are absent dims.
+        let m = ModelJsonFile::from_json_str(r#"{"material":"m","width":0,"height":64}"#).unwrap();
+        assert_eq!(m.width, None);
+        assert_eq!(m.height, Some(64));
+        // Sole-value constants map: a legit `value` constant with an
+        // object payload (and a sibling) is kept verbatim.
+        let mat = MaterialFile::from_json_str(
+            r#"{"passes":[{"shader":"s","constantshadervalues":{"value":{"nested":1},"g_Speed":0.5}}]}"#,
+        )
+        .unwrap();
+        let c = &mat.passes[0].constantshadervalues;
+        assert!(c.contains_key("value"), "{c:?}");
+        assert!(c.contains_key("g_Speed"), "{c:?}");
+        assert!(!c.contains_key("nested"), "{c:?}");
     }
 }

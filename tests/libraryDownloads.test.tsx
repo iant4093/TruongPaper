@@ -1774,4 +1774,46 @@ describe('round-52 #96 Library legs', () => {
       expect(useAppStore.getState().downloadWorkshopItem).toBe(realDownload);
     }
   });
+
+  it('round-55 #96: HOSTILE activeElement DISMISS twin — a THROWING document.activeElement getter installed before pointerdown+click never escapes the capture trackers or the Dismiss handler: the entry is removed exactly once; with the origin focus unreadable at click time the recovery cannot reclaim (focus settles on <body> after the getter heals — the healed-getter twin recovers to Search), and nothing throws', async () => {
+    await openApp();
+    const ID = '7770055';
+    await act(async () => {
+      useAppStore.setState({
+        downloadsById: { [ID]: { workshopId: ID, title: 'Hostile Dismiss55', progressPercent: 30, state: 'error', error: 'Disk full55' } },
+      });
+    });
+    try {
+      const cardEl = await screen.findByText('Hostile Dismiss55');
+      const card = (cardEl.closest('.download-card') ?? cardEl.closest('article'))! as HTMLElement;
+      const withinCard = within(card);
+      const dismissBtn = withinCard.getByRole('button', { name: /^Dismiss download:/ }) as HTMLButtonElement;
+      dismissBtn.focus();
+      expect(document.activeElement).toBe(dismissBtn);
+      Object.defineProperty(document, 'activeElement', {
+        configurable: true,
+        get() { throw new Error('activeElement exploded55'); },
+      });
+      try {
+        await act(async () => {
+          expect(() => fireEvent.pointerDown(dismissBtn)).not.toThrow();
+          expect(() => fireEvent.click(dismissBtn)).not.toThrow();
+        });
+        await act(async () => {});
+        // Removed exactly once despite every activeElement read throwing.
+        expect(useAppStore.getState().downloadsById[ID]).toBeUndefined();
+        expect(screen.queryByText('Hostile Dismiss55')).toBeNull();
+      } finally {
+        Reflect.deleteProperty(document, 'activeElement');
+      }
+      await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+      await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+      expect(document.activeElement).toBe(document.body); // origin unreadable at click: no reclaim, browser-default settle
+    } finally {
+      Reflect.deleteProperty(document, 'activeElement');
+      try {
+        await act(async () => { useAppStore.setState({ downloadsById: {} }); });
+      } catch { /* keep restoring */ }
+    }
+  });
 });

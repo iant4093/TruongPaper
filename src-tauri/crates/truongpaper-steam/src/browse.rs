@@ -6054,6 +6054,21 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                             // In-select-in-table (template
                                             // segment twin): table-family
                                             // ends pop the segment select.
+                                            // Bounded by the INNERMOST
+                                            // enclosing template (mirrors the
+                                            // start-tag twin's
+                                            // `tpl_innermost_seq` and the
+                                            // ordinary end-tag twin's
+                                            // `boundary_seq` below): the
+                                            // outer `template_open_seq` alone
+                                            // still saw a select/table opened
+                                            // in an OUTER template before a
+                                            // nested one, so a table-family
+                                            // end inside the nested template
+                                            // wrongly popped that select —
+                                            // the in-select-in-table reset
+                                            // scan stops at the innermost
+                                            // template ancestor.
                                             if matches!(
                                                 tname.as_str(),
                                                 "caption"
@@ -6065,12 +6080,27 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                     | "td"
                                                     | "th"
                                             ) {
+                                                let anc_base_tpl = template_html_base
+                                                    .min(html_ancestor_stack.len());
+                                                let mut boundary_seq = template_open_seq;
+                                                if anc_base_tpl > 0 {
+                                                    boundary_seq = boundary_seq
+                                                        .max(html_ancestor_seqs[anc_base_tpl - 1]);
+                                                }
+                                                if let Some(TemplateMarker::Foreign(mpos)) =
+                                                    template_marker_stack.last()
+                                                {
+                                                    if let Some(&s) =
+                                                        foreign_html_stack.seqs.get(*mpos)
+                                                    {
+                                                        boundary_seq = boundary_seq.max(s);
+                                                    }
+                                                }
                                                 let depth_now = foreign_stack.len();
                                                 if let Some(sel_pos) = foreign_html_stack
                                                     .segment_rposition(depth_now, "select")
                                                     .filter(|&p| {
-                                                        foreign_html_stack.seq_at(p)
-                                                            > template_open_seq
+                                                        foreign_html_stack.seq_at(p) > boundary_seq
                                                     })
                                                 {
                                                     let sel_seq =
@@ -6090,7 +6120,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                                         s > tab_seq && s < sel_seq
                                                                     })
                                                             });
-                                                        if tab_seq < sel_seq && !template_between {
+                                                        if tab_seq < sel_seq
+                                                            && tab_seq > boundary_seq
+                                                            && !template_between
+                                                        {
                                                             foreign_html_stack.truncate(sel_pos);
                                                         }
                                                     }
@@ -9279,6 +9312,44 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(page.items[0].preview.title, "Ocean");
+    }
+
+    #[test]
+    fn round55_template_foreign_in_select_in_table_bounded_by_innermost_template() {
+        let real = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
+        ]));
+        // In-select-in-table END tag in the template's foreign segment: a
+        // table-family end inside a NESTED template must not pop a `select`
+        // (and its table) opened in the OUTER template before the nested
+        // one — the reset scan from the select stops at the innermost
+        // template ancestor. Bounding the segment select by the OUTER
+        // `template_open_seq` alone saw that select (seq greater than the
+        // outer template's), so the nested `</table>` truncated the
+        // segment through it; back in the OUTER template the following
+        // `<style>` then entered raw text instead of being
+        // in-select-ignored, the `</template>` in its text stayed inert,
+        // and the real marker was lost. Bounded by the innermost
+        // template, the select survives: back in the outer template the
+        // style is in-select-ignored, `</template>` closes the outer
+        // template, and the real marker counts.
+        let page = parse_browse_page(&format!(
+            "<svg><foreignObject><template><table><select><template></table></template><style></template>{real}</style></select></table></template></foreignObject></svg>"
+        ))
+        .unwrap();
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // Control: a `select` (and its table) opened INSIDE the nested
+        // template: `</table>` there is a genuine in-select-in-table end
+        // — it pops the select, so back in the outer template the style
+        // enters raw text, the `</template>` in its text closes nothing,
+        // and the real marker stays inert style text (no marker remains).
+        let page = format!(
+            "<svg><foreignObject><template><template><table><select></table></template><style></template>{real}</style></select></table></template></template></foreignObject></svg>"
+        );
+        assert!(
+            parse_browse_page(&page).is_err(),
+            "nested-template select must still pop on its own table end"
+        );
     }
 
     #[test]

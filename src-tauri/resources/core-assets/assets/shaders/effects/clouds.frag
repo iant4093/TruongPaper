@@ -41,8 +41,14 @@ float tpCloudsFbmNoise(vec2 p) {
 void main() {
 	vec4 color = texSample2D(g_Texture0, v_TexCoord);
 	float aspect = g_Texture0Resolution.z / max(g_Texture0Resolution.w, 1.0);
-	vec2 p = v_TexCoord * vec2(aspect, 1.0) * g_Scale + vec2(g_Time * g_Speed, 0.0);
-	float n = tpCloudsFbmNoise(p) * 0.6 + tpCloudsFbmNoise(p * 2.3 - vec2(g_Time * g_Speed * 0.5, 0.0)) * 0.4;
+	// Wrap the drift: the fract-based value-noise hash loses
+	// precision as the drifted coordinate grows unbounded with
+	// g_Time over a long session. 256 drift units keeps the hash
+	// input well-conditioned (the noise pattern jumps at the wrap,
+	// like the other effects' phase wraps).
+	float drift = mod(g_Time * g_Speed, 256.0);
+	vec2 p = v_TexCoord * vec2(aspect, 1.0) * g_Scale + vec2(drift, 0.0);
+	float n = tpCloudsFbmNoise(p) * 0.6 + tpCloudsFbmNoise(p * 2.3 - vec2(drift * 0.5, 0.0)) * 0.4;
 	float cover = smoothstep(1.0 - g_Density, 1.0 - g_Density + 0.35, n);
 	float amount = cover * g_CloudAlpha * texSample2D(g_Texture1, v_TexCoord).r;
 	color.rgb = mix(color.rgb, g_CloudColor, amount);

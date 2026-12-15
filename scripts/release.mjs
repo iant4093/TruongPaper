@@ -54,7 +54,10 @@ function peekValueFlag(flag) {
     if (a.startsWith(`${flag}=`)) return a.slice(flag.length + 1);
     if (a === flag) {
       const value = args[i + 1];
-      if (value === undefined || value.startsWith('--')) {
+      // A help/version token is never consumed as the separate value
+      // (clap semantics — see the passthrough scan below), so it counts
+      // as missing here too, not as the flag's value.
+      if (value === undefined || value.startsWith('--') || isHelpVersionToken(value)) {
         fail(`${flag} requires a value.`);
       }
       return value;
@@ -217,7 +220,7 @@ function peekTargetFlag() {
   /** @param {number} idx @returns {string} */
   const separateValue = (idx) => {
     const value = args[idx + 1];
-    if (value === undefined || value.startsWith('--')) {
+    if (value === undefined || value.startsWith('--') || isHelpVersionToken(value)) {
       fail('--target requires a value.');
     }
     return value;
@@ -262,7 +265,7 @@ function collectConfigValues() {
     const a = args[i];
     if (a === '--config' || a === '-c') {
       const value = args[i + 1];
-      if (value === undefined || value.startsWith('--')) {
+      if (value === undefined || value.startsWith('--') || isHelpVersionToken(value)) {
         fail('--config requires a value.');
       }
       values.push(value);
@@ -284,7 +287,7 @@ function collectConfigValues() {
             values.push(rest);
           } else {
             const value = args[i + 1];
-            if (value === undefined || value.startsWith('--')) {
+            if (value === undefined || value.startsWith('--') || isHelpVersionToken(value)) {
               fail('--config requires a value.');
             }
             values.push(value);

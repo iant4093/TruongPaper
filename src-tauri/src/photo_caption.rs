@@ -129,8 +129,41 @@ pub fn title_from_slug(slug: &str) -> String {
 /// Control characters are stripped first: a title carrying only
 /// controls (or controls around padding) is absent, never a
 /// control-only string handed to the overlay renderer.
+/// Whether `c` is a Unicode *format* character (general category Cf):
+/// zero-width/bidi controls that are not `is_control` (Cc) but still
+/// must not reach the overlay renderer — a bidi override
+/// (`U+202E`) or invisible joiner in a stored title could visually
+/// reorder or hide caption text.
+fn is_format_char(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD
+        | 0x0600..=0x0605
+        | 0x061C
+        | 0x06DD
+        | 0x070F
+        | 0x0890..=0x0891
+        | 0x08E2
+        | 0x180E
+        | 0x200B..=0x200F
+        | 0x202A..=0x202E
+        | 0x2060..=0x2064
+        | 0x2066..=0x206F
+        | 0xFEFF
+        | 0xFFF9..=0xFFFB
+        | 0x110BD
+        | 0x110CD
+        | 0x13430..=0x13438
+        | 0x1BCA0..=0x1BCA3
+        | 0x1D173..=0x1D182
+        | 0xE0001
+        | 0xE0020..=0xE007F)
+}
+
 fn clean_title(title: String) -> Option<String> {
-    let title: String = title.chars().filter(|c| !c.is_control()).collect();
+    let title: String = title
+        .chars()
+        .filter(|c| !c.is_control() && !is_format_char(*c))
+        .collect();
     let title = title.trim().to_string();
     (!title.is_empty()).then_some(title)
 }
@@ -1222,7 +1255,10 @@ impl Tiff<'_> {
         // escape sequences, stray bytes between words): they are never
         // legitimate caption text and would otherwise flow into the
         // rendered overlay / camera line verbatim.
-        let s: String = decoded.chars().filter(|c| !c.is_control()).collect();
+        let s: String = decoded
+            .chars()
+            .filter(|c| !c.is_control() && !is_format_char(*c))
+            .collect();
         let s = s.trim().to_string();
         (!s.is_empty()).then_some(s)
     }
@@ -1324,13 +1360,27 @@ fn parse_tiff(data: &[u8]) -> Option<CameraSettings> {
                 // duplicate pointer still wins.
                 if exif_ifd.is_none() {
                     if let Some(ifd) = tiff.integer(typ, count, entry) {
-                        let known_exif =
-                            |tag: u16| matches!(tag, 0x829A | 0x829D | 0x8827 | 0x920A);
+                        // The latch requires a known tag that actually
+                        // DECODES to a non-zero value under its entry's
+                        // type/count: a known tag carrying the wrong type
+                        // (ASCII exposure), a zero count, or an
+                        // out-of-bounds value decodes to nothing and must
+                        // not block a later valid duplicate pointer.
+                        let decoded_known =
+                            |(tag, etyp, ecount, eentry): &(u16, u16, u32, usize)| match *tag {
+                                0x829A | 0x829D | 0x920A => tiff
+                                    .rational_pair(*etyp, *ecount, *eentry)
+                                    .is_some_and(|(n, _)| n > 0),
+                                0x8827 => {
+                                    tiff.integer(*etyp, *ecount, *eentry).is_some_and(|v| v > 0)
+                                }
+                                _ => false,
+                            };
                         if ifd != 0
                             && tiff
                                 .entries(ifd as usize)
                                 .iter()
-                                .any(|(tag, _, _, _)| known_exif(*tag))
+                                .any(|entry| decoded_known(entry))
                         {
                             exif_ifd = Some(ifd);
                         }
@@ -1445,6 +1495,43 @@ pub(crate) mod tests {
             settings.line().as_deref(),
             Some("Canon EOS R7 · 12mm · f/6.3 · 1/125s · ISO 100")
         );
+    }
+
+    #[test]
+    fn exif_ifd_latch_requires_a_decoded_known_tag() {
+        // The first ExifIFD pointer targets an IFD whose only known tag
+        // (exposure) carries the wrong type and cannot decode: it must
+        // not latch, so the second duplicate pointer to a valid IFD
+        // (ISO 200) wins.
+        let entry = |t: &mut Vec<u8>, tag: u16, typ: u16, count: u32, value: u32| {
+            t.extend_from_slice(&tag.to_le_bytes());
+            t.extend_from_slice(&typ.to_le_bytes());
+            t.extend_from_slice(&count.to_le_bytes());
+            t.extend_from_slice(&value.to_le_bytes());
+        };
+        let mut t: Vec<u8> = b"II*\0".to_vec();
+        t.extend_from_slice(&8u32.to_le_bytes());
+        // IFD0 at 8: two ExifIFD pointers (bad first, good second).
+        let bad_at = 8 + 2 + 2 * 12 + 4;
+        let good_at = bad_at + 2 + 12 + 4;
+        t.extend_from_slice(&2u16.to_le_bytes());
+        entry(&mut t, 0x8769, 4, 1, bad_at);
+        entry(&mut t, 0x8769, 4, 1, good_at);
+        t.extend_from_slice(&0u32.to_le_bytes());
+        // Bad EXIF IFD: exposure tag with ASCII type (undecodable).
+        t.extend_from_slice(&1u16.to_le_bytes());
+        entry(&mut t, 0x829A, 2, 4, u32::from_le_bytes(*b"junk"));
+        t.extend_from_slice(&0u32.to_le_bytes());
+        // Good EXIF IFD: ISO 200 inline SHORT.
+        t.extend_from_slice(&1u16.to_le_bytes());
+        t.extend_from_slice(&0x8827u16.to_le_bytes());
+        t.extend_from_slice(&3u16.to_le_bytes());
+        t.extend_from_slice(&1u32.to_le_bytes());
+        t.extend_from_slice(&200u16.to_le_bytes());
+        t.extend_from_slice(&[0, 0]);
+        t.extend_from_slice(&0u32.to_le_bytes());
+        let settings = parse_tiff(&t).expect("TIFF parses");
+        assert_eq!(settings.iso, Some(200));
     }
 
     #[test]
@@ -1993,6 +2080,14 @@ pub(crate) mod tests {
         assert_eq!(clean_title("\u{0}\u{1}\u{2}".into()), None);
         assert_eq!(clean_title(" \u{85} ".into()), None);
         assert_eq!(clean_title("  Plain  ".into()), Some("Plain".into()));
+        // Format (Cf) characters — bidi overrides/isolates and
+        // zero-width joiners/spaces — are stripped like controls, and
+        // a format-only title is absent.
+        assert_eq!(
+            clean_title("hi\u{202E} there\u{200B}\u{2066}".into()),
+            Some("hi there".into())
+        );
+        assert_eq!(clean_title("\u{200F}\u{FEFF}\u{2060}".into()), None);
     }
 
     #[test]

@@ -1034,4 +1034,153 @@ describe('round-52 #94 focus-tracker legs', () => {
       opener.remove();
     }
   });
+
+  it('round-55 #94: popover TAB-CYCLING over the GATHERED list — the portaled popover items splice in AFTER their trigger ([trigger, popA, popB, middle]): portaled Tabs always step explicitly to the next/prev gathered item (claimed even mid-list), the dialog-internal edges wrap (middle Tab → trigger, trigger Shift+Tab → middle), a non-edge internal Tab stays unclaimed, and the body pull-in targets the gathered edges', () => {
+    const PopDialog: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+      const ref = useRef<HTMLDivElement>(null);
+      useModalFocus(true, ref, onClose);
+      return (
+        <div ref={ref} role="dialog">
+          <button type="button" popoverTarget="pop55cycle">trigger55</button>
+          <button type="button">middle55</button>
+        </div>
+      );
+    };
+    const popover = document.createElement('div');
+    popover.id = 'pop55cycle';
+    popover.setAttribute('popover', 'auto');
+    const popA = document.createElement('button');
+    popA.textContent = 'pop-a55';
+    const popB = document.createElement('button');
+    popB.textContent = 'pop-b55';
+    popover.append(popA, popB);
+    document.body.appendChild(popover);
+    try {
+      const view = render(<PopDialog onClose={() => {}} />);
+      const trigger = view.getByText('trigger55') as HTMLElement;
+      const middle = view.getByText('middle55') as HTMLElement;
+      // Portaled steps are ALWAYS claimed (the browser default would follow
+      // the popover's body DOM order out of the dialog): popA → popB → middle.
+      popA.focus();
+      expect(document.activeElement).toBe(popA);
+      expect(fireEvent.keyDown(document, { key: 'Tab' })).toBe(false);
+      expect(document.activeElement).toBe(popB);
+      expect(fireEvent.keyDown(document, { key: 'Tab' })).toBe(false);
+      expect(document.activeElement).toBe(middle);
+      // Reverse portaled steps likewise: popB Shift+Tab → popA, popA → trigger.
+      popB.focus();
+      expect(fireEvent.keyDown(document, { key: 'Tab', shiftKey: true })).toBe(false);
+      expect(document.activeElement).toBe(popA);
+      expect(fireEvent.keyDown(document, { key: 'Tab', shiftKey: true })).toBe(false);
+      expect(document.activeElement).toBe(trigger);
+      // Dialog-internal edges wrap over the WHOLE gathered list.
+      middle.focus();
+      expect(fireEvent.keyDown(document, { key: 'Tab' })).toBe(false);
+      expect(document.activeElement).toBe(trigger);
+      expect(fireEvent.keyDown(document, { key: 'Tab', shiftKey: true })).toBe(false);
+      expect(document.activeElement).toBe(middle);
+      // Non-edge internal Tab stays unclaimed for the browser order.
+      trigger.focus();
+      expect(fireEvent.keyDown(document, { key: 'Tab' })).toBe(true);
+      expect(document.activeElement).toBe(trigger);
+      // Body pull-in targets the gathered edges (first=trigger, last=middle).
+      (document.activeElement as HTMLElement).blur();
+      expect(document.activeElement).toBe(document.body);
+      expect(fireEvent.keyDown(document, { key: 'Tab' })).toBe(false);
+      expect(document.activeElement).toBe(trigger);
+      (document.activeElement as HTMLElement).blur();
+      expect(fireEvent.keyDown(document, { key: 'Tab', shiftKey: true })).toBe(false);
+      expect(document.activeElement).toBe(middle);
+      cleanup();
+    } finally {
+      popover.remove();
+    }
+  });
+
+  it('round-55 #94: PENDING-ROOT scan — focus inside a not-yet-registered modal dialog root (role=dialog + aria-modal, incl. multi-token role + case-variant aria-modal) counts as INSIDE focus (never the tracker opener), while a role=dialog root WITHOUT aria-modal is not a modal stop and its button IS adopted as the opener', async () => {
+    const pendingDialog = (attrs: Record<string, string>, label: string) => {
+      const root = document.createElement('div');
+      for (const [k, v] of Object.entries(attrs)) root.setAttribute(k, v);
+      const btn = document.createElement('button');
+      btn.textContent = label;
+      root.appendChild(btn);
+      document.body.appendChild(root);
+      return { root, btn };
+    };
+    // Positive twin: plain modal stop counts inside.
+    {
+      const opener = makeOpener('openerPend55a');
+      const { root, btn } = pendingDialog({ role: 'dialog', 'aria-modal': 'true' }, 'pending-inside55a');
+      try {
+        opener.focus();
+        opener.blur(); // tracker=opener
+        const view = render(<Dialog onClose={() => {}} />);
+        btn.focus();
+        expect(document.activeElement).toBe(btn);
+        root.remove();
+        await act(async () => { view.unmount(); });
+        expect(document.activeElement).toBe(opener); // pending button never adopted
+      } finally {
+        root.remove();
+        opener.remove();
+      }
+    }
+    // Multi-token role: an UNRECOGNIZED first token is skipped (dialog
+    // wins) and case-variant aria-modal="TRUE" still counts → modal stop.
+    {
+      const opener = makeOpener('openerPend55b');
+      const { root, btn } = pendingDialog({ role: 'nonsense dialog', 'aria-modal': 'TRUE' }, 'pending-inside55b');
+      try {
+        opener.focus();
+        opener.blur();
+        const view = render(<Dialog onClose={() => {}} />);
+        btn.focus();
+        expect(document.activeElement).toBe(btn);
+        root.remove();
+        await act(async () => { view.unmount(); });
+        expect(document.activeElement).toBe(opener);
+      } finally {
+        root.remove();
+        opener.remove();
+      }
+    }
+    // Recognized non-dialog FIRST token is authoritative: role="banner
+    // dialog" classifies as banner, NOT a modal stop — its button is
+    // adopted as the opener despite aria-modal.
+    {
+      const opener = makeOpener('openerPend55d');
+      const { root, btn } = pendingDialog({ role: 'banner dialog', 'aria-modal': 'true' }, 'pending-banner55d');
+      try {
+        opener.focus();
+        opener.blur();
+        const view = render(<Dialog onClose={() => {}} />);
+        btn.focus();
+        expect(document.activeElement).toBe(btn);
+        await act(async () => { view.unmount(); });
+        expect(document.activeElement).toBe(btn); // adopted (banner is not a stop)
+      } finally {
+        root.remove();
+        opener.remove();
+      }
+    }
+    // Negative twin: role=dialog without aria-modal is NOT a stop — the
+    // scan skips it, so its button is adopted as the outside opener and
+    // the unmount restore lands on it.
+    {
+      const opener = makeOpener('openerPend55c');
+      const { root, btn } = pendingDialog({ role: 'dialog' }, 'pending-outside55c');
+      try {
+        opener.focus();
+        opener.blur();
+        const view = render(<Dialog onClose={() => {}} />);
+        btn.focus();
+        expect(document.activeElement).toBe(btn);
+        await act(async () => { view.unmount(); });
+        expect(document.activeElement).toBe(btn); // adopted opener wins the restore
+      } finally {
+        root.remove();
+        opener.remove();
+      }
+    }
+  });
 });

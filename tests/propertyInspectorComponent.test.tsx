@@ -499,6 +499,88 @@ describe('<PropertyInspector />', () => {
     }
   });
 
+  it('round-55 #95: stored INVALID combo/file/directory/usershortcut values fall back to the DEFINITION default in BOTH control display and condition judgement (sanitizeStoredValue parity)', () => {
+    const gatesProject: ProjectJsonSchema = {
+      title: 'Invalid Stored Defaults',
+      type: 'scene',
+      file: 'scene.json',
+      general: {
+        properties: {
+          gate_combo: { type: 'combo', text: 'Gate Combo', order: 0, value: 'low', options: [{ label: 'Low', value: 'low' }, { label: 'High', value: 'high' }] },
+          dep_combo_low: { type: 'textinput', text: 'Dep Combo Low', order: 1, condition: "gate_combo.value == 'low'" },
+          dep_combo_bogus: { type: 'textinput', text: 'Dep Combo Bogus', order: 2, condition: "gate_combo.value == 'bogus'" },
+          gate_file: { type: 'file', text: 'Gate File', order: 3, value: '/def/file.png' },
+          dep_file_def: { type: 'textinput', text: 'Dep File Def', order: 4, condition: "gate_file.value == '/def/file.png'" },
+          dep_file_bogus: { type: 'textinput', text: 'Dep File Bogus', order: 5, condition: "gate_file.value == 'bogus'" },
+          gate_tex: { type: 'scenetexture', text: 'Gate Texture', order: 6, value: 'tex/def.png' },
+          dep_tex_def: { type: 'textinput', text: 'Dep Tex Def', order: 7, condition: "gate_tex.value == 'tex/def.png'" },
+          gate_dir: { type: 'directory', text: 'Gate Directory', order: 8, value: '/def/dir' },
+          dep_dir_def: { type: 'textinput', text: 'Dep Dir Def', order: 9, condition: "gate_dir.value == '/def/dir'" },
+          gate_shortcut: { type: 'usershortcut', text: 'Gate Shortcut', order: 10, value: 'ctrl+alt+x' },
+          dep_shortcut_def: { type: 'textinput', text: 'Dep Shortcut Def', order: 11, condition: "gate_shortcut.value == 'ctrl+alt+x'" },
+          dep_shortcut_empty: { type: 'textinput', text: 'Dep Shortcut Empty', order: 12, condition: "gate_shortcut.value == ''" },
+        },
+      },
+    };
+    const assertDefaults = (label: string) => {
+      // Combo display + condition both judge the definition default 'low'.
+      expect(screen.getByRole('combobox', { name: 'Gate Combo' }).textContent, label).toContain('Low');
+      expect(screen.getByRole('textbox', { name: 'Dep Combo Low' }), label).toBeTruthy();
+      expect(screen.queryByRole('textbox', { name: 'Dep Combo Bogus' }), label).toBeNull();
+      // File: basename of the definition default is displayed.
+      const fileBtn = screen.getByRole('button', { name: /Choose file for Gate File/ });
+      expect(fileBtn.textContent, label).toContain('file.png');
+      expect(fileBtn.getAttribute('aria-label'), label).toContain('/def/file.png');
+      expect(screen.getByRole('textbox', { name: 'Dep File Def' }), label).toBeTruthy();
+      expect(screen.queryByRole('textbox', { name: 'Dep File Bogus' }), label).toBeNull();
+      // Scenetexture: same file-family fallback.
+      const texBtn = screen.getByRole('button', { name: /Choose file for Gate Texture/ });
+      expect(texBtn.textContent, label).toContain('def.png');
+      expect(screen.getByRole('textbox', { name: 'Dep Tex Def' }), label).toBeTruthy();
+      // Directory: basename of the definition default.
+      const dirBtn = screen.getByRole('button', { name: /Choose folder for Gate Directory/ });
+      expect(dirBtn.textContent, label).toContain('dir');
+      expect(screen.getByRole('textbox', { name: 'Dep Dir Def' }), label).toBeTruthy();
+      // Usershortcut: definition default shown, emptiness does not leak.
+      expect(screen.getByRole('button', { name: /Assign shortcut for Gate Shortcut/ }).textContent, label).toBe('ctrl+alt+x');
+      expect(screen.getByRole('textbox', { name: 'Dep Shortcut Def' }), label).toBeTruthy();
+      expect(screen.queryByRole('textbox', { name: 'Dep Shortcut Empty' }), label).toBeNull();
+    };
+    // Combo invalids: non-option string, non-scalar object, unmatched number.
+    for (const bad of ['bogus', { weird: 1 }, 999] as never[]) {
+      renderInspector({ gate_combo: bad } as never, gatesProject);
+      assertDefaults(`combo=${JSON.stringify(bad)}`);
+      cleanup();
+    }
+    // File invalid: non-scalar object falls back to the definition path.
+    renderInspector({ gate_file: { weird: 1 } } as never, gatesProject);
+    assertDefaults('file=object');
+    cleanup();
+    // Directory invalid: array falls back to the definition path.
+    renderInspector({ gate_dir: [] } as never, gatesProject);
+    assertDefaults('directory=array');
+    cleanup();
+    // Scenetexture invalid: null falls back to the definition path.
+    renderInspector({ gate_tex: null } as never, gatesProject);
+    assertDefaults('scenetexture=null');
+    cleanup();
+    // Usershortcut invalids: empty string and non-string scalar -> default.
+    renderInspector({ gate_shortcut: '' }, gatesProject);
+    assertDefaults("shortcut=''");
+    cleanup();
+    renderInspector({ gate_shortcut: 42 } as never, gatesProject);
+    assertDefaults('shortcut=42');
+    cleanup();
+    // Valid stored values still win over the definition defaults (control).
+    renderInspector({ gate_combo: 'high', gate_shortcut: 'alt+f4', gate_file: '/mine/x.png' }, gatesProject);
+    expect(screen.getByRole('combobox', { name: 'Gate Combo' }).textContent).toContain('High');
+    expect(screen.queryByRole('textbox', { name: 'Dep Combo Low' })).toBeNull();
+    expect(screen.getByRole('button', { name: /Assign shortcut for Gate Shortcut/ }).textContent).toBe('alt+f4');
+    expect(screen.queryByRole('textbox', { name: 'Dep Shortcut Def' })).toBeNull();
+    expect(screen.getByRole('button', { name: /Choose file for Gate File/ }).textContent).toContain('x.png');
+    expect(screen.queryByRole('textbox', { name: 'Dep File Def' })).toBeNull();
+  });
+
   it('renders defaults for prototype-named properties (constructor/toString) and judges their dependents against them', () => {
     const protoProject: ProjectJsonSchema = {
       title: 'Proto',
@@ -2463,6 +2545,65 @@ describe('round-52 #95 PropertyInspector NON-fraction precision', () => {
       try {
         expect(r.text, label).toBe(expected);
       } finally { r.unmount(); }
+    }
+  });
+
+  it('round-55 #95: combo LENGTH clamp twins — a THROWING length getter and a non-number (string) length both read as NO options (disabled placeholder, render never throws); an exact short length shows only that prefix', async () => {
+    const realOptions = [
+      { label: 'ui_clear', value: 0 },
+      { label: 'ui_storm', value: 2 },
+      { label: 'Extra55', value: 7 },
+    ];
+    const renderWith = (options: unknown) => {
+      const badProject: ProjectJsonSchema = {
+        ...project,
+        general: {
+          ...project.general,
+          properties: {
+            ...project.general!.properties,
+            mode: { type: 'combo', text: 'Mode', order: 3, value: 0, options } as never,
+          },
+        },
+      };
+      expect(() => renderInspector({ enable_rain: true, mode: 0 }, badProject)).not.toThrow();
+      return screen.getByRole('combobox', { name: 'Mode' }) as HTMLButtonElement;
+    };
+    try {
+      // Throwing length getter → no options.
+      const throwingLength = new Proxy(realOptions, {
+        get(target, prop, receiver) {
+          if (prop === 'length') throw new Error('combo length exploded55');
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      let combo = renderWith(throwingLength);
+      expect(combo.disabled).toBe(true);
+      expect(combo.textContent).toContain('Select…');
+      cleanup();
+      // Non-number length (string '3') → no options (typeof gate), never coerced.
+      const stringLength = new Proxy(realOptions, {
+        get(target, prop, receiver) {
+          if (prop === 'length') return '3';
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      combo = renderWith(stringLength);
+      expect(combo.disabled).toBe(true);
+      expect(combo.textContent).toContain('Select…');
+      cleanup();
+      // Exact short length 1 → only the first option.
+      const shortLength = new Proxy(realOptions, {
+        get(target, prop, receiver) {
+          if (prop === 'length') return 1;
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      combo = renderWith(shortLength);
+      expect(combo.disabled).toBe(false);
+      await act(async () => { fireEvent.click(combo); });
+      expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual(['Clear']);
+    } finally {
+      cleanup();
     }
   });
 });

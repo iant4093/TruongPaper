@@ -972,6 +972,40 @@ describe('GpuPicker', () => {
     expect(onChange).toHaveBeenCalledWith('apricot');
   });
 
+  it('round-55 #96: MODIFIER type-ahead — Ctrl/Meta/Alt+letter never type-aheads (closed stays closed, key unclaimed, prefix un-accumulated), while Shift+letter (uppercase) still type-aheads normally', async () => {
+    const onChange = vi.fn();
+    const options: Array<readonly [string, string]> = [
+      ['alpine', 'Alpine'], ['apple', 'Apple'], ['apricot', 'Apricot'], ['beta', 'Beta'],
+    ];
+    await act(async () => { render(<Dropdown label="Test" value="beta" options={options} onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Test' });
+    combo.focus();
+    const highlighted = () => (screen.queryAllByRole('option').length > 0
+      ? screen.getAllByRole('option').findIndex((o) => o.className.includes('is-highlighted'))
+      : -1);
+    // Closed: every modifier+letter passes through unclaimed, menu stays closed.
+    for (const mod of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }]) {
+      expect(fireEvent.keyDown(combo, { key: 'a', ...mod })).toBe(true);
+      expect(screen.queryByRole('listbox')).toBeNull();
+    }
+    // Plain 'a' opens at Alpine; Ctrl+'p' must NOT refine the prefix to 'ap'.
+    await act(async () => { fireEvent.keyDown(combo, { key: 'a' }); });
+    expect(highlighted()).toBe(0); // Alpine
+    expect(fireEvent.keyDown(combo, { key: 'p', ctrlKey: true })).toBe(true);
+    expect(highlighted()).toBe(0); // still Alpine: Ctrl+p neither refined nor accumulated
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    // Plain 'r' now accumulates onto 'a' only ('ar' — no match, stays Alpine).
+    // Had Ctrl+p accumulated, the prefix would be 'apr' and Apricot (2) would highlight.
+    await act(async () => { fireEvent.keyDown(combo, { key: 'r' }); });
+    expect(highlighted()).toBe(0);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'Escape' }); });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    // Shift+letter is plain type-ahead (only meta/ctrl/alt are excluded).
+    await act(async () => { fireEvent.keyDown(combo, { key: 'B', shiftKey: true }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    expect(highlighted()).toBe(3); // Beta via uppercase 'B'
+  });
+
   it('closed combobox exposes no aria-activedescendant and no aria-controls; open ones point at real elements', async () => {
     const onChange = vi.fn();
     const options: Array<readonly [string, string]> = [['alpha', 'Alpha'], ['alpine', 'Alpine'], ['beta', 'Beta']];

@@ -42,11 +42,12 @@ export function offlinePhotosForDisplay(
   );
 }
 
-export function photoPreviewSrc(photo: PhotoItem | null | undefined): string | undefined {
+/** A cached photo's 800 px preview, or with `tile` its 400 px still for small tiles. */
+export function photoPreviewSrc(photo: PhotoItem | null | undefined, size?: 'tile'): string | undefined {
   if (!photo) return undefined;
   // The browser demo supplies inline previews and has no local photo cache.
   if (photo.filePath.startsWith('data:')) return photo.filePath;
-  return `${convertFileSrc(photo.id, 'photo-preview')}?v=${photo.downloadedAt}`;
+  return `${convertFileSrc(photo.id, 'photo-preview')}?v=${photo.downloadedAt}${size ? `&size=${size}` : ''}`;
 }
 
 /**

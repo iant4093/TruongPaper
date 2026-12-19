@@ -171,7 +171,7 @@ input.button { cursor: text; }
 .tray-wallpaper-preview .thumbnail { height: 100% !important; }
 .photo-current { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); align-items: center; gap: 20px; padding: 16px; }
 .photo-current-details, .photo-tile { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-.photo-tile { padding: 12px; }
+.photo-tile { padding: 12px; content-visibility: auto; contain-intrinsic-size: auto 230px; }
 .photo-badges, .photo-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .photo-badges .badge:first-child { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .photo-meta, .photo-section-description { color: var(--text-secondary); font-size: 12px; }

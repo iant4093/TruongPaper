@@ -412,9 +412,15 @@ pub fn photo_preview_path(path: &Path) -> PathBuf {
     path.with_extension("preview-v1.jpg")
 }
 
+/// The smaller still for photo tiles, made from the preview; same eviction rules.
+pub fn photo_tile_path(path: &Path) -> PathBuf {
+    path.with_extension("tile-v1.jpg")
+}
+
 pub fn remove_cached_photo_files(path: &Path) {
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(photo_preview_path(path));
+    let _ = std::fs::remove_file(photo_tile_path(path));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -681,6 +687,27 @@ pub fn photo_deck_count(conn: &Connection, filter_key: &str) -> CoreResult<usize
         |r| r.get(0),
     )?;
     Ok(n.max(0) as usize)
+}
+
+/// Photos in the filter's API pool (its synced deck, whatever the width tier), and how many
+/// of them are saved on disk now (hidden photos left out of both).
+pub fn photo_pool_counts(conn: &Connection, filter: &PhotoFilter) -> CoreResult<(usize, usize)> {
+    let key = filter.pool_key();
+    let tiered = format!("{key};w=");
+    // One deck per pool is kept; should two tiers' decks meet for a moment, count the larger.
+    let counts: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT COUNT(*) AS total, COALESCE(SUM(c.file_present = 1), 0)
+             FROM photo_deck d LEFT JOIN photos_cache c ON c.id = d.photo_id
+             WHERE (d.filter_key = ?1 OR substr(d.filter_key, 1, length(?2)) = ?2)
+               AND d.photo_id NOT IN (SELECT photo_id FROM photos_blacklist)
+             GROUP BY d.filter_key ORDER BY total DESC LIMIT 1",
+            params![key, tiered],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (total, saved) = counts.unwrap_or((0, 0));
+    Ok((total.max(0) as usize, saved.max(0) as usize))
 }
 
 /// Drops every deck other than `filter.deck_key()` after that deck was synced: only one filter
@@ -2078,6 +2105,25 @@ mod tests {
             assert_eq!(photo_deck_count(&conn, key).unwrap() == 2, kept, "{key}");
             assert_eq!(photo_deck_refreshed_at(&conn, key).unwrap().is_some(), kept);
         }
+    }
+
+    #[test]
+    fn pool_counts_cover_the_deck_and_what_is_on_disk() {
+        let mut conn = db();
+        let dir = TempDir::new();
+        let mut f = filter();
+        assert_eq!(photo_pool_counts(&conn, &f).unwrap(), (0, 0));
+        f.image_width = Some(5120);
+        let entries: Vec<DeckPhotoEntry> = (0..6).map(|i| deck_entry(&format!("p{i}"))).collect();
+        sync_photo_deck(&mut conn, &f.deck_key(), &entries, 1).unwrap();
+        for e in &entries[..3] {
+            add(&conn, &dir, &photo(&e.id, "s", 4000, 3000, 10, 0));
+        }
+        mark_file_evicted(&conn, "p2").unwrap();
+        blacklist_photo(&conn, &dir.0, "p5").unwrap();
+        // The counts do not depend on the width tier the deck was fetched at.
+        f.image_width = None;
+        assert_eq!(photo_pool_counts(&conn, &f).unwrap(), (5, 2));
     }
 
     #[test]

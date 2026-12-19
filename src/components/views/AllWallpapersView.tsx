@@ -275,7 +275,7 @@ export const AllWallpapersView: React.FC<{
             canApply={canApply} applying={applying === entry.id} tabIndex={cell.tabIndex}
             onApply={apply} onDetails={details} onFavorite={favorite} />
         )} />
-      {!emptyLibrary && !entries.some((e) => e.kind === 'wallpaper') && entries.length <= 1 && (search || filter !== 'all') && (
+      {!emptyLibrary && !entries.some((e) => e.kind !== 'photos') && (search || filter !== 'all') && (
         <div className="empty-state" role="status">
           {filter === 'favorites' && !search
             ? <>No favorites yet. Press the star on a wallpaper to keep it here.</>

@@ -59,7 +59,7 @@ const PhotoBadges: React.FC<{ photo: PhotoItem }> = ({ photo }) => (
 const PhotoTileMedia = React.memo(
   ({ photo }: { photo: PhotoItem }) => (
     <>
-      <Thumb src={photoPreviewSrc(photo)} alt={photoAlbumName(photo)} height={112} lazy contain />
+      <Thumb src={photoPreviewSrc(photo, 'tile')} alt={photoAlbumName(photo)} height={112} lazy contain />
       <PhotoBadges photo={photo} />
       <div className="photo-meta">{photoDims(photo)} · {formatBytes(photo.bytes)}</div>
     </>
@@ -633,6 +633,13 @@ export const PhotosApiView: React.FC = () => {
           />
         </div>
 
+        {!!photoStatus?.poolCount && (
+          <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 4 }}>
+            {photoStatus.poolSavedCount ?? 0} of {plural(photoStatus.poolCount, featuredOnly ? 'featured photo' : 'photo')} saved on this computer
+            {(photoStatus.poolSavedCount ?? 0) < photoStatus.poolCount && cached >= maxCache * 0.95
+              ? '. Raise the storage limit to keep more.' : ''}
+          </div>
+        )}
         <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 12 }}>
           {plural(photoStatus?.historyCount ?? 0, 'photo')} shown, {plural(photoStatus?.blacklistCount ?? 0, 'photo')} hidden
         </div>

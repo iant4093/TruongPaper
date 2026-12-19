@@ -622,6 +622,7 @@ mod tests {
             "settings_get",
             "settings_update",
             "show_studio",
+            "get_theme",
         ]
         .iter()
         .map(|c| format!("allow-{}", c.replace('_', "-")))

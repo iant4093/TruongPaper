@@ -463,6 +463,7 @@ export function createMockBackend(
     };
   };
 
+  let mockTheme: string | null = null;
   const findWallpaper = (wallpaperId: unknown) => {
     const w = wallpapers.find((x) => x.wallpaperId === wallpaperId);
     if (!w) throw new Error(`Unknown wallpaper: ${String(wallpaperId)}`);
@@ -470,6 +471,12 @@ export function createMockBackend(
   };
 
   const handlers: Record<Exclude<IpcCommand, ExtraCommand>, (args: Args) => unknown> = {
+    // --- Settings › Theme ---
+    get_theme: () => mockTheme,
+    set_theme: (args) => {
+      mockTheme = String(args.id ?? 'default');
+      return null;
+    },
     // --- Photo API & Cache ---
     photo_get_status: () => photoStatus(),
     photo_list_saved: () => queue,

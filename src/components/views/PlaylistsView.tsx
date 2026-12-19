@@ -150,7 +150,6 @@ export const PlaylistsView: React.FC = () => {
     <div>
       <ViewHeader
         title="Playlists"
-        subtitle="Mix photos and wallpapers. Pick a playlist for each display in Displays."
         actions={
           <>
             <button type="button" className="button" onClick={() => void exportPlaylists()}>

@@ -215,7 +215,6 @@ export const MonitorsView: React.FC = () => {
         {windows && (
           <ToggleRow
             label="Follow the primary display"
-            description="Update the lock screen still when the primary wallpaper changes."
             checked={settings?.syncLockScreen ?? false}
             onChange={(syncLockScreen) => {
               setLockScreenStatus(null);
@@ -223,10 +222,9 @@ export const MonitorsView: React.FC = () => {
             }}
           />
         )}
-        <div className="view-subtitle">
-          Use a still of the selected display’s wallpaper. Workshop items use their preview image.
-          {mac && ' Choose the image in System Settings → Wallpaper. The lock screen keeps that still when TruongPaper rotates.'}
-        </div>
+        {mac && (
+          <div className="view-subtitle">Then choose the image in System Settings → Wallpaper.</div>
+        )}
         <button type="button" className="button" disabled={lockScreenPending || !(photo || wallpaper?.previewPath)}
           onClick={() => void setLockScreen()}>
           <Lock size={14} /> {lockScreenPending ? 'Preparing image…' : mac ? 'Prepare Lock Screen Still' : 'Set Lock Screen Still'}
@@ -236,14 +234,10 @@ export const MonitorsView: React.FC = () => {
 
       <SectionTitle>Several displays</SectionTitle>
       <div className="card" style={{ padding: 16, fontSize: 13 }}>
-        <div style={{ color: 'var(--text-secondary)', marginBottom: 12 }}>
-          Each display keeps its own wallpaper unless you choose otherwise. Photo settings (fit, orientation) are in Photography.
-        </div>
         {settings?.multiMonitorMode !== undefined && (
           <div style={{ marginBottom: 14 }}>
             <ToggleRow
               label="Span one wallpaper across all displays"
-              description="Stretch the selected wallpaper over the combined desktop instead of repeating it on each display."
               checked={settings.multiMonitorMode === 'span'}
               onChange={(span) => report(updateSettings({ multiMonitorMode: span ? 'span' : 'independent' }))}
             />

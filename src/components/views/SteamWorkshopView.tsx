@@ -228,7 +228,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
 export const SteamWorkshopView: React.FC<{ onOpenDetails?: () => void }> = ({ onOpenDetails = () => {} }) => {
   const [tab, setTab] = useState<'discover' | 'installed'>('discover');
   return <div>
-    <ViewHeader title="Workshop" subtitle="Find your next wallpaper." actions={<WorkshopImport />} />
+    <ViewHeader title="Workshop" actions={<WorkshopImport />} />
     <SteamStatusLine />
     <div className="workshop-tabs"><SegmentedControl value={tab} options={[["discover", "Discover"], ["installed", "Installed"]]} onChange={setTab} /></div>
     {tab === 'discover' ? <WorkshopBrowser /> : <InstalledWorkshopView onBrowse={() => setTab('discover')} onOpenDetails={onOpenDetails} />}

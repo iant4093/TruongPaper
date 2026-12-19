@@ -613,7 +613,7 @@ describe('status banner and photo timer', () => {
     expect(options).toContain('Never (manual only)');
     expect(options).not.toContain('1 min');
     fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
-    const { PHOTO_ROTATION_INTERVALS, ROTATION_INTERVALS } = await import('../src/lib/format');
+    const { PHOTO_ROTATION_INTERVALS, ROTATION_INTERVALS } = await import('../src/lib/paperFormat');
     expect(ROTATION_INTERVALS.some((r) => r.seconds === 60)).toBe(true);
     expect(PHOTO_ROTATION_INTERVALS.every((r) => r.seconds === 0 || r.seconds >= 300)).toBe(true);
   });

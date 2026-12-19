@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { RuntimeMemoryUsage } from '../types/ipc';
-import { formatBytes } from '../lib/format';
+import { formatBytes } from '../lib/paperFormat';
 import { usePageVisible } from '../lib/hooks';
 
 /** Poll only one native counter; no process enumeration or system-wide telemetry. */

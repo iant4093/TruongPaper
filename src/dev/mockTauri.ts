@@ -810,7 +810,7 @@ export function createMockBackend(
       return null;
     },
     update_feed_status: () => 'ok',
-    check_update_feed: () => null,
+    check_update_feed: () => ({ available: false, version: null, notes: null }),
     install_native_update: () => null,
     get_auto_update: () => ({ enabled: false, state: 'off', version: null, detail: null }),
     set_auto_update: (args: Args) => ({

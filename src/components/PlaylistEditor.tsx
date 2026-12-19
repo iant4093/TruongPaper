@@ -1,13 +1,14 @@
 // The playlist form, shared by the Playlists page and the details drawer.
 import React, { useCallback, useMemo, useRef } from 'react';
 import { Check } from 'lucide-react';
-import { ROTATION_INTERVALS, TRANSITION_LABEL, WALLPAPER_TYPE_LABEL, wallpaperPreviewSrc } from '../lib/format';
+import { ROTATION_INTERVALS, TRANSITION_LABEL, WALLPAPER_TYPE_LABEL, wallpaperPreviewSrc } from '../lib/paperFormat';
 import { useAppStore } from '../store/useAppStore';
 import { toast } from '../store/feedback';
 import type { Playlist, TransitionType, WallpaperItem } from '../types/ipc';
 import { Dropdown } from './Dropdown';
 import { VirtualGrid } from './VirtualGrid';
-import { SegmentedControl, Thumb } from './ui';
+import { SegmentedControl } from './ui';
+import { Thumb } from './Thumb';
 
 /** "Same as photos" uses the Photography transition. */
 type TransitionChoice = 'photos' | TransitionType;

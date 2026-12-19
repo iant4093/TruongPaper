@@ -2,7 +2,7 @@
 // tests/contextMenu.test.tsx — the app's own right-click menu.
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ContextMenu, contextMenuItems } from '../src/components/ContextMenu';
+import { PaperContextMenu as ContextMenu, contextMenuItems } from '../src/components/PaperContextMenu';
 
 const actions = (over: Partial<Parameters<typeof contextMenuItems>[1]> = {}) => ({
   next: vi.fn(),

@@ -5,7 +5,7 @@ import { Download, LogIn, LogOut, RefreshCw, Upload } from 'lucide-react';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { errorMessage, isCancelMessage, useAppStore } from '../../store/useAppStore';
 import { confirmAction, toast } from '../../store/feedback';
-import { plural } from '../../lib/format';
+import { plural } from '../../lib/paperFormat';
 import {
   appVersion,
   availableUpdate,

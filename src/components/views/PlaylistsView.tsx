@@ -4,7 +4,7 @@ import React, { useRef, useState } from 'react';
 import { save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { Download, Pencil, Plus, Save, Trash2, Upload } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
-import { PLAYLIST_MODE_LABEL, ROTATION_INTERVALS, plural } from '../../lib/format';
+import { PLAYLIST_MODE_LABEL, ROTATION_INTERVALS, plural } from '../../lib/paperFormat';
 import { confirmAction, toast } from '../../store/feedback';
 import type { Playlist, WallpaperPreset } from '../../types/ipc';
 import { SectionTitle, ViewHeader } from '../ui';

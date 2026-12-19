@@ -5,8 +5,8 @@ import { ChevronLeft, ChevronRight, Search, SlidersHorizontal, Star, X } from 'l
 import type { WorkshopBrowsePage, WorkshopBrowseQuery, WorkshopSort } from '../types/ipc';
 import { useAppStore } from '../store/useAppStore';
 import { parseImportLink } from '../lib/importLinks';
-import { Thumb } from './ui';
-import { toAssetUrl, workshopThumbUrl, workshopTypeFromTags } from '../lib/format';
+import { Thumb } from './Thumb';
+import { toAssetUrl, workshopThumbUrl, workshopTypeFromTags } from '../lib/paperFormat';
 import { WorkshopPager, preloadImages } from '../lib/workshopPager';
 
 const DEFAULT_QUERY: WorkshopBrowseQuery = { search: '', sort: 'trending', page: 1, days: 7, tags: [] };

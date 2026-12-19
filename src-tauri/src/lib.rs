@@ -3,6 +3,8 @@ mod about;
 pub mod accent;
 pub mod audio_bridge;
 mod auto_update;
+#[cfg(test)]
+mod command_check;
 pub mod commands;
 pub mod controls;
 pub mod data_dir;
@@ -12,10 +14,10 @@ pub mod desktop_host;
 pub mod error_log;
 pub mod gpu_select;
 pub mod host;
+pub mod main_window;
 pub mod models;
 pub mod photo_caption;
 mod photo_preview;
-mod post_update;
 pub mod power;
 pub mod protocol;
 pub mod quit;
@@ -25,7 +27,10 @@ pub mod secrets;
 pub mod settings_file;
 pub mod smart_pause;
 pub mod state;
+pub mod studio;
 pub mod tray;
+pub mod tray_popover;
+pub mod updater;
 mod wallpaper_preview;
 pub mod wallpaper_webview;
 
@@ -110,9 +115,6 @@ pub(crate) async fn quit_busy_reason(app: tauri::AppHandle) -> Option<String> {
     paper_busy_reason(app).await
 }
 
-/// Argument the login item starts TruongPaper with: wallpapers start, Studio stays hidden.
-const AUTOSTART_ARG: &str = "--autostart";
-
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let clock = StartupClock(std::time::Instant::now());
     // settings.json (theme, last page, last version) before any window asks for it.
@@ -124,17 +126,6 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     ));
     #[cfg(target_os = "macos")]
     quit::install_mac_menu(app.handle())?;
-    // Studio is only built when it is opened, so a login start never loads it. After an in-app
-    // update it opens even if the old copy was started at login.
-    match post_update::take(app.handle()) {
-        Some(post_update::Relaunch::Open) => tray::show_studio(app.handle()),
-        // An automatic update came back as it was: Studio open without taking focus, or not
-        // open at all.
-        Some(post_update::Relaunch::Background) => tray::show_studio_in_background(app.handle()),
-        Some(post_update::Relaunch::Hidden) => {}
-        None if !std::env::args().any(|a| a == AUTOSTART_ARG) => tray::show_studio(app.handle()),
-        None => {}
-    }
     register_bundled_core_assets(app);
     let data_dir::Opened {
         layout,
@@ -146,6 +137,20 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     }
     let _ = home().ensure_dirs();
     app.manage(data_home::DataFolder(layout.home.clone()));
+    // Studio is only built when it is opened, so a login start never loads it. After an in-app
+    // update it opens even if the old copy was started at login. Builds before the TruongPaper
+    // folder left the marker in Tauri's local folder.
+    let relaunch = updater::take_post_update_marker(&layout.data).or_else(|| {
+        app.path()
+            .app_local_data_dir()
+            .ok()
+            .and_then(|dir| updater::take_post_update_marker(&dir))
+    });
+    match relaunch {
+        Some(updater::Relaunch::Background) => studio::show_in_background(app.handle()),
+        relaunch if !main_window::starts_hidden(relaunch) => main_window::show(app.handle()),
+        _ => {}
+    }
     let app_data_dir = layout.data.clone();
     std::fs::create_dir_all(&app_data_dir)?;
     let existing_install = app_data_dir.join(DB_FILE_NAME).is_file();
@@ -262,7 +267,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // is already setting up wgpu and decoding the first photo. Library scans, Steam sync,
     // catalog fetches and cache eviction are not started here at all: they only run when the
     // UI asks for them.
-    tray::setup_system_tray(app.handle())?;
+    studio::setup_tray(app.handle())?;
     controls::register_startup_hotkeys(app.handle(), &hotkeys.0, &hotkeys.1);
     power::start(app.handle());
     smart_pause::spawn(app.handle().clone(), settings, host);
@@ -295,12 +300,6 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// What the main window keeps between launches: size, position and maximized.
-pub(crate) const WINDOW_STATE: tauri_plugin_window_state::StateFlags =
-    tauri_plugin_window_state::StateFlags::SIZE
-        .union(tauri_plugin_window_state::StateFlags::POSITION)
-        .union(tauri_plugin_window_state::StateFlags::MAXIMIZED);
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(log: std::sync::Arc<error_log::ErrorLog>) {
     let context = tauri::generate_context!();
@@ -322,172 +321,150 @@ pub fn run(log: std::sync::Arc<error_log::ErrorLog>) {
         }
         context
     };
-    let app = tauri::Builder::default()
-        // First, as Tauri recommends: a second launch hands over before other plugins start.
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            if !args.iter().any(|a| a == AUTOSTART_ARG) {
-                tray::show_studio(app);
-            }
-        }))
-        .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            Some(vec![AUTOSTART_ARG]),
-        ))
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(
-            tauri_plugin_window_state::Builder::default()
-                .with_state_flags(WINDOW_STATE)
-                .with_filter(|label| label == "main")
-                .build(),
-        )
-        .plugin(
-            tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, shortcut, event| {
-                    controls::on_shortcut(app, shortcut, event.state());
-                })
-                .build(),
-        )
-        .register_asynchronous_uri_scheme_protocol(
-            protocol::WPE_SCHEME,
-            |ctx, request, responder| {
-                let host = ctx
-                    .app_handle()
-                    .try_state::<AppState>()
-                    .map(|s| s.host.clone());
-                let label = ctx.webview_label().to_string();
-                // File reads (videos can be hundreds of MB) stay off the webview thread.
-                tauri::async_runtime::spawn_blocking(move || {
-                    responder.respond(protocol::serve(host.as_deref(), &label, request));
-                });
-            },
-        )
-        .register_asynchronous_uri_scheme_protocol(
-            photo_preview::SCHEME,
-            |ctx, request, responder| {
-                let state = if matches!(ctx.webview_label(), "main" | "tray-popover") {
-                    ctx.app_handle()
-                        .try_state::<PhotoServiceState>()
-                        .map(|state| state.inner().clone())
-                } else {
-                    None
-                };
-                tauri::async_runtime::spawn(async move {
-                    responder.respond(photo_preview::serve(state, request).await);
-                });
-            },
-        )
-        .register_asynchronous_uri_scheme_protocol(
-            wallpaper_preview::SCHEME,
-            |ctx, request, responder| {
-                let preview = if matches!(ctx.webview_label(), "main" | "tray-popover") {
-                    ctx.app_handle()
-                        .try_state::<state::AppState>()
-                        .map(|state| wallpaper_preview::PreviewContext {
-                            db: state.db.clone(),
-                            cache_dir: wallpaper_preview::cache_dir(&state.layout.cache),
-                        })
-                } else {
-                    None
-                };
-                tauri::async_runtime::spawn(async move {
-                    responder.respond(wallpaper_preview::serve(preview, request).await);
-                });
-            },
-        )
-        .setup(move |app| {
-            app.manage(log);
-            setup_app(app)
-        })
-        .invoke_handler(tauri::generate_handler![
-            settings_file::get_theme,
-            settings_file::set_theme,
-            about::about_info,
-            about::open_data_folder,
-            about::open_release_notes,
-            about::take_version_change,
-            // --- Photo API & Cache ---
-            commands::photo::photo_get_status,
-            commands::photo::photo_list_saved,
-            commands::photo::photo_fetch_public_catalog,
-            commands::photo::photo_rotate_next,
-            commands::photo::photo_trigger_refill,
-            commands::photo::photo_retry_now,
-            commands::photo::photo_add_album,
-            commands::photo::photo_list_albums,
-            commands::photo::photo_toggle_album,
-            commands::photo::photo_remove_album,
-            commands::photo::photo_set_filter,
-            commands::photo::photo_set_favorite,
-            commands::photo::photo_apply_favorite,
-            commands::photo::photo_blacklist_and_skip,
-            commands::photo::photo_set_cache_limit,
-            commands::photo::photo_clear_cache,
-            commands::photo::photo_reset_history,
-            // --- Steam Workshop & Wallpaper Engine ---
-            commands::steam::steam_browse_workshop,
-            commands::steam::steam_guest_availability,
-            commands::steam::steam_inspect_url,
-            commands::steam::steam_download_workshop_item,
-            commands::steam::steam_login_qr,
-            commands::steam::steam_login_credentials,
-            commands::steam::steam_submit_2fa_code,
-            commands::steam::steam_logout,
-            commands::steam::steam_cancel_login,
-            commands::steam::steam_cancel_download,
-            commands::steam::steam_account,
-            commands::steam::steam_sync_local_folders,
-            commands::library::library_list_wallpapers,
-            commands::library::library_delete_wallpaper,
-            commands::library::library_import_local,
-            commands::library::library_set_favorite,
-            // --- Monitor, Playback & Property Customization ---
-            commands::monitor::monitors_list,
-            commands::monitor::monitor_apply_wallpaper,
-            commands::lock_screen::wallpaper_set_lock_screen,
-            commands::monitor::monitor_update_property,
-            commands::monitor::monitor_update_adjustments,
-            commands::library::wallpaper_save_preset,
-            commands::library::wallpaper_apply_preset,
-            commands::backup::wallpaper_list_presets,
-            commands::monitor::playback_set_paused,
-            controls::playback_next,
-            controls::show_studio,
-            audio_bridge::audio_capture_status,
-            commands::monitor::monitor_set_volume,
-            commands::monitor::wallpaper_application_approved,
-            commands::monitor::wallpaper_approve_application,
-            // --- Playlists, Auto-Updater & Global Settings ---
-            commands::playlist::playlist_list,
-            commands::playlist::playlist_save,
-            commands::playlist::playlist_delete,
-            commands::settings::settings_get,
-            commands::settings::settings_update,
-            commands::settings::gpu_list_adapters,
-            commands::updater::update_feed_status,
-            commands::updater::check_update_feed,
-            commands::updater::install_native_update,
-            commands::updater::restart_app_after_update,
-            auto_update::get_auto_update,
-            auto_update::set_auto_update,
-            auto_update::set_auto_update_busy,
-            commands::runtime::runtime_get_memory_usage,
-            commands::backup::backup_export,
-            commands::backup::backup_import,
-            commands::backup::playlist_export,
-            quit::request_quit,
-            error_log::log_error,
-            error_log::recent_errors,
-            settings_file::settings_all,
-            settings_file::settings_set,
-        ])
-        .build(context)
-        .expect("error while building TruongPaper Tauri application");
+    let app = main_window::with_standard_plugins(tauri::Builder::default(), |app, _args| {
+        main_window::show(app)
+    })
+    .plugin(
+        tauri_plugin_global_shortcut::Builder::new()
+            .with_handler(|app, shortcut, event| {
+                controls::on_shortcut(app, shortcut, event.state());
+            })
+            .build(),
+    )
+    .register_asynchronous_uri_scheme_protocol(protocol::WPE_SCHEME, |ctx, request, responder| {
+        let host = ctx
+            .app_handle()
+            .try_state::<AppState>()
+            .map(|s| s.host.clone());
+        let label = ctx.webview_label().to_string();
+        // File reads (videos can be hundreds of MB) stay off the webview thread.
+        tauri::async_runtime::spawn_blocking(move || {
+            responder.respond(protocol::serve(host.as_deref(), &label, request));
+        });
+    })
+    .register_asynchronous_uri_scheme_protocol(photo_preview::SCHEME, |ctx, request, responder| {
+        let state = if matches!(ctx.webview_label(), "main" | "tray-popover") {
+            ctx.app_handle()
+                .try_state::<PhotoServiceState>()
+                .map(|state| state.inner().clone())
+        } else {
+            None
+        };
+        tauri::async_runtime::spawn(async move {
+            responder.respond(photo_preview::serve(state, request).await);
+        });
+    })
+    .register_asynchronous_uri_scheme_protocol(
+        wallpaper_preview::SCHEME,
+        |ctx, request, responder| {
+            let preview = if matches!(ctx.webview_label(), "main" | "tray-popover") {
+                ctx.app_handle()
+                    .try_state::<state::AppState>()
+                    .map(|state| wallpaper_preview::PreviewContext {
+                        db: state.db.clone(),
+                        cache_dir: wallpaper_preview::cache_dir(&state.layout.cache),
+                    })
+            } else {
+                None
+            };
+            tauri::async_runtime::spawn(async move {
+                responder.respond(wallpaper_preview::serve(preview, request).await);
+            });
+        },
+    )
+    .setup(move |app| {
+        app.manage(log);
+        setup_app(app)
+    })
+    .invoke_handler(tauri::generate_handler![
+        settings_file::get_theme,
+        settings_file::set_theme,
+        about::about_info,
+        about::open_data_folder,
+        about::open_release_notes,
+        about::take_version_change,
+        // --- Photo API & Cache ---
+        commands::photo::photo_get_status,
+        commands::photo::photo_list_saved,
+        commands::photo::photo_fetch_public_catalog,
+        commands::photo::photo_rotate_next,
+        commands::photo::photo_trigger_refill,
+        commands::photo::photo_retry_now,
+        commands::photo::photo_add_album,
+        commands::photo::photo_list_albums,
+        commands::photo::photo_toggle_album,
+        commands::photo::photo_remove_album,
+        commands::photo::photo_set_filter,
+        commands::photo::photo_set_favorite,
+        commands::photo::photo_apply_favorite,
+        commands::photo::photo_blacklist_and_skip,
+        commands::photo::photo_set_cache_limit,
+        commands::photo::photo_clear_cache,
+        commands::photo::photo_reset_history,
+        // --- Steam Workshop & Wallpaper Engine ---
+        commands::steam::steam_browse_workshop,
+        commands::steam::steam_guest_availability,
+        commands::steam::steam_inspect_url,
+        commands::steam::steam_download_workshop_item,
+        commands::steam::steam_login_qr,
+        commands::steam::steam_login_credentials,
+        commands::steam::steam_submit_2fa_code,
+        commands::steam::steam_logout,
+        commands::steam::steam_cancel_login,
+        commands::steam::steam_cancel_download,
+        commands::steam::steam_account,
+        commands::steam::steam_sync_local_folders,
+        commands::library::library_list_wallpapers,
+        commands::library::library_delete_wallpaper,
+        commands::library::library_import_local,
+        commands::library::library_set_favorite,
+        // --- Monitor; playback and property customization ---
+        commands::monitor::monitors_list,
+        commands::monitor::monitor_apply_wallpaper,
+        commands::lock_screen::wallpaper_set_lock_screen,
+        commands::monitor::monitor_update_property,
+        commands::monitor::monitor_update_adjustments,
+        commands::library::wallpaper_save_preset,
+        commands::library::wallpaper_apply_preset,
+        commands::backup::wallpaper_list_presets,
+        commands::monitor::playback_set_paused,
+        controls::playback_next,
+        controls::show_studio,
+        audio_bridge::audio_capture_status,
+        commands::monitor::monitor_set_volume,
+        commands::monitor::wallpaper_application_approved,
+        commands::monitor::wallpaper_approve_application,
+        // --- Playlists; auto-updater and global settings ---
+        commands::playlist::playlist_list,
+        commands::playlist::playlist_save,
+        commands::playlist::playlist_delete,
+        commands::settings::settings_get,
+        commands::settings::settings_update,
+        commands::settings::gpu_list_adapters,
+        commands::updater::update_feed_status,
+        updater::check_update_feed,
+        commands::updater::install_native_update,
+        commands::updater::restart_app_after_update,
+        auto_update::get_auto_update,
+        auto_update::set_auto_update,
+        auto_update::set_auto_update_busy,
+        commands::runtime::runtime_get_memory_usage,
+        commands::backup::backup_export,
+        commands::backup::backup_import,
+        commands::backup::playlist_export,
+        quit::request_quit,
+        error_log::log_error,
+        error_log::recent_errors,
+        settings_file::settings_all,
+        settings_file::settings_set,
+    ])
+    .build(context)
+    .expect("error while building TruongPaper Tauri application");
 
     app.run(|handle, event| match event {
         #[cfg(target_os = "macos")]
-        tauri::RunEvent::Reopen { .. } => tray::show_studio(handle),
+        // Wallpaper windows count as visible, so Studio opens on every Dock click.
+        tauri::RunEvent::Reopen { .. } => main_window::show(handle),
         // Without Studio, closing the last other window (tray popover, a Web wallpaper) would
         // quit; TruongPaper keeps running in the tray. Quit asks with a code and still exits.
         tauri::RunEvent::ExitRequested {
@@ -508,21 +485,19 @@ mod tests {
 
     /// Command names registered in `generate_handler!` above.
     fn registered_commands() -> BTreeSet<String> {
-        let src = include_str!("lib.rs");
-        let start = src.find("generate_handler![").expect("handler list") + 18;
-        let end = start + src[start..].find(']').expect("handler list end");
-        src[start..end]
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with("//"))
-            .map(|l| {
-                l.trim_end_matches(',')
-                    .rsplit("::")
-                    .next()
-                    .unwrap()
-                    .to_string()
-            })
-            .collect()
+        crate::command_check::registered_commands(include_str!("lib.rs"))
+    }
+
+    #[test]
+    fn every_command_is_registered_listed_and_allowed() {
+        crate::command_check::check(
+            include_str!("lib.rs"),
+            include_str!("../build.rs"),
+            &[
+                include_str!("../capabilities/main.json"),
+                include_str!("../capabilities/tray.json"),
+            ],
+        );
     }
 
     /// The frontend's IPC registry (`src/types/ipc.ts`), the single list of commands and events.
@@ -616,17 +591,7 @@ mod tests {
 
     /// Command names in the `APP_COMMANDS` app ACL manifest of `build.rs`.
     fn manifest_commands() -> BTreeSet<String> {
-        let src = include_str!("../build.rs");
-        let start = src
-            .find("APP_COMMANDS: &[&str] = &[")
-            .expect("APP_COMMANDS");
-        let end = start + src[start..].find("];").expect("APP_COMMANDS end");
-        src[start..end]
-            .split('"')
-            .skip(1)
-            .step_by(2)
-            .map(str::to_string)
-            .collect()
+        crate::command_check::manifest_commands(include_str!("../build.rs"))
     }
 
     #[test]

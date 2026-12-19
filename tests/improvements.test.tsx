@@ -8,7 +8,7 @@ import { installBrowserPreviewMocksIfNeeded } from '../src/dev/mockTauri';
 import { App } from '../src/App';
 import { TrayApp } from '../src/tray/TrayApp';
 import { useAppStore } from '../src/store/useAppStore';
-import { OFFLINE_NOTICE } from '../src/lib/format';
+import { OFFLINE_NOTICE } from '../src/lib/paperFormat';
 import { WriteQueue } from '../src/lib/writeQueue';
 
 /** Wallpaper tiles (focusable, not clickable: the highlight marks the current wallpaper). */

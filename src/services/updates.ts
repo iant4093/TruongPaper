@@ -37,7 +37,26 @@ export function onUpdateChange(fn: (u: AvailableUpdate | null) => void) {
   return () => listeners.delete(fn);
 }
 
-const checkFeed = () => invoke<AvailableUpdate | null>('check_update_feed');
+interface UpdateFeedStatus {
+  available: boolean;
+  version: string | null;
+  notes: string | null;
+}
+
+/** The shared `check_update_feed` answers instead of failing; a failed check is thrown here. */
+async function checkFeed(): Promise<AvailableUpdate | null> {
+  const feed = await invoke<UpdateFeedStatus>('check_update_feed');
+  if (feed.available && feed.version) {
+    return {
+      version: feed.version,
+      currentVersion: await appVersion(),
+      date: null,
+      notes: feed.notes,
+    };
+  }
+  if (feed.notes) throw new Error(feed.notes);
+  return null;
+}
 
 async function checkWithDiagnosis(): Promise<AvailableUpdate | null> {
   try {

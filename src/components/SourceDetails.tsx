@@ -2,7 +2,7 @@
 // changed right there instead of on another page.
 import React, { useEffect, useState } from 'react';
 import { SkipForward, Trash2 } from 'lucide-react';
-import { FIT_MODE_HINT, FIT_MODE_LABEL, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, TRANSITION_LABEL, plural } from '../lib/format';
+import { FIT_MODE_HINT, FIT_MODE_LABEL, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, TRANSITION_LABEL, plural } from '../lib/paperFormat';
 import { useAppStore } from '../store/useAppStore';
 import { confirmAction, toast } from '../store/feedback';
 import type { FilterMode, FitMode, Playlist, TransitionType } from '../types/ipc';

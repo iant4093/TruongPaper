@@ -15,15 +15,6 @@ pub(crate) fn installing() -> bool {
     INSTALLING.load(Ordering::SeqCst)
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FeedUpdate {
-    pub version: String,
-    pub current_version: String,
-    pub date: Option<String>,
-    pub notes: Option<String>,
-}
-
 /// Why an install stopped. `hosts_stopped` tells the Studio that the desktop wallpapers are
 /// already gone, so it has to restart the app to bring them back.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -40,27 +31,6 @@ impl InstallError {
             hosts_stopped: false,
         }
     }
-}
-
-/// Reads `latest.json` and returns the newer release it offers, if any.
-#[tauri::command]
-pub async fn check_update_feed(app: AppHandle) -> Result<Option<FeedUpdate>, String> {
-    let updater = app
-        .updater_builder()
-        .timeout(FEED_TIMEOUT)
-        .build()
-        .map_err(|e| e.to_string())?;
-    let update = updater.check().await.map_err(|e| e.to_string())?;
-    Ok(update.map(|u| FeedUpdate {
-        date: u
-            .raw_json
-            .get("pub_date")
-            .and_then(|d| d.as_str())
-            .map(str::to_owned),
-        version: u.version,
-        current_version: u.current_version,
-        notes: u.body,
-    }))
 }
 
 /// Downloads and verifies the update, detaches the wallpaper hosts, installs and restarts.
@@ -161,14 +131,14 @@ pub(crate) async fn install_update(app: AppHandle, auto: bool) -> Result<(), Ins
         .await;
     // The copy that starts after the install opens Studio again, or opens as it was after an
     // automatic update.
-    crate::post_update::mark(&app, hidden);
+    mark_relaunch(&app, hidden);
     if let Err(e) = update.install(bytes) {
-        crate::post_update::clear(&app);
+        clear_relaunch(&app);
         if let (Some(hidden), Some(au)) = (hidden, &auto_updater) {
             // The wallpapers are already gone and nobody is at the computer to restart the app:
             // restart it now, and wait hours before trying this version again.
             au.record_failure(&update.version, &e.to_string());
-            crate::post_update::mark(&app, Some(hidden));
+            mark_relaunch(&app, Some(hidden));
             relaunch_after_update(&app, true);
         }
         return Err(InstallError {
@@ -220,70 +190,36 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
 /// launch the `.app` bundle with plain `/usr/bin/open` (no `-n`) so the pinned Dock tile is reused.
 #[tauri::command]
 pub fn restart_app_after_update(app: tauri::AppHandle) {
-    crate::post_update::mark(&app, None);
+    mark_relaunch(&app, None);
     relaunch_after_update(&app, false);
 }
 
-/// `background` (an automatic update) starts the new copy without bringing it to the front.
+/// Shuts the wallpaper hosts down and starts the new copy (the shared relaunch keeps the macOS
+/// Dock tile). `background` (an automatic update) starts it without taking focus.
 fn relaunch_after_update(app: &tauri::AppHandle, background: bool) -> ! {
     if let Some(state) = app.try_state::<crate::AppState>() {
         state.shutdown_now();
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = background;
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(exe) = tauri::process::current_binary(&app.env()) {
-            if let Some(bundle_root) = macos_app_bundle_root(&exe) {
-                use std::os::unix::process::CommandExt;
-                use std::process::{Command, Stdio};
-
-                let pid = std::process::id().to_string();
-                let script = "pid=\"$1\"; app=\"$2\"; i=0; \
-                              while [ \"$i\" -lt 200 ] && kill -0 \"$pid\" 2>/dev/null; do \
-                                sleep 0.05; i=$((i + 1)); \
-                              done; \
-                              /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$app\" >/dev/null 2>&1 || true; \
-                              if [ \"$3\" = 1 ]; then /usr/bin/open -g \"$app\"; else /usr/bin/open \"$app\"; fi";
-                let spawned = Command::new("/bin/sh")
-                    .arg("-c")
-                    .arg(script)
-                    .arg("--")
-                    .arg(&pid)
-                    .arg(&bundle_root)
-                    .arg(if background { "1" } else { "0" })
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .process_group(0)
-                    .spawn();
-                if spawned.is_ok() {
-                    app.cleanup_before_exit();
-                    std::process::exit(0);
-                }
-            }
-        }
-    }
-
-    app.restart();
+    crate::updater::relaunch_after_update(app, background)
 }
 
-#[cfg(target_os = "macos")]
-fn macos_app_bundle_root(exe: &std::path::Path) -> Option<std::path::PathBuf> {
-    use std::ffi::OsStr;
-    use std::path::Component;
+const POST_UPDATE_MARKER: &str = "post_update_relaunch";
 
-    let macos_dir = exe.parent()?;
-    if macos_dir.components().next_back() != Some(Component::Normal(OsStr::new("MacOS"))) {
-        return None;
+/// Tells the next start how to open (`updater::take_post_update_marker` reads it): the Studio
+/// for an update the user started, or as it was for an automatic one (`Some(hidden)`).
+fn mark_relaunch(app: &tauri::AppHandle, auto: Option<bool>) {
+    if let Some(state) = app.try_state::<crate::AppState>() {
+        let contents: &[u8] = match auto {
+            None => b"1",
+            Some(false) => b"background",
+            Some(true) => b"hidden",
+        };
+        let _ = std::fs::write(state.app_data_dir.join(POST_UPDATE_MARKER), contents);
     }
-    let contents_dir = macos_dir.parent()?;
-    if contents_dir.components().next_back() != Some(Component::Normal(OsStr::new("Contents"))) {
-        return None;
+}
+
+fn clear_relaunch(app: &tauri::AppHandle) {
+    if let Some(state) = app.try_state::<crate::AppState>() {
+        let _ = std::fs::remove_file(state.app_data_dir.join(POST_UPDATE_MARKER));
     }
-    let bundle_root = contents_dir.parent()?;
-    if bundle_root.extension() != Some(OsStr::new("app")) {
-        return None;
-    }
-    Some(bundle_root.to_path_buf())
 }

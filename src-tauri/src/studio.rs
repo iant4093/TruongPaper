@@ -1,0 +1,99 @@
+//! Studio, TruongPaper's main window: built from its `tauri.conf.json` entry on first open
+//! (`create: false`), so a login start never loads its web view, and the tray's own items.
+
+use tauri::{AppHandle, Listener, Manager, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+
+use crate::tray::Item;
+
+const STUDIO_LABEL: &str = "main";
+
+/// Studio, built on first use. Closing it hides it: the tray keeps running.
+pub fn window(app: &AppHandle) -> Option<WebviewWindow> {
+    if let Some(window) = app.get_webview_window(STUDIO_LABEL) {
+        return Some(window);
+    }
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == STUDIO_LABEL)?
+        .clone();
+    let window = WebviewWindowBuilder::from_config(app, &config)
+        .and_then(|builder| builder.build())
+        .map_err(|err| tracing::warn!("studio window: {err}"))
+        .ok()?;
+    let studio = window.clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            crate::main_window::hide_to_tray(&studio);
+        }
+    });
+    Some(window)
+}
+
+/// Opens Studio without taking focus from what the user is doing.
+pub fn show_in_background(app: &AppHandle) {
+    if let Some(window) = window(app) {
+        let _ = window.show();
+    }
+}
+
+const NEXT_ID: &str = "next_wallpaper";
+const PAUSE_ID: &str = "toggle_pause";
+
+/// Label of the tray's pause item: resuming only when every connected display is paused (the
+/// condition `controls::toggle_pause_now` uses).
+pub fn pause_label(all_paused: bool) -> &'static str {
+    if all_paused {
+        "Resume All Displays"
+    } else {
+        "Pause All Displays"
+    }
+}
+
+fn all_paused(app: &AppHandle) -> bool {
+    let Some(state) = app.try_state::<crate::AppState>() else {
+        return false;
+    };
+    let monitors = crate::commands::monitor::live_monitors(app);
+    if monitors.is_empty() {
+        state.host.user_paused("")
+    } else {
+        monitors.iter().all(|m| state.host.user_paused(&m.id))
+    }
+}
+
+fn tray_items(app: &AppHandle) -> Vec<Item> {
+    vec![
+        Item::new(NEXT_ID, "Next Wallpaper"),
+        Item::new(PAUSE_ID, pause_label(all_paused(app))),
+    ]
+}
+
+/// The tray icon with Open, Next Wallpaper, Pause or Resume All Displays and Quit. Next and
+/// Pause run the same Rust handlers as the global hotkeys, so they work with Studio closed.
+pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    crate::tray::setup(app, &tray_items(app), |app, id| match id {
+        NEXT_ID => crate::controls::next_wallpaper(app),
+        PAUSE_ID => crate::controls::toggle_pause(app),
+        _ => {}
+    })?;
+    let handle = app.clone();
+    app.listen(crate::models::EVENT_PLAYBACK_PAUSE_CHANGED, move |_| {
+        let _ = crate::tray::set_items(&handle, &tray_items(&handle));
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pause_item_says_all_displays() {
+        assert_eq!(pause_label(false), "Pause All Displays");
+        assert_eq!(pause_label(true), "Resume All Displays");
+    }
+}

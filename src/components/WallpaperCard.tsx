@@ -1,6 +1,6 @@
 import React from 'react';
 import { AudioLines, Check, Info, Star } from 'lucide-react';
-import { Thumb } from './ui';
+import { Thumb } from './Thumb';
 
 export interface WallpaperCardProps {
   /** Passed back to every handler, so parents can use one stable callback for all cards. */

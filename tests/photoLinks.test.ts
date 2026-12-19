@@ -1,6 +1,6 @@
 // tests/photoLinks.test.ts — album names and album links shown for photos.
 import { describe, expect, it } from 'vitest';
-import { photoAlbumTitle, safeAlbumUrl, workshopThumbUrl } from '../src/lib/format';
+import { photoAlbumTitle, safeAlbumUrl, workshopThumbUrl } from '../src/lib/paperFormat';
 import { CancelledError, toast, useFeedback } from '../src/store/feedback';
 
 describe('photo album helpers', () => {

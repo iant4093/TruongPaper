@@ -8,7 +8,7 @@ import { WallpaperCard } from '../WallpaperCard';
 import { VirtualGrid } from '../VirtualGrid';
 import { isCancelMessage, useAppStore } from '../../store/useAppStore';
 import { toast } from '../../store/feedback';
-import { WALLPAPER_TYPE_LABEL, wallpaperPreviewSrc } from '../../lib/format';
+import { WALLPAPER_TYPE_LABEL, wallpaperPreviewSrc } from '../../lib/paperFormat';
 import { useSlashToFocus } from '../../lib/hooks';
 import type { WallpaperItem } from '../../types/ipc';
 import { SectionTitle, SegmentedControl, ViewHeader } from '../ui';

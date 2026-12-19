@@ -28,9 +28,12 @@ async function freshModule(): Promise<UpdatesModule> {
 const UPDATE = {
   version: '1.1.0',
   currentVersion: '1.0.0',
-  date: '2025-01-02T00:00:00Z',
+  date: null,
   notes: 'Faster Liquid Glass transitions',
 };
+/** What `check_update_feed` answers. */
+const FEED = { available: true, version: UPDATE.version, notes: UPDATE.notes };
+const NO_UPDATE = { available: false, version: null, notes: null };
 
 /** Routes `invoke` by command; `feed` answers `check_update_feed`. */
 function backend(feed: () => unknown, install: () => unknown = async () => undefined) {
@@ -59,7 +62,7 @@ describe('services/updates', () => {
 
   it('returns null and notifies listeners when no update is available', async () => {
     const m = await freshModule();
-    backend(() => null);
+    backend(() => NO_UPDATE);
     const seen: unknown[] = [];
     m.onUpdateChange((u) => seen.push(u));
     await expect(m.checkForUpdate()).resolves.toBeNull();
@@ -70,7 +73,7 @@ describe('services/updates', () => {
 
   it('keeps an available update and lets listeners unsubscribe', async () => {
     const m = await freshModule();
-    backend(() => UPDATE);
+    backend(() => FEED);
     const listener = vi.fn();
     const off = m.onUpdateChange(listener);
     const info = await m.checkForUpdate();
@@ -88,7 +91,7 @@ describe('services/updates', () => {
     backend(() => {
       calls += 1;
       if (calls === 1) throw 'network';
-      return UPDATE;
+      return FEED;
     });
     const p = m.checkForUpdate();
     await vi.advanceTimersByTimeAsync(1500);
@@ -131,7 +134,7 @@ describe('services/updates', () => {
   it('installs in Rust and passes the download progress on', async () => {
     const m = await freshModule();
     backend(
-      () => UPDATE,
+      () => FEED,
       async () => {
         progressHandler?.({ payload: { downloaded: 100, total: 300 } });
         progressHandler?.({ payload: { downloaded: 300, total: 300 } });
@@ -151,7 +154,7 @@ describe('services/updates', () => {
   it('relaunches (wallpapers come back) and reports the error when install fails', async () => {
     const m = await freshModule();
     backend(
-      () => UPDATE,
+      () => FEED,
       () => {
         throw { message: 'admin prompt cancelled', hostsStopped: true };
       },
@@ -165,7 +168,7 @@ describe('services/updates', () => {
   it('does not relaunch when macOS could not put the previous app back', async () => {
     const m = await freshModule();
     backend(
-      () => UPDATE,
+      () => FEED,
       () => {
         throw { message: 'failed to install the update and to restore the previous app, which was left at /tmp/x', hostsStopped: true };
       },
@@ -179,7 +182,7 @@ describe('services/updates', () => {
   it('keeps the wallpapers running when the download fails', async () => {
     const m = await freshModule();
     backend(
-      () => UPDATE,
+      () => FEED,
       () => {
         throw { message: 'network down', hostsStopped: false };
       },

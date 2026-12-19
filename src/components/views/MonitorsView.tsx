@@ -4,7 +4,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Copy, Lock } from 'lucide-react';
 import { currentWallpaperForMonitor, useAppStore } from '../../store/useAppStore';
-import { sourceFromKey, sourceKey } from '../../lib/format';
+import { sourceFromKey, sourceKey } from '../../lib/paperFormat';
 import { toast } from '../../store/feedback';
 import { Dropdown } from '../Dropdown';
 import type { MonitorInfo, WallpaperSource } from '../../types/ipc';

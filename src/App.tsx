@@ -1,7 +1,7 @@
 import { Dropdown } from './components/Dropdown';
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Gamepad2, Images, LayoutGrid, ListMusic, Monitor, Settings as SettingsIcon, X } from 'lucide-react';
-import { ContextMenu } from './components/ContextMenu';
+import { PaperContextMenu } from './components/PaperContextMenu';
 import { DetailsDrawer } from './components/DetailsDrawer';
 import { FeedbackHost, StatusBanner } from './components/Feedback';
 import { PlaybackBar } from './components/PlaybackBar';
@@ -227,7 +227,7 @@ export const App: React.FC = () => {
       </Suspense>
       <WhatsNewNotice appName="TruongPaper" />
       <FeedbackHost floatingToasts={false} />
-      <ContextMenu onOpenSettings={openSettings} />
+      <PaperContextMenu onOpenSettings={openSettings} />
       <aside className="app-sidebar">
         {/* Windows keeps its window buttons top-right, so the sidebar needs no title bar row. */}
         {!windowsCaption && <div className="sidebar-titlebar" data-tauri-drag-region>{!nativeMacTitlebar && <WindowControls />}</div>}

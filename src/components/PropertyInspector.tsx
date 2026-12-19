@@ -4,7 +4,7 @@ import React, { useEffect, useMemo, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { ColorPicker, normalizeHex } from './ColorPicker';
-import { FIT_MODE_LABEL } from '../lib/format';
+import { FIT_MODE_LABEL } from '../lib/paperFormat';
 import { adjustmentWriteKey, propertyWriteKey, wallpaperWrites } from '../lib/writeQueue';
 import type {
   FitMode,

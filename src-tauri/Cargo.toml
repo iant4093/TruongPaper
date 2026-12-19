@@ -113,7 +113,7 @@ rquickjs = { version = "0.8", features = ["classes", "array-buffer", "loader", "
 keyvalues-parser = "0.2"
 notify = { version = "8.0", default-features = false, features = ["macos_fsevent"] }
 raw-window-handle = "0.6"
-tauri = { version = "2.2", features = ["macos-private-api", "tray-icon", "protocol-asset"] }
+tauri = { version = "2.2", features = ["macos-private-api", "tray-icon", "protocol-asset", "image-png"] }
 tauri-plugin-shell = "2.2"
 tauri-plugin-dialog = "2.2"
 tauri-plugin-autostart = "2.2"

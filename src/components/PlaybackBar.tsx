@@ -3,10 +3,10 @@ import { MonitorOff, Pause, Play, SkipForward } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { currentWallpaperForMonitor, useAppStore } from '../store/useAppStore';
 import { toast } from '../store/feedback';
-import { photoAlbumTitle, photoPreviewSrc, wallpaperPreviewSrc } from '../lib/format';
+import { photoAlbumTitle, photoPreviewSrc, wallpaperPreviewSrc } from '../lib/paperFormat';
 import type { WallpaperSource } from '../types/ipc';
 import { LoadErrorCard } from './LoadErrorCard';
-import { Thumb } from './ui';
+import { Thumb } from './Thumb';
 
 /** Everything the bar shows, derived to primitives so unrelated store updates do not re-render it. */
 function usePlaybackInfo() {

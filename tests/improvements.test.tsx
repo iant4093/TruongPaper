@@ -359,12 +359,10 @@ describe('playbackSpeed above 2', () => {
       render(<App />);
     });
     await act(async () => {
-      useAppStore
-        .getState()
-        .setLocalWallpaperAdjustments(NEON, {
-          ...useAppStore.getState().wallpapers.find((w) => w.wallpaperId === NEON)!.adjustments,
-          playbackSpeed: 3,
-        });
+      useAppStore.getState().setLocalWallpaperAdjustments(NEON, {
+        ...useAppStore.getState().wallpapers.find((w) => w.wallpaperId === NEON)!.adjustments,
+        playbackSpeed: 3,
+      });
       fireEvent.click(await screen.findByRole('button', { name: 'Details for Neon Rain City' }));
     });
     expect(screen.getByText('3.00x')).toBeTruthy();

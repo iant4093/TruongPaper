@@ -5,7 +5,15 @@ import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { open } from '@tauri-apps/plugin-shell';
 import { Thumb } from '../components/Thumb';
-import { OFFLINE_NOTICE, formatBytes, photoAlbumTitle, photoPreviewSrc, safeAlbumUrl, WALLPAPER_TYPE_LABEL, wallpaperPreviewSrc } from '../lib/paperFormat';
+import {
+  OFFLINE_NOTICE,
+  formatBytes,
+  photoAlbumTitle,
+  photoPreviewSrc,
+  safeAlbumUrl,
+  WALLPAPER_TYPE_LABEL,
+  wallpaperPreviewSrc,
+} from '../lib/paperFormat';
 import { currentWallpaperForMonitor, useAppStore } from '../store/useAppStore';
 import type { WallpaperSource } from '../types/ipc';
 import { LoadErrorCard } from '../components/LoadErrorCard';
@@ -59,7 +67,9 @@ export const TrayApp: React.FC = () => {
       .onFocusChanged(({ payload: focused }) => {
         if (focused) {
           // Only what changes while the popover is closed; library and settings arrive by event.
-          refreshLive().then(() => setActionError(null)).catch((error) => setActionError(String(error)));
+          refreshLive()
+            .then(() => setActionError(null))
+            .catch((error) => setActionError(String(error)));
           nextRef.current?.focus();
         }
       })
@@ -77,21 +87,30 @@ export const TrayApp: React.FC = () => {
   // Escape closes the popover.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') void getCurrentWebviewWindow().hide().catch(() => {});
+      if (event.key === 'Escape')
+        void getCurrentWebviewWindow()
+          .hide()
+          .catch(() => {});
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, []);
 
-  const activeMonitor = monitors.find((monitor) => monitor.monitorId === selectedMonitorId) ?? monitors[0];
+  const activeMonitor =
+    monitors.find((monitor) => monitor.monitorId === selectedMonitorId) ?? monitors[0];
   const activeMonitorId = activeMonitor?.monitorId;
   const isPaused = activeMonitor?.userPaused ?? false;
-  const { wallpaper: currentWallpaper, photo: currentPhoto } =
-    currentWallpaperForMonitor(activeMonitor, wallpapers, photoStatus);
+  const { wallpaper: currentWallpaper, photo: currentPhoto } = currentWallpaperForMonitor(
+    activeMonitor,
+    wallpapers,
+    photoStatus,
+  );
   const isPlaylist = activeMonitor?.activeSource.kind === 'playlist';
   const canRotate = isPlaylist || activeMonitor?.activeSource.kind === 'photo_api';
   const albumTitles = useAppStore((s) => s.photoStatus?.albumTitles);
-  const currentTitle = currentWallpaper?.title ?? (currentPhoto ? photoAlbumTitle(currentPhoto, albumTitles) : 'No wallpaper selected');
+  const currentTitle =
+    currentWallpaper?.title ??
+    (currentPhoto ? photoAlbumTitle(currentPhoto, albumTitles) : 'No wallpaper selected');
   const currentPreview = wallpaperPreviewSrc(currentWallpaper) || photoPreviewSrc(currentPhoto);
   const currentDetails = currentWallpaper
     ? `${WALLPAPER_TYPE_LABEL[currentWallpaper.type]} · ${formatBytes(currentWallpaper.bytes)}`
@@ -101,7 +120,7 @@ export const TrayApp: React.FC = () => {
 
   const loadFailure = activeMonitorId ? wallpaperErrors[activeMonitorId] : undefined;
   const failedTitle = loadFailure
-    ? wallpapers.find((w) => w.wallpaperId === loadFailure.wallpaperId)?.title ?? 'Wallpaper'
+    ? (wallpapers.find((w) => w.wallpaperId === loadFailure.wallpaperId)?.title ?? 'Wallpaper')
     : '';
   const retryLoad = () => {
     if (!activeMonitor || !loadFailure) return;
@@ -127,14 +146,34 @@ export const TrayApp: React.FC = () => {
   const togglePause = async () => {
     if (!activeMonitorId) return;
     setActionError(null);
-    try { await setPlaybackPaused(!isPaused, activeMonitorId); }
-    catch (error) { setActionError(String(error)); }
+    try {
+      await setPlaybackPaused(!isPaused, activeMonitorId);
+    } catch (error) {
+      setActionError(String(error));
+    }
   };
 
   return (
-    <div className="app-window-frame tray-shell" style={{ width: 360, height: 480, padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
-
-      <div style={{ position: 'relative', zIndex: 1, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+    <div
+      className="app-window-frame tray-shell"
+      style={{
+        width: 360,
+        height: 480,
+        padding: 14,
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 10,
+      }}
+    >
+      <div
+        style={{
+          position: 'relative',
+          zIndex: 1,
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+        }}
+      >
         <strong style={{ fontSize: 15, letterSpacing: '-0.01em' }}>TruongPaper</strong>
         <div style={{ display: 'flex', gap: 6 }}>
           <button
@@ -146,7 +185,9 @@ export const TrayApp: React.FC = () => {
               try {
                 await invoke('show_studio');
                 await getCurrentWebviewWindow().hide();
-              } catch (error) { setActionError(String(error)); }
+              } catch (error) {
+                setActionError(String(error));
+              }
             }}
           >
             Studio
@@ -155,8 +196,13 @@ export const TrayApp: React.FC = () => {
       </div>
 
       {monitors.length > 1 && (
-        <Dropdown label="Display" className="tray-display" value={activeMonitorId ?? ''}
-          options={monitors.map((m) => [m.monitorId, m.name] as const)} onChange={selectMonitor} />
+        <Dropdown
+          label="Display"
+          className="tray-display"
+          value={activeMonitorId ?? ''}
+          options={monitors.map((m) => [m.monitorId, m.name] as const)}
+          onChange={selectMonitor}
+        />
       )}
 
       <div className="card tray-wallpaper-card">
@@ -191,7 +237,13 @@ export const TrayApp: React.FC = () => {
               disabled={!activeMonitorId || switching}
               onClick={() => void showPhotos()}
             >
-              {switching ? 'Loading…' : isPlaylist ? 'Next in playlist' : canRotate ? 'Next photo' : 'Use photos'}
+              {switching
+                ? 'Loading…'
+                : isPlaylist
+                  ? 'Next in playlist'
+                  : canRotate
+                    ? 'Next photo'
+                    : 'Use photos'}
             </button>
           </div>
 
@@ -201,7 +253,9 @@ export const TrayApp: React.FC = () => {
                 type="button"
                 className="button"
                 style={{ flex: 1 }}
-                onClick={() => run(() => setPhotoFavorite(currentPhoto.id, !currentPhoto.isFavorite))}
+                onClick={() =>
+                  run(() => setPhotoFavorite(currentPhoto.id, !currentPhoto.isFavorite))
+                }
               >
                 {currentPhoto.isFavorite ? '★ Favorited' : '☆ Favorite'}
               </button>
@@ -224,10 +278,19 @@ export const TrayApp: React.FC = () => {
             </div>
           )}
           {loadFailure && activeMonitorId && (
-            <LoadErrorCard className="tray-load-error" title={failedTitle} message={loadFailure.message}
-              onRetry={retryLoad} onDismiss={() => dismissWallpaperError(activeMonitorId)} />
+            <LoadErrorCard
+              className="tray-load-error"
+              title={failedTitle}
+              message={loadFailure.message}
+              onRetry={retryLoad}
+              onDismiss={() => dismissWallpaperError(activeMonitorId)}
+            />
           )}
-          {actionError && <div className="tray-wallpaper-error" role="alert" title={actionError}>{actionError}</div>}
+          {actionError && (
+            <div className="tray-wallpaper-error" role="alert" title={actionError}>
+              {actionError}
+            </div>
+          )}
         </div>
       </div>
 
@@ -237,7 +300,13 @@ export const TrayApp: React.FC = () => {
           {photoStatus.offline && (
             <div className="tray-offline" role="status">
               {OFFLINE_NOTICE}{' '}
-              <button type="button" className="button button-quiet" onClick={() => run(retryPhotoNow)}>Retry now</button>
+              <button
+                type="button"
+                className="button button-quiet"
+                onClick={() => run(retryPhotoNow)}
+              >
+                Retry now
+              </button>
             </div>
           )}
         </div>

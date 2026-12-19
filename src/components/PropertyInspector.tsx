@@ -6,11 +6,7 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { ColorPicker, normalizeHex } from './ColorPicker';
 import { FIT_MODE_LABEL } from '../lib/paperFormat';
 import { adjustmentWriteKey, propertyWriteKey, wallpaperWrites } from '../lib/writeQueue';
-import type {
-  FitMode,
-  ProjectJsonSchema,
-  UniversalAdjustments,
-} from '../types/ipc';
+import type { FitMode, ProjectJsonSchema, UniversalAdjustments } from '../types/ipc';
 
 const SCENE_FIT_OPTIONS = Object.entries(FIT_MODE_LABEL) as [FitMode, string][];
 
@@ -55,7 +51,7 @@ export function hexToWeColor(hex: string): string {
  */
 export function evaluatePropertyCondition(
   condition: string | undefined,
-  currentValues: Record<string, string | number | boolean>
+  currentValues: Record<string, string | number | boolean>,
 ): boolean {
   if (!condition || condition.trim() === '') return true;
 
@@ -74,9 +70,7 @@ export function evaluatePropertyCondition(
       if (atom === 'false' || atom === '0') return false;
 
       // Match comparison operators: ==, !=, >=, <=, >, <
-      const match = atom.match(
-        /^(!?)([a-zA-Z0-9_]+)(?:\.value)?\s*(?:(==|!=|>=|<=|>|<)\s*(.+))?$/
-      );
+      const match = atom.match(/^(!?)([a-zA-Z0-9_]+)(?:\.value)?\s*(?:(==|!=|>=|<=|>|<)\s*(.+))?$/);
       if (!match) return true; // Fail open so controls are never accidentally hidden
 
       const [, negated, propKey, op, rhsRaw] = match;
@@ -125,15 +119,19 @@ export function evaluatePropertyCondition(
 export function resolveLocalizedText(
   rawText: string | undefined,
   project: ProjectJsonSchema,
-  locale = 'en-us'
+  locale = 'en-us',
 ): string {
   if (!rawText) return '';
   const localization = project.general?.localization;
   const translated = localization?.[locale]?.[rawText] ?? localization?.['en-us']?.[rawText];
   const text = (translated ?? rawText).replace(/<[^>]+>/g, '').trim();
   if (!translated && /^ui_browse_properties_[a-z0-9_]+$/i.test(text)) {
-    return text.replace(/^ui_browse_properties_/i, '').split('_').filter(Boolean)
-      .map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(' ');
+    return text
+      .replace(/^ui_browse_properties_/i, '')
+      .split('_')
+      .filter(Boolean)
+      .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+      .join(' ');
   }
   return text;
 }
@@ -180,10 +178,13 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
   adjustmentsRef.current = adjustments;
 
   // Send anything still waiting in the debounce window when the inspector goes away.
-  useEffect(() => () => {
-    wallpaperWrites.flush(`prop:${wallpaperId}:`);
-    wallpaperWrites.flush(adjustmentWriteKey(wallpaperId));
-  }, [wallpaperId]);
+  useEffect(
+    () => () => {
+      wallpaperWrites.flush(`prop:${wallpaperId}:`);
+      wallpaperWrites.flush(adjustmentWriteKey(wallpaperId));
+    },
+    [wallpaperId],
+  );
 
   const flushWrites = () => {
     wallpaperWrites.flush(`prop:${wallpaperId}:`);
@@ -196,7 +197,9 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
     onPropertyChange(key, val);
     const writeKey = propertyWriteKey(wallpaperId, key);
     wallpaperWrites
-      .schedule(writeKey, () => invoke('monitor_update_property', { wallpaperId, propKey: key, propValue: val }))
+      .schedule(writeKey, () =>
+        invoke('monitor_update_property', { wallpaperId, propKey: key, propValue: val }),
+      )
       .catch((error) => onWriteErrorRef.current?.(error));
     if (immediate) wallpaperWrites.flush(writeKey);
   };
@@ -208,7 +211,9 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
     onAdjustmentChange(next);
     const writeKey = adjustmentWriteKey(wallpaperId);
     wallpaperWrites
-      .schedule(writeKey, () => invoke('monitor_update_adjustments', { wallpaperId, adjustments: next }))
+      .schedule(writeKey, () =>
+        invoke('monitor_update_adjustments', { wallpaperId, adjustments: next }),
+      )
       .catch((error) => onWriteErrorRef.current?.(error));
     if (immediate) wallpaperWrites.flush(writeKey);
   };
@@ -231,7 +236,9 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
         <label className="property-field">
           <span className="property-row">
             <span>Master Volume</span>
-            <span className="property-value" aria-hidden="true">{Math.round(adjustments.volume * 100)}%</span>
+            <span className="property-value" aria-hidden="true">
+              {Math.round(adjustments.volume * 100)}%
+            </span>
           </span>
           <input
             type="range"
@@ -247,7 +254,9 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
         <label className="property-field">
           <span className="property-row">
             <span>Playback Speed</span>
-            <span className="property-value" aria-hidden="true">{adjustments.playbackSpeed.toFixed(2)}x</span>
+            <span className="property-value" aria-hidden="true">
+              {adjustments.playbackSpeed.toFixed(2)}x
+            </span>
           </span>
           <input
             type="range"
@@ -263,135 +272,144 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
       </section>
 
       {/* Auto-Generated project.json Properties */}
-      {sortedProperties.length > 0 && <section>
-        <h4>Wallpaper properties</h4>
-        {sortedProperties.map((prop) => {
-          const isVisible = evaluatePropertyCondition(prop.condition, effectiveValues);
-          if (!isVisible) return null;
+      {sortedProperties.length > 0 && (
+        <section>
+          <h4>Wallpaper properties</h4>
+          {sortedProperties.map((prop) => {
+            const isVisible = evaluatePropertyCondition(prop.condition, effectiveValues);
+            if (!isVisible) return null;
 
-          const label = resolveLocalizedText(prop.text, project) || prop.key;
-          const currentVal = values[prop.key] ?? prop.value;
+            const label = resolveLocalizedText(prop.text, project) || prop.key;
+            const currentVal = values[prop.key] ?? prop.value;
 
-          if (prop.type === 'group') {
-            return (
-              <div key={prop.key} className="property-group">
-                {label}
-              </div>
-            );
-          }
+            if (prop.type === 'group') {
+              return (
+                <div key={prop.key} className="property-group">
+                  {label}
+                </div>
+              );
+            }
 
-          // Wallpaper Engine shows "text" properties as plain read-only labels.
-          if (prop.type === 'text') {
-            return (
-              <div key={prop.key} className="property-field">
-                {label}
-              </div>
-            );
-          }
+            // Wallpaper Engine shows "text" properties as plain read-only labels.
+            if (prop.type === 'text') {
+              return (
+                <div key={prop.key} className="property-field">
+                  {label}
+                </div>
+              );
+            }
 
-          if (prop.type === 'slider') {
-            const min = prop.min ?? 0;
-            const max = prop.max ?? 100;
-            const step = prop.step ?? (prop.fraction ? (max - min) / 100 : 1);
+            if (prop.type === 'slider') {
+              const min = prop.min ?? 0;
+              const max = prop.max ?? 100;
+              const step = prop.step ?? (prop.fraction ? (max - min) / 100 : 1);
+              return (
+                <label key={prop.key} className="property-field">
+                  <span className="property-row">
+                    <span>{label}</span>
+                    <span className="property-value" aria-hidden="true">
+                      {Number(currentVal).toFixed(prop.fraction ? 2 : 0)}
+                    </span>
+                  </span>
+                  <input
+                    type="range"
+                    className="slider"
+                    min={min}
+                    max={max}
+                    step={step}
+                    value={Number(currentVal)}
+                    onChange={(e) => handleChange(prop.key, Number(e.target.value), false)}
+                    {...flushHandlers}
+                  />
+                </label>
+              );
+            }
+
+            if (prop.type === 'bool') {
+              const checked = Boolean(currentVal) && currentVal !== 'false';
+              return (
+                <label key={prop.key} className="property-field property-row">
+                  <span>{label}</span>
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(e) => handleChange(prop.key, e.target.checked)}
+                  />
+                </label>
+              );
+            }
+
+            if (prop.type === 'color') {
+              return (
+                <ColorPicker
+                  key={prop.key}
+                  label={label}
+                  value={weColorToHex(String(currentVal))}
+                  onChange={(hex) => handleChange(prop.key, hexToWeColor(hex))}
+                />
+              );
+            }
+
+            if (prop.type === 'combo') {
+              const options = prop.options ?? [];
+              // Send the option's own value so numeric combos stay numbers.
+              const pick = (value: string) =>
+                options.find((o) => String(o.value) === value)?.value ?? value;
+              return (
+                <div key={prop.key} className="property-field">
+                  <span>{label}</span>
+                  <Dropdown
+                    label={label}
+                    value={String(currentVal)}
+                    options={options.map((option) => [
+                      String(option.value),
+                      resolveLocalizedText(option.label, project),
+                    ])}
+                    onChange={(value) => handleChange(prop.key, pick(value))}
+                  />
+                </div>
+              );
+            }
+
+            if (prop.type === 'file' || prop.type === 'scenetexture' || prop.type === 'directory') {
+              return (
+                <div key={prop.key} className="property-field">
+                  <span>{label}</span>
+                  <button
+                    type="button"
+                    className="button"
+                    aria-label={`Choose file for ${label}`}
+                    onClick={async () => {
+                      const selected = await open({
+                        directory: prop.type === 'directory',
+                        multiple: false,
+                      });
+                      if (typeof selected === 'string') {
+                        handleChange(prop.key, selected);
+                      }
+                    }}
+                  >
+                    {currentVal ? String(currentVal).split(/[\\/]/).pop() : 'Choose File...'}
+                  </button>
+                </div>
+              );
+            }
+
             return (
               <label key={prop.key} className="property-field">
-                <span className="property-row">
-                  <span>{label}</span>
-                  <span className="property-value" aria-hidden="true">
-                    {Number(currentVal).toFixed(prop.fraction ? 2 : 0)}
-                  </span>
-                </span>
-                <input
-                  type="range"
-                  className="slider"
-                  min={min}
-                  max={max}
-                  step={step}
-                  value={Number(currentVal)}
-                  onChange={(e) => handleChange(prop.key, Number(e.target.value), false)}
-                  {...flushHandlers}
-                />
-              </label>
-            );
-          }
-
-          if (prop.type === 'bool') {
-            const checked = Boolean(currentVal) && currentVal !== 'false';
-            return (
-              <label key={prop.key} className="property-field property-row">
                 <span>{label}</span>
                 <input
-                  type="checkbox"
-                  checked={checked}
-                  onChange={(e) => handleChange(prop.key, e.target.checked)}
-                />
-              </label>
-            );
-          }
-
-          if (prop.type === 'color') {
-            return (
-              <ColorPicker
-                key={prop.key}
-                label={label}
-                value={weColorToHex(String(currentVal))}
-                onChange={(hex) => handleChange(prop.key, hexToWeColor(hex))}
-              />
-            );
-          }
-
-          if (prop.type === 'combo') {
-            const options = prop.options ?? [];
-            // Send the option's own value so numeric combos stay numbers.
-            const pick = (value: string) => options.find((o) => String(o.value) === value)?.value ?? value;
-            return (
-              <div key={prop.key} className="property-field">
-                <span>{label}</span>
-                <Dropdown label={label} value={String(currentVal)}
-                  options={options.map((option) => [String(option.value), resolveLocalizedText(option.label, project)])}
-                  onChange={(value) => handleChange(prop.key, pick(value))} />
-              </div>
-            );
-          }
-
-          if (prop.type === 'file' || prop.type === 'scenetexture' || prop.type === 'directory') {
-            return (
-              <div key={prop.key} className="property-field">
-                <span>{label}</span>
-                <button
-                  type="button"
+                  type="text"
                   className="button"
-                  aria-label={`Choose file for ${label}`}
-                  onClick={async () => {
-                    const selected = await open({
-                      directory: prop.type === 'directory',
-                      multiple: false,
-                    });
-                    if (typeof selected === 'string') {
-                      handleChange(prop.key, selected);
-                    }
-                  }}
-                >
-                  {currentVal ? String(currentVal).split(/[\\/]/).pop() : 'Choose File...'}
-                </button>
-              </div>
+                  value={String(currentVal ?? '')}
+                  onChange={(e) => handleChange(prop.key, e.target.value, false)}
+                  onBlur={flushWrites}
+                />
+              </label>
             );
-          }
-
-          return (
-            <label key={prop.key} className="property-field">
-              <span>{label}</span>
-              <input
-                type="text"
-                className="button"
-                value={String(currentVal ?? '')}
-                onChange={(e) => handleChange(prop.key, e.target.value, false)}
-                onBlur={flushWrites}
-              />
-            </label>
-          );
-        })}
-      </section>}
+          })}
+        </section>
+      )}
     </div>
   );
 };

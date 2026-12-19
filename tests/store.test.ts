@@ -25,7 +25,19 @@ import { legacyAlbumsToMigrate, mergeNewWallpapers, useAppStore } from '../src/s
 import { useFeedback } from '../src/store/feedback';
 import { IPC_COMMANDS } from '../src/types/ipc';
 
-const status = { filterMode: 'all', featuredOnly: false, unusedQueue: [], favoritePhotos: [], currentPhotoByMonitor: {}, cachedBytes: 0, maxCacheBytes: 1, historyCount: 0, blacklistCount: 0, isRefilling: false, rateLimitRemaining: 100 };
+const status = {
+  filterMode: 'all',
+  featuredOnly: false,
+  unusedQueue: [],
+  favoritePhotos: [],
+  currentPhotoByMonitor: {},
+  cachedBytes: 0,
+  maxCacheBytes: 1,
+  historyCount: 0,
+  blacklistCount: 0,
+  isRefilling: false,
+  rateLimitRemaining: 100,
+};
 const initial = useAppStore.getState();
 
 const responses: Record<string, unknown> = {
@@ -34,11 +46,23 @@ const responses: Record<string, unknown> = {
   library_list_wallpapers: [{ wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} }],
   settings_get: { transitionType: 'crossfade' },
   playlist_list: [],
-  photo_add_album: { albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: '', isEnabled: true, addedAt: 0 },
+  photo_add_album: {
+    albumSlug: 'cape-horn-11-7',
+    displayName: 'Cape Horn',
+    albumUrl: '',
+    isEnabled: true,
+    addedAt: 0,
+  },
   steam_inspect_url: { workshopId: '2841928371', title: 'Neon' },
   photo_fetch_public_catalog: [{ slug: 'a' }],
   steam_sync_local_folders: [],
-  wallpaper_save_preset: { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: { a: 1 }, adjustments: {} },
+  wallpaper_save_preset: {
+    presetId: 'p1',
+    wallpaperId: 'workshop:1',
+    name: 'Night',
+    properties: { a: 1 },
+    adjustments: {},
+  },
   playlist_save: { playlistId: 'pl1', name: 'P', mode: 'mixed', intervalSeconds: 60, items: [] },
 };
 
@@ -70,8 +94,21 @@ it('sleep and unlock keep manual pause and overlapping system pause reasons', as
 describe('store → invoke() contract', () => {
   it('refreshAll loads status, monitors, library, settings, playlists and the Steam account', async () => {
     await useAppStore.getState().refreshAll();
-    expect(calls().map((c) => c[0]).sort()).toEqual(
-      ['library_list_wallpapers', 'monitors_list', 'photo_get_status', 'photo_list_albums', 'playlist_list', 'settings_get', 'steam_account', 'wallpaper_list_presets'].sort()
+    expect(
+      calls()
+        .map((c) => c[0])
+        .sort(),
+    ).toEqual(
+      [
+        'library_list_wallpapers',
+        'monitors_list',
+        'photo_get_status',
+        'photo_list_albums',
+        'playlist_list',
+        'settings_get',
+        'steam_account',
+        'wallpaper_list_presets',
+      ].sort(),
     );
     expect(useAppStore.getState().selectedMonitorId).toBe('M1');
     expect(useAppStore.getState().selectedWallpaperId).toBeNull();
@@ -81,30 +118,85 @@ describe('store → invoke() contract', () => {
     ['rotateNextPhoto', ['M1'], 'photo_rotate_next', { monitorId: 'M1' }],
     ['triggerPhotoRefill', [], 'photo_trigger_refill', undefined],
     ['fetchPublicCatalog', [], 'photo_fetch_public_catalog', undefined],
-    ['addAlbum', ['cape-horn-11-7', 'Cape Horn'], 'photo_add_album', { urlOrSlug: 'cape-horn-11-7', displayName: 'Cape Horn' }],
-    ['toggleAlbum', ['cape-horn-11-7', false], 'photo_toggle_album', { albumSlug: 'cape-horn-11-7', enabled: false }],
+    [
+      'addAlbum',
+      ['cape-horn-11-7', 'Cape Horn'],
+      'photo_add_album',
+      { urlOrSlug: 'cape-horn-11-7', displayName: 'Cape Horn' },
+    ],
+    [
+      'toggleAlbum',
+      ['cape-horn-11-7', false],
+      'photo_toggle_album',
+      { albumSlug: 'cape-horn-11-7', enabled: false },
+    ],
     ['removeAlbum', ['cape-horn-11-7'], 'photo_remove_album', { albumSlug: 'cape-horn-11-7' }],
-    ['setPhotoFilter', ['albums', true], 'photo_set_filter', { mode: 'albums', featuredOnly: true }],
+    [
+      'setPhotoFilter',
+      ['albums', true],
+      'photo_set_filter',
+      { mode: 'albums', featuredOnly: true },
+    ],
     ['setPhotoFavorite', ['p1', true], 'photo_set_favorite', { photoId: 'p1', favorite: true }],
     ['blacklistAndSkipPhoto', ['p1'], 'photo_blacklist_and_skip', { photoId: 'p1' }],
     ['setCacheLimit', [500], 'photo_set_cache_limit', { maxBytes: 500 }],
     ['clearPhotoCache', [], 'photo_clear_cache', undefined],
     ['resetPhotoHistory', ['a'], 'photo_reset_history', { albumSlug: 'a' }],
     ['inspectWorkshopUrl', ['2841928371'], 'steam_inspect_url', { urlOrId: '2841928371' }],
-    ['downloadWorkshopItem', ['2841928371'], 'steam_download_workshop_item', { urlOrId: '2841928371' }],
+    [
+      'downloadWorkshopItem',
+      ['2841928371'],
+      'steam_download_workshop_item',
+      { urlOrId: '2841928371' },
+    ],
     ['syncLocalSteamFolders', [], 'steam_sync_local_folders', undefined],
     ['deleteWallpaper', ['workshop:1'], 'library_delete_wallpaper', { wallpaperId: 'workshop:1' }],
     ['startSteamQrLogin', [], 'steam_login_qr', undefined],
-    ['submitSteamCredentials', ['ian', 'pw'], 'steam_login_credentials', { username: 'ian', password: 'pw' }],
+    [
+      'submitSteamCredentials',
+      ['ian', 'pw'],
+      'steam_login_credentials',
+      { username: 'ian', password: 'pw' },
+    ],
     ['submitSteam2FaCode', ['ABCDE'], 'steam_submit_2fa_code', { code: 'ABCDE' }],
     ['steamLogout', [], 'steam_logout', undefined],
-    ['applyMonitorSource', ['M1', { kind: 'photo_api' }], 'monitor_apply_wallpaper', { monitorId: 'M1', source: { kind: 'photo_api' } }],
-    ['updateWallpaperProperty', ['workshop:1', 'rain', 2], 'monitor_update_property', { wallpaperId: 'workshop:1', propKey: 'rain', propValue: 2 }],
-    ['updateWallpaperAdjustments', ['workshop:1', { volume: 1 }], 'monitor_update_adjustments', { wallpaperId: 'workshop:1', adjustments: { volume: 1 } }],
-    ['savePreset', ['workshop:1', 'Night'], 'wallpaper_save_preset', { wallpaperId: 'workshop:1', presetName: 'Night' }],
-    ['applyPreset', ['workshop:1', 'p1'], 'wallpaper_apply_preset', { wallpaperId: 'workshop:1', presetId: 'p1' }],
+    [
+      'applyMonitorSource',
+      ['M1', { kind: 'photo_api' }],
+      'monitor_apply_wallpaper',
+      { monitorId: 'M1', source: { kind: 'photo_api' } },
+    ],
+    [
+      'updateWallpaperProperty',
+      ['workshop:1', 'rain', 2],
+      'monitor_update_property',
+      { wallpaperId: 'workshop:1', propKey: 'rain', propValue: 2 },
+    ],
+    [
+      'updateWallpaperAdjustments',
+      ['workshop:1', { volume: 1 }],
+      'monitor_update_adjustments',
+      { wallpaperId: 'workshop:1', adjustments: { volume: 1 } },
+    ],
+    [
+      'savePreset',
+      ['workshop:1', 'Night'],
+      'wallpaper_save_preset',
+      { wallpaperId: 'workshop:1', presetName: 'Night' },
+    ],
+    [
+      'applyPreset',
+      ['workshop:1', 'p1'],
+      'wallpaper_apply_preset',
+      { wallpaperId: 'workshop:1', presetId: 'p1' },
+    ],
     ['setPlaybackPaused', [true, 'M1'], 'playback_set_paused', { monitorId: 'M1', paused: true }],
-    ['savePlaylist', [responses.playlist_save], 'playlist_save', { playlist: responses.playlist_save }],
+    [
+      'savePlaylist',
+      [responses.playlist_save],
+      'playlist_save',
+      { playlist: responses.playlist_save },
+    ],
     ['updateSettings', [{ fpsCap: 30 }], 'settings_update', { settings: { fpsCap: 30 } }],
   ] as const)('%s → %s', async (action, args, cmd, expectedArgs) => {
     const fn = useAppStore.getState()[action] as (...a: unknown[]) => Promise<unknown>;
@@ -114,15 +206,29 @@ describe('store → invoke() contract', () => {
   });
 
   it('PropertyInspector local updates do not invoke the backend', () => {
-    useAppStore.setState({ wallpapers: [{ wallpaperId: 'w', userProperties: {}, adjustments: {} } as never] });
+    useAppStore.setState({
+      wallpapers: [{ wallpaperId: 'w', userProperties: {}, adjustments: {} } as never],
+    });
     useAppStore.getState().setLocalWallpaperProperty('w', 'k', true);
     expect(useAppStore.getState().wallpapers[0].userProperties).toEqual({ k: true });
     expect(invokeMock).not.toHaveBeenCalled();
   });
 
   it('loads saved albums and presets from the backend in refreshAll', async () => {
-    const album = { albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: '', isEnabled: true, addedAt: 1 };
-    const preset = { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} };
+    const album = {
+      albumSlug: 'cape-horn-11-7',
+      displayName: 'Cape Horn',
+      albumUrl: '',
+      isEnabled: true,
+      addedAt: 1,
+    };
+    const preset = {
+      presetId: 'p1',
+      wallpaperId: 'workshop:1',
+      name: 'Night',
+      properties: {},
+      adjustments: {},
+    };
     responses.photo_list_albums = [album];
     responses.wallpaper_list_presets = { 'workshop:1': [preset] };
     try {
@@ -137,14 +243,26 @@ describe('store → invoke() contract', () => {
   });
 
   it('moves albums kept only in localStorage into the backend once', async () => {
-    const local = { albumSlug: 'old-album-1', displayName: 'Old', albumUrl: '', isEnabled: false, addedAt: 1 };
+    const local = {
+      albumSlug: 'old-album-1',
+      displayName: 'Old',
+      albumUrl: '',
+      isEnabled: false,
+      addedAt: 1,
+    };
     localStorage.setItem('truongpaper.savedAlbums', JSON.stringify([local]));
     responses.photo_list_albums = [];
     try {
       await useAppStore.getState().refreshAll();
       await vi.waitFor(() => expect(localStorage.getItem('truongpaper.savedAlbums')).toBeNull());
-      expect(calls()).toContainEqual(['photo_add_album', { urlOrSlug: 'old-album-1', displayName: 'Old' }]);
-      expect(calls()).toContainEqual(['photo_toggle_album', { albumSlug: 'old-album-1', enabled: false }]);
+      expect(calls()).toContainEqual([
+        'photo_add_album',
+        { urlOrSlug: 'old-album-1', displayName: 'Old' },
+      ]);
+      expect(calls()).toContainEqual([
+        'photo_toggle_album',
+        { albumSlug: 'old-album-1', enabled: false },
+      ]);
       // A second refresh does not import again.
       invokeMock.mockClear();
       await useAppStore.getState().refreshAll();
@@ -155,7 +273,10 @@ describe('store → invoke() contract', () => {
   });
 
   it('keeps the old albums for the next launch when the import fails', async () => {
-    localStorage.setItem('truongpaper.savedAlbums', JSON.stringify([{ albumSlug: 'old-album-1', displayName: 'Old' }]));
+    localStorage.setItem(
+      'truongpaper.savedAlbums',
+      JSON.stringify([{ albumSlug: 'old-album-1', displayName: 'Old' }]),
+    );
     responses.photo_list_albums = [];
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === 'photo_add_album') throw new Error('offline');
@@ -181,17 +302,28 @@ describe('store → invoke() contract', () => {
 
   it('applyPreset re-lists wallpapers when the preset is not in the local list', async () => {
     await useAppStore.getState().applyPreset('workshop:1', 'unknown');
-    expect(calls().map(([cmd]) => cmd)).toEqual(['wallpaper_apply_preset', 'library_list_wallpapers']);
+    expect(calls().map(([cmd]) => cmd)).toEqual([
+      'wallpaper_apply_preset',
+      'library_list_wallpapers',
+    ]);
   });
 
   it('only the newest settings write publishes its result', async () => {
     useAppStore.setState({ settings: { fpsCap: 30, qualityPreset: 'low' } as never });
     let release!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     let reads = 0;
     invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === 'settings_update') { await gate; return null; }
-      if (cmd === 'settings_get') { reads += 1; return { fpsCap: reads === 1 ? 30 : 60, qualityPreset: 'high' }; }
+      if (cmd === 'settings_update') {
+        await gate;
+        return null;
+      }
+      if (cmd === 'settings_get') {
+        reads += 1;
+        return { fpsCap: reads === 1 ? 30 : 60, qualityPreset: 'high' };
+      }
       return null;
     });
     const first = useAppStore.getState().updateSettings({ fpsCap: 30 });
@@ -210,7 +342,9 @@ describe('store → invoke() contract', () => {
       if (cmd === 'settings_get') return { fpsCap: 30 };
       return null;
     });
-    await expect(useAppStore.getState().updateSettings({ fpsCap: 99 } as never)).rejects.toThrow('no');
+    await expect(useAppStore.getState().updateSettings({ fpsCap: 99 } as never)).rejects.toThrow(
+      'no',
+    );
     expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 30 });
   });
 
@@ -220,7 +354,9 @@ describe('store → invoke() contract', () => {
       if (cmd === 'monitors_list') return [{ monitorId: 'M1', userPaused: false, name: 'fresh' }];
       return null;
     });
-    await expect(useAppStore.getState().applyMonitorSource('M1', { kind: 'photo_api' })).rejects.toThrow('bad scene');
+    await expect(
+      useAppStore.getState().applyMonitorSource('M1', { kind: 'photo_api' }),
+    ).rejects.toThrow('bad scene');
     expect(useAppStore.getState().monitors[0]).toMatchObject({ name: 'fresh' });
   });
 
@@ -235,7 +371,10 @@ describe('store → invoke() contract', () => {
 
   it('mergeNewWallpapers keeps local edits and appends only new items', () => {
     const edited = { wallpaperId: 'a', userProperties: { x: 1 } } as never;
-    const merged = mergeNewWallpapers([edited], [{ wallpaperId: 'a', userProperties: {} } as never, { wallpaperId: 'b' } as never]);
+    const merged = mergeNewWallpapers(
+      [edited],
+      [{ wallpaperId: 'a', userProperties: {} } as never, { wallpaperId: 'b' } as never],
+    );
     expect(merged).toHaveLength(2);
     expect(merged[0]).toBe(edited);
     const same = [edited];
@@ -275,7 +414,7 @@ describe('store → listen() event wiring', () => {
         'wallpaper://error',
         'wallpaper://loaded',
         'wallpaper://span-unsupported',
-      ].sort()
+      ].sort(),
     );
 
     // A QR from a closed or replaced sign-in must not reopen the window.
@@ -285,14 +424,21 @@ describe('store → listen() event wiring', () => {
     listeners.get('steam-auth://qr-matrix')!({ payload: { matrix: [[true]] } });
     expect(useAppStore.getState()).toMatchObject({ qrMatrix: [[true]], authModalOpen: true });
 
-    listeners.get('policy://state-changed')!({ payload: { monitorId: 'M1', state: 'paused_battery' } });
+    listeners.get('policy://state-changed')!({
+      payload: { monitorId: 'M1', state: 'paused_battery' },
+    });
     expect(useAppStore.getState().policyStateByMonitor).toEqual({ M1: 'paused_battery' });
 
     listeners.get('settings://changed')!({ payload: { skipMismatchedOrientation: false } });
     expect(useAppStore.getState().settings?.skipMismatchedOrientation).toBe(false);
 
-    listeners.get('wallpaper://span-unsupported')!({ payload: { monitorId: 'M1', wallpaperId: 'workshop:1', message: 'x' } });
-    expect(useFeedback.getState().toasts.at(-1)).toMatchObject({ tone: 'info', message: expect.stringContaining("can't span") });
+    listeners.get('wallpaper://span-unsupported')!({
+      payload: { monitorId: 'M1', wallpaperId: 'workshop:1', message: 'x' },
+    });
+    expect(useFeedback.getState().toasts.at(-1)).toMatchObject({
+      tone: 'info',
+      message: expect.stringContaining("can't span"),
+    });
 
     listeners.get('system-power')!({ payload: { kind: 'pause', reason: 'lock' } });
     expect(useAppStore.getState().monitors[0].userPaused).toBe(false);
@@ -302,18 +448,35 @@ describe('store → listen() event wiring', () => {
     const playlist = { kind: 'playlist', playlistId: 'mixed' };
     const video = { wallpaperId: 'workshop:3836199874', title: 'Video test', type: 'video' };
     const wallpaperChanged = listeners.get('wallpaper://changed')!;
-    wallpaperChanged({ payload: { monitorId: 'M1', source: playlist, currentItem: video, transitionUsed: 'crossfade' } });
-    expect(useAppStore.getState().monitors[0]).toMatchObject({ activeSource: playlist, activeWallpaperId: video.wallpaperId });
+    wallpaperChanged({
+      payload: {
+        monitorId: 'M1',
+        source: playlist,
+        currentItem: video,
+        transitionUsed: 'crossfade',
+      },
+    });
+    expect(useAppStore.getState().monitors[0]).toMatchObject({
+      activeSource: playlist,
+      activeWallpaperId: video.wallpaperId,
+    });
     expect(useAppStore.getState().photoStatus?.currentPhotoByMonitor.M1).toBeNull();
     expect(useAppStore.getState().wallpapers).toContainEqual(video);
 
     const photos = { kind: 'photo_api' };
-    wallpaperChanged({ payload: { monitorId: 'M1', source: photos, currentItem: photo, transitionUsed: 'crossfade' } });
-    expect(useAppStore.getState().monitors[0]).toMatchObject({ activeSource: photos, activeWallpaperId: null });
+    wallpaperChanged({
+      payload: { monitorId: 'M1', source: photos, currentItem: photo, transitionUsed: 'crossfade' },
+    });
+    expect(useAppStore.getState().monitors[0]).toMatchObject({
+      activeSource: photos,
+      activeWallpaperId: null,
+    });
     expect(useAppStore.getState().photoStatus?.currentPhotoByMonitor.M1).toEqual(photo);
 
     invokeMock.mockClear();
-    listeners.get('steam-download://progress')!({ payload: { workshopId: '1', title: 't', progressPercent: 100, state: 'completed' } });
+    listeners.get('steam-download://progress')!({
+      payload: { workshopId: '1', title: 't', progressPercent: 100, state: 'completed' },
+    });
     expect(useAppStore.getState().downloadsById['1'].state).toBe('completed');
     expect(invokeMock).toHaveBeenCalledWith('library_list_wallpapers', undefined);
 
@@ -351,19 +514,32 @@ describe('shared display selection', () => {
 
   it('records wallpaper errors and scene reports from events', async () => {
     await useAppStore.getState().initAppListeners();
-    listeners.get('wallpaper://error')!({ payload: { monitorId: 'M1', wallpaperId: 'workshop:1', message: 'bad' } });
-    expect(useAppStore.getState().wallpaperErrors.M1).toEqual({ wallpaperId: 'workshop:1', message: 'bad' });
-    listeners.get('wallpaper://diagnostics')!({ payload: { monitorId: 'M1', wallpaperId: 'workshop:1', messages: ['a'] } });
+    listeners.get('wallpaper://error')!({
+      payload: { monitorId: 'M1', wallpaperId: 'workshop:1', message: 'bad' },
+    });
+    expect(useAppStore.getState().wallpaperErrors.M1).toEqual({
+      wallpaperId: 'workshop:1',
+      message: 'bad',
+    });
+    listeners.get('wallpaper://diagnostics')!({
+      payload: { monitorId: 'M1', wallpaperId: 'workshop:1', messages: ['a'] },
+    });
     expect(useAppStore.getState().diagnosticsByWallpaper['workshop:1']).toEqual(['a']);
   });
 });
 
 describe('error cards, diagnostics and downloads', () => {
-  it('wallpaper://loaded clears only that display\'s error card', async () => {
+  it("wallpaper://loaded clears only that display's error card", async () => {
     await useAppStore.getState().initAppListeners();
-    listeners.get('wallpaper://error')!({ payload: { monitorId: 'M1', wallpaperId: 'workshop:1', message: 'bad' } });
-    listeners.get('wallpaper://error')!({ payload: { monitorId: 'M2', wallpaperId: 'workshop:2', message: 'worse' } });
-    listeners.get('wallpaper://loaded')!({ payload: { monitorId: 'M1', wallpaperId: 'workshop:1' } });
+    listeners.get('wallpaper://error')!({
+      payload: { monitorId: 'M1', wallpaperId: 'workshop:1', message: 'bad' },
+    });
+    listeners.get('wallpaper://error')!({
+      payload: { monitorId: 'M2', wallpaperId: 'workshop:2', message: 'worse' },
+    });
+    listeners.get('wallpaper://loaded')!({
+      payload: { monitorId: 'M1', wallpaperId: 'workshop:1' },
+    });
     expect(Object.keys(useAppStore.getState().wallpaperErrors)).toEqual(['M2']);
   });
 
@@ -380,13 +556,21 @@ describe('error cards, diagnostics and downloads', () => {
   it('skips download progress updates that do not change the whole percent', async () => {
     await useAppStore.getState().initAppListeners();
     const progress = listeners.get('steam-download://progress')!;
-    progress({ payload: { workshopId: '1', title: 't', progressPercent: 10.1, state: 'downloading' } });
+    progress({
+      payload: { workshopId: '1', title: 't', progressPercent: 10.1, state: 'downloading' },
+    });
     const first = useAppStore.getState().downloadsById;
-    progress({ payload: { workshopId: '1', title: 't', progressPercent: 10.6, state: 'downloading' } });
+    progress({
+      payload: { workshopId: '1', title: 't', progressPercent: 10.6, state: 'downloading' },
+    });
     expect(useAppStore.getState().downloadsById).toBe(first);
-    progress({ payload: { workshopId: '1', title: 't', progressPercent: 11, state: 'downloading' } });
+    progress({
+      payload: { workshopId: '1', title: 't', progressPercent: 11, state: 'downloading' },
+    });
     expect(useAppStore.getState().downloadsById['1'].progressPercent).toBe(11);
-    progress({ payload: { workshopId: '1', title: 't', progressPercent: 11, state: 'error', error: 'x' } });
+    progress({
+      payload: { workshopId: '1', title: 't', progressPercent: 11, state: 'error', error: 'x' },
+    });
     expect(useAppStore.getState().downloadsById['1'].state).toBe('error');
     useAppStore.getState().dismissDownload('1');
     expect(useAppStore.getState().downloadsById).toEqual({});
@@ -395,22 +579,40 @@ describe('error cards, diagnostics and downloads', () => {
 
 describe('new contracts: favorites, playlists, backup, offline retry', () => {
   it('setWallpaperFavorite updates optimistically and calls library_set_favorite', async () => {
-    useAppStore.setState({ wallpapers: [{ wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} } as never] });
+    useAppStore.setState({
+      wallpapers: [{ wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} } as never],
+    });
     const pending = useAppStore.getState().setWallpaperFavorite('workshop:1', true);
     expect(useAppStore.getState().wallpapers[0].isFavorite).toBe(true);
     await pending;
-    expect(invokeMock).toHaveBeenCalledWith('library_set_favorite', { wallpaperId: 'workshop:1', favorite: true });
+    expect(invokeMock).toHaveBeenCalledWith('library_set_favorite', {
+      wallpaperId: 'workshop:1',
+      favorite: true,
+    });
   });
 
   it('setWallpaperFavorite rolls back when the backend refuses', async () => {
-    useAppStore.setState({ wallpapers: [{ wallpaperId: 'workshop:1', isFavorite: false, userProperties: {}, adjustments: {} } as never] });
+    useAppStore.setState({
+      wallpapers: [
+        {
+          wallpaperId: 'workshop:1',
+          isFavorite: false,
+          userProperties: {},
+          adjustments: {},
+        } as never,
+      ],
+    });
     invokeMock.mockRejectedValueOnce(new Error('nope'));
-    await expect(useAppStore.getState().setWallpaperFavorite('workshop:1', true)).rejects.toThrow('nope');
+    await expect(useAppStore.getState().setWallpaperFavorite('workshop:1', true)).rejects.toThrow(
+      'nope',
+    );
     expect(useAppStore.getState().wallpapers[0].isFavorite).toBe(false);
   });
 
   it('deletePlaylist calls playlist_delete, drops the playlist and reloads the displays', async () => {
-    useAppStore.setState({ playlists: [{ playlistId: 'a', name: 'A' } as never, { playlistId: 'b', name: 'B' } as never] });
+    useAppStore.setState({
+      playlists: [{ playlistId: 'a', name: 'A' } as never, { playlistId: 'b', name: 'B' } as never],
+    });
     await useAppStore.getState().deletePlaylist('a');
     expect(invokeMock).toHaveBeenCalledWith('playlist_delete', { playlistId: 'a' });
     expect(useAppStore.getState().playlists.map((p) => p.playlistId)).toEqual(['b']);
@@ -418,8 +620,16 @@ describe('new contracts: favorites, playlists, backup, offline retry', () => {
   });
 
   it('exportBackup and importBackup use the chosen path; import refreshes everything', async () => {
-    const summary = { settings: true, playlists: 1, favorites: 2, wallpapers: 3, missingWorkshopIds: ['9'] };
-    invokeMock.mockImplementation(async (cmd: string) => (cmd === 'backup_import' ? summary : responses[cmd] ?? null));
+    const summary = {
+      settings: true,
+      playlists: 1,
+      favorites: 2,
+      wallpapers: 3,
+      missingWorkshopIds: ['9'],
+    };
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'backup_import' ? summary : (responses[cmd] ?? null),
+    );
     await useAppStore.getState().exportBackup('/tmp/b.json');
     expect(invokeMock).toHaveBeenCalledWith('backup_export', { path: '/tmp/b.json' });
     expect(await useAppStore.getState().importBackup('/tmp/b.json')).toEqual(summary);
@@ -434,27 +644,49 @@ describe('new contracts: favorites, playlists, backup, offline retry', () => {
 
   it('refreshLive reloads only the displays and the photo status', async () => {
     await useAppStore.getState().refreshLive();
-    expect(invokeMock.mock.calls.map((c) => c[0]).sort()).toEqual(['monitors_list', 'photo_get_status']);
+    expect(invokeMock.mock.calls.map((c) => c[0]).sort()).toEqual([
+      'monitors_list',
+      'photo_get_status',
+    ]);
   });
 });
 
 describe('Application wallpapers', () => {
-  const app = { wallpaperId: 'workshop:9', title: 'Aquarium', type: 'application', userProperties: {}, adjustments: {} };
+  const app = {
+    wallpaperId: 'workshop:9',
+    title: 'Aquarium',
+    type: 'application',
+    userProperties: {},
+    adjustments: {},
+  };
 
   it('asks before a program first runs and keeps the answer in the backend', async () => {
     useAppStore.setState({ wallpapers: [app as never] });
-    invokeMock.mockImplementation(async (cmd: string) => (cmd === 'wallpaper_application_approved' ? false : responses[cmd] ?? null));
-    const applied = useAppStore.getState().applyMonitorSource('M1', { kind: 'workshop', wallpaperId: 'workshop:9' });
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'wallpaper_application_approved' ? false : (responses[cmd] ?? null),
+    );
+    const applied = useAppStore
+      .getState()
+      .applyMonitorSource('M1', { kind: 'workshop', wallpaperId: 'workshop:9' });
     await vi.waitFor(() => expect(useFeedback.getState().confirm).not.toBeNull());
     useFeedback.getState().answer(true);
     await applied;
-    expect(calls().map((c) => c[0])).toEqual(['wallpaper_application_approved', 'wallpaper_approve_application', 'monitor_apply_wallpaper', 'monitors_list']);
+    expect(calls().map((c) => c[0])).toEqual([
+      'wallpaper_application_approved',
+      'wallpaper_approve_application',
+      'monitor_apply_wallpaper',
+      'monitors_list',
+    ]);
   });
 
   it('does not run a program the user declined', async () => {
     useAppStore.setState({ wallpapers: [app as never] });
-    invokeMock.mockImplementation(async (cmd: string) => (cmd === 'wallpaper_application_approved' ? false : responses[cmd] ?? null));
-    const applied = useAppStore.getState().applyMonitorSource('M1', { kind: 'workshop', wallpaperId: 'workshop:9' });
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'wallpaper_application_approved' ? false : (responses[cmd] ?? null),
+    );
+    const applied = useAppStore
+      .getState()
+      .applyMonitorSource('M1', { kind: 'workshop', wallpaperId: 'workshop:9' });
     await vi.waitFor(() => expect(useFeedback.getState().confirm).not.toBeNull());
     useFeedback.getState().answer(false);
     await expect(applied).rejects.toThrow('Cancelled');
@@ -464,7 +696,12 @@ describe('Application wallpapers', () => {
   it('moves approvals kept in localStorage to the backend once', async () => {
     localStorage.setItem('truongpaper.trustedApplications', JSON.stringify(['workshop:9']));
     await useAppStore.getState().refreshAll();
-    await vi.waitFor(() => expect(localStorage.getItem('truongpaper.trustedApplications')).toBeNull());
-    expect(calls()).toContainEqual(['wallpaper_approve_application', { wallpaperId: 'workshop:9' }]);
+    await vi.waitFor(() =>
+      expect(localStorage.getItem('truongpaper.trustedApplications')).toBeNull(),
+    );
+    expect(calls()).toContainEqual([
+      'wallpaper_approve_application',
+      { wallpaperId: 'workshop:9' },
+    ]);
   });
 });

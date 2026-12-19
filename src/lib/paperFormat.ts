@@ -1,7 +1,15 @@
 // TruongPaper's own wording helpers. Sizes, times, dates and plurals come from the shared
 // format.ts (TruongTemplate), re-exported here so pages import one module.
 import { convertFileSrc } from '@tauri-apps/api/core';
-import type { FilterMode, MonitorInfo, PhotoItem, PhotoStatus, WallpaperItem, WallpaperSource, WallpaperType } from '../types/ipc';
+import type {
+  FilterMode,
+  MonitorInfo,
+  PhotoItem,
+  PhotoStatus,
+  WallpaperItem,
+  WallpaperSource,
+  WallpaperType,
+} from '../types/ipc';
 
 export const MB = 1024 * 1024;
 export const GB = 1024 * MB;
@@ -16,8 +24,11 @@ const SITE = 'iantruongphotography.com';
 export const safeAlbumUrl = (photo: { albumSlug: string; albumUrl: string }): string => {
   try {
     const url = new URL(photo.albumUrl);
-    if (url.protocol === 'https:' && (url.hostname === SITE || url.hostname.endsWith(`.${SITE}`))) return url.href;
-  } catch { /* fall through */ }
+    if (url.protocol === 'https:' && (url.hostname === SITE || url.hostname.endsWith(`.${SITE}`)))
+      return url.href;
+  } catch {
+    /* fall through */
+  }
   return `https://${SITE}/album/${encodeURIComponent(photo.albumSlug)}`;
 };
 
@@ -40,13 +51,17 @@ export function photosForDisplay(
   matchOrientation: boolean,
 ): PhotoItem[] {
   if (!monitor || !matchOrientation) return photos;
-  return photos.filter(({ width, height }) =>
-    width !== null && height !== null && (height > width) === monitor.isPortrait,
+  return photos.filter(
+    ({ width, height }) =>
+      width !== null && height !== null && height > width === monitor.isPortrait,
   );
 }
 
 /** A cached photo's 800 px preview, or with `tile` its 400 px still for small tiles. */
-export function photoPreviewSrc(photo: PhotoItem | null | undefined, size?: 'tile'): string | undefined {
+export function photoPreviewSrc(
+  photo: PhotoItem | null | undefined,
+  size?: 'tile',
+): string | undefined {
   if (!photo) return undefined;
   // The browser demo supplies inline previews and has no local photo cache.
   if (photo.filePath.startsWith('data:')) return photo.filePath;
@@ -57,11 +72,14 @@ export function photoPreviewSrc(photo: PhotoItem | null | undefined, size?: 'til
  * A small still of a library wallpaper's preview (512 px, first frame of a GIF). Full-size
  * and animated previews made the Studio window hold hundreds of MB of image memory.
  */
-export function wallpaperPreviewSrc(item: Pick<WallpaperItem, 'wallpaperId' | 'previewPath' | 'bytes'> | null | undefined): string | undefined {
+export function wallpaperPreviewSrc(
+  item: Pick<WallpaperItem, 'wallpaperId' | 'previewPath' | 'bytes'> | null | undefined,
+): string | undefined {
   if (!item?.previewPath) return undefined;
   // The browser demo and remote previews pass through unchanged.
   if (/^(https?:|data:|blob:)/i.test(item.previewPath)) return item.previewPath;
-  const internals = (window as unknown as { __TAURI_INTERNALS__?: { convertFileSrc?: unknown } }).__TAURI_INTERNALS__;
+  const internals = (window as unknown as { __TAURI_INTERNALS__?: { convertFileSrc?: unknown } })
+    .__TAURI_INTERNALS__;
   if (!internals || typeof internals.convertFileSrc !== 'function') return item.previewPath;
   return `${convertFileSrc(item.wallpaperId, 'wallpaper-preview')}?v=${item.bytes}`;
 }
@@ -72,7 +90,8 @@ export function wallpaperPreviewSrc(item: Pick<WallpaperItem, 'wallpaperId' | 'p
  */
 export function toAssetUrl(pathOrUrl: string | null | undefined): string | null {
   if (!pathOrUrl) return null;
-  if (/^(https?:|data:|blob:|asset:|photo-preview:|wallpaper-preview:)/i.test(pathOrUrl)) return pathOrUrl;
+  if (/^(https?:|data:|blob:|asset:|photo-preview:|wallpaper-preview:)/i.test(pathOrUrl))
+    return pathOrUrl;
   try {
     const internals = (window as unknown as { __TAURI_INTERNALS__?: { convertFileSrc?: unknown } })
       .__TAURI_INTERNALS__;
@@ -103,10 +122,24 @@ export function workshopTypeFromTags(tags: string[]): string {
 /** Asks Steam's image CDN for a card-sized preview instead of the full (often animated) original. */
 export function workshopThumbUrl(url: string): string {
   let parsed: URL;
-  try { parsed = new URL(url); } catch { return url; }
+  try {
+    parsed = new URL(url);
+  } catch {
+    return url;
+  }
   const host = parsed.hostname.toLowerCase();
-  if (!(host.endsWith('.steamusercontent.com') || /^steamuserimages-[a-z]\.akamaihd\.net$/.test(host))) return url;
-  const resize = { imw: '512', imh: '288', ima: 'fit', impolicy: 'Letterbox', imcolor: '#000000', letterbox: 'false' };
+  if (!(
+    host.endsWith('.steamusercontent.com') || /^steamuserimages-[a-z]\.akamaihd\.net$/.test(host)
+  ))
+    return url;
+  const resize = {
+    imw: '512',
+    imh: '288',
+    ima: 'fit',
+    impolicy: 'Letterbox',
+    imcolor: '#000000',
+    letterbox: 'false',
+  };
   for (const [key, value] of Object.entries(resize)) parsed.searchParams.set(key, value);
   return parsed.toString();
 }
@@ -163,15 +196,23 @@ export const PLAYLIST_MODE_LABEL = {
   mixed: 'Photos + wallpapers',
 } as const;
 
-
 /** Shown in Photography and the tray while the photo service is unreachable. */
 export const OFFLINE_NOTICE = 'Offline - showing cached photos';
 
 /** Source value for pickers that mix photos, single wallpapers and playlists. */
 export const sourceKey = (source: WallpaperSource): string =>
-  source.kind === 'photo_api' || source.kind === 'none' ? source.kind
-    : source.kind === 'workshop' ? `w:${source.wallpaperId}` : `p:${source.playlistId}`;
+  source.kind === 'photo_api' || source.kind === 'none'
+    ? source.kind
+    : source.kind === 'workshop'
+      ? `w:${source.wallpaperId}`
+      : `p:${source.playlistId}`;
 export const sourceFromKey = (key: string): WallpaperSource =>
-  key === 'photo_api' ? { kind: 'photo_api' } : key === 'none' ? { kind: 'none' } : key.startsWith('w:') ? { kind: 'workshop', wallpaperId: key.slice(2) } : { kind: 'playlist', playlistId: key.slice(2) };
+  key === 'photo_api'
+    ? { kind: 'photo_api' }
+    : key === 'none'
+      ? { kind: 'none' }
+      : key.startsWith('w:')
+        ? { kind: 'workshop', wallpaperId: key.slice(2) }
+        : { kind: 'playlist', playlistId: key.slice(2) };
 
 export * from './format';

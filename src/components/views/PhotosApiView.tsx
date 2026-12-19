@@ -19,9 +19,37 @@ import {
 import { useAppStore } from '../../store/useAppStore';
 import { confirmAction, toast } from '../../store/feedback';
 import { parseImportLink } from '../../lib/importLinks';
-import { ALL_DISPLAYS, captionFor, captionOverrides, captionPatch, followDefaultCaptionPatch, hasOwnCaption } from '../../lib/photoCaption';
-import { FIT_MODE_HINT, FIT_MODE_LABEL, GB, MB, OFFLINE_NOTICE, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, formatBytes, offlinePhotosForDisplay, photoAlbumTitle, photosForDisplay, photoPreviewSrc, plural, safeAlbumUrl } from '../../lib/paperFormat';
-import type { AppSettings, FitMode, MonitorInfo, PhotoCaptionParts, PhotoItem } from '../../types/ipc';
+import {
+  ALL_DISPLAYS,
+  captionFor,
+  captionOverrides,
+  captionPatch,
+  followDefaultCaptionPatch,
+  hasOwnCaption,
+} from '../../lib/photoCaption';
+import {
+  FIT_MODE_HINT,
+  FIT_MODE_LABEL,
+  GB,
+  MB,
+  OFFLINE_NOTICE,
+  PHOTO_POOL_OPTIONS,
+  PHOTO_ROTATION_INTERVALS,
+  formatBytes,
+  offlinePhotosForDisplay,
+  photoAlbumTitle,
+  photosForDisplay,
+  photoPreviewSrc,
+  plural,
+  safeAlbumUrl,
+} from '../../lib/paperFormat';
+import type {
+  AppSettings,
+  FitMode,
+  MonitorInfo,
+  PhotoCaptionParts,
+  PhotoItem,
+} from '../../types/ipc';
 import { Badge, SectionTitle, SegmentedControl, ToggleRow, ViewHeader } from '../ui';
 import { Thumb, cardGrid } from '../Thumb';
 import { Dropdown } from '../Dropdown';
@@ -48,7 +76,8 @@ const photoDims = (p: PhotoItem) =>
   p.width && p.height ? `${p.width} × ${p.height}` : 'High-quality JPEG';
 
 /** Album titles from the latest photo status (read where a tile renders). */
-const photoAlbumName = (photo: PhotoItem) => photoAlbumTitle(photo, useAppStore.getState().photoStatus?.albumTitles);
+const photoAlbumName = (photo: PhotoItem) =>
+  photoAlbumTitle(photo, useAppStore.getState().photoStatus?.albumTitles);
 
 const PhotoBadges: React.FC<{ photo: PhotoItem }> = ({ photo }) => (
   <div className="photo-badges" title={photoAlbumName(photo)}>
@@ -61,9 +90,17 @@ const PhotoBadges: React.FC<{ photo: PhotoItem }> = ({ photo }) => (
 const PhotoTileMedia = React.memo(
   ({ photo }: { photo: PhotoItem }) => (
     <>
-      <Thumb src={photoPreviewSrc(photo, 'tile')} alt={photoAlbumName(photo)} height={112} lazy contain />
+      <Thumb
+        src={photoPreviewSrc(photo, 'tile')}
+        alt={photoAlbumName(photo)}
+        height={112}
+        lazy
+        contain
+      />
       <PhotoBadges photo={photo} />
-      <div className="photo-meta">{photoDims(photo)} · {formatBytes(photo.bytes)}</div>
+      <div className="photo-meta">
+        {photoDims(photo)} · {formatBytes(photo.bytes)}
+      </div>
     </>
   ),
   (a, b) =>
@@ -73,7 +110,10 @@ const PhotoTileMedia = React.memo(
     a.photo.albumSlug === b.photo.albumSlug,
 );
 
-const PhotoTile: React.FC<{ photo: PhotoItem; children: React.ReactNode }> = ({ photo, children }) => (
+const PhotoTile: React.FC<{ photo: PhotoItem; children: React.ReactNode }> = ({
+  photo,
+  children,
+}) => (
   <article className="card photo-tile">
     <PhotoTileMedia photo={photo} />
     <div className="photo-actions">{children}</div>
@@ -92,7 +132,9 @@ export const CaptionControls: React.FC<{
   const parts = captionFor(settings, current);
   const own = hasOwnCaption(settings, current);
   const nameOf = (id: string) => monitors.find((m) => m.monitorId === id)?.name;
-  const withOwn = Object.keys(captionOverrides(settings)).map(nameOf).filter((n): n is string => !!n);
+  const withOwn = Object.keys(captionOverrides(settings))
+    .map(nameOf)
+    .filter((n): n is string => !!n);
   const toggle = (part: keyof PhotoCaptionParts, label: string, description?: string) => (
     <ToggleRow
       label={label}
@@ -110,7 +152,10 @@ export const CaptionControls: React.FC<{
           <Dropdown<string>
             label="Caption display"
             value={current}
-            options={[[ALL_DISPLAYS, 'All displays'] as const, ...monitors.map((m) => [m.monitorId, m.name] as const)]}
+            options={[
+              [ALL_DISPLAYS, 'All displays'] as const,
+              ...monitors.map((m) => [m.monitorId, m.name] as const),
+            ]}
             onChange={setScope}
           />
           <span className="view-subtitle">
@@ -124,8 +169,12 @@ export const CaptionControls: React.FC<{
           </span>
           {own && (
             <div>
-              <button type="button" className="button" style={{ marginTop: 6 }}
-                onClick={() => onChange(followDefaultCaptionPatch(settings, current))}>
+              <button
+                type="button"
+                className="button"
+                style={{ marginTop: 6 }}
+                onClick={() => onChange(followDefaultCaptionPatch(settings, current))}
+              >
                 Use All displays setting
               </button>
             </div>
@@ -134,7 +183,11 @@ export const CaptionControls: React.FC<{
       )}
       {toggle('time', 'Time and date')}
       {toggle('album', 'Album name')}
-      {toggle('exif', 'Camera settings', "Camera, lens, aperture, shutter and ISO from the photo's EXIF.")}
+      {toggle(
+        'exif',
+        'Camera settings',
+        "Camera, lens, aperture, shutter and ISO from the photo's EXIF.",
+      )}
     </>
   );
 };
@@ -154,12 +207,26 @@ export const PhotoSchemeColorControls: React.FC<{
   return (
     <div className="settings-field" style={{ marginTop: 12 }}>
       <span>Windows color</span>
-      <Dropdown<string> label="Windows color for photos" value={mode}
-        options={[['', 'Don’t change'], ['auto', 'Match each photo'], ['custom', 'Custom color']]}
-        onChange={(next) => onChange({ photoSchemeColor: next === 'custom' ? custom ?? DEFAULT_PHOTO_SCHEME_COLOR : next })} />
+      <Dropdown<string>
+        label="Windows color for photos"
+        value={mode}
+        options={[
+          ['', 'Don’t change'],
+          ['auto', 'Match each photo'],
+          ['custom', 'Custom color'],
+        ]}
+        onChange={(next) =>
+          onChange({
+            photoSchemeColor: next === 'custom' ? (custom ?? DEFAULT_PHOTO_SCHEME_COLOR) : next,
+          })
+        }
+      />
       {mode === 'custom' && (
-        <ColorPicker label="Color" value={custom ?? DEFAULT_PHOTO_SCHEME_COLOR}
-          onChange={(hex) => onChange({ photoSchemeColor: hex })} />
+        <ColorPicker
+          label="Color"
+          value={custom ?? DEFAULT_PHOTO_SCHEME_COLOR}
+          onChange={(hex) => onChange({ photoSchemeColor: hex })}
+        />
       )}
       <span className="view-subtitle">
         {turnedOff
@@ -173,10 +240,16 @@ export const PhotoSchemeColorControls: React.FC<{
 /** Long lists show this many tiles first. */
 const TILE_PAGE = 60;
 
-const ShowMore: React.FC<{ shown: number; total: number; onMore: () => void }> = ({ shown, total, onMore }) =>
+const ShowMore: React.FC<{ shown: number; total: number; onMore: () => void }> = ({
+  shown,
+  total,
+  onMore,
+}) =>
   total > shown ? (
     <div style={{ marginTop: 10 }}>
-      <button type="button" className="button" onClick={onMore}>Show more ({total - shown})</button>
+      <button type="button" className="button" onClick={onMore}>
+        Show more ({total - shown})
+      </button>
     </div>
   ) : null;
 
@@ -221,7 +294,8 @@ export const PhotosApiView: React.FC = () => {
   const featuredOnly = photoStatus?.featuredOnly ?? false;
   const maxCache = photoStatus?.maxCacheBytes ?? settings?.maxPhotoCacheBytes ?? 250 * MB;
   const cached = photoStatus?.cachedBytes ?? 0;
-  const activeMonitor = monitors.find((monitor) => monitor.monitorId === selectedMonitorId) ?? monitors[0];
+  const activeMonitor =
+    monitors.find((monitor) => monitor.monitorId === selectedMonitorId) ?? monitors[0];
   const activeMonitorId = activeMonitor?.monitorId;
   const currentPhoto =
     (activeMonitorId ? photoStatus?.currentPhotoByMonitor?.[activeMonitorId] : null) ?? null;
@@ -233,13 +307,24 @@ export const PhotosApiView: React.FC = () => {
   useEffect(() => {
     let cancelled = false;
     invoke<PhotoItem[]>('photo_list_saved').then(
-      (photos) => { if (!cancelled) setSavedPhotos(photos); },
-      () => { /* keeps the not-shown-yet list below */ },
+      (photos) => {
+        if (!cancelled) setSavedPhotos(photos);
+      },
+      () => {
+        /* keeps the not-shown-yet list below */
+      },
     );
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+    };
   }, [photoStatus]);
-  const saved = savedPhotos ? photosForDisplay(savedPhotos, activeMonitor, matchOrientation) : queue;
-  const notShown = useMemo(() => new Set((photoStatus?.unusedQueue ?? []).map((p) => p.id)), [photoStatus]);
+  const saved = savedPhotos
+    ? photosForDisplay(savedPhotos, activeMonitor, matchOrientation)
+    : queue;
+  const notShown = useMemo(
+    () => new Set((photoStatus?.unusedQueue ?? []).map((p) => p.id)),
+    [photoStatus],
+  );
   const favorites = photoStatus?.favoritePhotos ?? [];
 
   const runPhotoAction = async (action: () => Promise<void>, done?: string) => {
@@ -272,7 +357,9 @@ export const PhotosApiView: React.FC = () => {
     setCatalogOpen(next);
     if (next) {
       setCatalogError(null);
-      requestAnimationFrame(() => catalogSection.current?.scrollIntoView?.({ block: 'start', behavior: 'smooth' }));
+      requestAnimationFrame(() =>
+        catalogSection.current?.scrollIntoView?.({ block: 'start', behavior: 'smooth' }),
+      );
       try {
         await fetchPublicCatalog();
       } catch (err) {
@@ -283,17 +370,37 @@ export const PhotosApiView: React.FC = () => {
 
   const useHere = () => {
     if (!activeMonitorId) return;
-    void runPhotoAction(() => applyMonitorSource(activeMonitorId, { kind: 'photo_api' }), `Photos are now on ${activeMonitor?.name ?? 'this display'}`);
+    void runPhotoAction(
+      () => applyMonitorSource(activeMonitorId, { kind: 'photo_api' }),
+      `Photos are now on ${activeMonitor?.name ?? 'this display'}`,
+    );
   };
   const onPhotos = activeMonitor?.activeSource.kind === 'photo_api';
   const hide = (photo: PhotoItem) =>
-    runPhotoAction(() => blacklistAndSkipPhoto(photo.id), 'Photo hidden. “Show all photos again” in Storage brings hidden photos back.');
+    runPhotoAction(
+      () => blacklistAndSkipPhoto(photo.id),
+      'Photo hidden. “Show all photos again” in Storage brings hidden photos back.',
+    );
   const clearCache = async () => {
-    if (!await confirmAction(`Clear ${formatBytes(cached)} of cached photos?`, 'Clear cache', 'They will be downloaded again when needed. Favorites stay.')) return;
+    if (
+      !(await confirmAction(
+        `Clear ${formatBytes(cached)} of cached photos?`,
+        'Clear cache',
+        'They will be downloaded again when needed. Favorites stay.',
+      ))
+    )
+      return;
     await runPhotoAction(clearPhotoCache, 'Cache cleared');
   };
   const removeSavedAlbum = async (slug: string, name: string) => {
-    if (!await confirmAction(`Remove the album “${name}”?`, 'Remove album', 'Its photos will no longer be used.')) return;
+    if (
+      !(await confirmAction(
+        `Remove the album “${name}”?`,
+        'Remove album',
+        'Its photos will no longer be used.',
+      ))
+    )
+      return;
     await runPhotoAction(() => removeAlbum(slug), `Removed ${name}`);
   };
 
@@ -324,7 +431,11 @@ export const PhotosApiView: React.FC = () => {
         subtitle="Photo wallpapers from iantruongphotography.com"
         actions={
           <>
-            <button type="button" className="button" onClick={() => favoritesSection.current?.scrollIntoView({ block: 'start' })}>
+            <button
+              type="button"
+              className="button"
+              onClick={() => favoritesSection.current?.scrollIntoView({ block: 'start' })}
+            >
               <Heart size={14} /> Favorites
             </button>
             <button type="button" className="button" onClick={() => void openCatalog()}>
@@ -336,7 +447,13 @@ export const PhotosApiView: React.FC = () => {
       {photoStatus?.offline && (
         <div role="status" className="offline-notice">
           <span>{OFFLINE_NOTICE}</span>
-          <button type="button" className="button" onClick={() => void runPhotoAction(retryPhotoNow)}>Retry now</button>
+          <button
+            type="button"
+            className="button"
+            onClick={() => void runPhotoAction(retryPhotoNow)}
+          >
+            Retry now
+          </button>
         </div>
       )}
 
@@ -346,20 +463,37 @@ export const PhotosApiView: React.FC = () => {
         <div className="card photo-use-here">
           <MonitorIcon size={16} aria-hidden="true" />
           <span>{activeMonitor?.name} is not showing photos.</span>
-          <button type="button" className="button button-primary" disabled={photoActionPending} onClick={useHere}>Use photos here</button>
+          <button
+            type="button"
+            className="button button-primary"
+            disabled={photoActionPending}
+            onClick={useHere}
+          >
+            Use photos here
+          </button>
         </div>
       )}
       {currentPhoto ? (
         <div className="card photo-current">
-          <Thumb src={photoPreviewSrc(currentPhoto)} alt={photoAlbumName(currentPhoto)} height={260} contain lazy />
+          <Thumb
+            src={photoPreviewSrc(currentPhoto)}
+            alt={photoAlbumName(currentPhoto)}
+            height={260}
+            contain
+            lazy
+          />
           <div className="photo-current-details">
             <PhotoBadges photo={currentPhoto} />
             <div className="photo-meta">
               {photoDims(currentPhoto)} · {formatBytes(currentPhoto.bytes)}
             </div>
             <div className="photo-actions">
-              <button type="button" className="button" disabled={!activeMonitorId || photoActionPending}
-                onClick={() => void runPhotoAction(() => rotateNextPhoto(activeMonitorId))}>
+              <button
+                type="button"
+                className="button"
+                disabled={!activeMonitorId || photoActionPending}
+                onClick={() => void runPhotoAction(() => rotateNextPhoto(activeMonitorId))}
+              >
                 <SkipForward size={14} /> Next photo
               </button>
               <button
@@ -367,16 +501,28 @@ export const PhotosApiView: React.FC = () => {
                 className="button"
                 aria-pressed={currentPhoto.isFavorite}
                 disabled={photoActionPending}
-                onClick={() => void runPhotoAction(() => setPhotoFavorite(currentPhoto.id, !currentPhoto.isFavorite))}
+                onClick={() =>
+                  void runPhotoAction(() =>
+                    setPhotoFavorite(currentPhoto.id, !currentPhoto.isFavorite),
+                  )
+                }
               >
                 <Heart size={14} fill={currentPhoto.isFavorite ? 'currentColor' : 'none'} />
                 {currentPhoto.isFavorite ? 'Favorited' : 'Add to favorites'}
               </button>
-              <button type="button" className="button" disabled={photoActionPending}
-                onClick={() => void hide(currentPhoto)}>
+              <button
+                type="button"
+                className="button"
+                disabled={photoActionPending}
+                onClick={() => void hide(currentPhoto)}
+              >
                 <EyeOff size={14} /> Hide
               </button>
-              <button type="button" className="button" onClick={() => void openExternal(safeAlbumUrl(currentPhoto))}>
+              <button
+                type="button"
+                className="button"
+                onClick={() => void openExternal(safeAlbumUrl(currentPhoto))}
+              >
                 <ExternalLink size={14} /> View album
               </button>
             </div>
@@ -386,14 +532,17 @@ export const PhotosApiView: React.FC = () => {
         <div className="view-subtitle">No photo on this display yet.</div>
       )}
 
-
       {/* Filter Controls Card */}
       <div className="card" style={{ padding: 16, marginTop: 16 }}>
         <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 10 }}>Photo source</div>
         <SegmentedControl
           value={mode}
           options={PHOTO_POOL_OPTIONS}
-          onChange={(next) => void runPhotoAction(() => setPhotoFilter(next, next === 'featured' ? true : featuredOnly))}
+          onChange={(next) =>
+            void runPhotoAction(() =>
+              setPhotoFilter(next, next === 'featured' ? true : featuredOnly),
+            )
+          }
         />
         {mode === 'albums' && (
           <div style={{ marginTop: 12 }}>
@@ -406,23 +555,37 @@ export const PhotosApiView: React.FC = () => {
         )}
         <div className="settings-field" style={{ marginTop: 12 }}>
           <span>Change photo every</span>
-          <Dropdown<number> label="Change photo every" value={settings?.rotationIntervalSeconds ?? 1800}
+          <Dropdown<number>
+            label="Change photo every"
+            value={settings?.rotationIntervalSeconds ?? 1800}
             options={PHOTO_ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const)}
-            onChange={(rotationIntervalSeconds) => void runPhotoAction(() => updateSettings({ rotationIntervalSeconds }), 'Saved')} />
+            onChange={(rotationIntervalSeconds) =>
+              void runPhotoAction(() => updateSettings({ rotationIntervalSeconds }), 'Saved')
+            }
+          />
         </div>
         <PhotoTransitionControls />
         <div className="settings-field" style={{ marginTop: 12 }}>
           <span>Photo fit</span>
-          <Dropdown<FitMode> label="Photo fit" value={settings?.defaultFitMode ?? 'fill'}
-            options={(Object.keys(FIT_MODE_LABEL) as FitMode[]).map((k) => [k, FIT_MODE_LABEL[k]] as const)}
-            onChange={(defaultFitMode) => void runPhotoAction(() => updateSettings({ defaultFitMode }), 'Saved')} />
+          <Dropdown<FitMode>
+            label="Photo fit"
+            value={settings?.defaultFitMode ?? 'fill'}
+            options={(Object.keys(FIT_MODE_LABEL) as FitMode[]).map(
+              (k) => [k, FIT_MODE_LABEL[k]] as const,
+            )}
+            onChange={(defaultFitMode) =>
+              void runPhotoAction(() => updateSettings({ defaultFitMode }), 'Saved')
+            }
+          />
           <span className="view-subtitle">{FIT_MODE_HINT[settings?.defaultFitMode ?? 'fill']}</span>
         </div>
         <div style={{ marginTop: 12 }}>
           <ToggleRow
             label="Match display orientation"
             checked={settings?.skipMismatchedOrientation ?? true}
-            onChange={(next) => void runPhotoAction(() => updateSettings({ skipMismatchedOrientation: next }))}
+            onChange={(next) =>
+              void runPhotoAction(() => updateSettings({ skipMismatchedOrientation: next }))
+            }
           />
         </div>
         <CaptionControls
@@ -450,7 +613,11 @@ export const PhotosApiView: React.FC = () => {
           >
             <div ref={catalogSection} />
             <SectionTitle>Album catalog</SectionTitle>
-            {catalogError && <div style={{ fontSize: 12, color: 'var(--danger-text)', marginBottom: 8 }}>{catalogError}</div>}
+            {catalogError && (
+              <div style={{ fontSize: 12, color: 'var(--danger-text)', marginBottom: 8 }}>
+                {catalogError}
+              </div>
+            )}
             <div style={cardGrid}>
               {publicCatalog.map((album) => (
                 <div key={album.albumId} className="card" style={{ padding: 12 }}>
@@ -465,7 +632,11 @@ export const PhotosApiView: React.FC = () => {
                     className="button button-primary"
                     style={{ width: '100%', marginTop: 10, fontSize: 12 }}
                     disabled={savedSlugs.has(album.slug)}
-                    onClick={() => void runPhotoAction(async () => { await addAlbum(album.slug, album.title); }, 'Saved')}
+                    onClick={() =>
+                      void runPhotoAction(async () => {
+                        await addAlbum(album.slug, album.title);
+                      }, 'Saved')
+                    }
                   >
                     {savedSlugs.has(album.slug) ? 'Saved' : 'Add album'}
                   </button>
@@ -494,56 +665,104 @@ export const PhotosApiView: React.FC = () => {
           <Plus size={14} /> Add
         </button>
       </form>
-      {albumMsg && <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>{albumMsg}</div>}
-      {savedAlbums.length ? <div style={cardGrid}>
-        {savedAlbums.map((album) => (
-          <div key={album.albumSlug} className="card" style={{ padding: 12 }}>
-            <Thumb src={album.coverThumbnailUrl} alt={album.displayName} height={90} lazy />
-            <div className="album-title">{album.displayName}</div>
-            {album.imageCount !== undefined && <div className="view-subtitle" style={{ marginTop: 2 }}>{plural(album.imageCount, 'photo')}</div>}
-            <label className="album-switch">
-              <input type="checkbox" className="toggle-switch" aria-label={`Use ${album.displayName}`} checked={album.isEnabled}
-                onChange={(e) => void runPhotoAction(() => toggleAlbum(album.albumSlug, e.target.checked))} />
-              <span>{album.isEnabled ? 'On' : 'Off'}</span>
-            </label>
-            <div className="album-actions">
-              <button type="button" className="icon-button" title="Open on the website" aria-label={`Open ${album.displayName} on the website`}
-                onClick={() => void openExternal(album.albumUrl)}>
-                <ExternalLink size={14} />
-              </button>
-              <button type="button" className="button button-quiet" aria-label={`Remove ${album.displayName}`}
-                onClick={() => void removeSavedAlbum(album.albumSlug, album.displayName)}>
-                <Trash2 size={13} /> Remove…
-              </button>
+      {albumMsg && (
+        <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>
+          {albumMsg}
+        </div>
+      )}
+      {savedAlbums.length ? (
+        <div style={cardGrid}>
+          {savedAlbums.map((album) => (
+            <div key={album.albumSlug} className="card" style={{ padding: 12 }}>
+              <Thumb src={album.coverThumbnailUrl} alt={album.displayName} height={90} lazy />
+              <div className="album-title">{album.displayName}</div>
+              {album.imageCount !== undefined && (
+                <div className="view-subtitle" style={{ marginTop: 2 }}>
+                  {plural(album.imageCount, 'photo')}
+                </div>
+              )}
+              <label className="album-switch">
+                <input
+                  type="checkbox"
+                  className="toggle-switch"
+                  aria-label={`Use ${album.displayName}`}
+                  checked={album.isEnabled}
+                  onChange={(e) =>
+                    void runPhotoAction(() => toggleAlbum(album.albumSlug, e.target.checked))
+                  }
+                />
+                <span>{album.isEnabled ? 'On' : 'Off'}</span>
+              </label>
+              <div className="album-actions">
+                <button
+                  type="button"
+                  className="icon-button"
+                  title="Open on the website"
+                  aria-label={`Open ${album.displayName} on the website`}
+                  onClick={() => void openExternal(album.albumUrl)}
+                >
+                  <ExternalLink size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="button button-quiet"
+                  aria-label={`Remove ${album.displayName}`}
+                  onClick={() => void removeSavedAlbum(album.albumSlug, album.displayName)}
+                >
+                  <Trash2 size={13} /> Remove…
+                </button>
+              </div>
             </div>
-          </div>
-        ))}
-      </div> : <p className="saved-album-hint">No saved albums yet.</p>}
+          ))}
+        </div>
+      ) : (
+        <p className="saved-album-hint">No saved albums yet.</p>
+      )}
 
-      <section ref={favoritesSection} className="photo-favorites" aria-labelledby="photo-favorites-title">
-        <h3 className="section-title" id="photo-favorites-title">Favorites{favorites.length ? ` · ${favorites.length}` : ''}</h3>
+      <section
+        ref={favoritesSection}
+        className="photo-favorites"
+        aria-labelledby="photo-favorites-title"
+      >
+        <h3 className="section-title" id="photo-favorites-title">
+          Favorites{favorites.length ? ` · ${favorites.length}` : ''}
+        </h3>
         <p className="photo-section-description">Kept on disk and mixed into rotation.</p>
         {favorites.length ? (
           <div style={cardGrid}>
             {favorites.slice(0, favoritesShown).map((photo) => (
               <PhotoTile key={photo.id} photo={photo}>
-                <button type="button" className="button button-primary"
+                <button
+                  type="button"
+                  className="button button-primary"
                   disabled={!activeMonitorId || photoActionPending || currentPhoto?.id === photo.id}
                   onClick={() => {
-                    if (activeMonitorId) void runPhotoAction(() => applyFavoritePhoto(activeMonitorId, photo.id));
-                  }}>
+                    if (activeMonitorId)
+                      void runPhotoAction(() => applyFavoritePhoto(activeMonitorId, photo.id));
+                  }}
+                >
                   {currentPhoto?.id === photo.id ? 'Current' : 'Apply'}
                 </button>
-                <button type="button" className="icon-button" disabled={photoActionPending}
+                <button
+                  type="button"
+                  className="icon-button"
+                  disabled={photoActionPending}
                   aria-label={`Remove ${photoAlbumName(photo)} from favorites`}
-                  onClick={() => void runPhotoAction(() => setPhotoFavorite(photo.id, false))}>
+                  onClick={() => void runPhotoAction(() => setPhotoFavorite(photo.id, false))}
+                >
                   <Heart size={14} fill="currentColor" />
                 </button>
               </PhotoTile>
             ))}
           </div>
-        ) : <div className="view-subtitle">No favorites yet.</div>}
-        <ShowMore shown={favoritesShown} total={favorites.length} onMore={() => setFavoritesShown((n) => n + TILE_PAGE)} />
+        ) : (
+          <div className="view-subtitle">No favorites yet.</div>
+        )}
+        <ShowMore
+          shown={favoritesShown}
+          total={favorites.length}
+          onMore={() => setFavoritesShown((n) => n + TILE_PAGE)}
+        />
       </section>
 
       {/* Saved photos: not shown yet first, then the ones rotation repeats */}
@@ -551,41 +770,50 @@ export const PhotosApiView: React.FC = () => {
       <div style={cardGrid}>
         {saved.slice(0, queueShown).map((photo) => (
           <PhotoTile key={photo.id} photo={photo}>
-              {photo.id === queue[0]?.id && (
-                <button
-                  type="button"
-                  className="button button-primary"
-                  disabled={photoActionPending || !activeMonitorId}
-                  onClick={() => void runPhotoAction(() => rotateNextPhoto(activeMonitorId))}
-                >
-                  <SkipForward size={12} /> Show next
-                </button>
-              )}
-              {!notShown.has(photo.id) && <Badge tone="muted">Shown</Badge>}
+            {photo.id === queue[0]?.id && (
               <button
                 type="button"
-                className="button"
-                disabled={photoActionPending}
-                onClick={() => void hide(photo)}
+                className="button button-primary"
+                disabled={photoActionPending || !activeMonitorId}
+                onClick={() => void runPhotoAction(() => rotateNextPhoto(activeMonitorId))}
               >
-                <EyeOff size={12} /> Hide
+                <SkipForward size={12} /> Show next
               </button>
+            )}
+            {!notShown.has(photo.id) && <Badge tone="muted">Shown</Badge>}
+            <button
+              type="button"
+              className="button"
+              disabled={photoActionPending}
+              onClick={() => void hide(photo)}
+            >
+              <EyeOff size={12} /> Hide
+            </button>
           </PhotoTile>
         ))}
         {saved.length === 0 && (
           <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
-            {matchOrientation
-              ? 'No photos for this display yet.'
-              : 'No photos yet.'}
+            {matchOrientation ? 'No photos for this display yet.' : 'No photos yet.'}
           </div>
         )}
       </div>
-      <ShowMore shown={queueShown} total={saved.length} onMore={() => setQueueShown((n) => n + TILE_PAGE)} />
+      <ShowMore
+        shown={queueShown}
+        total={saved.length}
+        onMore={() => setQueueShown((n) => n + TILE_PAGE)}
+      />
 
       {/* Storage & history Bar */}
       <SectionTitle>Storage & history</SectionTitle>
       <div className="card" style={{ padding: 16 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, marginBottom: 6 }}>
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            fontSize: 13,
+            marginBottom: 6,
+          }}
+        >
           <span>Photo storage</span>
           <span>
             {formatBytes(cached)} / {formatBytes(maxCache)}
@@ -597,7 +825,12 @@ export const PhotosApiView: React.FC = () => {
           aria-valuenow={Math.round((cached / Math.max(maxCache, 1)) * 100)}
           aria-valuemin={0}
           aria-valuemax={100}
-          style={{ height: 8, borderRadius: 999, background: 'rgba(255,255,255,0.12)', overflow: 'hidden' }}
+          style={{
+            height: 8,
+            borderRadius: 999,
+            background: 'rgba(255,255,255,0.12)',
+            overflow: 'hidden',
+          }}
         >
           <div
             style={{
@@ -627,9 +860,14 @@ export const PhotosApiView: React.FC = () => {
 
         <div className="settings-field" style={{ marginTop: 14 }}>
           <span>New photos</span>
-          <Dropdown<number> label="New photos" value={settings?.photoDownloadsPerDay ?? DEFAULT_PHOTO_DOWNLOADS_PER_DAY}
+          <Dropdown<number>
+            label="New photos"
+            value={settings?.photoDownloadsPerDay ?? DEFAULT_PHOTO_DOWNLOADS_PER_DAY}
             options={DOWNLOADS_PER_DAY}
-            onChange={(photoDownloadsPerDay) => void runPhotoAction(() => updateSettings({ photoDownloadsPerDay }), 'Saved')} />
+            onChange={(photoDownloadsPerDay) =>
+              void runPhotoAction(() => updateSettings({ photoDownloadsPerDay }), 'Saved')
+            }
+          />
           <span className="view-subtitle">
             {photoStatus?.downloadsPerDay
               ? `New photos downloaded per day; after that, photos on disk keep rotating. ${photoStatus.downloadsToday ?? 0} of ${photoStatus.downloadsPerDay} today.`
@@ -642,37 +880,58 @@ export const PhotosApiView: React.FC = () => {
             label="Repeat photos after all are shown"
             description="New downloads can include photos you have seen."
             checked={settings?.exhaustionAutoReset ?? true}
-            onChange={(next) => void runPhotoAction(() => updateSettings({ exhaustionAutoReset: next }))}
+            onChange={(next) =>
+              void runPhotoAction(() => updateSettings({ exhaustionAutoReset: next }))
+            }
           />
         </div>
 
         {!!photoStatus?.poolCount && (
           <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 4 }}>
-            {photoStatus.poolSavedCount ?? 0} of {plural(photoStatus.poolCount, featuredOnly ? 'featured photo' : 'photo')} saved on this computer
+            {photoStatus.poolSavedCount ?? 0} of{' '}
+            {plural(photoStatus.poolCount, featuredOnly ? 'featured photo' : 'photo')} saved on this
+            computer
             {(photoStatus.poolSavedCount ?? 0) < photoStatus.poolCount && cached >= maxCache * 0.95
-              ? '. Raise the storage limit to keep more.' : ''}
+              ? '. Raise the storage limit to keep more.'
+              : ''}
           </div>
         )}
         <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 12 }}>
-          {plural(photoStatus?.historyCount ?? 0, 'photo')} shown, {plural(photoStatus?.blacklistCount ?? 0, 'photo')} hidden
+          {plural(photoStatus?.historyCount ?? 0, 'photo')} shown,{' '}
+          {plural(photoStatus?.blacklistCount ?? 0, 'photo')} hidden
         </div>
 
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button type="button" className="button button-primary" disabled={photoStatus?.isRefilling} onClick={() => void runPhotoAction(async () => {
-            const before = useAppStore.getState().photoStatus?.downloadsToday ?? 0;
-            await triggerPhotoRefill();
-            const after = useAppStore.getState().photoStatus;
-            if ((after?.downloadsToday ?? 0) > before) return;
-            toast.info(after?.downloadsPerDay && (after.downloadsToday ?? 0) >= after.downloadsPerDay
-              ? 'Today’s new photos are downloaded. More tomorrow, or raise “New photos”.'
-              : 'No new photos right now.');
-          })}>
+          <button
+            type="button"
+            className="button button-primary"
+            disabled={photoStatus?.isRefilling}
+            onClick={() =>
+              void runPhotoAction(async () => {
+                const before = useAppStore.getState().photoStatus?.downloadsToday ?? 0;
+                await triggerPhotoRefill();
+                const after = useAppStore.getState().photoStatus;
+                if ((after?.downloadsToday ?? 0) > before) return;
+                toast.info(
+                  after?.downloadsPerDay && (after.downloadsToday ?? 0) >= after.downloadsPerDay
+                    ? 'Today’s new photos are downloaded. More tomorrow, or raise “New photos”.'
+                    : 'No new photos right now.',
+                );
+              })
+            }
+          >
             <RefreshCw size={14} /> {photoStatus?.isRefilling ? 'Downloading…' : 'Get new photos'}
           </button>
           <button type="button" className="button" onClick={() => void clearCache()}>
             <Trash2 size={14} /> Clear cache
           </button>
-          <button type="button" className="button" onClick={() => void runPhotoAction(() => resetPhotoHistory(), 'All photos can show again')}>
+          <button
+            type="button"
+            className="button"
+            onClick={() =>
+              void runPhotoAction(() => resetPhotoHistory(), 'All photos can show again')
+            }
+          >
             <History size={14} /> Show all photos again
           </button>
         </div>

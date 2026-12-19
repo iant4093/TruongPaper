@@ -17,7 +17,10 @@ import { useAppStore } from '../src/store/useAppStore';
 describe('parseImportLink classification', () => {
   it.each([
     ['https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371', '2841928371'],
-    ['https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371&searchtext=rain', '2841928371'],
+    [
+      'https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371&searchtext=rain',
+      '2841928371',
+    ],
     ['https://steamcommunity.com/workshop/filedetails/?id=1100550912', '1100550912'],
     ['steamcommunity.com/sharedfiles/filedetails?l=english&id=1966389027', '1966389027'],
     ['steam://url/CommunityFilePage/2841928371', '2841928371'],
@@ -38,12 +41,17 @@ describe('parseImportLink classification', () => {
   });
 
   // Includes a non-iantruongphotography host, which must never be treated as an album URL.
-  it.each(['', '   ', 'hello world', '12345', 'singleword', 'https://example.com/album/foo-bar?x', 'steam://open/games'])(
-    'rejects %j',
-    (input) => {
-      expect(parseImportLink(input)).toBeNull();
-    }
-  );
+  it.each([
+    '',
+    '   ',
+    'hello world',
+    '12345',
+    'singleword',
+    'https://example.com/album/foo-bar?x',
+    'steam://open/games',
+  ])('rejects %j', (input) => {
+    expect(parseImportLink(input)).toBeNull();
+  });
 });
 
 describe('<WorkshopImport />', () => {
@@ -64,9 +72,13 @@ describe('<WorkshopImport />', () => {
 
   it('ignores pasted Workshop links and never opens the sign-in sheet on its own', async () => {
     render(<WorkshopImport />);
-    const evt = new Event('paste', { bubbles: true, cancelable: true }) as Event & { clipboardData: unknown };
+    const evt = new Event('paste', { bubbles: true, cancelable: true }) as Event & {
+      clipboardData: unknown;
+    };
     evt.clipboardData = { getData: () => 'steam://url/CommunityFilePage/2841928371' };
-    await act(async () => { window.dispatchEvent(evt); });
+    await act(async () => {
+      window.dispatchEvent(evt);
+    });
     expect(evt.defaultPrevented).toBe(false);
     expect(invokeMock).not.toHaveBeenCalled();
     expect(useAppStore.getState().authModalOpen).toBe(false);

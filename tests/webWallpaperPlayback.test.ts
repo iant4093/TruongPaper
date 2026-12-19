@@ -2,7 +2,10 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { expect, it, vi } from 'vitest';
 
-const preload = readFileSync(new URL('../src-tauri/src/web-wallpaper-playback.js', import.meta.url), 'utf8');
+const preload = readFileSync(
+  new URL('../src-tauri/src/web-wallpaper-playback.js', import.meta.url),
+  'utf8',
+);
 
 function page() {
   const pending = new Map<number, (time: number) => void>();
@@ -11,37 +14,70 @@ function page() {
     paused = true;
     ended = false;
     private level = 1;
-    get volume() { return this.level; }
-    set volume(value) { this.level = value; }
-    outputLevel() { return this.level; }
-    pause() { this.paused = true; }
-    async play() { this.paused = false; }
+    get volume() {
+      return this.level;
+    }
+    set volume(value) {
+      this.level = value;
+    }
+    outputLevel() {
+      return this.level;
+    }
+    pause() {
+      this.paused = true;
+    }
+    async play() {
+      this.paused = false;
+    }
   }
   class AudioNode {
     static nativeConnect = vi.fn();
     static nativeDisconnect = vi.fn();
-    constructor(readonly context: object, readonly mediaElement?: Media) {}
-    connect(destination: unknown) { AudioNode.nativeConnect(destination); return destination; }
-    disconnect(destination: unknown) { AudioNode.nativeDisconnect(destination); }
+    constructor(
+      readonly context: object,
+      readonly mediaElement?: Media,
+    ) {}
+    connect(destination: unknown) {
+      AudioNode.nativeConnect(destination);
+      return destination;
+    }
+    disconnect(destination: unknown) {
+      AudioNode.nativeDisconnect(destination);
+    }
   }
   const playing = new Media();
   const idle = new Media();
   const animation = {
     playState: 'running',
     playbackRate: 1,
-    pause() { this.playState = 'paused'; },
-    play() { this.playState = 'running'; },
+    pause() {
+      this.playState = 'paused';
+    },
+    play() {
+      this.playState = 'running';
+    },
   };
   let timerId = 0;
-  const timeout = vi.fn((_handler: (...args: unknown[]) => void, _delay?: number, ..._args: unknown[]) => ++timerId);
+  const timeout = vi.fn(
+    (_handler: (...args: unknown[]) => void, _delay?: number, ..._args: unknown[]) => ++timerId,
+  );
   const interval = vi.fn((_handler: () => void, _delay?: number) => ++timerId);
   const win = {
-    requestAnimationFrame(callback: (time: number) => void) { pending.set(++next, callback); return next; },
-    cancelAnimationFrame(handle: number) { pending.delete(handle); },
+    requestAnimationFrame(callback: (time: number) => void) {
+      pending.set(++next, callback);
+      return next;
+    },
+    cancelAnimationFrame(handle: number) {
+      pending.delete(handle);
+    },
     __truongpaper_set_paused(_paused: boolean) {},
     __truongpaper_set_volume(_volume: number) {},
     __truongpaper_apply_web_adjustments(_adj: Record<string, number>) {},
-    setTimeout: timeout as (handler: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => number,
+    setTimeout: timeout as (
+      handler: (...args: unknown[]) => void,
+      delay?: number,
+      ...args: unknown[]
+    ) => number,
     setInterval: interval as (handler: () => void, delay?: number) => number,
     clearTimeout: vi.fn() as (id: number) => void,
     clearInterval: vi.fn() as (id: number) => void,
@@ -54,12 +90,34 @@ function page() {
     querySelectorAll: () => [playing, idle],
     documentElement: root,
   };
-  const clock = { t: 0, now() { return this.t; } };
+  const clock = {
+    t: 0,
+    now() {
+      return this.t;
+    },
+  };
   const wall = { t: 1_700_000_000_000 };
   const date = { now: () => wall.t };
-  runInNewContext(preload, { window: win, document, HTMLMediaElement: Media, AudioNode, performance: clock, Date: date });
+  runInNewContext(preload, {
+    window: win,
+    document,
+    HTMLMediaElement: Media,
+    AudioNode,
+    performance: clock,
+    Date: date,
+  });
   return {
-    win, playing, idle, animation, AudioNode, root, clock, wall, date, timeout, interval,
+    win,
+    playing,
+    idle,
+    animation,
+    AudioNode,
+    root,
+    clock,
+    wall,
+    date,
+    timeout,
+    interval,
     frame(time: number) {
       for (const [id, callback] of [...pending]) {
         if (pending.delete(id)) callback(time);
@@ -131,7 +189,16 @@ it('applies playback speed to media, animations and the frame clock, and the pic
   expect(draw).toHaveBeenLastCalledWith(1000);
 
   clock.t = 1000;
-  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2, brightness: 0.2, contrast: 1, saturation: 1.5, hueShift: 0, zoom: 1, offsetX: 0, offsetY: 0 });
+  win.__truongpaper_apply_web_adjustments({
+    playbackSpeed: 2,
+    brightness: 0.2,
+    contrast: 1,
+    saturation: 1.5,
+    hueShift: 0,
+    zoom: 1,
+    offsetX: 0,
+    offsetY: 0,
+  });
   expect((playing as unknown as { playbackRate: number }).playbackRate).toBe(2);
   expect(animation.playbackRate).toBe(2);
   expect(root.style.filter).toBe('brightness(1.2) contrast(1) saturate(1.5) hue-rotate(0rad)');
@@ -142,7 +209,16 @@ it('applies playback speed to media, animations and the frame clock, and the pic
   frame(1500);
   expect(draw).toHaveBeenLastCalledWith(2000);
 
-  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 1, brightness: 0, contrast: 1, saturation: 1, hueShift: 0, zoom: 1.5, offsetX: 0.2, offsetY: 0 });
+  win.__truongpaper_apply_web_adjustments({
+    playbackSpeed: 1,
+    brightness: 0,
+    contrast: 1,
+    saturation: 1,
+    hueShift: 0,
+    zoom: 1.5,
+    offsetX: 0.2,
+    offsetY: 0,
+  });
   expect(root.style.filter).toBe('');
   expect(root.style.transform).toBe('scale(1.5) translate(10vw, 0vh)');
 });

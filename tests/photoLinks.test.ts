@@ -13,8 +13,16 @@ describe('photo album helpers', () => {
   it('only opens album links on the photography site', () => {
     const ok = { albumSlug: 'a', albumUrl: 'https://iantruongphotography.com/album/a' };
     expect(safeAlbumUrl(ok)).toBe('https://iantruongphotography.com/album/a');
-    for (const albumUrl of ['https://evil.example/album/a', 'http://iantruongphotography.com/album/a', 'javascript:alert(1)', 'not a url', 'https://iantruongphotography.com.evil.example/']) {
-      expect(safeAlbumUrl({ albumSlug: 'a b', albumUrl })).toBe('https://iantruongphotography.com/album/a%20b');
+    for (const albumUrl of [
+      'https://evil.example/album/a',
+      'http://iantruongphotography.com/album/a',
+      'javascript:alert(1)',
+      'not a url',
+      'https://iantruongphotography.com.evil.example/',
+    ]) {
+      expect(safeAlbumUrl({ albumSlug: 'a b', albumUrl })).toBe(
+        'https://iantruongphotography.com/album/a%20b',
+      );
     }
   });
 
@@ -27,17 +35,26 @@ describe('photo album helpers', () => {
 
 describe('workshopThumbUrl', () => {
   it('asks the Steam image CDN for a small letterboxed preview', () => {
-    const out = new URL(workshopThumbUrl('https://images.steamusercontent.com/ugc/123/ABC/?a=1&imw=5000'));
+    const out = new URL(
+      workshopThumbUrl('https://images.steamusercontent.com/ugc/123/ABC/?a=1&imw=5000'),
+    );
     expect(out.searchParams.get('a')).toBe('1');
     expect(out.searchParams.get('imw')).toBe('512');
     expect(out.searchParams.get('imh')).toBe('288');
     expect(out.searchParams.get('impolicy')).toBe('Letterbox');
     expect(out.toString()).toContain('imcolor=%23000000');
-    expect(workshopThumbUrl('https://steamuserimages-a.akamaihd.net/ugc/1/2/')).toContain('imw=512');
+    expect(workshopThumbUrl('https://steamuserimages-a.akamaihd.net/ugc/1/2/')).toContain(
+      'imw=512',
+    );
   });
 
   it('leaves other hosts and bad urls alone', () => {
-    for (const url of ['https://example.com/a.gif', 'data:image/svg+xml,abc', 'not a url', 'https://evil-steamusercontent.com/x']) {
+    for (const url of [
+      'https://example.com/a.gif',
+      'data:image/svg+xml,abc',
+      'not a url',
+      'https://evil-steamusercontent.com/x',
+    ]) {
       expect(workshopThumbUrl(url)).toBe(url);
     }
   });

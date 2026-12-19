@@ -76,7 +76,17 @@ export interface ProjectJsonComboOption {
 }
 
 export interface ProjectJsonProperty {
-  type: 'slider' | 'bool' | 'color' | 'combo' | 'text' | 'textinput' | 'file' | 'scenetexture' | 'directory' | 'group';
+  type:
+    | 'slider'
+    | 'bool'
+    | 'color'
+    | 'combo'
+    | 'text'
+    | 'textinput'
+    | 'file'
+    | 'scenetexture'
+    | 'directory'
+    | 'group';
   text?: string;
   value?: string | number | boolean;
   order?: number;
@@ -104,22 +114,22 @@ export interface ProjectJsonSchema {
 }
 
 export interface UniversalAdjustments {
-  volume: number;         // 0.0 .. 1.0
+  volume: number; // 0.0 .. 1.0
   muted: boolean;
   audioSensitivity: number; // 0.0 .. 5.0
-  playbackSpeed: number;  // 0.1 .. 2.0
+  playbackSpeed: number; // 0.1 .. 2.0
   fitMode: FitMode;
-  zoom: number;           // 0.5 .. 2.0
-  offsetX: number;        // -1.0 .. 1.0
-  offsetY: number;        // -1.0 .. 1.0
-  brightness: number;     // -0.5 .. 0.5 (default 0.0)
-  contrast: number;       // 0.5 .. 2.0  (default 1.0)
-  saturation: number;     // 0.0 .. 2.0  (default 1.0)
-  hueShift: number;       // -3.14159 .. 3.14159 (default 0.0)
+  zoom: number; // 0.5 .. 2.0
+  offsetX: number; // -1.0 .. 1.0
+  offsetY: number; // -1.0 .. 1.0
+  brightness: number; // -0.5 .. 0.5 (default 0.0)
+  contrast: number; // 0.5 .. 2.0  (default 1.0)
+  saturation: number; // 0.0 .. 2.0  (default 1.0)
+  hueShift: number; // -3.14159 .. 3.14159 (default 0.0)
 }
 
 export interface WallpaperItem {
-  wallpaperId: string;    // "workshop:<id>" or "local:<hash>"
+  wallpaperId: string; // "workshop:<id>" or "local:<hash>"
   workshopId?: string;
   title: string;
   type: WallpaperType;
@@ -173,7 +183,7 @@ export interface WorkshopBrowsePage {
   page: number;
   totalPages: number;
   totalItems: number;
-  tagGroups: Array<{name: string; tags: Array<{tag: string; label: string}>}>;
+  tagGroups: Array<{ name: string; tags: Array<{ tag: string; label: string }> }>;
 }
 
 export interface WorkshopPreview {
@@ -394,11 +404,7 @@ export const IPC_EVENTS = [
 export type IpcEvent = (typeof IPC_EVENTS)[number];
 
 export type PolicyState =
-  | 'playing'
-  | 'paused_fullscreen'
-  | 'paused_maximized'
-  | 'paused_battery'
-  | 'paused_display_sleep';
+  'playing' | 'paused_fullscreen' | 'paused_maximized' | 'paused_battery' | 'paused_display_sleep';
 
 export interface WallpaperChangedPayload {
   monitorId: string;

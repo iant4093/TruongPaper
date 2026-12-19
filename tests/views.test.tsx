@@ -26,7 +26,13 @@ beforeAll(() => {
   // jsdom has no 2D canvas; the ambient backlight & QR canvas just need a no-op context.
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
     () =>
-      new Proxy({}, { get: (_t, prop) => (prop === 'createRadialGradient' ? () => ({ addColorStop() {} }) : () => {}) }) as never
+      new Proxy(
+        {},
+        {
+          get: (_t, prop) =>
+            prop === 'createRadialGradient' ? () => ({ addColorStop() {} }) : () => {},
+        },
+      ) as never,
   );
   installBrowserPreviewMocksIfNeeded();
 });
@@ -50,7 +56,11 @@ describe('Main studio window', () => {
       await act(async () => {
         fireEvent.click(within(nav).getByRole('button', { name: label }));
       });
-      const heading = await screen.findByRole('heading', { level: 2, name: HEADINGS[key] }, { timeout: 2000 });
+      const heading = await screen.findByRole(
+        'heading',
+        { level: 2, name: HEADINGS[key] },
+        { timeout: 2000 },
+      );
       expect(heading).toBeTruthy();
       const discoverSearch = screen.queryByRole('searchbox', { name: 'Search Steam Workshop' });
       expect(!!discoverSearch).toBe(key === 'workshop');
@@ -69,88 +79,135 @@ describe('Main studio window', () => {
       fireEvent.click(within(nav).getByRole('button', { name: 'Workshop' }));
     });
     await screen.findByRole('heading', { level: 2, name: HEADINGS.workshop }, { timeout: 2000 });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Installed' })); });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Neon Rain City' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Installed' }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Details for Neon Rain City' }));
+    });
     expect(await screen.findByText('Wallpaper properties')).toBeTruthy();
     expect(screen.getByText('Scheme Color')).toBeTruthy();
     expect(screen.getByText('Rain Speed')).toBeTruthy();
   });
 
   it('opens the current wallpaper from the top button and other wallpapers only from their i button', async () => {
-    await act(async () => { render(<App />); });
+    await act(async () => {
+      render(<App />);
+    });
     await screen.findByRole('button', { name: 'Details for Neon Rain City' });
     expect(screen.queryByRole('complementary', { name: 'Wallpaper details' })).toBeNull();
-    await act(async () => { fireEvent.change(screen.getByRole('searchbox', { name: 'Search library' }), { target: { value: 'Neon' } }); });
+    await act(async () => {
+      fireEvent.change(screen.getByRole('searchbox', { name: 'Search library' }), {
+        target: { value: 'Neon' },
+      });
+    });
     expect(screen.queryByRole('button', { name: 'Details for Lo-fi Train Window' })).toBeNull();
     // Clicking a tile does nothing: the highlight stays on the wallpaper that is on screen.
     const tile = tileEls().find((t) => t.getAttribute('aria-label')?.startsWith('Neon Rain City'))!;
-    await act(async () => { fireEvent.click(tile); });
+    await act(async () => {
+      fireEvent.click(tile);
+    });
     expect(screen.queryByRole('complementary', { name: 'Wallpaper details' })).toBeNull();
     // The i button opens that wallpaper; the top button then offers the current one.
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Neon Rain City' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Details for Neon Rain City' }));
+    });
     expect(screen.getByRole('complementary', { name: 'Wallpaper details' })).toBeTruthy();
     const top = () => screen.getByRole('button', { name: /^(Current wallpaper|Hide details)$/ });
-    await act(async () => { fireEvent.click(top()); });
+    await act(async () => {
+      fireEvent.click(top());
+    });
     expect(top().textContent).toBe('Hide details');
-    await act(async () => { fireEvent.click(top()); });
+    await act(async () => {
+      fireEvent.click(top());
+    });
     expect(screen.queryByRole('complementary', { name: 'Wallpaper details' })).toBeNull();
     expect(top().textContent).toBe('Current wallpaper');
   });
 
   it('saves scene framing from the wallpaper details without changing Photography fit', async () => {
-    await act(async () => { render(<App />); });
-    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Details for Neon Rain City' })); });
+    await act(async () => {
+      render(<App />);
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByRole('button', { name: 'Details for Neon Rain City' }));
+    });
     const { wallpapers, settings, updateWallpaperAdjustments } = useAppStore.getState();
     const scene = wallpapers.find((wallpaper) => wallpaper.title === 'Neon Rain City')!;
     const photoFit = settings!.defaultFitMode;
     const fit = screen.getByRole('combobox', { name: 'Scene fit mode' });
     fireEvent.click(fit);
     try {
-      await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Fit, black bars' })); });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('option', { name: 'Fit, black bars' }));
+      });
       expect(fit.textContent).toBe('Fit, black bars');
       const saved = await invoke<typeof wallpapers>('library_list_wallpapers');
-      expect(saved.find((wallpaper) => wallpaper.wallpaperId === scene.wallpaperId)?.adjustments.fitMode).toBe('fit_black');
+      expect(
+        saved.find((wallpaper) => wallpaper.wallpaperId === scene.wallpaperId)?.adjustments.fitMode,
+      ).toBe('fit_black');
       expect(useAppStore.getState().settings!.defaultFitMode).toBe(photoFit);
     } finally {
-      await act(async () => { await updateWallpaperAdjustments(scene.wallpaperId, scene.adjustments); });
+      await act(async () => {
+        await updateWallpaperAdjustments(scene.wallpaperId, scene.adjustments);
+      });
     }
   });
 
   it('changes photo settings right in the Photography details drawer', async () => {
-    await act(async () => { render(<App />); });
+    await act(async () => {
+      render(<App />);
+    });
     const fitBefore = useAppStore.getState().settings!.defaultFitMode;
     const sourcesBefore = useAppStore.getState().monitors.map((monitor) => monitor.activeSource);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Ian Truong Photography' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Details for Ian Truong Photography' }));
+    });
     const details = within(screen.getByRole('complementary', { name: 'Wallpaper details' }));
     expect(details.getByRole('heading', { name: 'Ian Truong Photography' })).toBeTruthy();
     // The common photo settings are right in the drawer.
     expect(details.getByRole('combobox', { name: 'Change photo every' })).toBeTruthy();
     const fit = details.getByRole('combobox', { name: 'Photo fit' });
-    const [value, label] = fitBefore === 'fit_black' ? ['fill', 'Fill screen (crop)'] : ['fit_black', 'Fit, black bars'];
+    const [value, label] =
+      fitBefore === 'fit_black' ? ['fill', 'Fill screen (crop)'] : ['fit_black', 'Fit, black bars'];
     fireEvent.click(fit);
     try {
-      await act(async () => { fireEvent.click(screen.getByRole('option', { name: label })); });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('option', { name: label }));
+      });
       expect(useAppStore.getState().settings!.defaultFitMode).toBe(value);
-      expect(useAppStore.getState().monitors.map((monitor) => monitor.activeSource)).toEqual(sourcesBefore);
+      expect(useAppStore.getState().monitors.map((monitor) => monitor.activeSource)).toEqual(
+        sourcesBefore,
+      );
     } finally {
-      await act(async () => { await useAppStore.getState().updateSettings({ defaultFitMode: fitBefore }); });
+      await act(async () => {
+        await useAppStore.getState().updateSettings({ defaultFitMode: fitBefore });
+      });
     }
   });
 
   it('keeps photo and display settings in exactly one place', async () => {
-    await act(async () => { render(<App />); });
+    await act(async () => {
+      render(<App />);
+    });
     const nav = screen.getByRole('navigation', { name: 'Primary navigation' });
-    await act(async () => { fireEvent.click(within(nav).getByRole('button', { name: 'Displays' })); });
+    await act(async () => {
+      fireEvent.click(within(nav).getByRole('button', { name: 'Displays' }));
+    });
     await screen.findByRole('heading', { level: 2, name: HEADINGS.monitors });
     expect(screen.queryByText(/Orientation Matching/)).toBeNull();
     expect(screen.queryByRole('combobox', { name: 'Photo fit' })).toBeNull();
-    await act(async () => { fireEvent.click(within(nav).getByRole('button', { name: 'Photography' })); });
+    await act(async () => {
+      fireEvent.click(within(nav).getByRole('button', { name: 'Photography' }));
+    });
     expect(await screen.findByRole('combobox', { name: 'Photo fit' })).toBeTruthy();
     expect(screen.getAllByRole('checkbox', { name: /Match display orientation/ })).toHaveLength(1);
   });
 
   it('shows the offline queue only in Photography and filters Library by installed wallpaper types', async () => {
-    await act(async () => { render(<App />); });
+    await act(async () => {
+      render(<App />);
+    });
     await screen.findByRole('button', { name: 'Details for Lo-fi Train Window' });
     const { photoStatus, wallpapers } = useAppStore.getState();
     const queuedPhoto = photoStatus!.unusedQueue[0];
@@ -160,8 +217,20 @@ describe('Main studio window', () => {
         photoStatus: {
           ...photoStatus!,
           unusedQueue: [
-            ...Array.from({ length: 8 }, (_, i) => ({ ...queuedPhoto, id: `offline-${i}`, albumSlug: 'offline-landscape', width: 6000, height: 4000 })),
-            { ...queuedPhoto, id: 'portrait-offline', width: 4000, height: 6000, albumSlug: 'portrait-only' },
+            ...Array.from({ length: 8 }, (_, i) => ({
+              ...queuedPhoto,
+              id: `offline-${i}`,
+              albumSlug: 'offline-landscape',
+              width: 6000,
+              height: 4000,
+            })),
+            {
+              ...queuedPhoto,
+              id: 'portrait-offline',
+              width: 4000,
+              height: 6000,
+              albumSlug: 'portrait-only',
+            },
           ],
         },
       });
@@ -189,13 +258,19 @@ describe('Main studio window', () => {
     try {
       fireEvent.click(studioUi.getByRole('button', { name: 'Details for Neon Rain City' }));
       const drawer = within(studioUi.getByRole('complementary', { name: 'Wallpaper details' }));
-      await act(async () => { fireEvent.click(drawer.getByRole('button', { name: 'Set as wallpaper' })); });
+      await act(async () => {
+        fireEvent.click(drawer.getByRole('button', { name: 'Set as wallpaper' }));
+      });
       expect(drawer.getByText('Current on this display')).toBeTruthy();
 
-      await act(async () => { fireEvent.click(studioUi.getByRole('button', { name: 'Pause' })); });
+      await act(async () => {
+        fireEvent.click(studioUi.getByRole('button', { name: 'Pause' }));
+      });
       expect(trayUi.getByRole('button', { name: 'Resume this display' })).toBeTruthy();
       expect(useAppStore.getState().monitors[1].userPaused).toBe(false);
-      await act(async () => { fireEvent.click(trayUi.getByRole('button', { name: 'Resume this display' })); });
+      await act(async () => {
+        fireEvent.click(trayUi.getByRole('button', { name: 'Resume this display' }));
+      });
       expect(studioUi.getByRole('button', { name: 'Pause' })).toBeTruthy();
     } finally {
       await act(async () => {
@@ -214,11 +289,15 @@ describe('Main studio window', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: /^Next/ }));
     });
-    await vi.waitFor(() => expect(useAppStore.getState().photoStatus!.historyCount).toBe(before + 1));
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().photoStatus!.historyCount).toBe(before + 1),
+    );
   });
 
   it('shows a saved photo after rotation and reapplies it from Photography favorites', async () => {
-    await act(async () => { render(<App />); });
+    await act(async () => {
+      render(<App />);
+    });
     const before = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']!;
     await act(async () => {
       await invoke('photo_set_favorite', { photoId: before.id, favorite: true });
@@ -226,13 +305,27 @@ describe('Main studio window', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Photography' }));
     });
     const favorites = await screen.findByRole('region', { name: /^Favorites/ });
-    const preview = within(favorites).getByRole('img', { name: before.albumSlug.replace(/-/g, ' ') });
+    const preview = within(favorites).getByRole('img', {
+      name: before.albumSlug.replace(/-/g, ' '),
+    });
     const tile = within(preview.closest('article')!);
-    await act(async () => { fireEvent.click(tile.getByRole('button', { name: 'Apply' })); });
-    expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']?.id).toBe(before.id);
+    await act(async () => {
+      fireEvent.click(tile.getByRole('button', { name: 'Apply' }));
+    });
+    expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']?.id).toBe(
+      before.id,
+    );
     expect(tile.getByRole('button', { name: 'Current' })).toBeTruthy();
-    await act(async () => { fireEvent.click(within(document.querySelector('.view-content') as HTMLElement).getByRole('button', { name: 'Next photo' })); });
-    expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']?.id).not.toBe(before.id);
+    await act(async () => {
+      fireEvent.click(
+        within(document.querySelector('.view-content') as HTMLElement).getByRole('button', {
+          name: 'Next photo',
+        }),
+      );
+    });
+    expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']?.id).not.toBe(
+      before.id,
+    );
   });
 });
 
@@ -250,7 +343,9 @@ describe('Tray popover', () => {
   });
 
   it('updates an open popover when Studio applies a video and can switch back to photos', async () => {
-    await act(async () => { render(<TrayApp />); });
+    await act(async () => {
+      render(<TrayApp />);
+    });
     await screen.findByRole('button', { name: 'Next photo' });
 
     await act(async () => {
@@ -263,7 +358,9 @@ describe('Tray popover', () => {
     expect(screen.getByText(/^Video ·/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: /Favorite/ })).toBeNull();
 
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Use photos' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Use photos' }));
+    });
     expect(screen.queryByText('Lo-fi Train Window')).toBeNull();
     expect(screen.getByRole('button', { name: 'Next photo' })).toBeTruthy();
   });

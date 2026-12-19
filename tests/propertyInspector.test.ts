@@ -50,22 +50,16 @@ describe('Safe Tokenized Condition Evaluator (evaluatePropertyCondition)', () =>
 
   it('evaluates compound && and || numeric and string comparisons', () => {
     expect(
-      evaluatePropertyCondition(
-        'weather_mode.value == 2 && rain_intensity.value > 0.5',
-        values
-      )
+      evaluatePropertyCondition('weather_mode.value == 2 && rain_intensity.value > 0.5', values),
     ).toBe(true);
     expect(
       evaluatePropertyCondition(
         'weather_mode.value == 1 || preset_name.value == "cyberpunk"',
-        values
-      )
+        values,
+      ),
     ).toBe(true);
     expect(
-      evaluatePropertyCondition(
-        'weather_mode.value != 2 && rain_intensity.value <= 0.5',
-        values
-      )
+      evaluatePropertyCondition('weather_mode.value != 2 && rain_intensity.value <= 0.5', values),
     ).toBe(false);
   });
 });
@@ -85,23 +79,24 @@ describe('project.json Localization Lookup (resolveLocalizedText)', () => {
   };
 
   it('resolves localized keys and strips raw HTML tags on fallback', () => {
-    expect(
-      resolveLocalizedText('ui_browse_properties_scheme_color', sampleProject)
-    ).toBe('Scheme Color');
-    expect(resolveLocalizedText('<b>Rain Speed</b>', sampleProject)).toBe(
-      'Rain Speed'
+    expect(resolveLocalizedText('ui_browse_properties_scheme_color', sampleProject)).toBe(
+      'Scheme Color',
     );
+    expect(resolveLocalizedText('<b>Rain Speed</b>', sampleProject)).toBe('Rain Speed');
   });
 });
 
 describe('Import URL and slug parser', () => {
   it('detects Steam Workshop HTTP URLs, steam:// protocol links, and numeric IDs', () => {
     expect(
-      parseImportLink('https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371&searchtext=')
+      parseImportLink(
+        'https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371&searchtext=',
+      ),
     ).toEqual({ kind: 'steam_workshop', workshopId: '2841928371' });
-    expect(
-      parseImportLink('steam://url/CommunityFilePage/2841928371')
-    ).toEqual({ kind: 'steam_workshop', workshopId: '2841928371' });
+    expect(parseImportLink('steam://url/CommunityFilePage/2841928371')).toEqual({
+      kind: 'steam_workshop',
+      workshopId: '2841928371',
+    });
     expect(parseImportLink('2841928371')).toEqual({
       kind: 'steam_workshop',
       workshopId: '2841928371',
@@ -109,9 +104,10 @@ describe('Import URL and slug parser', () => {
   });
 
   it('detects Ian Truong Photography Album URLs and slugs', () => {
-    expect(
-      parseImportLink('https://iantruongphotography.com/album/bald-mountain-11-1')
-    ).toEqual({ kind: 'photo_album', albumSlug: 'bald-mountain-11-1' });
+    expect(parseImportLink('https://iantruongphotography.com/album/bald-mountain-11-1')).toEqual({
+      kind: 'photo_album',
+      albumSlug: 'bald-mountain-11-1',
+    });
     expect(parseImportLink('cape-horn-11-7')).toEqual({
       kind: 'photo_album',
       albumSlug: 'cape-horn-11-7',

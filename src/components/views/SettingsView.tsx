@@ -19,7 +19,12 @@ import type { AppSettings, BackupImportSummary, GpuAdapterInfo } from '../../typ
 import { Dropdown } from '../Dropdown';
 import { SectionTitle, SegmentedControl, ToggleRow, ViewHeader } from '../ui';
 import { ThemePicker } from '../../theme/ThemePicker';
-import { AUTO_UPDATE_LABEL, autoUpdateDescription, describeAutoUpdate, useAutoUpdate } from '../../lib/autoUpdate';
+import {
+  AUTO_UPDATE_LABEL,
+  autoUpdateDescription,
+  describeAutoUpdate,
+  useAutoUpdate,
+} from '../../lib/autoUpdate';
 import { AboutCard } from '../AboutCard';
 
 const FPS_OPTIONS = [
@@ -49,7 +54,10 @@ const parseFps = (v: string): AppSettings['fpsCap'] =>
 const HOTKEY_SHIFT = /Win/.test(navigator.platform) ? 'Shift+' : '';
 
 /** Two accelerator fields saved together. */
-const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string }> = ({ nextHotkey, pauseHotkey }) => {
+const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string }> = ({
+  nextHotkey,
+  pauseHotkey,
+}) => {
   const updateSettings = useAppStore((s) => s.updateSettings);
   const [next, setNext] = useState(nextHotkey);
   const [pause, setPause] = useState(pauseHotkey);
@@ -57,7 +65,12 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string }> = (
   const dirty = next !== nextHotkey || pause !== pauseHotkey;
   /** True once the user typed; a settings event then must not overwrite the draft. */
   const editedRef = useRef(false);
-  useEffect(() => { if (!editedRef.current) { setNext(nextHotkey); setPause(pauseHotkey); } }, [nextHotkey, pauseHotkey]);
+  useEffect(() => {
+    if (!editedRef.current) {
+      setNext(nextHotkey);
+      setPause(pauseHotkey);
+    }
+  }, [nextHotkey, pauseHotkey]);
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
     setStatus(null);
@@ -76,61 +89,115 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string }> = (
       <form className="card" style={{ padding: 16 }} onSubmit={(e) => void save(e)}>
         <label className="settings-field">
           <span>Next wallpaper</span>
-          <input type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}Right`} value={next} onChange={(e) => { editedRef.current = true; setNext(e.target.value); }} />
+          <input
+            type="text"
+            className="button"
+            placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}Right`}
+            value={next}
+            onChange={(e) => {
+              editedRef.current = true;
+              setNext(e.target.value);
+            }}
+          />
         </label>
         <label className="settings-field">
           <span>Pause / resume</span>
-          <input type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}P`} value={pause} onChange={(e) => { editedRef.current = true; setPause(e.target.value); }} />
+          <input
+            type="text"
+            className="button"
+            placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}P`}
+            value={pause}
+            onChange={(e) => {
+              editedRef.current = true;
+              setPause(e.target.value);
+            }}
+          />
         </label>
         <div className="view-subtitle" style={{ marginBottom: 10 }}>
           For example CmdOrCtrl+Alt+{HOTKEY_SHIFT}Right. Leave empty to turn off.
         </div>
         <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-          <button type="submit" className="button" disabled={!dirty}>Save shortcuts</button>
-          {status && <span role={status.error ? 'alert' : 'status'} style={{ fontSize: 12, color: status.error ? '#e3b1b1' : 'var(--text-secondary)' }}>{status.text}</span>}
+          <button type="submit" className="button" disabled={!dirty}>
+            Save shortcuts
+          </button>
+          {status && (
+            <span
+              role={status.error ? 'alert' : 'status'}
+              style={{ fontSize: 12, color: status.error ? '#e3b1b1' : 'var(--text-secondary)' }}
+            >
+              {status.text}
+            </span>
+          )}
         </div>
       </form>
     </>
   );
 };
 
-const GPU_KIND_LABEL: Record<GpuAdapterInfo['kind'], string> = { integrated: 'integrated', dedicated: 'dedicated', other: 'other' };
+const GPU_KIND_LABEL: Record<GpuAdapterInfo['kind'], string> = {
+  integrated: 'integrated',
+  dedicated: 'dedicated',
+  other: 'other',
+};
 
 /**
  * Which GPU draws photos and scenes: one entry per GPU. The GPU the displays are connected to
  * is recommended and stored as `auto`, so it follows the monitors; any other GPU is picked by
  * name. Older `integrated` / `dedicated` values show as the GPU they land on.
  */
-export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => void }> = ({ value, onChange }) => {
+export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => void }> = ({
+  value,
+  onChange,
+}) => {
   const [adapters, setAdapters] = useState<GpuAdapterInfo[] | null>(null);
   useEffect(() => {
     let alive = true;
-    const load = () => invoke<GpuAdapterInfo[]>('gpu_list_adapters')
-      .then((list) => { if (alive) setAdapters(list); })
-      .catch(() => { if (alive) setAdapters([]); });
+    const load = () =>
+      invoke<GpuAdapterInfo[]>('gpu_list_adapters')
+        .then((list) => {
+          if (alive) setAdapters(list);
+        })
+        .catch(() => {
+          if (alive) setAdapters([]);
+        });
     void load();
     // The renderer restarts on the new GPU a moment after a change; show which one it took.
     const timer = window.setTimeout(() => void load(), 2500);
-    return () => { alive = false; window.clearTimeout(timer); };
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
   }, [value]);
   const list = adapters ?? [];
-  const recommended = list.find((a) => a.recommended) ?? list.find((a) => a.kind === 'integrated') ?? list[0];
+  const recommended =
+    list.find((a) => a.recommended) ?? list.find((a) => a.kind === 'integrated') ?? list[0];
   const keyOf = (a: GpuAdapterInfo): string => (a === recommended ? 'auto' : `adapter:${a.name}`);
-  const options: Array<readonly [string, string]> = list.length === 0
-    ? [['auto', 'Automatic (recommended)']]
-    : list.map((a) => [keyOf(a), `${a.name} (${GPU_KIND_LABEL[a.kind]}${a === recommended && list.length > 1 ? ', recommended' : ''})`] as const);
+  const options: Array<readonly [string, string]> =
+    list.length === 0
+      ? [['auto', 'Automatic (recommended)']]
+      : list.map(
+          (a) =>
+            [
+              keyOf(a),
+              `${a.name} (${GPU_KIND_LABEL[a.kind]}${a === recommended && list.length > 1 ? ', recommended' : ''})`,
+            ] as const,
+        );
   // Show a saved name or kind as the GPU it lands on.
   const named = value.startsWith('adapter:')
     ? list.find((a) => a.name.toLowerCase() === value.slice('adapter:'.length).trim().toLowerCase())
     : undefined;
-  const ofKind = value === 'integrated' || value === 'dedicated'
-    ? list.find((a) => a.kind === value) ?? list.find((a) => a.kind !== 'other')
-    : undefined;
+  const ofKind =
+    value === 'integrated' || value === 'dedicated'
+      ? (list.find((a) => a.kind === value) ?? list.find((a) => a.kind !== 'other'))
+      : undefined;
   const landed = named ?? ofKind;
-  const selected = landed ? keyOf(landed)
-    : value === 'auto' || value === 'integrated' || value === 'dedicated' ? 'auto'
+  const selected = landed
+    ? keyOf(landed)
+    : value === 'auto' || value === 'integrated' || value === 'dedicated'
+      ? 'auto'
       : value;
-  if (!options.some(([key]) => key === selected)) options.push([selected, selected.replace(/^adapter:/, '') + ' (not found)']);
+  if (!options.some(([key]) => key === selected))
+    options.push([selected, selected.replace(/^adapter:/, '') + ' (not found)']);
   const inUse = list.find((a) => a.inUse);
   return (
     <>
@@ -139,8 +206,19 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
         The recommended GPU drives your displays.
         {list.length === 1 && ' This computer has one GPU.'}
       </div>
-      <Dropdown<string> label="Graphics card" value={selected} options={options} onChange={(next) => { if (next !== selected) onChange(next); }} />
-      {inUse && <div className="view-subtitle" role="status" style={{ marginTop: 6 }}>In use: {inUse.name}</div>}
+      <Dropdown<string>
+        label="Graphics card"
+        value={selected}
+        options={options}
+        onChange={(next) => {
+          if (next !== selected) onChange(next);
+        }}
+      />
+      {inUse && (
+        <div className="view-subtitle" role="status" style={{ marginTop: 6 }}>
+          In use: {inUse.name}
+        </div>
+      )}
     </>
   );
 };
@@ -159,38 +237,68 @@ const BackupSection: React.FC = () => {
   const doExport = async () => {
     setBusy(true);
     try {
-      const path = await saveDialog({ defaultPath: 'truongpaper-backup.json', filters: BACKUP_FILTER, title: 'Save backup' });
+      const path = await saveDialog({
+        defaultPath: 'truongpaper-backup.json',
+        filters: BACKUP_FILTER,
+        title: 'Save backup',
+      });
       if (!path) return;
       await exportBackup(path);
       toast.success('Backup saved');
-    } catch (err) { toast.error(err, 'Could not save the backup'); }
-    finally { setBusy(false); }
+    } catch (err) {
+      toast.error(err, 'Could not save the backup');
+    } finally {
+      setBusy(false);
+    }
   };
   const doImport = async () => {
     setBusy(true);
     try {
-      const picked = await openDialog({ multiple: false, directory: false, filters: BACKUP_FILTER, title: 'Restore from backup' });
+      const picked = await openDialog({
+        multiple: false,
+        directory: false,
+        filters: BACKUP_FILTER,
+        title: 'Restore from backup',
+      });
       const path = Array.isArray(picked) ? picked[0] : picked;
       if (!path) return;
-      if (!await confirmAction('Restore from this backup?', 'Restore', 'Your current settings and playlists are replaced by the ones in the file.')) return;
+      if (
+        !(await confirmAction(
+          'Restore from this backup?',
+          'Restore',
+          'Your current settings and playlists are replaced by the ones in the file.',
+        ))
+      )
+        return;
       setSummary(await importBackup(path));
       toast.success('Backup restored');
-    } catch (err) { toast.error(err, 'Could not restore the backup'); }
-    finally { setBusy(false); }
+    } catch (err) {
+      toast.error(err, 'Could not restore the backup');
+    } finally {
+      setBusy(false);
+    }
   };
   const downloadMissing = async () => {
     if (!summary || downloadingMissing) return;
     // Each download resolves only when it is finished, so say so up front.
     setDownloadingMissing(true);
-    toast.info(`Downloading ${plural(summary.missingWorkshopIds.length, 'wallpaper')}. Progress shows in Library.`);
+    toast.info(
+      `Downloading ${plural(summary.missingWorkshopIds.length, 'wallpaper')}. Progress shows in Library.`,
+    );
     let done = 0;
     let failure: unknown = null;
     try {
       for (const id of summary.missingWorkshopIds) {
-        try { await downloadWorkshopItem(id); done += 1; }
-        catch (err) { if (!isCancelMessage(err)) failure = err; }
+        try {
+          await downloadWorkshopItem(id);
+          done += 1;
+        } catch (err) {
+          if (!isCancelMessage(err)) failure = err;
+        }
       }
-    } finally { setDownloadingMissing(false); }
+    } finally {
+      setDownloadingMissing(false);
+    }
     if (done) toast.success(`Downloaded ${plural(done, 'wallpaper')}`);
     if (failure) toast.error(failure, 'Some wallpapers could not be downloaded');
   };
@@ -203,17 +311,35 @@ const BackupSection: React.FC = () => {
           Settings, playlists and favorites in one file. Wallpaper files are not included.
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button type="button" className="button" disabled={busy} onClick={() => void doExport()}><Download size={14} /> Save backup…</button>
-          <button type="button" className="button" disabled={busy} onClick={() => void doImport()}><Upload size={14} /> Restore from backup…</button>
+          <button type="button" className="button" disabled={busy} onClick={() => void doExport()}>
+            <Download size={14} /> Save backup…
+          </button>
+          <button type="button" className="button" disabled={busy} onClick={() => void doImport()}>
+            <Upload size={14} /> Restore from backup…
+          </button>
         </div>
         {summary && (
           <div className="backup-summary" role="status">
-            <div>Restored {summary.settings ? 'settings, ' : ''}{plural(summary.playlists, 'playlist')}, {plural(summary.favorites, 'favorite')} and {plural(summary.wallpapers, 'wallpaper')}.</div>
+            <div>
+              Restored {summary.settings ? 'settings, ' : ''}
+              {plural(summary.playlists, 'playlist')}, {plural(summary.favorites, 'favorite')} and{' '}
+              {plural(summary.wallpapers, 'wallpaper')}.
+            </div>
             {summary.missingWorkshopIds.length > 0 && (
               <div className="backup-missing">
-                <span>{plural(summary.missingWorkshopIds.length, 'Workshop wallpaper')} {summary.missingWorkshopIds.length === 1 ? 'is' : 'are'} not on this computer.</span>
-                <button type="button" className="button button-primary" disabled={downloadingMissing} onClick={() => void downloadMissing()}>
-                  {downloadingMissing ? 'Downloading…' : `Download missing (${summary.missingWorkshopIds.length})`}
+                <span>
+                  {plural(summary.missingWorkshopIds.length, 'Workshop wallpaper')}{' '}
+                  {summary.missingWorkshopIds.length === 1 ? 'is' : 'are'} not on this computer.
+                </span>
+                <button
+                  type="button"
+                  className="button button-primary"
+                  disabled={downloadingMissing}
+                  onClick={() => void downloadMissing()}
+                >
+                  {downloadingMissing
+                    ? 'Downloading…'
+                    : `Download missing (${summary.missingWorkshopIds.length})`}
                 </button>
               </div>
             )}
@@ -229,7 +355,10 @@ export const SettingsView: React.FC = () => {
   const store = useAppStore((s) => s.updateSettings);
   /** Every change says it was saved, or why it was not. */
   const updateSettings = (partial: Partial<AppSettings>) =>
-    store(partial).then(() => toast.success('Saved'), (err) => toast.error(err, 'Could not save'));
+    store(partial).then(
+      () => toast.success('Saved'),
+      (err) => toast.error(err, 'Could not save'),
+    );
   const openSteamAuthModal = useAppStore((s) => s.openSteamAuthModal);
   const steamLogout = useAppStore((s) => s.steamLogout);
   const steamAccount = useAppStore((s) => s.steamAccount);
@@ -240,7 +369,9 @@ export const SettingsView: React.FC = () => {
   const autoUpdate = useAutoUpdate((err, context) => toast.error(err, context));
   const autoUpdateLine = describeAutoUpdate(autoUpdate.status);
   const [checking, setChecking] = useState(false);
-  const [progress, setProgress] = useState<{ downloaded: number; total: number | null } | null>(null);
+  const [progress, setProgress] = useState<{ downloaded: number; total: number | null } | null>(
+    null,
+  );
   const [installing, setInstalling] = useState(false);
 
   useEffect(() => {
@@ -260,7 +391,9 @@ export const SettingsView: React.FC = () => {
     setUpdateMsg(null);
     try {
       const found = await checkForUpdate();
-      setUpdateMsg(found ? `TruongPaper ${found.version} is available` : 'You are on the latest version');
+      setUpdateMsg(
+        found ? `TruongPaper ${found.version} is available` : 'You are on the latest version',
+      );
     } catch (err) {
       setUpdateMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -276,7 +409,9 @@ export const SettingsView: React.FC = () => {
     let shown = '';
     try {
       await installUpdate((downloaded, total) => {
-        const key = total ? `${Math.round((downloaded / total) * 100)}%` : `${Math.floor(downloaded / (256 * 1024))}`;
+        const key = total
+          ? `${Math.round((downloaded / total) * 100)}%`
+          : `${Math.floor(downloaded / (256 * 1024))}`;
         if (key === shown) return;
         shown = key;
         setProgress({ downloaded, total });
@@ -304,20 +439,27 @@ export const SettingsView: React.FC = () => {
       <SectionTitle>Performance</SectionTitle>
       <div className="card" style={{ padding: 16 }}>
         <div style={{ fontSize: 13, marginBottom: 2 }}>Animation smoothness</div>
-        <div className="view-subtitle" style={{ marginTop: 0, marginBottom: 8 }}>Higher uses more power.</div>
+        <div className="view-subtitle" style={{ marginTop: 0, marginBottom: 8 }}>
+          Higher uses more power.
+        </div>
         <SegmentedControl
           value={String(settings.fpsCap)}
           options={FPS_OPTIONS}
           onChange={(next) => void updateSettings({ fpsCap: parseFps(next) })}
         />
         <div style={{ fontSize: 13, margin: '14px 0 2px' }}>Picture quality</div>
-        <div className="view-subtitle" style={{ marginTop: 0, marginBottom: 8 }}>Lower it if wallpapers stutter.</div>
+        <div className="view-subtitle" style={{ marginTop: 0, marginBottom: 8 }}>
+          Lower it if wallpapers stutter.
+        </div>
         <SegmentedControl
           value={settings.qualityPreset}
           options={QUALITY_OPTIONS}
           onChange={(next) => void updateSettings({ qualityPreset: next })}
         />
-        <GpuPicker value={settings.renderGpu ?? 'auto'} onChange={(next) => void updateSettings({ renderGpu: next })} />
+        <GpuPicker
+          value={settings.renderGpu ?? 'auto'}
+          onChange={(next) => void updateSettings({ renderGpu: next })}
+        />
       </div>
 
       <SectionTitle>Smart pause</SectionTitle>
@@ -332,7 +474,11 @@ export const SettingsView: React.FC = () => {
           checked={settings.pauseOnMaximized}
           onChange={(next) => void updateSettings({ pauseOnMaximized: next })}
         />
-        <div style={{ fontSize: 13, marginBottom: 2 }}>{/Win/.test(navigator.platform) ? 'When on battery or in Battery Saver' : 'When on battery or in Low Power Mode'}</div>
+        <div style={{ fontSize: 13, marginBottom: 2 }}>
+          {/Win/.test(navigator.platform)
+            ? 'When on battery or in Battery Saver'
+            : 'When on battery or in Low Power Mode'}
+        </div>
 
         <SegmentedControl
           value={settings.batteryPolicy}
@@ -341,16 +487,18 @@ export const SettingsView: React.FC = () => {
         />
       </div>
 
-      {/Win/.test(navigator.platform) && <>
-        <SectionTitle>Windows color</SectionTitle>
-        <div className="card" style={{ padding: 16 }}>
-          <ToggleRow
-            label="Match the accent color to the wallpaper"
-            checked={settings.adjustWindowsColor ?? true}
-            onChange={(next) => void updateSettings({ adjustWindowsColor: next })}
-          />
-        </div>
-      </>}
+      {/Win/.test(navigator.platform) && (
+        <>
+          <SectionTitle>Windows color</SectionTitle>
+          <div className="card" style={{ padding: 16 }}>
+            <ToggleRow
+              label="Match the accent color to the wallpaper"
+              checked={settings.adjustWindowsColor ?? true}
+              onChange={(next) => void updateSettings({ adjustWindowsColor: next })}
+            />
+          </div>
+        </>
+      )}
 
       <SectionTitle>Startup</SectionTitle>
       <div className="card" style={{ padding: 16 }}>
@@ -366,7 +514,10 @@ export const SettingsView: React.FC = () => {
       <BackupSection />
 
       <SectionTitle>Steam account</SectionTitle>
-      <div className="card" style={{ padding: 16, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+      <div
+        className="card"
+        style={{ padding: 16, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}
+      >
         <div style={{ flex: '1 1 100%', fontSize: 13, color: 'var(--text-secondary)' }}>
           {steamAccount ? `Signed in as ${steamAccount}.` : 'Not signed in.'}
         </div>
@@ -374,10 +525,26 @@ export const SettingsView: React.FC = () => {
           <LogIn size={14} /> {steamAccount ? 'Switch account' : 'Sign in to Steam'}
         </button>
         {steamAccount && (
-          <button type="button" className="button" onClick={async () => {
-            if (!await confirmAction('Sign out of Steam?', 'Sign out', 'You will need to sign in again to download Workshop wallpapers.')) return;
-            try { await steamLogout(); toast.success('Signed out of Steam'); } catch (err) { toast.error(err); }
-          }}>
+          <button
+            type="button"
+            className="button"
+            onClick={async () => {
+              if (
+                !(await confirmAction(
+                  'Sign out of Steam?',
+                  'Sign out',
+                  'You will need to sign in again to download Workshop wallpapers.',
+                ))
+              )
+                return;
+              try {
+                await steamLogout();
+                toast.success('Signed out of Steam');
+              } catch (err) {
+                toast.error(err);
+              }
+            }}
+          >
             <LogOut size={14} /> Sign out
           </button>
         )}
@@ -397,23 +564,46 @@ export const SettingsView: React.FC = () => {
           onChange={(next) => void autoUpdate.setEnabled(next)}
         />
         {autoUpdateLine && (
-          <div role="status" style={{ fontSize: 12, color: 'var(--text-secondary)', margin: '4px 0 12px' }}>
+          <div
+            role="status"
+            style={{ fontSize: 12, color: 'var(--text-secondary)', margin: '4px 0 12px' }}
+          >
             {autoUpdateLine}
           </div>
         )}
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <button type="button" className="button" disabled={checking} onClick={() => void runCheck()}>
+          <button
+            type="button"
+            className="button"
+            disabled={checking}
+            onClick={() => void runCheck()}
+          >
             <RefreshCw size={14} /> {checking ? 'Checking…' : 'Check for Updates'}
           </button>
           {update && (
-            <button type="button" className="button button-primary" disabled={installing} onClick={() => void runInstall()}>
+            <button
+              type="button"
+              className="button button-primary"
+              disabled={installing}
+              onClick={() => void runInstall()}
+            >
               <Download size={14} /> Install {update.version} & Restart
             </button>
           )}
-          <span role="status" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{updateMsg}</span>
+          <span role="status" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+            {updateMsg}
+          </span>
         </div>
         {update?.notes && (
-          <pre style={{ whiteSpace: 'pre-wrap', fontSize: 12, color: 'var(--text-secondary)', fontFamily: 'var(--font-sans)', marginTop: 12 }}>
+          <pre
+            style={{
+              whiteSpace: 'pre-wrap',
+              fontSize: 12,
+              color: 'var(--text-secondary)',
+              fontFamily: 'var(--font-sans)',
+              marginTop: 12,
+            }}
+          >
             {update.notes}
           </pre>
         )}

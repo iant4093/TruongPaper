@@ -21,7 +21,7 @@ async function boot() {
   ReactDOM.createRoot(document.getElementById('tray-root') as HTMLElement).render(
     <React.StrictMode>
       <TrayApp />
-    </React.StrictMode>
+    </React.StrictMode>,
   );
 }
 

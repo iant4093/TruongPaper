@@ -8,7 +8,9 @@ let progressHandler: ProgressHandler | null = null;
 const unlistenMock = vi.fn();
 
 const messageMock = vi.fn(async (_text: string, _options?: unknown) => {});
-vi.mock('@tauri-apps/plugin-dialog', () => ({ message: (text: string, options?: unknown) => messageMock(text, options) }));
+vi.mock('@tauri-apps/plugin-dialog', () => ({
+  message: (text: string, options?: unknown) => messageMock(text, options),
+}));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: (...a: unknown[]) => invokeMock(...a) }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: () => getVersionMock() }));
 vi.mock('@tauri-apps/api/event', () => ({
@@ -108,7 +110,9 @@ describe('services/updates', () => {
       throw 'boom';
     });
     const p = m.checkForUpdate();
-    const assertion = expect(p).rejects.toThrow('No update feed is available yet. In-app updates start when a release is published.');
+    const assertion = expect(p).rejects.toThrow(
+      'No update feed is available yet. In-app updates start when a release is published.',
+    );
     await vi.advanceTimersByTimeAsync(1500);
     await assertion;
   });
@@ -161,7 +165,10 @@ describe('services/updates', () => {
     );
     await m.checkForUpdate();
     await expect(m.installUpdate(() => {})).rejects.toThrow('admin prompt cancelled');
-    expect(messageMock).toHaveBeenCalledWith(expect.stringContaining('admin prompt cancelled'), expect.anything());
+    expect(messageMock).toHaveBeenCalledWith(
+      expect.stringContaining('admin prompt cancelled'),
+      expect.anything(),
+    );
     expect(invokeMock).toHaveBeenCalledWith('restart_app_after_update');
   });
 
@@ -170,7 +177,11 @@ describe('services/updates', () => {
     backend(
       () => FEED,
       () => {
-        throw { message: 'failed to install the update and to restore the previous app, which was left at /tmp/x', hostsStopped: true };
+        throw {
+          message:
+            'failed to install the update and to restore the previous app, which was left at /tmp/x',
+          hostsStopped: true,
+        };
       },
     );
     await m.checkForUpdate();

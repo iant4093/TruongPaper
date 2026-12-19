@@ -13,7 +13,10 @@ import { Badge, SectionTitle, ToggleRow, ViewHeader } from '../ui';
 
 export function describeSource(
   source: WallpaperSource,
-  lookup: { wallpaperTitle: (id: string) => string | undefined; playlistName: (id: string) => string | undefined }
+  lookup: {
+    wallpaperTitle: (id: string) => string | undefined;
+    playlistName: (id: string) => string | undefined;
+  },
 ): string {
   switch (source.kind) {
     case 'photo_api':
@@ -30,7 +33,10 @@ export function describeSource(
 const DIAGRAM_HEIGHT = 170;
 
 /** Per-display volume: updates the store on every tick, debounces the backend write. */
-const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) => void }> = ({ monitor, onError }) => {
+const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) => void }> = ({
+  monitor,
+  onError,
+}) => {
   const { monitorId } = monitor;
   const key = `monitor-volume:${monitorId}`;
   useEffect(() => () => wallpaperWrites.flush(key), [key]);
@@ -43,17 +49,32 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
       .schedule(key, () => invoke('monitor_set_volume', { monitorId, volume }))
       .catch((error) => {
         onError(error instanceof Error ? error.message : String(error));
-        void useAppStore.getState().refreshAll().catch(() => {});
+        void useAppStore
+          .getState()
+          .refreshAll()
+          .catch(() => {});
       });
   };
   const flush = () => wallpaperWrites.flush(key);
   return (
     <label style={{ display: 'block', fontSize: 13, marginTop: 14 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-        <span>Volume</span><span aria-hidden="true">{Math.round(value * 100)}%</span>
+        <span>Volume</span>
+        <span aria-hidden="true">{Math.round(value * 100)}%</span>
       </div>
-      <input type="range" className="slider" aria-label={`Volume for ${monitor.name}`} min={0} max={1} step={0.01}
-        value={value} onChange={(e) => change(Number(e.target.value))} onPointerUp={flush} onBlur={flush} onKeyUp={flush} />
+      <input
+        type="range"
+        className="slider"
+        aria-label={`Volume for ${monitor.name}`}
+        min={0}
+        max={1}
+        step={0.01}
+        value={value}
+        onChange={(e) => change(Number(e.target.value))}
+        onPointerUp={flush}
+        onBlur={flush}
+        onKeyUp={flush}
+      />
     </label>
   );
 };
@@ -71,12 +92,17 @@ export const MonitorsView: React.FC = () => {
   const updateSettings = useAppStore((s) => s.updateSettings);
   const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
   const [msg, setMsg] = useState<string | null>(null);
-  const showsOptions = useMemo(() => [
-    ['photo_api', 'Photos'] as const,
-    ...wallpapers.filter((w) => w.type !== 'photo').map((w) => [`w:${w.wallpaperId}`, w.title] as const),
-    ...playlists.map((p) => [`p:${p.playlistId}`, `Playlist: ${p.name}`] as const),
-    ['none', 'No wallpaper (system wallpaper)'] as const,
-  ], [wallpapers, playlists]);
+  const showsOptions = useMemo(
+    () => [
+      ['photo_api', 'Photos'] as const,
+      ...wallpapers
+        .filter((w) => w.type !== 'photo')
+        .map((w) => [`w:${w.wallpaperId}`, w.title] as const),
+      ...playlists.map((p) => [`p:${p.playlistId}`, `Playlist: ${p.name}`] as const),
+      ['none', 'No wallpaper (system wallpaper)'] as const,
+    ],
+    [wallpapers, playlists],
+  );
   const setShows = (monitor: MonitorInfo, key: string) => {
     const source = sourceFromKey(key);
     const label = showsOptions.find(([k]) => k === key)?.[1] ?? 'Photos';
@@ -89,7 +115,11 @@ export const MonitorsView: React.FC = () => {
   const [lockScreenStatus, setLockScreenStatus] = useState<string | null>(null);
 
   const active = monitors.find((m) => m.monitorId === selectedMonitorId) ?? monitors[0] ?? null;
-  const { wallpaper, photo } = currentWallpaperForMonitor(active ?? undefined, wallpapers, photoStatus);
+  const { wallpaper, photo } = currentWallpaperForMonitor(
+    active ?? undefined,
+    wallpapers,
+    photoStatus,
+  );
   const mac = /Mac/.test(navigator.platform);
   const windows = /Win/.test(navigator.platform);
   const lookup = {
@@ -108,7 +138,8 @@ export const MonitorsView: React.FC = () => {
     if (!active) return;
     try {
       for (const m of monitors) {
-        if (m.monitorId !== active.monitorId) await applyMonitorSource(m.monitorId, active.activeSource);
+        if (m.monitorId !== active.monitorId)
+          await applyMonitorSource(m.monitorId, active.activeSource);
       }
       toast.success(`Showing ${describeSource(active.activeSource, lookup)} on all displays`);
     } catch (err) {
@@ -117,7 +148,10 @@ export const MonitorsView: React.FC = () => {
   };
   const report = (action: Promise<unknown>) => {
     setMsg(null);
-    action.then(() => toast.success('Saved'), (err) => toast.error(err));
+    action.then(
+      () => toast.success('Saved'),
+      (err) => toast.error(err),
+    );
   };
   const setLockScreen = async () => {
     if (!active) return;
@@ -125,9 +159,11 @@ export const MonitorsView: React.FC = () => {
     setLockScreenStatus(null);
     try {
       await invoke('wallpaper_set_lock_screen', { monitorId: active.monitorId });
-      setLockScreenStatus(mac
-        ? 'The still is selected in Finder. Add it in System Settings → Wallpaper and enable Show on all Spaces, then lock your Mac to check.'
-        : 'Lock screen image set.');
+      setLockScreenStatus(
+        mac
+          ? 'The still is selected in Finder. Add it in System Settings → Wallpaper and enable Show on all Spaces, then lock your Mac to check.'
+          : 'Lock screen image set.',
+      );
     } catch (err) {
       setLockScreenStatus(String(err));
     } finally {
@@ -145,7 +181,15 @@ export const MonitorsView: React.FC = () => {
       {/* Interactive visual diagram */}
       <div
         className="card"
-        style={{ padding: 20, display: 'flex', alignItems: 'flex-end', justifyContent: 'center', gap: 18, minHeight: DIAGRAM_HEIGHT + 40, flexWrap: 'wrap' }}
+        style={{
+          padding: 20,
+          display: 'flex',
+          alignItems: 'flex-end',
+          justifyContent: 'center',
+          gap: 18,
+          minHeight: DIAGRAM_HEIGHT + 40,
+          flexWrap: 'wrap',
+        }}
       >
         {monitors.map((m) => {
           const { w, h } = logical(m);
@@ -178,7 +222,11 @@ export const MonitorsView: React.FC = () => {
         })}
         {monitors.length === 0 && (
           <div role="status" style={{ color: 'var(--text-muted)', fontSize: 13 }}>
-            {loaded ? 'No displays detected.' : loadFailed ? 'Could not load your displays. Use Retry above.' : 'Loading…'}
+            {loaded
+              ? 'No displays detected.'
+              : loadFailed
+                ? 'Could not load your displays. Use Retry above.'
+                : 'Loading…'}
           </div>
         )}
       </div>
@@ -191,10 +239,18 @@ export const MonitorsView: React.FC = () => {
               <div key={m.monitorId} className="shows-row">
                 <div className="shows-name">
                   <strong>{m.name}</strong>
-                  <span className="view-subtitle">{m.width} × {m.height}</span>
+                  <span className="view-subtitle">
+                    {m.width} × {m.height}
+                  </span>
                 </div>
-                <Dropdown label={`Shows on ${m.name}`} className="shows-picker" value={sourceKey(m.activeSource)}
-                  options={showsOptions} placeholder="Choose what to show" onChange={(key) => setShows(m, key)} />
+                <Dropdown
+                  label={`Shows on ${m.name}`}
+                  className="shows-picker"
+                  value={sourceKey(m.activeSource)}
+                  options={showsOptions}
+                  placeholder="Choose what to show"
+                  onChange={(key) => setShows(m, key)}
+                />
               </div>
             ))}
           </div>
@@ -218,16 +274,27 @@ export const MonitorsView: React.FC = () => {
             checked={settings?.syncLockScreen ?? false}
             onChange={(syncLockScreen) => {
               setLockScreenStatus(null);
-              void updateSettings({ syncLockScreen }).catch((error) => setLockScreenStatus(String(error)));
+              void updateSettings({ syncLockScreen }).catch((error) =>
+                setLockScreenStatus(String(error)),
+              );
             }}
           />
         )}
         {mac && (
           <div className="view-subtitle">Then choose the image in System Settings → Wallpaper.</div>
         )}
-        <button type="button" className="button" disabled={lockScreenPending || !(photo || wallpaper?.previewPath)}
-          onClick={() => void setLockScreen()}>
-          <Lock size={14} /> {lockScreenPending ? 'Preparing image…' : mac ? 'Prepare Lock Screen Still' : 'Set Lock Screen Still'}
+        <button
+          type="button"
+          className="button"
+          disabled={lockScreenPending || !(photo || wallpaper?.previewPath)}
+          onClick={() => void setLockScreen()}
+        >
+          <Lock size={14} />{' '}
+          {lockScreenPending
+            ? 'Preparing image…'
+            : mac
+              ? 'Prepare Lock Screen Still'
+              : 'Set Lock Screen Still'}
         </button>
         {lockScreenStatus && <div role="status">{lockScreenStatus}</div>}
       </div>
@@ -239,9 +306,13 @@ export const MonitorsView: React.FC = () => {
             <ToggleRow
               label="Span one wallpaper across all displays"
               checked={settings.multiMonitorMode === 'span'}
-              onChange={(span) => report(updateSettings({ multiMonitorMode: span ? 'span' : 'independent' }))}
+              onChange={(span) =>
+                report(updateSettings({ multiMonitorMode: span ? 'span' : 'independent' }))
+              }
             />
-            <div className="view-subtitle" style={{ marginTop: -6 }}>Works for photos and scenes. Videos and web wallpapers show on each display.</div>
+            <div className="view-subtitle" style={{ marginTop: -6 }}>
+              Works for photos and scenes. Videos and web wallpapers show on each display.
+            </div>
           </div>
         )}
         <button

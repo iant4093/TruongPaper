@@ -62,14 +62,19 @@ export function currentWallpaperForMonitor(
   const wallpaper = monitor?.activeWallpaperId
     ? wallpapers.find((item) => item.wallpaperId === monitor.activeWallpaperId)
     : undefined;
-  const photo = monitor && !monitor.activeWallpaperId && monitor.activeSource?.kind !== 'workshop'
-    && monitor.activeSource?.kind !== 'none'
-    ? photoStatus?.currentPhotoByMonitor?.[monitor.monitorId]
-    : undefined;
+  const photo =
+    monitor &&
+    !monitor.activeWallpaperId &&
+    monitor.activeSource?.kind !== 'workshop' &&
+    monitor.activeSource?.kind !== 'none'
+      ? photoStatus?.currentPhotoByMonitor?.[monitor.monitorId]
+      : undefined;
   return { wallpaper, photo };
 }
 
-export interface LoadOptions { light?: boolean }
+export interface LoadOptions {
+  light?: boolean;
+}
 
 export interface AppState {
   photoStatus: PhotoStatus | null;
@@ -166,10 +171,21 @@ export interface AppState {
   applyMonitorSource: (monitorId: string, source: WallpaperSource) => Promise<void>;
   /** Asks before an Application wallpaper first runs (or after its program changed). False when declined. */
   approveApplication: (wallpaperId: string) => Promise<boolean>;
-  updateWallpaperProperty: (wallpaperId: string, key: string, value: string | number | boolean) => Promise<void>;
-  updateWallpaperAdjustments: (wallpaperId: string, adjustments: UniversalAdjustments) => Promise<void>;
+  updateWallpaperProperty: (
+    wallpaperId: string,
+    key: string,
+    value: string | number | boolean,
+  ) => Promise<void>;
+  updateWallpaperAdjustments: (
+    wallpaperId: string,
+    adjustments: UniversalAdjustments,
+  ) => Promise<void>;
   /** Local-only optimistic updates (used by PropertyInspector, which invokes the backend itself). */
-  setLocalWallpaperProperty: (wallpaperId: string, key: string, value: string | number | boolean) => void;
+  setLocalWallpaperProperty: (
+    wallpaperId: string,
+    key: string,
+    value: string | number | boolean,
+  ) => void;
   setLocalWallpaperAdjustments: (wallpaperId: string, adjustments: UniversalAdjustments) => void;
   savePreset: (wallpaperId: string, presetName: string) => Promise<WallpaperPreset>;
   applyPreset: (wallpaperId: string, presetId: string) => Promise<void>;
@@ -227,7 +243,10 @@ function readSelectedMonitor(): string | null {
 }
 
 /** `listed` items that `current` lacks are appended; items already shown keep their local edits. */
-export function mergeNewWallpapers(current: WallpaperItem[], listed: WallpaperItem[]): WallpaperItem[] {
+export function mergeNewWallpapers(
+  current: WallpaperItem[],
+  listed: WallpaperItem[],
+): WallpaperItem[] {
   const known = new Set(current.map((w) => w.wallpaperId));
   const added = listed.filter((w) => !known.has(w.wallpaperId));
   return added.length > 0 ? [...current, ...added] : current;
@@ -236,7 +255,11 @@ export function mergeNewWallpapers(current: WallpaperItem[], listed: WallpaperIt
 export const errorMessage = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /** `listed` replaces only the item `id`; every other item keeps its local state. */
-export function replaceWallpaper(current: WallpaperItem[], listed: WallpaperItem[], id: string): WallpaperItem[] {
+export function replaceWallpaper(
+  current: WallpaperItem[],
+  listed: WallpaperItem[],
+  id: string,
+): WallpaperItem[] {
   const fresh = listed.find((w) => w.wallpaperId === id);
   if (!fresh) return current;
   return current.some((w) => w.wallpaperId === id)
@@ -248,14 +271,19 @@ export function replaceWallpaper(current: WallpaperItem[], listed: WallpaperItem
 export const isCancelMessage = (err: unknown) => /^download cancelled/i.test(errorMessage(err));
 
 export function isCancelledDownload(d: { state: string; error?: string | null }): boolean {
-  return d.state === 'cancelled' || (d.state === 'error' && /^download cancelled/i.test(d.error ?? ''));
+  return (
+    d.state === 'cancelled' || (d.state === 'error' && /^download cancelled/i.test(d.error ?? ''))
+  );
 }
 
 /** Starting a download clears finished cards only; unread failures stay. */
-export function pruneDownloads<T extends { state: string }>(downloads: Record<string, T>): Record<string, T> {
-  return Object.fromEntries(Object.entries(downloads).filter(([, d]) => d.state === 'downloading' || d.state === 'error'));
+export function pruneDownloads<T extends { state: string }>(
+  downloads: Record<string, T>,
+): Record<string, T> {
+  return Object.fromEntries(
+    Object.entries(downloads).filter(([, d]) => d.state === 'downloading' || d.state === 'error'),
+  );
 }
-
 
 /** Presets by wallpaper from the backend; one failed list must not break a refresh. */
 export function presetsFrom(raw: unknown): Record<string, WallpaperPreset[]> {
@@ -286,17 +314,26 @@ export const useAppStore = create<AppState>((set, get) => {
   /** One-time move of albums kept only in localStorage into the backend. */
   const migrateLegacyLists = (backendAlbums: SavedAlbum[]): Promise<void> => {
     if (migrating) return migrating;
-    migrating = runMigration(backendAlbums).finally(() => { migrating = null; });
+    migrating = runMigration(backendAlbums).finally(() => {
+      migrating = null;
+    });
     return migrating;
   };
   const runMigration = async (backendAlbums: SavedAlbum[]) => {
     if (readJson<boolean>(MIGRATED_KEY, false)) return;
-    const legacy = legacyAlbumsToMigrate(readJson<SavedAlbum[]>(LEGACY_ALBUMS_KEY, []), backendAlbums);
+    const legacy = legacyAlbumsToMigrate(
+      readJson<SavedAlbum[]>(LEGACY_ALBUMS_KEY, []),
+      backendAlbums,
+    );
     let failed = false;
     for (const album of legacy) {
       try {
-        await invoke<SavedAlbum>('photo_add_album', { urlOrSlug: album.albumSlug, displayName: album.displayName });
-        if (album.isEnabled === false) await invoke('photo_toggle_album', { albumSlug: album.albumSlug, enabled: false });
+        await invoke<SavedAlbum>('photo_add_album', {
+          urlOrSlug: album.albumSlug,
+          displayName: album.displayName,
+        });
+        if (album.isEnabled === false)
+          await invoke('photo_toggle_album', { albumSlug: album.albumSlug, enabled: false });
       } catch (error) {
         // An album deleted upstream will never succeed, so it must not block the flag.
         if (!/not found/i.test(errorMessage(error))) failed = true; // offline or budget reached: try next launch
@@ -311,74 +348,103 @@ export const useAppStore = create<AppState>((set, get) => {
         localStorage.removeItem(LEGACY_ALBUMS_KEY);
         localStorage.removeItem(LEGACY_PRESETS_KEY);
       }
-    } catch { /* storage unavailable */ }
+    } catch {
+      /* storage unavailable */
+    }
     if (legacy.length > 0) {
-      try { set({ savedAlbums: await invoke<SavedAlbum[]>('photo_list_albums') }); } catch { /* next refresh */ }
+      try {
+        set({ savedAlbums: await invoke<SavedAlbum[]>('photo_list_albums') });
+      } catch {
+        /* next refresh */
+      }
     }
   };
 
   /** One-time move of the "Run program?" answers kept in localStorage into the backend. */
   const migrateTrustedApplications = async () => {
     let ids: string[];
-    try { ids = JSON.parse(localStorage.getItem(LEGACY_TRUSTED_APPS_KEY) ?? '[]') as string[]; } catch { return; }
+    try {
+      ids = JSON.parse(localStorage.getItem(LEGACY_TRUSTED_APPS_KEY) ?? '[]') as string[];
+    } catch {
+      return;
+    }
     if (!Array.isArray(ids) || ids.length === 0) return;
     for (const wallpaperId of ids) {
       // A wallpaper no longer in the library has nothing to approve.
-      try { await invoke('wallpaper_approve_application', { wallpaperId }); } catch { /* skipped */ }
+      try {
+        await invoke('wallpaper_approve_application', { wallpaperId });
+      } catch {
+        /* skipped */
+      }
     }
-    try { localStorage.removeItem(LEGACY_TRUSTED_APPS_KEY); } catch { /* storage unavailable */ }
+    try {
+      localStorage.removeItem(LEGACY_TRUSTED_APPS_KEY);
+    } catch {
+      /* storage unavailable */
+    }
   };
 
   /** Studio loads everything; the tray popover (`light`) only what it shows. */
   const loadAll = async (light: boolean) => {
-      if (light) {
-        canAskToRunPrograms = false;
-        const [photoStatus, monitors, wallpapers, settings] = await Promise.all([
-          invoke<PhotoStatus>('photo_get_status'),
-          invoke<MonitorInfo[]>('monitors_list'),
-          invoke<WallpaperItem[]>('library_list_wallpapers'),
-          invoke<AppSettings>('settings_get'),
-        ]);
-        set((state) => ({
-          loaded: true,
-          photoStatus,
-          monitors,
-          wallpapers,
-          settings,
-          selectedMonitorId: monitors.some((m) => m.monitorId === state.selectedMonitorId)
-            ? state.selectedMonitorId
-            : monitors[0]?.monitorId ?? null,
-        }));
-        return;
-      }
-      const [photoStatus, monitors, wallpapers, settings, playlists, steamAccount, savedAlbums, presets] = await Promise.all([
+    if (light) {
+      canAskToRunPrograms = false;
+      const [photoStatus, monitors, wallpapers, settings] = await Promise.all([
         invoke<PhotoStatus>('photo_get_status'),
         invoke<MonitorInfo[]>('monitors_list'),
         invoke<WallpaperItem[]>('library_list_wallpapers'),
         invoke<AppSettings>('settings_get'),
-        invoke<Playlist[]>('playlist_list').catch(() => [] as Playlist[]),
-        invoke<string | null>('steam_account').catch(() => null),
-        invoke<SavedAlbum[]>('photo_list_albums').catch(() => null),
-        invoke<Record<string, WallpaperPreset[]>>('wallpaper_list_presets').catch(() => null),
       ]);
       set((state) => ({
         loaded: true,
-        savedAlbums: savedAlbums ?? state.savedAlbums,
-        presetsByWallpaper: presets ? presetsFrom(presets) : state.presetsByWallpaper,
-        steamAccount,
         photoStatus,
         monitors,
-        // A display can disappear between refreshes, so drop a stale selection.
+        wallpapers,
+        settings,
         selectedMonitorId: monitors.some((m) => m.monitorId === state.selectedMonitorId)
           ? state.selectedMonitorId
-          : monitors[0]?.monitorId ?? null,
-        wallpapers,
-        selectedWallpaperId: wallpapers.some((w) => w.wallpaperId === state.selectedWallpaperId) ? state.selectedWallpaperId : null,
-        settings,
-        playlists,
+          : (monitors[0]?.monitorId ?? null),
       }));
-      if (savedAlbums) void migrateLegacyLists(savedAlbums);
-      void migrateTrustedApplications();
+      return;
+    }
+    const [
+      photoStatus,
+      monitors,
+      wallpapers,
+      settings,
+      playlists,
+      steamAccount,
+      savedAlbums,
+      presets,
+    ] = await Promise.all([
+      invoke<PhotoStatus>('photo_get_status'),
+      invoke<MonitorInfo[]>('monitors_list'),
+      invoke<WallpaperItem[]>('library_list_wallpapers'),
+      invoke<AppSettings>('settings_get'),
+      invoke<Playlist[]>('playlist_list').catch(() => [] as Playlist[]),
+      invoke<string | null>('steam_account').catch(() => null),
+      invoke<SavedAlbum[]>('photo_list_albums').catch(() => null),
+      invoke<Record<string, WallpaperPreset[]>>('wallpaper_list_presets').catch(() => null),
+    ]);
+    set((state) => ({
+      loaded: true,
+      savedAlbums: savedAlbums ?? state.savedAlbums,
+      presetsByWallpaper: presets ? presetsFrom(presets) : state.presetsByWallpaper,
+      steamAccount,
+      photoStatus,
+      monitors,
+      // A display can disappear between refreshes, so drop a stale selection.
+      selectedMonitorId: monitors.some((m) => m.monitorId === state.selectedMonitorId)
+        ? state.selectedMonitorId
+        : (monitors[0]?.monitorId ?? null),
+      wallpapers,
+      selectedWallpaperId: wallpapers.some((w) => w.wallpaperId === state.selectedWallpaperId)
+        ? state.selectedWallpaperId
+        : null,
+      settings,
+      playlists,
+    }));
+    if (savedAlbums) void migrateLegacyLists(savedAlbums);
+    void migrateTrustedApplications();
   };
 
   return {
@@ -401,10 +467,11 @@ export const useAppStore = create<AppState>((set, get) => {
     wallpaperErrors: {},
     diagnosticsByWallpaper: {},
     writeError: null,
-    dismissWallpaperError: (monitorId) => set((state) => {
-      const { [monitorId]: _dismissed, ...rest } = state.wallpaperErrors;
-      return { wallpaperErrors: rest };
-    }),
+    dismissWallpaperError: (monitorId) =>
+      set((state) => {
+        const { [monitorId]: _dismissed, ...rest } = state.wallpaperErrors;
+        return { wallpaperErrors: rest };
+      }),
     dismissWriteError: () => set({ writeError: null }),
     recoverFromWriteError: async (error) => {
       set({ writeError: `Could not save the change: ${errorMessage(error)}` });
@@ -450,7 +517,7 @@ export const useAppStore = create<AppState>((set, get) => {
         }),
         selectedMonitorId: monitors.some((m) => m.monitorId === state.selectedMonitorId)
           ? state.selectedMonitorId
-          : monitors[0]?.monitorId ?? null,
+          : (monitors[0]?.monitorId ?? null),
       }));
     },
 
@@ -473,12 +540,17 @@ export const useAppStore = create<AppState>((set, get) => {
               ),
               monitors: state.monitors.map((m) =>
                 m.monitorId === monitorId
-                  ? { ...m, activeSource: source, activeWallpaperId: wallpaper?.wallpaperId ?? null }
-                  : m
+                  ? {
+                      ...m,
+                      activeSource: source,
+                      activeWallpaperId: wallpaper?.wallpaperId ?? null,
+                    }
+                  : m,
               ),
-              wallpapers: wallpaper && !state.wallpapers.some((w) => w.wallpaperId === wallpaper.wallpaperId)
-                ? [...state.wallpapers, wallpaper]
-                : state.wallpapers,
+              wallpapers:
+                wallpaper && !state.wallpapers.some((w) => w.wallpaperId === wallpaper.wallpaperId)
+                  ? [...state.wallpapers, wallpaper]
+                  : state.wallpapers,
               photoStatus: state.photoStatus && {
                 ...state.photoStatus,
                 currentPhotoByMonitor: {
@@ -500,26 +572,40 @@ export const useAppStore = create<AppState>((set, get) => {
         }),
         // A wallpaper loaded fine on that display, so its error card is stale.
         listen<WallpaperLoadedPayload>('wallpaper://loaded', ({ payload }) => {
-          set((state) => state.wallpaperErrors[payload.monitorId]
-            ? { wallpaperErrors: Object.fromEntries(Object.entries(state.wallpaperErrors).filter(([id]) => id !== payload.monitorId)) }
-            : state);
+          set((state) =>
+            state.wallpaperErrors[payload.monitorId]
+              ? {
+                  wallpaperErrors: Object.fromEntries(
+                    Object.entries(state.wallpaperErrors).filter(
+                      ([id]) => id !== payload.monitorId,
+                    ),
+                  ),
+                }
+              : state,
+          );
         }),
         // Web, video and application wallpapers cannot span; the backend says so once per load.
-        listen<{ monitorId: string; wallpaperId: string | null; message: string }>('wallpaper://span-unsupported', (event) => {
-          // The backend sends one per display; show the message once per wallpaper.
-          const key = event.payload?.wallpaperId ?? '';
-          const now = Date.now();
-          if (key === lastSpanToast.key && now - lastSpanToast.at < 3000) return;
-          lastSpanToast = { key, at: now };
-          toast.info("This wallpaper type can't span displays, so it stays on one display.");
-        }),
+        listen<{ monitorId: string; wallpaperId: string | null; message: string }>(
+          'wallpaper://span-unsupported',
+          (event) => {
+            // The backend sends one per display; show the message once per wallpaper.
+            const key = event.payload?.wallpaperId ?? '';
+            const now = Date.now();
+            if (key === lastSpanToast.key && now - lastSpanToast.at < 3000) return;
+            lastSpanToast = { key, at: now };
+            toast.info("This wallpaper type can't span displays, so it stays on one display.");
+          },
+        ),
         // Every load reports its own list, so it replaces the previous one (an empty list clears it).
         listen<WallpaperDiagnosticsPayload>('wallpaper://diagnostics', ({ payload }) => {
           if (!payload.wallpaperId) return;
           const wallpaperId = payload.wallpaperId;
           set((state) => {
             const { [wallpaperId]: _old, ...rest } = state.diagnosticsByWallpaper;
-            return { diagnosticsByWallpaper: payload.messages.length > 0 ? { ...rest, [wallpaperId]: payload.messages } : rest };
+            return {
+              diagnosticsByWallpaper:
+                payload.messages.length > 0 ? { ...rest, [wallpaperId]: payload.messages } : rest,
+            };
           });
         }),
         // Another window changed the display; apply it without re-emitting (no echo loop).
@@ -531,7 +617,9 @@ export const useAppStore = create<AppState>((set, get) => {
 
         // A display was plugged in, unplugged or resized: reload the display list.
         listen('monitors://changed', () => {
-          void get().refreshLive().catch(() => {});
+          void get()
+            .refreshLive()
+            .catch(() => {});
         }),
         listen<PhotoStatus>('photo-queue://updated', (event) => {
           updateDisplay(() => set({ photoStatus: event.payload }));
@@ -541,11 +629,15 @@ export const useAppStore = create<AppState>((set, get) => {
           updateDisplay(() => set({ settings: payload }));
         }),
         listen<PlaybackPauseChanged>('playback://pause-changed', ({ payload }) => {
-          updateDisplay(() => set((state) => ({
-            monitors: state.monitors.map((monitor) => payload.monitorId === null || monitor.monitorId === payload.monitorId
-              ? { ...monitor, userPaused: payload.paused }
-              : monitor),
-          })));
+          updateDisplay(() =>
+            set((state) => ({
+              monitors: state.monitors.map((monitor) =>
+                payload.monitorId === null || monitor.monitorId === payload.monitorId
+                  ? { ...monitor, userPaused: payload.paused }
+                  : monitor,
+              ),
+            })),
+          );
         }),
 
         listen<SteamDownloadProgress>('steam-download://progress', (event) => {
@@ -560,19 +652,34 @@ export const useAppStore = create<AppState>((set, get) => {
           }
           const previous = get().downloadsById[prog.workshopId];
           // Whole-percent steps are enough for the bar; skipping the rest avoids re-rendering on every chunk.
-          if (previous && previous.state === prog.state && Math.floor(previous.progressPercent) === Math.floor(prog.progressPercent)) return;
-          const previewUrl = prog.previewUrl ?? previous?.previewUrl ?? downloadPreviews.get(prog.workshopId) ?? null;
+          if (
+            previous &&
+            previous.state === prog.state &&
+            Math.floor(previous.progressPercent) === Math.floor(prog.progressPercent)
+          )
+            return;
+          const previewUrl =
+            prog.previewUrl ??
+            previous?.previewUrl ??
+            downloadPreviews.get(prog.workshopId) ??
+            null;
           if (prog.state !== 'downloading') downloadPreviews.delete(prog.workshopId);
           set((state) => ({
             downloadsById: { ...state.downloadsById, [prog.workshopId]: { ...prog, previewUrl } },
           }));
           if (prog.state === 'completed') {
             // Add new items and refresh this one (a re-download); other edits in flight stay.
-            void invoke<WallpaperItem[]>('library_list_wallpapers').then((listed) =>
-              set((state) => ({
-                wallpapers: replaceWallpaper(mergeNewWallpapers(state.wallpapers, listed), listed, `workshop:${prog.workshopId}`),
-              }))
-            ).catch(() => {});
+            void invoke<WallpaperItem[]>('library_list_wallpapers')
+              .then((listed) =>
+                set((state) => ({
+                  wallpapers: replaceWallpaper(
+                    mergeNewWallpapers(state.wallpapers, listed),
+                    listed,
+                    `workshop:${prog.workshopId}`,
+                  ),
+                })),
+              )
+              .catch(() => {});
           }
         }),
 
@@ -597,9 +704,12 @@ export const useAppStore = create<AppState>((set, get) => {
         listen<{ kind: 'pause' | 'resume'; reason: string }>('system-power', (event) => {
           // System sleep/lock must not erase the user's explicit pause on resume.
           const { kind, reason } = event.payload;
-          set((state) => ({ systemPowerReasons: kind === 'pause'
-            ? [...new Set([...state.systemPowerReasons, reason])]
-            : state.systemPowerReasons.filter((r) => r !== reason) }));
+          set((state) => ({
+            systemPowerReasons:
+              kind === 'pause'
+                ? [...new Set([...state.systemPowerReasons, reason])]
+                : state.systemPowerReasons.filter((r) => r !== reason),
+          }));
         }),
       ];
 
@@ -648,17 +758,16 @@ export const useAppStore = create<AppState>((set, get) => {
 
     addAlbum: async (urlOrSlug, displayName) => {
       const album = await invoke<SavedAlbum>('photo_add_album', { urlOrSlug, displayName });
-      setSavedAlbums([
-        ...get().savedAlbums.filter((a) => a.albumSlug !== album.albumSlug),
-        album,
-      ]);
+      setSavedAlbums([...get().savedAlbums.filter((a) => a.albumSlug !== album.albumSlug), album]);
       return album;
     },
 
     toggleAlbum: async (albumSlug, enabled) => {
       await invoke('photo_toggle_album', { albumSlug, enabled });
       setSavedAlbums(
-        get().savedAlbums.map((a) => (a.albumSlug === albumSlug ? { ...a, isEnabled: enabled } : a))
+        get().savedAlbums.map((a) =>
+          a.albumSlug === albumSlug ? { ...a, isEnabled: enabled } : a,
+        ),
       );
     },
 
@@ -709,7 +818,10 @@ export const useAppStore = create<AppState>((set, get) => {
       return preview;
     },
 
-    closeWorkshopPreview: () => { previewRequest++; set({ inspectedWorkshop: null }); },
+    closeWorkshopPreview: () => {
+      previewRequest++;
+      set({ inspectedWorkshop: null });
+    },
 
     cancelWorkshopDownload: async (workshopId) => {
       return (await invoke<boolean>('steam_cancel_download', { urlOrId: workshopId })) !== false;
@@ -720,12 +832,16 @@ export const useAppStore = create<AppState>((set, get) => {
       // Failures stay until the user retries or dismisses them.
       set((state) => {
         const live = pruneDownloads(state.downloadsById);
-        return Object.keys(live).length === Object.keys(state.downloadsById).length ? state : { downloadsById: live };
+        return Object.keys(live).length === Object.keys(state.downloadsById).length
+          ? state
+          : { downloadsById: live };
       });
       const retried = get().downloadsById[urlOrId]?.previewUrl;
       if (retried) downloadPreviews.set(urlOrId, retried);
       const inspected = get().inspectedWorkshop;
-      const isInspected = !!inspected && (urlOrId === inspected.workshopId || urlOrId.includes(`id=${inspected.workshopId}`));
+      const isInspected =
+        !!inspected &&
+        (urlOrId === inspected.workshopId || urlOrId.includes(`id=${inspected.workshopId}`));
       if (isInspected && inspected?.previewUrl) {
         downloadPreviews.set(inspected.workshopId, inspected.previewUrl);
       }
@@ -734,7 +850,10 @@ export const useAppStore = create<AppState>((set, get) => {
         downloadSources.set(urlOrId, chosen);
         if (isInspected && inspected) downloadSources.set(inspected.workshopId, chosen);
       }
-      await invoke<string>('steam_download_workshop_item', chosen ? { urlOrId, source: chosen } : { urlOrId });
+      await invoke<string>(
+        'steam_download_workshop_item',
+        chosen ? { urlOrId, source: chosen } : { urlOrId },
+      );
     },
 
     syncLocalSteamFolders: async () => {
@@ -745,10 +864,14 @@ export const useAppStore = create<AppState>((set, get) => {
     // --- GGNetwork availability & local import (self-contained) ---
     loadGuestAvailability: async (workshopIds) => {
       const known = get().guestAvailability;
-      const wanted = [...new Set(workshopIds)].filter((id) => known[id] !== 'available' && known[id] !== 'unavailable').slice(0, 30);
+      const wanted = [...new Set(workshopIds)]
+        .filter((id) => known[id] !== 'available' && known[id] !== 'unavailable')
+        .slice(0, 30);
       if (wanted.length === 0) return;
       try {
-        const result = await invoke<Record<string, GuestAvailability>>('steam_guest_availability', { workshopIds: wanted });
+        const result = await invoke<Record<string, GuestAvailability>>('steam_guest_availability', {
+          workshopIds: wanted,
+        });
         set((state) => ({ guestAvailability: { ...state.guestAvailability, ...result } }));
       } catch {
         // The badge is a hint only; a failed check leaves the item unmarked.
@@ -771,7 +894,9 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch (error) {
         // The library entry can be gone even when its files could not be deleted (locked on
         // Windows): reload the list so no card is left that cannot be removed again.
-        const wallpapers = await invoke<WallpaperItem[]>('library_list_wallpapers').catch(() => null);
+        const wallpapers = await invoke<WallpaperItem[]>('library_list_wallpapers').catch(
+          () => null,
+        );
         if (wallpapers) set({ wallpapers });
         throw error;
       }
@@ -783,9 +908,12 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     setWallpaperFavorite: async (wallpaperId, favorite) => {
-      const mark = (value: boolean | undefined) => set((state) => ({
-        wallpapers: state.wallpapers.map((w) => (w.wallpaperId === wallpaperId ? { ...w, isFavorite: value } : w)),
-      }));
+      const mark = (value: boolean | undefined) =>
+        set((state) => ({
+          wallpapers: state.wallpapers.map((w) =>
+            w.wallpaperId === wallpaperId ? { ...w, isFavorite: value } : w,
+          ),
+        }));
       const before = get().wallpapers.find((w) => w.wallpaperId === wallpaperId)?.isFavorite;
       mark(favorite);
       try {
@@ -796,10 +924,11 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
-    dismissDownload: (workshopId) => set((state) => {
-      const { [workshopId]: _gone, ...rest } = state.downloadsById;
-      return { downloadsById: rest };
-    }),
+    dismissDownload: (workshopId) =>
+      set((state) => {
+        const { [workshopId]: _gone, ...rest } = state.downloadsById;
+        return { downloadsById: rest };
+      }),
 
     deletePlaylist: async (playlistId) => {
       await invoke('playlist_delete', { playlistId });
@@ -808,7 +937,9 @@ export const useAppStore = create<AppState>((set, get) => {
       try {
         const monitors = await invoke<MonitorInfo[]>('monitors_list');
         set({ monitors });
-      } catch { /* the next refresh will catch up */ }
+      } catch {
+        /* the next refresh will catch up */
+      }
     },
 
     exportBackup: async (path) => {
@@ -825,20 +956,39 @@ export const useAppStore = create<AppState>((set, get) => {
     closeSteamAuthModal: () => {
       const signingIn = get().steamSigningIn;
       steamLoginRun += 1;
-      set({ authModalOpen: false, qrMatrix: null, need2Fa: null, steamAuthError: null, steamSigningIn: false });
+      set({
+        authModalOpen: false,
+        qrMatrix: null,
+        need2Fa: null,
+        steamAuthError: null,
+        steamSigningIn: false,
+      });
       // Stop the downloader too, or its refreshed QR codes keep arriving.
       if (signingIn) void invoke('steam_cancel_login').catch(() => {});
     },
 
     startSteamQrLogin: async () => {
       const run = ++steamLoginRun;
-      set({ qrMatrix: null, need2Fa: null, authModalOpen: true, steamAuthError: null, steamSigningIn: true });
+      set({
+        qrMatrix: null,
+        need2Fa: null,
+        authModalOpen: true,
+        steamAuthError: null,
+        steamSigningIn: true,
+      });
       try {
         const account = await invoke<string>('steam_login_qr');
-        if (run === steamLoginRun) set({ steamAccount: account, steamSigningIn: false, authModalOpen: false, qrMatrix: null });
+        if (run === steamLoginRun)
+          set({
+            steamAccount: account,
+            steamSigningIn: false,
+            authModalOpen: false,
+            qrMatrix: null,
+          });
       } catch (err) {
         // A newer sign-in or a closed window replaced this run, so its error is stale.
-        if (run === steamLoginRun) set({ steamAuthError: errorMessage(err), steamSigningIn: false, qrMatrix: null });
+        if (run === steamLoginRun)
+          set({ steamAuthError: errorMessage(err), steamSigningIn: false, qrMatrix: null });
       }
     },
 
@@ -847,9 +997,16 @@ export const useAppStore = create<AppState>((set, get) => {
       set({ need2Fa: null, steamAuthError: null, steamSigningIn: true });
       try {
         const account = await invoke<string>('steam_login_credentials', { username, password });
-        if (run === steamLoginRun) set({ steamAccount: account, steamSigningIn: false, authModalOpen: false, need2Fa: null });
+        if (run === steamLoginRun)
+          set({
+            steamAccount: account,
+            steamSigningIn: false,
+            authModalOpen: false,
+            need2Fa: null,
+          });
       } catch (err) {
-        if (run === steamLoginRun) set({ steamAuthError: errorMessage(err), steamSigningIn: false, need2Fa: null });
+        if (run === steamLoginRun)
+          set({ steamAuthError: errorMessage(err), steamSigningIn: false, need2Fa: null });
       }
     },
 
@@ -877,19 +1034,34 @@ export const useAppStore = create<AppState>((set, get) => {
         // No Tauri event bridge (plain browser): single window, nothing to sync.
       }
     },
-    selectWallpaper: (wallpaperId) => set({ selectedWallpaperId: wallpaperId, selectedPhotoSource: false, selectedPlaylistId: null }),
-    selectPhotoSource: () => set({ selectedWallpaperId: null, selectedPhotoSource: true, selectedPlaylistId: null }),
-    selectPlaylist: (playlistId) => set({ selectedWallpaperId: null, selectedPhotoSource: false, selectedPlaylistId: playlistId }),
+    selectWallpaper: (wallpaperId) =>
+      set({
+        selectedWallpaperId: wallpaperId,
+        selectedPhotoSource: false,
+        selectedPlaylistId: null,
+      }),
+    selectPhotoSource: () =>
+      set({ selectedWallpaperId: null, selectedPhotoSource: true, selectedPlaylistId: null }),
+    selectPlaylist: (playlistId) =>
+      set({
+        selectedWallpaperId: null,
+        selectedPhotoSource: false,
+        selectedPlaylistId: playlistId,
+      }),
     playbackNext: async (monitorId) => {
       const monitor = get().monitors.find((m) => m.monitorId === monitorId);
-      if (monitor?.activeSource.kind === 'photo_api') { await get().rotateNextPhoto(monitorId); return; }
+      if (monitor?.activeSource.kind === 'photo_api') {
+        await get().rotateNextPhoto(monitorId);
+        return;
+      }
       await invoke('playback_next', { monitorId });
     },
 
     approveApplication: async (wallpaperId) => {
       const wallpaper = get().wallpapers.find((w) => w.wallpaperId === wallpaperId);
       // A program that cannot run on this OS is refused by the backend; nothing to approve.
-      if (wallpaper?.type !== 'application' || wallpaper.windowsOnly || !canAskToRunPrograms) return true;
+      if (wallpaper?.type !== 'application' || wallpaper.windowsOnly || !canAskToRunPrograms)
+        return true;
       if (await invoke<boolean>('wallpaper_application_approved', { wallpaperId })) return true;
       const ok = await confirmAction(
         `Run “${wallpaper.title}”?`,
@@ -912,7 +1084,9 @@ export const useAppStore = create<AppState>((set, get) => {
         set((state) => ({
           monitors: monitors.map((monitor) => ({
             ...monitor,
-            userPaused: state.monitors.find((existing) => existing.monitorId === monitor.monitorId)?.userPaused ?? monitor.userPaused,
+            userPaused:
+              state.monitors.find((existing) => existing.monitorId === monitor.monitorId)
+                ?.userPaused ?? monitor.userPaused,
           })),
         }));
       };
@@ -920,7 +1094,11 @@ export const useAppStore = create<AppState>((set, get) => {
         await invoke('monitor_apply_wallpaper', { monitorId, source });
       } catch (error) {
         // A failed apply can still have changed a display; show what the backend has now.
-        try { await showList(); } catch { /* keep the old list */ }
+        try {
+          await showList();
+        } catch {
+          /* keep the old list */
+        }
         throw error;
       }
       await showList();
@@ -930,7 +1108,8 @@ export const useAppStore = create<AppState>((set, get) => {
       get().setLocalWallpaperProperty(wallpaperId, propKey, propValue);
       try {
         await wallpaperWrites.schedule(propertyWriteKey(wallpaperId, propKey), () =>
-          invoke('monitor_update_property', { wallpaperId, propKey, propValue }));
+          invoke('monitor_update_property', { wallpaperId, propKey, propValue }),
+        );
       } catch (error) {
         await get().recoverFromWriteError(error);
         throw error;
@@ -941,7 +1120,8 @@ export const useAppStore = create<AppState>((set, get) => {
       get().setLocalWallpaperAdjustments(wallpaperId, adjustments);
       try {
         await wallpaperWrites.schedule(adjustmentWriteKey(wallpaperId), () =>
-          invoke('monitor_update_adjustments', { wallpaperId, adjustments }));
+          invoke('monitor_update_adjustments', { wallpaperId, adjustments }),
+        );
       } catch (error) {
         await get().recoverFromWriteError(error);
         throw error;
@@ -953,7 +1133,7 @@ export const useAppStore = create<AppState>((set, get) => {
         wallpapers: state.wallpapers.map((w) =>
           w.wallpaperId === wallpaperId
             ? { ...w, userProperties: { ...w.userProperties, [propKey]: propValue } }
-            : w
+            : w,
         ),
       }));
     },
@@ -961,7 +1141,7 @@ export const useAppStore = create<AppState>((set, get) => {
     setLocalWallpaperAdjustments: (wallpaperId, adjustments) => {
       set((state) => ({
         wallpapers: state.wallpapers.map((w) =>
-          w.wallpaperId === wallpaperId ? { ...w, adjustments } : w
+          w.wallpaperId === wallpaperId ? { ...w, adjustments } : w,
         ),
       }));
     },
@@ -975,7 +1155,9 @@ export const useAppStore = create<AppState>((set, get) => {
         presetsByWallpaper: {
           ...state.presetsByWallpaper,
           [wallpaperId]: [
-            ...(state.presetsByWallpaper[wallpaperId] ?? []).filter((p) => p.presetId !== preset.presetId),
+            ...(state.presetsByWallpaper[wallpaperId] ?? []).filter(
+              (p) => p.presetId !== preset.presetId,
+            ),
             preset,
           ],
         },
@@ -991,7 +1173,7 @@ export const useAppStore = create<AppState>((set, get) => {
           wallpapers: state.wallpapers.map((w) =>
             w.wallpaperId === wallpaperId
               ? { ...w, userProperties: { ...preset.properties }, adjustments: preset.adjustments }
-              : w
+              : w,
           ),
         }));
       } else {
@@ -1008,10 +1190,7 @@ export const useAppStore = create<AppState>((set, get) => {
     savePlaylist: async (playlist) => {
       const saved = await invoke<Playlist>('playlist_save', { playlist });
       set((state) => ({
-        playlists: [
-          ...state.playlists.filter((p) => p.playlistId !== saved.playlistId),
-          saved,
-        ],
+        playlists: [...state.playlists.filter((p) => p.playlistId !== saved.playlistId), saved],
       }));
       return saved;
     },
@@ -1029,8 +1208,12 @@ export const useAppStore = create<AppState>((set, get) => {
         if (seq === settingsSeq) set({ settings });
       } catch (error) {
         if (seq === settingsSeq) {
-          try { set({ settings: await invoke<AppSettings>('settings_get') }); }
-          catch { if (before) set({ settings: before }); /* both calls failed: show the last known value */ }
+          try {
+            set({ settings: await invoke<AppSettings>('settings_get') });
+          } catch {
+            if (before)
+              set({ settings: before }); /* both calls failed: show the last known value */
+          }
         }
         throw error;
       } finally {

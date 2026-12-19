@@ -1,14 +1,14 @@
 type ImportTarget =
-  | { kind: 'steam_workshop'; workshopId: string }
-  | { kind: 'photo_album'; albumSlug: string };
+  { kind: 'steam_workshop'; workshopId: string } | { kind: 'photo_album'; albumSlug: string };
 
 export function parseImportLink(raw: string): ImportTarget | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
   const steamUrlMatch =
-    trimmed.match(/steamcommunity\.com\/(?:sharedfiles|workshop)\/filedetails\/?\?.*?\bid=(\d{6,12})/i) ??
-    trimmed.match(/steam:\/\/url\/CommunityFilePage\/(\d{6,12})/i);
+    trimmed.match(
+      /steamcommunity\.com\/(?:sharedfiles|workshop)\/filedetails\/?\?.*?\bid=(\d{6,12})/i,
+    ) ?? trimmed.match(/steam:\/\/url\/CommunityFilePage\/(\d{6,12})/i);
   if (steamUrlMatch) {
     return { kind: 'steam_workshop', workshopId: steamUrlMatch[1] };
   }
@@ -18,7 +18,7 @@ export function parseImportLink(raw: string): ImportTarget | null {
   }
 
   const albumUrlMatch = trimmed.match(
-    /(?:https?:\/\/)?(?:www\.)?iantruongphotography\.com\/album\/([a-z0-9-]+)\/?/i
+    /(?:https?:\/\/)?(?:www\.)?iantruongphotography\.com\/album\/([a-z0-9-]+)\/?/i,
   );
   if (albumUrlMatch) {
     return { kind: 'photo_album', albumSlug: albumUrlMatch[1].toLowerCase() };

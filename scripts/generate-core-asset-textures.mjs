@@ -73,7 +73,7 @@ function rng(seed) {
 function lattice(cells, seed) {
   const rand = rng(seed);
   const v = Float32Array.from({ length: cells * cells }, rand);
-  const at = (x, y) => v[((y % cells) + cells) % cells * cells + (((x % cells) + cells) % cells)];
+  const at = (x, y) => v[(((y % cells) + cells) % cells) * cells + (((x % cells) + cells) % cells)];
   return (u, w) => {
     const x = u * cells;
     const y = w * cells;
@@ -184,7 +184,6 @@ const effectFiles = {};
   effectFiles['waterflowphase.tex'] = texFile(size, size, toRgba(size, [p, p, p]));
 }
 
-
 // ---------------------------------------------------------------------------------------------
 // Original procedural particle sprites (materials/particle/...). White colour, shaped alpha: the
 // particle system tints them. Soft shapes only; nothing here is derived from stock artwork.
@@ -209,7 +208,9 @@ function sprite(w, h, alphaAt, flags = CLAMP_UVS) {
 }
 
 // halo family: soft glows of rising sharpness, halo_N with a faint ring.
-particleFiles['halo.tex'] = sprite(128, 128, (u, v) => Math.pow(1 - smooth(0, 1, Math.hypot(u, v)), 2));
+particleFiles['halo.tex'] = sprite(128, 128, (u, v) =>
+  Math.pow(1 - smooth(0, 1, Math.hypot(u, v)), 2),
+);
 // No rim: stock halos are plain glows, and a ring at r=0.7 shows up as a hard circle once
 // scenes scale the sprite to 1000+ px (Pac-Man glow children, rain bokeh).
 for (let n = 1; n <= 8; n++) {
@@ -273,22 +274,31 @@ for (let n = 1; n <= 4; n++) {
     const r = Math.hypot(u, v);
     const rim = Math.exp(-(((r - 0.85) / 0.1) ** 2)) * 0.08;
     const body = (1 - smooth(0.5, 1, r)) * 0.2;
-    const hl = Math.exp(-((((u + 0.35) ** 2 + (v + 0.35) ** 2) / 0.03))) * 0.15;
+    const hl = Math.exp(-(((u + 0.35) ** 2 + (v + 0.35) ** 2) / 0.03)) * 0.15;
     return (rim + body + hl) * (1 - smooth(0.95, 1, r));
   });
 }
 // Beams: horizontal soft-edged bars; *_fade tapers towards one end.
 for (const n of [1, 2]) {
   const thick = n === 1 ? 0.18 : 0.3;
-  particleFiles[`beam/beam_${n}.tex`] = sprite(256, 32, (u, v) =>
-    Math.exp(-((v / thick) ** 2) * 2) * (1 - smooth(0.9, 1, Math.abs(u))));
-  particleFiles[`beam/beam_${n}_fade.tex`] = sprite(256, 32, (u, v) =>
-    Math.exp(-((v / thick) ** 2) * 2) * (1 - smooth(-1, 1, u)) * smooth(-1, -0.9, u));
+  particleFiles[`beam/beam_${n}.tex`] = sprite(
+    256,
+    32,
+    (u, v) => Math.exp(-((v / thick) ** 2) * 2) * (1 - smooth(0.9, 1, Math.abs(u))),
+  );
+  particleFiles[`beam/beam_${n}_fade.tex`] = sprite(
+    256,
+    32,
+    (u, v) => Math.exp(-((v / thick) ** 2) * 2) * (1 - smooth(-1, 1, u)) * smooth(-1, -0.9, u),
+  );
 }
 // Nature: snow flake (soft dot with a faint cross) and rose petal (pointed ellipse).
 particleFiles['nature/snow.tex'] = sprite(64, 64, (u, v) => {
   const r = Math.hypot(u, v);
-  const cross = Math.max(Math.exp(-((u / 0.06) ** 2)), Math.exp(-((v / 0.06) ** 2))) * (1 - smooth(0.2, 0.9, r)) * 0.35;
+  const cross =
+    Math.max(Math.exp(-((u / 0.06) ** 2)), Math.exp(-((v / 0.06) ** 2))) *
+    (1 - smooth(0.2, 0.9, r)) *
+    0.35;
   return Math.max(1 - smooth(0.2, 0.6, r), cross);
 });
 particleFiles['nature/rosepetals.tex'] = sprite(64, 64, (u, v) => {
@@ -308,7 +318,8 @@ const segDist = (px, py, ax, ay, bx, by) => {
 };
 const polyDist = (u, v, pts) => {
   let d = Infinity;
-  for (let i = 0; i + 1 < pts.length; i++) d = Math.min(d, segDist(u, v, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]));
+  for (let i = 0; i + 1 < pts.length; i++)
+    d = Math.min(d, segDist(u, v, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]));
   return d;
 };
 const rot = (u, v, a) => [u * Math.cos(a) + v * Math.sin(a), -u * Math.sin(a) + v * Math.cos(a)];
@@ -396,7 +407,11 @@ for (let n = 0; n <= 10; n++) {
     const t = x / len; // -1..1 along the leaf
     if (Math.abs(t) > 1) return 0;
     const y = yy - bend * (1 - t * t);
-    const half = wid * Math.pow(1 - Math.abs(t), 0.8) * (t > 0 ? 1 : 1 / pointy * 1.4) * Math.sqrt(1 - t * t * 0.3);
+    const half =
+      wid *
+      Math.pow(1 - Math.abs(t), 0.8) *
+      (t > 0 ? 1 : (1 / pointy) * 1.4) *
+      Math.sqrt(1 - t * t * 0.3);
     const body = 1 - smooth(half * 0.75, half, Math.abs(y));
     const vein = Math.exp(-((y / 0.025) ** 2)) * 0.25;
     return body * (0.85 - vein);
@@ -413,7 +428,11 @@ for (let n = 1; n <= 4; n++) {
     x = Math.max(-0.5, Math.min(0.5, x + (rand() - 0.5) * 0.35));
   }
   const mid = pts[Math.floor(steps / 2)];
-  const branch = [mid, [mid[0] + (rand() - 0.5) * 0.5, mid[1] + 0.25], [mid[0] + (rand() - 0.5) * 0.9, mid[1] + 0.55]];
+  const branch = [
+    mid,
+    [mid[0] + (rand() - 0.5) * 0.5, mid[1] + 0.25],
+    [mid[0] + (rand() - 0.5) * 0.9, mid[1] + 0.55],
+  ];
   particleFiles[`lightning/lightning${n}.tex`] = sprite(64, 256, (u, v) => {
     const d = Math.min(polyDist(u, v, pts), polyDist(u, v, branch) * 1.6);
     const core = 1 - smooth(0.012, 0.04, d);
@@ -452,14 +471,26 @@ function normalRing(profile) {
       const ny = (-slope * v) / r;
       const len = Math.hypot(nx, ny, 1);
       const a = Math.round(255 * (1 - smooth(0.92, 1, r)));
-      px.set([Math.round((0.5 + nx / len / 2) * 255), Math.round((0.5 + ny / len / 2) * 255), Math.round((0.5 + 1 / len / 2) * 255), a], (y * w + x) * 4);
+      px.set(
+        [
+          Math.round((0.5 + nx / len / 2) * 255),
+          Math.round((0.5 + ny / len / 2) * 255),
+          Math.round((0.5 + 1 / len / 2) * 255),
+          a,
+        ],
+        (y * w + x) * 4,
+      );
     }
   }
   return texFile(w, w, px, CLAMP_UVS);
 }
 const bump = (r, c, wd) => Math.exp(-(((r - c) / wd) ** 2));
-particleFiles['normal_ring.tex'] = normalRing((r) => -2 * ((r - 0.7) / 0.1 ** 2) * bump(r, 0.7, 0.1) * 0.12);
-particleFiles['normal_ring_smooth.tex'] = normalRing((r) => -2 * ((r - 0.6) / 0.25 ** 2) * bump(r, 0.6, 0.25) * 0.1);
+particleFiles['normal_ring.tex'] = normalRing(
+  (r) => -2 * ((r - 0.7) / 0.1 ** 2) * bump(r, 0.7, 0.1) * 0.12,
+);
+particleFiles['normal_ring_smooth.tex'] = normalRing(
+  (r) => -2 * ((r - 0.6) / 0.25 ** 2) * bump(r, 0.6, 0.25) * 0.1,
+);
 /** Tangent-space normal sprite (xy encode the slope, y up in sprite space) on a w x h grid. */
 function normalSprite(w, h, field, flags = CLAMP_UVS) {
   const px = new Uint8Array(w * h * 4);
@@ -469,7 +500,15 @@ function normalSprite(w, h, field, flags = CLAMP_UVS) {
       const v = ((y + 0.5) / h) * 2 - 1;
       const [nx, ny, a] = field(u, v);
       const len = Math.hypot(nx, ny, 1);
-      px.set([Math.round((0.5 + nx / len / 2) * 255), Math.round((0.5 + ny / len / 2) * 255), Math.round((0.5 + 1 / len / 2) * 255), Math.round(Math.min(1, Math.max(0, a)) * 255)], (y * w + x) * 4);
+      px.set(
+        [
+          Math.round((0.5 + nx / len / 2) * 255),
+          Math.round((0.5 + ny / len / 2) * 255),
+          Math.round((0.5 + 1 / len / 2) * 255),
+          Math.round(Math.min(1, Math.max(0, a)) * 255),
+        ],
+        (y * w + x) * 4,
+      );
     }
   }
   return texFile(w, h, px, flags);
@@ -477,7 +516,9 @@ function normalSprite(w, h, field, flags = CLAMP_UVS) {
 // Splash: a bright crest ring with a weaker trailing ring inside it (water impact).
 particleFiles['normal_splash.tex'] = normalSprite(128, 128, (u, v) => {
   const r = Math.hypot(u, v) || 1e-6;
-  const slope = -2 * ((r - 0.72) / 0.09 ** 2) * bump(r, 0.72, 0.09) * 0.1 - 2 * ((r - 0.45) / 0.12 ** 2) * bump(r, 0.45, 0.12) * 0.05;
+  const slope =
+    -2 * ((r - 0.72) / 0.09 ** 2) * bump(r, 0.72, 0.09) * 0.1 -
+    2 * ((r - 0.45) / 0.12 ** 2) * bump(r, 0.45, 0.12) * 0.05;
   return [(-slope * u) / r, (-slope * v) / r, 1 - smooth(0.92, 1, r)];
 });
 // Pinch / rotate: a swirl (tangential push) around a pinched centre (radial pull).
@@ -486,7 +527,11 @@ particleFiles['normal_pinch_rotate.tex'] = normalSprite(128, 128, (u, v) => {
   const fall = (1 - smooth(0, 1, r)) * smooth(0, 0.15, r);
   const swirl = 0.7 * fall;
   const pinch = -0.5 * fall;
-  return [(-v / r) * swirl + (u / r) * pinch, (u / r) * swirl + (v / r) * pinch, 1 - smooth(0.92, 1, r)];
+  return [
+    (-v / r) * swirl + (u / r) * pinch,
+    (u / r) * swirl + (v / r) * pinch,
+    1 - smooth(0.92, 1, r),
+  ];
 });
 // Droplet normal: dome over the teardrop silhouette of drop.tex, steep at the outline.
 particleFiles['drop_normal.tex'] = normalSprite(64, 128, (u, v) => {
@@ -496,7 +541,11 @@ particleFiles['drop_normal.tex'] = normalSprite(64, 128, (u, v) => {
   const lens = Math.pow(e, 3) * 0.9;
   const ey = Math.pow(Math.abs(v), 4) * 0.5;
   const body = 1 - smooth(wdt * 0.55, wdt, Math.abs(u));
-  return [Math.sign(u) * lens, Math.sign(v) * ey, body * smooth(0, 0.08, y) * (1 - smooth(0.93, 1, y))];
+  return [
+    Math.sign(u) * lens,
+    Math.sign(v) * ey,
+    body * smooth(0, 0.08, y) * (1 - smooth(0.93, 1, y)),
+  ];
 });
 // Bubble normals: a spherical shell, flat in the middle and bending hard towards the rim.
 for (let n = 1; n <= 4; n++) {
@@ -509,21 +558,28 @@ for (let n = 1; n <= 4; n++) {
 // Generic 4-point star sprite (particle/star): bright core, thin spikes.
 particleFiles['star.tex'] = sprite(64, 64, (u, v) => {
   const r = Math.hypot(u, v);
-  const spike = Math.pow(Math.abs(Math.cos(Math.atan2(v, u) * 2)), 24) * Math.pow(1 - smooth(0, 1, r), 1.8);
+  const spike =
+    Math.pow(Math.abs(Math.cos(Math.atan2(v, u) * 2)), 24) * Math.pow(1 - smooth(0, 1, r), 1.8);
   return Math.max(spike, glowDot(r, 3) * 0.8);
 });
 // Smoke variant for lit smoke: softer and more transparent than smoke2.
 {
   const noise = fractal(128, 4, 3, 2101);
-  particleFiles['smoke/smoke2light.tex'] = sprite(128, 128, (u, v, x, y) =>
-    (1 - smooth(0.05, 1, Math.hypot(u, v))) * (0.25 + 0.5 * noise[y * 128 + x]) * 0.8);
+  particleFiles['smoke/smoke2light.tex'] = sprite(
+    128,
+    128,
+    (u, v, x, y) =>
+      (1 - smooth(0.05, 1, Math.hypot(u, v))) * (0.25 + 0.5 * noise[y * 128 + x]) * 0.8,
+  );
 }
 // Stars: N-point stars with a glow, N = 4..6.
 for (let n = 1; n <= 3; n++) {
   const pts = n + 3;
   particleFiles[`star${n}.tex`] = sprite(64, 64, (u, v) => {
     const r = Math.hypot(u, v);
-    const spike = Math.pow(Math.abs(Math.cos((Math.atan2(v, u) * pts) / 2)), 14) * Math.pow(1 - smooth(0, 1, r), 1.6);
+    const spike =
+      Math.pow(Math.abs(Math.cos((Math.atan2(v, u) * pts) / 2)), 14) *
+      Math.pow(1 - smooth(0, 1, r), 1.6);
     return Math.max(spike, glowDot(r, 3) * 0.8);
   });
 }
@@ -532,16 +588,24 @@ for (let n = 1; n <= 3; n++) {
   const thin = 0.03 + 0.02 * n;
   particleFiles[`sparkle${n}.tex`] = sprite(64, 64, (u, v) => {
     const r = Math.hypot(u, v);
-    const cross = Math.max(Math.exp(-((u / thin) ** 2)) * (1 - smooth(0, 1, Math.abs(v))), Math.exp(-((v / thin) ** 2)) * (1 - smooth(0, 1, Math.abs(u))));
+    const cross = Math.max(
+      Math.exp(-((u / thin) ** 2)) * (1 - smooth(0, 1, Math.abs(v))),
+      Math.exp(-((v / thin) ** 2)) * (1 - smooth(0, 1, Math.abs(u))),
+    );
     return Math.max(cross * 0.9, glowDot(r, 4));
   });
 }
 // Dust: tiny soft specks / mote clusters.
 for (let n = 1; n <= 3; n++) {
   const rand = rng(2300 + n);
-  const motes = Array.from({ length: n * 3 }, () => [rand() * 1.4 - 0.7, rand() * 1.4 - 0.7, 0.08 + 0.12 * rand()]);
+  const motes = Array.from({ length: n * 3 }, () => [
+    rand() * 1.4 - 0.7,
+    rand() * 1.4 - 0.7,
+    0.08 + 0.12 * rand(),
+  ]);
   particleFiles[`dust${n}.tex`] = sprite(32, 32, (u, v) =>
-    Math.max(...motes.map(([mx, my, s]) => glowDot(Math.hypot(u - mx, v - my) / s, 2) * 0.8)));
+    Math.max(...motes.map(([mx, my, s]) => glowDot(Math.hypot(u - mx, v - my) / s, 2) * 0.8)),
+  );
 }
 // Bokeh: disc with brighter rim; later ones have a harder rim.
 for (let n = 1; n <= 3; n++) {
@@ -558,7 +622,8 @@ for (let n = 1; n <= 3; n++) {
     const [x, y] = rot(u, v, Math.PI / 3);
     const t = (x + 0.8) / 1.6;
     if (t < 0 || t > 1) return 0;
-    const half = wid * Math.sin(Math.PI * Math.pow(t, 0.7)) * (1 - 0.15 * Math.exp(-(((t - 1) / 0.08) ** 2)));
+    const half =
+      wid * Math.sin(Math.PI * Math.pow(t, 0.7)) * (1 - 0.15 * Math.exp(-(((t - 1) / 0.08) ** 2)));
     return 1 - smooth(half * 0.7, half, Math.abs(y));
   });
 }
@@ -574,7 +639,10 @@ for (let n = 1; n <= 3; n++) {
     const dx = Math.abs(u - cx);
     const barbs = 0.8 + 0.2 * Math.sin((dx / (half || 1)) * 0 + t * 60);
     const quill = Math.exp(-((dx / 0.03) ** 2));
-    return Math.max((1 - smooth(half * 0.8, half, dx)) * barbs * (1 - 0.4 * smooth(0, 1, dx / (half || 1))), quill * 0.9 * (Math.abs(t) < 0.97 ? 1 : 0));
+    return Math.max(
+      (1 - smooth(half * 0.8, half, dx)) * barbs * (1 - 0.4 * smooth(0, 1, dx / (half || 1))),
+      quill * 0.9 * (Math.abs(t) < 0.97 ? 1 : 0),
+    );
   });
 }
 // Snow 0..5: flakes of increasing detail (0 = soft dot, 5 = six-armed crystal).
@@ -583,7 +651,10 @@ for (let n = 0; n <= 5; n++) {
     const r = Math.hypot(u, v);
     const dot = 1 - smooth(0.2 + 0.05 * n, 0.65 - 0.03 * n, r);
     if (n < 2) return dot;
-    const arms = Math.pow(Math.abs(Math.cos(Math.atan2(v, u) * 3)), 40 - n * 4) * (1 - smooth(0.2, 0.9, r)) * (0.4 + 0.1 * n);
+    const arms =
+      Math.pow(Math.abs(Math.cos(Math.atan2(v, u) * 3)), 40 - n * 4) *
+      (1 - smooth(0.2, 0.9, r)) *
+      (0.4 + 0.1 * n);
     return Math.max(dot * (1 - 0.12 * n), arms);
   });
 }
@@ -616,11 +687,17 @@ particleFiles['sickle.tex'] = sprite(128, 128, (u, v) => {
 // Embers: small hot cores with a falloff glow.
 for (let n = 1; n <= 3; n++) {
   particleFiles[`ember${n}.tex`] = sprite(32, 32, (u, v) =>
-    Math.max(1 - smooth(0.1 * n, 0.2 * n + 0.1, Math.hypot(u, v)), glowDot(Math.hypot(u, v), 3) * 0.5));
+    Math.max(
+      1 - smooth(0.1 * n, 0.2 * n + 0.1, Math.hypot(u, v)),
+      glowDot(Math.hypot(u, v), 3) * 0.5,
+    ),
+  );
 }
 // Glows: soft round glows of increasing size.
 for (let n = 1; n <= 3; n++) {
-  particleFiles[`glow${n}.tex`] = sprite(128, 128, (u, v) => glowDot(Math.hypot(u, v), 1 + n * 0.8));
+  particleFiles[`glow${n}.tex`] = sprite(128, 128, (u, v) =>
+    glowDot(Math.hypot(u, v), 1 + n * 0.8),
+  );
 }
 
 // Vertical black-to-white ramp used as a mask by blur / blend effects (materials/gradient/...).
@@ -690,7 +767,8 @@ const patternFiles = {};
         for (let dx = -1; dx <= 1; dx++) {
           const gx = cx + dx;
           const gy = cy + dy;
-          const p = pts[(((gy % cells) + cells) % cells) * cells + (((gx % cells) + cells) % cells)];
+          const p =
+            pts[(((gy % cells) + cells) % cells) * cells + (((gx % cells) + cells) % cells)];
           const d = Math.hypot(gx + p[0] - u, gy + p[1] - v);
           if (d < f1) {
             f2 = f1;

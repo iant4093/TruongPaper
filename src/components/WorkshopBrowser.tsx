@@ -148,7 +148,7 @@ export const WorkshopBrowser: React.FC = () => {
           <div className="workshop-result-stats"><span>{count(item.subscribers)} subscribers</span>{item.rating > 0 ? <span aria-label={`${item.rating} out of 5 stars`}><Star size={11} fill="currentColor" />{item.rating}/5</span> : <span className="workshop-result-unrated">Not rated</span>}</div>
         </div>
       </button>)}
-      {loading && !data && Array.from({ length: cols * 2 }, (_, i) => <div className="workshop-skeleton card" key={i}><div /><span /></div>)}
+      {loading && !data && Array.from({ length: cols * 2 }, (_, i) => <div className="workshop-skeleton card" key={i}><div className="skeleton" /><span className="skeleton" /></div>)}
     </div>
     {!loading && !error && data?.items.length === 0 && <div className="workshop-empty">No wallpapers match these filters. Try a different search or clear the filters.</div>}
     {data && data.totalPages > 1 && <div className="workshop-pagination">

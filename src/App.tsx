@@ -11,6 +11,7 @@ import { AllWallpapersView } from './components/views/AllWallpapersView';
 import { errorMessage, useAppStore } from './store/useAppStore';
 import { toast } from './store/feedback';
 import { usePageVisible } from './lib/hooks';
+import { SkeletonList } from './components/Skeleton';
 
 // Everything except the Library is split out, so the first screen loads (and parses) less code.
 const lazyView = <K extends string>(load: () => Promise<Record<K, React.ComponentType<any>>>, name: K) =>
@@ -274,7 +275,7 @@ export const App: React.FC = () => {
               </div>
             )}
             <div key={activeTab} className={`view-content${activeTab === 'settings' ? ' settings-enter' : ''}`}>
-              <Suspense fallback={<div className="view-loading" role="status">Loading…</div>}>{dormant ? null : view}</Suspense>
+              <Suspense fallback={<SkeletonList rows={6} />}>{dormant ? null : view}</Suspense>
             </div>
           </main>
           {showInspector && <div className="inspector-scrim" aria-hidden="true" onClick={closeDetails} />}

@@ -9,6 +9,8 @@ import { confirmAction, toast } from '../../store/feedback';
 import type { Playlist, WallpaperPreset } from '../../types/ipc';
 import { SectionTitle, ViewHeader } from '../ui';
 import { PlaylistEditor, playlistIsValid } from '../PlaylistEditor';
+import { SkeletonList } from '../Skeleton';
+import { useLeaving } from '../../lib/motion';
 
 export interface PlaylistExportFile {
   format: 'truongpaper-playlists';
@@ -53,6 +55,7 @@ export const PlaylistsView: React.FC = () => {
   const loadFailed = useAppStore((s) => s.loadFailed);
   const monitors = useAppStore((s) => s.monitors);
   const playlists = useAppStore((s) => s.playlists);
+  const shownPlaylists = useLeaving(playlists, (p) => p.playlistId);
   const settings = useAppStore((s) => s.settings);
   const savedAlbums = useAppStore((s) => s.savedAlbums);
   const presetsByWallpaper = useAppStore((s) => s.presetsByWallpaper);
@@ -172,10 +175,10 @@ export const PlaylistsView: React.FC = () => {
 
       <SectionTitle>Your playlists</SectionTitle>
       <div className="stack">
-        {playlists.map((p) => {
+        {shownPlaylists.map(({ item: p, leaving }) => {
           const users = usedBy(p.playlistId);
           return (
-            <div key={p.playlistId} className="card playlist-row">
+            <div key={p.playlistId} className={`card playlist-row row-enter${leaving ? ' is-leaving' : ''}`}>
               <div className="playlist-row-main">
                 <div className="playlist-name">{p.name}</div>
                 <div className="view-subtitle" style={{ marginTop: 2 }}>
@@ -195,7 +198,7 @@ export const PlaylistsView: React.FC = () => {
           );
         })}
         {playlists.length === 0 && !draft && !loaded && (
-          <div className="view-loading" role="status">{loadFailed ? 'Could not load your playlists. Use Retry above.' : 'Loading…'}</div>
+          loadFailed ? <div className="view-loading" role="status">Could not load your playlists. Use Retry above.</div> : <SkeletonList rows={4} label="Loading your playlists" />
         )}
         {playlists.length === 0 && !draft && loaded && (
           <div className="empty-state" role="status">

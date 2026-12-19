@@ -37,7 +37,7 @@ export const PhotoTransitionControls: React.FC = () => {
 
 export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }) => {
   const settings = useAppStore((s) => s.settings);
-  const mode = useAppStore((s) => s.photoStatus?.filterMode ?? 'all');
+  const mode = useAppStore((s) => s.photoStatus?.filterMode ?? 'featured');
   const featuredOnly = useAppStore((s) => s.photoStatus?.featuredOnly ?? false);
   const albumCount = useAppStore((s) => s.savedAlbums.filter((a) => a.isEnabled).length);
   const updateSettings = useAppStore((s) => s.updateSettings);

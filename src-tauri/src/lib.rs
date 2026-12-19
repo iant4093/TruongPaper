@@ -275,7 +275,7 @@ pub fn run() {
             studio.title_bar_style = tauri::TitleBarStyle::Overlay;
             studio.hidden_title = true;
             studio.traffic_light_position =
-                Some(tauri::utils::config::LogicalPosition { x: 20.0, y: 18.0 });
+                Some(tauri::utils::config::LogicalPosition { x: 20.0, y: 22.0 });
         }
         context
     };

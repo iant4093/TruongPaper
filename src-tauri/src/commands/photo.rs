@@ -119,6 +119,7 @@ impl PhotoServiceState {
         let downloads_per_day = self.settings.lock().photo_downloads_per_day;
         let conn = self.db.lock();
         let unused_queue = list_unused_queue(&conn, &self.app_data_dir, &filter).map_err(e)?;
+        let (pool_count, pool_saved_count) = photo_pool_counts(&conn, &filter).map_err(e)?;
         let offline = self.limiter.is_offline();
         Ok(PhotoStatus {
             filter_mode: mode,
@@ -138,6 +139,8 @@ impl PhotoServiceState {
             downloads_today: photo_downloads_on(&conn, &local_day()).unwrap_or(0),
             downloads_per_day,
             album_titles: crate::photo_caption::all_album_titles(&conn),
+            pool_count,
+            pool_saved_count,
         })
     }
 

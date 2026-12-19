@@ -152,6 +152,13 @@ describe('Library cards', () => {
     expect(screen.queryByText(/No matches for/)).toBeNull();
   });
 
+  it('lists saved playlists under Playlists without a No matches box', async () => {
+    await openApp();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Playlists \(/ })); });
+    expect(tileEls().length).toBeGreaterThan(0);
+    expect(screen.queryByText(/No matches/)).toBeNull();
+  });
+
   it('does not remember the search text between launches', async () => {
     await openApp();
     fireEvent.change(screen.getByRole('textbox', { name: 'Search library' }), { target: { value: 'neon' } });

@@ -386,6 +386,12 @@ pub struct PhotoStatus {
     /// Known album titles, `slug -> title`.
     #[serde(default)]
     pub album_titles: HashMap<String, String>,
+    /// Photos the API lists for the active pool (0 until the list is first fetched), and how
+    /// many of them are saved on this computer.
+    #[serde(default)]
+    pub pool_count: usize,
+    #[serde(default)]
+    pub pool_saved_count: usize,
 }
 
 #[cfg(test)]

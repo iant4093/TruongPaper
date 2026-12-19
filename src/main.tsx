@@ -5,7 +5,11 @@ import ReactDOM from 'react-dom/client';
 import App from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import './styles/theme.css';
+import './styles/motion.css';
+import { installMotion } from './lib/motion';
 import './blockPrint';
+
+installMotion();
 
 async function boot() {
   // The browser-preview mock is dev-only; production builds do not carry it.

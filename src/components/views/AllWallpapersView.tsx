@@ -10,6 +10,7 @@ import { LocalImport } from '../LocalImport';
 import { ViewHeader, SegmentedControl } from '../ui';
 import { VirtualGrid } from '../VirtualGrid';
 import { DownloadCard, WallpaperCard } from '../WallpaperCard';
+import { SkeletonList } from '../Skeleton';
 
 type LibraryFilter = 'all' | 'favorites' | 'playlists' | WallpaperType;
 
@@ -249,7 +250,7 @@ export const AllWallpapersView: React.FC<{
       )}
       {!loaded && (loadFailed
         ? <div className="view-loading" role="status">Could not load your library. Use Retry above.</div>
-        : <div className="view-loading" role="status">Loading…</div>)}
+        : <SkeletonList rows={4} label="Loading your library" cards />)}
       <VirtualGrid items={entries} getKey={(e) => e.id} label="Wallpapers"
         renderItem={(entry, cell) => entry.kind === 'download' ? (
           <DownloadCard workshopId={entry.download.workshopId} title={entry.download.title || `Workshop item ${entry.download.workshopId}`}

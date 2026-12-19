@@ -352,12 +352,13 @@ input.button { cursor: text; }
 .button-danger:hover:not(:disabled) { background: #d46a6a; border-color: #d46a6a; }
 .button-danger-quiet { color: var(--danger-text); }
 .toast-stack { position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%); z-index: 2000; display: flex; flex-direction: column; gap: 8px; align-items: center; pointer-events: none; width: min(520px, calc(100vw - 32px)); }
-.toast { pointer-events: auto; display: flex; align-items: center; gap: 10px; max-width: 100%; padding: 9px 10px 9px 14px; border-radius: 8px; border: 1px solid var(--n-4a, #4a4a4a); background: var(--n-2b, #2b2b2b); color: var(--text-primary); font-size: 13px; box-shadow: 0 8px 24px #0009; animation: toast-in 140ms ease-out both; }
+.toast { pointer-events: auto; display: flex; align-items: center; gap: 10px; max-width: 100%; padding: 8px 8px 8px 14px; border-radius: 8px; border: 1px solid var(--n-4a, #4a4a4a); background: var(--n-2b, #2b2b2b); color: var(--text-primary); font-size: 13px; box-shadow: 0 8px 24px #0009; animation: toast-in 140ms ease-out both; }
 .toast-success { border-color: #3d5c47; background: var(--ok-bg); }
 .toast-error { border-color: #6b4444; background: #352626; color: var(--danger-text); }
-.toast-text { overflow-wrap: anywhere; }
+.toast-text { flex: 1; min-width: 0; line-height: 18px; overflow-wrap: anywhere; }
 .toast-undo { min-height: 26px; padding: 3px 10px; }
-.toast-close { width: 24px; height: 24px; flex-shrink: 0; }
+.toast-close { width: 24px; height: 24px; flex-shrink: 0; align-self: center; display: grid; place-items: center; padding: 0; border: 0; }
+.toast-close svg, .status-banner-close svg { display: block; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
 .modal-backdrop { position: fixed; inset: 0; z-index: 1500; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, .65); }
 .confirm-dialog { width: min(400px, calc(100vw - 32px)); padding: 20px; }
@@ -409,14 +410,14 @@ input.button { cursor: text; }
 
 /* Sidebar status line (replaces floating toasts in Studio). */
 .status-banner-slot { min-height: 0; margin-bottom: 6px; }
-.status-banner { display: flex; align-items: center; gap: 6px; padding: 6px 6px 6px 9px; border-radius: 6px; border: 1px solid var(--n-3a, #3a3a3a); border-left-width: 3px; background: var(--n-26, #262626); color: var(--text-secondary); font-size: 12px; animation: status-in 140ms ease-out both; }
+.status-banner { display: flex; align-items: center; gap: 6px; padding: 6px 6px 6px 10px; border-radius: 6px; border: 1px solid var(--n-3a, #3a3a3a); border-left-width: 3px; background: var(--n-26, #262626); color: var(--text-secondary); font-size: 12px; animation: status-in 140ms ease-out both; }
 .status-success { border-left-color: #5f9b72; }
 .status-info { border-left-color: var(--n-8a, #8a8a8a); }
 .status-error { border-left-color: #c46a6a; color: var(--danger-text); }
 .status-error .status-banner-text { -webkit-line-clamp: 5; }
-.status-banner-text { flex: 1; min-width: 0; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+.status-banner-text { flex: 1; min-width: 0; line-height: 18px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
 .status-banner-undo { border: 0; background: transparent; color: var(--text-primary); font-size: 12px; text-decoration: underline; padding: 0 2px; cursor: pointer; }
-.status-banner-close { border: 0; background: transparent; color: var(--text-muted); width: 18px; height: 18px; display: grid; place-items: center; border-radius: 4px; flex-shrink: 0; cursor: pointer; }
+.status-banner-close { border: 0; background: transparent; color: var(--text-muted); width: 18px; height: 18px; padding: 0; display: grid; place-items: center; align-self: center; border-radius: 4px; flex-shrink: 0; cursor: pointer; }
 .status-banner-close:hover { color: var(--text-primary); background: var(--n-33, #333); }
 @keyframes status-in { from { opacity: 0; } to { opacity: 1; } }
 @media (max-width: 799px) { .status-banner-slot { position: fixed; left: 60px; bottom: 76px; width: 240px; z-index: 2000; } }

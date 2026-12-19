@@ -51,7 +51,8 @@ describe('toasts and confirmations', () => {
     act(() => { toast.success('Saved'); toast.error(new Error('Nope'), 'Could not save'); });
     expect(screen.getByText('Saved')).toBeTruthy();
     expect(screen.getByRole('alert').textContent).toContain('Could not save: Nope');
-    await act(async () => { await vi.advanceTimersByTimeAsync(4100); });
+    // 4 seconds, plus the short fade out.
+    await act(async () => { await vi.advanceTimersByTimeAsync(4300); });
     expect(screen.queryByText('Saved')).toBeNull();
     expect(screen.getByRole('alert')).toBeTruthy();
     await act(async () => { await vi.advanceTimersByTimeAsync(4100); });
@@ -64,7 +65,7 @@ describe('toasts and confirmations', () => {
     act(() => { toast.info('Deleted', undo); });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Undo' })); });
     expect(undo).toHaveBeenCalledTimes(1);
-    expect(screen.queryByText('Deleted')).toBeNull();
+    await waitFor(() => expect(screen.queryByText('Deleted')).toBeNull());
   });
 
   it('confirmAction resolves true on confirm, false on cancel and on Escape', async () => {

@@ -24,6 +24,8 @@ pub struct Layout {
     pub data: PathBuf,
     /// Rebuildable files (rendered wallpaper previews).
     pub cache: PathBuf,
+    /// Where `auto_update.json` is.
+    pub auto_update: PathBuf,
 }
 
 /// What a start found: where files are, the old folder when this start moved them, and why a
@@ -34,9 +36,20 @@ pub struct Opened {
     pub error: Option<String>,
 }
 
-/// The old files and where each goes. `old` is the app-id folder that holds the database.
-fn items(old: &Path, db_name: &str) -> Vec<Item> {
-    let mut items = vec![Item::copy("db", old.join(db_name), "data/truongpaper.db")];
+/// The automatic-update switch, in the folder's root where TruongLauncher looks for it.
+const AUTO_UPDATE_FILE: &str = "auto_update.json";
+
+/// The old files and where each goes. `old` is the app-id folder that holds the database,
+/// `old_local` the one Tauri keeps local files in (the automatic-update switch).
+fn items(old: &Path, old_local: &Path, db_name: &str) -> Vec<Item> {
+    let mut items = vec![
+        Item::copy("db", old.join(db_name), "data/truongpaper.db"),
+        Item::copy(
+            "autoupdate",
+            old_local.join(AUTO_UPDATE_FILE),
+            AUTO_UPDATE_FILE,
+        ),
+    ];
     for (key, name, new) in [
         ("wallpapers", "wallpapers", "data/wallpapers"),
         ("steam", "steam-downloader", "data/steam-downloader"),
@@ -52,15 +65,16 @@ fn items(old: &Path, db_name: &str) -> Vec<Item> {
 }
 
 /// Moves the first old folder (in `old_dirs` order) that has a database into `home`, once.
-/// Runs before the database opens or any helper starts.
-pub fn open(home: &Home, old_dirs: &[PathBuf], db_name: &str) -> Opened {
+/// `old_local` is Tauri's local app-id folder. Runs before the database opens or any helper
+/// starts.
+pub fn open(home: &Home, old_dirs: &[PathBuf], old_local: &Path, db_name: &str) -> Opened {
     let old = old_dirs
         .iter()
         .find(|dir| dir.join(db_name).is_file())
         .or(old_dirs.first())
         .cloned()
         .unwrap_or_else(|| home.root.clone());
-    let outcome = data_home::migrate(home, &items(&old, db_name));
+    let outcome = data_home::migrate(home, &items(&old, old_local, db_name));
     data_home::prune_backups(home);
     if !outcome.current {
         return Opened {
@@ -68,6 +82,7 @@ pub fn open(home: &Home, old_dirs: &[PathBuf], db_name: &str) -> Opened {
                 home: old.clone(),
                 data: old.clone(),
                 cache: old.join("cache"),
+                auto_update: old_local.to_path_buf(),
             },
             moved_from: None,
             error: outcome.error,
@@ -85,6 +100,7 @@ pub fn open(home: &Home, old_dirs: &[PathBuf], db_name: &str) -> Opened {
             home: home.root.clone(),
             data: home.data(),
             cache: home.cache(),
+            auto_update: home.root.clone(),
         },
         moved_from: moved.then_some(old),
         error: outcome.error,
@@ -159,7 +175,8 @@ mod tests {
         let old = old_folder(&root);
         let home = Home::at(root.join("TruongPaper"));
         let roaming = root.join("roaming");
-        let opened = open(&home, &[roaming, old.clone()], "truongpaper.db");
+        std::fs::write(old.join("auto_update.json"), r#"{"enabled":true}"#).unwrap();
+        let opened = open(&home, &[roaming, old.clone()], &old, "truongpaper.db");
         assert_eq!(opened.error, None);
         assert_eq!(opened.moved_from.as_deref(), Some(old.as_path()));
         assert_eq!(opened.layout.data, home.data());
@@ -169,6 +186,8 @@ mod tests {
             .is_file());
         assert!(home.data().join("steam-downloader").is_dir());
         assert!(home.cache().join("wallpaper-previews/1.jpg").is_file());
+        assert!(home.root.join("auto_update.json").is_file());
+        assert_eq!(opened.layout.auto_update, home.root);
         let copy = Connection::open(home.data().join("truongpaper.db")).unwrap();
         let rows: i64 = copy
             .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
@@ -180,7 +199,7 @@ mod tests {
         assert!(!old.join("wallpapers").exists());
 
         // Next start: nothing moves again.
-        let again = open(&home, std::slice::from_ref(&old), "truongpaper.db");
+        let again = open(&home, std::slice::from_ref(&old), &old, "truongpaper.db");
         assert_eq!(again.moved_from, None);
         assert_eq!(again.layout.data, home.data());
         let _ = std::fs::remove_dir_all(&root);
@@ -194,7 +213,7 @@ mod tests {
         // Something already named like the Steam folder blocks that rename.
         std::fs::create_dir_all(home.data().join("steam-downloader")).unwrap();
         std::fs::write(home.data().join("steam-downloader/x"), "in the way").unwrap();
-        let opened = open(&home, std::slice::from_ref(&old), "truongpaper.db");
+        let opened = open(&home, std::slice::from_ref(&old), &old, "truongpaper.db");
         assert!(opened.error.is_some());
         assert_eq!(opened.layout.data, old);
         assert!(old.join("wallpapers/workshop/1/project.json").is_file());
@@ -208,11 +227,8 @@ mod tests {
     fn a_fresh_install_uses_the_truongpaper_folder() {
         let root = temp("fresh");
         let home = Home::at(root.join("TruongPaper"));
-        let opened = open(
-            &home,
-            &[root.join("com.iantruong.truongpaper")],
-            "truongpaper.db",
-        );
+        let old = root.join("com.iantruong.truongpaper");
+        let opened = open(&home, std::slice::from_ref(&old), &old, "truongpaper.db");
         assert_eq!(opened.layout.data, home.data());
         assert_eq!(opened.moved_from, None);
         let _ = std::fs::remove_dir_all(&root);

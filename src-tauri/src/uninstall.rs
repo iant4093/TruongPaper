@@ -272,6 +272,7 @@ pub fn run(cleanup: Cleanup) {
                 "settings.json.bad",
                 "layout.json",
                 "move-journal.json",
+                "auto_update.json",
             ] {
                 let _ = std::fs::remove_file(home.join(name));
             }

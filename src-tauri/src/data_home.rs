@@ -27,7 +27,7 @@
 //! `layout.json` is written last, so a move cut short by a crash or power loss is undone at the
 //! next start (copies left in the new place are removed, renames are put back from the journal).
 //!
-//! ```rust
+//! ```rust,ignore
 //! let home = data_home::Home::for_app("TruongPaper");
 //! let outcome = data_home::migrate(&home, &[
 //!     data_home::Item::copy("db", old.join("truongpaper.db"), "data/truongpaper.db"),

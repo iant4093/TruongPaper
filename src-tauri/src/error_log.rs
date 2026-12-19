@@ -10,7 +10,7 @@
 //!   address queries, email addresses, the user's home folder and user name are replaced
 //!   before anything is written.
 //!
-//! ```rust
+//! ```rust,ignore
 //! let log = error_log::ErrorLog::open(home.logs());
 //! error_log::install_panic_hook(log.clone());
 //! tracing_subscriber::registry()

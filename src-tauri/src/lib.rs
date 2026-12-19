@@ -83,7 +83,8 @@ fn data_layout(app: &tauri::App) -> Result<data_dir::Opened, Box<dyn std::error:
     } else {
         vec![path.app_data_dir()?]
     };
-    Ok(data_dir::open(&home(), &old, DB_FILE_NAME))
+    let local = path.app_local_data_dir()?;
+    Ok(data_dir::open(&home(), &old, &local, DB_FILE_NAME))
 }
 
 /// TruongPaper's own folder: settings.json, data, cache and logs.
@@ -263,11 +264,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         commands::lock_screen::reapply_after_move(app.handle());
     }
     scheduler::spawn(app.handle().clone());
-    let auto_updater = auto_update::AutoUpdater::load(
-        &app.path()
-            .app_local_data_dir()
-            .unwrap_or_else(|_| std::env::temp_dir().join("TruongPaper")),
-    );
+    let auto_updater = auto_update::AutoUpdater::load(&layout.auto_update);
     app.manage(Arc::clone(&auto_updater));
     auto_update::start(
         app.handle(),

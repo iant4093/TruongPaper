@@ -10,7 +10,7 @@
 //! A restart, shutdown or log out never goes through here (they arrive as
 //! `RunEvent::ExitRequested`), so the warning can't hold up the computer.
 //!
-//! ```rust
+//! ```rust,ignore
 //! app.manage(Arc::new(
 //!     quit::QuitGuard::new(|app| app.exit(0))   // or the app's own clean quit
 //!         .busy_when(|app| async move { my_busy_reason(&app) })

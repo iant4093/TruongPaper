@@ -6,7 +6,7 @@
 //! startup; every change writes a temporary file and renames it, so a crash never leaves half a
 //! file. A damaged file is set aside as `settings.json.bad` and the app starts with defaults.
 //!
-//! ```rust
+//! ```rust,ignore
 //! let settings = settings_file::Settings::load(home.settings_file());
 //! settings_file::import_theme_txt(&settings, &app); // once, from the old theme.txt
 //! app.manage(settings);

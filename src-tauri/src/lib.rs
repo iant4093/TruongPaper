@@ -1,5 +1,4 @@
 // src-tauri/src/lib.rs
-mod theme;
 pub mod accent;
 pub mod audio_bridge;
 mod auto_update;
@@ -21,6 +20,7 @@ pub mod scheduler;
 pub mod secrets;
 pub mod smart_pause;
 pub mod state;
+mod theme;
 pub mod tray;
 mod wallpaper_preview;
 pub mod wallpaper_webview;

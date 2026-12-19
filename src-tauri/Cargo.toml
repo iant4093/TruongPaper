@@ -5,6 +5,9 @@ description = "TruongPaper — dynamic desktop wallpaper engine & Ian Truong Pho
 authors = ["Ian Truong"]
 edition = "2021"
 
+[lints]
+workspace = true
+
 [lib]
 name = "truongpaper_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
@@ -28,6 +31,12 @@ version = "1.0.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.82"
+
+# The same Rust lints in every app; CI runs clippy with -D warnings on Mac and Windows.
+# (The template also warns on unsafe_op_in_unsafe_fn; TruongPaper's Windows and Mac platform
+# code predates it and turns it on with the 2024 edition.)
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

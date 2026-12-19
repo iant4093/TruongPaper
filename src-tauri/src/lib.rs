@@ -6,8 +6,10 @@ mod auto_update;
 pub mod commands;
 pub mod controls;
 pub mod data_dir;
+pub mod data_home;
 pub mod db;
 pub mod desktop_host;
+pub mod error_log;
 pub mod gpu_select;
 pub mod host;
 pub mod models;
@@ -16,12 +18,13 @@ mod photo_preview;
 mod post_update;
 pub mod power;
 pub mod protocol;
+pub mod quit;
 pub mod scene_runtime;
 pub mod scheduler;
 pub mod secrets;
+pub mod settings_file;
 pub mod smart_pause;
 pub mod state;
-mod theme;
 pub mod tray;
 mod wallpaper_preview;
 pub mod wallpaper_webview;
@@ -70,19 +73,23 @@ fn register_bundled_core_assets(app: &tauri::App) {
     }
 }
 
-/// Where TruongPaper keeps its database, downloads and caches, plus the old folder when this
-/// launch moved them. On Windows that is Local AppData: hundreds of MB of wallpapers and the
-/// WebView2 cache must not roam with the user profile. Older builds used Roaming; their data
-/// moves over once.
-fn data_dir(
-    app: &tauri::App,
-) -> Result<(std::path::PathBuf, Option<std::path::PathBuf>), Box<dyn std::error::Error>> {
-    let roaming = app.path().app_data_dir()?;
-    if !cfg!(target_os = "windows") {
-        return Ok((roaming, None));
-    }
-    let local = app.path().app_local_data_dir()?;
-    Ok(data_dir::choose_and_migrate(&roaming, &local, DB_FILE_NAME))
+/// Moves TruongPaper's files into its folder once (`TruongPaper` in Application Support on
+/// Mac, in Local AppData on Windows, so hundreds of MB of wallpapers never roam with the user
+/// profile). Older builds used the app-id folder: Local, and before that Roaming, on Windows.
+fn data_layout(app: &tauri::App) -> Result<data_dir::Opened, Box<dyn std::error::Error>> {
+    let path = app.path();
+    let old = if cfg!(target_os = "windows") {
+        vec![path.app_local_data_dir()?, path.app_data_dir()?]
+    } else {
+        vec![path.app_data_dir()?]
+    };
+    let local = path.app_local_data_dir()?;
+    Ok(data_dir::open(&home(), &old, &local, DB_FILE_NAME))
+}
+
+/// TruongPaper's own folder: settings.json, data, cache and logs.
+pub fn home() -> data_home::Home {
+    data_home::Home::for_app(data_dir::HOME_NAME)
 }
 
 /// What an automatic update must not cut short: a Steam Workshop download or sign-in, or a
@@ -95,11 +102,28 @@ async fn paper_busy_reason(app: tauri::AppHandle) -> Option<String> {
     commands::library::imports_running().then(|| "A wallpaper is being imported".into())
 }
 
+/// What quitting would cut short: an update being installed, or [`paper_busy_reason`].
+pub(crate) async fn quit_busy_reason(app: tauri::AppHandle) -> Option<String> {
+    if commands::updater::installing() {
+        return Some("An update is being installed".into());
+    }
+    paper_busy_reason(app).await
+}
+
 /// Argument the login item starts TruongPaper with: wallpapers start, Studio stays hidden.
 const AUTOSTART_ARG: &str = "--autostart";
 
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let clock = StartupClock(std::time::Instant::now());
+    // settings.json (theme, last page, last version) before any window asks for it.
+    let settings = settings_file::Settings::load(home().settings_file());
+    settings_file::import_theme_txt(&settings, app.handle());
+    app.manage(settings);
+    app.manage(std::sync::Arc::new(
+        quit::QuitGuard::new(|app| app.exit(0)).busy_when(quit_busy_reason),
+    ));
+    #[cfg(target_os = "macos")]
+    quit::install_mac_menu(app.handle())?;
     // Studio is only built when it is opened, so a login start never loads it. After an in-app
     // update it opens even if the old copy was started at login.
     match post_update::take(app.handle()) {
@@ -112,7 +136,17 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         None => {}
     }
     register_bundled_core_assets(app);
-    let (app_data_dir, moved_from) = data_dir(app)?;
+    let data_dir::Opened {
+        layout,
+        moved_from,
+        error,
+    } = data_layout(app)?;
+    if let Some(error) = &error {
+        tracing::error!("could not move app data into the TruongPaper folder: {error}");
+    }
+    let _ = home().ensure_dirs();
+    app.manage(data_home::DataFolder(layout.home.clone()));
+    let app_data_dir = layout.data.clone();
     std::fs::create_dir_all(&app_data_dir)?;
     let existing_install = app_data_dir.join(DB_FILE_NAME).is_file();
     let conn = truongpaper_core::open_and_initialize_db(&app_data_dir.join(DB_FILE_NAME))?;
@@ -147,7 +181,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     clock.mark("http client ready");
 
     scene_runtime::set_script_storage_root(app_data_dir.join("scene-storage"));
-    let state = AppState::new(conn, app_data_dir.clone(), http.clone());
+    let state = AppState::new(conn, layout.clone(), http.clone());
     if cfg!(target_os = "windows") {
         let conn = state.db.lock();
         let mut settings = state.settings.lock();
@@ -234,12 +268,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     smart_pause::spawn(app.handle().clone(), settings, host);
     #[cfg(target_os = "windows")]
     commands::lock_screen::start_sync(app.handle());
+    if moved_from.is_some() {
+        commands::lock_screen::reapply_after_move(app.handle());
+    }
     scheduler::spawn(app.handle().clone());
-    let auto_updater = auto_update::AutoUpdater::load(
-        &app.path()
-            .app_local_data_dir()
-            .unwrap_or_else(|_| std::env::temp_dir().join("TruongPaper")),
-    );
+    let auto_updater = auto_update::AutoUpdater::load(&layout.auto_update);
     app.manage(Arc::clone(&auto_updater));
     auto_update::start(
         app.handle(),
@@ -269,7 +302,7 @@ pub(crate) const WINDOW_STATE: tauri_plugin_window_state::StateFlags =
         .union(tauri_plugin_window_state::StateFlags::MAXIMIZED);
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
+pub fn run(log: std::sync::Arc<error_log::ErrorLog>) {
     let context = tauri::generate_context!();
     #[cfg(target_os = "macos")]
     let context = {
@@ -353,7 +386,7 @@ pub fn run() {
                         .try_state::<state::AppState>()
                         .map(|state| wallpaper_preview::PreviewContext {
                             db: state.db.clone(),
-                            cache_dir: wallpaper_preview::cache_dir(&state.app_data_dir),
+                            cache_dir: wallpaper_preview::cache_dir(&state.layout.cache),
                         })
                 } else {
                     None
@@ -363,10 +396,13 @@ pub fn run() {
                 });
             },
         )
-        .setup(setup_app)
+        .setup(move |app| {
+            app.manage(log);
+            setup_app(app)
+        })
         .invoke_handler(tauri::generate_handler![
-            theme::get_theme,
-            theme::set_theme,
+            settings_file::get_theme,
+            settings_file::set_theme,
             about::about_info,
             about::open_data_folder,
             about::open_release_notes,
@@ -440,6 +476,11 @@ pub fn run() {
             commands::backup::backup_export,
             commands::backup::backup_import,
             commands::backup::playlist_export,
+            quit::request_quit,
+            error_log::log_error,
+            error_log::recent_errors,
+            settings_file::settings_all,
+            settings_file::settings_set,
         ])
         .build(context)
         .expect("error while building TruongPaper Tauri application");
@@ -636,6 +677,9 @@ mod tests {
             "settings_update",
             "show_studio",
             "get_theme",
+            // appShell.ts: errors go to the error log, Ctrl+Q quits.
+            "log_error",
+            "request_quit",
         ]
         .iter()
         .map(|c| format!("allow-{}", c.replace('_', "-")))

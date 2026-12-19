@@ -27,6 +27,8 @@
     "allow-settings-get",
     "allow-settings-update",
     "allow-show-studio",
-    "allow-get-theme"
+    "allow-get-theme",
+    "allow-log-error",
+    "allow-request-quit"
   ]
 }

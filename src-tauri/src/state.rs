@@ -25,7 +25,10 @@ pub const MIN_PHOTO_ROTATION_INTERVAL_SECONDS: u64 = 5 * 60;
 pub struct AppState {
     pub settings: Arc<Mutex<AppSettings>>,
     pub db: Arc<Mutex<Connection>>,
+    /// `layout.data`: database, wallpapers, Steam downloads.
     pub app_data_dir: PathBuf,
+    /// The TruongPaper home folder and its parts.
+    pub layout: crate::data_dir::Layout,
     pub http: reqwest::Client,
     pub host: Arc<WallpaperHost>,
     pub steam: Arc<SteamSession>,
@@ -35,7 +38,8 @@ pub struct AppState {
 
 impl AppState {
     /// Builds the state around an already-initialized connection and loads persisted settings.
-    pub fn new(conn: Connection, app_data_dir: PathBuf, http: reqwest::Client) -> Self {
+    pub fn new(conn: Connection, layout: crate::data_dir::Layout, http: reqwest::Client) -> Self {
+        let app_data_dir = layout.data.clone();
         let settings = load_settings(&conn);
         let steam = Arc::new(SteamSession::new(app_data_dir.join("steam-downloader")));
         // Nothing can be downloading or importing yet.
@@ -53,6 +57,7 @@ impl AppState {
             settings: Arc::new(Mutex::new(settings)),
             db: Arc::new(Mutex::new(conn)),
             app_data_dir,
+            layout,
             http,
             host,
             steam,

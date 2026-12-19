@@ -109,7 +109,7 @@ export const SteamAuthModal: React.FC = () => {
         {tab === 'qr' ? (
           <div style={{ textAlign: 'center' }}>
             <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 14 }}>
-              Sign in with the Steam mobile app. Steam remembers you on this computer, so you only need to sign in once.
+              Scan with the Steam app. You only need to do this once.
             </p>
             {qrMatrix ? (
               <>
@@ -124,7 +124,7 @@ export const SteamAuthModal: React.FC = () => {
                   }}
                 />
                 <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 10 }}>
-                  Scan it with the QR scanner in the Steam app, not the camera. The code refreshes about every 20 seconds.
+                  Use the Steam app's scanner, not the camera.
                 </p>
               </>
             ) : steamSigningIn ? (

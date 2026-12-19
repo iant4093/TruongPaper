@@ -615,7 +615,7 @@ describe('status banner and photo timer', () => {
     await goto('Photography', /^Ian Truong Photography$/);
     const picker = screen.getByRole('combobox', { name: 'New photos' });
     expect(picker.textContent).toContain('48 a day');
-    expect(screen.getByText(/Full-resolution originals are on iantruongphotography\.com/)).toBeTruthy();
+    expect(screen.queryByText(/Full-resolution originals/)).toBeNull();
     fireEvent.click(picker);
     await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Unlimited' })); });
     expect(useAppStore.getState().settings!.photoDownloadsPerDay).toBe(0);

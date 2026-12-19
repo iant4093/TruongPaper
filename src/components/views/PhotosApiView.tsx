@@ -619,9 +619,6 @@ export const PhotosApiView: React.FC = () => {
               ? `New photos downloaded per day; after that, photos on disk keep rotating. ${photoStatus.downloadsToday ?? 0} of ${photoStatus.downloadsPerDay} today.`
               : 'Every rotation can download a new photo. Unlimited uses more of the photographer’s bandwidth.'}
           </span>
-          <span className="view-subtitle">
-            Photos are high-quality JPEGs sized for your displays (2560–5120 px wide). Full-resolution originals are on iantruongphotography.com.
-          </span>
         </div>
 
         <div style={{ marginTop: 14 }}>

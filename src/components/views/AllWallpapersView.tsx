@@ -214,7 +214,7 @@ export const AllWallpapersView: React.FC<{
 
   return (
     <div>
-      <ViewHeader title="Library" subtitle="Your wallpapers, all in one place."
+      <ViewHeader title="Library"
         actions={<LocalImport onStatus={(m) => { if (m && !/^Copying/.test(m)) toast.info(m); }} />} />
       {photoStatus?.offline && (
         <div role="status" className="offline-notice">

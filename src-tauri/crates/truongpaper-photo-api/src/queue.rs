@@ -6,12 +6,13 @@
 //! [`SlidingRateLimiter`] between JSON calls and image downloads.
 
 use crate::client::{is_allowed_image_url, PhotoApiClient, PhotoTransport, RandomPhotoQuery};
-use crate::decoder::inspect_display_dimensions;
+use crate::decoder::{inspect_display_dimensions, write_photo_preview};
 use crate::error::{PhotoApiError, PhotoApiResult};
 use crate::limiter::SlidingRateLimiter;
 use crate::{
     ApiPhotoResponse, DECK_REFRESH_INTERVAL_MS, MAX_PHOTO_LIST_PAGES, MAX_REFILL_ATTEMPTS,
-    QUEUE_REFILL_THRESHOLD, QUEUE_TARGET_UNUSED, SMALL_ALBUM_EXIT_CONSECUTIVE_DUPS,
+    PHOTO_WIDTH_TIERS, QUEUE_REFILL_THRESHOLD, QUEUE_TARGET_UNUSED,
+    SMALL_ALBUM_EXIT_CONSECUTIVE_DUPS,
 };
 use parking_lot::Mutex;
 use rusqlite::Connection;
@@ -542,8 +543,31 @@ async fn fetch_deck_entries<T: PhotoTransport>(
             .collect()
     };
 
+    // The API leaves photos narrower than a tier out of that tier's list, so a display that
+    // needs a big tier would never see the smaller photos. Lower tiers fill in those photos,
+    // each at the biggest size it has.
+    let tiers: Vec<Option<u32>> = match width {
+        Some(width) => std::iter::once(Some(width))
+            .chain(
+                PHOTO_WIDTH_TIERS
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(|&tier| tier < width)
+                    .map(Some),
+            )
+            .collect(),
+        None => vec![None],
+    };
     let mut entries = Vec::new();
-    for query in &queries {
+    let mut seen = HashSet::new();
+    let mut tiered_queries = Vec::with_capacity(tiers.len() * queries.len());
+    for &width in &tiers {
+        for q in &queries {
+            tiered_queries.push(RandomPhotoQuery { width, ..q.clone() });
+        }
+    }
+    for query in &tiered_queries {
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_PHOTO_LIST_PAGES {
             if !limiter.try_acquire() {
@@ -553,7 +577,10 @@ async fn fetch_deck_entries<T: PhotoTransport>(
                 Ok(page) => {
                     limiter.note_success();
                     for item in page.items {
-                        if !is_safe_photo_id(&item.id) || !is_allowed_image_url(&item.image_url) {
+                        if !is_safe_photo_id(&item.id)
+                            || !is_allowed_image_url(&item.image_url)
+                            || !seen.insert(item.id.clone())
+                        {
                             continue;
                         }
                         entries.push(DeckPhotoEntry {
@@ -680,12 +707,21 @@ async fn download_and_cache_photo<T: PhotoTransport>(
     }
 
     // EXIF-aware display size (axes swap for orientations 5-8), then API metadata, then
-    // raw header size, then a 4K default.
+    // raw header size, then a 4K default. The Studio preview is made in the same pass, so
+    // the photo's tile shows at once instead of waiting for a full-size decode when opened.
     let inspect_path = final_path.clone();
-    let inspected = tokio::task::spawn_blocking(move || inspect_display_dimensions(&inspect_path))
-        .await
-        .ok()
-        .flatten();
+    let inspected = tokio::task::spawn_blocking(move || {
+        let preview = truongpaper_core::photo_preview_path(&inspect_path);
+        if !preview.is_file() {
+            if let Err(err) = write_photo_preview(&inspect_path) {
+                tracing::debug!("could not make a photo preview: {err}");
+            }
+        }
+        inspect_display_dimensions(&inspect_path)
+    })
+    .await
+    .ok()
+    .flatten();
     let (width, height) = inspected
         .or(match (meta.width, meta.height) {
             (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
@@ -1073,6 +1109,9 @@ mod tests {
         assert!(row.file_present && row.last_shown_at.is_none());
         assert!(dir.0.join("wallpapers/photos/p0.jpg").exists());
         assert!(!dir.0.join("wallpapers/photos/p0.jpg.part").exists());
+        // Its Studio preview is made with the download, already turned upright.
+        let preview = image::open(dir.0.join("wallpapers/photos/p0.preview-v1.jpg")).unwrap();
+        assert_eq!((preview.width(), preview.height()), (48, 64));
     }
 
     #[tokio::test]
@@ -1958,12 +1997,13 @@ mod tests {
         );
         assert_eq!(photo_deck_count(&db.lock(), "f=0;a=;w=2560").unwrap(), 4);
 
-        // A bigger display: the list is fetched again at the new tier; the four photos already
-        // on disk are not downloaded again (ids are the same in every tier), only the fifth.
+        // A bigger display: the list is fetched again at the new tier (and the lower one, for
+        // photos too narrow for it); the four photos already on disk are not downloaded again
+        // (ids are the same in every tier), only the fifth.
         f.image_width = Some(3840);
         let out = deck_refill(&t, &db, &dir.0, &f, &[]).await;
         assert_eq!(out, RefillOutcome::TargetReached { unused_count: 5 });
-        assert_eq!(counters.json.load(Ordering::SeqCst), 2);
+        assert_eq!(counters.json.load(Ordering::SeqCst), 3);
         assert_eq!(
             counters.queries.lock()[1],
             vec![("width".to_string(), "3840".to_string())]
@@ -1975,6 +2015,33 @@ mod tests {
             photo_deck_count(&conn, "f=0;a=;w=2560").unwrap(),
             0,
             "the old tier's list is dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn photos_too_narrow_for_the_display_tier_come_from_a_lower_tier() {
+        let dir = TempDir::new();
+        let db = new_db();
+        // Like the featured list: 3 photos are 5120 px wide, 8 reach 3840 and 10 reach 2560.
+        let (t, counters) = deck_api(|w| match w {
+            Some("5120") => 3,
+            Some("3840") => 8,
+            _ => 10,
+        });
+        let mut f = filter(&[]);
+        f.image_width = Some(5120);
+        deck_refill(&t, &db, &dir.0, &f, &[]).await;
+        let widths: Vec<String> = counters
+            .queries
+            .lock()
+            .iter()
+            .map(|q| q.iter().find(|(k, _)| k == "width").unwrap().1.clone())
+            .collect();
+        assert_eq!(widths, ["5120", "3840", "2560"]);
+        assert_eq!(
+            photo_deck_count(&db.lock(), "f=0;a=;w=5120").unwrap(),
+            10,
+            "every photo, once"
         );
     }
 

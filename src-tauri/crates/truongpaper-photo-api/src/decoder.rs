@@ -165,6 +165,20 @@ pub fn encode_photo_preview(path: &Path) -> PhotoApiResult<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Encodes the preview of a cached photo and saves it beside the photo
+/// ([`truongpaper_core::photo_preview_path`]), so the Studio window shows it at once.
+pub fn write_photo_preview(original: &Path) -> PhotoApiResult<Vec<u8>> {
+    let bytes = encode_photo_preview(original)?;
+    let preview = truongpaper_core::photo_preview_path(original);
+    let temp = preview.with_extension("part");
+    if let Err(err) = std::fs::write(&temp, &bytes).and_then(|()| std::fs::rename(&temp, &preview))
+    {
+        let _ = std::fs::remove_file(&temp);
+        tracing::debug!("could not save a photo preview: {err}");
+    }
+    Ok(bytes)
+}
+
 /// Decodes a baseline or progressive JPEG (or any enabled format) from disk, applies EXIF
 /// Orientation (1..8) and downscales with Lanczos3 when either edge exceeds
 /// `device_max_texture_dim_2d.min(8192)`.

@@ -1,15 +1,16 @@
 //! Small local photo previews served only to Studio and its tray popover.
 
 use crate::commands::photo::PhotoServiceState;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use tauri::http::{header, Method, Request, Response, StatusCode};
 use truongpaper_core::{get_cached_photo, photo_preview_path};
-use truongpaper_photo_api::{decoder::encode_photo_preview, queue::is_safe_photo_id};
+use truongpaper_photo_api::{decoder::write_photo_preview, queue::is_safe_photo_id};
 
 pub const SCHEME: &str = "photo-preview";
-static GENERATE_PREVIEW: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Full-size decodes allowed at once: two keep a page of new tiles coming quickly while
+/// holding at most two full photos in memory (new downloads get their preview ahead).
+static GENERATE_PREVIEW: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 pub async fn serve(
     state: Option<PhotoServiceState>,
@@ -58,21 +59,18 @@ async fn load_preview(root: PathBuf, source: PathBuf) -> anyhow::Result<Vec<u8>>
         return Ok(bytes);
     }
 
-    // One full-size decode at a time, on a worker thread. Warm thumbnails bypass this lock.
-    let _generate = GENERATE_PREVIEW.lock().await;
+    // Full-size decodes on worker threads, two at a time. Warm thumbnails bypass this.
+    let _generate = GENERATE_PREVIEW.acquire().await?;
     let modified = tokio::fs::metadata(&original).await?.modified()?;
     if let Some(bytes) = cached_preview(&preview, modified).await {
         return Ok(bytes);
     }
     tokio::task::spawn_blocking(move || {
-        let bytes = encode_photo_preview(&original)?;
+        let bytes = write_photo_preview(&original)?;
         anyhow::ensure!(
             std::fs::metadata(&original)?.modified()? == modified,
             "original changed while generating its preview"
         );
-        if let Err(error) = save_preview(&preview, &bytes) {
-            tracing::debug!("could not cache photo preview: {error}");
-        }
         if !original.is_file() {
             let _ = std::fs::remove_file(&preview);
             anyhow::bail!("original was removed");
@@ -88,13 +86,4 @@ async fn cached_preview(path: &Path, original_modified: SystemTime) -> Option<Ve
         return tokio::fs::read(path).await.ok();
     }
     None
-}
-
-fn save_preview(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temp = path.with_extension("part");
-    let result = std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(temp);
-    }
-    result
 }

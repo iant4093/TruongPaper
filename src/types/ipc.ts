@@ -65,6 +65,9 @@ export interface PhotoStatus {
   downloadsPerDay?: number;
   /** Known album titles, `slug -> title`. */
   albumTitles?: Record<string, string>;
+  /** Photos the API lists for the active pool, and how many are saved on this computer. */
+  poolCount?: number;
+  poolSavedCount?: number;
 }
 
 export interface ProjectJsonComboOption {

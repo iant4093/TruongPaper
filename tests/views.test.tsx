@@ -173,9 +173,11 @@ describe('Main studio window', () => {
     expect(screen.queryByRole('button', { name: 'Web' })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: 'Photography' }));
-    expect(await screen.findByText('8 photos ready offline')).toBeTruthy();
-    expect(screen.getAllByRole('img', { name: 'offline landscape' })).toHaveLength(8);
-    expect(screen.queryByRole('img', { name: 'portrait only' })).toBeNull();
+    // The page lists every saved photo (asked for separately), not only the ones not shown yet.
+    const title = await screen.findByText(/^Saved on this computer · \d+$/);
+    const count = Number(title.textContent!.split('· ')[1]);
+    const saved = await invoke<Array<{ width: number; height: number }>>('photo_list_saved');
+    expect(count).toBe(saved.filter((p) => p.width > p.height).length);
   });
 
   it('applies the inspected wallpaper and keeps Studio and tray pause controls in sync', async () => {

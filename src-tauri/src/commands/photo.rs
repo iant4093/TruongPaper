@@ -629,6 +629,17 @@ pub async fn photo_get_status(state: State<'_, PhotoServiceState>) -> Result<Pho
     state.status()
 }
 
+/// Every photo of the active pool saved on this computer (not hidden), not-yet-shown first.
+/// Asked for by the Photos page only, so status events stay small.
+#[tauri::command]
+pub async fn photo_list_saved(
+    state: State<'_, PhotoServiceState>,
+) -> Result<Vec<PhotoItem>, String> {
+    let (_, filter, _, _) = state.load_active_filter(None)?;
+    let conn = state.db.lock();
+    list_saved_photos(&conn, &state.app_data_dir, &filter).map_err(e)
+}
+
 /// 2. `photo_fetch_public_catalog`
 #[tauri::command]
 pub async fn photo_fetch_public_catalog(

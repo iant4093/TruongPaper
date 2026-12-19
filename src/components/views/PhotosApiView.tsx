@@ -1,6 +1,7 @@
 // src/components/views/PhotosApiView.tsx
 // View 1: "Ian's Photos API" Studio View
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { open as openExternal } from '@tauri-apps/plugin-shell';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
@@ -19,7 +20,7 @@ import { useAppStore } from '../../store/useAppStore';
 import { confirmAction, toast } from '../../store/feedback';
 import { parseImportLink } from '../../lib/importLinks';
 import { ALL_DISPLAYS, captionFor, captionOverrides, captionPatch, followDefaultCaptionPatch, hasOwnCaption } from '../../lib/photoCaption';
-import { FIT_MODE_HINT, FIT_MODE_LABEL, GB, MB, OFFLINE_NOTICE, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, formatBytes, formatOfflinePhotoCount, offlinePhotosForDisplay, photoAlbumTitle, photoPreviewSrc, plural, safeAlbumUrl } from '../../lib/format';
+import { FIT_MODE_HINT, FIT_MODE_LABEL, GB, MB, OFFLINE_NOTICE, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, formatBytes, offlinePhotosForDisplay, photoAlbumTitle, photosForDisplay, photoPreviewSrc, plural, safeAlbumUrl } from '../../lib/format';
 import type { AppSettings, FitMode, MonitorInfo, PhotoCaptionParts, PhotoItem } from '../../types/ipc';
 import { Badge, SectionTitle, SegmentedControl, Thumb, ToggleRow, ViewHeader, cardGrid } from '../ui';
 import { Dropdown } from '../Dropdown';
@@ -223,7 +224,22 @@ export const PhotosApiView: React.FC = () => {
   const activeMonitorId = activeMonitor?.monitorId;
   const currentPhoto =
     (activeMonitorId ? photoStatus?.currentPhotoByMonitor?.[activeMonitorId] : null) ?? null;
-  const queue = offlinePhotosForDisplay(photoStatus, activeMonitor, settings?.skipMismatchedOrientation ?? true);
+  const matchOrientation = settings?.skipMismatchedOrientation ?? true;
+  const queue = offlinePhotosForDisplay(photoStatus, activeMonitor, matchOrientation);
+  // Every saved photo, not only the ones not shown yet: rotation repeats them, also offline.
+  // Asked for here only (not sent with every status update), again whenever the status changes.
+  const [savedPhotos, setSavedPhotos] = useState<PhotoItem[] | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    invoke<PhotoItem[]>('photo_list_saved').then(
+      (photos) => { if (!cancelled) setSavedPhotos(photos); },
+      () => { /* keeps the not-shown-yet list below */ },
+    );
+    return () => { cancelled = true; };
+  }, [photoStatus]);
+  const saved = savedPhotos ? photosForDisplay(savedPhotos, activeMonitor, matchOrientation) : queue;
+  const notShown = useMemo(() => new Set((photoStatus?.unusedQueue ?? []).map((p) => p.id)), [photoStatus]);
+  const leftOut = (savedPhotos?.length ?? 0) - (savedPhotos ? saved.length : 0);
   const favorites = photoStatus?.favoritePhotos ?? [];
 
   const runPhotoAction = async (action: () => Promise<void>, done?: string) => {
@@ -531,12 +547,17 @@ export const PhotosApiView: React.FC = () => {
         <ShowMore shown={favoritesShown} total={favorites.length} onMore={() => setFavoritesShown((n) => n + TILE_PAGE)} />
       </section>
 
-      {/* Up Next Queue */}
-      <SectionTitle>{formatOfflinePhotoCount(queue.length)}</SectionTitle>
+      {/* Saved photos: not shown yet first, then the ones rotation repeats */}
+      <SectionTitle>Saved on this computer · {saved.length}</SectionTitle>
+      <p className="photo-section-description">
+        {notShown.size ? `${saved.filter((p) => notShown.has(p.id)).length} not shown yet; they come first. ` : ''}
+        All of these rotate, also offline.
+        {leftOut > 0 ? ` ${plural(leftOut, 'photo')} that ${leftOut === 1 ? "doesn't" : "don't"} fit this display's orientation ${leftOut === 1 ? 'is' : 'are'} left out.` : ''}
+      </p>
       <div style={cardGrid}>
-        {queue.slice(0, queueShown).map((photo, idx) => (
+        {saved.slice(0, queueShown).map((photo) => (
           <PhotoTile key={photo.id} photo={photo}>
-              {idx === 0 && (
+              {photo.id === queue[0]?.id && (
                 <button
                   type="button"
                   className="button button-primary"
@@ -546,6 +567,7 @@ export const PhotosApiView: React.FC = () => {
                   <SkipForward size={12} /> Show next
                 </button>
               )}
+              {!notShown.has(photo.id) && <Badge tone="muted">Shown</Badge>}
               <button
                 type="button"
                 className="button"
@@ -556,15 +578,15 @@ export const PhotosApiView: React.FC = () => {
               </button>
           </PhotoTile>
         ))}
-        {queue.length === 0 && (
+        {saved.length === 0 && (
           <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
-            {settings?.skipMismatchedOrientation ?? true
-              ? 'No new photos for this display yet.'
-              : 'No new photos yet.'}
+            {matchOrientation
+              ? 'No photos for this display yet.'
+              : 'No photos yet.'}
           </div>
         )}
       </div>
-      <ShowMore shown={queueShown} total={queue.length} onMore={() => setQueueShown((n) => n + TILE_PAGE)} />
+      <ShowMore shown={queueShown} total={saved.length} onMore={() => setQueueShown((n) => n + TILE_PAGE)} />
 
       {/* Storage & history Bar */}
       <SectionTitle>Storage & history</SectionTitle>

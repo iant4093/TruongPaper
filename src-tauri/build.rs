@@ -7,6 +7,7 @@
 /// `src/lib.rs` tests keep this list equal to the registered handlers.
 const APP_COMMANDS: &[&str] = &[
     "photo_get_status",
+    "photo_list_saved",
     "photo_fetch_public_catalog",
     "photo_rotate_next",
     "photo_trigger_refill",

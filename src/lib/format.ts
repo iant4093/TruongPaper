@@ -35,9 +35,17 @@ export function offlinePhotosForDisplay(
   monitor: MonitorInfo | undefined,
   matchOrientation: boolean,
 ): PhotoItem[] {
-  const queue = status?.unusedQueue ?? [];
-  if (!monitor || !matchOrientation) return queue;
-  return queue.filter(({ width, height }) =>
+  return photosForDisplay(status?.unusedQueue ?? [], monitor, matchOrientation);
+}
+
+/** The photos that fit `monitor`'s orientation, when orientation matching is on. */
+export function photosForDisplay(
+  photos: PhotoItem[],
+  monitor: MonitorInfo | undefined,
+  matchOrientation: boolean,
+): PhotoItem[] {
+  if (!monitor || !matchOrientation) return photos;
+  return photos.filter(({ width, height }) =>
     width !== null && height !== null && (height > width) === monitor.isPortrait,
   );
 }

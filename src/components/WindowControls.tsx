@@ -25,12 +25,12 @@ const dot = (color: string): React.CSSProperties => ({
 
 export const WindowControls: React.FC = () => (
   <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-    {/* Closing the studio only hides it; TruongPaper keeps running in the menu bar / system tray. */}
+    {/* Close asks Studio to close; studio.rs saves its size and position and hides it to the tray. */}
     <button
       type="button"
       aria-label="Close window"
       style={dot('#ff5f57')}
-      onClick={run((w) => w.hide())}
+      onClick={run((w) => w.close())}
     />
     <button
       type="button"
@@ -121,13 +121,13 @@ export const WindowsCaptionButtons: React.FC = () => {
       >
         <Glyph kind={maximized ? 'restore' : 'maximize'} />
       </button>
-      {/* Closing the studio only hides it; TruongPaper keeps running in the system tray. */}
+      {/* Close asks Studio to close; studio.rs saves its size and position and hides it to the tray. */}
       <button
         type="button"
         className="caption-button caption-close"
         aria-label="Close window"
         title="Close"
-        onClick={run((w) => w.hide())}
+        onClick={run((w) => w.close())}
       >
         <Glyph kind="close" />
       </button>

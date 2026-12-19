@@ -9,7 +9,7 @@ const win = {
     win.max = !win.max;
   }),
   isMaximized: vi.fn(async () => win.max),
-  hide: vi.fn(async () => {}),
+  close: vi.fn(async () => {}),
   onResized: vi.fn(async () => () => {}),
   max: false,
 };
@@ -32,7 +32,7 @@ describe('WindowsCaptionButtons', () => {
     expect(labels).toEqual(['Minimize window', 'Maximize window', 'Close window']);
   });
 
-  it('minimizes, toggles maximize to restore, and close hides to the tray', async () => {
+  it('minimizes, toggles maximize to restore, and close asks the window to close (Rust hides it to the tray)', async () => {
     await act(async () => {
       render(<WindowsCaptionButtons />);
     });
@@ -48,6 +48,6 @@ describe('WindowsCaptionButtons', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Close window' }));
     });
-    expect(win.hide).toHaveBeenCalledTimes(1);
+    expect(win.close).toHaveBeenCalledTimes(1);
   });
 });

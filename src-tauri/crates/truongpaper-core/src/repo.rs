@@ -412,9 +412,15 @@ pub fn photo_preview_path(path: &Path) -> PathBuf {
     path.with_extension("preview-v1.jpg")
 }
 
+/// The smaller still for photo tiles, made from the preview; same eviction rules.
+pub fn photo_tile_path(path: &Path) -> PathBuf {
+    path.with_extension("tile-v1.jpg")
+}
+
 pub fn remove_cached_photo_files(path: &Path) {
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(photo_preview_path(path));
+    let _ = std::fs::remove_file(photo_tile_path(path));
 }
 
 // ---------------------------------------------------------------------------------------------

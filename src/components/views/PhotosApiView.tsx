@@ -59,7 +59,7 @@ const PhotoBadges: React.FC<{ photo: PhotoItem }> = ({ photo }) => (
 const PhotoTileMedia = React.memo(
   ({ photo }: { photo: PhotoItem }) => (
     <>
-      <Thumb src={photoPreviewSrc(photo)} alt={photoAlbumName(photo)} height={112} lazy contain />
+      <Thumb src={photoPreviewSrc(photo, 'tile')} alt={photoAlbumName(photo)} height={112} lazy contain />
       <PhotoBadges photo={photo} />
       <div className="photo-meta">{photoDims(photo)} · {formatBytes(photo.bytes)}</div>
     </>

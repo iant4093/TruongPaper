@@ -165,18 +165,44 @@ pub fn encode_photo_preview(path: &Path) -> PhotoApiResult<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Shrinks a preview JPEG to the still used by photo tiles (400 px box): a page of tiles
+/// then holds a sixth of the image memory and decodes faster.
+pub fn encode_photo_tile(preview_jpeg: &[u8]) -> PhotoApiResult<Vec<u8>> {
+    let image = image::load_from_memory_with_format(preview_jpeg, image::ImageFormat::Jpeg)
+        .map_err(|e| PhotoApiError::Decode(e.to_string()))?;
+    let image = if image.width().max(image.height()) > 400 {
+        image.thumbnail(400, 400)
+    } else {
+        image
+    };
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 82)
+        .encode_image(&image.into_rgb8())
+        .map_err(|err| PhotoApiError::Decode(err.to_string()))?;
+    Ok(bytes)
+}
+
 /// Encodes the preview of a cached photo and saves it beside the photo
 /// ([`truongpaper_core::photo_preview_path`]), so the Studio window shows it at once.
 pub fn write_photo_preview(original: &Path) -> PhotoApiResult<Vec<u8>> {
     let bytes = encode_photo_preview(original)?;
-    let preview = truongpaper_core::photo_preview_path(original);
-    let temp = preview.with_extension("part");
-    if let Err(err) = std::fs::write(&temp, &bytes).and_then(|()| std::fs::rename(&temp, &preview))
-    {
-        let _ = std::fs::remove_file(&temp);
-        tracing::debug!("could not save a photo preview: {err}");
+    save_atomically(&truongpaper_core::photo_preview_path(original), &bytes);
+    // The tile still comes from the preview in a few milliseconds; make it now as well.
+    match encode_photo_tile(&bytes) {
+        Ok(tile) => save_atomically(&truongpaper_core::photo_tile_path(original), &tile),
+        Err(err) => tracing::debug!("could not make a photo tile: {err}"),
     }
     Ok(bytes)
+}
+
+/// Writes `bytes` to `path` through a temporary file; a failure only logs (the caller still
+/// serves the bytes it has).
+pub fn save_atomically(path: &Path, bytes: &[u8]) {
+    let temp = path.with_extension("part");
+    if let Err(err) = std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, path)) {
+        let _ = std::fs::remove_file(&temp);
+        tracing::debug!("could not save {}: {err}", path.display());
+    }
 }
 
 /// Decodes a baseline or progressive JPEG (or any enabled format) from disk, applies EXIF

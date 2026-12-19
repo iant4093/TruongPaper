@@ -1112,6 +1112,7 @@ mod tests {
         // Its Studio preview is made with the download, already turned upright.
         let preview = image::open(dir.0.join("wallpapers/photos/p0.preview-v1.jpg")).unwrap();
         assert_eq!((preview.width(), preview.height()), (48, 64));
+        assert!(dir.0.join("wallpapers/photos/p0.tile-v1.jpg").exists());
     }
 
     #[tokio::test]

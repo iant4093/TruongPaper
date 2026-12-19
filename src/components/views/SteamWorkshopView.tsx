@@ -1,7 +1,7 @@
 // src/components/views/SteamWorkshopView.tsx
 // View 2: "Steam Workshop" Library View
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { RefreshCw, Search } from 'lucide-react';
+import { RefreshCw, Search, X } from 'lucide-react';
 import { WorkshopBrowser } from '../WorkshopBrowser';
 import { WorkshopImport } from '../WorkshopImport';
 import { WallpaperCard } from '../WallpaperCard';
@@ -197,7 +197,9 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
         <label className="field-box library-search">
           <Search size={14} aria-hidden="true" />
           <input ref={searchRef} type="search" aria-label="Search Workshop library" value={query}
-            onChange={(e) => setQuery(e.target.value)} placeholder="Search title, tags or Workshop ID…" />
+            onChange={(e) => setQuery(e.target.value)} placeholder="Search title, tags or Workshop ID…"
+            onKeyDown={(e) => { if (e.key === 'Escape' && query) { e.stopPropagation(); setQuery(''); } }} />
+          {query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); searchRef.current?.focus(); }}><X size={13} /></button>}
         </label>
         <button type="button" className="button" disabled={syncing} onClick={() => void runSync()}>
           <RefreshCw size={14} /> {syncing ? 'Refreshing…' : 'Refresh library'}

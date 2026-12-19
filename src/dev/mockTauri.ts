@@ -477,6 +477,10 @@ export function createMockBackend(
       mockTheme = String(args.id ?? 'default');
       return null;
     },
+    about_info: () => ({ name: 'TruongPaper', version: '0.0.0', system: 'Browser preview', data_folder: '' }),
+    open_data_folder: () => undefined,
+    open_release_notes: () => undefined,
+    take_version_change: () => null,
     // --- Photo API & Cache ---
     photo_get_status: () => photoStatus(),
     photo_list_saved: () => queue,

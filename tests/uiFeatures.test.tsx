@@ -146,7 +146,7 @@ describe('Library cards', () => {
 
   it('shows a helpful message and a way out when a search matches nothing', async () => {
     await openApp();
-    fireEvent.change(screen.getByRole('textbox', { name: 'Search library' }), { target: { value: 'zzzz' } });
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search library' }), { target: { value: 'zzzz' } });
     expect(await screen.findByText(/No matches for/)).toBeTruthy();
     const empty = (await screen.findByText(/No matches for/)).closest('.empty-state') as HTMLElement;
     fireEvent.click(within(empty).getByRole('button', { name: 'Clear search' }));
@@ -162,7 +162,7 @@ describe('Library cards', () => {
 
   it('does not remember the search text between launches', async () => {
     await openApp();
-    fireEvent.change(screen.getByRole('textbox', { name: 'Search library' }), { target: { value: 'neon' } });
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search library' }), { target: { value: 'neon' } });
     expect(JSON.parse(localStorage.getItem('truongpaper.library')!)).not.toHaveProperty('query');
   });
 
@@ -201,7 +201,7 @@ describe('keyboard navigation in the grid', () => {
 
     (document.activeElement as HTMLElement).blur();
     fireEvent.keyDown(document.body, { key: '/' });
-    expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'Search library' }));
+    expect(document.activeElement).toBe(screen.getByRole('searchbox', { name: 'Search library' }));
   });
 });
 

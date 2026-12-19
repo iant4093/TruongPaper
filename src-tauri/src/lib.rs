@@ -1,4 +1,5 @@
 // src-tauri/src/lib.rs
+mod about;
 pub mod accent;
 pub mod audio_bridge;
 mod auto_update;
@@ -358,6 +359,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             theme::get_theme,
             theme::set_theme,
+            about::about_info,
+            about::open_data_folder,
+            about::open_release_notes,
+            about::take_version_change,
             // --- Photo API & Cache ---
             commands::photo::photo_get_status,
             commands::photo::photo_list_saved,

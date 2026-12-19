@@ -1,7 +1,7 @@
 import { Dropdown } from './Dropdown';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { ChevronLeft, ChevronRight, Search, SlidersHorizontal, Star } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Search, SlidersHorizontal, Star, X } from 'lucide-react';
 import type { WorkshopBrowsePage, WorkshopBrowseQuery, WorkshopSort } from '../types/ipc';
 import { useAppStore } from '../store/useAppStore';
 import { parseImportLink } from '../lib/importLinks';
@@ -109,6 +109,7 @@ export const WorkshopBrowser: React.FC = () => {
       }}>
         <Search size={16} aria-hidden="true" />
         <input aria-label="Search Steam Workshop" type="search" maxLength={200} placeholder="Search wallpapers, or paste a Workshop link or ID…" value={input} onChange={(e) => setInput(e.target.value)} />
+        {input && <button type="button" className="icon-button" aria-label="Clear search" onClick={(e) => { setInput(''); if (query.search) update({ search: '' }); (e.currentTarget.previousElementSibling as HTMLInputElement | null)?.focus(); }}><X size={13} /></button>}
         <button className="button" type="submit">Search</button>
       </form>
     </div>

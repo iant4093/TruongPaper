@@ -80,7 +80,7 @@ describe('Main studio window', () => {
     await act(async () => { render(<App />); });
     await screen.findByRole('button', { name: 'Details for Neon Rain City' });
     expect(screen.queryByRole('complementary', { name: 'Wallpaper details' })).toBeNull();
-    await act(async () => { fireEvent.change(screen.getByRole('textbox', { name: 'Search library' }), { target: { value: 'Neon' } }); });
+    await act(async () => { fireEvent.change(screen.getByRole('searchbox', { name: 'Search library' }), { target: { value: 'Neon' } }); });
     expect(screen.queryByRole('button', { name: 'Details for Lo-fi Train Window' })).toBeNull();
     // Clicking a tile does nothing: the highlight stays on the wallpaper that is on screen.
     const tile = tileEls().find((t) => t.getAttribute('aria-label')?.startsWith('Neon Rain City'))!;

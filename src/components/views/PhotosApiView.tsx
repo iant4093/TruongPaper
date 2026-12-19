@@ -239,7 +239,6 @@ export const PhotosApiView: React.FC = () => {
   }, [photoStatus]);
   const saved = savedPhotos ? photosForDisplay(savedPhotos, activeMonitor, matchOrientation) : queue;
   const notShown = useMemo(() => new Set((photoStatus?.unusedQueue ?? []).map((p) => p.id)), [photoStatus]);
-  const leftOut = (savedPhotos?.length ?? 0) - (savedPhotos ? saved.length : 0);
   const favorites = photoStatus?.favoritePhotos ?? [];
 
   const runPhotoAction = async (action: () => Promise<void>, done?: string) => {
@@ -409,7 +408,6 @@ export const PhotosApiView: React.FC = () => {
           <Dropdown<number> label="Change photo every" value={settings?.rotationIntervalSeconds ?? 1800}
             options={PHOTO_ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const)}
             onChange={(rotationIntervalSeconds) => void runPhotoAction(() => updateSettings({ rotationIntervalSeconds }), 'Saved')} />
-          <span className="view-subtitle">At least every 5 minutes. Playlists keep their own timer.</span>
         </div>
         <PhotoTransitionControls />
         <div className="settings-field" style={{ marginTop: 12 }}>
@@ -549,11 +547,6 @@ export const PhotosApiView: React.FC = () => {
 
       {/* Saved photos: not shown yet first, then the ones rotation repeats */}
       <SectionTitle>Saved on this computer · {saved.length}</SectionTitle>
-      <p className="photo-section-description">
-        {notShown.size ? `${saved.filter((p) => notShown.has(p.id)).length} not shown yet; they come first. ` : ''}
-        All of these rotate, also offline.
-        {leftOut > 0 ? ` ${plural(leftOut, 'photo')} that ${leftOut === 1 ? "doesn't" : "don't"} fit this display's orientation ${leftOut === 1 ? 'is' : 'are'} left out.` : ''}
-      </p>
       <div style={cardGrid}>
         {saved.slice(0, queueShown).map((photo) => (
           <PhotoTile key={photo.id} photo={photo}>

@@ -260,23 +260,10 @@ pub fn run(cleanup: Cleanup) {
         }
         // A copy older builds kept in the keychain / Credential Manager.
         let _ = truongpaper_lib::secrets::VAULT.clear_all();
-        // TruongPaper's own files in its folder (the uninstaller removes only the app-id
-        // folders). On Windows the program itself is installed in the same folder by default,
-        // so only these entries go; the uninstaller removes the program's files.
-        if let Some(home) = home() {
-            for name in ["data", "cache", "logs", "backups"] {
-                remove_dir_keeping(&home.join(name), &[]);
-            }
-            for name in [
-                "settings.json",
-                "settings.json.bad",
-                "layout.json",
-                "move-journal.json",
-                "auto_update.json",
-            ] {
-                let _ = std::fs::remove_file(home.join(name));
-            }
-        }
+        // TruongPaper's own entries in its folder (the uninstaller removes only the app-id
+        // folders). On Windows the program is installed in the same folder by default, so the
+        // folder itself stays for the uninstaller.
+        truongpaper_lib::home().remove_app_data(&[]);
     }
 }
 

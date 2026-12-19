@@ -1591,6 +1591,17 @@ pub fn load_photo_settings(conn: &Connection) -> CoreResult<PhotoSettings> {
     })
 }
 
+/// Installs from before featured photos became the default never saved a pool when they rotated
+/// all public photos; save that, so an update does not change what they see. Returns whether it
+/// saved. Call only for a database that already existed before this start.
+pub fn keep_all_photos_pool_of_earlier_install(conn: &Connection) -> CoreResult<bool> {
+    if get_setting::<FilterMode>(conn, SETTING_FILTER_MODE)?.is_some() {
+        return Ok(false);
+    }
+    save_photo_filter(conn, FilterMode::All, false)?;
+    Ok(true)
+}
+
 /// Persists the filter mode and featured-only flag.
 pub fn save_photo_filter(
     conn: &Connection,
@@ -2162,6 +2173,27 @@ mod tests {
             .map(|p| p.id)
             .collect();
         assert_eq!(ids, ["c", "d", "b", "a"]);
+    }
+
+    #[test]
+    fn new_installs_start_on_featured_and_earlier_ones_keep_all_photos() {
+        let conn = db();
+        assert_eq!(
+            load_photo_settings(&conn).unwrap().filter_mode,
+            FilterMode::Featured
+        );
+        assert!(keep_all_photos_pool_of_earlier_install(&conn).unwrap());
+        assert_eq!(
+            load_photo_settings(&conn).unwrap().filter_mode,
+            FilterMode::All
+        );
+        // A pool that was chosen stays as it is.
+        save_photo_filter(&conn, FilterMode::Albums, true).unwrap();
+        assert!(!keep_all_photos_pool_of_earlier_install(&conn).unwrap());
+        assert_eq!(
+            load_photo_settings(&conn).unwrap().filter_mode,
+            FilterMode::Albums
+        );
     }
 
     #[test]

@@ -148,7 +148,15 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(data_home::DataFolder(layout.home.clone()));
     let app_data_dir = layout.data.clone();
     std::fs::create_dir_all(&app_data_dir)?;
+    let existing_install = app_data_dir.join(DB_FILE_NAME).is_file();
     let conn = truongpaper_core::open_and_initialize_db(&app_data_dir.join(DB_FILE_NAME))?;
+    if existing_install {
+        match truongpaper_core::keep_all_photos_pool_of_earlier_install(&conn) {
+            Ok(true) => tracing::info!("kept this install on all public photos"),
+            Ok(false) => {}
+            Err(err) => tracing::warn!("could not keep the photo pool: {err}"),
+        }
+    }
     if let Some(old) = &moved_from {
         match data_dir::rewrite_moved_paths(&conn, old, &app_data_dir) {
             Ok(n) => tracing::info!(

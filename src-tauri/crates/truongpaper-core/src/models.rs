@@ -173,7 +173,8 @@ pub struct PhotoSettings {
 impl Default for PhotoSettings {
     fn default() -> Self {
         Self {
-            filter_mode: FilterMode::All,
+            // A new install starts on the photographer's featured photos, his best ones.
+            filter_mode: FilterMode::Featured,
             featured_only: false,
             exhaustion_auto_reset: true,
             max_cache_bytes: DEFAULT_MAX_CACHE_BYTES,

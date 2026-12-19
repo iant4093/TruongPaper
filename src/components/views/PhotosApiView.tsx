@@ -216,7 +216,7 @@ export const PhotosApiView: React.FC = () => {
   const favoritesSection = useRef<HTMLElement>(null);
   const catalogSection = useRef<HTMLDivElement>(null);
 
-  const mode = photoStatus?.filterMode ?? 'all';
+  const mode = photoStatus?.filterMode ?? 'featured';
   const featuredOnly = photoStatus?.featuredOnly ?? false;
   const maxCache = photoStatus?.maxCacheBytes ?? settings?.maxPhotoCacheBytes ?? 250 * MB;
   const cached = photoStatus?.cachedBytes ?? 0;

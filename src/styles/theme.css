@@ -57,7 +57,11 @@ button svg { flex-shrink: 0; }
 .app-brand svg { color: var(--n-bb, #bbb); }
 .sidebar-nav { display: flex; flex-direction: column; flex: 1; padding: 0 10px 12px; gap: 3px; min-height: 0; }
 /* Same status tile as the other Truong apps (TruongTemplate codex-dark theme). */
-.sidebar-resources { width: 100%; box-sizing: border-box; margin-bottom: 6px; padding: 9px 11px; color: var(--text-secondary); background: rgba(255, 255, 255, 0.025); border: 1px solid var(--n-2c, #2c2c2c); border-radius: 9px; }
+.sidebar-resources { -webkit-appearance: none; appearance: none; width: 100%; box-sizing: border-box; margin-bottom: 6px; padding: 9px 11px; text-align: left; font: inherit; color: var(--text-secondary); background: rgba(255, 255, 255, 0.025); border: 1px solid var(--n-2c, #2c2c2c); border-radius: 9px; transition: background-color 140ms ease, border-color 140ms ease, transform 120ms cubic-bezier(0.22, 1, 0.36, 1); }
+button.sidebar-resources { cursor: pointer; }
+button.sidebar-resources:hover { background: rgba(255, 255, 255, 0.055); border-color: var(--n-41, #414141); }
+button.sidebar-resources:active { transform: scale(0.985); }
+.sidebar-resources.is-active { background: rgba(255, 255, 255, 0.075); border-color: var(--n-41, #414141); }
 .nav-item { width: 100%; display: flex; align-items: center; gap: 10px; padding: 9px 10px; border: 0; background: transparent; border-radius: 6px; color: var(--n-b4, #b4b4b4); text-align: left; font-size: 13px; }
 .nav-item:hover { background: var(--n-25, #252525); color: var(--n-ee, #eee); }
 .nav-item.is-active { background: var(--n-2c, #2c2c2c); color: var(--n-f0, #f0f0f0); }
@@ -432,8 +436,6 @@ input.button { cursor: text; }
 .status-banner-close:hover { color: var(--text-primary); background: var(--n-33, #333); }
 @keyframes status-in { from { opacity: 0; } to { opacity: 1; } }
 @media (max-width: 799px) { .status-banner-slot { position: fixed; left: 60px; bottom: 76px; width: 240px; z-index: 2000; } }
-.update-notice { margin-bottom: 6px; }
-@media (max-width: 799px) { .update-notice { position: fixed; left: 60px; bottom: 120px; width: 240px; z-index: 2000; } }
 
 
 /* Shared text and number fields. */
@@ -489,3 +491,9 @@ input[type='number'].text-input { width: 90px; }
 .theme-swatch-preview > span:first-child { position: absolute; inset: 0 auto 0 0; width: 30%; }
 .theme-swatch-preview > span:last-child { position: absolute; right: 7px; bottom: 7px; width: 10px; height: 10px; border-radius: 50%; }
 .theme-swatch-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Shared pieces from TruongTemplate (ui.tsx, Sidebar.tsx). */
+.badge-danger { color: #e3b1b1; background: #352626; }
+.empty-state-title { color: var(--text-primary); font-size: 14px; font-weight: 500; margin-bottom: 6px; }
+.empty-state-description { color: var(--text-muted); font-size: 12px; max-width: 440px; margin: 0 auto; }
+.nav-item .nav-count { margin-left: auto; min-width: 18px; padding: 0 6px; border-radius: 999px; background: var(--n-3a, #3a3a3a); color: var(--text-primary); font-size: 11px; line-height: 18px; text-align: center; }

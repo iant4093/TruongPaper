@@ -1,11 +1,13 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { RuntimeMemoryUsage } from '../types/ipc';
-import { formatBytes } from '../lib/paperFormat';
 import { usePageVisible } from '../lib/hooks';
 
-/** Poll only one native counter; no process enumeration or system-wide telemetry. */
-export const ResourceUsage: React.FC<{ cachedBytes: number }> = ({ cachedBytes }) => {
+/**
+ * The main process's resident RAM for the sidebar's status card, read every 3 s while Studio is
+ * on screen. Polls only one native counter; no process enumeration or system-wide telemetry.
+ */
+export function useResidentMemory(): number | null {
   const [ram, setRam] = useState<number | null>(null);
   // Studio closed to the tray is hidden: stop polling until it is shown again.
   const visible = usePageVisible();
@@ -17,14 +19,16 @@ export const ResourceUsage: React.FC<{ cachedBytes: number }> = ({ cachedBytes }
       try {
         const usage = await invoke<RuntimeMemoryUsage>('runtime_get_memory_usage');
         if (!disposed) setRam(Number.isFinite(usage.residentBytes) ? usage.residentBytes : null);
-      } catch { if (!disposed) setRam(null); }
+      } catch {
+        if (!disposed) setRam(null);
+      }
       if (!disposed) timer = setTimeout(() => void sample(), 3000);
     };
     void sample();
-    return () => { disposed = true; clearTimeout(timer); };
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+    };
   }, [visible]);
-  return <div className="sidebar-resources">
-    <div className="resource-row" title="Space used by cached photos on disk"><span>Photo storage</span><span>{formatBytes(cachedBytes)}</span></div>
-    <div className="resource-row" title="Resident RAM used by the main app process. Helper processes are separate."><span>RAM</span><span aria-live="off">{ram === null ? '—' : formatBytes(ram)}</span></div>
-  </div>;
-};
+  return ram;
+}

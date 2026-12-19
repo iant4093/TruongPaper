@@ -34,7 +34,7 @@ afterEach(() => {
 
 const NEON = 'workshop:2841928371';
 const LOFI = 'workshop:1966389027';
-const nav = (label: string) => within(screen.getByRole('navigation', { name: 'Studio views' })).getByRole('button', { name: label });
+const nav = (label: string) => within(screen.getByRole('navigation', { name: 'Primary navigation' })).getByRole('button', { name: label });
 const openApp = async () => {
   await act(async () => { render(<App />); });
   await screen.findByRole('button', { name: 'Details for Neon Rain City' });

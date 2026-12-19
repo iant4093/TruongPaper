@@ -252,7 +252,7 @@ describe('settings and displays additions', () => {
   const open = async (label: string) => {
     await act(async () => { render(<App />); });
     await screen.findByRole('button', { name: 'Details for Neon Rain City' });
-    await act(async () => { fireEvent.click(within(screen.getByRole('navigation', { name: 'Studio views' })).getByRole('button', { name: label })); });
+    await act(async () => { fireEvent.click(within(screen.getByRole('navigation', { name: 'Primary navigation' })).getByRole('button', { name: label })); });
   };
 
   it('saves keyboard shortcuts', async () => {

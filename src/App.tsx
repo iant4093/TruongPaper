@@ -1,12 +1,15 @@
 import { Dropdown } from './components/Dropdown';
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Gamepad2, Images, LayoutGrid, ListMusic, Monitor, Settings as SettingsIcon, X } from 'lucide-react';
+import { Gamepad2, Images, LayoutGrid, ListMusic, Monitor, Settings as SettingsIcon } from 'lucide-react';
 import { PaperContextMenu } from './components/PaperContextMenu';
 import { DetailsDrawer } from './components/DetailsDrawer';
-import { FeedbackHost, StatusBanner } from './components/Feedback';
+import { FeedbackHost } from './components/Feedback';
 import { PlaybackBar } from './components/PlaybackBar';
-import { ResourceUsage } from './components/ResourceUsage';
-import { WindowControls, WindowsCaptionButtons, isWindowsPlatform } from './components/WindowControls';
+import { Sidebar } from './components/Sidebar';
+import { UpdateNotice } from './components/UpdateNotice';
+import { useResidentMemory } from './components/ResourceUsage';
+import { formatBytes } from './lib/paperFormat';
+import { WindowsCaptionButtons, isWindowsPlatform } from './components/WindowControls';
 import { AllWallpapersView } from './components/views/AllWallpapersView';
 import { errorMessage, useAppStore } from './store/useAppStore';
 import { toast } from './store/feedback';
@@ -42,8 +45,6 @@ export const STUDIO_TABS = [
   ['monitors', 'Displays', Monitor],
   ['settings', 'Settings', SettingsIcon],
 ] as const;
-const UPDATE_FIRST_CHECK_MS = 45_000;
-const UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
 const nativeMacTitlebar = /Mac/.test(navigator.platform);
 const windowsCaption = !nativeMacTitlebar && isWindowsPlatform();
 
@@ -89,6 +90,7 @@ export const App: React.FC = () => {
   const wallpaperSelected = useAppStore((s) => s.wallpapers.some((w) => w.wallpaperId === s.selectedWallpaperId));
   const playlistSelected = useAppStore((s) => s.playlists.some((p) => p.playlistId === s.selectedPlaylistId));
   const cachedBytes = useAppStore((s) => s.photoStatus?.cachedBytes ?? 0);
+  const ram = useResidentMemory();
   const authOpen = useEverTrue(useAppStore((s) => s.authModalOpen));
   const previewOpen = useEverTrue(useAppStore((s) => !!s.inspectedWorkshop));
   const [activeTab, setActiveTab] = useState<StudioTab>(() =>
@@ -113,28 +115,6 @@ export const App: React.FC = () => {
   useEffect(() => {
     const timer = window.setTimeout(() => { Object.values(loaders).forEach((load) => void load()); }, 1500);
     return () => window.clearTimeout(timer);
-  }, []);
-
-  // Check for updates shortly after launch and then twice a day. Installing stays a user choice.
-  const [updateVersion, setUpdateVersion] = useState<string | null>(null);
-  const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(null);
-  useEffect(() => {
-    let stopped = false;
-    let timer: number | undefined;
-    let off: (() => void) | undefined;
-    void import('./services/updates').then((updates) => {
-      if (stopped) return;
-      off = updates.onUpdateChange((u) => setUpdateVersion(u?.version ?? null));
-      const schedule = (delay: number) => {
-        timer = window.setTimeout(() => {
-          // Leave a found update alone: re-checking could swap it out during an install.
-          const check = updates.availableUpdate() ? Promise.resolve() : updates.checkForUpdate();
-          void check.catch(() => {}).finally(() => { if (!stopped) schedule(UPDATE_CHECK_INTERVAL_MS); });
-        }, delay);
-      };
-      schedule(UPDATE_FIRST_CHECK_MS);
-    }).catch(() => {});
-    return () => { stopped = true; window.clearTimeout(timer); off?.(); };
   }, []);
 
   // A failed debounced write is reported once, as a message.
@@ -212,11 +192,13 @@ export const App: React.FC = () => {
     }
   })();
 
-  const navButton = ([key, label, Icon]: (typeof STUDIO_TABS)[number]) => (
-    <button key={key} type="button" aria-current={activeTab === key ? 'page' : undefined} title={label}
-      className={`nav-item ${activeTab === key ? 'is-active' : ''}`} onClick={() => setActiveTab(key)}>
-      <Icon size={16} strokeWidth={1.6} /><span>{label}</span>
-    </button>
+  const checkForUpdate = useCallback(
+    () =>
+      import('./services/updates')
+        // Leave a found update alone: re-checking could swap it out during an install.
+        .then((updates) => updates.availableUpdate() ?? updates.checkForUpdate())
+        .then((update) => update?.version ?? null),
+    [],
   );
 
   return (
@@ -228,26 +210,20 @@ export const App: React.FC = () => {
       <WhatsNewNotice appName="TruongPaper" />
       <FeedbackHost floatingToasts={false} />
       <PaperContextMenu onOpenSettings={openSettings} />
-      <aside className="app-sidebar">
-        {/* Windows keeps its window buttons top-right, so the sidebar needs no title bar row. */}
-        {!windowsCaption && <div className="sidebar-titlebar" data-tauri-drag-region>{!nativeMacTitlebar && <WindowControls />}</div>}
-        <div className="app-brand" data-tauri-drag-region><img src="/app-icon.png" width={23} height={23} alt="" /><span>TruongPaper</span></div>
-        <nav aria-label="Studio views" className="sidebar-nav">
-          {STUDIO_TABS.filter(([key]) => key !== 'settings').map(navButton)}
-          <div className="sidebar-spacer" />
-          {updateVersion && activeTab !== 'settings' && dismissedUpdate !== updateVersion && (
-            <div className="status-banner status-info update-notice" role="status">
-              <span className="status-banner-text">Update {updateVersion} available</span>
-              <button type="button" className="status-banner-undo" onClick={openSettings}>View</button>
-              <button type="button" className="status-banner-close" aria-label="Dismiss update notice"
-                onClick={() => setDismissedUpdate(updateVersion)}><X size={12} /></button>
-            </div>
-          )}
-          <StatusBanner />
-          <ResourceUsage cachedBytes={cachedBytes} />
-          {navButton(STUDIO_TABS[STUDIO_TABS.length - 1])}
-        </nav>
-      </aside>
+      <Sidebar
+        appName="TruongPaper"
+        pages={STUDIO_TABS.filter(([key]) => key !== 'settings').map(([key, label, icon]) => ({ key, label, icon }))}
+        active={activeTab}
+        onSelect={setActiveTab}
+        status={{
+          page: 'photos',
+          rows: [
+            { label: 'Photo storage', value: formatBytes(cachedBytes) },
+            { label: 'RAM', value: ram === null ? '—' : formatBytes(ram) },
+          ],
+        }}
+      />
+      <UpdateNotice appName="TruongPaper" check={checkForUpdate} onView={openSettings} hidden={activeTab === 'settings'} />
 
       <div className="workspace">
         <header className="workspace-titlebar" data-tauri-drag-region>

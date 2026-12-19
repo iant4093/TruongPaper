@@ -6,7 +6,13 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: (cmd: string, args?: unknown) =
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 import { WorkshopBrowser } from '../src/components/WorkshopBrowser';
 import { WorkshopPreviewModal } from '../src/components/WorkshopPreviewModal';
-import { ResourceUsage } from '../src/components/ResourceUsage';
+import { useResidentMemory } from '../src/components/ResourceUsage';
+import { formatBytes } from '../src/lib/format';
+
+const Ram = () => {
+  const ram = useResidentMemory();
+  return <span>{ram === null ? '—' : formatBytes(ram)}</span>;
+};
 import { useAppStore } from '../src/store/useAppStore';
 import type { WorkshopBrowsePage } from '../src/types/ipc';
 const item = { workshopId: '1234567890', title: 'Test mountain', author: 'Artist', subscribers: 2000, rating: 4, tags: ['Scene'], previewUrl: '', description: '', fileSizeBytes: 1, timeUpdated: 0 };
@@ -109,13 +115,11 @@ it('reports offline errors and retries without showing fake catalog entries', as
   await act(async () => { fireEvent.click(screen.getByRole('button',{name:'Retry'})); });
   expect(await screen.findByRole('button',{name:'Preview Test mountain'})).toBeTruthy();
 });
-it('shows actual process RAM separately from disk cache and stops sampling after unmount', async () => {
+it('reads the process RAM every 3 seconds and stops sampling after unmount', async () => {
   vi.useFakeTimers();
-  const view = render(<ResourceUsage cachedBytes={1024 * 1024} />);
+  const view = render(<Ram />);
   await act(async () => {});
   expect(screen.getByText('32.0 MB')).toBeTruthy();
-  expect(screen.getByText('1.0 MB')).toBeTruthy();
-  expect(screen.getByText('RAM').closest('[title]')?.getAttribute('title')).toContain('main app process');
   await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
   expect(invokeMock).toHaveBeenCalledTimes(2);
   view.unmount();

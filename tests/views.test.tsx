@@ -45,7 +45,7 @@ describe('Main studio window', () => {
     // Mock data loaded in the display selector.
     expect(await screen.findByRole('combobox', { name: 'Active display' })).toBeTruthy();
 
-    const nav = screen.getByRole('navigation', { name: 'Studio views' });
+    const nav = screen.getByRole('navigation', { name: 'Primary navigation' });
     for (const [key, label] of STUDIO_TABS) {
       await act(async () => {
         fireEvent.click(within(nav).getByRole('button', { name: label }));
@@ -64,7 +64,7 @@ describe('Main studio window', () => {
     await act(async () => {
       render(<App />);
     });
-    const nav = screen.getByRole('navigation', { name: 'Studio views' });
+    const nav = screen.getByRole('navigation', { name: 'Primary navigation' });
     await act(async () => {
       fireEvent.click(within(nav).getByRole('button', { name: 'Workshop' }));
     });
@@ -139,7 +139,7 @@ describe('Main studio window', () => {
 
   it('keeps photo and display settings in exactly one place', async () => {
     await act(async () => { render(<App />); });
-    const nav = screen.getByRole('navigation', { name: 'Studio views' });
+    const nav = screen.getByRole('navigation', { name: 'Primary navigation' });
     await act(async () => { fireEvent.click(within(nav).getByRole('button', { name: 'Displays' })); });
     await screen.findByRole('heading', { level: 2, name: HEADINGS.monitors });
     expect(screen.queryByText(/Orientation Matching/)).toBeNull();

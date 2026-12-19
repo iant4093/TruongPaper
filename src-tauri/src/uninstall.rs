@@ -243,9 +243,13 @@ pub fn run(cleanup: Cleanup) {
     #[cfg(target_os = "macos")]
     remove_launch_agent("TruongPaper");
 
-    // Rendered wallpaper previews, rebuilt when the library is next shown.
+    // Rendered wallpaper previews, rebuilt when the library is next shown, and the error log.
     for root in data_roots() {
         remove_dir_keeping(&root.join("cache"), &[]);
+    }
+    if let Some(home) = home() {
+        remove_dir_keeping(&home.join("cache"), &[]);
+        remove_dir_keeping(&home.join("logs"), &[]);
     }
 
     if cleanup.delete_data {
@@ -256,11 +260,15 @@ pub fn run(cleanup: Cleanup) {
         }
         // A copy older builds kept in the keychain / Credential Manager.
         let _ = truongpaper_lib::secrets::VAULT.clear_all();
+        // TruongPaper's own entries in its folder (the uninstaller removes only the app-id
+        // folders). On Windows the program is installed in the same folder by default, so the
+        // folder itself stays for the uninstaller.
+        truongpaper_lib::home().remove_app_data(&[]);
     }
 }
 
-/// TruongPaper's data folder: Local AppData on Windows (Roaming in older builds),
-/// Application Support on Mac.
+/// The app-id folders older builds kept data in: Local AppData on Windows (Roaming before
+/// that), Application Support on Mac.
 fn data_roots() -> Vec<std::path::PathBuf> {
     const IDENTIFIER: &str = "com.iantruong.truongpaper";
     #[cfg(target_os = "windows")]
@@ -280,9 +288,15 @@ fn data_roots() -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+/// The TruongPaper folder: settings.json, data, cache and logs.
+fn home() -> Option<std::path::PathBuf> {
+    Some(truongpaper_lib::home().root)
+}
+
 /// The signed-in Steam account, from `<app data>/steam-downloader/account-name.txt`.
 fn steam_account() -> Option<String> {
-    data_roots().into_iter().find_map(|dir| {
+    let homes = home().map(|home| home.join("data"));
+    homes.into_iter().chain(data_roots()).find_map(|dir| {
         let name =
             std::fs::read_to_string(dir.join("steam-downloader").join("account-name.txt")).ok()?;
         let name = name.trim();

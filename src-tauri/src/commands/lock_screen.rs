@@ -126,6 +126,46 @@ fn is_generated_still(path: &Path) -> bool {
 #[cfg(target_os = "windows")]
 pub(crate) use sync::{request as request_sync, start as start_sync};
 
+/// After the data folder moved, sets the lock screen picture again from its new place. On Mac
+/// the old folder links to the new one, so the system's choice keeps working as it is.
+pub(crate) fn reapply_after_move(app: &AppHandle) {
+    #[cfg(target_os = "windows")]
+    {
+        use tauri::Manager;
+        let state = app.state::<AppState>();
+        if state.settings.lock().sync_lock_screen {
+            sync::request(app);
+            return;
+        }
+        let folder = state.app_data_dir.join("lock-screen");
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _setting = SET_LOCK_SCREEN.lock().await;
+            let Some(still) = newest_still(&folder) else {
+                return;
+            };
+            if let Err(error) = apply_still(app, still).await {
+                tracing::warn!("could not set the lock screen again after the move: {error}");
+            }
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = app;
+}
+
+/// The still made last in `folder`, the one the lock screen shows.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn newest_still(folder: &Path) -> Option<PathBuf> {
+    fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| is_generated_still(path))
+        .filter_map(|path| Some((fs::metadata(&path).ok()?.modified().ok()?, path)))
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, path)| path)
+}
+
 /// Longest edge of the lock screen still.
 const STILL_MAX_EDGE: u32 = 3840;
 

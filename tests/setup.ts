@@ -19,3 +19,14 @@ if (g.jsdom) {
     }
   }
 }
+
+// settings.json is kept in memory for the whole file: each test starts on the first page.
+import { beforeEach } from 'vitest';
+import { forgetLastPage } from '../src/lib/lastPage';
+beforeEach(() => {
+  try {
+    forgetLastPage();
+  } catch {
+    /* no window in node-only suites */
+  }
+});

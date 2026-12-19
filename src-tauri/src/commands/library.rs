@@ -287,7 +287,7 @@ pub async fn library_delete_wallpaper(
         if let Some(preview) = &row.preview_path {
             state.library.forget_preview(Path::new(preview));
         }
-        crate::wallpaper_preview::remove_cached(&state.app_data_dir, &wallpaper_id);
+        crate::wallpaper_preview::remove_cached(&state.layout.cache, &wallpaper_id);
     }
 
     if let Some(photo) = app.try_state::<crate::commands::photo::PhotoServiceState>() {

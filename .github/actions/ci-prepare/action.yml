@@ -1,0 +1,9 @@
+name: "TruongPaper: Bundle the DepotDownloader sidecar"
+description: "Bundle the DepotDownloader sidecar, run by the shared CI workflow (ci-prepare)."
+runs:
+  using: composite
+  steps:
+    - name: Bundle DepotDownloader sidecar
+      # Sidecars must exist before tauri-build validates the bundle configuration.
+      shell: bash
+      run: node scripts/bundle-depotdownloader.mjs

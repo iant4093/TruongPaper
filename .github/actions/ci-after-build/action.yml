@@ -1,0 +1,8 @@
+name: "TruongPaper: Check the bundled Steam downloader"
+description: "Check the bundled Steam downloader, run by the shared CI workflow (ci-after-build)."
+runs:
+  using: composite
+  steps:
+    - name: Verify bundled Steam downloader starts
+      shell: bash
+      run: node scripts/verify-depotdownloader.mjs

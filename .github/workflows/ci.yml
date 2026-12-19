@@ -43,6 +43,9 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Template copies
+        # Lists shared files edited here or behind the template, as warnings.
+        run: node scripts/template-sync.mjs check --ci
       - run: npm test
       - run: npm run build
       - name: Rust format

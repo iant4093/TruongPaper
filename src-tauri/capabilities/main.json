@@ -85,6 +85,8 @@
     "allow-set-auto-update-busy",
     "allow-backup-export",
     "allow-backup-import",
-    "allow-runtime-get-memory-usage"
+    "allow-runtime-get-memory-usage",
+    "allow-get-theme",
+    "allow-set-theme"
   ]
 }

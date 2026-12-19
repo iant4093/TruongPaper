@@ -289,6 +289,9 @@ export interface GpuAdapterInfo {
 // ---------------------------------------------------------------------------
 
 export const IPC_COMMANDS = [
+  // Settings › Theme (src-tauri/src/theme.rs)
+  'get_theme',
+  'set_theme',
   // Photo API & Cache
   'photo_get_status',
   'photo_list_saved',

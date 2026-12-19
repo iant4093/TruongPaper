@@ -6,6 +6,8 @@
 /// so the `wallpaper-*` webviews that run Workshop JavaScript get no IPC access at all.
 /// `src/lib.rs` tests keep this list equal to the registered handlers.
 const APP_COMMANDS: &[&str] = &[
+    "get_theme",
+    "set_theme",
     "photo_get_status",
     "photo_list_saved",
     "photo_fetch_public_catalog",

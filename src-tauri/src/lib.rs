@@ -20,6 +20,7 @@ pub mod scheduler;
 pub mod secrets;
 pub mod smart_pause;
 pub mod state;
+mod theme;
 pub mod tray;
 mod wallpaper_preview;
 pub mod wallpaper_webview;
@@ -355,6 +356,8 @@ pub fn run() {
         )
         .setup(setup_app)
         .invoke_handler(tauri::generate_handler![
+            theme::get_theme,
+            theme::set_theme,
             // --- Photo API & Cache ---
             commands::photo::photo_get_status,
             commands::photo::photo_list_saved,
@@ -619,6 +622,7 @@ mod tests {
             "settings_get",
             "settings_update",
             "show_studio",
+            "get_theme",
         ]
         .iter()
         .map(|c| format!("allow-{}", c.replace('_', "-")))

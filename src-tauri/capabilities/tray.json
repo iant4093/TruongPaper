@@ -26,6 +26,7 @@
     "allow-playlist-list",
     "allow-settings-get",
     "allow-settings-update",
-    "allow-show-studio"
+    "allow-show-studio",
+    "allow-get-theme"
   ]
 }

@@ -8,6 +8,10 @@
 const APP_COMMANDS: &[&str] = &[
     "get_theme",
     "set_theme",
+    "about_info",
+    "open_data_folder",
+    "open_release_notes",
+    "take_version_change",
     "photo_get_status",
     "photo_list_saved",
     "photo_fetch_public_catalog",

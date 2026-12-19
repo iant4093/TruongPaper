@@ -226,7 +226,7 @@ export const AllWallpapersView: React.FC<{
       <div className="library-toolbar">
         <label className="field-box library-search">
           <Search size={14} aria-hidden="true" />
-          <input ref={searchRef} aria-label="Search library" placeholder="Search title or type  (press /)" value={query}
+          <input ref={searchRef} type="search" aria-label="Search library" placeholder="Search title or type  (press /)" value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Escape' && query) { e.stopPropagation(); setQuery(''); } }} />
           {query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); searchRef.current?.focus(); }}><X size={13} /></button>}

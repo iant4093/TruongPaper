@@ -292,6 +292,11 @@ export const IPC_COMMANDS = [
   // Settings › Theme (src-tauri/src/theme.rs)
   'get_theme',
   'set_theme',
+  // Settings › About and the "Updated to vX" notice (src-tauri/src/about.rs)
+  'about_info',
+  'open_data_folder',
+  'open_release_notes',
+  'take_version_change',
   // Photo API & Cache
   'photo_get_status',
   'photo_list_saved',

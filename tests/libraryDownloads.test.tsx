@@ -57,9 +57,9 @@ describe('Library downloads', () => {
       useAppStore.setState({ downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 5, state: 'downloading' } } });
     });
     expect(await screen.findByText('Aurora Peaks')).toBeTruthy();
-    await act(async () => { fireEvent.change(screen.getByRole('textbox', { name: 'Search library' }), { target: { value: 'neon' } }); });
+    await act(async () => { fireEvent.change(screen.getByRole('searchbox', { name: 'Search library' }), { target: { value: 'neon' } }); });
     await vi.waitFor(() => expect(screen.queryByText('Aurora Peaks')).toBeNull());
-    await act(async () => { fireEvent.change(screen.getByRole('textbox', { name: 'Search library' }), { target: { value: 'auro' } }); });
+    await act(async () => { fireEvent.change(screen.getByRole('searchbox', { name: 'Search library' }), { target: { value: 'auro' } }); });
     expect(await screen.findByText('Aurora Peaks')).toBeTruthy();
   });
 

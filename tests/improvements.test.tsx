@@ -133,7 +133,7 @@ describe('library search and sort', () => {
   it('searches by title, type and workshop id', async () => {
     await act(async () => { render(<App />); });
     await screen.findByRole('button', { name: 'Details for Neon Rain City' });
-    const search = screen.getByRole('textbox', { name: 'Search library' });
+    const search = screen.getByRole('searchbox', { name: 'Search library' });
     await act(async () => { fireEvent.change(search, { target: { value: '1966389027' } }); });
     expect(tileNames()).toEqual(['Lo-fi Train Window']);
     await act(async () => { fireEvent.change(search, { target: { value: 'scene' } }); });

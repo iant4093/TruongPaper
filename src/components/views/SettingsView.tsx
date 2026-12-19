@@ -20,6 +20,7 @@ import { Dropdown } from '../Dropdown';
 import { SectionTitle, SegmentedControl, ToggleRow, ViewHeader } from '../ui';
 import { ThemePicker } from '../../theme/ThemePicker';
 import { AUTO_UPDATE_LABEL, autoUpdateDescription, describeAutoUpdate, useAutoUpdate } from '../../lib/autoUpdate';
+import { AboutCard } from '../AboutCard';
 
 const FPS_OPTIONS = [
   ['30', 'Battery saver (30)'],
@@ -424,6 +425,9 @@ export const SettingsView: React.FC = () => {
           </div>
         )}
       </div>
+
+      <SectionTitle>About</SectionTitle>
+      <AboutCard onError={(err, title) => toast.error(err, title)} />
     </div>
   );
 };

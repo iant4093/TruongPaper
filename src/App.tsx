@@ -12,6 +12,7 @@ import { errorMessage, useAppStore } from './store/useAppStore';
 import { toast } from './store/feedback';
 import { usePageVisible } from './lib/hooks';
 import { SkeletonList } from './components/Skeleton';
+import { WhatsNewNotice } from './components/WhatsNewNotice';
 
 // Everything except the Library is split out, so the first screen loads (and parses) less code.
 const lazyView = <K extends string>(load: () => Promise<Record<K, React.ComponentType<any>>>, name: K) =>
@@ -220,6 +221,7 @@ export const App: React.FC = () => {
         {authOpen && <SteamAuthModal />}
         {previewOpen && <WorkshopPreviewModal />}
       </Suspense>
+      <WhatsNewNotice appName="TruongPaper" />
       <FeedbackHost floatingToasts={false} />
       <ContextMenu onOpenSettings={openSettings} />
       <aside className="app-sidebar">

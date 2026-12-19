@@ -629,7 +629,7 @@ pub async fn sync_library(state: &AppState) -> Result<Vec<WallpaperItem>, String
     if !missing.is_empty() {
         crate::scheduler::invalidate_playlist_cache();
         for id in &missing {
-            crate::wallpaper_preview::remove_cached(&state.app_data_dir, id);
+            crate::wallpaper_preview::remove_cached(&state.layout.cache, id);
         }
     }
     list_items(state).await

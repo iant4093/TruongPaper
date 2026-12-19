@@ -484,6 +484,11 @@ export function createMockBackend(
     // --- Photo API & Cache ---
     photo_get_status: () => photoStatus(),
     photo_list_saved: () => queue,
+    request_quit: () => null,
+    log_error: () => null,
+    recent_errors: () => [],
+    settings_all: () => ({}),
+    settings_set: () => null,
     photo_fetch_public_catalog: () => catalog,
     photo_rotate_next: (args) => rotate(String(args.monitorId ?? monitors[0].monitorId)),
     photo_trigger_refill: () => {

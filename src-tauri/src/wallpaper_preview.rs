@@ -81,13 +81,13 @@ fn percent_decode(raw: &str) -> Result<String, ()> {
 }
 
 /// Where cached previews live under the app data folder.
-pub fn cache_dir(app_data_dir: &Path) -> PathBuf {
-    app_data_dir.join("cache").join("wallpaper-previews")
+pub fn cache_dir(cache_root: &Path) -> PathBuf {
+    cache_root.join("wallpaper-previews")
 }
 
 /// Deletes the cached preview of a wallpaper that left the library.
-pub fn remove_cached(app_data_dir: &Path, id: &str) {
-    let _ = std::fs::remove_file(cache_file(&cache_dir(app_data_dir), id));
+pub fn remove_cached(cache_root: &Path, id: &str) {
+    let _ = std::fs::remove_file(cache_file(&cache_dir(cache_root), id));
 }
 
 /// Stable cache file name for a wallpaper id (FNV-1a, so ids never reach the file system).

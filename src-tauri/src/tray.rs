@@ -177,9 +177,7 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
             // Same Rust handlers as the global hotkeys; they work with Studio closed.
             "next_wallpaper" => crate::controls::next_wallpaper(app),
             "toggle_pause" => crate::controls::toggle_pause(app),
-            "quit" => {
-                app.exit(0);
-            }
+            "quit" => crate::quit::ask_to_quit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

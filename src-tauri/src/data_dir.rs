@@ -1,82 +1,93 @@
-//! Moving TruongPaper's data folder (Windows: Roaming -> Local AppData).
+//! TruongPaper's folder: which old files move where (through the shared `data_home` move), and
+//! the stored paths that follow them.
 //!
-//! Everything in the old folder is renamed into the new one. Renames on one drive are instant;
-//! if any fails, the ones already done are moved back and the old folder stays in use, so a
-//! half-moved library never happens. Absolute paths stored in the database are then rewritten.
+//! `TruongPaper` in Application Support on Mac and in Local AppData on Windows holds
+//! `settings.json`, `data/` (database, wallpapers, Steam downloads), `cache/` (rendered
+//! previews) and `logs/errors.log`. Earlier builds used the app-id folder (Local, and before
+//! that Roaming, on Windows). The database is copied and checked, with the old copy kept 30
+//! days; the big folders are renamed in place. The web view's own data and the small files
+//! Tauri keeps (window size, update choices) stay in the app-id folder.
 
+use crate::data_home::{self, Home, Item};
 use rusqlite::{params, Connection};
 use std::path::{Path, PathBuf};
 
-/// Picks the data folder: `new_dir` when it already has the database or nothing exists yet,
-/// otherwise moves `old_dir`'s contents into `new_dir`. Returns `(folder, Some(old))` when a
-/// move happened.
-pub fn choose_and_migrate(
-    old_dir: &Path,
-    new_dir: &Path,
-    db_name: &str,
-) -> (PathBuf, Option<PathBuf>) {
-    if new_dir.join(db_name).is_file() || !old_dir.join(db_name).is_file() {
-        return (new_dir.to_path_buf(), None);
-    }
-    match move_contents(old_dir, new_dir, db_name) {
-        Ok(()) => (new_dir.to_path_buf(), Some(old_dir.to_path_buf())),
-        Err(err) => {
-            tracing::warn!(
-                "could not move app data from {} to {}: {err}; using the old folder",
-                old_dir.display(),
-                new_dir.display()
-            );
-            (old_dir.to_path_buf(), None)
-        }
-    }
+/// The folder's name, the same on Mac and Windows.
+pub const HOME_NAME: &str = "TruongPaper";
+
+/// Where TruongPaper's files are this run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layout {
+    /// The folder Open data folder shows.
+    pub home: PathBuf,
+    /// Database, wallpapers, Steam downloads; stored relative paths start here.
+    pub data: PathBuf,
+    /// Rebuildable files (rendered wallpaper previews).
+    pub cache: PathBuf,
 }
 
-/// Renames every entry of `old_dir` into `new_dir`, database files last (so it is the final
-/// step that commits the move). Entries that already exist in `new_dir` (Tauri's own `EBWebView`
-/// lives there) are left where they are. Rolls back on failure.
-fn move_contents(old_dir: &Path, new_dir: &Path, db_name: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(new_dir)?;
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(old_dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .collect();
-    let is_db = |p: &Path| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with(db_name))
-    };
-    entries.sort_by_key(|p| is_db(p));
-    let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for from in entries {
-        let Some(name) = from.file_name() else {
-            continue;
+/// What a start found: where files are, the old folder when this start moved them, and why a
+/// move was undone.
+pub struct Opened {
+    pub layout: Layout,
+    pub moved_from: Option<PathBuf>,
+    pub error: Option<String>,
+}
+
+/// The old files and where each goes. `old` is the app-id folder that holds the database.
+fn items(old: &Path, db_name: &str) -> Vec<Item> {
+    let mut items = vec![Item::copy("db", old.join(db_name), "data/truongpaper.db")];
+    for (key, name, new) in [
+        ("wallpapers", "wallpapers", "data/wallpapers"),
+        ("steam", "steam-downloader", "data/steam-downloader"),
+        ("core", "we_core_assets", "data/we_core_assets"),
+        ("scene", "scene-storage", "data/scene-storage"),
+        ("lock", "lock-screen", "data/lock-screen"),
+        ("webview", "wallpaper-webview", "data/wallpaper-webview"),
+        ("cache", "cache", "cache"),
+    ] {
+        items.push(Item::rename(key, old.join(name), new));
+    }
+    items
+}
+
+/// Moves the first old folder (in `old_dirs` order) that has a database into `home`, once.
+/// Runs before the database opens or any helper starts.
+pub fn open(home: &Home, old_dirs: &[PathBuf], db_name: &str) -> Opened {
+    let old = old_dirs
+        .iter()
+        .find(|dir| dir.join(db_name).is_file())
+        .or(old_dirs.first())
+        .cloned()
+        .unwrap_or_else(|| home.root.clone());
+    let outcome = data_home::migrate(home, &items(&old, db_name));
+    data_home::prune_backups(home);
+    if !outcome.current {
+        return Opened {
+            layout: Layout {
+                home: old.clone(),
+                data: old.clone(),
+                cache: old.join("cache"),
+            },
+            moved_from: None,
+            error: outcome.error,
         };
-        let to = new_dir.join(name);
-        if to.exists() {
-            if is_db(&from) {
-                // Cannot happen (checked by the caller), but never overwrite a database.
-                rollback(&done);
-                return Err(std::io::Error::other(format!(
-                    "{} already exists",
-                    to.display()
-                )));
-            }
-            continue;
-        }
-        if let Err(err) = std::fs::rename(&from, &to) {
-            rollback(&done);
-            return Err(std::io::Error::new(
-                err.kind(),
-                format!("{}: {err}", from.display()),
-            ));
-        }
-        done.push((from, to));
     }
-    Ok(())
-}
-
-fn rollback(done: &[(PathBuf, PathBuf)]) {
-    for (from, to) in done.iter().rev() {
-        let _ = std::fs::rename(to, from);
+    let moved = !outcome.moved.is_empty();
+    // The Mac's wallpaper settings may still point at a lock screen picture by its old path.
+    #[cfg(unix)]
+    if moved && home.data().join("lock-screen").is_dir() && !old.join("lock-screen").exists() {
+        let _ =
+            std::os::unix::fs::symlink(home.data().join("lock-screen"), old.join("lock-screen"));
+    }
+    Opened {
+        layout: Layout {
+            home: home.root.clone(),
+            data: home.data(),
+            cache: home.cache(),
+        },
+        moved_from: moved.then_some(old),
+        error: outcome.error,
     }
 }
 
@@ -96,10 +107,15 @@ pub fn rewrite_moved_paths(
         .trim_end_matches(['\\', '/'])
         .to_string();
     let mut changed = 0;
-    for column in ["install_dir", "preview_path"] {
+    for (table, column) in [
+        ("wallpaper_configs", "install_dir"),
+        ("wallpaper_configs", "preview_path"),
+        // Application wallpapers the user already agreed to run.
+        ("application_approvals", "exe_path"),
+    ] {
         changed += conn.execute(
             &format!(
-                "UPDATE wallpaper_configs
+                "UPDATE {table}
                  SET {column} = ?2 || substr({column}, length(?1) + 1)
                  WHERE lower(substr({column}, 1, length(?1))) = lower(?1)
                    AND (length({column}) = length(?1)
@@ -122,41 +138,83 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn moves_everything_once_and_keeps_existing_entries() {
-        let root = temp("move");
-        let (old, new) = (root.join("Roaming"), root.join("Local"));
+    fn old_folder(root: &Path) -> PathBuf {
+        let old = root.join("com.iantruong.truongpaper");
         std::fs::create_dir_all(old.join("wallpapers/workshop/1")).unwrap();
         std::fs::write(old.join("wallpapers/workshop/1/project.json"), "{}").unwrap();
-        std::fs::write(old.join("truongpaper.db"), "db").unwrap();
-        std::fs::write(old.join("truongpaper.db-wal"), "wal").unwrap();
-        std::fs::create_dir_all(new.join("EBWebView")).unwrap();
+        std::fs::create_dir_all(old.join("steam-downloader")).unwrap();
+        std::fs::create_dir_all(old.join("cache/wallpaper-previews")).unwrap();
+        std::fs::write(old.join("cache/wallpaper-previews/1.jpg"), "jpg").unwrap();
+        std::fs::create_dir_all(old.join("EBWebView")).unwrap();
+        std::fs::write(old.join("theme.txt"), "nord").unwrap();
+        let conn = Connection::open(old.join("truongpaper.db")).unwrap();
+        conn.execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1), (2), (3);")
+            .unwrap();
+        old
+    }
 
-        let (dir, moved) = choose_and_migrate(&old, &new, "truongpaper.db");
-        assert_eq!(dir, new);
-        assert_eq!(moved.as_deref(), Some(old.as_path()));
-        assert!(new.join("wallpapers/workshop/1/project.json").is_file());
-        assert!(new.join("truongpaper.db").is_file());
-        assert!(new.join("truongpaper.db-wal").is_file());
-        assert!(new.join("EBWebView").is_dir());
-        assert!(!old.join("truongpaper.db").exists());
+    #[test]
+    fn moves_into_the_truongpaper_folder_once() {
+        let root = temp("move");
+        let old = old_folder(&root);
+        let home = Home::at(root.join("TruongPaper"));
+        let roaming = root.join("roaming");
+        let opened = open(&home, &[roaming, old.clone()], "truongpaper.db");
+        assert_eq!(opened.error, None);
+        assert_eq!(opened.moved_from.as_deref(), Some(old.as_path()));
+        assert_eq!(opened.layout.data, home.data());
+        assert!(home
+            .data()
+            .join("wallpapers/workshop/1/project.json")
+            .is_file());
+        assert!(home.data().join("steam-downloader").is_dir());
+        assert!(home.cache().join("wallpaper-previews/1.jpg").is_file());
+        let copy = Connection::open(home.data().join("truongpaper.db")).unwrap();
+        let rows: i64 = copy
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 3);
+        // The web view's data and the small settings files stay.
+        assert!(old.join("EBWebView").is_dir());
+        assert!(old.join("theme.txt").is_file());
+        assert!(!old.join("wallpapers").exists());
 
-        // Second launch: nothing to move.
-        assert_eq!(
-            choose_and_migrate(&old, &new, "truongpaper.db"),
-            (new.clone(), None)
-        );
+        // Next start: nothing moves again.
+        let again = open(&home, std::slice::from_ref(&old), "truongpaper.db");
+        assert_eq!(again.moved_from, None);
+        assert_eq!(again.layout.data, home.data());
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn a_fresh_install_uses_the_new_folder() {
+    fn a_failed_move_is_undone_and_the_old_folder_stays_in_use() {
+        let root = temp("undo");
+        let old = old_folder(&root);
+        let home = Home::at(root.join("TruongPaper"));
+        // Something already named like the Steam folder blocks that rename.
+        std::fs::create_dir_all(home.data().join("steam-downloader")).unwrap();
+        std::fs::write(home.data().join("steam-downloader/x"), "in the way").unwrap();
+        let opened = open(&home, std::slice::from_ref(&old), "truongpaper.db");
+        assert!(opened.error.is_some());
+        assert_eq!(opened.layout.data, old);
+        assert!(old.join("wallpapers/workshop/1/project.json").is_file());
+        assert!(old.join("truongpaper.db").is_file());
+        assert!(old.join("cache/wallpaper-previews/1.jpg").is_file());
+        assert!(!home.data().join("truongpaper.db").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_fresh_install_uses_the_truongpaper_folder() {
         let root = temp("fresh");
-        let (old, new) = (root.join("Roaming"), root.join("Local"));
-        assert_eq!(
-            choose_and_migrate(&old, &new, "truongpaper.db"),
-            (new, None)
+        let home = Home::at(root.join("TruongPaper"));
+        let opened = open(
+            &home,
+            &[root.join("com.iantruong.truongpaper")],
+            "truongpaper.db",
         );
+        assert_eq!(opened.layout.data, home.data());
+        assert_eq!(opened.moved_from, None);
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -10,6 +10,11 @@ use tauri_plugin_updater::UpdaterExt;
 const FEED_TIMEOUT: Duration = Duration::from_secs(20);
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 
+/// Whether an update is downloading or installing right now.
+pub(crate) fn installing() -> bool {
+    INSTALLING.load(Ordering::SeqCst)
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeedUpdate {

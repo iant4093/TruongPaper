@@ -300,6 +300,11 @@ export const IPC_COMMANDS = [
   // Photo API & Cache
   'photo_get_status',
   'photo_list_saved',
+  'request_quit',
+  'log_error',
+  'recent_errors',
+  'settings_all',
+  'settings_set',
   'photo_fetch_public_catalog',
   'photo_rotate_next',
   'photo_trigger_refill',

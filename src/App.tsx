@@ -13,6 +13,7 @@ import { toast } from './store/feedback';
 import { usePageVisible } from './lib/hooks';
 import { SkeletonList } from './components/Skeleton';
 import { WhatsNewNotice } from './components/WhatsNewNotice';
+import { initialPage, rememberPage } from './lib/lastPage';
 
 // Everything except the Library is split out, so the first screen loads (and parses) less code.
 const lazyView = <K extends string>(load: () => Promise<Record<K, React.ComponentType<any>>>, name: K) =>
@@ -90,7 +91,10 @@ export const App: React.FC = () => {
   const cachedBytes = useAppStore((s) => s.photoStatus?.cachedBytes ?? 0);
   const authOpen = useEverTrue(useAppStore((s) => s.authModalOpen));
   const previewOpen = useEverTrue(useAppStore((s) => !!s.inspectedWorkshop));
-  const [activeTab, setActiveTab] = useState<StudioTab>('all');
+  const [activeTab, setActiveTab] = useState<StudioTab>(() =>
+    initialPage(STUDIO_TABS.map(([key]) => key), 'all'),
+  );
+  useEffect(() => rememberPage(activeTab), [activeTab]);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);

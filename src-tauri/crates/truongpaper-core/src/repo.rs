@@ -395,6 +395,32 @@ pub fn list_unused_queue(
     Ok(items)
 }
 
+/// Every photo of the filter that is on disk and not hidden: the ones not shown yet first, in
+/// playback order, then the shown ones in the order rotation repeats them (longest ago first).
+pub fn list_saved_photos(
+    conn: &Connection,
+    app_data_dir: &Path,
+    filter: &PhotoFilter,
+) -> CoreResult<Vec<PhotoItem>> {
+    let (clause, values) = filter_clause(filter);
+    let sql = format!(
+        "SELECT {PHOTO_ITEM_COLUMNS} FROM photos_cache
+         WHERE file_present = 1
+           AND id NOT IN (SELECT photo_id FROM photos_blacklist){clause}
+         ORDER BY id IN (SELECT photo_id FROM photos_history) ASC,
+                  CASE WHEN id IN (SELECT photo_id FROM photos_history)
+                       THEN COALESCE(last_shown_at, 0) ELSE COALESCE(shuffle_order, 2147483647) END ASC,
+                  downloaded_at ASC, id"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let items = stmt
+        .query_map(params_from_iter(values), |r| {
+            photo_item_from_row(r, app_data_dir)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(items)
+}
+
 /// Favorites belong to the local collection regardless of the active rotation filter.
 pub fn list_favorite_photos(conn: &Connection, app_data_dir: &Path) -> CoreResult<Vec<PhotoItem>> {
     let mut stmt = conn.prepare(&format!(
@@ -2105,6 +2131,37 @@ mod tests {
             assert_eq!(photo_deck_count(&conn, key).unwrap() == 2, kept, "{key}");
             assert_eq!(photo_deck_refreshed_at(&conn, key).unwrap().is_some(), kept);
         }
+    }
+
+    #[test]
+    fn saved_photos_list_new_ones_first_then_shown_ones_oldest_first() {
+        let mut conn = db();
+        let dir = TempDir::new();
+        let f = filter();
+        for (i, id) in ["a", "b", "c", "d", "gone", "hidden"].iter().enumerate() {
+            add(&conn, &dir, &photo(id, "s", 4000, 3000, 10, i as i64));
+        }
+        mark_photo_shown(&mut conn, "b").unwrap();
+        mark_photo_shown(&mut conn, "a").unwrap();
+        // "b" was shown before "a".
+        conn.execute(
+            "UPDATE photos_cache SET last_shown_at = 1 WHERE id = 'b'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE photos_cache SET last_shown_at = 2 WHERE id = 'a'",
+            [],
+        )
+        .unwrap();
+        mark_file_evicted(&conn, "gone").unwrap();
+        blacklist_photo(&conn, &dir.0, "hidden").unwrap();
+        let ids: Vec<String> = list_saved_photos(&conn, &dir.0, &f)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(ids, ["c", "d", "b", "a"]);
     }
 
     #[test]

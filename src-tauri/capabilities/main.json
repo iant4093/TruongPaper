@@ -23,6 +23,7 @@
     "autostart:default",
     "shell:allow-open",
     "allow-photo-get-status",
+    "allow-photo-list-saved",
     "allow-photo-fetch-public-catalog",
     "allow-photo-rotate-next",
     "allow-photo-trigger-refill",

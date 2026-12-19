@@ -357,6 +357,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             // --- Photo API & Cache ---
             commands::photo::photo_get_status,
+            commands::photo::photo_list_saved,
             commands::photo::photo_fetch_public_catalog,
             commands::photo::photo_rotate_next,
             commands::photo::photo_trigger_refill,

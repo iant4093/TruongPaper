@@ -291,6 +291,7 @@ export interface GpuAdapterInfo {
 export const IPC_COMMANDS = [
   // Photo API & Cache
   'photo_get_status',
+  'photo_list_saved',
   'photo_fetch_public_catalog',
   'photo_rotate_next',
   'photo_trigger_refill',

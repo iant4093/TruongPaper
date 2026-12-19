@@ -472,6 +472,7 @@ export function createMockBackend(
   const handlers: Record<Exclude<IpcCommand, ExtraCommand>, (args: Args) => unknown> = {
     // --- Photo API & Cache ---
     photo_get_status: () => photoStatus(),
+    photo_list_saved: () => queue,
     photo_fetch_public_catalog: () => catalog,
     photo_rotate_next: (args) => rotate(String(args.monitorId ?? monitors[0].monitorId)),
     photo_trigger_refill: () => {

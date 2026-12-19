@@ -243,10 +243,14 @@ describe('Main studio window', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Photography' }));
     // The page lists every saved photo (asked for separately), not only the ones not shown yet.
-    const title = await screen.findByText(/^Saved on this computer · \d+$/);
-    const count = Number(title.textContent!.split('· ')[1]);
+    // The heading counts the queue until the saved list arrives, then every saved photo.
     const saved = await invoke<Array<{ width: number; height: number }>>('photo_list_saved');
-    expect(count).toBe(saved.filter((p) => p.width > p.height).length);
+    const landscape = saved.filter((p) => p.width > p.height).length;
+    await vi.waitFor(() =>
+      expect(screen.getByText(/^Saved on this computer · \d+$/).textContent).toBe(
+        `Saved on this computer · ${landscape}`,
+      ),
+    );
   });
 
   it('applies the inspected wallpaper and keeps Studio and tray pause controls in sync', async () => {

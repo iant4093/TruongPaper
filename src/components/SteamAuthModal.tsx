@@ -30,9 +30,15 @@ export const SteamAuthModal: React.FC = () => {
 
   // Nothing typed here outlives the window: the component stays mounted after it closes.
   useEffect(() => {
-    if (!authModalOpen) { setUsername(''); setPassword(''); setTwoFaCode(''); }
+    if (!authModalOpen) {
+      setUsername('');
+      setPassword('');
+      setTwoFaCode('');
+    }
   }, [authModalOpen]);
-  useEffect(() => { if (!need2Fa) setTwoFaCode(''); }, [need2Fa]);
+  useEffect(() => {
+    if (!need2Fa) setTwoFaCode('');
+  }, [need2Fa]);
 
   useEffect(() => {
     const canvas = qrCanvasRef.current;
@@ -54,12 +60,7 @@ export const SteamAuthModal: React.FC = () => {
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
         if (qrMatrix[r][c]) {
-          ctx.fillRect(
-            (c + quietZone) * modulePx,
-            (r + quietZone) * modulePx,
-            modulePx,
-            modulePx
-          );
+          ctx.fillRect((c + quietZone) * modulePx, (r + quietZone) * modulePx, modulePx, modulePx);
         }
       }
     }
@@ -69,10 +70,30 @@ export const SteamAuthModal: React.FC = () => {
 
   return (
     <div className="modal-backdrop" style={{ zIndex: 100 }}>
-      <div className="panel" ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="steam-auth-title"
-        style={{ width: 'min(420px, calc(100vw - 32px))', maxHeight: 'calc(100vh - 32px)', overflowY: 'auto', padding: 24 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-          <h3 id="steam-auth-title" style={{ margin: 0, fontSize: 18 }}>Sign in to Steam</h3>
+      <div
+        className="panel"
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="steam-auth-title"
+        style={{
+          width: 'min(420px, calc(100vw - 32px))',
+          maxHeight: 'calc(100vh - 32px)',
+          overflowY: 'auto',
+          padding: 24,
+        }}
+      >
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            marginBottom: 16,
+          }}
+        >
+          <h3 id="steam-auth-title" style={{ margin: 0, fontSize: 18 }}>
+            Sign in to Steam
+          </h3>
           <button type="button" className="button" onClick={closeSteamAuthModal}>
             Close
           </button>
@@ -132,7 +153,11 @@ export const SteamAuthModal: React.FC = () => {
                 Generating Steam QR session...
               </div>
             ) : (
-              <button type="button" className="button button-primary" onClick={() => void startSteamQrLogin()}>
+              <button
+                type="button"
+                className="button button-primary"
+                onClick={() => void startSteamQrLogin()}
+              >
                 {steamAuthError ? 'New QR code' : 'Show QR code'}
               </button>
             )}
@@ -183,20 +208,32 @@ export const SteamAuthModal: React.FC = () => {
                   e.preventDefault();
                   if (verifying) return;
                   setVerifying(true);
-                  void Promise.resolve(submitSteam2FaCode(twoFaCode)).finally(() => { setVerifying(false); window.setTimeout(() => twoFaInputRef.current?.focus(), 0); });
+                  void Promise.resolve(submitSteam2FaCode(twoFaCode)).finally(() => {
+                    setVerifying(false);
+                    window.setTimeout(() => twoFaInputRef.current?.focus(), 0);
+                  });
                 }}
                 style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
               >
                 <div style={{ fontSize: 13, color: 'var(--info-text)' }}>{need2Fa.prompt}</div>
                 <input
                   type="text"
-                  placeholder={need2Fa.kind === 'email' ? 'Email Steam Guard Code' : 'Authenticator 2FA Code'}
-                  aria-label={need2Fa.kind === 'email' ? 'Email Steam Guard code' : 'Authenticator code'}
+                  placeholder={
+                    need2Fa.kind === 'email' ? 'Email Steam Guard Code' : 'Authenticator 2FA Code'
+                  }
+                  aria-label={
+                    need2Fa.kind === 'email' ? 'Email Steam Guard code' : 'Authenticator code'
+                  }
                   autoComplete="one-time-code"
                   value={twoFaCode}
                   onChange={(e) => setTwoFaCode(e.target.value)}
                   className="button"
-                  style={{ width: '100%', textAlign: 'center', fontFamily: 'var(--font-mono)', fontSize: 16 }}
+                  style={{
+                    width: '100%',
+                    textAlign: 'center',
+                    fontFamily: 'var(--font-mono)',
+                    fontSize: 16,
+                  }}
                   ref={twoFaInputRef}
                   autoFocus
                   required

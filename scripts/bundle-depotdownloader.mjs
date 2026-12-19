@@ -2,7 +2,14 @@
 // Pinned, checksum-verified DepotDownloader v3.4.0 sidecar bundler for Steam Workshop downloads.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -77,9 +84,13 @@ await downloadFile(releaseUrl, zipPath, sha256);
 
 if (windows) {
   const sevenZip = 'C:\\Program Files\\7-Zip\\7z.exe';
-  execFileSync(existsSync(sevenZip) ? sevenZip : '7z', ['e', zipPath, `-o${downloadsDir}`, exeName, '-y'], {
-    stdio: 'ignore',
-  });
+  execFileSync(
+    existsSync(sevenZip) ? sevenZip : '7z',
+    ['e', zipPath, `-o${downloadsDir}`, exeName, '-y'],
+    {
+      stdio: 'ignore',
+    },
+  );
 } else {
   execFileSync('unzip', ['-j', '-o', zipPath, exeName, '-d', downloadsDir], { stdio: 'ignore' });
 }
@@ -92,8 +103,10 @@ const licensesDir = join(outDir, 'licenses');
 mkdirSync(licensesDir, { recursive: true });
 await downloadFile(
   `https://raw.githubusercontent.com/SteamRE/DepotDownloader/DepotDownloader_${version}/LICENSE`,
-  join(licensesDir, 'DepotDownloader-LICENSE.txt')
+  join(licensesDir, 'DepotDownloader-LICENSE.txt'),
 );
 
 const digest = createHash('sha256').update(readFileSync(destBinary)).digest('hex');
-console.log(`[depotdownloader] Bundled DepotDownloader ${version} for ${target} (sha256: ${digest})`);
+console.log(
+  `[depotdownloader] Bundled DepotDownloader ${version} for ${target} (sha256: ${digest})`,
+);

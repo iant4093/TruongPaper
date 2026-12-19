@@ -19,7 +19,14 @@ const initial = useAppStore.getState();
 
 beforeAll(() => {
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
-    () => new Proxy({}, { get: (_t, prop) => (prop === 'createRadialGradient' ? () => ({ addColorStop() {} }) : () => {}) }) as never
+    () =>
+      new Proxy(
+        {},
+        {
+          get: (_t, prop) =>
+            prop === 'createRadialGradient' ? () => ({ addColorStop() {} }) : () => {},
+        },
+      ) as never,
   );
   installBrowserPreviewMocksIfNeeded();
 });
@@ -34,13 +41,20 @@ afterEach(() => {
 
 const NEON = 'workshop:2841928371';
 const LOFI = 'workshop:1966389027';
-const nav = (label: string) => within(screen.getByRole('navigation', { name: 'Studio views' })).getByRole('button', { name: label });
+const nav = (label: string) =>
+  within(screen.getByRole('navigation', { name: 'Primary navigation' })).getByRole('button', {
+    name: label,
+  });
 const openApp = async () => {
-  await act(async () => { render(<App />); });
+  await act(async () => {
+    render(<App />);
+  });
   await screen.findByRole('button', { name: 'Details for Neon Rain City' });
 };
 const goto = async (label: string, heading: RegExp | string) => {
-  await act(async () => { fireEvent.click(nav(label)); });
+  await act(async () => {
+    fireEvent.click(nav(label));
+  });
   await screen.findByRole('heading', { level: 2, name: heading });
 };
 
@@ -48,22 +62,33 @@ describe('toasts and confirmations', () => {
   it('shows a toast, closes it after 4 seconds and keeps errors longer', async () => {
     vi.useFakeTimers();
     render(<FeedbackHost />);
-    act(() => { toast.success('Saved'); toast.error(new Error('Nope'), 'Could not save'); });
+    act(() => {
+      toast.success('Saved');
+      toast.error(new Error('Nope'), 'Could not save');
+    });
     expect(screen.getByText('Saved')).toBeTruthy();
     expect(screen.getByRole('alert').textContent).toContain('Could not save: Nope');
     // 4 seconds, plus the short fade out.
-    await act(async () => { await vi.advanceTimersByTimeAsync(4300); });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4300);
+    });
     expect(screen.queryByText('Saved')).toBeNull();
     expect(screen.getByRole('alert')).toBeTruthy();
-    await act(async () => { await vi.advanceTimersByTimeAsync(4100); });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4100);
+    });
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('runs Undo once and closes the toast', async () => {
     const undo = vi.fn();
     render(<FeedbackHost />);
-    act(() => { toast.info('Deleted', undo); });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Undo' })); });
+    act(() => {
+      toast.info('Deleted', undo);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+    });
     expect(undo).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(screen.queryByText('Deleted')).toBeNull());
   });
@@ -71,18 +96,30 @@ describe('toasts and confirmations', () => {
   it('confirmAction resolves true on confirm, false on cancel and on Escape', async () => {
     render(<FeedbackHost />);
     let result!: Promise<boolean>;
-    act(() => { result = confirmAction('Remove it?', 'Remove', 'This deletes files.'); });
+    act(() => {
+      result = confirmAction('Remove it?', 'Remove', 'This deletes files.');
+    });
     const dialog = screen.getByRole('alertdialog', { name: 'Remove it?' });
     expect(within(dialog).getByText('This deletes files.')).toBeTruthy();
-    await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: 'Remove' })); });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Remove' }));
+    });
     expect(await result).toBe(true);
 
-    act(() => { result = confirmAction('Again?', 'Do it'); });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Cancel' })); });
+    act(() => {
+      result = confirmAction('Again?', 'Do it');
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    });
     expect(await result).toBe(false);
 
-    act(() => { result = confirmAction('Third?', 'Do it'); });
-    await act(async () => { fireEvent.keyDown(document, { key: 'Escape' }); });
+    act(() => {
+      result = confirmAction('Third?', 'Do it');
+    });
+    await act(async () => {
+      fireEvent.keyDown(document, { key: 'Escape' });
+    });
     expect(await result).toBe(false);
     expect(screen.queryByRole('alertdialog')).toBeNull();
   });
@@ -92,85 +129,141 @@ describe('Library cards', () => {
   it('applies from the full-width button and confirms with a toast', async () => {
     await openApp();
     const before = useAppStore.getState().monitors[0].activeSource;
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Set as wallpaper: Lo-fi Train Window' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Set as wallpaper: Lo-fi Train Window' }));
+    });
     await waitFor(() => expect(useAppStore.getState().monitors[0].activeWallpaperId).toBe(LOFI));
     expect(await screen.findByText('Now showing Lo-fi Train Window')).toBeTruthy();
-    await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+    await act(async () => {
+      await useAppStore.getState().applyMonitorSource('DISPLAY-1', before);
+    });
   });
 
   it('no longer has a delete icon on tiles; removal is in the drawer behind a confirm', async () => {
     await openApp();
     expect(screen.queryByRole('button', { name: /^Delete / })).toBeNull();
     // Remove a throwaway import so the shared preview backend keeps its sample data.
-    await act(async () => { await useAppStore.getState().importLocalWallpaper('/Users/me/Videos/temp.mp4'); });
-    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Details for temp' })); });
+    await act(async () => {
+      await useAppStore.getState().importLocalWallpaper('/Users/me/Videos/temp.mp4');
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByRole('button', { name: 'Details for temp' }));
+    });
     const drawer = within(screen.getByRole('complementary', { name: 'Wallpaper details' }));
-    await act(async () => { fireEvent.click(drawer.getByRole('button', { name: /Remove from library/ })); });
+    await act(async () => {
+      fireEvent.click(drawer.getByRole('button', { name: /Remove from library/ }));
+    });
     const dialog = screen.getByRole('alertdialog');
     expect(within(dialog).getByText(/Remove “temp” from your library\?/)).toBeTruthy();
-    await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' })); });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    });
     expect(useAppStore.getState().wallpapers.some((w) => w.title === 'temp')).toBe(true);
 
-    await act(async () => { fireEvent.click(drawer.getByRole('button', { name: /Remove from library/ })); });
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Remove' })); });
-    await waitFor(() => expect(useAppStore.getState().wallpapers.some((w) => w.title === 'temp')).toBe(false));
+    await act(async () => {
+      fireEvent.click(drawer.getByRole('button', { name: /Remove from library/ }));
+    });
+    await act(async () => {
+      fireEvent.click(
+        within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Remove' }),
+      );
+    });
+    await waitFor(() =>
+      expect(useAppStore.getState().wallpapers.some((w) => w.title === 'temp')).toBe(false),
+    );
     expect(await screen.findByText('Removed temp')).toBeTruthy();
   });
 
   it('stars a wallpaper from a tile and filters the Library to favorites', async () => {
     await openApp();
     expect(screen.getByText('Favorites')).toBeTruthy();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Add Neon Rain City to favorites' })); });
-    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === NEON)?.isFavorite).toBe(true);
-    expect(screen.getByRole('button', { name: 'Remove Neon Rain City from favorites' }).getAttribute('aria-pressed')).toBe('true');
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Add Neon Rain City to favorites' }));
+    });
+    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === NEON)?.isFavorite).toBe(
+      true,
+    );
+    expect(
+      screen
+        .getByRole('button', { name: 'Remove Neon Rain City from favorites' })
+        .getAttribute('aria-pressed'),
+    ).toBe('true');
 
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Favorites/ })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /^Favorites/ }));
+    });
     const names = tileEls().map((b) => b.getAttribute('aria-label'));
     expect(names).toEqual(['Neon Rain City']);
 
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Remove Neon Rain City from favorites' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Remove Neon Rain City from favorites' }));
+    });
     expect(screen.getByText(/No favorites yet/)).toBeTruthy();
-    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === NEON)?.isFavorite).toBe(false);
+    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === NEON)?.isFavorite).toBe(
+      false,
+    );
   });
 
   it('stars from the details drawer', async () => {
     await openApp();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Lo-fi Train Window' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Details for Lo-fi Train Window' }));
+    });
     const drawer = within(screen.getByRole('complementary', { name: 'Wallpaper details' }));
-    await act(async () => { fireEvent.click(drawer.getByRole('button', { name: /Add to favorites/ })); });
-    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === LOFI)?.isFavorite).toBe(true);
+    await act(async () => {
+      fireEvent.click(drawer.getByRole('button', { name: /Add to favorites/ }));
+    });
+    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === LOFI)?.isFavorite).toBe(
+      true,
+    );
     expect(drawer.getByRole('button', { name: /Favorited/ })).toBeTruthy();
-    await act(async () => { fireEvent.click(drawer.getByRole('button', { name: /Favorited/ })); });
-    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === LOFI)?.isFavorite).toBe(false);
+    await act(async () => {
+      fireEvent.click(drawer.getByRole('button', { name: /Favorited/ }));
+    });
+    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === LOFI)?.isFavorite).toBe(
+      false,
+    );
   });
 
   it('shows a helpful message and a way out when a search matches nothing', async () => {
     await openApp();
-    fireEvent.change(screen.getByRole('searchbox', { name: 'Search library' }), { target: { value: 'zzzz' } });
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search library' }), {
+      target: { value: 'zzzz' },
+    });
     expect(await screen.findByText(/No matches for/)).toBeTruthy();
-    const empty = (await screen.findByText(/No matches for/)).closest('.empty-state') as HTMLElement;
+    const empty = (await screen.findByText(/No matches for/)).closest(
+      '.empty-state',
+    ) as HTMLElement;
     fireEvent.click(within(empty).getByRole('button', { name: 'Clear search' }));
     expect(screen.queryByText(/No matches for/)).toBeNull();
   });
 
   it('lists saved playlists under Playlists without a No matches box', async () => {
     await openApp();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Playlists \(/ })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /^Playlists \(/ }));
+    });
     expect(tileEls().length).toBeGreaterThan(0);
     expect(screen.queryByText(/No matches/)).toBeNull();
   });
 
   it('does not remember the search text between launches', async () => {
     await openApp();
-    fireEvent.change(screen.getByRole('searchbox', { name: 'Search library' }), { target: { value: 'neon' } });
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search library' }), {
+      target: { value: 'neon' },
+    });
     expect(JSON.parse(localStorage.getItem('truongpaper.library')!)).not.toHaveProperty('query');
   });
 
   it('guides an empty library to the Workshop', async () => {
     await openApp();
-    await act(async () => { useAppStore.setState({ wallpapers: [] }); });
+    await act(async () => {
+      useAppStore.setState({ wallpapers: [] });
+    });
     expect(screen.getByText(/Your library is empty/)).toBeTruthy();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Browse Workshop' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Browse Workshop' }));
+    });
     expect(await screen.findByRole('heading', { level: 2, name: 'Workshop' })).toBeTruthy();
   });
 });
@@ -194,10 +287,16 @@ describe('keyboard navigation in the grid', () => {
     const before = useAppStore.getState().monitors[0].activeSource;
     const target = tiles()[1];
     target.focus();
-    await act(async () => { fireEvent.keyDown(target, { key: 'Enter' }); });
+    await act(async () => {
+      fireEvent.keyDown(target, { key: 'Enter' });
+    });
     // The tile after Photography is a playlist, set straight from the Library.
-    await waitFor(() => expect(useAppStore.getState().monitors[0].activeSource.kind).toBe('playlist'));
-    await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+    await waitFor(() =>
+      expect(useAppStore.getState().monitors[0].activeSource.kind).toBe('playlist'),
+    );
+    await act(async () => {
+      await useAppStore.getState().applyMonitorSource('DISPLAY-1', before);
+    });
 
     (document.activeElement as HTMLElement).blur();
     fireEvent.keyDown(document.body, { key: '/' });
@@ -215,11 +314,33 @@ describe('VirtualGrid windowing', () => {
     realRect = HTMLElement.prototype.getBoundingClientRect;
     HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
       const top = this.getAttribute('role') === 'group' ? -scrollTop : 0;
-      return { top, bottom: top, left: 0, right: 0, width: 0, height: 0, x: 0, y: top, toJSON() {} } as DOMRect;
+      return {
+        top,
+        bottom: top,
+        left: 0,
+        right: 0,
+        width: 0,
+        height: 0,
+        x: 0,
+        y: top,
+        toJSON() {},
+      } as DOMRect;
     };
-    Object.defineProperty(HTMLElement.prototype, 'scrollTop', { configurable: true, get: () => scrollTop, set: (v: number) => { scrollTop = v; } });
-    Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => sizes.w });
-    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => sizes.h });
+    Object.defineProperty(HTMLElement.prototype, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (v: number) => {
+        scrollTop = v;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+      configurable: true,
+      get: () => sizes.w,
+    });
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+      configurable: true,
+      get: () => sizes.h,
+    });
   };
   const restoreSize = () => {
     HTMLElement.prototype.getBoundingClientRect = realRect;
@@ -230,11 +351,22 @@ describe('VirtualGrid windowing', () => {
   const items = Array.from({ length: 200 }, (_, i) => ({ id: `item-${i}`, title: `Item ${i}` }));
   const Harness = () => (
     <div data-testid="scroller" style={{ overflowY: 'auto', height: 600 }}>
-      <VirtualGrid items={items} getKey={(i) => i.id} label="Test grid"
+      <VirtualGrid
+        items={items}
+        getKey={(i) => i.id}
+        label="Test grid"
         renderItem={(item, cell) => (
-          <WallpaperCard id={item.id} title={item.title} preview={null} kind="Scene" canApply tabIndex={cell.tabIndex}
-            onApply={() => {}} />
-        )} />
+          <WallpaperCard
+            id={item.id}
+            title={item.title}
+            preview={null}
+            kind="Scene"
+            canApply
+            tabIndex={cell.tabIndex}
+            onApply={() => {}}
+          />
+        )}
+      />
     </div>
   );
 
@@ -254,7 +386,9 @@ describe('VirtualGrid windowing', () => {
       fireEvent.scroll(scroller);
       await waitFor(() => expect(rendered()[0].getAttribute('aria-label')).not.toBe('Item 0'));
       expect(rendered().length).toBeLessThan(40);
-    } finally { restoreSize(); }
+    } finally {
+      restoreSize();
+    }
   });
 
   it('keyboard End scrolls to and focuses a tile that was not rendered', async () => {
@@ -266,13 +400,32 @@ describe('VirtualGrid windowing', () => {
       first.focus();
       fireEvent.keyDown(first, { key: 'End' });
       fireEvent.scroll(screen.getByTestId('scroller'));
-      await waitFor(() => expect(document.activeElement?.getAttribute('aria-label')).toBe('Item 199'));
-    } finally { restoreSize(); }
+      await waitFor(() =>
+        expect(document.activeElement?.getAttribute('aria-label')).toBe('Item 199'),
+      );
+    } finally {
+      restoreSize();
+    }
   });
 
   it('renders small lists completely', () => {
-    render(<VirtualGrid items={items.slice(0, 20)} getKey={(i) => i.id} label="Small"
-      renderItem={(item) => <WallpaperCard id={item.id} title={item.title} preview={null} kind="Scene" canApply onApply={() => {}} />} />);
+    render(
+      <VirtualGrid
+        items={items.slice(0, 20)}
+        getKey={(i) => i.id}
+        label="Small"
+        renderItem={(item) => (
+          <WallpaperCard
+            id={item.id}
+            title={item.title}
+            preview={null}
+            kind="Scene"
+            canApply
+            onApply={() => {}}
+          />
+        )}
+      />,
+    );
     expect(tileEls()).toHaveLength(20);
   });
 });
@@ -286,23 +439,47 @@ describe('Displays: Shows picker', () => {
     const before = useAppStore.getState().monitors[0].activeSource;
     try {
       fireEvent.click(picker);
-      await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Playlist: Evening Mix' })); });
-      await waitFor(() => expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'playlist', playlistId: 'demo-playlist-1' }));
+      await act(async () => {
+        fireEvent.click(screen.getByRole('option', { name: 'Playlist: Evening Mix' }));
+      });
+      await waitFor(() =>
+        expect(useAppStore.getState().monitors[0].activeSource).toEqual({
+          kind: 'playlist',
+          playlistId: 'demo-playlist-1',
+        }),
+      );
       expect(await screen.findByText(/Monitor 1.* now shows Playlist: Evening Mix/)).toBeTruthy();
 
       fireEvent.click(screen.getByRole('combobox', { name: /Shows on Monitor 1/ }));
-      await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Lo-fi Train Window' })); });
-      await waitFor(() => expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: LOFI }));
+      await act(async () => {
+        fireEvent.click(screen.getByRole('option', { name: 'Lo-fi Train Window' }));
+      });
+      await waitFor(() =>
+        expect(useAppStore.getState().monitors[0].activeSource).toEqual({
+          kind: 'workshop',
+          wallpaperId: LOFI,
+        }),
+      );
 
       fireEvent.click(screen.getByRole('combobox', { name: /Shows on Monitor 1/ }));
-      await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Photos' })); });
-      await waitFor(() => expect(useAppStore.getState().monitors[0].activeSource.kind).toBe('photo_api'));
+      await act(async () => {
+        fireEvent.click(screen.getByRole('option', { name: 'Photos' }));
+      });
+      await waitFor(() =>
+        expect(useAppStore.getState().monitors[0].activeSource.kind).toBe('photo_api'),
+      );
 
       fireEvent.click(screen.getByRole('combobox', { name: /Shows on Monitor 1/ }));
-      await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'No wallpaper (system wallpaper)' })); });
-      await waitFor(() => expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'none' }));
+      await act(async () => {
+        fireEvent.click(screen.getByRole('option', { name: 'No wallpaper (system wallpaper)' }));
+      });
+      await waitFor(() =>
+        expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'none' }),
+      );
     } finally {
-      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+      await act(async () => {
+        await useAppStore.getState().applyMonitorSource('DISPLAY-1', before);
+      });
     }
   });
 });
@@ -312,12 +489,20 @@ describe('No wallpaper', () => {
     await openApp();
     const before = useAppStore.getState().monitors[0].activeSource;
     try {
-      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'No wallpaper' })); });
-      await waitFor(() => expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'none' }));
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'No wallpaper' }));
+      });
+      await waitFor(() =>
+        expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'none' }),
+      );
       expect(document.querySelector('.now-playing-title')?.textContent).toBe('No wallpaper');
-      expect((screen.getByRole('button', { name: 'No wallpaper' }) as HTMLButtonElement).disabled).toBe(true);
+      expect(
+        (screen.getByRole('button', { name: 'No wallpaper' }) as HTMLButtonElement).disabled,
+      ).toBe(true);
     } finally {
-      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+      await act(async () => {
+        await useAppStore.getState().applyMonitorSource('DISPLAY-1', before);
+      });
     }
   });
 });
@@ -326,48 +511,96 @@ describe('Playlists', () => {
   it('creates several playlists, shows which displays use them and deletes with undo', async () => {
     await openApp();
     await goto('Playlists', /^Playlists$/);
-    const evening = useAppStore.getState().playlists.find((p) => p.playlistId === 'demo-playlist-1')!;
-    await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-2', { kind: 'playlist', playlistId: 'demo-playlist-1' }); });
+    const evening = useAppStore
+      .getState()
+      .playlists.find((p) => p.playlistId === 'demo-playlist-1')!;
+    await act(async () => {
+      await useAppStore
+        .getState()
+        .applyMonitorSource('DISPLAY-2', { kind: 'playlist', playlistId: 'demo-playlist-1' });
+    });
     expect(await screen.findByText(/Playing on: Monitor 2/)).toBeTruthy();
     expect(screen.getByText(/Photos \+ wallpapers · 3 items · every 15 min/)).toBeTruthy();
 
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'New playlist' })); });
-    fireEvent.change(screen.getByRole('textbox', { name: 'Playlist name' }), { target: { value: 'Calm' } });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save playlist' })); });
-    await waitFor(() => expect(useAppStore.getState().playlists.map((p) => p.name)).toContain('Calm'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'New playlist' }));
+    });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Playlist name' }), {
+      target: { value: 'Calm' },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save playlist' }));
+    });
+    await waitFor(() =>
+      expect(useAppStore.getState().playlists.map((p) => p.name)).toContain('Calm'),
+    );
     expect(screen.getByText('Not used by any display')).toBeTruthy();
 
     // Rename an existing one.
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Edit Calm' })); });
-    fireEvent.change(screen.getByRole('textbox', { name: 'Playlist name' }), { target: { value: 'Calmer' } });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save playlist' })); });
-    await waitFor(() => expect(useAppStore.getState().playlists.map((p) => p.name)).toContain('Calmer'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Edit Calm' }));
+    });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Playlist name' }), {
+      target: { value: 'Calmer' },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save playlist' }));
+    });
+    await waitFor(() =>
+      expect(useAppStore.getState().playlists.map((p) => p.name)).toContain('Calmer'),
+    );
 
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Delete Calmer' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Delete Calmer' }));
+    });
     expect(screen.getByRole('alertdialog')).toBeTruthy();
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Delete playlist' })); });
-    await waitFor(() => expect(useAppStore.getState().playlists.map((p) => p.name)).not.toContain('Calmer'));
+    await act(async () => {
+      fireEvent.click(
+        within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Delete playlist' }),
+      );
+    });
+    await waitFor(() =>
+      expect(useAppStore.getState().playlists.map((p) => p.name)).not.toContain('Calmer'),
+    );
 
-    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Undo' })); });
-    await waitFor(() => expect(useAppStore.getState().playlists.map((p) => p.name)).toContain('Calmer'));
+    await act(async () => {
+      fireEvent.click(await screen.findByRole('button', { name: 'Undo' }));
+    });
+    await waitFor(() =>
+      expect(useAppStore.getState().playlists.map((p) => p.name)).toContain('Calmer'),
+    );
 
     // Deleting the playlist a display plays sends that display back to photos.
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Delete Evening Mix' })); });
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Delete playlist' })); });
-    await waitFor(() => expect(useAppStore.getState().monitors[1].activeSource.kind).toBe('photo_api'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Delete Evening Mix' }));
+    });
+    await act(async () => {
+      fireEvent.click(
+        within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Delete playlist' }),
+      );
+    });
+    await waitFor(() =>
+      expect(useAppStore.getState().monitors[1].activeSource.kind).toBe('photo_api'),
+    );
     // Put the shared sample data back for later tests.
     await act(async () => {
       await useAppStore.getState().savePlaylist(evening);
-      await useAppStore.getState().applyMonitorSource('DISPLAY-2', { kind: 'workshop', wallpaperId: NEON });
+      await useAppStore
+        .getState()
+        .applyMonitorSource('DISPLAY-2', { kind: 'workshop', wallpaperId: NEON });
     });
   });
 
   it('invites you to create the first playlist', async () => {
     await openApp();
     await goto('Playlists', /^Playlists$/);
-    await act(async () => { useAppStore.setState({ playlists: [] }); });
+    await act(async () => {
+      useAppStore.setState({ playlists: [] });
+    });
     expect(screen.getByText('No playlists yet.')).toBeTruthy();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Create your first playlist' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Create your first playlist' }));
+    });
     expect(screen.getByRole('textbox', { name: 'Playlist name' })).toBeTruthy();
   });
 
@@ -388,7 +621,9 @@ describe('Settings: backup & restore', () => {
   it('saves a backup through the save dialog', async () => {
     await openApp();
     await goto('Settings', /^Settings$/);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save backup/ })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Save backup/ }));
+    });
     expect(await screen.findByText('Backup saved')).toBeTruthy();
   });
 
@@ -397,20 +632,39 @@ describe('Settings: backup & restore', () => {
     await goto('Settings', /^Settings$/);
     const downloads: string[] = [];
     const real = useAppStore.getState().downloadWorkshopItem;
-    useAppStore.setState({ downloadWorkshopItem: async (id, source) => { downloads.push(id); return real(id, source); } });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Restore' })); });
+    useAppStore.setState({
+      downloadWorkshopItem: async (id, source) => {
+        downloads.push(id);
+        return real(id, source);
+      },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ }));
+    });
+    await act(async () => {
+      fireEvent.click(
+        within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Restore' }),
+      );
+    });
     const summary = await screen.findByText(/Restored settings, \d+ playlists?/);
     expect(summary.textContent).toMatch(/\d+ wallpapers?/);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Download missing (2)' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Download missing (2)' }));
+    });
     expect(downloads).toEqual(['3800000001', '3800000002']);
   });
 
   it('does not restore when the confirmation is cancelled', async () => {
     await openApp();
     await goto('Settings', /^Settings$/);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ }));
+    });
+    await act(async () => {
+      fireEvent.click(
+        within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' }),
+      );
+    });
     expect(screen.queryByText(/Restored/)).toBeNull();
   });
 
@@ -418,13 +672,23 @@ describe('Settings: backup & restore', () => {
     await openApp();
     useAppStore.setState({ steamAccount: 'ian' });
     await goto('Settings', /^Settings$/);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Sign out' })); });
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    });
+    await act(async () => {
+      fireEvent.click(
+        within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' }),
+      );
+    });
     expect(useAppStore.getState().steamAccount).toBe('ian');
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Match display' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Match display' }));
+    });
     expect(await screen.findByText('Saved')).toBeTruthy();
     expect(useAppStore.getState().settings!.fpsCap).toBe('display_native');
-    await act(async () => { await useAppStore.getState().updateSettings({ fpsCap: 60 }); });
+    await act(async () => {
+      await useAppStore.getState().updateSettings({ fpsCap: 60 });
+    });
   });
 });
 
@@ -432,11 +696,18 @@ describe('offline mode', () => {
   it('offers Retry now in Photography and the Library', async () => {
     await openApp();
     const retry = vi.fn(async () => {});
-    useAppStore.setState({ retryPhotoNow: retry, photoStatus: { ...useAppStore.getState().photoStatus!, offline: true } });
-    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Retry now' })); });
+    useAppStore.setState({
+      retryPhotoNow: retry,
+      photoStatus: { ...useAppStore.getState().photoStatus!, offline: true },
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByRole('button', { name: 'Retry now' }));
+    });
     expect(retry).toHaveBeenCalledTimes(1);
     await goto('Photography', /^Ian Truong Photography$/);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry now' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Retry now' }));
+    });
     expect(retry).toHaveBeenCalledTimes(2);
   });
 });
@@ -449,10 +720,20 @@ describe('Photography page', () => {
     expect(titles[0]).toBe('Current wallpaper');
     expect(screen.queryByRole('button', { name: 'Use photos here' })).toBeNull();
     const before = useAppStore.getState().monitors[0].activeSource;
-    await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', { kind: 'workshop', wallpaperId: LOFI }); });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Use photos here' })); });
-    await waitFor(() => expect(useAppStore.getState().monitors[0].activeSource.kind).toBe('photo_api'));
-    await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+    await act(async () => {
+      await useAppStore
+        .getState()
+        .applyMonitorSource('DISPLAY-1', { kind: 'workshop', wallpaperId: LOFI });
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Use photos here' }));
+    });
+    await waitFor(() =>
+      expect(useAppStore.getState().monitors[0].activeSource.kind).toBe('photo_api'),
+    );
+    await act(async () => {
+      await useAppStore.getState().applyMonitorSource('DISPLAY-1', before);
+    });
   });
 
   it('confirms before clearing the cache and renames the history reset', async () => {
@@ -460,22 +741,50 @@ describe('Photography page', () => {
     await goto('Photography', /^Ian Truong Photography$/);
     expect(screen.getByRole('button', { name: /Show all photos again/ })).toBeTruthy();
     expect(screen.queryByText(/API requests/)).toBeNull();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Clear cache/ })); });
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Clear cache/ }));
+    });
+    await act(async () => {
+      fireEvent.click(
+        within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' }),
+      );
+    });
     const bytes = useAppStore.getState().photoStatus!.cachedBytes;
     expect(bytes).toBeGreaterThan(0);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Clear cache/ })); });
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Clear cache' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Clear cache/ }));
+    });
+    await act(async () => {
+      fireEvent.click(
+        within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Clear cache' }),
+      );
+    });
     expect(await screen.findByText('Cache cleared')).toBeTruthy();
   });
 
   it('confirms before removing a saved album', async () => {
     await openApp();
-    useAppStore.setState({ savedAlbums: [{ albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: 'https://x', isEnabled: true, addedAt: 0 }] });
+    useAppStore.setState({
+      savedAlbums: [
+        {
+          albumSlug: 'cape-horn-11-7',
+          displayName: 'Cape Horn',
+          albumUrl: 'https://x',
+          isEnabled: true,
+          addedAt: 0,
+        },
+      ],
+    });
     await goto('Photography', /^Ian Truong Photography$/);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Remove Cape Horn' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Remove Cape Horn' }));
+    });
     expect(screen.getByRole('alertdialog')).toBeTruthy();
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
+    await act(async () => {
+      fireEvent.click(
+        within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' }),
+      );
+    });
     expect(useAppStore.getState().savedAlbums.length).toBe(1);
   });
 });
@@ -487,7 +796,9 @@ describe('Workshop page', () => {
     expect(screen.getByText('Not signed in to Steam.')).toBeTruthy();
     expect(screen.getAllByRole('button', { name: 'Sign in' })).toHaveLength(1);
     expect(screen.queryByRole('button', { name: 'Steam account' })).toBeNull();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Installed' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Installed' }));
+    });
     expect(screen.queryByText('Steam Account')).toBeNull();
     expect(screen.getByRole('button', { name: /Refresh library/ })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'From Steam app' })).toBeTruthy();
@@ -499,14 +810,22 @@ describe('Workshop page', () => {
     await goto('Workshop', /^Workshop$/);
     const input = await screen.findByRole('searchbox', { name: 'Search Steam Workshop' });
     const original = useAppStore.getState().inspectWorkshopUrl;
-    useAppStore.setState({ inspectWorkshopUrl: async () => { throw new Error('Steam login required'); } });
+    useAppStore.setState({
+      inspectWorkshopUrl: async () => {
+        throw new Error('Steam login required');
+      },
+    });
     fireEvent.change(input, { target: { value: '2841928371' } });
-    await act(async () => { fireEvent.submit(input.closest('form')!); });
+    await act(async () => {
+      fireEvent.submit(input.closest('form')!);
+    });
     expect(await screen.findByText('Steam login required')).toBeTruthy();
     expect(useAppStore.getState().authModalOpen).toBe(false);
     useAppStore.setState({ inspectWorkshopUrl: original });
     const signIn = screen.getAllByRole('button', { name: 'Sign in' });
-    await act(async () => { fireEvent.click(signIn[signIn.length - 1]); });
+    await act(async () => {
+      fireEvent.click(signIn[signIn.length - 1]);
+    });
     expect(useAppStore.getState().authModalOpen).toBe(true);
   });
 
@@ -524,20 +843,42 @@ describe('Workshop page', () => {
   it('shows an empty Installed tab with a way to browse', async () => {
     await openApp();
     await goto('Workshop', /^Workshop$/);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Installed' })); });
-    fireEvent.change(screen.getByRole('searchbox', { name: 'Search Workshop library' }), { target: { value: 'zzzz' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Installed' }));
+    });
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search Workshop library' }), {
+      target: { value: 'zzzz' },
+    });
     expect(screen.getByText('No installed wallpapers match.')).toBeTruthy();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Browse Discover' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Browse Discover' }));
+    });
     expect(await screen.findByRole('searchbox', { name: 'Search Steam Workshop' })).toBeTruthy();
   });
 
   it('retries or dismisses a failed download', async () => {
     await openApp();
     await goto('Workshop', /^Workshop$/);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Installed' })); });
-    await act(async () => { useAppStore.setState({ downloadsById: { '77': { workshopId: '77', title: 'Broken', progressPercent: 10, state: 'error', error: 'Disk full' } } }); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Installed' }));
+    });
+    await act(async () => {
+      useAppStore.setState({
+        downloadsById: {
+          '77': {
+            workshopId: '77',
+            title: 'Broken',
+            progressPercent: 10,
+            state: 'error',
+            error: 'Disk full',
+          },
+        },
+      });
+    });
     expect(screen.getByText('Disk full')).toBeTruthy();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Dismiss' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    });
     // Mock downloads started by earlier tests can still report progress, so check only this one.
     expect(useAppStore.getState().downloadsById['77']).toBeUndefined();
   });
@@ -549,23 +890,38 @@ describe('shell', () => {
     expect(document.querySelector('.breadcrumb')).toBeNull();
     expect(screen.getByText('Display:')).toBeTruthy();
     expect(screen.queryByText('Workspace')).toBeNull();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Neon Rain City' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Details for Neon Rain City' }));
+    });
     expect(document.querySelector('.inspector-scrim')).toBeTruthy();
   });
 
   it('explains why Next photo is unavailable', async () => {
     await openApp();
-    await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', { kind: 'workshop', wallpaperId: LOFI }); });
-    useAppStore.setState((s) => ({ photoStatus: { ...s.photoStatus!, currentPhotoByMonitor: { ...s.photoStatus!.currentPhotoByMonitor, 'DISPLAY-1': null } } }));
+    await act(async () => {
+      await useAppStore
+        .getState()
+        .applyMonitorSource('DISPLAY-1', { kind: 'workshop', wallpaperId: LOFI });
+    });
+    useAppStore.setState((s) => ({
+      photoStatus: {
+        ...s.photoStatus!,
+        currentPhotoByMonitor: { ...s.photoStatus!.currentPhotoByMonitor, 'DISPLAY-1': null },
+      },
+    }));
     const next = await screen.findByRole('button', { name: 'Next photo' });
     expect((next as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByText('Next is for photos and playlists.')).toBeTruthy();
-    await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', { kind: 'photo_api' }); });
+    await act(async () => {
+      await useAppStore.getState().applyMonitorSource('DISPLAY-1', { kind: 'photo_api' });
+    });
   });
 
   it('reports a failed debounced write as a toast', async () => {
     await openApp();
-    await act(async () => { useAppStore.setState({ writeError: 'Could not save the change: boom' }); });
+    await act(async () => {
+      useAppStore.setState({ writeError: 'Could not save the change: boom' });
+    });
     expect(await screen.findByText('Could not save the change: boom')).toBeTruthy();
     expect(useAppStore.getState().writeError).toBeNull();
   });
@@ -573,13 +929,22 @@ describe('shell', () => {
 
 describe('Tray popover', () => {
   it('uses a display dropdown, a bigger preview slot, wrapped errors and a retry for offline mode', async () => {
-    await act(async () => { render(<TrayApp />); });
+    await act(async () => {
+      render(<TrayApp />);
+    });
     await screen.findByRole('button', { name: 'Next photo' });
     expect(screen.getByRole('combobox', { name: 'Display' })).toBeTruthy();
     expect(screen.queryByRole('combobox', { name: /Transition/ })).toBeNull();
     const retry = vi.fn(async () => {});
-    await act(async () => { useAppStore.setState({ retryPhotoNow: retry, photoStatus: { ...useAppStore.getState().photoStatus!, offline: true } }); });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry now' })); });
+    await act(async () => {
+      useAppStore.setState({
+        retryPhotoNow: retry,
+        photoStatus: { ...useAppStore.getState().photoStatus!, offline: true },
+      });
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Retry now' }));
+    });
     expect(retry).toHaveBeenCalled();
   });
 });
@@ -588,7 +953,10 @@ describe('status banner and photo timer', () => {
   it('shows only the newest message in the sidebar, not as floating toasts', async () => {
     await openApp();
     const { toast } = await import('../src/store/feedback');
-    await act(async () => { toast.success('First'); toast.success('Saved'); });
+    await act(async () => {
+      toast.success('First');
+      toast.success('Saved');
+    });
     const banner = document.querySelector('.app-sidebar .status-banner');
     expect(banner?.textContent).toContain('Saved');
     expect(banner?.textContent).not.toContain('First');
@@ -600,7 +968,9 @@ describe('status banner and photo timer', () => {
     await goto('Photography', /^Ian Truong Photography$/);
     const picker = screen.getByRole('combobox', { name: 'Change photo every' });
     fireEvent.click(picker);
-    await act(async () => { fireEvent.click(screen.getByRole('option', { name: '5 min' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('option', { name: '5 min' }));
+    });
     expect(useAppStore.getState().settings!.rotationIntervalSeconds).toBe(300);
   });
 
@@ -613,7 +983,7 @@ describe('status banner and photo timer', () => {
     expect(options).toContain('Never (manual only)');
     expect(options).not.toContain('1 min');
     fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
-    const { PHOTO_ROTATION_INTERVALS, ROTATION_INTERVALS } = await import('../src/lib/format');
+    const { PHOTO_ROTATION_INTERVALS, ROTATION_INTERVALS } = await import('../src/lib/paperFormat');
     expect(ROTATION_INTERVALS.some((r) => r.seconds === 60)).toBe(true);
     expect(PHOTO_ROTATION_INTERVALS.every((r) => r.seconds === 0 || r.seconds >= 300)).toBe(true);
   });
@@ -625,11 +995,15 @@ describe('status banner and photo timer', () => {
     expect(picker.textContent).toContain('48 a day');
     expect(screen.queryByText(/Full-resolution originals/)).toBeNull();
     fireEvent.click(picker);
-    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Unlimited' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('option', { name: 'Unlimited' }));
+    });
     expect(useAppStore.getState().settings!.photoDownloadsPerDay).toBe(0);
     expect(screen.getByText(/Unlimited uses more of the photographer’s bandwidth/)).toBeTruthy();
     fireEvent.click(screen.getByRole('combobox', { name: 'New photos' }));
-    await act(async () => { fireEvent.click(screen.getByRole('option', { name: '48 a day' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('option', { name: '48 a day' }));
+    });
     expect(useAppStore.getState().settings!.photoDownloadsPerDay).toBe(48);
   });
 });
@@ -638,30 +1012,46 @@ describe('playlist form', () => {
   it('picks wallpapers from picture tiles and saves an own transition', async () => {
     await openApp();
     await goto('Playlists', /^Playlists$/);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /New playlist|Create your first playlist/ })); });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Wallpapers' })); });
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole('button', { name: /New playlist|Create your first playlist/ }),
+      );
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Wallpapers' }));
+    });
     const picks = within(screen.getByRole('group', { name: 'Wallpapers in this playlist' }));
     const first = picks.getAllByRole('button')[0];
-    await act(async () => { fireEvent.click(first); });
+    await act(async () => {
+      fireEvent.click(first);
+    });
     expect(first.getAttribute('aria-pressed')).toBe('true');
     fireEvent.click(screen.getByRole('combobox', { name: 'Playlist transition' }));
-    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Crossfade' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('option', { name: 'Crossfade' }));
+    });
     expect(screen.getByRole('combobox', { name: 'Playlist effect length' })).toBeTruthy();
     const before = useAppStore.getState().playlists.length;
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save playlist' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save playlist' }));
+    });
     const saved = useAppStore.getState().playlists;
     expect(saved.length).toBe(before + 1);
     const created = saved.find((p) => p.name === 'New playlist')!;
     expect(created.transition?.type).toBe('crossfade');
     expect(created.items.some((i) => i.kind === 'workshop')).toBe(true);
-    await act(async () => { await useAppStore.getState().deletePlaylist(created.playlistId); });
+    await act(async () => {
+      await useAppStore.getState().deletePlaylist(created.playlistId);
+    });
   });
 
   it('sets the photo transition from Photography', async () => {
     await openApp();
     await goto('Photography', /^Ian Truong Photography$/);
     fireEvent.click(screen.getByRole('combobox', { name: 'Photo transition' }));
-    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Blur dissolve' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('option', { name: 'Blur dissolve' }));
+    });
     expect(useAppStore.getState().settings!.transitionType).toBe('blur_dissolve');
   });
 });

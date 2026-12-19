@@ -9,7 +9,10 @@ vi.mock('@tauri-apps/api/core', () => ({
   invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args),
   convertFileSrc: (p: string) => p,
 }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => vi.fn()), emit: vi.fn(async () => undefined) }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async () => vi.fn()),
+  emit: vi.fn(async () => undefined),
+}));
 
 import { useModalFocus } from '../src/lib/useModalFocus';
 import { FeedbackHost } from '../src/components/Feedback';
@@ -48,9 +51,16 @@ describe('useModalFocus', () => {
 
   it('one Escape closes only the confirm dialog opened over a modal', async () => {
     const onClose = vi.fn();
-    render(<><Dialog onClose={onClose} /><FeedbackHost /></>);
+    render(
+      <>
+        <Dialog onClose={onClose} />
+        <FeedbackHost />
+      </>,
+    );
     let answer: Promise<boolean> | undefined;
-    act(() => { answer = confirmAction('Sure?', 'Yes'); });
+    act(() => {
+      answer = confirmAction('Sure?', 'Yes');
+    });
     fireEvent.keyDown(document, { key: 'Escape' });
     await expect(answer).resolves.toBe(false);
     expect(onClose).not.toHaveBeenCalled();
@@ -62,8 +72,13 @@ describe('useModalFocus', () => {
 describe('store', () => {
   it('rolls the optimistic setting back when the write and the re-read both fail', async () => {
     useAppStore.setState({ settings: { fpsCap: 30 } as never });
-    invokeMock.mockImplementation(async (cmd: string) => { if (String(cmd).startsWith('settings_')) throw new Error('down'); return null; });
-    await expect(useAppStore.getState().updateSettings({ fpsCap: 99 } as never)).rejects.toThrow('down');
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (String(cmd).startsWith('settings_')) throw new Error('down');
+      return null;
+    });
+    await expect(useAppStore.getState().updateSettings({ fpsCap: 99 } as never)).rejects.toThrow(
+      'down',
+    );
     expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 30 });
   });
 

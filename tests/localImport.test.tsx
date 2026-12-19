@@ -3,14 +3,21 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 const invokeMock = vi.fn();
 const openMock = vi.fn();
-vi.mock('@tauri-apps/api/core', () => ({ invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args), convertFileSrc: (p: string) => p }));
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args),
+  convertFileSrc: (p: string) => p,
+}));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: (opts: unknown) => openMock(opts) }));
 import { LocalImport } from '../src/components/LocalImport';
 import { useAppStore } from '../src/store/useAppStore';
 import type { WallpaperItem } from '../src/types/ipc';
 
-const item = { wallpaperId: 'local:clip-1234abcd', title: 'clip', type: 'video' } as unknown as WallpaperItem;
+const item = {
+  wallpaperId: 'local:clip-1234abcd',
+  title: 'clip',
+  type: 'video',
+} as unknown as WallpaperItem;
 const initial = useAppStore.getState();
 beforeEach(() => {
   useAppStore.setState(initial, true);
@@ -25,8 +32,15 @@ it('imports a chosen video and selects it', async () => {
   openMock.mockResolvedValue('/Users/me/clip.mp4');
   render(<LocalImport onStatus={status} />);
   fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
-  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
-  expect(openMock).toHaveBeenCalledWith(expect.objectContaining({ directory: false, filters: [{ name: 'Video', extensions: ['mp4', 'webm', 'mov', 'mkv'] }] }));
+  await act(async () => {
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' }));
+  });
+  expect(openMock).toHaveBeenCalledWith(
+    expect.objectContaining({
+      directory: false,
+      filters: [{ name: 'Video', extensions: ['mp4', 'webm', 'mov', 'mkv'] }],
+    }),
+  );
   expect(invokeMock).toHaveBeenCalledWith('library_import_local', { path: '/Users/me/clip.mp4' });
   const state = useAppStore.getState();
   expect(state.selectedWallpaperId).toBe('local:clip-1234abcd');
@@ -38,7 +52,9 @@ it('opens a directory picker for folders and does nothing when cancelled', async
   openMock.mockResolvedValue(null);
   render(<LocalImport />);
   fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
-  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Folder with project.json' })); });
+  await act(async () => {
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Folder with project.json' }));
+  });
   expect(openMock).toHaveBeenCalledWith(expect.objectContaining({ directory: true }));
   expect(invokeMock).not.toHaveBeenCalled();
 });
@@ -49,7 +65,9 @@ it('reports import errors', async () => {
   invokeMock.mockRejectedValue('That folder has no project.json.');
   render(<LocalImport onStatus={status} />);
   fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
-  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Folder with project.json' })); });
+  await act(async () => {
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Folder with project.json' }));
+  });
   expect(status).toHaveBeenLastCalledWith('That folder has no project.json.');
 });
 
@@ -58,7 +76,10 @@ it('shows the two choices in a menu that closes on Escape', () => {
   const trigger = screen.getByRole('button', { name: /Import from computer/ });
   expect(screen.queryByRole('menu')).toBeNull();
   fireEvent.click(trigger);
-  expect(screen.getAllByRole('menuitem').map((i) => i.textContent)).toEqual(['Folder with project.json', 'Video file']);
+  expect(screen.getAllByRole('menuitem').map((i) => i.textContent)).toEqual([
+    'Folder with project.json',
+    'Video file',
+  ]);
   fireEvent.keyDown(document, { key: 'Escape' });
   expect(screen.queryByRole('menu')).toBeNull();
 });

@@ -31,7 +31,10 @@ export class WorkshopPager {
   private inflight: Promise<void> | null = null;
 
   /** `onItems` gets each batch of newly read results, e.g. to warm their thumbnails. */
-  constructor(private readonly fetchSteamPage: FetchSteamPage, private readonly onItems?: (items: WorkshopBrowseItem[]) => void) {}
+  constructor(
+    private readonly fetchSteamPage: FetchSteamPage,
+    private readonly onItems?: (items: WorkshopBrowseItem[]) => void,
+  ) {}
 
   async load(query: WorkshopBrowseQuery): Promise<WorkshopBrowsePage> {
     const { page, ...filters } = query;
@@ -43,19 +46,34 @@ export class WorkshopPager {
       offset = 0;
     }
     const generation = this.generation;
-    for (let n = 0; this.items.length < offset + WORKSHOP_PAGE_SIZE && this.canReadMore() && n < MAX_FETCHES_PER_PAGE; n++) {
+    for (
+      let n = 0;
+      this.items.length < offset + WORKSHOP_PAGE_SIZE &&
+      this.canReadMore() &&
+      n < MAX_FETCHES_PER_PAGE;
+      n++
+    ) {
       await this.readNext(filters);
-      if (generation !== this.generation) throw new Error('A newer Workshop request replaced this one');
+      if (generation !== this.generation)
+        throw new Error('A newer Workshop request replaced this one');
     }
     const items = this.items.slice(offset, offset + WORKSHOP_PAGE_SIZE);
     // Read the next Steam page now, so the next page is ready when it is opened.
     if (this.items.length < offset + WORKSHOP_PAGE_SIZE * 2 && this.canReadMore()) {
-      this.readNext(filters).catch(() => { /* the next load reads it again and shows the error */ });
+      this.readNext(filters).catch(() => {
+        /* the next load reads it again and shows the error */
+      });
     }
     const lastPage = this.exhausted
       ? this.firstPage + Math.max(1, Math.ceil(this.items.length / WORKSHOP_PAGE_SIZE)) - 1
       : Math.max(page, this.steamTotalPages);
-    return { items, page, totalPages: Math.max(page, lastPage), totalItems: this.totalItems, tagGroups: this.tagGroups };
+    return {
+      items,
+      page,
+      totalPages: Math.max(page, lastPage),
+      totalItems: this.totalItems,
+      tagGroups: this.tagGroups,
+    };
   }
 
   private reset(key: string, page: number) {
@@ -77,24 +95,26 @@ export class WorkshopPager {
     if (this.inflight) return this.inflight;
     const generation = this.generation;
     const steamPage = this.nextSteamPage;
-    const request = this.fetchSteamPage({ ...filters, page: steamPage }).then((result) => {
-      if (generation !== this.generation) return;
-      const added: WorkshopBrowseItem[] = [];
-      for (const item of result.items) {
-        if (this.seen.has(item.workshopId)) continue; // Steam's order can shift between requests.
-        this.seen.add(item.workshopId);
-        added.push(item);
-      }
-      this.items.push(...added);
-      if (added.length) this.onItems?.(added);
-      this.nextSteamPage = steamPage + 1;
-      this.steamTotalPages = result.totalPages;
-      this.totalItems = result.totalItems;
-      if (result.tagGroups.length) this.tagGroups = result.tagGroups;
-      if (steamPage >= result.totalPages) this.exhausted = true;
-    }).finally(() => {
-      if (this.inflight === request) this.inflight = null;
-    });
+    const request = this.fetchSteamPage({ ...filters, page: steamPage })
+      .then((result) => {
+        if (generation !== this.generation) return;
+        const added: WorkshopBrowseItem[] = [];
+        for (const item of result.items) {
+          if (this.seen.has(item.workshopId)) continue; // Steam's order can shift between requests.
+          this.seen.add(item.workshopId);
+          added.push(item);
+        }
+        this.items.push(...added);
+        if (added.length) this.onItems?.(added);
+        this.nextSteamPage = steamPage + 1;
+        this.steamTotalPages = result.totalPages;
+        this.totalItems = result.totalItems;
+        if (result.tagGroups.length) this.tagGroups = result.tagGroups;
+        if (steamPage >= result.totalPages) this.exhausted = true;
+      })
+      .finally(() => {
+        if (this.inflight === request) this.inflight = null;
+      });
     this.inflight = request;
     return request;
   }
@@ -106,7 +126,11 @@ export class WorkshopPager {
  * can't be decoded ahead (tests).
  */
 export function preloadImages(urls: string[], timeoutMs: number): Promise<void> {
-  if (typeof Image === 'undefined' || typeof HTMLImageElement === 'undefined' || !('decode' in HTMLImageElement.prototype)) {
+  if (
+    typeof Image === 'undefined' ||
+    typeof HTMLImageElement === 'undefined' ||
+    !('decode' in HTMLImageElement.prototype)
+  ) {
     return Promise.resolve();
   }
   const loads = urls.filter(Boolean).map((url) => {
@@ -116,6 +140,10 @@ export function preloadImages(urls: string[], timeoutMs: number): Promise<void> 
     return img.decode().catch(() => undefined);
   });
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<void>((done) => { timer = setTimeout(done, timeoutMs); });
-  return Promise.race([Promise.all(loads).then(() => undefined), timeout]).finally(() => clearTimeout(timer));
+  const timeout = new Promise<void>((done) => {
+    timer = setTimeout(done, timeoutMs);
+  });
+  return Promise.race([Promise.all(loads).then(() => undefined), timeout]).finally(() =>
+    clearTimeout(timer),
+  );
 }

@@ -4,7 +4,10 @@ import type { AppSettings, PhotoCaptionParts } from '../types/ipc';
 /** The caption scope that edits the default every display follows. */
 export const ALL_DISPLAYS = '';
 
-type CaptionSettings = Pick<AppSettings, 'photoShowTime' | 'photoShowAlbum' | 'photoShowExif' | 'photoCaptionByMonitor'>;
+type CaptionSettings = Pick<
+  AppSettings,
+  'photoShowTime' | 'photoShowAlbum' | 'photoShowExif' | 'photoCaptionByMonitor'
+>;
 
 export const defaultCaption = (s: CaptionSettings | null | undefined): PhotoCaptionParts => ({
   time: s?.photoShowTime ?? false,
@@ -13,14 +16,18 @@ export const defaultCaption = (s: CaptionSettings | null | undefined): PhotoCapt
 });
 
 /** Displays with their own caption choice. */
-export const captionOverrides = (s: CaptionSettings | null | undefined): Record<string, PhotoCaptionParts> =>
-  s?.photoCaptionByMonitor ?? {};
+export const captionOverrides = (
+  s: CaptionSettings | null | undefined,
+): Record<string, PhotoCaptionParts> => s?.photoCaptionByMonitor ?? {};
 
 export const hasOwnCaption = (s: CaptionSettings | null | undefined, monitorId: string): boolean =>
   monitorId !== ALL_DISPLAYS && monitorId in captionOverrides(s);
 
 /** What `monitorId` shows (`ALL_DISPLAYS`: the default). */
-export const captionFor = (s: CaptionSettings | null | undefined, monitorId: string): PhotoCaptionParts =>
+export const captionFor = (
+  s: CaptionSettings | null | undefined,
+  monitorId: string,
+): PhotoCaptionParts =>
   (monitorId !== ALL_DISPLAYS && captionOverrides(s)[monitorId]) || defaultCaption(s);
 
 /** Settings patch that sets one part of the caption for `monitorId` (or the default). */
@@ -31,7 +38,9 @@ export const captionPatch = (
   on: boolean,
 ): Partial<AppSettings> => {
   if (monitorId === ALL_DISPLAYS) {
-    const key = ({ time: 'photoShowTime', album: 'photoShowAlbum', exif: 'photoShowExif' } as const)[part];
+    const key = (
+      { time: 'photoShowTime', album: 'photoShowAlbum', exif: 'photoShowExif' } as const
+    )[part];
     return { [key]: on };
   }
   const parts = { ...captionFor(s, monitorId), [part]: on };

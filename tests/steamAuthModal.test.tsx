@@ -5,7 +5,8 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 
 const invokeMock = vi.fn(async (cmd: string, _args?: unknown): Promise<unknown> =>
   // Real sign-ins wait for the phone or a Steam Guard code, so keep them pending.
-  cmd.startsWith('steam_login') ? new Promise(() => {}) : null);
+  cmd.startsWith('steam_login') ? new Promise(() => {}) : null,
+);
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args),
   convertFileSrc: (p: string) => p,
@@ -36,7 +37,7 @@ beforeEach(() => {
     },
   };
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
-    () => ctx as unknown as CanvasRenderingContext2D
+    () => ctx as unknown as CanvasRenderingContext2D,
   );
 });
 afterEach(() => {
@@ -69,7 +70,9 @@ describe('<SteamAuthModal />', () => {
       render(<SteamAuthModal />);
     });
     expect(invokeMock).not.toHaveBeenCalled();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Show QR code' }));
+    });
     expect(invokeMock).toHaveBeenCalledWith('steam_login_qr', undefined);
     expect(screen.getByText('Generating Steam QR session...')).toBeTruthy();
   });
@@ -92,7 +95,9 @@ describe('<SteamAuthModal />', () => {
     const [background, ...modules] = ctx.rects;
     expect(background).toEqual({ style: '#ffffff', x: 0, y: 0, w: 55, h: 55 });
     const expected = matrix.flatMap((row, r) =>
-      row.flatMap((on, c) => (on ? [{ style: '#090b12', x: (c + 4) * 5, y: (r + 4) * 5, w: 5, h: 5 }] : []))
+      row.flatMap((on, c) =>
+        on ? [{ style: '#090b12', x: (c + 4) * 5, y: (r + 4) * 5, w: 5, h: 5 }] : [],
+      ),
     );
     expect(modules).toEqual(expected);
     expect(invokeMock).not.toHaveBeenCalled();
@@ -123,13 +128,18 @@ describe('<SteamAuthModal />', () => {
     await act(async () => {
       fireEvent.click(screen.getByText('Sign In'));
     });
-    expect(invokeMock).toHaveBeenCalledWith('steam_login_credentials', { username: 'ian', password: 'pw' });
+    expect(invokeMock).toHaveBeenCalledWith('steam_login_credentials', {
+      username: 'ian',
+      password: 'pw',
+    });
 
     await act(async () => {
       useAppStore.setState({ need2Fa: { kind: 'email', prompt: 'Check your email' } });
     });
     expect(screen.getByText('Check your email')).toBeTruthy();
-    fireEvent.change(screen.getByPlaceholderText('Email Steam Guard Code'), { target: { value: 'AB12C' } });
+    fireEvent.change(screen.getByPlaceholderText('Email Steam Guard Code'), {
+      target: { value: 'AB12C' },
+    });
     await act(async () => {
       fireEvent.click(screen.getByText('Verify code'));
     });
@@ -143,7 +153,11 @@ describe('<SteamAuthModal />', () => {
       render(<SteamAuthModal />);
     });
     fireEvent.click(screen.getByText('Close'));
-    expect(useAppStore.getState()).toMatchObject({ authModalOpen: false, qrMatrix: null, need2Fa: null });
+    expect(useAppStore.getState()).toMatchObject({
+      authModalOpen: false,
+      qrMatrix: null,
+      need2Fa: null,
+    });
   });
 
   it('Close stops a running QR sign-in', async () => {
@@ -151,7 +165,9 @@ describe('<SteamAuthModal />', () => {
       useAppStore.setState({ authModalOpen: true });
       render(<SteamAuthModal />);
     });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Show QR code' }));
+    });
     expect(useAppStore.getState().steamSigningIn).toBe(true);
     fireEvent.click(screen.getByText('Close'));
     expect(invokeMock).toHaveBeenCalledWith('steam_cancel_login', undefined);
@@ -160,13 +176,26 @@ describe('<SteamAuthModal />', () => {
 
   it('closes and shows the account after the phone approves', async () => {
     let approve: (account: string) => void = () => {};
-    invokeMock.mockImplementationOnce(() => new Promise((resolve) => { approve = resolve; }));
+    invokeMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          approve = resolve;
+        }),
+    );
     await act(async () => {
       useAppStore.setState({ authModalOpen: true });
       render(<SteamAuthModal />);
     });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
-    await act(async () => { approve('ian'); });
-    expect(useAppStore.getState()).toMatchObject({ authModalOpen: false, steamAccount: 'ian', steamSigningIn: false });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Show QR code' }));
+    });
+    await act(async () => {
+      approve('ian');
+    });
+    expect(useAppStore.getState()).toMatchObject({
+      authModalOpen: false,
+      steamAccount: 'ian',
+      steamSigningIn: false,
+    });
   });
 });

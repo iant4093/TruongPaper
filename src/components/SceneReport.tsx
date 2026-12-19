@@ -6,7 +6,11 @@ export const SceneReport: React.FC<{ messages: string[] | undefined }> = ({ mess
   return (
     <details className="scene-report">
       <summary>Scene report ({messages.length})</summary>
-      <ul>{messages.map((message, index) => <li key={`${index}:${message}`}>{message}</li>)}</ul>
+      <ul>
+        {messages.map((message, index) => (
+          <li key={`${index}:${message}`}>{message}</li>
+        ))}
+      </ul>
     </details>
   );
 };

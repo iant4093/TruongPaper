@@ -8,7 +8,9 @@ let progressHandler: ProgressHandler | null = null;
 const unlistenMock = vi.fn();
 
 const messageMock = vi.fn(async (_text: string, _options?: unknown) => {});
-vi.mock('@tauri-apps/plugin-dialog', () => ({ message: (text: string, options?: unknown) => messageMock(text, options) }));
+vi.mock('@tauri-apps/plugin-dialog', () => ({
+  message: (text: string, options?: unknown) => messageMock(text, options),
+}));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: (...a: unknown[]) => invokeMock(...a) }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: () => getVersionMock() }));
 vi.mock('@tauri-apps/api/event', () => ({
@@ -28,9 +30,12 @@ async function freshModule(): Promise<UpdatesModule> {
 const UPDATE = {
   version: '1.1.0',
   currentVersion: '1.0.0',
-  date: '2025-01-02T00:00:00Z',
+  date: null,
   notes: 'Faster Liquid Glass transitions',
 };
+/** What `check_update_feed` answers. */
+const FEED = { available: true, version: UPDATE.version, notes: UPDATE.notes };
+const NO_UPDATE = { available: false, version: null, notes: null };
 
 /** Routes `invoke` by command; `feed` answers `check_update_feed`. */
 function backend(feed: () => unknown, install: () => unknown = async () => undefined) {
@@ -59,7 +64,7 @@ describe('services/updates', () => {
 
   it('returns null and notifies listeners when no update is available', async () => {
     const m = await freshModule();
-    backend(() => null);
+    backend(() => NO_UPDATE);
     const seen: unknown[] = [];
     m.onUpdateChange((u) => seen.push(u));
     await expect(m.checkForUpdate()).resolves.toBeNull();
@@ -70,7 +75,7 @@ describe('services/updates', () => {
 
   it('keeps an available update and lets listeners unsubscribe', async () => {
     const m = await freshModule();
-    backend(() => UPDATE);
+    backend(() => FEED);
     const listener = vi.fn();
     const off = m.onUpdateChange(listener);
     const info = await m.checkForUpdate();
@@ -88,7 +93,7 @@ describe('services/updates', () => {
     backend(() => {
       calls += 1;
       if (calls === 1) throw 'network';
-      return UPDATE;
+      return FEED;
     });
     const p = m.checkForUpdate();
     await vi.advanceTimersByTimeAsync(1500);
@@ -105,7 +110,9 @@ describe('services/updates', () => {
       throw 'boom';
     });
     const p = m.checkForUpdate();
-    const assertion = expect(p).rejects.toThrow('No update feed is available yet. In-app updates start when a release is published.');
+    const assertion = expect(p).rejects.toThrow(
+      'No update feed is available yet. In-app updates start when a release is published.',
+    );
     await vi.advanceTimersByTimeAsync(1500);
     await assertion;
   });
@@ -131,7 +138,7 @@ describe('services/updates', () => {
   it('installs in Rust and passes the download progress on', async () => {
     const m = await freshModule();
     backend(
-      () => UPDATE,
+      () => FEED,
       async () => {
         progressHandler?.({ payload: { downloaded: 100, total: 300 } });
         progressHandler?.({ payload: { downloaded: 300, total: 300 } });
@@ -151,23 +158,30 @@ describe('services/updates', () => {
   it('relaunches (wallpapers come back) and reports the error when install fails', async () => {
     const m = await freshModule();
     backend(
-      () => UPDATE,
+      () => FEED,
       () => {
         throw { message: 'admin prompt cancelled', hostsStopped: true };
       },
     );
     await m.checkForUpdate();
     await expect(m.installUpdate(() => {})).rejects.toThrow('admin prompt cancelled');
-    expect(messageMock).toHaveBeenCalledWith(expect.stringContaining('admin prompt cancelled'), expect.anything());
+    expect(messageMock).toHaveBeenCalledWith(
+      expect.stringContaining('admin prompt cancelled'),
+      expect.anything(),
+    );
     expect(invokeMock).toHaveBeenCalledWith('restart_app_after_update');
   });
 
   it('does not relaunch when macOS could not put the previous app back', async () => {
     const m = await freshModule();
     backend(
-      () => UPDATE,
+      () => FEED,
       () => {
-        throw { message: 'failed to install the update and to restore the previous app, which was left at /tmp/x', hostsStopped: true };
+        throw {
+          message:
+            'failed to install the update and to restore the previous app, which was left at /tmp/x',
+          hostsStopped: true,
+        };
       },
     );
     await m.checkForUpdate();
@@ -179,7 +193,7 @@ describe('services/updates', () => {
   it('keeps the wallpapers running when the download fails', async () => {
     const m = await freshModule();
     backend(
-      () => UPDATE,
+      () => FEED,
       () => {
         throw { message: 'network down', hostsStopped: false };
       },

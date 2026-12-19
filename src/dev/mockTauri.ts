@@ -24,7 +24,12 @@ import type {
 } from '../types/ipc';
 
 /** Commands added after the registry; kept in one block so the registry list stays untouched. */
-type ExtraCommand = 'library_set_favorite' | 'playlist_delete' | 'backup_export' | 'backup_import' | 'photo_retry_now';
+type ExtraCommand =
+  | 'library_set_favorite'
+  | 'playlist_delete'
+  | 'backup_export'
+  | 'backup_import'
+  | 'photo_retry_now';
 
 type Args = Record<string, unknown>;
 type Emitter = (event: string, payload: unknown) => void;
@@ -140,9 +145,20 @@ function sceneProject(): ProjectJsonSchema {
           condition: 'enable_rain.value == true && weather_mode.value != 0',
         },
         group_look: { type: 'group', text: 'Look', order: 10 },
-        schemecolor: { type: 'color', text: 'ui_browse_properties_scheme_color', order: 11, value: '0.14902 0.45098 0.85098' },
+        schemecolor: {
+          type: 'color',
+          text: 'ui_browse_properties_scheme_color',
+          order: 11,
+          value: '0.14902 0.45098 0.85098',
+        },
         show_clock: { type: 'bool', text: 'Show Clock', order: 12, value: true },
-        clock_label: { type: 'textinput', text: 'Clock Caption', order: 13, value: 'Seattle', condition: 'show_clock.value' },
+        clock_label: {
+          type: 'textinput',
+          text: 'Clock Caption',
+          order: 13,
+          value: 'Seattle',
+          condition: 'show_clock.value',
+        },
         custom_logo: { type: 'file', text: 'Custom Logo', order: 14, value: '' },
       },
     },
@@ -158,12 +174,20 @@ function initialWallpapers(): WallpaperItem[] {
       title: scene.title,
       type: 'scene',
       previewPath: svgThumb('#7c3aed', '#0ea5e9', 'Neon Rain City'),
-      installDir: '/Users/demo/Library/Application Support/Steam/steamapps/workshop/content/431960/2841928371',
+      installDir:
+        '/Users/demo/Library/Application Support/Steam/steamapps/workshop/content/431960/2841928371',
       bytes: 160 * MB,
       audioReactive: true,
       windowsOnly: false,
       projectJson: scene,
-      userProperties: { weather_mode: 1, enable_rain: true, rain_speed: 1.2, schemecolor: '0.14902 0.45098 0.85098', show_clock: true, clock_label: 'Seattle' },
+      userProperties: {
+        weather_mode: 1,
+        enable_rain: true,
+        rain_speed: 1.2,
+        schemecolor: '0.14902 0.45098 0.85098',
+        show_clock: true,
+        clock_label: 'Seattle',
+      },
       adjustments: { ...DEFAULT_ADJUSTMENTS },
       isFavorite: false,
     },
@@ -177,7 +201,13 @@ function initialWallpapers(): WallpaperItem[] {
       bytes: 84 * MB,
       audioReactive: false,
       windowsOnly: false,
-      projectJson: { title: 'Lo-fi Train Window', type: 'video', file: 'train.mp4', tags: ['Video', 'Relaxing'], general: { properties: {} } },
+      projectJson: {
+        title: 'Lo-fi Train Window',
+        type: 'video',
+        file: 'train.mp4',
+        tags: ['Video', 'Relaxing'],
+        general: { properties: {} },
+      },
       userProperties: {},
       adjustments: { ...DEFAULT_ADJUSTMENTS, volume: 0.3 },
       isFavorite: false,
@@ -219,7 +249,13 @@ function initialWallpapers(): WallpaperItem[] {
       bytes: 210 * MB,
       audioReactive: false,
       windowsOnly: true,
-      projectJson: { title: 'Desktop Aquarium (EXE)', type: 'application', file: 'aquarium.exe', tags: ['Application'], general: { properties: {} } },
+      projectJson: {
+        title: 'Desktop Aquarium (EXE)',
+        type: 'application',
+        file: 'aquarium.exe',
+        tags: ['Application'],
+        general: { properties: {} },
+      },
       userProperties: {},
       adjustments: { ...DEFAULT_ADJUSTMENTS },
       isFavorite: false,
@@ -247,7 +283,7 @@ export interface MockBackend {
  */
 export function createMockBackend(
   emitEvent: Emitter = () => {},
-  schedule: (fn: () => void, ms: number) => void = (fn, ms) => void setTimeout(fn, ms)
+  schedule: (fn: () => void, ms: number) => void = (fn, ms) => void setTimeout(fn, ms),
 ): MockBackend {
   let photoSeq = 0;
   const makePhoto = (overrides: Partial<PhotoItem> = {}): PhotoItem => {
@@ -303,7 +339,10 @@ export function createMockBackend(
   const current2 = makePhoto({ lastShownAt: Date.now() - 200_000 });
   const favorites = new Map([[current1.id, current1]]);
   let queue: PhotoItem[] = Array.from({ length: 5 }, () => makePhoto());
-  let currentByMonitor: Record<string, PhotoItem | null> = { 'DISPLAY-1': current1, 'DISPLAY-2': current2 };
+  let currentByMonitor: Record<string, PhotoItem | null> = {
+    'DISPLAY-1': current1,
+    'DISPLAY-2': current2,
+  };
   let filterMode: FilterMode = 'featured';
   let featuredOnly = true;
   let historyCount = 14;
@@ -384,7 +423,11 @@ export function createMockBackend(
       name: 'Evening Mix',
       mode: 'mixed',
       intervalSeconds: 900,
-      items: [{ kind: 'photo_api_draw' }, { kind: 'workshop', wallpaperId: 'workshop:2841928371' }, { kind: 'photo_api_draw' }],
+      items: [
+        { kind: 'photo_api_draw' },
+        { kind: 'workshop', wallpaperId: 'workshop:2841928371' },
+        { kind: 'photo_api_draw' },
+      ],
     },
   ];
   const presets: WallpaperPreset[] = [];
@@ -408,7 +451,10 @@ export function createMockBackend(
   const updatePhoto = (id: string, patch: Partial<PhotoItem>) => {
     queue = queue.map((p) => (p.id === id ? { ...p, ...patch } : p));
     currentByMonitor = Object.fromEntries(
-      Object.entries(currentByMonitor).map(([k, p]) => [k, p && p.id === id ? { ...p, ...patch } : p])
+      Object.entries(currentByMonitor).map(([k, p]) => [
+        k,
+        p && p.id === id ? { ...p, ...patch } : p,
+      ]),
     );
   };
 
@@ -428,8 +474,15 @@ export function createMockBackend(
     const shown = { ...next, lastShownAt: Date.now() };
     currentByMonitor = { ...currentByMonitor, [monitorId]: shown };
     historyCount += 1;
-    const source = monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? { kind: 'photo_api' };
-    emitEvent('wallpaper://changed', { monitorId, source, currentItem: shown, transitionUsed: settings.transitionType });
+    const source = monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? {
+      kind: 'photo_api',
+    };
+    emitEvent('wallpaper://changed', {
+      monitorId,
+      source,
+      currentItem: shown,
+      transitionUsed: settings.transitionType,
+    });
     // Background refill once the queue drops to <= 2.
     if (queue.length <= 2) {
       isRefilling = true;
@@ -455,7 +508,9 @@ export function createMockBackend(
     return {
       workshopId,
       title: existing?.title ?? `Workshop Wallpaper #${workshopId}`,
-      description: existing?.projectJson.description ?? 'A Wallpaper Engine Workshop item (browser preview data).',
+      description:
+        existing?.projectJson.description ??
+        'A Wallpaper Engine Workshop item (browser preview data).',
       previewUrl: existing?.previewPath ?? svgThumb('#6366f1', '#0f172a', `#${workshopId}`),
       fileSizeBytes: existing?.bytes ?? 160 * MB,
       tags: existing?.projectJson.tags ?? ['Scene'],
@@ -477,7 +532,12 @@ export function createMockBackend(
       mockTheme = String(args.id ?? 'default');
       return null;
     },
-    about_info: () => ({ name: 'TruongPaper', version: '0.0.0', system: 'Browser preview', data_folder: '' }),
+    about_info: () => ({
+      name: 'TruongPaper',
+      version: '0.0.0',
+      system: 'Browser preview',
+      data_folder: '',
+    }),
     open_data_folder: () => undefined,
     open_release_notes: () => undefined,
     take_version_change: () => null,
@@ -503,12 +563,15 @@ export function createMockBackend(
     },
     photo_add_album: (args) => {
       const raw = String(args.urlOrSlug ?? '').trim();
-      const slug = raw.replace(/^.*\/album\//, '').replace(/[/?#].*$/, '').toLowerCase();
+      const slug = raw
+        .replace(/^.*\/album\//, '')
+        .replace(/[/?#].*$/, '')
+        .toLowerCase();
       if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) throw new Error(`Invalid album slug: ${raw}`);
       const known = catalog.find((c) => c.slug === slug);
       const created: SavedAlbum = {
         albumSlug: slug,
-        displayName: args.displayName ? String(args.displayName) : known?.title ?? slug,
+        displayName: args.displayName ? String(args.displayName) : (known?.title ?? slug),
         albumUrl: `https://iantruongphotography.com/album/${slug}`,
         isEnabled: true,
         coverThumbnailUrl: known?.coverThumbnailUrl,
@@ -520,7 +583,9 @@ export function createMockBackend(
     },
     photo_list_albums: () => savedAlbums,
     photo_toggle_album: (args) => {
-      savedAlbums = savedAlbums.map((a) => (a.albumSlug === args.albumSlug ? { ...a, isEnabled: Boolean(args.enabled) } : a));
+      savedAlbums = savedAlbums.map((a) =>
+        a.albumSlug === args.albumSlug ? { ...a, isEnabled: Boolean(args.enabled) } : a,
+      );
       return null;
     },
     photo_remove_album: (args) => {
@@ -535,7 +600,9 @@ export function createMockBackend(
     photo_set_favorite: (args) => {
       const id = String(args.photoId);
       const favorite = Boolean(args.favorite);
-      const photo = favorites.get(id) ?? queue.find((p) => p.id === id) ??
+      const photo =
+        favorites.get(id) ??
+        queue.find((p) => p.id === id) ??
         Object.values(currentByMonitor).find((p) => p?.id === id);
       if (photo && favorite) favorites.set(id, { ...photo, isFavorite: true });
       else favorites.delete(id);
@@ -550,12 +617,17 @@ export function createMockBackend(
       const shown = { ...photo, lastShownAt: Date.now() };
       const source: WallpaperSource = { kind: 'photo_api' };
       currentByMonitor = { ...currentByMonitor, [monitorId]: shown };
-      monitors = monitors.map((m) => m.monitorId === monitorId
-        ? { ...m, activeSource: source, activeWallpaperId: null }
-        : m);
+      monitors = monitors.map((m) =>
+        m.monitorId === monitorId ? { ...m, activeSource: source, activeWallpaperId: null } : m,
+      );
       queue = queue.filter((p) => p.id !== photo.id);
       favorites.set(photo.id, shown);
-      emitEvent('wallpaper://changed', { monitorId, source, currentItem: shown, transitionUsed: settings.transitionType });
+      emitEvent('wallpaper://changed', {
+        monitorId,
+        source,
+        currentItem: shown,
+        transitionUsed: settings.transitionType,
+      });
       emitEvent('photo-queue://updated', photoStatus());
       return null;
     },
@@ -575,8 +647,13 @@ export function createMockBackend(
     },
     photo_clear_cache: () => {
       queue = queue.filter((p) => p.isFavorite);
-      const kept = [...favorites.values(), ...Object.values(currentByMonitor)].filter((p): p is PhotoItem => !!p);
-      cachedBytes = [...new Map(kept.map((p) => [p.id, p])).values()].reduce((sum, p) => sum + p.bytes, 0);
+      const kept = [...favorites.values(), ...Object.values(currentByMonitor)].filter(
+        (p): p is PhotoItem => !!p,
+      );
+      cachedBytes = [...new Map(kept.map((p) => [p.id, p])).values()].reduce(
+        (sum, p) => sum + p.bytes,
+        0,
+      );
       return null;
     },
     photo_reset_history: () => {
@@ -589,24 +666,79 @@ export function createMockBackend(
       const query = (args.query ?? {}) as Partial<WorkshopBrowseQuery>;
       const page = query.page ?? 1;
       const samples = [
-        { ...previewFor('3800000001'), title: 'Quiet mountain lake', tags: ['Scene', 'Nature', 'Wallpaper'], author: 'Landscape Studio', subscribers: 14250, rating: 5 },
-        { ...previewFor('3800000002'), title: 'City after dark', tags: ['Video', 'City', 'Wallpaper'], author: 'Nightfall', subscribers: 9600, rating: 4 },
-        { ...previewFor('3800000003'), title: 'Minimal orbit', tags: ['Web', 'Abstract', 'Wallpaper'], author: 'Orbit', subscribers: 4100, rating: 4 },
+        {
+          ...previewFor('3800000001'),
+          title: 'Quiet mountain lake',
+          tags: ['Scene', 'Nature', 'Wallpaper'],
+          author: 'Landscape Studio',
+          subscribers: 14250,
+          rating: 5,
+        },
+        {
+          ...previewFor('3800000002'),
+          title: 'City after dark',
+          tags: ['Video', 'City', 'Wallpaper'],
+          author: 'Nightfall',
+          subscribers: 9600,
+          rating: 4,
+        },
+        {
+          ...previewFor('3800000003'),
+          title: 'Minimal orbit',
+          tags: ['Web', 'Abstract', 'Wallpaper'],
+          author: 'Orbit',
+          subscribers: 4100,
+          rating: 4,
+        },
       ];
-      const items = samples.filter((item) => (!query.search || item.title.toLowerCase().includes(query.search.toLowerCase())) && (query.tags ?? []).every((t) => item.tags.includes(t)));
+      const items = samples.filter(
+        (item) =>
+          (!query.search || item.title.toLowerCase().includes(query.search.toLowerCase())) &&
+          (query.tags ?? []).every((t) => item.tags.includes(t)),
+      );
       // 28 results a page, each with its own ID, as on Steam (which leaves out a few of its 30).
-      const paged = items.length ? Array.from({ length: 28 }, (_, i) => {
-        const item = items[i % items.length];
-        return page === 1 && i < items.length ? item : { ...item, workshopId: String(Number(item.workshopId) + page * 1000 + i) };
-      }) : [];
-      return { items: page === 1 ? paged : [...paged].reverse(), page, totalPages: items.length ? 3 : 1, totalItems: items.length ? 84 : 0,
-        tagGroups: [{name: 'Type', tags: ['Scene','Video','Web','Application'].map((tag) => ({tag, label: tag}))}, {name:'Genre', tags:['Nature','City','Abstract'].map((tag) => ({tag,label:tag}))}, {name:'Resolution', tags:[{tag:'1920 x 1080',label:'1920 x 1080'}]}, {name:'Miscellaneous', tags:[{tag:'Audio responsive',label:'Audio responsive'}]}, {name:'Age Rating', tags:[{tag:'Everyone',label:'Everyone'}]}] };
+      const paged = items.length
+        ? Array.from({ length: 28 }, (_, i) => {
+            const item = items[i % items.length];
+            return page === 1 && i < items.length
+              ? item
+              : { ...item, workshopId: String(Number(item.workshopId) + page * 1000 + i) };
+          })
+        : [];
+      return {
+        items: page === 1 ? paged : [...paged].reverse(),
+        page,
+        totalPages: items.length ? 3 : 1,
+        totalItems: items.length ? 84 : 0,
+        tagGroups: [
+          {
+            name: 'Type',
+            tags: ['Scene', 'Video', 'Web', 'Application'].map((tag) => ({ tag, label: tag })),
+          },
+          {
+            name: 'Genre',
+            tags: ['Nature', 'City', 'Abstract'].map((tag) => ({ tag, label: tag })),
+          },
+          { name: 'Resolution', tags: [{ tag: '1920 x 1080', label: '1920 x 1080' }] },
+          { name: 'Miscellaneous', tags: [{ tag: 'Audio responsive', label: 'Audio responsive' }] },
+          { name: 'Age Rating', tags: [{ tag: 'Everyone', label: 'Everyone' }] },
+        ],
+      };
     },
     steam_guest_availability: (args) => {
       const ids = (args.workshopIds ?? []) as string[];
       if (ids.length > 30) throw new Error('Check at most 30 wallpapers at a time.');
       // Browser preview: odd last digit is on GGNetwork, 8 is unreachable, the rest are not.
-      return Object.fromEntries(ids.map((id) => [id, id.endsWith('8') ? 'unknown' : Number(id.slice(-1)) % 2 === 1 ? 'available' : 'unavailable']));
+      return Object.fromEntries(
+        ids.map((id) => [
+          id,
+          id.endsWith('8')
+            ? 'unknown'
+            : Number(id.slice(-1)) % 2 === 1
+              ? 'available'
+              : 'unavailable',
+        ]),
+      );
     },
     steam_inspect_url: (args) => previewFor(parseWorkshopId(args.urlOrId)),
     steam_download_workshop_item: (args) => {
@@ -615,65 +747,106 @@ export function createMockBackend(
       const wallpaperId = `workshop:${workshopId}`;
       const steps = [0, 12, 27, 42, 58, 73, 88, 100];
       steps.forEach((pct, i) => {
-        schedule(() => {
-          if (pct === 100 && !wallpapers.some((w) => w.workshopId === workshopId)) {
-            wallpapers = [
-              ...wallpapers,
-              {
-                wallpaperId,
-                workshopId,
-                title: preview.title,
-                type: 'scene',
-                previewPath: preview.previewUrl,
-                installDir: `/mock/TruongPaper/workshop/${workshopId}`,
-                bytes: preview.fileSizeBytes,
-                audioReactive: false,
-                windowsOnly: false,
-                projectJson: { title: preview.title, type: 'scene', file: 'scene.json', tags: preview.tags, general: { properties: {} } },
-                userProperties: {},
-                adjustments: { ...DEFAULT_ADJUSTMENTS },
-                isFavorite: false,
-              },
-            ];
-          }
-          emitEvent('steam-download://progress', {
-            workshopId,
-            title: preview.title,
-            progressPercent: pct,
-            state: pct === 100 ? 'completed' : 'downloading',
-          });
-        }, 350 * (i + 1));
+        schedule(
+          () => {
+            if (pct === 100 && !wallpapers.some((w) => w.workshopId === workshopId)) {
+              wallpapers = [
+                ...wallpapers,
+                {
+                  wallpaperId,
+                  workshopId,
+                  title: preview.title,
+                  type: 'scene',
+                  previewPath: preview.previewUrl,
+                  installDir: `/mock/TruongPaper/workshop/${workshopId}`,
+                  bytes: preview.fileSizeBytes,
+                  audioReactive: false,
+                  windowsOnly: false,
+                  projectJson: {
+                    title: preview.title,
+                    type: 'scene',
+                    file: 'scene.json',
+                    tags: preview.tags,
+                    general: { properties: {} },
+                  },
+                  userProperties: {},
+                  adjustments: { ...DEFAULT_ADJUSTMENTS },
+                  isFavorite: false,
+                },
+              ];
+            }
+            emitEvent('steam-download://progress', {
+              workshopId,
+              title: preview.title,
+              progressPercent: pct,
+              state: pct === 100 ? 'completed' : 'downloading',
+            });
+          },
+          350 * (i + 1),
+        );
       });
       return wallpaperId;
     },
     steam_login_qr: () => {
       schedule(() => emitEvent('steam-auth://qr-matrix', { matrix: buildDemoQrMatrix() }), 400);
       // Like DepotDownloader, wait until the phone approves (never in the preview) or a cancel.
-      return new Promise((resolve) => { cancelSteamLogin = () => resolve(null); });
+      return new Promise((resolve) => {
+        cancelSteamLogin = () => resolve(null);
+      });
     },
     steam_login_credentials: (args) => {
-      if (!args.username || !args.password) throw new Error('Steam username and password are required');
+      if (!args.username || !args.password)
+        throw new Error('Steam username and password are required');
       schedule(
-        () => emitEvent('steam-auth://need-2fa', { kind: 'totp', prompt: 'Enter the code from your Steam Mobile Authenticator' }),
-        300
+        () =>
+          emitEvent('steam-auth://need-2fa', {
+            kind: 'totp',
+            prompt: 'Enter the code from your Steam Mobile Authenticator',
+          }),
+        300,
       );
       return new Promise((resolve) => {
-        finishSteamLogin = () => { steamAccount = String(args.username); resolve(steamAccount); };
+        finishSteamLogin = () => {
+          steamAccount = String(args.username);
+          resolve(steamAccount);
+        };
       });
     },
     steam_submit_2fa_code: (args) => {
-      if (!/^[A-Za-z0-9]{5}$/.test(String(args.code ?? ''))) throw new Error('Invalid Steam Guard code');
+      if (!/^[A-Za-z0-9]{5}$/.test(String(args.code ?? '')))
+        throw new Error('Invalid Steam Guard code');
       schedule(() => finishSteamLogin?.(), 200);
       return null;
     },
-    steam_logout: () => { steamAccount = null; return null; },
+    steam_logout: () => {
+      steamAccount = null;
+      return null;
+    },
     steam_cancel_download: () => true,
     gpu_list_adapters: () => [
-      { name: 'AMD Radeon(TM) Graphics', kind: 'integrated', recommended: false, inUse: settings.renderGpu === 'integrated' || settings.renderGpu === 'adapter:AMD Radeon(TM) Graphics' },
-      { name: 'NVIDIA GeForce RTX 4080', kind: 'dedicated', recommended: true, inUse: settings.renderGpu !== 'integrated' && settings.renderGpu !== 'adapter:AMD Radeon(TM) Graphics' },
+      {
+        name: 'AMD Radeon(TM) Graphics',
+        kind: 'integrated',
+        recommended: false,
+        inUse:
+          settings.renderGpu === 'integrated' ||
+          settings.renderGpu === 'adapter:AMD Radeon(TM) Graphics',
+      },
+      {
+        name: 'NVIDIA GeForce RTX 4080',
+        kind: 'dedicated',
+        recommended: true,
+        inUse:
+          settings.renderGpu !== 'integrated' &&
+          settings.renderGpu !== 'adapter:AMD Radeon(TM) Graphics',
+      },
     ],
     playlist_export: () => null,
-    steam_cancel_login: () => { cancelSteamLogin?.(); cancelSteamLogin = null; return null; },
+    steam_cancel_login: () => {
+      cancelSteamLogin?.();
+      cancelSteamLogin = null;
+      return null;
+    },
     steam_account: () => steamAccount,
     steam_sync_local_folders: () => wallpapers,
     library_list_wallpapers: () => wallpapers,
@@ -683,7 +856,11 @@ export function createMockBackend(
       const name = path.split(/[\\/]/).pop() ?? 'item';
       const stem = name.replace(/\.[^.]+$/, '');
       const isVideo = /\.(mp4|webm|mov|mkv)$/i.test(name);
-      const slug = stem.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'item';
+      const slug =
+        stem
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '') || 'item';
       const wallpaperId = `local:${slug}-00000000`;
       const item: WallpaperItem = {
         wallpaperId,
@@ -694,7 +871,12 @@ export function createMockBackend(
         bytes: 24 * MB,
         audioReactive: false,
         windowsOnly: false,
-        projectJson: { title: stem, type: isVideo ? 'video' : 'scene', file: isVideo ? name : 'scene.json', general: { properties: {} } },
+        projectJson: {
+          title: stem,
+          type: isVideo ? 'video' : 'scene',
+          file: isVideo ? name : 'scene.json',
+          general: { properties: {} },
+        },
         userProperties: {},
         adjustments: { ...DEFAULT_ADJUSTMENTS },
         isFavorite: false,
@@ -712,10 +894,18 @@ export function createMockBackend(
       const source = args.source as WallpaperSource;
       const monitorId = String(args.monitorId);
       const wallpaperId = source.kind === 'workshop' ? source.wallpaperId : null;
-      monitors = monitors.map((m) => m.monitorId === monitorId
-        ? { ...m, activeSource: source, activeWallpaperId: wallpaperId } : m);
-      const item = wallpaperId ? findWallpaper(wallpaperId) : currentByMonitor[monitorId] ?? null;
-      emitEvent('wallpaper://changed', { monitorId, source, currentItem: item, transitionUsed: settings.transitionType });
+      monitors = monitors.map((m) =>
+        m.monitorId === monitorId
+          ? { ...m, activeSource: source, activeWallpaperId: wallpaperId }
+          : m,
+      );
+      const item = wallpaperId ? findWallpaper(wallpaperId) : (currentByMonitor[monitorId] ?? null);
+      emitEvent('wallpaper://changed', {
+        monitorId,
+        source,
+        currentItem: item,
+        transitionUsed: settings.transitionType,
+      });
       emitEvent('wallpaper://loaded', { monitorId, wallpaperId });
       return null;
     },
@@ -723,13 +913,23 @@ export function createMockBackend(
     monitor_update_property: (args) => {
       const w = findWallpaper(args.wallpaperId);
       wallpapers = wallpapers.map((x) =>
-        x === w ? { ...x, userProperties: { ...x.userProperties, [String(args.propKey)]: args.propValue as string | number | boolean } } : x
+        x === w
+          ? {
+              ...x,
+              userProperties: {
+                ...x.userProperties,
+                [String(args.propKey)]: args.propValue as string | number | boolean,
+              },
+            }
+          : x,
       );
       return null;
     },
     monitor_update_adjustments: (args) => {
       const w = findWallpaper(args.wallpaperId);
-      wallpapers = wallpapers.map((x) => (x === w ? { ...x, adjustments: args.adjustments as UniversalAdjustments } : x));
+      wallpapers = wallpapers.map((x) =>
+        x === w ? { ...x, adjustments: args.adjustments as UniversalAdjustments } : x,
+      );
       return null;
     },
     wallpaper_save_preset: (args) => {
@@ -750,10 +950,18 @@ export function createMockBackend(
       return byWallpaper;
     },
     wallpaper_apply_preset: (args) => {
-      const preset = presets.find((p) => p.presetId === args.presetId && p.wallpaperId === args.wallpaperId);
+      const preset = presets.find(
+        (p) => p.presetId === args.presetId && p.wallpaperId === args.wallpaperId,
+      );
       if (preset) {
         wallpapers = wallpapers.map((x) =>
-          x.wallpaperId === preset.wallpaperId ? { ...x, userProperties: { ...preset.properties }, adjustments: { ...preset.adjustments } } : x
+          x.wallpaperId === preset.wallpaperId
+            ? {
+                ...x,
+                userProperties: { ...preset.properties },
+                adjustments: { ...preset.adjustments },
+              }
+            : x,
         );
       }
       return null;
@@ -761,14 +969,17 @@ export function createMockBackend(
     playback_set_paused: (args) => {
       const monitorId = args.monitorId == null ? null : String(args.monitorId);
       const paused = Boolean(args.paused);
-      monitors = monitors.map((m) => monitorId === null || m.monitorId === monitorId ? { ...m, userPaused: paused } : m);
+      monitors = monitors.map((m) =>
+        monitorId === null || m.monitorId === monitorId ? { ...m, userPaused: paused } : m,
+      );
       emitEvent('playback://pause-changed', { monitorId, paused });
       return null;
     },
     playback_next: (args) => {
       const monitor = monitors.find((m) => m.monitorId === String(args.monitorId));
       if (!monitor) throw new Error(`Monitor '${String(args.monitorId)}' is not connected`);
-      if (monitor.activeSource.kind === 'workshop') throw new Error('This display shows a single wallpaper: nothing to advance');
+      if (monitor.activeSource.kind === 'workshop')
+        throw new Error('This display shows a single wallpaper: nothing to advance');
       if (monitor.activeSource.kind === 'photo_api') return rotate(monitor.monitorId);
       return null;
     },
@@ -778,20 +989,24 @@ export function createMockBackend(
     monitor_set_volume: (args) => {
       const monitorId = String(args.monitorId);
       const volume = Number(args.volume);
-      if (!Number.isFinite(volume) || volume < 0 || volume > 1) throw new Error('Volume must be between 0 and 1');
-      if (!monitors.some((m) => m.monitorId === monitorId)) throw new Error(`Monitor '${monitorId}' is not connected`);
+      if (!Number.isFinite(volume) || volume < 0 || volume > 1)
+        throw new Error('Volume must be between 0 and 1');
+      if (!monitors.some((m) => m.monitorId === monitorId))
+        throw new Error(`Monitor '${monitorId}' is not connected`);
       monitors = monitors.map((m) => (m.monitorId === monitorId ? { ...m, volume } : m));
       return null;
     },
 
     wallpaper_application_approved: (args) => {
       const wallpaper = wallpapers.find((w) => w.wallpaperId === String(args.wallpaperId));
-      if (!wallpaper) throw new Error(`Wallpaper '${String(args.wallpaperId)}' is not in the library`);
+      if (!wallpaper)
+        throw new Error(`Wallpaper '${String(args.wallpaperId)}' is not in the library`);
       return wallpaper.type !== 'application' || approvedApplications.has(wallpaper.wallpaperId);
     },
     wallpaper_approve_application: (args) => {
       const wallpaperId = String(args.wallpaperId);
-      if (!wallpapers.some((w) => w.wallpaperId === wallpaperId)) throw new Error(`Wallpaper '${wallpaperId}' is not in the library`);
+      if (!wallpapers.some((w) => w.wallpaperId === wallpaperId))
+        throw new Error(`Wallpaper '${wallpaperId}' is not in the library`);
       approvedApplications.add(wallpaperId);
       return null;
     },
@@ -810,7 +1025,7 @@ export function createMockBackend(
       return null;
     },
     update_feed_status: () => 'ok',
-    check_update_feed: () => null,
+    check_update_feed: () => ({ available: false, version: null, notes: null }),
     install_native_update: () => null,
     get_auto_update: () => ({ enabled: false, state: 'off', version: null, detail: null }),
     set_auto_update: (args: Args) => ({
@@ -828,15 +1043,21 @@ export function createMockBackend(
   const extraHandlers: Record<ExtraCommand, (args: Args) => unknown> = {
     library_set_favorite: (args) => {
       const w = findWallpaper(args.wallpaperId);
-      wallpapers = wallpapers.map((x) => (x === w ? { ...x, isFavorite: Boolean(args.favorite) } : x));
+      wallpapers = wallpapers.map((x) =>
+        x === w ? { ...x, isFavorite: Boolean(args.favorite) } : x,
+      );
       return null;
     },
     playlist_delete: (args) => {
-      if (!playlists.some((p) => p.playlistId === args.playlistId)) throw new Error('Unknown playlist');
+      if (!playlists.some((p) => p.playlistId === args.playlistId))
+        throw new Error('Unknown playlist');
       playlists = playlists.filter((p) => p.playlistId !== args.playlistId);
       // Displays that played it go back to photos.
-      monitors = monitors.map((m) => m.activeSource.kind === 'playlist' && m.activeSource.playlistId === args.playlistId
-        ? { ...m, activeSource: { kind: 'photo_api' }, activeWallpaperId: null } : m);
+      monitors = monitors.map((m) =>
+        m.activeSource.kind === 'playlist' && m.activeSource.playlistId === args.playlistId
+          ? { ...m, activeSource: { kind: 'photo_api' }, activeWallpaperId: null }
+          : m,
+      );
       return null;
     },
     backup_export: (args) => {
@@ -850,7 +1071,9 @@ export function createMockBackend(
         playlists: playlists.length,
         favorites: wallpapers.filter((w) => w.isFavorite).length + favorites.size,
         wallpapers: wallpapers.length,
-        missingWorkshopIds: String(args.path).includes('complete') ? [] : ['3800000001', '3800000002'],
+        missingWorkshopIds: String(args.path).includes('complete')
+          ? []
+          : ['3800000001', '3800000002'],
       };
     },
     photo_retry_now: () => {
@@ -866,12 +1089,14 @@ export function createMockBackend(
       case 'plugin:app|name':
         return 'TruongPaper';
       case 'plugin:shell|open':
-        if (typeof window !== 'undefined' && typeof args.path === 'string') window.open(args.path, '_blank', 'noopener');
+        if (typeof window !== 'undefined' && typeof args.path === 'string')
+          window.open(args.path, '_blank', 'noopener');
         return null;
       case 'plugin:dialog|open':
       case 'plugin:dialog|save': {
         // Only the backup dialogs return a path in the preview; imports and the rest cancel.
-        const filters = (args.options as { filters?: Array<{ name?: string }> } | undefined)?.filters;
+        const filters = (args.options as { filters?: Array<{ name?: string }> } | undefined)
+          ?.filters;
         return filters?.[0]?.name === 'TruongPaper backup' ? '/mock/truongpaper-backup.json' : null;
       }
       case 'plugin:window|get_all_windows':
@@ -892,11 +1117,20 @@ export function createMockBackend(
   return {
     handle: (cmd, args = {}) => {
       if (cmd.startsWith('plugin:')) return handlePlugin(cmd, args);
-      const handler = (handlers as Record<string, (a: Args) => unknown>)[cmd] ?? (extraHandlers as Record<string, (a: Args) => unknown>)[cmd];
+      const handler =
+        (handlers as Record<string, (a: Args) => unknown>)[cmd] ??
+        (extraHandlers as Record<string, (a: Args) => unknown>)[cmd];
       if (!handler) throw new Error(`[mockTauri] Unhandled command: ${cmd}`);
       return handler(args);
     },
-    state: () => ({ photoStatus: photoStatus(), savedAlbums, wallpapers, monitors, playlists, settings }),
+    state: () => ({
+      photoStatus: photoStatus(),
+      savedAlbums,
+      wallpapers,
+      monitors,
+      playlists,
+      settings,
+    }),
   };
 }
 
@@ -911,8 +1145,11 @@ export function installBrowserPreviewMocksIfNeeded(): void {
   // leaves stale handler ids behind and logs "Couldn't find callback id").
   const eventHandlers = new Map<string, number[]>();
   const dispatch = (event: string, payload: unknown) => {
-    const internals = (window as unknown as { __TAURI_INTERNALS__: { runCallback: (id: number, data: unknown) => void } })
-      .__TAURI_INTERNALS__;
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: { runCallback: (id: number, data: unknown) => void };
+      }
+    ).__TAURI_INTERNALS__;
     for (const id of [...(eventHandlers.get(event) ?? [])]) {
       internals.runCallback(id, { event, id, payload });
     }
@@ -925,12 +1162,18 @@ export function installBrowserPreviewMocksIfNeeded(): void {
     switch (cmd) {
       case 'plugin:event|listen': {
         const id = Number(args.handler);
-        eventHandlers.set(String(args.event), [...(eventHandlers.get(String(args.event)) ?? []), id]);
+        eventHandlers.set(String(args.event), [
+          ...(eventHandlers.get(String(args.event)) ?? []),
+          id,
+        ]);
         return id;
       }
       case 'plugin:event|unlisten': {
         const event = String(args.event);
-        eventHandlers.set(event, (eventHandlers.get(event) ?? []).filter((id) => id !== Number(args.eventId)));
+        eventHandlers.set(
+          event,
+          (eventHandlers.get(event) ?? []).filter((id) => id !== Number(args.eventId)),
+        );
         return null;
       }
       case 'plugin:event|emit':

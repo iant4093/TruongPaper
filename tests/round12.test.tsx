@@ -9,7 +9,10 @@ vi.mock('@tauri-apps/api/core', () => ({
   invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args),
   convertFileSrc: (p: string) => p,
 }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}), emit: vi.fn(async () => undefined) }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async () => () => {}),
+  emit: vi.fn(async () => undefined),
+}));
 
 import { FIRST_RENDER_CAP, VirtualGrid } from '../src/components/VirtualGrid';
 import { useModalFocus } from '../src/lib/useModalFocus';
@@ -44,7 +47,11 @@ describe('download cancel', () => {
   });
 
   it('keeps unread failures when a new download starts', () => {
-    const kept = pruneDownloads({ a: { state: 'error' }, b: { state: 'completed' }, c: { state: 'downloading' } });
+    const kept = pruneDownloads({
+      a: { state: 'error' },
+      b: { state: 'completed' },
+      c: { state: 'downloading' },
+    });
     expect(Object.keys(kept).sort()).toEqual(['a', 'c']);
   });
 });
@@ -60,7 +67,9 @@ describe('replaceWallpaper', () => {
 
 describe('load', () => {
   it('light load skips playlists, albums, presets and the migration', async () => {
-    invokeMock.mockImplementation(async (cmd) => (cmd === 'monitors_list' || cmd === 'library_list_wallpapers' ? [] : {}));
+    invokeMock.mockImplementation(async (cmd) =>
+      cmd === 'monitors_list' || cmd === 'library_list_wallpapers' ? [] : {},
+    );
     await useAppStore.getState().refreshAll({ light: true });
     const cmds = invokeMock.mock.calls.map((c) => c[0]);
     expect(cmds).not.toContain('playlist_list');
@@ -70,7 +79,10 @@ describe('load', () => {
   });
 
   it('flags a failed load and clears it on the next success', async () => {
-    invokeMock.mockImplementation(async (cmd) => { if (cmd === 'settings_get') throw new Error('boom'); return []; });
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'settings_get') throw new Error('boom');
+      return [];
+    });
     await expect(useAppStore.getState().refreshAll()).rejects.toThrow('boom');
     expect(useAppStore.getState().loadFailed).toBe(true);
     invokeMock.mockImplementation(async () => []);
@@ -79,14 +91,20 @@ describe('load', () => {
   });
 
   it('runs one album migration at a time and counts "not found" albums as done', async () => {
-    localStorage.setItem('truongpaper.savedAlbums', JSON.stringify([{ albumSlug: 'gone' }, { albumSlug: 'ok' }]));
+    localStorage.setItem(
+      'truongpaper.savedAlbums',
+      JSON.stringify([{ albumSlug: 'gone' }, { albumSlug: 'ok' }]),
+    );
     let release: () => void = () => {};
-    const gate = new Promise<void>((r) => { release = r; });
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
     invokeMock.mockImplementation(async (cmd, args) => {
       if (cmd === 'photo_list_albums') return [];
       if (cmd === 'photo_add_album') {
         await gate;
-        if ((args as { urlOrSlug: string }).urlOrSlug === 'gone') throw new Error('Album not found');
+        if ((args as { urlOrSlug: string }).urlOrSlug === 'gone')
+          throw new Error('Album not found');
         return {};
       }
       return [];
@@ -106,9 +124,16 @@ describe('VirtualGrid first render', () => {
   it('mounts only a first screenful before it is measured', () => {
     const items = Array.from({ length: 300 }, (_, i) => ({ id: `i${i}` }));
     const { container } = render(
-      <VirtualGrid items={items} getKey={(i) => i.id} label="Big" renderItem={(i) => <div>{i.id}</div>} />,
+      <VirtualGrid
+        items={items}
+        getKey={(i) => i.id}
+        label="Big"
+        renderItem={(i) => <div>{i.id}</div>}
+      />,
     );
-    expect(container.querySelectorAll('[data-grid-index]').length).toBeLessThanOrEqual(FIRST_RENDER_CAP);
+    expect(container.querySelectorAll('[data-grid-index]').length).toBeLessThanOrEqual(
+      FIRST_RENDER_CAP,
+    );
   });
 });
 
@@ -116,13 +141,19 @@ describe('Escape layering', () => {
   const Modal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
     const ref = useRef<HTMLDivElement>(null);
     useModalFocus(true, ref, onClose);
-    return <div ref={ref} role="dialog"><button type="button">ok</button></div>;
+    return (
+      <div ref={ref} role="dialog">
+        <button type="button">ok</button>
+      </div>
+    );
   };
 
   it('does not reach a document bubble listener (the drawer) when a modal handles Escape', () => {
     const onClose = vi.fn();
     const drawer = vi.fn();
-    const listener = (e: KeyboardEvent) => { if (e.key === 'Escape' && !e.defaultPrevented) drawer(); };
+    const listener = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) drawer();
+    };
     document.addEventListener('keydown', listener);
     const { getByText } = render(<Modal onClose={onClose} />);
     fireEvent.keyDown(getByText('ok'), { key: 'Escape' });

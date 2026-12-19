@@ -33,11 +33,19 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
 
   return (
     <div className="preset-bar">
-      <Dropdown label="Preset" value={selected}
-        options={[['', 'Choose a preset'], ...presets.map((preset) => [preset.presetId, `Preset: ${preset.name}`] as const)]}
+      <Dropdown
+        label="Preset"
+        value={selected}
+        options={[
+          ['', 'Choose a preset'],
+          ...presets.map((preset) => [preset.presetId, `Preset: ${preset.name}`] as const),
+        ]}
         onChange={(presetId) => {
           setSelected(presetId);
-          if (presetId) applyPreset(wallpaperId, presetId).catch((err) => toast.error(err, 'Could not apply the preset'));
+          if (presetId)
+            applyPreset(wallpaperId, presetId).catch((err) =>
+              toast.error(err, 'Could not apply the preset'),
+            );
         }}
       />
       <form onSubmit={onSave} className="preset-save">
@@ -53,7 +61,14 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
           <Save size={12} />
         </button>
       </form>
-      {msg && <div role={msgError ? 'alert' : 'status'} style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 6 }}>{msg}</div>}
+      {msg && (
+        <div
+          role={msgError ? 'alert' : 'status'}
+          style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 6 }}
+        >
+          {msg}
+        </div>
+      )}
     </div>
   );
 };

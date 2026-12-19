@@ -3,33 +3,47 @@ import { MonitorOff, Pause, Play, SkipForward } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { currentWallpaperForMonitor, useAppStore } from '../store/useAppStore';
 import { toast } from '../store/feedback';
-import { photoAlbumTitle, photoPreviewSrc, wallpaperPreviewSrc } from '../lib/format';
+import { photoAlbumTitle, photoPreviewSrc, wallpaperPreviewSrc } from '../lib/paperFormat';
 import type { WallpaperSource } from '../types/ipc';
 import { LoadErrorCard } from './LoadErrorCard';
-import { Thumb } from './ui';
+import { Thumb } from './Thumb';
 
 /** Everything the bar shows, derived to primitives so unrelated store updates do not re-render it. */
 function usePlaybackInfo() {
-  return useAppStore(useShallow((s) => {
-    const monitor = s.monitors.find((m) => m.monitorId === s.selectedMonitorId) ?? s.monitors[0];
-    const { wallpaper, photo } = currentWallpaperForMonitor(monitor, s.wallpapers, s.photoStatus);
-    const policy = monitor ? s.policyStateByMonitor[monitor.monitorId] : undefined;
-    const autoPaused = s.systemPowerReasons.length > 0 || (!!monitor && !!policy && policy !== 'playing');
-    return {
-      monitorId: monitor?.monitorId,
-      monitorName: monitor?.name,
-      paused: monitor?.userPaused ?? false,
-      autoPaused,
-      kind: monitor?.activeSource.kind,
-      canRotate: monitor?.activeSource.kind === 'photo_api' || monitor?.activeSource.kind === 'playlist',
-      playlistName: monitor?.activeSource.kind === 'playlist'
-        ? s.playlists.find((p) => monitor.activeSource.kind === 'playlist' && p.playlistId === monitor.activeSource.playlistId)?.name
-        : undefined,
-      title: monitor?.activeSource.kind === 'none' ? 'No wallpaper'
-        : wallpaper?.title ?? (photo ? photoAlbumTitle(photo, s.photoStatus?.albumTitles) : 'No wallpaper selected'),
-      preview: wallpaperPreviewSrc(wallpaper) ?? photoPreviewSrc(photo),
-    };
-  }));
+  return useAppStore(
+    useShallow((s) => {
+      const monitor = s.monitors.find((m) => m.monitorId === s.selectedMonitorId) ?? s.monitors[0];
+      const { wallpaper, photo } = currentWallpaperForMonitor(monitor, s.wallpapers, s.photoStatus);
+      const policy = monitor ? s.policyStateByMonitor[monitor.monitorId] : undefined;
+      const autoPaused =
+        s.systemPowerReasons.length > 0 || (!!monitor && !!policy && policy !== 'playing');
+      return {
+        monitorId: monitor?.monitorId,
+        monitorName: monitor?.name,
+        paused: monitor?.userPaused ?? false,
+        autoPaused,
+        kind: monitor?.activeSource.kind,
+        canRotate:
+          monitor?.activeSource.kind === 'photo_api' || monitor?.activeSource.kind === 'playlist',
+        playlistName:
+          monitor?.activeSource.kind === 'playlist'
+            ? s.playlists.find(
+                (p) =>
+                  monitor.activeSource.kind === 'playlist' &&
+                  p.playlistId === monitor.activeSource.playlistId,
+              )?.name
+            : undefined,
+        title:
+          monitor?.activeSource.kind === 'none'
+            ? 'No wallpaper'
+            : (wallpaper?.title ??
+              (photo
+                ? photoAlbumTitle(photo, s.photoStatus?.albumTitles)
+                : 'No wallpaper selected')),
+        preview: wallpaperPreviewSrc(wallpaper) ?? photoPreviewSrc(photo),
+      };
+    }),
+  );
 }
 
 const LoadErrors: React.FC = () => {
@@ -48,18 +62,32 @@ const LoadErrors: React.FC = () => {
     dismiss(monitorId);
     if (!source) return;
     // A playlist's program wallpaper that was refused asks here (a single wallpaper asks in apply).
-    const allowed = wallpaperId && source.kind === 'playlist' ? approveApplication(wallpaperId) : Promise.resolve(true);
-    allowed.then((ok) => (ok ? apply(monitorId, source) : undefined)).catch((err) => toast.error(err, 'Could not set wallpaper'));
+    const allowed =
+      wallpaperId && source.kind === 'playlist'
+        ? approveApplication(wallpaperId)
+        : Promise.resolve(true);
+    allowed
+      .then((ok) => (ok ? apply(monitorId, source) : undefined))
+      .catch((err) => toast.error(err, 'Could not set wallpaper'));
   };
-  return <>
-    {Object.entries(wallpaperErrors).map(([monitorId, failure]) => (
-      <LoadErrorCard key={monitorId}
-        title={wallpapers.find((w) => w.wallpaperId === failure.wallpaperId)?.title ?? 'Wallpaper'}
-        message={failure.message}
-        monitorName={monitors.length > 1 ? monitors.find((m) => m.monitorId === monitorId)?.name : undefined}
-        onRetry={() => retry(monitorId, failure.wallpaperId)} onDismiss={() => dismiss(monitorId)} />
-    ))}
-  </>;
+  return (
+    <>
+      {Object.entries(wallpaperErrors).map(([monitorId, failure]) => (
+        <LoadErrorCard
+          key={monitorId}
+          title={
+            wallpapers.find((w) => w.wallpaperId === failure.wallpaperId)?.title ?? 'Wallpaper'
+          }
+          message={failure.message}
+          monitorName={
+            monitors.length > 1 ? monitors.find((m) => m.monitorId === monitorId)?.name : undefined
+          }
+          onRetry={() => retry(monitorId, failure.wallpaperId)}
+          onDismiss={() => dismiss(monitorId)}
+        />
+      ))}
+    </>
+  );
 };
 
 export const PlaybackBar: React.FC = () => {
@@ -68,7 +96,13 @@ export const PlaybackBar: React.FC = () => {
   const playbackNext = useAppStore((s) => s.playbackNext);
   const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
   const none = info.kind === 'none';
-  const state = none ? 'System wallpaper' : info.paused ? 'Paused' : info.autoPaused ? 'Auto-paused' : 'Playing';
+  const state = none
+    ? 'System wallpaper'
+    : info.paused
+      ? 'Paused'
+      : info.autoPaused
+        ? 'Auto-paused'
+        : 'Playing';
   const removeWallpaper = () => {
     if (!info.monitorId) return;
     applyMonitorSource(info.monitorId, { kind: 'none' }).then(
@@ -81,28 +115,60 @@ export const PlaybackBar: React.FC = () => {
     <>
       <LoadErrors />
       <footer className="playback-bar">
-        <div className="now-playing-image"><Thumb src={info.preview} alt={info.title} height={36} /></div>
+        <div className="now-playing-image">
+          <Thumb src={info.preview} alt={info.title} height={36} />
+        </div>
         <div className="now-playing-copy">
           <div className="now-playing-title">{info.title}</div>
           <div className="now-playing-meta">
-            {state}{info.monitorName ? ` on ${info.monitorName}` : ''}{info.playlistName ? ` · Playlist: ${info.playlistName}` : ''}
+            {state}
+            {info.monitorName ? ` on ${info.monitorName}` : ''}
+            {info.playlistName ? ` · Playlist: ${info.playlistName}` : ''}
           </div>
         </div>
-        {!info.canRotate && <span className="playback-hint" id="next-photo-hint">Next is for photos and playlists.</span>}
-        <button type="button" className="button playback-control" disabled={!info.monitorId || none}
+        {!info.canRotate && (
+          <span className="playback-hint" id="next-photo-hint">
+            Next is for photos and playlists.
+          </span>
+        )}
+        <button
+          type="button"
+          className="button playback-control"
+          disabled={!info.monitorId || none}
           title="Stop TruongPaper on this display and show the system wallpaper"
-          onClick={removeWallpaper}>
-          <MonitorOff size={14} />No wallpaper
+          onClick={removeWallpaper}
+        >
+          <MonitorOff size={14} />
+          No wallpaper
         </button>
-        <button type="button" className="button playback-control" disabled={!info.monitorId || none}
+        <button
+          type="button"
+          className="button playback-control"
+          disabled={!info.monitorId || none}
           title={info.paused ? 'Resume playback on this display' : 'Pause playback on this display'}
-          onClick={() => setPlaybackPaused(!info.paused, info.monitorId).catch((err) => toast.error(err, 'Could not change playback'))}>
-          {info.paused ? <Play size={14} /> : <Pause size={14} />}{info.paused ? 'Resume' : 'Pause'}
+          onClick={() =>
+            setPlaybackPaused(!info.paused, info.monitorId).catch((err) =>
+              toast.error(err, 'Could not change playback'),
+            )
+          }
+        >
+          {info.paused ? <Play size={14} /> : <Pause size={14} />}
+          {info.paused ? 'Resume' : 'Pause'}
         </button>
-        <button type="button" className="button playback-control" disabled={!info.canRotate || !info.monitorId}
+        <button
+          type="button"
+          className="button playback-control"
+          disabled={!info.canRotate || !info.monitorId}
           aria-describedby={info.canRotate ? undefined : 'next-photo-hint'}
-          onClick={() => { if (info.monitorId) playbackNext(info.monitorId).catch((err) => toast.error(err, 'Could not go to the next one')); }}>
-          {nextLabel}<SkipForward size={14} />
+          onClick={() => {
+            if (info.monitorId)
+              playbackNext(info.monitorId).catch((err) =>
+                toast.error(err, 'Could not go to the next one'),
+              );
+          }}
+        >
+          {nextLabel}
+          <SkipForward size={14} />
         </button>
       </footer>
     </>

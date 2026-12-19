@@ -68,5 +68,6 @@ export class WriteQueue {
 
 /** Shared by the store and the property inspector so both coalesce into the same slot. */
 export const wallpaperWrites = new WriteQueue(150);
-export const propertyWriteKey = (wallpaperId: string, propKey: string) => `prop:${wallpaperId}:${propKey}`;
+export const propertyWriteKey = (wallpaperId: string, propKey: string) =>
+  `prop:${wallpaperId}:${propKey}`;
 export const adjustmentWriteKey = (wallpaperId: string) => `adj:${wallpaperId}`;

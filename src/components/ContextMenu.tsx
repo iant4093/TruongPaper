@@ -1,21 +1,34 @@
-// src/components/ContextMenu.tsx
-// The app's own right-click menu (replaces the web view's Reload / Inspect menu): text editing
-// on fields and selections, and quick wallpaper controls everywhere else.
+// The app's own right-click menu, replacing the web view's (Reload, Back, Print, Inspect): Cut,
+// Copy, Paste and Select all in text fields, Copy on selected text, then the app's own items.
+// Mount <ContextMenuHost /> once per window. Without it, appShell.ts still blocks the web view's
+// menu outside text fields. Apps keep it at src/components/ContextMenu.tsx.
+//
+//   <ContextMenuHost
+//     appItems={(target) => [{ label: 'Settings', icon: <Settings size={14} />, run: openSettings }]}
+//     onError={(err, title) => toast.error(err, title)}
+//   />
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ClipboardPaste, Copy, Pause, Play, Scissors, Settings, SkipForward, TextSelect } from 'lucide-react';
-import { useAppStore } from '../store/useAppStore';
-import { toast } from '../store/feedback';
+import { ClipboardPaste, Copy, Scissors, TextSelect } from 'lucide-react';
 
 export interface ContextMenuItem {
   label: string;
-  icon: React.ReactNode;
+  icon?: React.ReactNode;
   run: () => void | Promise<void>;
   disabled?: boolean;
 }
 
 type Editable = HTMLInputElement | HTMLTextAreaElement;
 
-const TEXT_INPUT_TYPES = new Set(['text', 'search', 'url', 'email', 'tel', 'password', 'number', '']);
+const TEXT_INPUT_TYPES = new Set([
+  'text',
+  'search',
+  'url',
+  'email',
+  'tel',
+  'password',
+  'number',
+  '',
+]);
 
 /** The text field the click landed in, if any. */
 export function editableTarget(target: EventTarget | null): Editable | null {
@@ -43,78 +56,108 @@ function insertText(field: Editable, text: string) {
   }
 }
 
-/** Menu entries for a right-click on `target`. */
-export function contextMenuItems(
+/** The text-editing items for a right-click on `target`. */
+export function editItems(
   target: EventTarget | null,
-  actions: { next: () => void; togglePause: () => void; paused: boolean; canNext: boolean; openSettings: () => void },
+  onError?: (err: unknown, title: string) => void,
 ): ContextMenuItem[] {
-  const items: ContextMenuItem[] = [];
   const field = editableTarget(target);
-  const selected = field ? '' : window.getSelection()?.toString() ?? '';
   if (field) {
     const readOnly = field.readOnly || field.disabled;
     const some = hasSelection(field);
-    items.push(
-      { label: 'Cut', icon: <Scissors size={14} />, disabled: readOnly || !some || field.type === 'password', run: () => { field.focus(); document.execCommand('cut'); } },
-      { label: 'Copy', icon: <Copy size={14} />, disabled: !some || field.type === 'password', run: () => { field.focus(); document.execCommand('copy'); } },
+    const secret = field.type === 'password';
+    return [
       {
-        label: 'Paste', icon: <ClipboardPaste size={14} />, disabled: readOnly,
-        run: async () => {
-          try { insertText(field, await navigator.clipboard.readText()); } catch (err) { toast.error(err, 'Could not paste'); }
+        label: 'Cut',
+        icon: <Scissors size={14} />,
+        disabled: readOnly || !some || secret,
+        run: () => {
+          field.focus();
+          document.execCommand('cut');
         },
       },
-      { label: 'Select all', icon: <TextSelect size={14} />, run: () => { field.focus(); field.select(); } },
-    );
-  } else if (selected.trim()) {
-    items.push({
-      label: 'Copy', icon: <Copy size={14} />,
-      run: () => { navigator.clipboard.writeText(selected).catch((err) => toast.error(err, 'Could not copy')); },
-    });
+      {
+        label: 'Copy',
+        icon: <Copy size={14} />,
+        disabled: !some || secret,
+        run: () => {
+          field.focus();
+          document.execCommand('copy');
+        },
+      },
+      {
+        label: 'Paste',
+        icon: <ClipboardPaste size={14} />,
+        disabled: readOnly,
+        run: async () => {
+          try {
+            insertText(field, await navigator.clipboard.readText());
+          } catch (err) {
+            onError?.(err, 'Could not paste');
+          }
+        },
+      },
+      {
+        label: 'Select all',
+        icon: <TextSelect size={14} />,
+        run: () => {
+          field.focus();
+          field.select();
+        },
+      },
+    ];
   }
-  items.push(
-    { label: 'Next wallpaper', icon: <SkipForward size={14} />, disabled: !actions.canNext, run: actions.next },
-    { label: actions.paused ? 'Resume all' : 'Pause all', icon: actions.paused ? <Play size={14} /> : <Pause size={14} />, run: actions.togglePause },
-    { label: 'Settings', icon: <Settings size={14} />, run: actions.openSettings },
-  );
-  return items;
+  const selected = window.getSelection()?.toString() ?? '';
+  if (!selected.trim()) return [];
+  return [
+    {
+      label: 'Copy',
+      icon: <Copy size={14} />,
+      run: () => {
+        navigator.clipboard.writeText(selected).catch((err) => onError?.(err, 'Could not copy'));
+      },
+    },
+  ];
 }
 
-export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSettings }) => {
-  const [menu, setMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
+export const ContextMenuHost: React.FC<{
+  /** The app's own items for this click (after a line, below the editing items). */
+  appItems?: (target: EventTarget | null) => ContextMenuItem[];
+  onError?: (err: unknown, title: string) => void;
+}> = ({ appItems, onError }) => {
+  const [menu, setMenu] = useState<{
+    x: number;
+    y: number;
+    items: ContextMenuItem[];
+    split: number;
+  } | null>(null);
   const [highlight, setHighlight] = useState(-1);
   const listRef = useRef<HTMLUListElement>(null);
   const close = useCallback(() => setMenu(null), []);
 
   useEffect(() => {
     const onContextMenu = (event: MouseEvent) => {
+      // A part of the page with its own menu handled the click already.
+      if (event.defaultPrevented) return;
       event.preventDefault();
-      const s = useAppStore.getState();
-      const monitor = s.monitors.find((m) => m.monitorId === s.selectedMonitorId) ?? s.monitors[0];
-      const kind = monitor?.activeSource.kind;
-      const paused = s.monitors.length > 0 && s.monitors.every((m) => m.userPaused);
-      const items = contextMenuItems(event.target, {
-        canNext: !!monitor && (kind === 'photo_api' || kind === 'playlist'),
-        next: () => { if (monitor) s.playbackNext(monitor.monitorId).catch((err) => toast.error(err, 'Could not go to the next one')); },
-        paused,
-        togglePause: () => { s.setPlaybackPaused(!paused).catch((err) => toast.error(err, 'Could not change playback')); },
-        openSettings: onOpenSettings,
-      });
+      const edit = editItems(event.target, onError);
+      const own = appItems?.(event.target) ?? [];
+      const items = [...edit, ...own];
+      if (items.length === 0) return;
       setHighlight(-1);
-      setMenu({ x: event.clientX, y: event.clientY, items });
+      setMenu({ x: event.clientX, y: event.clientY, items, split: edit.length });
     };
     document.addEventListener('contextmenu', onContextMenu);
     return () => document.removeEventListener('contextmenu', onContextMenu);
-  }, [onOpenSettings]);
+  }, [appItems, onError]);
 
   // Keep the menu inside the window.
   useLayoutEffect(() => {
     const list = listRef.current;
     if (!menu || !list) return;
     const rect = list.getBoundingClientRect();
-    const x = Math.min(menu.x, window.innerWidth - rect.width - 4);
-    const y = Math.min(menu.y, window.innerHeight - rect.height - 4);
-    list.style.left = `${Math.max(4, x)}px`;
-    list.style.top = `${Math.max(4, y)}px`;
+    list.style.left = `${Math.max(4, Math.min(menu.x, window.innerWidth - rect.width - 4))}px`;
+    list.style.top = `${Math.max(4, Math.min(menu.y, window.innerHeight - rect.height - 4))}px`;
     list.focus();
   }, [menu]);
 
@@ -140,10 +183,16 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   const run = (item: ContextMenuItem) => {
     if (item.disabled) return;
     close();
-    void item.run();
+    void Promise.resolve(item.run()).catch((err) =>
+      onError?.(err, `Could not ${item.label.toLowerCase()}`),
+    );
   };
   const onKeyDown = (event: React.KeyboardEvent) => {
-    if (event.key === 'Escape') { event.preventDefault(); close(); return; }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      close();
+      return;
+    }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       const at = enabled.indexOf(highlight);
@@ -156,17 +205,29 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     }
   };
   return (
-    <ul ref={listRef} role="menu" aria-label="Context menu" tabIndex={-1} className="dropdown-menu context-menu"
-      style={{ left: menu.x, top: menu.y }} onKeyDown={onKeyDown}>
+    <ul
+      ref={listRef}
+      role="menu"
+      aria-label="Context menu"
+      tabIndex={-1}
+      className="dropdown-menu context-menu"
+      style={{ left: menu.x, top: menu.y }}
+      onKeyDown={onKeyDown}
+    >
       {menu.items.map((item, i) => (
-        <React.Fragment key={item.label}>
-          {/* Text editing above, wallpaper controls below. */}
-          {item.label === 'Next wallpaper' && i > 0 && <li role="separator" className="context-menu-separator" />}
-          <li role="menuitem" aria-disabled={item.disabled || undefined}
+        <React.Fragment key={`${i}-${item.label}`}>
+          {i === menu.split && i > 0 && <li role="separator" className="context-menu-separator" />}
+          <li
+            role="menuitem"
+            aria-disabled={item.disabled || undefined}
             className={`${i === highlight ? 'is-highlighted' : ''}${item.disabled ? ' is-disabled' : ''}`}
             onMouseEnter={() => setHighlight(item.disabled ? -1 : i)}
-            onClick={() => run(item)}>
-            <span className="context-menu-label">{item.icon}{item.label}</span>
+            onClick={() => run(item)}
+          >
+            <span className="context-menu-label">
+              {item.icon}
+              {item.label}
+            </span>
           </li>
         </React.Fragment>
       ))}

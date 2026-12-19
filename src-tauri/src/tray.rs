@@ -1,184 +1,166 @@
-// src-tauri/src/tray.rs
-use std::sync::atomic::{AtomicU64, Ordering};
+//! The menu bar / system tray icon, the same in every desktop app: a left click opens the mini
+//! view (`tray_popover.rs`), a right click shows a short native menu:
+//!
+//! ```text
+//! Open TruongX
+//! (the app's own items)
+//! ─────────
+//! Quit TruongX        → quit.rs, asks first while something runs
+//! ```
+//!
+//! ```rust,ignore
+//! tray::setup(app.handle(), &[tray::Item::new("import", "Import SD Card…")], |app, id| {
+//!     if id == "import" { /* … */ }
+//! })?;
+//! // later, when the app's items change (a count, an enabled state):
+//! tray::set_items(app.handle(), &[tray::Item::new("updates", "2 updates available")])?;
+//! tray::set_tooltip(app.handle(), "TruongX: 2 updates");
+//! ```
+//!
+//! Icons: `icons/tray-icon.png` on Mac (drawn as a template, so it follows a light or dark menu
+//! bar), `icons/128x128.png` elsewhere.
+
+use std::sync::{Arc, Mutex};
+
 use tauri::{
     image::Image,
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Listener, Manager, PhysicalPosition, PhysicalSize, Position, Rect, WebviewUrl,
-    WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Manager, Wry,
 };
 
-const POPOVER_LABEL: &str = "tray-popover";
-/// A hidden popover is closed after this long, so its web view does not hold memory while
-/// nobody uses it. The next tray click builds it again.
-const POPOVER_IDLE_CLOSE: std::time::Duration = std::time::Duration::from_secs(60);
-/// Bumped every time the popover is shown; a pending close only runs if it did not change.
-static POPOVER_SHOWN: AtomicU64 = AtomicU64::new(0);
+pub const TRAY_ID: &str = "main-tray";
+const OPEN_ID: &str = "tray-open";
+const QUIT_ID: &str = "tray-quit";
 
-/// When the popover last hid because it lost focus (see `toggle_tray_popover`).
-static LAST_BLUR_HIDE: parking_lot::Mutex<Option<std::time::Instant>> =
-    parking_lot::Mutex::new(None);
-
-/// When the popover was last shown, and how often it has taken its focus back since.
-static LAST_SHOW: parking_lot::Mutex<Option<(std::time::Instant, u32)>> =
-    parking_lot::Mutex::new(None);
-
-/// On Windows, opening the popover from the hidden-icons flyout hands the focus back to the
-/// taskbar as that flyout closes, a moment after the popover appeared. A focus loss this soon
-/// after showing is that, not the user clicking away, so the popover takes the focus back.
-const SHOW_FOCUS_GRACE: std::time::Duration = std::time::Duration::from_millis(700);
-const SHOW_FOCUS_RETRIES: u32 = 3;
-
-/// Whether a focus loss right now should take the focus back instead of hiding the popover.
-fn reclaim_focus_after_show() -> bool {
-    if !cfg!(windows) {
-        return false;
-    }
-    let mut last = LAST_SHOW.lock();
-    match last.as_mut() {
-        Some((at, retries)) => should_reclaim(at.elapsed(), retries),
-        None => false,
-    }
+/// One of the app's own menu items. `children` makes it a submenu.
+#[derive(Clone)]
+pub struct Item {
+    pub id: String,
+    pub label: String,
+    pub enabled: bool,
+    pub children: Vec<Item>,
 }
 
-/// `true` (and counts the retry) while still inside [`SHOW_FOCUS_GRACE`] with retries left.
-fn should_reclaim(since_show: std::time::Duration, retries: &mut u32) -> bool {
-    if since_show < SHOW_FOCUS_GRACE && *retries < SHOW_FOCUS_RETRIES {
-        *retries += 1;
-        true
-    } else {
-        false
-    }
-}
-
-const PAUSE_LABEL: &str = "Pause All Displays";
-const RESUME_LABEL: &str = "Resume All Displays";
-
-/// Label of the tray's pause item: resuming only when every connected display is paused (the
-/// condition `controls::toggle_pause_now` uses).
-pub fn pause_label(all_paused: bool) -> &'static str {
-    if all_paused {
-        RESUME_LABEL
-    } else {
-        PAUSE_LABEL
-    }
-}
-
-/// Managed handle of the tray's pause item, so its label can follow the pause state.
-struct PauseItem(MenuItem<tauri::Wry>);
-
-fn refresh_pause_label(app: &AppHandle) {
-    let (Some(item), Some(state)) = (
-        app.try_state::<PauseItem>(),
-        app.try_state::<crate::AppState>(),
-    ) else {
-        return;
-    };
-    let monitors = crate::commands::monitor::live_monitors(app);
-    let all_paused = if monitors.is_empty() {
-        state.host.user_paused("")
-    } else {
-        monitors.iter().all(|m| state.host.user_paused(&m.id))
-    };
-    let _ = item.0.set_text(pause_label(all_paused));
-}
-
-const STUDIO_LABEL: &str = "main";
-
-/// Studio, built from its `tauri.conf.json` entry on first open (`create: false`), so a login
-/// start never loads its web view.
-fn studio_window(app: &AppHandle) -> Option<WebviewWindow> {
-    if let Some(window) = app.get_webview_window(STUDIO_LABEL) {
-        return Some(window);
-    }
-    let config = app
-        .config()
-        .app
-        .windows
-        .iter()
-        .find(|w| w.label == STUDIO_LABEL)?
-        .clone();
-    let window = WebviewWindowBuilder::from_config(app, &config)
-        .and_then(|builder| builder.build())
-        .map_err(|err| tracing::warn!("studio window: {err}"))
-        .ok()?;
-    // Closing Studio hides it. The tray keeps running and uses it for Pause and Next.
-    let studio = window.clone();
-    window.on_window_event(move |event| {
-        if let WindowEvent::CloseRequested { api, .. } = event {
-            api.prevent_close();
-            // Save now as well: an update or a shutdown can end the app without an exit event.
-            if !studio.is_fullscreen().unwrap_or(false) {
-                let _ = tauri_plugin_window_state::AppHandleExt::save_window_state(
-                    studio.app_handle(),
-                    crate::WINDOW_STATE,
-                );
-            }
-            let _ = studio.hide();
+impl Item {
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            enabled: true,
+            children: Vec::new(),
         }
-    });
-    Some(window)
-}
-
-pub(crate) fn show_studio(app: &AppHandle) {
-    if let Some(window) = studio_window(app) {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+    }
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+    pub fn submenu(mut self, children: Vec<Item>) -> Self {
+        self.children = children;
+        self
+    }
+    /// A line between groups of the app's items.
+    pub fn separator() -> Self {
+        Self::new("-", "")
     }
 }
 
-/// Opens Studio without taking focus from what the user is doing.
-pub(crate) fn show_studio_in_background(app: &AppHandle) {
-    if let Some(window) = studio_window(app) {
-        let _ = window.show();
-    }
+type OnItem = Arc<dyn Fn(&AppHandle, &str) + Send + Sync>;
+
+/// Remembers the last menu so a refresh with the same items does nothing.
+struct TrayState {
+    last: Mutex<Vec<(String, String, bool, usize)>>,
 }
 
-pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
-    let open_studio = MenuItem::with_id(
+fn product_name(app: &AppHandle) -> String {
+    app.config()
+        .product_name
+        .clone()
+        .unwrap_or_else(|| app.package_info().name.clone())
+}
+
+fn build_menu(app: &AppHandle, items: &[Item]) -> tauri::Result<Menu<Wry>> {
+    let name = product_name(app);
+    let menu = Menu::new(app)?;
+    menu.append(&MenuItem::with_id(
         app,
-        "open_studio",
-        "Open TruongPaper Studio",
+        OPEN_ID,
+        format!("Open {name}"),
         true,
         None::<&str>,
-    )?;
-    let next_wallpaper =
-        MenuItem::with_id(app, "next_wallpaper", "Next Wallpaper", true, None::<&str>)?;
-    let toggle_pause = MenuItem::with_id(app, "toggle_pause", PAUSE_LABEL, true, None::<&str>)?;
-    app.manage(PauseItem(toggle_pause.clone()));
-    let sep = PredefinedMenuItem::separator(app)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit TruongPaper", true, None::<&str>)?;
-
-    let context_menu = Menu::with_items(
+    )?)?;
+    for item in items {
+        append_item(app, &menu, item)?;
+    }
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    menu.append(&MenuItem::with_id(
         app,
-        &[&open_studio, &next_wallpaper, &toggle_pause, &sep, &quit],
-    )?;
+        QUIT_ID,
+        format!("Quit {name}"),
+        true,
+        None::<&str>,
+    )?)?;
+    Ok(menu)
+}
 
-    let icon = if cfg!(target_os = "macos") {
-        // Template images need a transparent mark, not an opaque application-icon tile.
-        tauri::include_image!("icons/tray-icon.png").clone()
-    } else {
-        app.default_window_icon()
-            .cloned()
-            .unwrap_or_else(|| Image::new(&[], 0, 0))
-    };
+fn make_item(app: &AppHandle, item: &Item) -> tauri::Result<Box<dyn IsMenuItem<Wry>>> {
+    if item.id == "-" {
+        return Ok(Box::new(PredefinedMenuItem::separator(app)?));
+    }
+    if item.children.is_empty() {
+        return Ok(Box::new(MenuItem::with_id(
+            app,
+            &item.id,
+            &item.label,
+            item.enabled,
+            None::<&str>,
+        )?));
+    }
+    let sub = Submenu::with_id(app, &item.id, &item.label, item.enabled)?;
+    for child in &item.children {
+        sub.append(make_item(app, child)?.as_ref())?;
+    }
+    Ok(Box::new(sub))
+}
 
-    TrayIconBuilder::with_id("truongpaper-tray")
-        // A template image on macOS (drawn to match the menu bar), a plain icon elsewhere.
-        .icon_templated(icon)
-        .tooltip("TruongPaper")
-        .menu(&context_menu)
+fn append_item(app: &AppHandle, menu: &Menu<Wry>, item: &Item) -> tauri::Result<()> {
+    menu.append(make_item(app, item)?.as_ref())
+}
+
+fn fingerprint(items: &[Item]) -> Vec<(String, String, bool, usize)> {
+    items
+        .iter()
+        .map(|i| (i.id.clone(), i.label.clone(), i.enabled, i.children.len()))
+        .collect()
+}
+
+/// Creates the tray icon. `on_item` gets the id of the app's own items when they are clicked;
+/// Open and Quit are handled here.
+pub fn setup<F>(app: &AppHandle, items: &[Item], on_item: F) -> tauri::Result<()>
+where
+    F: Fn(&AppHandle, &str) + Send + Sync + 'static,
+{
+    let on_item: OnItem = Arc::new(on_item);
+    let menu = build_menu(app, items)?;
+
+    #[cfg(target_os = "macos")]
+    let icon = Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?;
+    #[cfg(not(target_os = "macos"))]
+    let icon = Image::from_bytes(include_bytes!("../icons/128x128.png"))?;
+
+    let builder = TrayIconBuilder::with_id(TRAY_ID);
+    #[cfg(target_os = "macos")]
+    let builder = builder.icon_templated(icon);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.icon(icon);
+    builder
+        .tooltip(product_name(app))
+        .menu(&menu)
         .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "open_studio" => {
-                show_studio(app);
-            }
-            // Same Rust handlers as the global hotkeys; they work with Studio closed.
-            "next_wallpaper" => crate::controls::next_wallpaper(app),
-            "toggle_pause" => crate::controls::toggle_pause(app),
-            "quit" => crate::quit::ask_to_quit(app),
-            _ => {}
+        .on_menu_event(move |app, event| match event.id.as_ref() {
+            OPEN_ID => crate::main_window::show(app),
+            QUIT_ID => crate::quit::ask_to_quit(app),
+            other => on_item(app, other),
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
@@ -188,508 +170,34 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
                 ..
             } = event
             {
-                toggle_tray_popover(tray.app_handle(), rect);
+                crate::tray_popover::toggle_tray_popover(tray.app_handle(), rect);
             }
         })
         .build(app)?;
-
-    let handle = app.clone();
-    app.listen(crate::models::EVENT_PLAYBACK_PAUSE_CHANGED, move |_| {
-        refresh_pause_label(&handle);
+    app.manage(TrayState {
+        last: Mutex::new(fingerprint(items)),
     });
-    refresh_pause_label(app);
     Ok(())
 }
 
-/// The popover window, built on first use (it is not created at launch).
-fn popover_window(app: &AppHandle) -> Option<WebviewWindow> {
-    if let Some(window) = app.get_webview_window(POPOVER_LABEL) {
-        return Some(window);
-    }
-    let window = WebviewWindowBuilder::new(app, POPOVER_LABEL, WebviewUrl::App("tray.html".into()))
-        .title("TruongPaper Quick Controls")
-        .inner_size(POPOVER_WIDTH, POPOVER_HEIGHT)
-        .resizable(false)
-        .decorations(false)
-        .transparent(true)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .visible(false)
-        .theme(Some(tauri::Theme::Dark))
-        .build()
-        .map_err(|err| tracing::warn!("tray popover: {err}"))
-        .ok()?;
-    #[cfg(target_os = "macos")]
-    float_over_full_screen(app, &window);
-    let handle = window.clone();
-    window.on_window_event(move |event| {
-        if let WindowEvent::Focused(false) = event {
-            if handle.is_visible().unwrap_or(false) && reclaim_focus_after_show() {
-                let _ = handle.set_focus();
-                return;
-            }
-            if handle.is_visible().unwrap_or(false) {
-                *LAST_BLUR_HIDE.lock() = Some(std::time::Instant::now());
-            }
-            hide_popover(&handle);
+/// Replaces the app's own items. Does nothing when they didn't change.
+pub fn set_items(app: &AppHandle, items: &[Item]) -> tauri::Result<()> {
+    if let Some(state) = app.try_state::<TrayState>() {
+        let mut last = state.last.lock().unwrap_or_else(|e| e.into_inner());
+        let now = fingerprint(items);
+        if *last == now {
+            return Ok(());
         }
-    });
-    Some(window)
+        *last = now;
+    }
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        tray.set_menu(Some(build_menu(app, items)?))?;
+    }
+    Ok(())
 }
 
-/// Lets the popover open over a full-screen app's Space, the way native menu bar extras do. See
-/// [`macos_panel`].
-#[cfg(target_os = "macos")]
-fn float_over_full_screen(app: &AppHandle, window: &WebviewWindow) {
-    let window = window.clone();
-    let dispatched = app.run_on_main_thread(move || match macos_panel::ns_window(&window) {
-        Some(ns_window) => {
-            if !macos_panel::make_non_activating(ns_window) {
-                tracing::warn!("tray popover: could not open it over full-screen apps");
-            }
-        }
-        None => tracing::warn!("tray popover has no NSWindow"),
-    });
-    if let Err(err) = dispatched {
-        tracing::warn!("tray popover: could not set its window level: {err}");
-    }
-}
-
-/// Hides the popover and closes it once it has stayed hidden for [`POPOVER_IDLE_CLOSE`].
-fn hide_popover(popover: &WebviewWindow) {
-    let _ = popover.hide();
-    let shown = POPOVER_SHOWN.load(Ordering::Acquire);
-    let popover = popover.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(POPOVER_IDLE_CLOSE).await;
-        if POPOVER_SHOWN.load(Ordering::Acquire) == shown && !popover.is_visible().unwrap_or(true) {
-            let _ = popover.close();
-        }
-    });
-}
-
-/// Windows doesn't always hand the focus to a window shown from a tray click (the taskbar or
-/// the hidden-icons flyout keeps it), and then no blur event ever comes and the popover stays
-/// floating. While it is shown, check a few times a second and hide it once another window is
-/// in front or a mouse button goes down outside it, like the system's own tray flyouts.
-#[cfg(target_os = "windows")]
-fn watch_for_click_away(popover: WebviewWindow, shown: u64) {
-    #[repr(C)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetForegroundWindow() -> isize;
-        fn GetAncestor(hwnd: isize, flags: u32) -> isize;
-        fn GetAsyncKeyState(key: i32) -> i16;
-        fn GetCursorPos(point: *mut Point) -> i32;
-    }
-    const GA_ROOT: u32 = 2;
-    const MOUSE_BUTTONS: [i32; 3] = [0x01, 0x02, 0x04];
-
-    let Ok(hwnd) = popover.hwnd() else {
-        return;
-    };
-    let hwnd = hwnd.0 as isize;
-    tauri::async_runtime::spawn(async move {
-        let started = std::time::Instant::now();
-        let mut had_focus = false;
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            if POPOVER_SHOWN.load(Ordering::Acquire) != shown
-                || !popover.is_visible().unwrap_or(false)
-            {
-                return;
-            }
-            // SAFETY: plain Win32 queries; the only pointer is to a local struct.
-            let (front, button_down, cursor) = unsafe {
-                let front = GetAncestor(GetForegroundWindow(), GA_ROOT);
-                let down = MOUSE_BUTTONS.iter().any(|&key| GetAsyncKeyState(key) < 0);
-                let mut point = Point { x: 0, y: 0 };
-                let cursor = (GetCursorPos(&mut point) != 0).then_some((point.x, point.y));
-                (front, down, cursor)
-            };
-            if front == hwnd {
-                had_focus = true;
-            }
-            let clicked_outside =
-                button_down && cursor.is_some_and(|(x, y)| !popover_contains(&popover, x, y));
-            let lost_focus = had_focus && front != hwnd && started.elapsed() > SHOW_FOCUS_GRACE;
-            if clicked_outside || lost_focus {
-                *LAST_BLUR_HIDE.lock() = Some(std::time::Instant::now());
-                hide_popover(&popover);
-                return;
-            }
-        }
-    });
-}
-
-#[cfg(target_os = "windows")]
-fn popover_contains(popover: &WebviewWindow, x: i32, y: i32) -> bool {
-    match (popover.outer_position(), popover.outer_size()) {
-        (Ok(pos), Ok(size)) => {
-            x >= pos.x
-                && y >= pos.y
-                && x < pos.x + size.width as i32
-                && y < pos.y + size.height as i32
-        }
-        _ => true,
-    }
-}
-
-fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect) {
-    if app
-        .get_webview_window(POPOVER_LABEL)
-        .is_some_and(|p| p.is_visible().unwrap_or(false))
-    {
-        if let Some(popover) = app.get_webview_window(POPOVER_LABEL) {
-            hide_popover(&popover);
-        }
-        return;
-    }
-    // On Windows a click on the tray icon first blurs the popover (which hides it), then
-    // arrives here: without this the click meant to close it would open it again.
-    if LAST_BLUR_HIDE
-        .lock()
-        .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(300))
-    {
-        return;
-    }
-    let Some(popover) = popover_window(app) else {
-        return;
-    };
-
-    // The hidden popover's own monitor and scale say nothing about where the tray is: use the
-    // monitor under the icon (its DPI, bounds and work area).
-    let fallback_scale = popover.scale_factor().unwrap_or(1.0);
-    let (icon_x, icon_y) = match tray_rect.position {
-        Position::Physical(p) => (p.x as f64, p.y as f64),
-        Position::Logical(l) => (l.x * fallback_scale, l.y * fallback_scale),
-    };
-    let (icon_w, icon_h) = match tray_rect.size {
-        tauri::Size::Physical(s) => (s.width as f64, s.height as f64),
-        tauri::Size::Logical(l) => (l.width * fallback_scale, l.height * fallback_scale),
-    };
-    let monitor = app
-        .monitor_from_point(icon_x + icon_w / 2.0, icon_y + icon_h / 2.0)
-        .ok()
-        .flatten()
-        .or_else(|| popover.current_monitor().ok().flatten());
-    let scale = monitor
-        .as_ref()
-        .map(|m| m.scale_factor())
-        .unwrap_or(fallback_scale);
-    let popover_size = PhysicalSize::new(
-        (POPOVER_WIDTH * scale).round() as u32,
-        (POPOVER_HEIGHT * scale).round() as u32,
-    );
-    let _ = popover.set_size(tauri::Size::Physical(popover_size));
-    let (target_x, target_y) = match &monitor {
-        Some(m) => {
-            let (mp, ms) = (m.position(), m.size());
-            let wa = m.work_area();
-            place_popover(
-                IRect::new(icon_x, icon_y, icon_w, icon_h),
-                (popover_size.width as f64, popover_size.height as f64),
-                IRect::new(mp.x as f64, mp.y as f64, ms.width as f64, ms.height as f64),
-                IRect::new(
-                    wa.position.x as f64,
-                    wa.position.y as f64,
-                    wa.size.width as f64,
-                    wa.size.height as f64,
-                ),
-                6.0 * scale,
-            )
-        }
-        None => (
-            (icon_x + icon_w / 2.0 - popover_size.width as f64 / 2.0).round() as i32,
-            (icon_y - popover_size.height as f64).round() as i32,
-        ),
-    };
-
-    let _ = popover.set_position(Position::Physical(PhysicalPosition::new(
-        target_x, target_y,
-    )));
-    POPOVER_SHOWN.fetch_add(1, Ordering::AcqRel);
-    *LAST_SHOW.lock() = Some((std::time::Instant::now(), 0));
-    show_popover(&popover);
-    #[cfg(target_os = "windows")]
-    watch_for_click_away(popover.clone(), POPOVER_SHOWN.load(Ordering::Acquire));
-}
-
-/// Popover size in logical points.
-const POPOVER_WIDTH: f64 = 360.0;
-const POPOVER_HEIGHT: f64 = 480.0;
-
-/// A physical-pixel rectangle.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct IRect {
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-}
-
-impl IRect {
-    fn new(x: f64, y: f64, w: f64, h: f64) -> Self {
-        Self { x, y, w, h }
-    }
-    fn right(&self) -> f64 {
-        self.x + self.w
-    }
-    fn bottom(&self) -> f64 {
-        self.y + self.h
-    }
-}
-
-/// Top-left of the popover: next to the tray icon on the inner side of the taskbar, which may
-/// be at the bottom, top, left or right (found by comparing the work area with the monitor),
-/// kept inside the work area so it never covers the taskbar. The macOS menu bar is a top bar.
-fn place_popover(
-    icon: IRect,
-    size: (f64, f64),
-    monitor: IRect,
-    work: IRect,
-    margin: f64,
-) -> (i32, i32) {
-    let (w, h) = size;
-    let (cx, cy) = (icon.x + icon.w / 2.0, icon.y + icon.h / 2.0);
-    // The edge the taskbar takes room from; with an auto-hidden taskbar (work area equals the
-    // monitor) the nearest monitor edge to the icon.
-    #[derive(PartialEq)]
-    enum Edge {
-        Top,
-        Bottom,
-        Left,
-        Right,
-    }
-    let edge = if work.y > monitor.y {
-        Edge::Top
-    } else if work.bottom() < monitor.bottom() {
-        Edge::Bottom
-    } else if work.x > monitor.x {
-        Edge::Left
-    } else if work.right() < monitor.right() {
-        Edge::Right
-    } else {
-        let d = [
-            (cy - monitor.y, 0),
-            (monitor.bottom() - cy, 1),
-            (cx - monitor.x, 2),
-            (monitor.right() - cx, 3),
-        ];
-        match d.iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|d| d.1) {
-            Some(0) => Edge::Top,
-            Some(2) => Edge::Left,
-            Some(3) => Edge::Right,
-            _ => Edge::Bottom,
-        }
-    };
-    let (x, y) = match edge {
-        Edge::Bottom => (cx - w / 2.0, work.bottom().min(icon.y) - h - margin),
-        Edge::Top => (cx - w / 2.0, work.y.max(icon.bottom()) + margin),
-        Edge::Left => (work.x.max(icon.right()) + margin, cy - h / 2.0),
-        Edge::Right => (work.right().min(icon.x) - w - margin, cy - h / 2.0),
-    };
-    let clamp = |v: f64, lo: f64, hi: f64| v.max(lo).min(hi.max(lo));
-    (
-        clamp(x, work.x + margin, work.right() - w - margin).round() as i32,
-        clamp(y, work.y + margin, work.bottom() - h - margin).round() as i32,
-    )
-}
-
-/// Shows the popover and gives it the keyboard. On macOS this happens without activating the app,
-/// so the user stays on the full-screen app they were in instead of being taken to the desktop.
-fn show_popover(popover: &WebviewWindow) {
-    #[cfg(target_os = "macos")]
-    {
-        let window = popover.clone();
-        let dispatched = popover.run_on_main_thread(move || {
-            let shown =
-                macos_panel::ns_window(&window).is_some_and(macos_panel::show_without_activating);
-            if !shown {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-        });
-        if dispatched.is_err() {
-            let _ = popover.show();
-            let _ = popover.set_focus();
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = popover.show();
-        let _ = popover.set_focus();
-    }
-}
-
-/// The popover as a non-activating panel, the only kind of window macOS opens over another app's
-/// full-screen Space. A plain window activates the app when it is shown, and macOS then switches
-/// to the Space where the app's other windows are, so the popover only ever opened on the desktop.
-#[cfg(target_os = "macos")]
-mod macos_panel {
-    use objc2::runtime::{AnyObject, NSObject};
-    use objc2::{define_class, ClassType, MainThreadOnly};
-    use objc2_app_kit::{
-        NSPanel, NSResponder, NSStatusWindowLevel, NSWindow, NSWindowCollectionBehavior,
-        NSWindowStyleMask,
-    };
-    use tauri::WebviewWindow;
-
-    define_class!(
-        #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
-        #[thread_kind = MainThreadOnly]
-        #[name = "TruongTrayPopoverPanel"]
-        struct PopoverPanel;
-
-        impl PopoverPanel {
-            #[unsafe(method(canBecomeKeyWindow))]
-            fn can_become_key_window(&self) -> bool {
-                true
-            }
-
-            #[unsafe(method(canBecomeMainWindow))]
-            fn can_become_main_window(&self) -> bool {
-                false
-            }
-        }
-    );
-
-    /// The popover's live `NSWindow`. Call on the main thread only.
-    pub(super) fn ns_window(window: &WebviewWindow) -> Option<&NSWindow> {
-        let ptr = window.ns_window().ok()?;
-        // SAFETY: Tauri returns this window's live `NSWindow`, borrowed for as long as `window`.
-        (!ptr.is_null()).then(|| unsafe { &*ptr.cast::<NSWindow>() })
-    }
-
-    fn is_panel(ns_window: &NSWindow) -> bool {
-        let object: &AnyObject = ns_window.as_ref();
-        object.class() == PopoverPanel::class()
-    }
-
-    /// Turns the window into a panel that floats over every Space, full-screen apps included, at
-    /// the menu bar's level and out of Mission Control and the Cmd-` cycle. Returns false if it
-    /// could not be changed; the popover then opens the way it did before.
-    pub(super) fn make_non_activating(ns_window: &NSWindow) -> bool {
-        ns_window.setCollectionBehavior(
-            ns_window.collectionBehavior()
-                | NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::FullScreenAuxiliary
-                | NSWindowCollectionBehavior::Transient
-                | NSWindowCollectionBehavior::IgnoresCycle,
-        );
-        ns_window.setLevel(NSStatusWindowLevel);
-        if !is_panel(ns_window) {
-            let object: &AnyObject = ns_window.as_ref();
-            let panel_class = PopoverPanel::class();
-            // The panel class adds no storage of its own; never swap if AppKit's panel ever
-            // needs more room than this window was given.
-            if panel_class.instance_size() > object.class().instance_size() {
-                return false;
-            }
-            // SAFETY: main thread; the panel class is an NSWindow subclass that fits in this
-            // object and only overrides two getters.
-            unsafe {
-                AnyObject::set_class(object, panel_class);
-            }
-        }
-        ns_window.setStyleMask(ns_window.styleMask() | NSWindowStyleMask::NonactivatingPanel);
-        if let Some(panel) = ns_window.downcast_ref::<NSPanel>() {
-            panel.setFloatingPanel(true);
-            panel.setBecomesKeyOnlyIfNeeded(false);
-        }
-        ns_window.setHidesOnDeactivate(false);
-        true
-    }
-
-    /// Brings the panel to the front of the active Space and makes it key without activating the
-    /// app. Returns false if the window is not a panel.
-    pub(super) fn show_without_activating(ns_window: &NSWindow) -> bool {
-        if !is_panel(ns_window) {
-            return false;
-        }
-        ns_window.orderFrontRegardless();
-        ns_window.makeKeyWindow();
-        true
-    }
-}
-
-#[cfg(test)]
-mod placement_tests {
-    use super::*;
-
-    const SIZE: (f64, f64) = (360.0, 480.0);
-    const MON: IRect = IRect {
-        x: 0.0,
-        y: 0.0,
-        w: 2560.0,
-        h: 1440.0,
-    };
-
-    #[test]
-    fn bottom_taskbar_opens_above_the_icon() {
-        let work = IRect::new(0.0, 0.0, 2560.0, 1392.0);
-        let icon = IRect::new(2300.0, 1400.0, 24.0, 24.0);
-        let (x, y) = place_popover(icon, SIZE, MON, work, 6.0);
-        assert_eq!(y, 1392 - 480 - 6);
-        assert_eq!(x, 2312 - 180);
-    }
-
-    #[test]
-    fn top_taskbar_opens_below_the_icon() {
-        let work = IRect::new(0.0, 48.0, 2560.0, 1392.0);
-        let icon = IRect::new(2300.0, 12.0, 24.0, 24.0);
-        assert_eq!(place_popover(icon, SIZE, MON, work, 6.0).1, 54);
-    }
-
-    #[test]
-    fn side_taskbars_open_beside_the_icon() {
-        let left = IRect::new(62.0, 0.0, 2498.0, 1440.0);
-        let icon = IRect::new(20.0, 1300.0, 24.0, 24.0);
-        let (x, y) = place_popover(icon, SIZE, MON, left, 6.0);
-        assert_eq!(x, 68);
-        assert_eq!(y, 1440 - 480 - 6);
-        let right = IRect::new(0.0, 0.0, 2498.0, 1440.0);
-        let icon = IRect::new(2516.0, 700.0, 24.0, 24.0);
-        assert_eq!(place_popover(icon, SIZE, MON, right, 6.0).0, 2498 - 360 - 6);
-    }
-
-    #[test]
-    fn auto_hidden_taskbar_uses_the_nearest_edge_and_stays_on_the_monitor() {
-        // Second monitor above-right of the primary (negative y), taskbar auto-hidden.
-        let mon = IRect::new(2560.0, -820.0, 1440.0, 2560.0);
-        let icon = IRect::new(3900.0, 1700.0, 24.0, 24.0);
-        let (x, y) = place_popover(icon, SIZE, mon, mon, 6.0);
-        assert!((-820..1700).contains(&y), "{y}");
-        assert!((2560..=4000 - 360).contains(&x), "{x}");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn focus_lost_right_after_showing_is_taken_back_a_few_times() {
-        use std::time::Duration;
-        let mut retries = 0;
-        for _ in 0..SHOW_FOCUS_RETRIES {
-            assert!(should_reclaim(Duration::from_millis(50), &mut retries));
-        }
-        // Out of retries: the popover hides as usual.
-        assert!(!should_reclaim(Duration::from_millis(60), &mut retries));
-        // A click away after the grace period always hides it.
-        let mut retries = 0;
-        assert!(!should_reclaim(SHOW_FOCUS_GRACE, &mut retries));
-        assert_eq!(retries, 0);
-    }
-
-    #[test]
-    fn pause_item_says_all_displays() {
-        assert_eq!(pause_label(false), "Pause All Displays");
-        assert_eq!(pause_label(true), "Resume All Displays");
+pub fn set_tooltip(app: &AppHandle, text: &str) {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_tooltip(Some(text));
     }
 }

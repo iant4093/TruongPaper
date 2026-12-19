@@ -20,13 +20,19 @@ export function useModalFocus(
     if (!active) return;
     const previous = document.activeElement as HTMLElement | null;
     const layer = pushEscapeLayer();
-    const focusable = () => [...(dialogRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? [])];
+    const focusable = () => [
+      ...(dialogRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? []),
+    ];
     (initialFocusRef?.current ?? focusable()[0])?.focus();
     const onKey = (event: KeyboardEvent) => {
       // Capture phase + stopImmediatePropagation: one Escape closes only the top layer.
       if (event.key === 'Escape') {
         if (!isTopEscapeLayer(layer)) return; // a newer layer (a confirm dialog) owns this key press
-        event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation(); closeRef.current(); return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        closeRef.current();
+        return;
       }
       if (event.key !== 'Tab' || !dialogRef.current || !isTopEscapeLayer(layer)) return;
       const items = focusable();
@@ -38,9 +44,15 @@ export function useModalFocus(
         return;
       }
       if (items.length === 0) return;
-      const first = items[0], last = items[items.length - 1];
-      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
-      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+      const first = items[0],
+        last = items[items.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
     };
     document.addEventListener('keydown', onKey, true);
     return () => {

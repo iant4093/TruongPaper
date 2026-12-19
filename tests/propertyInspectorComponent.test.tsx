@@ -4,8 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 
 const invokeMock = vi.fn(async (_cmd: string, _args?: unknown): Promise<unknown> => null);
-const dialogOpenMock = vi.fn(async (_opts: unknown): Promise<string | null> => '/Users/ian/Pictures/logo.png');
-vi.mock('@tauri-apps/api/core', () => ({ invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args) }));
+const dialogOpenMock = vi.fn(
+  async (_opts: unknown): Promise<string | null> => '/Users/ian/Pictures/logo.png',
+);
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args),
+}));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: (opts: unknown) => dialogOpenMock(opts) }));
 
 import {
@@ -17,8 +21,18 @@ import {
 import type { ProjectJsonSchema, UniversalAdjustments } from '../src/types/ipc';
 
 const adjustments: UniversalAdjustments = {
-  volume: 0.5, muted: false, audioSensitivity: 1, playbackSpeed: 1, fitMode: 'fill', zoom: 1,
-  offsetX: 0, offsetY: 0, brightness: 0, contrast: 1, saturation: 1, hueShift: 0,
+  volume: 0.5,
+  muted: false,
+  audioSensitivity: 1,
+  playbackSpeed: 1,
+  fitMode: 'fill',
+  zoom: 1,
+  offsetX: 0,
+  offsetY: 0,
+  brightness: 0,
+  contrast: 1,
+  saturation: 1,
+  hueShift: 0,
 };
 
 const project: ProjectJsonSchema = {
@@ -30,11 +44,35 @@ const project: ProjectJsonSchema = {
     properties: {
       zgroup: { type: 'group', text: '<b>Weather</b>', order: 0 },
       enable_rain: { type: 'bool', text: 'Enable Rain', order: 1, value: true },
-      rain_speed: { type: 'slider', text: 'ui_rain', order: 2, min: 0, max: 2, fraction: true, value: 1, condition: 'enable_rain.value == true' },
-      mode: { type: 'combo', text: 'Mode', order: 3, value: 0, options: [{ label: 'ui_clear', value: 0 }, { label: 'ui_storm', value: 2 }] },
+      rain_speed: {
+        type: 'slider',
+        text: 'ui_rain',
+        order: 2,
+        min: 0,
+        max: 2,
+        fraction: true,
+        value: 1,
+        condition: 'enable_rain.value == true',
+      },
+      mode: {
+        type: 'combo',
+        text: 'Mode',
+        order: 3,
+        value: 0,
+        options: [
+          { label: 'ui_clear', value: 0 },
+          { label: 'ui_storm', value: 2 },
+        ],
+      },
       color: { type: 'color', text: 'ui_browse_properties_scheme_color', order: 4, value: '1 0 0' },
       logo: { type: 'file', text: 'Logo', order: 5 },
-      caption: { type: 'text', text: 'Caption', order: 6, value: 'hi', condition: 'mode.value == 2' },
+      caption: {
+        type: 'text',
+        text: 'Caption',
+        order: 6,
+        value: 'hi',
+        condition: 'mode.value == 2',
+      },
       title: { type: 'textinput', text: 'Title', order: 7, value: 'Hello' },
     },
   },
@@ -54,7 +92,7 @@ function renderInspector(values: Record<string, string | number | boolean>) {
       adjustments={adjustments}
       onPropertyChange={onPropertyChange}
       onAdjustmentChange={onAdjustmentChange}
-    />
+    />,
   );
   return { onPropertyChange, onAdjustmentChange };
 }
@@ -84,7 +122,9 @@ describe('<PropertyInspector />', () => {
     const { onPropertyChange } = renderInspector({ enable_rain: true, mode: 0 });
     fireEvent.click(screen.getByRole('button', { name: 'Scheme Color' }));
     expect(screen.getByRole('slider', { name: 'Hue' })).toBeTruthy();
-    fireEvent.change(screen.getByRole('textbox', { name: 'Hex' }), { target: { value: '#2673d9' } });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Hex' }), {
+      target: { value: '#2673d9' },
+    });
     expect(onPropertyChange).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
     expect(onPropertyChange).toHaveBeenCalledWith('color', '0.14902 0.45098 0.85098');
@@ -119,20 +159,28 @@ describe('<PropertyInspector />', () => {
     fireEvent.click(screen.getByRole('combobox', { name: 'Mode' }));
     fireEvent.click(screen.getByRole('option', { name: 'Storm' }));
     expect(onPropertyChange).toHaveBeenCalledWith('mode', 2);
-    expect(invokeMock).toHaveBeenCalledWith('monitor_update_property', { wallpaperId: 'workshop:1', propKey: 'mode', propValue: 2 });
+    expect(invokeMock).toHaveBeenCalledWith('monitor_update_property', {
+      wallpaperId: 'workshop:1',
+      propKey: 'mode',
+      propValue: 2,
+    });
   });
 
   it('shows text properties as labels and textinput properties as fields', () => {
     renderInspector({ mode: 2 });
     expect(screen.getByText('Caption')).toBeTruthy();
     expect(screen.queryByRole('textbox', { name: 'Caption' })).toBeNull();
-    expect((screen.getByRole('textbox', { name: 'Title' }) as HTMLInputElement).value).toBe('Hello');
+    expect((screen.getByRole('textbox', { name: 'Title' }) as HTMLInputElement).value).toBe(
+      'Hello',
+    );
   });
 
   it('opens the native file dialog for file properties', async () => {
     const { onPropertyChange } = renderInspector({ enable_rain: true });
     fireEvent.click(screen.getByText('Choose File...'));
-    await vi.waitFor(() => expect(onPropertyChange).toHaveBeenCalledWith('logo', '/Users/ian/Pictures/logo.png'));
+    await vi.waitFor(() =>
+      expect(onPropertyChange).toHaveBeenCalledWith('logo', '/Users/ian/Pictures/logo.png'),
+    );
     expect(dialogOpenMock).toHaveBeenCalledWith({ directory: false, multiple: false });
   });
 });

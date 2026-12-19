@@ -1,12 +1,22 @@
 import { Dropdown } from './components/Dropdown';
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Gamepad2, Images, LayoutGrid, ListMusic, Monitor, Settings as SettingsIcon, X } from 'lucide-react';
-import { ContextMenu } from './components/ContextMenu';
+import {
+  Gamepad2,
+  Images,
+  LayoutGrid,
+  ListMusic,
+  Monitor,
+  Settings as SettingsIcon,
+} from 'lucide-react';
+import { PaperContextMenu } from './components/PaperContextMenu';
 import { DetailsDrawer } from './components/DetailsDrawer';
-import { FeedbackHost, StatusBanner } from './components/Feedback';
+import { FeedbackHost } from './components/Feedback';
 import { PlaybackBar } from './components/PlaybackBar';
-import { ResourceUsage } from './components/ResourceUsage';
-import { WindowControls, WindowsCaptionButtons, isWindowsPlatform } from './components/WindowControls';
+import { Sidebar } from './components/Sidebar';
+import { UpdateNotice } from './components/UpdateNotice';
+import { useResidentMemory } from './components/ResourceUsage';
+import { formatBytes } from './lib/paperFormat';
+import { WindowsCaptionButtons, isWindowsPlatform } from './components/WindowControls';
 import { AllWallpapersView } from './components/views/AllWallpapersView';
 import { errorMessage, useAppStore } from './store/useAppStore';
 import { toast } from './store/feedback';
@@ -16,8 +26,10 @@ import { WhatsNewNotice } from './components/WhatsNewNotice';
 import { initialPage, rememberPage } from './lib/lastPage';
 
 // Everything except the Library is split out, so the first screen loads (and parses) less code.
-const lazyView = <K extends string>(load: () => Promise<Record<K, React.ComponentType<any>>>, name: K) =>
-  lazy(() => load().then((m) => ({ default: m[name] })));
+const lazyView = <K extends string>(
+  load: () => Promise<Record<K, React.ComponentType<any>>>,
+  name: K,
+) => lazy(() => load().then((m) => ({ default: m[name] })));
 const loaders = {
   photos: () => import('./components/views/PhotosApiView'),
   workshop: () => import('./components/views/SteamWorkshopView'),
@@ -31,7 +43,10 @@ const PlaylistsView = lazyView(loaders.playlists, 'PlaylistsView');
 const MonitorsView = lazyView(loaders.monitors, 'MonitorsView');
 const SettingsView = lazyView(loaders.settings, 'SettingsView');
 const SteamAuthModal = lazyView(() => import('./components/SteamAuthModal'), 'SteamAuthModal');
-const WorkshopPreviewModal = lazyView(() => import('./components/WorkshopPreviewModal'), 'WorkshopPreviewModal');
+const WorkshopPreviewModal = lazyView(
+  () => import('./components/WorkshopPreviewModal'),
+  'WorkshopPreviewModal',
+);
 
 export type StudioTab = 'all' | 'photos' | 'workshop' | 'playlists' | 'monitors' | 'settings';
 export const STUDIO_TABS = [
@@ -42,15 +57,15 @@ export const STUDIO_TABS = [
   ['monitors', 'Displays', Monitor],
   ['settings', 'Settings', SettingsIcon],
 ] as const;
-const UPDATE_FIRST_CHECK_MS = 45_000;
-const UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
 const nativeMacTitlebar = /Mac/.test(navigator.platform);
 const windowsCaption = !nativeMacTitlebar && isWindowsPlatform();
 
 /** True from the first time `flag` is true: keeps a lazily loaded modal mounted after it closes. */
 function useEverTrue(flag: boolean) {
   const [seen, setSeen] = useState(flag);
-  useEffect(() => { if (flag) setSeen(true); }, [flag]);
+  useEffect(() => {
+    if (flag) setSeen(true);
+  }, [flag]);
   return seen || flag;
 }
 
@@ -65,20 +80,30 @@ export const App: React.FC = () => {
   // Displays can change while Studio sits hidden: reload them when it is shown or focused.
   useEffect(() => {
     if (!pageVisible) return;
-    const refresh = () => { void refreshLive().catch(() => {}); };
+    const refresh = () => {
+      void refreshLive().catch(() => {});
+    };
     refresh();
     window.addEventListener('focus', refresh);
     return () => window.removeEventListener('focus', refresh);
   }, [pageVisible, refreshLive]);
   useEffect(() => {
-    if (pageVisible) { setDormant(false); return; }
+    if (pageVisible) {
+      setDormant(false);
+      return;
+    }
     const timer = window.setTimeout(() => setDormant(true), 20_000);
     return () => window.clearTimeout(timer);
   }, [pageVisible]);
   // A primitive key keeps this from re-rendering on unrelated display changes (pause, volume, ...).
-  const monitorKey = useAppStore((s) => s.monitors.map((m) => `${m.monitorId}\u0000${m.name}`).join('\u0001'));
+  const monitorKey = useAppStore((s) =>
+    s.monitors.map((m) => `${m.monitorId}\u0000${m.name}`).join('\u0001'),
+  );
   const monitors = useMemo(
-    () => (monitorKey ? monitorKey.split('\u0001').map((entry) => entry.split('\u0000') as [string, string]) : []),
+    () =>
+      monitorKey
+        ? monitorKey.split('\u0001').map((entry) => entry.split('\u0000') as [string, string])
+        : [],
     [monitorKey],
   );
   const selectedMonitorId = useAppStore((s) => s.selectedMonitorId);
@@ -86,13 +111,21 @@ export const App: React.FC = () => {
   const writeError = useAppStore((s) => s.writeError);
   const dismissWriteError = useAppStore((s) => s.dismissWriteError);
   const photoSourceSelected = useAppStore((s) => s.selectedPhotoSource);
-  const wallpaperSelected = useAppStore((s) => s.wallpapers.some((w) => w.wallpaperId === s.selectedWallpaperId));
-  const playlistSelected = useAppStore((s) => s.playlists.some((p) => p.playlistId === s.selectedPlaylistId));
+  const wallpaperSelected = useAppStore((s) =>
+    s.wallpapers.some((w) => w.wallpaperId === s.selectedWallpaperId),
+  );
+  const playlistSelected = useAppStore((s) =>
+    s.playlists.some((p) => p.playlistId === s.selectedPlaylistId),
+  );
   const cachedBytes = useAppStore((s) => s.photoStatus?.cachedBytes ?? 0);
+  const ram = useResidentMemory();
   const authOpen = useEverTrue(useAppStore((s) => s.authModalOpen));
   const previewOpen = useEverTrue(useAppStore((s) => !!s.inspectedWorkshop));
   const [activeTab, setActiveTab] = useState<StudioTab>(() =>
-    initialPage(STUDIO_TABS.map(([key]) => key), 'all'),
+    initialPage(
+      STUDIO_TABS.map(([key]) => key),
+      'all',
+    ),
   );
   useEffect(() => rememberPage(activeTab), [activeTab]);
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -104,37 +137,23 @@ export const App: React.FC = () => {
     let cleanup: (() => void) | undefined;
     setLoadError(null);
     initAppListeners()
-      .then((fn) => { if (cancelled) fn(); else cleanup = fn; })
+      .then((fn) => {
+        if (cancelled) fn();
+        else cleanup = fn;
+      })
       .catch((err) => setLoadError(errorMessage(err)));
-    return () => { cancelled = true; cleanup?.(); };
+    return () => {
+      cancelled = true;
+      cleanup?.();
+    };
   }, [initAppListeners, loadAttempt]);
 
   // Warm the other views once the first screen is up, so switching tabs is instant.
   useEffect(() => {
-    const timer = window.setTimeout(() => { Object.values(loaders).forEach((load) => void load()); }, 1500);
+    const timer = window.setTimeout(() => {
+      Object.values(loaders).forEach((load) => void load());
+    }, 1500);
     return () => window.clearTimeout(timer);
-  }, []);
-
-  // Check for updates shortly after launch and then twice a day. Installing stays a user choice.
-  const [updateVersion, setUpdateVersion] = useState<string | null>(null);
-  const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(null);
-  useEffect(() => {
-    let stopped = false;
-    let timer: number | undefined;
-    let off: (() => void) | undefined;
-    void import('./services/updates').then((updates) => {
-      if (stopped) return;
-      off = updates.onUpdateChange((u) => setUpdateVersion(u?.version ?? null));
-      const schedule = (delay: number) => {
-        timer = window.setTimeout(() => {
-          // Leave a found update alone: re-checking could swap it out during an install.
-          const check = updates.availableUpdate() ? Promise.resolve() : updates.checkForUpdate();
-          void check.catch(() => {}).finally(() => { if (!stopped) schedule(UPDATE_CHECK_INTERVAL_MS); });
-        }, delay);
-      };
-      schedule(UPDATE_FIRST_CHECK_MS);
-    }).catch(() => {});
-    return () => { stopped = true; window.clearTimeout(timer); off?.(); };
   }, []);
 
   // A failed debounced write is reported once, as a message.
@@ -157,8 +176,10 @@ export const App: React.FC = () => {
   const showingCurrent = useAppStore((s) => {
     const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
     if (!m) return false;
-    if (m.activeSource.kind === 'playlist') return s.selectedPlaylistId === m.activeSource.playlistId;
-    if (m.activeSource.kind === 'workshop') return s.selectedWallpaperId === m.activeSource.wallpaperId;
+    if (m.activeSource.kind === 'playlist')
+      return s.selectedPlaylistId === m.activeSource.playlistId;
+    if (m.activeSource.kind === 'workshop')
+      return s.selectedWallpaperId === m.activeSource.wallpaperId;
     return s.selectedPhotoSource;
   });
   const openCurrentDetails = useCallback(() => {
@@ -188,7 +209,9 @@ export const App: React.FC = () => {
   }, [showInspector, closeDetails]);
 
   const activeId = monitors.find(([id]) => id === selectedMonitorId)?.[0] ?? monitors[0]?.[0] ?? '';
-  const navigate = (tab: StudioTab) => { setActiveTab(tab); };
+  const navigate = (tab: StudioTab) => {
+    setActiveTab(tab);
+  };
   const openSettings = useCallback(() => setActiveTab('settings'), []);
   // Command+comma on a Mac, Ctrl+comma on Windows: opens Settings, like other desktop apps.
   useEffect(() => {
@@ -203,66 +226,93 @@ export const App: React.FC = () => {
 
   const view = (() => {
     switch (activeTab) {
-      case 'all': return <AllWallpapersView onOpenDetails={openDetails} onNavigate={navigate} />;
-      case 'photos': return <PhotosApiView />;
-      case 'workshop': return <SteamWorkshopView onOpenDetails={openDetails} />;
-      case 'playlists': return <PlaylistsView />;
-      case 'monitors': return <MonitorsView />;
-      case 'settings': return <SettingsView />;
+      case 'all':
+        return <AllWallpapersView onOpenDetails={openDetails} onNavigate={navigate} />;
+      case 'photos':
+        return <PhotosApiView />;
+      case 'workshop':
+        return <SteamWorkshopView onOpenDetails={openDetails} />;
+      case 'playlists':
+        return <PlaylistsView />;
+      case 'monitors':
+        return <MonitorsView />;
+      case 'settings':
+        return <SettingsView />;
     }
   })();
 
-  const navButton = ([key, label, Icon]: (typeof STUDIO_TABS)[number]) => (
-    <button key={key} type="button" aria-current={activeTab === key ? 'page' : undefined} title={label}
-      className={`nav-item ${activeTab === key ? 'is-active' : ''}`} onClick={() => setActiveTab(key)}>
-      <Icon size={16} strokeWidth={1.6} /><span>{label}</span>
-    </button>
+  const checkForUpdate = useCallback(
+    () =>
+      import('./services/updates')
+        // Leave a found update alone: re-checking could swap it out during an install.
+        .then((updates) => updates.availableUpdate() ?? updates.checkForUpdate())
+        .then((update) => update?.version ?? null),
+    [],
   );
 
   return (
-    <div className={`app-window-frame studio-shell${nativeMacTitlebar ? ' native-titlebar' : ''}${windowsCaption ? ' windows-caption' : ''}`}>
+    <div
+      className={`app-window-frame studio-shell${nativeMacTitlebar ? ' native-titlebar' : ''}${windowsCaption ? ' windows-caption' : ''}`}
+    >
       <Suspense fallback={null}>
         {authOpen && <SteamAuthModal />}
         {previewOpen && <WorkshopPreviewModal />}
       </Suspense>
       <WhatsNewNotice appName="TruongPaper" />
       <FeedbackHost floatingToasts={false} />
-      <ContextMenu onOpenSettings={openSettings} />
-      <aside className="app-sidebar">
-        {/* Windows keeps its window buttons top-right, so the sidebar needs no title bar row. */}
-        {!windowsCaption && <div className="sidebar-titlebar" data-tauri-drag-region>{!nativeMacTitlebar && <WindowControls />}</div>}
-        <div className="app-brand" data-tauri-drag-region><img src="/app-icon.png" width={23} height={23} alt="" /><span>TruongPaper</span></div>
-        <nav aria-label="Studio views" className="sidebar-nav">
-          {STUDIO_TABS.filter(([key]) => key !== 'settings').map(navButton)}
-          <div className="sidebar-spacer" />
-          {updateVersion && activeTab !== 'settings' && dismissedUpdate !== updateVersion && (
-            <div className="status-banner status-info update-notice" role="status">
-              <span className="status-banner-text">Update {updateVersion} available</span>
-              <button type="button" className="status-banner-undo" onClick={openSettings}>View</button>
-              <button type="button" className="status-banner-close" aria-label="Dismiss update notice"
-                onClick={() => setDismissedUpdate(updateVersion)}><X size={12} /></button>
-            </div>
-          )}
-          <StatusBanner />
-          <ResourceUsage cachedBytes={cachedBytes} />
-          {navButton(STUDIO_TABS[STUDIO_TABS.length - 1])}
-        </nav>
-      </aside>
+      <PaperContextMenu onOpenSettings={openSettings} />
+      <Sidebar
+        appName="TruongPaper"
+        pages={STUDIO_TABS.filter(([key]) => key !== 'settings').map(([key, label, icon]) => ({
+          key,
+          label,
+          icon,
+        }))}
+        active={activeTab}
+        onSelect={setActiveTab}
+        status={{
+          page: 'photos',
+          rows: [
+            { label: 'Photo storage', value: formatBytes(cachedBytes) },
+            { label: 'RAM', value: ram === null ? '—' : formatBytes(ram) },
+          ],
+        }}
+      />
+      <UpdateNotice
+        appName="TruongPaper"
+        check={checkForUpdate}
+        onView={openSettings}
+        hidden={activeTab === 'settings'}
+      />
 
       <div className="workspace">
         <header className="workspace-titlebar" data-tauri-drag-region>
           <div className="workspace-controls">
             <Monitor size={14} aria-hidden="true" />
             <span className="workspace-label">Display:</span>
-            <Dropdown className="display-select" label="Active display" value={activeId} options={monitors}
-              onChange={selectMonitor} placeholder="No displays connected" />
+            <Dropdown
+              className="display-select"
+              label="Active display"
+              value={activeId}
+              options={monitors}
+              onChange={selectMonitor}
+              placeholder="No displays connected"
+            />
           </div>
           {(() => {
             const hide = showInspector && showingCurrent;
             return (
-              <button type="button" className={`button details-toggle ${hide ? 'is-active' : ''}`} aria-pressed={hide}
+              <button
+                type="button"
+                className={`button details-toggle ${hide ? 'is-active' : ''}`}
+                aria-pressed={hide}
                 disabled={monitors.length === 0}
-                onClick={(event) => { openerRef.current = event.currentTarget; if (hide) closeDetails(); else openCurrentDetails(); }}>
+                onClick={(event) => {
+                  openerRef.current = event.currentTarget;
+                  if (hide) closeDetails();
+                  else openCurrentDetails();
+                }}
+              >
                 {hide ? 'Hide details' : 'Current wallpaper'}
               </button>
             );
@@ -270,23 +320,47 @@ export const App: React.FC = () => {
           {windowsCaption && <WindowsCaptionButtons />}
         </header>
         <div className={`workspace-body ${showInspector ? 'with-inspector' : ''}`}>
-          <main className="content-viewport" onClickCapture={(event) => {
-            const opener = (event.target as Element).closest?.('.wallpaper-details-button, .wallpaper-select');
-            if (opener instanceof HTMLElement) openerRef.current = opener;
-          }}>
+          <main
+            className="content-viewport"
+            onClickCapture={(event) => {
+              const opener = (event.target as Element).closest?.(
+                '.wallpaper-details-button, .wallpaper-select',
+              );
+              if (opener instanceof HTMLElement) openerRef.current = opener;
+            }}
+          >
             {loadError && (
               <div role="alert" className="error-banner error-banner-dismissible">
                 <span>{loadError}</span>
-                <button type="button" className="button" onClick={() => setLoadAttempt((n) => n + 1)}>Retry</button>
+                <button
+                  type="button"
+                  className="button"
+                  onClick={() => setLoadAttempt((n) => n + 1)}
+                >
+                  Retry
+                </button>
               </div>
             )}
-            <div key={activeTab} className={`view-content${activeTab === 'settings' ? ' settings-enter' : ''}`}>
+            <div
+              key={activeTab}
+              className={`view-content${activeTab === 'settings' ? ' settings-enter' : ''}`}
+            >
               <Suspense fallback={<SkeletonList rows={6} />}>{dormant ? null : view}</Suspense>
             </div>
           </main>
-          {showInspector && <div className="inspector-scrim" aria-hidden="true" onClick={closeDetails} />}
+          {showInspector && (
+            <div className="inspector-scrim" aria-hidden="true" onClick={closeDetails} />
+          )}
           <div className="inspector-slot" inert={!showInspector} aria-hidden={!showInspector}>
-            <DetailsDrawer open={showInspector} closeRef={closeButtonRef} onClose={closeDetails} onNavigate={(tab) => { closeDetails(); navigate(tab); }} />
+            <DetailsDrawer
+              open={showInspector}
+              closeRef={closeButtonRef}
+              onClose={closeDetails}
+              onNavigate={(tab) => {
+                closeDetails();
+                navigate(tab);
+              }}
+            />
           </div>
         </div>
         <PlaybackBar />

@@ -21,19 +21,25 @@ const notes = notesIdx >= 0 ? args.splice(notesIdx, 2)[1] : '';
 
 const conf = JSON.parse(readFileSync(join(root, 'src-tauri', 'tauri.conf.json'), 'utf8'));
 const cfgIdx = args.indexOf('--config');
-const override = cfgIdx >= 0 && args[cfgIdx + 1]?.trim().startsWith('{') ? JSON.parse(args[cfgIdx + 1]) : {};
+const override =
+  cfgIdx >= 0 && args[cfgIdx + 1]?.trim().startsWith('{') ? JSON.parse(args[cfgIdx + 1]) : {};
 const version = override.version ?? conf.version;
-const endpoint = override.plugins?.updater?.endpoints?.[0] ?? conf.plugins?.updater?.endpoints?.[0] ?? '';
+const endpoint =
+  override.plugins?.updater?.endpoints?.[0] ?? conf.plugins?.updater?.endpoints?.[0] ?? '';
 
 // 1. Bundle DepotDownloader sidecar
-execFileSync(process.execPath, [join(root, 'scripts', 'bundle-depotdownloader.mjs')], { stdio: 'inherit' });
+execFileSync(process.execPath, [join(root, 'scripts', 'bundle-depotdownloader.mjs')], {
+  stdio: 'inherit',
+});
 
 // 2. Signing key for updater artifacts
 const env = { ...process.env };
 if (!env.TAURI_SIGNING_PRIVATE_KEY) {
   const keyFile = join(homedir(), '.tauri', 'truongpaper.key');
   if (!existsSync(keyFile)) {
-    console.error('[release] No signing key. Run: npx tauri signer generate -w ~/.tauri/truongpaper.key');
+    console.error(
+      '[release] No signing key. Run: npx tauri signer generate -w ~/.tauri/truongpaper.key',
+    );
     process.exit(1);
   }
   env.TAURI_SIGNING_PRIVATE_KEY = readFileSync(keyFile, 'utf8');
@@ -43,11 +49,18 @@ if (!env.TAURI_SIGNING_PRIVATE_KEY) {
 // Run the local Tauri CLI through Node: `npx` is `npx.cmd` on Windows, which spawnSync cannot
 // start without a shell.
 const tauriCli = join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
-const build = spawnSync(process.execPath, [tauriCli, 'build', ...args], { cwd: root, env, stdio: 'inherit' });
+const build = spawnSync(process.execPath, [tauriCli, 'build', ...args], {
+  cwd: root,
+  env,
+  stdio: 'inherit',
+});
 if (build.status !== 0) process.exit(build.status ?? 1);
 
 // Catch signing/runtime failures in the actual bundled downloader before delivery.
-execFileSync(process.execPath, [join(root, 'scripts', 'verify-depotdownloader.mjs')], { cwd: root, stdio: 'inherit' });
+execFileSync(process.execPath, [join(root, 'scripts', 'verify-depotdownloader.mjs')], {
+  cwd: root,
+  stdio: 'inherit',
+});
 
 // 3. latest.json — upload it plus the .tar.gz/.exe next to it to the GitHub release v<version>.
 const bundleDir = join(root, 'src-tauri', 'target', 'release', 'bundle');
@@ -63,7 +76,8 @@ for (const sub of ['macos', 'nsis', 'msi', 'appimage']) {
   const dir = join(bundleDir, sub);
   if (!existsSync(dir)) continue;
   for (const f of readdirSync(dir)) {
-    if (f.endsWith('.sig')) archives.push({ file: f.slice(0, -4), dir, sig: readFileSync(join(dir, f), 'utf8').trim() });
+    if (f.endsWith('.sig'))
+      archives.push({ file: f.slice(0, -4), dir, sig: readFileSync(join(dir, f), 'utf8').trim() });
   }
 }
 if (!archives.length) {

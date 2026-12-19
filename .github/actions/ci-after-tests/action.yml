@@ -1,0 +1,12 @@
+name: "TruongPaper: Windows wallpaper smoke test"
+description: "Windows wallpaper smoke test, run by the shared CI workflow (ci-after-tests)."
+runs:
+  using: composite
+  steps:
+    - name: Windows desktop wallpaper smoke test
+      if: runner.os == 'Windows'
+      shell: bash
+      working-directory: src-tauri
+      env:
+        TRUONGPAPER_SMOKE_PROBE: "1"
+      run: cargo run --example wallpaper_smoke

@@ -18,6 +18,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type { AppSettings, BackupImportSummary, GpuAdapterInfo } from '../../types/ipc';
 import { Dropdown } from '../Dropdown';
 import { SectionTitle, SegmentedControl, ToggleRow, ViewHeader } from '../ui';
+import { ThemePicker } from '../../theme/ThemePicker';
 import { AUTO_UPDATE_LABEL, autoUpdateDescription, describeAutoUpdate, useAutoUpdate } from '../../lib/autoUpdate';
 
 const FPS_OPTIONS = [
@@ -379,6 +380,11 @@ export const SettingsView: React.FC = () => {
             <LogOut size={14} /> Sign out
           </button>
         )}
+      </div>
+
+      <SectionTitle>Theme</SectionTitle>
+      <div className="card" style={{ padding: 16 }}>
+        <ThemePicker />
       </div>
 
       <SectionTitle>Updates</SectionTitle>

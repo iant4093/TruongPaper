@@ -1,0 +1,7 @@
+[advisories]
+ignore = [
+  # ringbuf 0.3 via kira 0.9: the double free needs an element whose Drop panics while the
+  # queue is skipped or cleared. kira only queues plain audio commands, so this can't happen;
+  # dropping it needs the kira 0.12 rewrite of the audio crate.
+  "RUSTSEC-2026-0293",
+]

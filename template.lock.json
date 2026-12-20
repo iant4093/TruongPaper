@@ -1,6 +1,6 @@
 {
   "template": "iant4093/TruongTemplate",
-  "commit": "e077c507139f3dd9d08b0d1d1baebdb6addbd5c8",
+  "commit": "bae6dfe06dc715f313177ac36dd6f01bb549820d",
   "values": {
     "APP_NAME": "TruongPaper",
     "PRODUCT_NAME": "TruongPaper",
@@ -19,7 +19,7 @@
     },
     "src-tauri/src/command_check.rs": {
       "from": "desktop-shell/command_check.rs",
-      "sha256": "711b0074bc4067c45a4dc7000188843f6be5442163d7ffc0b3b591085d0fb160"
+      "sha256": "bcd8025eb1775a3d029183757014b329f13a92ee91377389b08015acebbf5148"
     },
     "src-tauri/src/data_home.rs": {
       "from": "desktop-shell/data_home.rs",
@@ -63,11 +63,11 @@
     },
     "src/components/AboutCard.tsx": {
       "from": "desktop-shell/AboutCard.tsx",
-      "sha256": "5f864bbdfe8cec763ef099178f36a6de835554cecd0b088d8e34c25aa9da14fc"
+      "sha256": "39b336e8f7709d7c3e424a6723600700068d33393cb18f63caa1e6f2fa3c9e7c"
     },
     "src/components/ContextMenu.tsx": {
       "from": "desktop-shell/ContextMenu.tsx",
-      "sha256": "e159e7d02243bba08d22f5622d3588ca86e5f22cfc437c4789a24e0f5c28192a"
+      "sha256": "5aae45856b1a41d0e38a800286a4ecc7dfbc1490a3435d0d4d99aa505ddc8808"
     },
     "src/components/Dropdown.tsx": {
       "from": "desktop-shell/Dropdown.tsx",
@@ -151,7 +151,7 @@
     },
     "src/tray/MiniView.tsx": {
       "from": "desktop-shell/mini-view/MiniView.tsx",
-      "sha256": "252129469051981fb93f13bb7be0596731f4a57984a216a8bfe8e624355f4780"
+      "sha256": "69f6f9749645d151ea5b975c9e4b2d20aca14bc0a017740a5212764cdd30c40c"
     },
     "src/styles/theme.css": {
       "from": "styling/codex-dark/theme.css",

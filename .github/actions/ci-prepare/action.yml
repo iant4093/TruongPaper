@@ -1,5 +1,5 @@
-name: "TruongPaper: Bundle the DepotDownloader sidecar"
-description: "Bundle the DepotDownloader sidecar, run by the shared CI workflow (ci-prepare)."
+name: "TruongPaper: sidecar and template check"
+description: "Bundle the DepotDownloader sidecar and list template copies that changed here, run by the shared CI workflow (ci-prepare)."
 runs:
   using: composite
   steps:
@@ -7,3 +7,8 @@ runs:
       # Sidecars must exist before tauri-build validates the bundle configuration.
       shell: bash
       run: node scripts/bundle-depotdownloader.mjs
+    - name: Template copies
+      # Lists shared files edited here or behind the template, as warnings. Once is enough.
+      if: runner.os == 'macOS'
+      shell: bash
+      run: node scripts/template-sync.mjs check --ci

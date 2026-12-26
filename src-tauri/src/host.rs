@@ -748,6 +748,11 @@ impl WallpaperHost {
         self.webview_vfs.write().remove(label);
     }
 
+    /// Keep the id and directory from the same mount when choosing an entry page.
+    pub(crate) fn webview_mount(&self, label: &str) -> Option<(String, Arc<WeVirtualFileSystem>)> {
+        self.webview_vfs.read().get(label).cloned()
+    }
+
     /// Wallpaper windows only read their own mount. Studio windows can use the active mount.
     pub fn vfs_for_webview(&self, label: &str) -> Option<Arc<WeVirtualFileSystem>> {
         self.webview_vfs

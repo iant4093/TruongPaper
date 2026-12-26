@@ -3,6 +3,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { installBrowserPreviewMocksIfNeeded } from '../src/dev/mockTauri';
 import { useAppStore } from '../src/store/useAppStore';
+import { useFeedback } from '../src/store/feedback';
 import { CreatorView } from '../src/creator/CreatorView';
 import {
   blank,
@@ -190,6 +191,28 @@ describe('Creator data and player', () => {
     type('Duration', ['1', '10']);
     expect(doc.layers[0].keys.map((k) => k.time)).toEqual([0, 2, 10000]);
     expect(retime(doc, 1000).layers[0].keys.map((k) => k.time)).toEqual([0, 1, 1000]);
+  });
+  it('scales text consistently across presets, separate dimension edits and saved round trips', () => {
+    const p = blank();
+    p.layers = [layerOf('text', p, { fontSize: 100 })];
+    const portrait = resize(p, 1080, 1920);
+    const restore = (project: typeof p) => resize(readProject(project), p.width, p.height);
+    expect(restore(portrait).layers[0].fontSize).toBe(100);
+    for (const [w, h] of [
+      [3840, 2160],
+      [960, 540],
+      [1247, 703],
+    ]) {
+      const direct = resize(p, w, h);
+      const widthFirst = resize(resize(p, w, p.height), w, h);
+      const heightFirst = resize(resize(p, p.width, h), w, h);
+      const size = direct.layers[0].fontSize;
+      expect(size).toBeCloseTo((100 * h) / 1080, 9);
+      for (const version of [widthFirst, heightFirst]) {
+        expect(version.layers[0].fontSize).toBeCloseTo(size, 9);
+        expect(restore(version).layers[0].fontSize).toBeCloseTo(100, 9);
+      }
+    }
   });
   it('preserves all keyed poses at capacity and allows edits to an existing key', () => {
     let l = layerOf('shape', blank());
@@ -431,6 +454,69 @@ describe('Creator workflow', () => {
       ipc.mockRestore();
     }
   });
+  it('keeps copies on a failed save until explicit discard and releases only session imports', async () => {
+    const p = blank('Saved before import');
+    p.layers = [layerOf('image', p, { asset: 'existing.png' })];
+    const session = { ...fresh(p), installDir: '/managed', saved: true };
+    const api = api21(),
+      invoke = api.invoke,
+      exit = vi.fn();
+    const ipc = vi.spyOn(api, 'invoke').mockImplementation(async (cmd, args) => {
+      if (cmd === 'plugin:dialog|open') return ['new image.png'];
+      if (cmd === 'creator_add_asset') return 'new.png';
+      if (cmd === 'creator_save') throw Error('Disk full');
+      return invoke(cmd, args);
+    });
+    try {
+      render(<Editor session={session} exit={exit} />);
+      click('Add image');
+      await waitFor(() => expect(readDraft()?.project.layers[1]?.asset).toBe('new.png'));
+      const leave = async (discard: boolean) => {
+        click('Back to projects');
+        await waitFor(() =>
+          expect(useFeedback.getState().confirm?.confirmLabel).toBe('Discard changes'),
+        );
+        await act(async () => useFeedback.getState().answer(discard));
+      };
+      await leave(false);
+      expect(exit).not.toHaveBeenCalled();
+      expect(readDraft()?.project.layers).toHaveLength(2);
+      expect(ipc.mock.calls.some(([cmd]) => cmd === 'creator_release_media')).toBe(false);
+      await leave(true);
+      expect(exit).toHaveBeenCalledOnce();
+      expect(readDraft()).toBeNull();
+      expect(ipc.mock.calls.find(([cmd]) => cmd === 'creator_release_media')?.[1]).toEqual({
+        wallpaperId: session.wallpaperId,
+        candidates: ['new.png'],
+      });
+    } finally {
+      useFeedback.getState().clearAll();
+      ipc.mockRestore();
+    }
+  });
+  it('offers the host each shared copy just once when discarding a recovery draft', async () => {
+    const p = blank('Interrupted import');
+    const id = fresh(p).wallpaperId;
+    p.layers = [
+      layerOf('image', p, { asset: 'shared.png' }),
+      layerOf('image', p, { asset: 'shared.png' }),
+    ];
+    writeDraft(id, p);
+    const ipc = vi.spyOn(api21(), 'invoke');
+    try {
+      show();
+      click('Discard edits');
+      await act(async () => useFeedback.getState().answer(true));
+      expect(readDraft()).toBeNull();
+      expect(ipc.mock.calls.find(([cmd]) => cmd === 'creator_release_media')?.[1]).toEqual({
+        wallpaperId: id,
+        candidates: ['shared.png'],
+      });
+    } finally {
+      useFeedback.getState().clearAll();
+      ipc.mockRestore();
+    }
+  });
   it('detects missing files when media disappears during editing', async () => {
     const p = blank('Lost file');
     p.layers = [layerOf('image', p, { asset: 'lost.png' })];
@@ -534,6 +620,48 @@ describe('Creator workflow', () => {
     expect(readDraft()?.project.layers[0].keys).toHaveLength(200);
     expect(readDraft()?.project.layers[0].keys[100].x).toBe(789);
   });
+  it.each([
+    ['Delete', { ctrlKey: true }],
+    ['Backspace', { metaKey: true }],
+  ] as const)(
+    'keeps paste and %s on selected keys after entering a precise time',
+    async (key, mod) => {
+      const p = blank('Keys stay on the timeline');
+      p.layers = [setKey(layerOf('shape', p), 2000, { x: 450 }, ['position'])];
+      const session = { ...fresh(p), saved: true };
+      render(<Editor session={session} exit={() => {}} />);
+      click('Shape');
+      click('Expand timeline');
+      const original = screen.getByLabelText('Shape Position Keyframe at 2.00s');
+      fireEvent.click(original);
+      fireEvent.keyDown(original, { ...mod, key: 'c' });
+      const time = screen.getByLabelText('Time in seconds');
+      act(() => time.focus());
+      fireEvent.change(time, { target: { value: '3.525' } });
+      fireEvent.keyDown(time, { key: 'Enter' });
+      fireEvent.keyDown(document.activeElement!, { ...mod, key: 'v' });
+      expect(screen.getByLabelText('Shape Position Keyframe at 3.525s')).toBeTruthy();
+      fireEvent.keyDown(document.activeElement!, { key });
+      expect(readDraft()?.project.layers[0]?.keys.map((k) => k.time)).toEqual([2000]);
+      fireEvent.click(original);
+      // A toolbar control or a native focus change can leave the document focused.
+      fireEvent.keyDown(document.body, { key });
+      fireEvent.keyDown(document.body, { key, repeat: true });
+      expect(readDraft()?.project.layers).toHaveLength(1);
+      expect(readDraft()?.project.layers[0].keys).toHaveLength(0);
+      fireEvent.keyDown(document.body, { ...mod, key: 's' });
+      await screen.findByText('Saved');
+      const saved = (await api21().invoke('creator_open', {
+        wallpaperId: session.wallpaperId,
+      })) as { project: typeof p };
+      expect(saved.project.layers).toHaveLength(1);
+      expect(saved.project.layers[0].keys).toHaveLength(0);
+      click('Collapse timeline');
+      click('Shape');
+      fireEvent.keyDown(document.body, { key });
+      expect(readDraft()?.project.layers).toHaveLength(0);
+    },
+  );
   it('keeps the playhead proportional and never deletes stale timeline selections', () => {
     const p = blank();
     p.layers = [

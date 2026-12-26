@@ -29,6 +29,10 @@ async function verifyStudio(files) {
     } while (Date.now() < deadline);
     throw Error('Timed out waiting for ' + msg);
   };
+  const fixtureStep = async (mode) => {
+    await report('Fixture ' + mode, mode);
+    await wait(() => window.__fixtureStep === mode, mode);
+  };
   const click = async (s, el = document, mods = {}) => {
     const b = await wait(() => {
       const b = typeof s === 'string' ? button(s, el) : s;
@@ -165,8 +169,24 @@ async function verifyStudio(files) {
         original.project.title === restored,
       'Import overwrote the source project',
     );
+    await mark('Forcing a failed disk save after importing a new copy');
+    await fixtureStep('block-save');
+    await click('Add image');
+    await wait(() => all('[data-layer]').length === 3, 'extra image layer');
+    await wait(() => button('Retry'), 'failed autosave');
     await click('Back to projects');
+    await wait(() => $('.confirm-dialog'), 'discard prompt');
+    await click('Cancel', $('.confirm-dialog'));
+    assert(all('[data-layer]').length === 3, 'Cancel lost an edit');
+    await fixtureStep('check-cancel');
+    await click('Back to projects');
+    await click('Discard changes');
     await wait(() => $('.cr-gallery'), 'projects after round trip');
+    await fixtureStep('check-discard');
+    const reopened = await project('Independent portable copy');
+    assert(reopened.project.layers.length === 2 && !reopened.missing.length, 'Lost saved copy');
+    assert(!localStorage.getItem('truongpaper.creator.draft.v1'), 'Discard left a draft');
+    await mark('Cancel kept both files, discard removed only the unused copy');
     await mark('Reopened a portable folder, decoded its media and edited a separate copy');
     await exercises();
     await report('Native editor checks complete', 'done');
@@ -347,6 +367,28 @@ async function verifyStudio(files) {
     await typeNumber('Width', '1920');
     await click(row('Heading'));
     assert(field('Size').value === '100', 'Same-width typing resized the text');
+    await click('Canvas settings');
+    await choose('Canvas size', 'Portrait');
+    await choose('Canvas size', 'Landscape');
+    await click(row('Heading'));
+    assert(+field('Size').value === 100, 'Portrait round trip shrank the text');
+    await click('Canvas settings');
+    await fill('Width', 3840);
+    await fill('Height', 2160);
+    await saved();
+    assert(
+      (await project(title)).project.layers.find((l) => l.name === 'Heading').fontSize === 200,
+      'Custom 4K font size on disk',
+    );
+    await choose('Canvas size', 'Landscape');
+    await choose('Canvas size', '4K');
+    await click(row('Heading'));
+    assert(+field('Size').value === 200, '4K preset and manual dimensions disagree');
+    await click('Canvas settings');
+    await choose('Canvas size', 'Landscape');
+    await click(row('Heading'));
+    assert(+field('Size').value === 100, '4K round trip shrank the text');
+    await mark('Preset, custom 4K and portrait text scaling passed');
     for (const [s, v] of Object.entries({
       X: 720,
       Y: 320,
@@ -608,6 +650,29 @@ async function verifyStudio(files) {
       assert(marker(5, 'Position'), 'Undo delete');
       await click('Redo');
       assert(!marker(5, 'Position'), 'Redo delete');
+      const mac = /Mac/.test(navigator.platform);
+      const modifier = mac ? { metaKey: true } : { ctrlKey: true };
+      await click(marker(1.25, 'Position'));
+      await key('c', modifier, document.activeElement);
+      const timeInput = field('Time in seconds');
+      timeInput.focus();
+      change(timeInput, 6.5);
+      await next();
+      await key('Enter', {}, timeInput);
+      await key('v', modifier, document.activeElement);
+      assert(marker(6.5, 'Position'), 'Paste lost timeline focus after Enter');
+      await key(mac ? 'Backspace' : 'Delete', {}, document.activeElement);
+      assert(
+        !marker(6.5, 'Position') && marker(1.25, 'Position'),
+        'Keyboard deleted the wrong target',
+      );
+      await saved();
+      const track = (await project(title)).project.layers.find((l) => l.name === 'Heading');
+      assert(
+        track?.keys.length === 5 && !track.keys.some((k) => k.time === 6500),
+        'Autosave lost the keyed layer',
+      );
+      await mark('Precise entry, keyboard paste and key deletion preserved the saved layer');
       await click(marker(3, 'Rotation'));
       await drag(marker(3, 'Rotation'), rect($('.cr-ruler')).width / 10);
       assert(
@@ -812,6 +877,7 @@ async function verifyStudio(files) {
       await hex('#242FC1');
       await saved();
       const { wallpaperId } = await project('Live sample');
+      await fixtureStep('stale-player');
       await ipc('playback_set_paused', { monitorId: null, paused: true });
       await click('Set wallpaper');
       await wait(() => button('Applied · paused'), 'paused display status', 16000);
@@ -823,6 +889,17 @@ async function verifyStudio(files) {
         await wait(() => window.__verifiedPixel === rgb, 'wallpaper colors ' + rgb, 15000);
       };
       await confirm('242fc1');
+      await click('Expand timeline');
+      await click('Add Position key');
+      await fill('Opacity value', 0);
+      await saved();
+      await confirm('101521');
+      await fill('Opacity value', 100);
+      await saved();
+      await confirm('242fc1');
+      await click('Remove Position key');
+      await click('Collapse timeline');
+      await mark('A project with a legacy player rendered independent opacity on the desktop');
       await hex('#12B745');
       await saved();
       await confirm('12b745');

@@ -263,6 +263,18 @@ installPlayer(document.querySelector('canvas'), JSON.parse(document.getElementBy
     )
 }
 
+// A portable index.html carries the player from the last save. Start managed
+// desktops with the installed player so live edits use the same tracks and
+// easing as Studio, even before an older project has been saved again.
+pub(crate) fn desktop_page(id: &str, dir: &Path) -> Option<String> {
+    if !managed(id) {
+        return None;
+    }
+    let project = load_document(dir).ok()?;
+    validate_document(&project, dir, Some(&mut Vec::new())).ok()?;
+    Some(html(&project.to_string()))
+}
+
 fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("No project folder")?)?;
     temp.write_all(bytes)?;
@@ -390,13 +402,17 @@ pub async fn creator_add_asset(
 // consider the session's own media names and recheck the committed document.
 fn release_media(root: &Path, id: &str, candidates: &[String]) -> Result<()> {
     let dir = directory(root, id, false)?;
-    let project = read_document(&dir)?;
-    let used: HashSet<&str> = project["layers"]
-        .as_array()
-        .context("Missing layers")?
-        .iter()
-        .filter_map(|l| l["asset"].as_str())
-        .collect();
+    // A newly imported copy can be discarded before its very first save.
+    // If a save exists, fail closed on unreadable data, but allow missing
+    // originals so discarding a partial relink can still release its copies.
+    let used = if !dir.join("creator.json").try_exists()?
+        && !dir.join("project.json").try_exists()?
+        && !dir.join("index.html").try_exists()?
+    {
+        HashSet::new()
+    } else {
+        validate_document(&load_document(&dir)?, &dir, Some(&mut Vec::new()))?
+    };
     for name in candidates {
         if used.contains(name.as_str()) || !(safe_asset(name, false) || safe_asset(name, true)) {
             continue;

@@ -305,6 +305,9 @@ export function duplicate(layer: Layer): Layer {
 export function resize(project: Project, width: number, height: number): Project {
   const sx = width / project.width,
     sy = height / project.height;
+  // Match layerOf's canvas unit. Keep fractional sizes between commits so editing
+  // the two dimensions separately gives the same result as choosing a preset.
+  const fontScale = Math.min(width, height) / Math.min(project.width, project.height);
   const scale = (p: Pose) => ({
     x: p.x * sx,
     y: p.y * sy,
@@ -318,7 +321,7 @@ export function resize(project: Project, width: number, height: number): Project
     layers: project.layers.map((l) => ({
       ...l,
       ...scale(l),
-      fontSize: clamp(Math.round(l.fontSize * Math.min(sx, sy)), 1, 2000),
+      fontSize: clamp(l.fontSize * fontScale, 1, 2000),
       keys: l.keys.map((k) => ({ ...k, ...scale(k) })),
     })),
   };

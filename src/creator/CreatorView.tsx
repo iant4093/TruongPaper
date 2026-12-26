@@ -26,6 +26,7 @@ import { blank, type Project } from './model';
 import { createPainter } from './runtime';
 import {
   recoverDraft,
+  releaseMedia,
   fresh,
   isManaged,
   isEditable,
@@ -251,6 +252,12 @@ export function CreatorView({
                   return;
                 clearDraft(draft.wallpaperId);
                 setDraft(null);
+                const candidates = new Set<string>();
+                if (Array.isArray(draft.project.layers)) {
+                  for (const layer of draft.project.layers)
+                    if (typeof layer?.asset === 'string') candidates.add(layer.asset);
+                }
+                await releaseMedia(draft.wallpaperId, candidates);
               }}
             >
               Discard edits

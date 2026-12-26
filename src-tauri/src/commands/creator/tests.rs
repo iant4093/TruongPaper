@@ -102,6 +102,82 @@ fn project_library_edit_export_and_reimport() {
 }
 
 #[test]
+fn managed_desktops_use_the_installed_player_while_portable_files_stay_intact() {
+    use crate::{host::WallpaperHost, protocol};
+    use std::sync::Arc;
+    use tauri::http::{header, Request, StatusCode};
+    use truongpaper_we_formats::WeVirtualFileSystem;
+
+    let t = tempfile::tempdir().unwrap();
+    let id = format!("{PREFIX}{}", token());
+    let dir = PathBuf::from(save(t.path(), &id, &project(), None).unwrap().install_dir);
+    let legacy = b"<html>Old standalone player</html>";
+    fs::write(dir.join("index.html"), legacy).unwrap();
+    let host = WallpaperHost::new();
+    let vfs = Arc::new(WeVirtualFileSystem::mount(
+        dir.clone(),
+        t.path().join("core"),
+    ));
+    host.set_webview_vfs("wallpaper-A", &id, vfs.clone());
+    host.set_webview_vfs("wallpaper-B", "workshop:42", vfs);
+    let get = |label: &str| {
+        protocol::serve(
+            Some(&host),
+            label,
+            Request::builder()
+                .uri("wpe://localhost/index.html")
+                .body(vec![])
+                .unwrap(),
+        )
+    };
+    let page = get("wallpaper-A");
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(
+        page.headers()[header::CONTENT_LENGTH],
+        page.body().len().to_string()
+    );
+    let text = std::str::from_utf8(page.body()).unwrap();
+    assert!(text.contains(PLAYER));
+    assert!(text.contains(r"\u003c/script>"));
+    assert_eq!(get("wallpaper-B").body().as_ref(), legacy);
+    assert_eq!(fs::read(dir.join("index.html")).unwrap(), legacy);
+}
+
+#[test]
+fn discard_rechecks_committed_media_even_when_an_original_is_missing() {
+    let t = tempfile::tempdir().unwrap();
+    let id = format!("{PREFIX}{}", token());
+    let dir = directory(t.path(), &id, true).unwrap();
+    let assets = dir.join("assets");
+    let source = t.path().join("source.png");
+    fs::write(&source, b"original").unwrap();
+    let unused = add_file(&source, &dir).unwrap();
+    release_media(t.path(), &id, std::slice::from_ref(&unused)).unwrap();
+    assert!(!assets.join(unused).exists());
+
+    let saved = add_file(&source, &dir).unwrap();
+    let missing = add_file(&source, &dir).unwrap();
+    let copy = add_file(&source, &dir).unwrap();
+    let mut doc = project();
+    doc["layers"][0]["kind"] = json!("image");
+    doc["layers"][0]["asset"] = json!(saved);
+    let mut second = doc["layers"][0].clone();
+    second["id"] = json!("b");
+    second["asset"] = json!(missing);
+    doc["layers"].as_array_mut().unwrap().push(second);
+    save(t.path(), &id, &doc, None).unwrap();
+    fs::remove_file(assets.join(missing)).unwrap();
+    release_media(t.path(), &id, &[saved.clone(), copy.clone()]).unwrap();
+    assert!(assets.join(&saved).is_file());
+    assert!(!assets.join(copy).exists());
+    assert_eq!(fs::read(source).unwrap(), b"original");
+
+    fs::write(dir.join("creator.json"), "truncated").unwrap();
+    assert!(release_media(t.path(), &id, std::slice::from_ref(&saved)).is_err());
+    assert!(assets.join(saved).is_file());
+}
+
+#[test]
 fn invalid_updates_do_not_corrupt_the_previous_save() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path();

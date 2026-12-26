@@ -26,7 +26,6 @@ export const DetailsDialog: React.FC<{
   onNavigate: (tab: StudioTab) => void;
 }> = ({ onClose, onNavigate }) => {
   const dialogRef = useRef<HTMLDivElement>(null);
-  useModalFocus(true, dialogRef, onClose);
   const photoSource = useAppStore((s) => s.selectedPhotoSource);
   const selected = useAppStore((s) =>
     s.wallpapers.find((w) => w.wallpaperId === s.selectedWallpaperId),
@@ -34,6 +33,7 @@ export const DetailsDialog: React.FC<{
   const playlist = useAppStore((s) =>
     s.playlists.find((p) => p.playlistId === s.selectedPlaylistId),
   );
+  useModalFocus(Boolean(photoSource || selected || playlist), dialogRef, onClose);
   const monitor = useAppStore(
     useShallow((s) => {
       const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];

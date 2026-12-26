@@ -110,13 +110,6 @@ export const App: React.FC = () => {
   const selectMonitor = useAppStore((s) => s.selectMonitor);
   const writeError = useAppStore((s) => s.writeError);
   const dismissWriteError = useAppStore((s) => s.dismissWriteError);
-  const photoSourceSelected = useAppStore((s) => s.selectedPhotoSource);
-  const wallpaperSelected = useAppStore((s) =>
-    s.wallpapers.some((w) => w.wallpaperId === s.selectedWallpaperId),
-  );
-  const playlistSelected = useAppStore((s) =>
-    s.playlists.some((p) => p.playlistId === s.selectedPlaylistId),
-  );
   const cachedBytes = useAppStore((s) => s.photoStatus?.cachedBytes ?? 0);
   const ram = useResidentMemory();
   const authOpen = useEverTrue(useAppStore((s) => s.authModalOpen));
@@ -175,8 +168,6 @@ export const App: React.FC = () => {
     setDetailsOpen(true);
   }, []);
 
-  const canInspect = photoSourceSelected || wallpaperSelected || playlistSelected;
-  const showInspector = detailsOpen && canInspect;
   const activeId = monitors.find(([id]) => id === selectedMonitorId)?.[0] ?? monitors[0]?.[0] ?? '';
   const navigate = (tab: StudioTab) => {
     setActiveTab(tab);
@@ -309,7 +300,7 @@ export const App: React.FC = () => {
         </div>
         <PlaybackBar />
       </div>
-      {showInspector && (
+      {detailsOpen && (
         <DetailsDialog
           onClose={closeDetails}
           onNavigate={(tab) => {

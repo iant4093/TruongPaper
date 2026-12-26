@@ -293,6 +293,10 @@ export const PhotosApiView: React.FC = () => {
 
   const mode = photoStatus?.filterMode ?? 'featured';
   const featuredOnly = photoStatus?.featuredOnly ?? false;
+  const downloadsPerDay =
+    settings?.photoDownloadsPerDay ??
+    photoStatus?.downloadsPerDay ??
+    DEFAULT_PHOTO_DOWNLOADS_PER_DAY;
   const maxCache = photoStatus?.maxCacheBytes ?? settings?.maxPhotoCacheBytes ?? 250 * MB;
   const cached = photoStatus?.cachedBytes ?? 0;
   const storagePercent = Math.min(100, (cached / Math.max(maxCache, 1)) * 100);
@@ -661,15 +665,15 @@ export const PhotosApiView: React.FC = () => {
           <span>New photos</span>
           <Dropdown<number>
             label="New photos"
-            value={settings?.photoDownloadsPerDay ?? DEFAULT_PHOTO_DOWNLOADS_PER_DAY}
+            value={downloadsPerDay}
             options={DOWNLOADS_PER_DAY}
             onChange={(photoDownloadsPerDay) =>
               void runPhotoAction(() => updateSettings({ photoDownloadsPerDay }), 'Saved')
             }
           />
           <span className="view-subtitle">
-            {photoStatus?.downloadsPerDay
-              ? `New photos downloaded per day; after that, photos on disk keep rotating. ${photoStatus.downloadsToday ?? 0} of ${photoStatus.downloadsPerDay} today.`
+            {downloadsPerDay
+              ? `New photos downloaded per day; after that, photos on disk keep rotating. ${photoStatus?.downloadsToday ?? 0} of ${downloadsPerDay} today.`
               : 'Every rotation can download a new photo. Unlimited uses more of the photographer’s bandwidth.'}
           </span>
         </div>

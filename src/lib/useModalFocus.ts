@@ -34,7 +34,9 @@ export function useModalFocus(
         closeRef.current();
         return;
       }
-      if (event.key !== 'Tab' || !dialogRef.current || !isTopEscapeLayer(layer)) return;
+      if (event.key !== 'Tab' || !dialogRef.current) return;
+      // An inline picker can own Escape while focus still belongs to this dialog.
+      if (!isTopEscapeLayer(layer) && !dialogRef.current.contains(document.activeElement)) return;
       const items = focusable();
       const dialog = dialogRef.current;
       // The focused button may have just become disabled, which drops focus to <body>: pull it back in.

@@ -55,6 +55,7 @@ describe('Main studio window', () => {
     for (const [key, label] of STUDIO_TABS) {
       await act(async () => {
         fireEvent.click(within(nav).getByRole('button', { name: label }));
+        await vi.dynamicImportSettled();
       });
       const heading = await screen.findByRole(
         'heading',

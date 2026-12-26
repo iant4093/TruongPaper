@@ -54,6 +54,7 @@ const openApp = async () => {
 const goto = async (label: string, heading: RegExp | string) => {
   await act(async () => {
     fireEvent.click(nav(label));
+    await vi.dynamicImportSettled();
   });
   await screen.findByRole('heading', { level: 2, name: heading });
 };
@@ -1011,6 +1012,7 @@ describe('status banner and photo timer', () => {
     await goto('Photography', /^Ian Truong Photography$/);
     const picker = screen.getByRole('combobox', { name: 'New photos' });
     expect(picker.textContent).toContain('48 a day');
+    expect(screen.getByText(/of 48 today/)).toBeTruthy();
     expect(screen.queryByText(/Full-resolution originals/)).toBeNull();
     fireEvent.click(picker);
     await act(async () => {
@@ -1023,6 +1025,7 @@ describe('status banner and photo timer', () => {
       fireEvent.click(screen.getByRole('option', { name: '48 a day' }));
     });
     expect(useAppStore.getState().settings!.photoDownloadsPerDay).toBe(48);
+    expect(screen.getByText(/of 48 today/)).toBeTruthy();
   });
 });
 

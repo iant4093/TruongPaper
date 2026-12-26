@@ -205,6 +205,10 @@ describe('details dialog', () => {
     expect(dialog.isConnected).toBe(true);
     const color = within(dialog).getByRole('button', { name: 'Scheme Color' });
     fireEvent.click(color);
+    close.focus();
+    fireEvent.keyDown(close, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).not.toBe(close);
+    expect(dialog.contains(document.activeElement)).toBe(true);
     fireEvent.keyDown(within(dialog).getByRole('slider', { name: 'Hue' }), { key: 'Escape' });
     expect(color.getAttribute('aria-expanded')).toBe('false');
     expect(document.activeElement).toBe(color);
@@ -280,7 +284,10 @@ describe('offline notice', () => {
       render(<App />);
     });
     await screen.findByRole('button', { name: 'Details for Neon Rain City' });
-    fireEvent.click(screen.getByRole('button', { name: 'Photography' }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Photography' }));
+      await vi.dynamicImportSettled();
+    });
     await screen.findByRole('heading', { level: 2, name: 'Ian Truong Photography' });
     expect(screen.queryByText(OFFLINE_NOTICE)).toBeNull();
     await act(async () => {

@@ -359,6 +359,41 @@ pub async fn creator_add_asset(
     .await
 }
 
+// Undo can bring back a deleted layer until the user leaves the editor. Only
+// consider the session's own media names and recheck the committed document.
+fn release_media(root: &Path, id: &str, candidates: &[String]) -> Result<()> {
+    let dir = directory(root, id, false)?;
+    let project = read_document(&dir)?;
+    let used: HashSet<&str> = project["layers"]
+        .as_array()
+        .context("Missing layers")?
+        .iter()
+        .filter_map(|l| l["asset"].as_str())
+        .collect();
+    for name in candidates {
+        if used.contains(name.as_str()) || !(safe_asset(name, false) || safe_asset(name, true)) {
+            continue;
+        }
+        let path = dir.join("assets").join(name);
+        match fs::remove_file(path) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn creator_release_media(
+    state: State<'_, AppState>,
+    wallpaper_id: String,
+    candidates: Vec<String>,
+) -> Result<(), String> {
+    let root = library::local_dir(&state);
+    work(move || release_media(&root, &wallpaper_id, &candidates)).await
+}
+
 fn copy_media(project: &Value, source: &Path, dest: &Path) -> Result<()> {
     let media = validate(project, source)?;
     fs::create_dir_all(dest.join("assets"))?;

@@ -48,6 +48,7 @@
     "allow-steam-guest-availability",
     "allow-creator-save",
     "allow-creator-add-asset",
+    "allow-creator-release-media",
     "allow-creator-open",
     "allow-creator-export",
     "allow-creator-report",

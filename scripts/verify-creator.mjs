@@ -1,7 +1,7 @@
 // Exercise the packaged Windows build on a disposable runner. No debug flags in the shipped app.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -246,45 +246,30 @@ async function test() {
   );
   console.log('Export and import of independent editable project passed');
 
-  // Generate our own one-second silent WebM, exclusively from a canvas. Require
-  // two distinct decoded frames on the running desktop, not just an open file.
-  const clip = await app.evaluate(async () => {
-    const c = document.createElement('canvas');
-    c.width = 96;
-    c.height = 54;
-    const ctx = c.getContext('2d');
-    ctx.fillStyle = 'red';
-    ctx.fillRect(0, 0, c.width, c.height);
-    const stream = c.captureStream(12);
-    const recorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8' });
-    const chunks = [];
-    const done = new Promise((resolve, reject) => {
-      recorder.ondataavailable = (e) => chunks.push(e.data);
-      recorder.onerror = (e) => reject(e.error);
-      recorder.onstop = () => resolve(new Blob(chunks));
-    });
-    recorder.start();
-    for (let i = 0; i < 10; i++) {
-      ctx.fillStyle = i < 5 ? 'red' : 'lime';
-      ctx.fillRect(0, 0, c.width, c.height);
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-    recorder.stop();
-    stream.getTracks().forEach((track) => track.stop());
-    return Array.from(new Uint8Array(await (await done).arrayBuffer()));
-  });
+  // A silent 96×54 VP8 clip recorded from a canvas filled red and then
+  // green. Test decoding independent of the VM's recording support.
   const movie = join(root, 'Colors.webm');
-  await writeFile(movie, Buffer.from(clip));
+  const clip = await readFile(new URL('../tests/fixtures/creator-colors.webm', import.meta.url));
+  await writeFile(movie, clip);
   await drop(movie);
   await button('Hide Colors').waitFor();
   await verifyInk(app, 'red');
   await saved();
   await onDesktop('red');
   await onDesktop('green');
+  const assets = join(item.installDir, 'assets');
+  assert.ok((await readdir(assets)).some((name) => name.endsWith('.webm')));
   await click('Delete layer');
   await saved();
   await onDesktop(true);
-  if (!problems.length) console.log('Video decode, live playback and removal passed');
+  assert.ok((await readdir(assets)).some((name) => name.endsWith('.webm')));
+  await click('Undo');
+  await button('Hide Colors').waitFor();
+  await verifyInk(app, 'red');
+  await click('Redo');
+  await button('Hide Colors').waitFor({ state: 'detached' });
+  await saved();
+  if (!problems.length) console.log('Video decode, live playback, removal and Undo passed');
 
   const scene = join(root, 'Scene');
   await mkdir(scene);
@@ -310,6 +295,11 @@ async function test() {
   assert.equal(report.editable, 1);
   assert.match(report.notes.join(' '), /script/i);
   await click('Back to projects');
+  const end = Date.now() + 5000;
+  while (Date.now() < end && (await readdir(assets)).length !== 1) await delay(100);
+  assert.deepEqual(await readdir(assets), [project.layers[2].asset]);
+  assert.deepEqual(await readFile(movie), clip);
+  console.log('Removed unused project media and preserved the original');
   // Reload Studio to refresh its Library with the item imported via native IPC.
   await app.reload();
   await click('Creator');

@@ -418,6 +418,7 @@ pub fn run(log: std::sync::Arc<error_log::ErrorLog>) {
         commands::library::library_delete_wallpaper,
         commands::creator::creator_save,
         commands::creator::creator_add_asset,
+        commands::creator::creator_release_media,
         commands::creator::creator_open,
         commands::creator::creator_export,
         commands::creator::creator_report,

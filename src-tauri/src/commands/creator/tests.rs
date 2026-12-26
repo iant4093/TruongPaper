@@ -61,7 +61,26 @@ fn project_library_edit_export_and_reimport() {
     assert_eq!(read_document(&dir).unwrap(), doc);
     let external = export(&root, &id, t.path()).unwrap();
     assert_ne!(export(&root, &id, t.path()).unwrap(), external);
-    assert!(!external.join("assets").join(unused).exists());
+    assert!(!external.join("assets").join(&unused).exists());
+    // The file is retained for Undo until the session ends. Hidden or shared
+    // media referenced by the saved document must never be removed.
+    assert!(dir.join("assets").join(&unused).is_file());
+    let other = add_file(&dir.join("assets").join(&name), &dir).unwrap();
+    release_media(
+        &root,
+        &id,
+        &[
+            name.clone(),
+            unused.clone(),
+            "../preview.jpg".into(),
+            "../creator.json".into(),
+        ],
+    )
+    .unwrap();
+    assert!(!dir.join("assets").join(&unused).exists());
+    assert!(dir.join("assets").join(other).is_file());
+    assert!(dir.join("assets").join(&name).is_file());
+    assert_eq!(read_document(&dir).unwrap(), doc);
     assert_eq!(read_document(&external).unwrap(), doc);
     assert!(export(&root, &id, &root).is_err());
     let again = import_local(&external, &root).unwrap();

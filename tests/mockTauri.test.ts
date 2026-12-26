@@ -25,6 +25,10 @@ const SAMPLE_ARGS: Record<string, Record<string, unknown>> = {
   creator_open: { wallpaperId: 'workshop:2841928371', copy: true },
   creator_report: { wallpaperId: 'workshop:2841928371' },
   creator_add_asset: { path: 'example.png' },
+  creator_release_media: {
+    wallpaperId: 'local:creator-00000000000000000000000000000000',
+    candidates: ['clip.webm'],
+  },
   creator_export: { path: '/tmp' },
   library_import_local: { path: '/Users/me/Videos/clip.mp4' },
   steam_inspect_url: {

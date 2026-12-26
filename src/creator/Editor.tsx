@@ -60,6 +60,7 @@ const shortcuts = [
 
 export function Editor({ session, exit }: { session: Session; exit: () => void }) {
   const canvas = useRef<HTMLCanvasElement>(null);
+  const addedMedia = useRef(new Set<string>());
   const { doc, dir, change, step, canUndo, canRedo, dirty, flush, error, saving } = useProject(
     session,
     canvas,
@@ -186,8 +187,20 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
           ))
         )
           return;
+        return exit();
       }
       exit();
+      // The undo stack lives for one editing session. Don't release copies
+      // while a layer can still be restored or if its last save failed.
+      const unused = new Set(addedMedia.current);
+      for (const l of session.project.layers) if (l.asset) unused.add(l.asset);
+      for (const l of doc.layers) if (l.asset) unused.delete(l.asset);
+      if (unused.size) {
+        await invoke('creator_release_media', {
+          wallpaperId: session.wallpaperId,
+          candidates: [...unused],
+        }).catch((e) => toast.error(e, 'Project saved, but unused media could not be removed'));
+      }
     });
   const apply = () =>
     void run('Apply', async () => {
@@ -224,6 +237,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
         wallpaperId: session.wallpaperId,
         path,
       });
+      addedMedia.current.add(asset);
       if (existing) {
         update(existing.id, { asset, kind });
         return;

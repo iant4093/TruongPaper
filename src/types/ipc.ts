@@ -351,6 +351,7 @@ export const IPC_COMMANDS = [
   'creator_report',
   'creator_export',
   'creator_add_asset',
+  'creator_release_media',
   'library_delete_wallpaper',
   'library_set_favorite',
   // Monitor, Playback & Property Customization

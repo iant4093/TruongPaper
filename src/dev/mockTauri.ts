@@ -935,6 +935,7 @@ export function createMockBackend(
       };
     },
     creator_add_asset: () => newId() + '.png',
+    creator_release_media: () => null,
     creator_export: (args) => args.path,
     library_import_local: (args) => {
       const path = String(args.path ?? '');

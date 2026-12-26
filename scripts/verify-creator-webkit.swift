@@ -66,6 +66,28 @@ window.feed(Array(128).fill(1));
 await check(540,'0,255,0','audio response');
 window.__truongpaper_creator_update(doc,{tp_a_visible:false});
 await check(470,'0,0,0','live update');
+// Exercise the editor's image loader and cover crop with a generated PNG.
+// The centre is green and the edges red. A square crop must omit both edges.
+const photo = document.createElement('canvas');
+photo.width = 64; photo.height = 16;
+const fill = photo.getContext('2d');
+fill.fillStyle = '#ff0000'; fill.fillRect(0,0,64,16);
+fill.fillStyle = '#00ff00'; fill.fillRect(24,0,16,16);
+const target = document.createElement('canvas');
+target.width = target.height = 32;
+const picture = {...layer,kind:'image',asset:'square.png',x:16,y:16,width:32,height:32,fit:'cover'};
+const project = {...doc,width:32,height:32,layers:[picture]};
+let painter;
+await new Promise((resolve, reject) => {
+  painter = createPainter(target, {resolve:()=>photo.toDataURL(), redraw:resolve, problem:reject, crossOrigin:true});
+  painter.draw(project,0);
+});
+painter.draw(project,0);
+for (const x of [3,16,28]) {
+  const rgba = target.getContext('2d').getImageData(x,16,1,1).data;
+  if (rgba[1] !== 255 || rgba[0] !== 0) throw Error('Image crop received ' + rgba);
+}
+painter.dispose();
 report('WebKit Creator playback passed');
 </script>
 """

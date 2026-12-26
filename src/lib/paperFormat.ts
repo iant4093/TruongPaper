@@ -6,6 +6,7 @@ import type {
   MonitorInfo,
   PhotoItem,
   PhotoStatus,
+  Playlist,
   WallpaperItem,
   WallpaperSource,
   WallpaperType,
@@ -82,6 +83,13 @@ export function wallpaperPreviewSrc(
     .__TAURI_INTERNALS__;
   if (!internals || typeof internals.convertFileSrc !== 'function') return item.previewPath;
   return `${convertFileSrc(item.wallpaperId, 'wallpaper-preview')}?v=${item.bytes}`;
+}
+
+/** The first wallpaper in a playlist, or a photo for photo-only lists. */
+export function playlistPreviewSrc(playlist: Playlist, wallpapers: WallpaperItem[], photo?: string) {
+  const first = playlist.items.find((item) => item.kind === 'workshop');
+  const wallpaper = first && wallpapers.find((w) => w.wallpaperId === first.wallpaperId);
+  return wallpaperPreviewSrc(wallpaper) ?? photo;
 }
 
 /**

@@ -62,9 +62,20 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
           tabIndex={tabIndex}
           role="button"
           aria-disabled={!canApply || active || !!applying}
-          aria-keyshortcuts="Enter"
+          aria-keyshortcuts={onDetails ? 'Enter I' : 'Enter'}
           aria-label={active ? `${title}, current wallpaper` : title}
           onKeyDown={(event) => {
+            if (
+              onDetails &&
+              event.key.toLowerCase() === 'i' &&
+              !event.ctrlKey &&
+              !event.metaKey &&
+              !event.altKey &&
+              !event.repeat
+            ) {
+              event.preventDefault();
+              onDetails(id);
+            }
             if (event.key === 'Enter' && canApply && !active && !applying) {
               event.preventDefault();
               onApply(id);
@@ -118,8 +129,13 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
               type="button"
               className="icon-button wallpaper-details-button"
               aria-label={`Details for ${title}`}
-              title="Details"
-              onClick={() => onDetails(id)}
+              title="Details (I)"
+              aria-haspopup="dialog"
+              onClick={(event) => {
+                // Safari doesn't focus clicked buttons. Give the dialog a return target.
+                event.currentTarget.focus();
+                onDetails(id);
+              }}
             >
               <Info size={15} />
             </button>

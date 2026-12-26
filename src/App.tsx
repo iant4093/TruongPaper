@@ -1,5 +1,5 @@
 import { Dropdown } from './components/Dropdown';
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Gamepad2,
   Images,
@@ -9,7 +9,7 @@ import {
   Settings as SettingsIcon,
 } from 'lucide-react';
 import { PaperContextMenu } from './components/PaperContextMenu';
-import { DetailsDrawer } from './components/DetailsDrawer';
+import { DetailsDialog } from './components/DetailsDialog';
 import { FeedbackHost } from './components/Feedback';
 import { PlaybackBar } from './components/PlaybackBar';
 import { Sidebar } from './components/Sidebar';
@@ -163,25 +163,8 @@ export const App: React.FC = () => {
     dismissWriteError();
   }, [writeError, dismissWriteError]);
 
-  // The control that opened the drawer gets focus back when it closes.
-  const openerRef = useRef<HTMLElement | null>(null);
-  const closeButtonRef = useRef<HTMLButtonElement>(null);
-  const closeDetails = useCallback(() => {
-    setDetailsOpen(false);
-    const opener = openerRef.current;
-    if (opener?.isConnected) opener.focus();
-  }, []);
+  const closeDetails = useCallback(() => setDetailsOpen(false), []);
   const openDetails = useCallback(() => setDetailsOpen(true), []);
-  // The top-right button always shows the wallpaper on screen for the chosen display.
-  const showingCurrent = useAppStore((s) => {
-    const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
-    if (!m) return false;
-    if (m.activeSource.kind === 'playlist')
-      return s.selectedPlaylistId === m.activeSource.playlistId;
-    if (m.activeSource.kind === 'workshop')
-      return s.selectedWallpaperId === m.activeSource.wallpaperId;
-    return s.selectedPhotoSource;
-  });
   const openCurrentDetails = useCallback(() => {
     const s = useAppStore.getState();
     const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
@@ -194,25 +177,14 @@ export const App: React.FC = () => {
 
   const canInspect = photoSourceSelected || wallpaperSelected || playlistSelected;
   const showInspector = detailsOpen && canInspect;
-  const wasInspectorOpen = useRef(false);
-  useEffect(() => {
-    if (showInspector && !wasInspectorOpen.current) closeButtonRef.current?.focus();
-    wasInspectorOpen.current = showInspector;
-  }, [showInspector]);
-  useEffect(() => {
-    if (!showInspector) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !event.defaultPrevented) closeDetails();
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [showInspector, closeDetails]);
-
   const activeId = monitors.find(([id]) => id === selectedMonitorId)?.[0] ?? monitors[0]?.[0] ?? '';
   const navigate = (tab: StudioTab) => {
     setActiveTab(tab);
   };
-  const openSettings = useCallback(() => setActiveTab('settings'), []);
+  const openSettings = useCallback(() => {
+    setDetailsOpen(false);
+    setActiveTab('settings');
+  }, []);
   // Command+comma on a Mac, Ctrl+comma on Windows: opens Settings, like other desktop apps.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -299,36 +271,22 @@ export const App: React.FC = () => {
               placeholder="No displays connected"
             />
           </div>
-          {(() => {
-            const hide = showInspector && showingCurrent;
-            return (
-              <button
-                type="button"
-                className={`button details-toggle ${hide ? 'is-active' : ''}`}
-                aria-pressed={hide}
-                disabled={monitors.length === 0}
-                onClick={(event) => {
-                  openerRef.current = event.currentTarget;
-                  if (hide) closeDetails();
-                  else openCurrentDetails();
-                }}
-              >
-                {hide ? 'Hide details' : 'Current wallpaper'}
-              </button>
-            );
-          })()}
-          {windowsCaption && <WindowsCaptionButtons />}
-        </header>
-        <div className={`workspace-body ${showInspector ? 'with-inspector' : ''}`}>
-          <main
-            className="content-viewport"
-            onClickCapture={(event) => {
-              const opener = (event.target as Element).closest?.(
-                '.wallpaper-details-button, .wallpaper-select',
-              );
-              if (opener instanceof HTMLElement) openerRef.current = opener;
+          <button
+            type="button"
+            className="button"
+            aria-haspopup="dialog"
+            disabled={monitors.length === 0}
+            onClick={(event) => {
+              event.currentTarget.focus();
+              openCurrentDetails();
             }}
           >
+            Current wallpaper
+          </button>
+          {windowsCaption && <WindowsCaptionButtons />}
+        </header>
+        <div className="workspace-body">
+          <main className="content-viewport">
             {loadError && (
               <div role="alert" className="error-banner error-banner-dismissible">
                 <span>{loadError}</span>
@@ -348,23 +306,18 @@ export const App: React.FC = () => {
               <Suspense fallback={<SkeletonList rows={6} />}>{dormant ? null : view}</Suspense>
             </div>
           </main>
-          {showInspector && (
-            <div className="inspector-scrim" aria-hidden="true" onClick={closeDetails} />
-          )}
-          <div className="inspector-slot" inert={!showInspector} aria-hidden={!showInspector}>
-            <DetailsDrawer
-              open={showInspector}
-              closeRef={closeButtonRef}
-              onClose={closeDetails}
-              onNavigate={(tab) => {
-                closeDetails();
-                navigate(tab);
-              }}
-            />
-          </div>
         </div>
         <PlaybackBar />
       </div>
+      {showInspector && (
+        <DetailsDialog
+          onClose={closeDetails}
+          onNavigate={(tab) => {
+            closeDetails();
+            navigate(tab);
+          }}
+        />
+      )}
     </div>
   );
 };

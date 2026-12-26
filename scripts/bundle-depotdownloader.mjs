@@ -11,6 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -52,30 +53,42 @@ const outDir = join(root, 'src-tauri', 'bin');
 const downloadsDir = join(outDir, 'downloads');
 mkdirSync(downloadsDir, { recursive: true });
 
-const destBinary = join(outDir, `DepotDownloader-${target}${windows ? '.exe' : ''}`);
-if (existsSync(destBinary)) {
-  console.log(`[depotdownloader] Already bundled: ${destBinary}`);
-  process.exit(0);
-}
-
 async function downloadFile(url, destPath, expectedSha256) {
   if (existsSync(destPath)) {
-    if (!expectedSha256) return;
     const existingDigest = createHash('sha256').update(readFileSync(destPath)).digest('hex');
     if (existingDigest === expectedSha256) return;
   }
-  const response = await fetch(url);
+  let response = await fetch(url);
+  for (let retry = 1; response.status >= 500 && retry <= 2; retry++) {
+    console.warn(`[depotdownloader] HTTP ${response.status}, retrying ${url}`);
+    await response.body?.cancel();
+    await delay(retry * 1000);
+    response = await fetch(url);
+  }
   if (!response.ok) {
     throw new Error(`Download failed (${response.status}): ${url}`);
   }
   const bytes = Buffer.from(await response.arrayBuffer());
-  if (expectedSha256) {
-    const digest = createHash('sha256').update(bytes).digest('hex');
-    if (digest !== expectedSha256) {
-      throw new Error(`SHA-256 mismatch for ${url}: expected ${expectedSha256}, got ${digest}`);
-    }
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  if (digest !== expectedSha256) {
+    throw new Error(`SHA-256 mismatch for ${url}: expected ${expectedSha256}, got ${digest}`);
   }
   writeFileSync(destPath, bytes);
+}
+
+// An interrupted build can leave a cached binary without its required license.
+const licensesDir = join(outDir, 'licenses');
+mkdirSync(licensesDir, { recursive: true });
+await downloadFile(
+  `https://raw.githubusercontent.com/SteamRE/DepotDownloader/DepotDownloader_${version}/LICENSE`,
+  join(licensesDir, 'DepotDownloader-LICENSE.txt'),
+  '8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643',
+);
+
+const destBinary = join(outDir, `DepotDownloader-${target}${windows ? '.exe' : ''}`);
+if (existsSync(destBinary)) {
+  console.log(`[depotdownloader] Already bundled: ${destBinary}`);
+  process.exit(0);
 }
 
 const zipPath = join(downloadsDir, `DepotDownloader_${version}_${zipName}`);
@@ -98,13 +111,6 @@ if (windows) {
 const extractedExe = join(downloadsDir, exeName);
 copyFileSync(extractedExe, destBinary);
 chmodSync(destBinary, 0o755);
-
-const licensesDir = join(outDir, 'licenses');
-mkdirSync(licensesDir, { recursive: true });
-await downloadFile(
-  `https://raw.githubusercontent.com/SteamRE/DepotDownloader/DepotDownloader_${version}/LICENSE`,
-  join(licensesDir, 'DepotDownloader-LICENSE.txt'),
-);
 
 const digest = createHash('sha256').update(readFileSync(destBinary)).digest('hex');
 console.log(

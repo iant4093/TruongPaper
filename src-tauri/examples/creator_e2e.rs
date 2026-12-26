@@ -3,26 +3,34 @@
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Listener, Manager};
 use truongpaper_lib::{error_log, home};
 
-struct Fixtures(PathBuf);
+struct Fixtures {
+    root: PathBuf,
+    imported_export: AtomicBool,
+}
 
 // Only replace the OS file chooser. The returned paths go through the normal
 // import, validation, library, media scope, export and playback code.
 #[tauri::command]
 fn open(options: Value, fixtures: tauri::State<'_, Fixtures>) -> Value {
-    let root = &fixtures.0;
+    let root = &fixtures.root;
     if options["directory"] == true {
         return if options["title"]
             .as_str()
             .unwrap_or_default()
             .contains("containing")
         {
-            json!(root.join("Scene"))
+            if fixtures.imported_export.swap(true, Ordering::Relaxed) {
+                json!(root.join("Scene"))
+            } else {
+                json!(root.join("Exports/TruongPaper - Recovered paint"))
+            }
         } else {
             json!(root.join("Exports"))
         };
@@ -274,7 +282,10 @@ fn main() {
         std::process::exit(1);
     });
     truongpaper_lib::run_with_setup(log, move |app| {
-        app.manage(Fixtures(root.clone()));
+        app.manage(Fixtures {
+            root: root.clone(),
+            imported_export: AtomicBool::new(false),
+        });
         app.remove_plugin("dialog");
         app.plugin(
             tauri::plugin::Builder::<tauri::Wry, ()>::new("dialog")

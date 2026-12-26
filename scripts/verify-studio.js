@@ -128,7 +128,7 @@ async function verifyStudio(files) {
     await click('Relink');
     await wait(() => !$('.cr-missing') && color()?.[0] > 183, 'replacement file decoded');
     await saved();
-    const { project: p } = await project(restored);
+    const { project: p, wallpaperId: recoveryId } = await project(restored);
     assert(
       p.layers.length === 2 && p.layers[0].asset === p.layers[1].asset,
       'Relink did not fix both copies',
@@ -145,6 +145,29 @@ async function verifyStudio(files) {
     await wait(() => !$('.cr-editor [inert]'), 'folder export');
     await click('Back to projects');
     await mark('Recovery, missing media, relink, undo, redo and portable export passed');
+    await click('Import');
+    await click('Open folder');
+    await click('Open a copy');
+    await wait(() => color()?.[0] === 205, 'reimported media');
+    assert(all('[data-layer]').length === 2, 'Export lost shared layers');
+    await fill('Project title', 'Independent portable copy');
+    await click('Hide Blue field');
+    await saved();
+    const independent = await project('Independent portable copy');
+    const original = await ipc('creator_open', { wallpaperId: recoveryId, copy: false });
+    assert(
+      independent.wallpaperId !== recoveryId &&
+        independent.installDir !== original.installDir &&
+        independent.project.layers[0].asset === independent.project.layers[1].asset &&
+        independent.missing.length === 0 &&
+        independent.project.layers[0].hidden &&
+        !original.project.layers[0].hidden &&
+        original.project.title === restored,
+      'Import overwrote the source project',
+    );
+    await click('Back to projects');
+    await wait(() => $('.cr-gallery'), 'projects after round trip');
+    await mark('Reopened a portable folder, decoded its media and edited a separate copy');
     await exercises();
     await report('Native editor checks complete', 'done');
   } catch (e) {
@@ -812,6 +835,30 @@ async function verifyStudio(files) {
       await confirm('12b745', 'bass');
       await confirm('101521', 'silence');
       await mark('Desktop responds to analyzed bass and returns to rest in silence');
+      await mark('Testing a published color in the Library, the project and its preview');
+      await click('Controls');
+      const publishColor = all('.cr-controls label').find((l) => l.textContent.trim() === 'Color');
+      assert(publishColor, 'Color control unavailable');
+      await click($('input', publishColor));
+      await saved();
+      await back();
+      await click('Library');
+      await wait(() => label('Search library'), 'Library search');
+      await fill('Search library', 'Live sample');
+      await click('Details for Live sample');
+      const picker = await wait(() => $('.inspector-settings .property-color'), 'published picker');
+      await hex('#C9452B', all('.property-color').indexOf(picker));
+      await confirm('c9452b');
+      await click('Open in Creator');
+      const matches = (r, g, b) => {
+        const rgb = color();
+        return rgb && rgb[0] === r && rgb[1] === g && rgb[2] === b;
+      };
+      await wait(() => matches(18, 183, 69), 'unaltered project color');
+      await click('Preview');
+      await wait(() => matches(201, 69, 43), 'saved color override in Preview');
+      await click('Exit preview');
+      await wait(() => matches(18, 183, 69), 'original color after Preview');
       const monitors = await ipc('monitors_list');
       const monitor = monitors.find((m) => m.activeWallpaperId === wallpaperId);
       assert(monitor, 'No monitor owns applied project');

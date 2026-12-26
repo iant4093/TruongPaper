@@ -93,11 +93,13 @@ it('browses, filters, and pages without a login or download', async () => {
     fireEvent.click(screen.getByLabelText('Next Workshop page'));
   });
   // Steam's pages hold 28 here, yet every page but the last shows exactly 30.
+  await screen.findByRole('button', { name: 'Preview Steam 2.2' });
   expect(shown()).toHaveLength(30);
   expect(shown()[0]).toBe('Steam 2.2');
   await act(async () => {
     fireEvent.click(screen.getByLabelText('Next Workshop page'));
   });
+  await screen.findByRole('button', { name: 'Preview Steam 3.4' });
   expect(shown()).toHaveLength(24);
   expect(shown()[0]).toBe('Steam 3.4');
   fireEvent.click(screen.getByRole('combobox', { name: 'Workshop sort' }));
@@ -293,6 +295,17 @@ it('jumps back to the top of the results on Next', async () => {
 });
 
 it('goes straight to a typed page number, kept within the page count', async () => {
+  // The pager starts reading Steam page 3 in the background. Hold it until
+  // the jump is submitted so the grid cannot accidentally be ready already.
+  let finishPage!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finishPage = resolve;
+  });
+  const reply = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (cmd, args) => {
+    if (cmd === 'steam_browse_workshop' && args.query.page === 3) await pending;
+    return reply(cmd, args);
+  });
   render(<WorkshopBrowser />);
   await screen.findByRole('button', { name: 'Preview Test mountain' });
   const box = screen.getByRole('textbox', { name: 'Workshop page number' }) as HTMLInputElement;
@@ -302,7 +315,12 @@ it('goes straight to a typed page number, kept within the page count', async () 
   await act(async () => {
     fireEvent.submit(box.form!);
   });
+  expect(box.disabled).toBe(true);
+  expect(shown()[0]).toBe('Test mountain');
+  finishPage();
+  await screen.findByRole('button', { name: 'Preview Steam 3.4' });
   expect(shown()[0]).toBe('Steam 3.4');
+  expect(box.disabled).toBe(false);
   expect(
     (screen.getByRole('textbox', { name: 'Workshop page number' }) as HTMLInputElement).value,
   ).toBe('3');

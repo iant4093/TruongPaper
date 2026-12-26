@@ -1,6 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Grid3X3,
+  Magnet,
+  PanelLeft,
+  PanelRight,
+  Maximize2,
+  Minimize2,
+  Scan,
   Check,
   CircleAlert,
   Download,
@@ -11,7 +18,8 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useAppStore } from '../store/useAppStore';
@@ -19,12 +27,15 @@ import { confirmAction, toast } from '../store/feedback';
 import { Dropdown } from '../components/Dropdown';
 import { WindowsCaptionButtons, isWindowsPlatform } from '../components/WindowControls';
 import { usePageVisible } from '../lib/hooks';
-import { useProject, type Session } from './project';
+import { Tour } from './Tour';
+import { missingMedia, useProject, type Session } from './project';
 import {
-  duplicate,
   editLayer,
   layerOf,
-  MAX_KEYS,
+  canKey,
+  tracksOf,
+  poseFields,
+  type Track,
   MAX_LAYERS,
   removeKey,
   setKey,
@@ -33,9 +44,21 @@ import {
   type Layer,
   type Project,
 } from './model';
-import { createFrameClock, loopTime, poseAt } from './runtime';
-import { Stage } from './Stage';
-import { LayerList } from './LayerList';
+import { createFrameClock, loopTime, poseAt, withProperties } from './runtime';
+import { Stage, resetCamera, zoomAt, type PoseEdits } from './Stage';
+import { LayerList, LayerMenu, type MenuPoint, type LayerActions } from './LayerList';
+import { usePanels } from './Panels';
+import { useSpectrum } from './audio';
+import {
+  arrange,
+  cloneLayers,
+  groupLayers,
+  reorderLayers,
+  tidy,
+  ungroup,
+  type Arrange,
+} from './arrange';
+import { Alignment, Section } from './Tools';
 import { Timeline } from './Timeline';
 import { Inspector, CanvasSettings, type Pane } from './Inspector';
 import { Dialog } from './Dialog';
@@ -49,7 +72,14 @@ const shortcuts = [
   ['Add or remove a keyframe', 'K'],
   ['Move a layer', 'Arrow keys'],
   ['Move by 10 pixels', 'Shift + Arrow'],
-  ['Ignore center guides', 'Alt + Drag'],
+  ['Zoom around pointer', 'Wheel'],
+  ['Pan canvas', 'Space + Drag'],
+  ['Select multiple layers', mod + ' + Click'],
+  ['Group / Ungroup', mod + ' + G / Shift + ' + mod + ' + G'],
+  ['Rename layer', 'F2'],
+  ['Select multiple keys', 'Shift + Click'],
+  ['Copy / paste keys', mod + ' + C / ' + mod + ' + V'],
+  ['Ignore guides', 'Alt + Drag'],
   ['Snap rotation to 15°', 'Shift + Drag'],
   ['Undo / Redo', mod + ' + Z / ' + mod + ' + Shift + Z'],
   ['Duplicate layer', mod + ' + D'],
@@ -61,24 +91,69 @@ const shortcuts = [
 export function Editor({ session, exit }: { session: Session; exit: () => void }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const addedMedia = useRef(new Set<string>());
-  const { doc, dir, change, step, canUndo, canRedo, dirty, flush, error, saving } = useProject(
-    session,
-    canvas,
-  );
-  const [selection, setSelection] = useState<string | null>(null);
+  const [tour, setTour] = useState(session.tutorial ?? false);
+  const {
+    doc,
+    dir,
+    change,
+    step,
+    canUndo,
+    canRedo,
+    dirty,
+    flush,
+    error,
+    saving,
+    discard,
+    backupFailed,
+    allowPreview,
+  } = useProject(session, canvas);
+  const [ids, pick] = useState<string[]>([]);
+  const [solo, soloLayers] = useState<string[]>([]);
+  const [menu, setMenu] = useState<MenuPoint | null>(null);
+  const [renaming, editName] = useState<string | null>(null);
+  const [posters, setPosters] = useState<Record<string, string>>({});
+  const [grid, setGrid] = useState(false);
+  const [snap, setSnap] = useState(true);
+  const panels = usePanels();
+  const space = useRef({ down: false, used: false });
+  const [fullscreen, setFullscreen] = useState(false);
+  const restoreWindow = useRef(false);
+  const [liveAudio, setLiveAudio] = useState(false);
   const [pane, setPane] = useState<Pane>('layer');
   const [time, setTime] = useState(0);
+  const [track, setTrack] = useState<Track>();
   const [playing, setPlaying] = useState(false);
   const [preview, setPreview] = useState(false);
   const [demo, setDemo] = useState(false);
   const [help, setHelp] = useState(false);
-  const [zoom, setZoom] = useState(1);
+  const [view, setView] = useState(resetCamera);
   const [busy, setBusy] = useState('');
   const [dropping, setDropping] = useState(false);
   const visible = usePageVisible();
   const active = playing && visible;
   const position = loopTime(time, doc.duration);
+  const meter = useSpectrum(liveAudio && visible);
+  const selected = ids.filter((id) => doc.layers.some((l) => l.id === id));
+  const selection = selected.at(-1) ?? null;
   const layer = doc.layers.find((l) => l.id === selection);
+  const chosen = doc.layers.filter((l) => selected.includes(l.id));
+  const userProps = useAppStore(
+    (s) => s.wallpapers.find((w) => w.wallpaperId === session.wallpaperId)?.userProperties,
+  );
+  const missing = useMemo(() => missingMedia(doc, session.missing), [doc, session.missing]);
+  const broken = doc.layers.find((l) => l.asset && missing.includes(l.asset));
+  allowPreview.current = !preview && !solo.length && !broken;
+  const stageDoc = useMemo(() => {
+    const visible = missing.length
+      ? { ...doc, layers: doc.layers.filter((l) => !l.asset || !missing.includes(l.asset)) }
+      : doc;
+    if (preview) return withProperties(visible, userProps ?? {});
+    if (!solo.length || !visible.layers.some((l) => solo.includes(l.id))) return visible;
+    return {
+      ...visible,
+      layers: visible.layers.map((l) => ({ ...l, hidden: !solo.includes(l.id) })),
+    };
+  }, [doc, userProps, preview, solo, missing]);
   const monitors = useAppStore((s) => s.monitors);
   const selectedMonitor = useAppStore((s) => s.selectedMonitorId);
   const monitor = monitors.find((m) => m.monitorId === selectedMonitor) ?? monitors[0];
@@ -105,10 +180,14 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
     return () => cancelAnimationFrame(handle);
   }, [active, doc.fps]);
 
-  const select = (id: string | null) => {
-    if (id !== selection) setPane('layer');
-    setSelection(id);
+  const selectMany = (items: string[]) => {
+    if (items.at(-1) !== selection) {
+      setPane('layer');
+      setTrack(undefined);
+    }
+    pick(items);
   };
+  const select = (id: string | null) => selectMany(id ? [id] : []);
   const seek = (ms: number) => {
     setPlaying(false);
     setTime(Math.round(Math.max(0, Math.min(ms, doc.duration))));
@@ -122,7 +201,30 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
     if (playing) pause();
     else setPlaying(true);
   };
+  const toggleFullscreen = async (on: boolean) => {
+    try {
+      if (isTauri()) {
+        const win = getCurrentWindow();
+        if (on) restoreWindow.current = !(await win.isFullscreen());
+        if (restoreWindow.current) await win.setFullscreen(on);
+      } else if (on && document.documentElement.requestFullscreen)
+        await document.documentElement.requestFullscreen();
+      else if (!on && document.fullscreenElement) await document.exitFullscreen();
+      setFullscreen(on);
+    } catch (e) {
+      toast.error(e, 'Unable to change fullscreen mode');
+    }
+  };
+  useEffect(() => {
+    const sync = () => {
+      if (!document.fullscreenElement && !isTauri()) setFullscreen(false);
+    };
+    document.addEventListener('fullscreenchange', sync);
+    return () => document.removeEventListener('fullscreenchange', sync);
+  }, []);
   const setPreviewMode = (on: boolean) => {
+    if (!on && fullscreen) void toggleFullscreen(false);
+    if (on) setTour(false);
     setPreview(on);
     setPlaying(on);
   };
@@ -132,32 +234,92 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
   };
   const update = (id: string, patch: Partial<Layer>, group?: string) => {
     const at = playing ? snapTime(position, doc.duration) : position;
+    const target = doc.layers.find((l) => l.id === id);
+    if (target && poseFields.some((f) => patch[f] !== undefined) && !canKey(target, at)) {
+      toast.error('This layer has 200 keys. Edit an existing key or remove one first.');
+      return;
+    }
     edit(
       (p) => ({ ...p, layers: p.layers.map((l) => (l.id === id ? editLayer(l, at, patch) : l)) }),
       group,
     );
   };
-  const replace = (value: Layer, group?: string) => {
-    edit((p) => ({ ...p, layers: p.layers.map((l) => (l.id === value.id ? value : l)) }), group);
+  const toggleKey = (l: Layer, t?: Track) => {
+    if (l.locked) return;
+    const at = playing ? snapTime(position, doc.duration) : position;
+    if (!canKey(l, at)) {
+      toast.error('This layer has reached its 200-key limit.');
+      return;
+    }
+    const k = l.keys.find((k) => k.time === at);
+    const which = t ? [t] : undefined;
+    const next =
+      k && (!t || tracksOf(k).includes(t)) ? removeKey(l, at, which) : setKey(l, at, {}, which);
+    edit((p) => ({ ...p, layers: p.layers.map((item) => (item.id === l.id ? next : item)) }));
+    seek(at);
   };
   const addLayer = (l: Layer) => {
     edit((p) => ({ ...p, layers: [...p.layers, l] }));
     select(l.id);
+    soloLayers([]);
   };
-  const remove = () => {
-    if (!layer || layer.locked) return;
-    edit((p) => ({ ...p, layers: p.layers.filter((l) => l.id !== selection) }));
-    select(null);
+  const at = playing ? snapTime(position, doc.duration) : position;
+  const applyPoses = (patches: PoseEdits, group: string) => {
+    if (doc.layers.some((l) => patches.has(l.id) && !canKey(l, at))) {
+      toast.error('Edit an existing key or remove one. This layer has 200 keys.');
+      return;
+    }
+    edit(
+      (p) => ({
+        ...p,
+        layers: p.layers.map((l) =>
+          !l.locked && patches.has(l.id) ? editLayer(l, at, patches.get(l.id)!) : l,
+        ),
+      }),
+      group,
+    );
   };
-  const clone = () => {
-    if (layer && doc.layers.length < MAX_LAYERS) addLayer(duplicate(layer));
+  const align = (mode: Arrange) => {
+    if (chosen.some((l) => !canKey(l, at)))
+      return toast.error('Edit an existing key or remove one first.');
+    edit((p) => arrange(p, selected, at, mode));
   };
-  const reorder = (from: number, to: number, group?: string) => {
-    edit((p) => {
-      const layers = [...p.layers];
-      layers.splice(to, 0, ...layers.splice(from, 1));
-      return { ...p, layers };
-    }, group);
+  const actions: LayerActions = {
+    pick: selectMany,
+    menu: setMenu,
+    editName: (id) => {
+      if (!panels.layers && id) panels.toggle('layers');
+      editName(id);
+    },
+    rename: (id, name) => {
+      editName(null);
+      if (doc.groups?.[id]) edit((p) => ({ ...p, groups: { ...p.groups, [id]: name } }));
+      else update(id, { name });
+    },
+    patch: (list, patch) =>
+      edit((p) => ({
+        ...p,
+        layers: p.layers.map((l) => (list.includes(l.id) ? { ...l, ...patch } : l)),
+      })),
+    reorder: (list, to, group) => edit((p) => reorderLayers(p, list, to), group),
+    remove: (list) => {
+      if (!list.length || doc.layers.some((l) => list.includes(l.id) && l.locked)) return;
+      edit((p) => tidy({ ...p, layers: p.layers.filter((l) => !list.includes(l.id)) }));
+      soloLayers(solo.filter((id) => !list.includes(id)));
+      select(null);
+    },
+    clone: (list) => {
+      const copy = cloneLayers(doc, list);
+      if (copy) {
+        edit(() => copy.doc);
+        selectMany(copy.ids);
+        soloLayers([]);
+      }
+    },
+    group: (list) => edit((p) => groupLayers(p, list)),
+    ungroup: (list) => edit((p) => ungroup(p, list)),
+    solo: (list) =>
+      soloLayers(list.length === solo.length && list.every((id) => solo.includes(id)) ? [] : list),
   };
   const moveHistory = (redo: boolean) => {
     pause();
@@ -187,6 +349,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
           ))
         )
           return;
+        discard();
         return exit();
       }
       exit();
@@ -207,7 +370,11 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
       if (!monitor) return;
       await flush();
       await applySource(monitor.monitorId, { kind: 'workshop', wallpaperId: session.wallpaperId });
-      toast.success('Showing on ' + monitor.name + '. Edits update the desktop automatically.');
+      toast.success(
+        monitor.userPaused
+          ? 'Applied to ' + monitor.name + '. Playback is paused.'
+          : 'Showing on ' + monitor.name + '. Edits update the desktop automatically.',
+      );
     });
   const exportFolder = () =>
     void run('Export', async () => {
@@ -225,7 +392,8 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
       toast.success('Exported to ' + folder);
     });
   const addFiles = async (paths: string[], existing?: Layer) => {
-    await flush();
+    const relink = existing?.asset && missing.includes(existing.asset);
+    if (!broken) await flush();
     let count = doc.layers.length;
     for (const path of paths) {
       if (!existing && count >= MAX_LAYERS)
@@ -233,11 +401,20 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
       const ext = path.split('.').pop()?.toLowerCase() ?? '';
       const kind = imageTypes.includes(ext) ? 'image' : videoTypes.includes(ext) ? 'video' : null;
       if (!kind) throw new Error('Choose a JPG, PNG, WebP, GIF, MP4, MOV, MKV or WebM file.');
+      if (relink && existing && kind !== existing.kind)
+        throw new Error('Choose another ' + existing.kind + ' file.');
       const asset = await invoke<string>('creator_add_asset', {
         wallpaperId: session.wallpaperId,
         path,
       });
       addedMedia.current.add(asset);
+      if (relink && existing) {
+        edit((p) => ({
+          ...p,
+          layers: p.layers.map((l) => (l.asset === existing.asset ? { ...l, asset } : l)),
+        }));
+        return;
+      }
       if (existing) {
         update(existing.id, { asset, kind });
         return;
@@ -290,6 +467,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
         e.defaultPrevented ||
         busy ||
         help ||
+        menu ||
         document.querySelector('[role="dialog"],[role="listbox"]')
       )
         return;
@@ -298,45 +476,64 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
       const modifier = e.metaKey || e.ctrlKey;
       if (modifier && key === 's') {
         e.preventDefault();
+        if (target?.matches?.('input[type=number],.cr-inline-name')) target.blur();
         void flush().catch(() => {});
         return;
       }
       if (target?.closest?.('input,textarea,select,[contenteditable="true"]')) return;
       if (key === 'escape') {
-        if (preview) setPreviewMode(false);
+        if (fullscreen) void toggleFullscreen(false);
+        else if (preview) setPreviewMode(false);
         else select(null);
-      } else if (e.code === 'Space' && !target?.closest?.('button:focus-visible')) toggle();
-      else if (preview) return;
+      } else if (e.code === 'Space' && !target?.closest?.('button:focus-visible')) {
+        if (!e.repeat) space.current = { down: true, used: false };
+      } else if (preview) return;
       else if (modifier && (key === 'z' || key === 'y')) moveHistory(key === 'y' || e.shiftKey);
-      else if (modifier && key === 'd') clone();
-      else if (key === 'backspace' || key === 'delete') remove();
+      else if (modifier && key === 'd') actions.clone(selected);
+      else if (modifier && key === 'g') (e.shiftKey ? actions.ungroup : actions.group)(selected);
+      else if (key === 'f2' && selection) actions.editName(selection);
+      else if (modifier && key === 'a') selectMany(doc.layers.map((l) => l.id));
+      else if (key === 'backspace' || key === 'delete') actions.remove(selected);
       else if (key === '?' || (key === '/' && e.shiftKey)) setHelp(true);
       else if (!layer || layer.locked || modifier) return;
       else if (key === 'k' && !e.repeat) {
-        const at = playing ? snapTime(position, doc.duration) : position;
-        const k = layer.keys.find((k) => k.time === at);
-        if (k || layer.keys.length < MAX_KEYS)
-          replace(k ? removeKey(layer, at) : setKey(layer, at));
+        toggleKey(layer, track);
       } else if (key.startsWith('arrow')) {
-        const p = poseAt(layer, position);
         const step = e.shiftKey ? 10 : 1;
-        update(
-          layer.id,
-          {
+        const patches: PoseEdits = new Map();
+        for (const l of chosen) {
+          const p = poseAt(l, at);
+          patches.set(l.id, {
             x: p.x + (key === 'arrowleft' ? -step : key === 'arrowright' ? step : 0),
             y: p.y + (key === 'arrowup' ? -step : key === 'arrowdown' ? step : 0),
-          },
-          'move:' + layer.id,
-        );
+          });
+        }
+        applyPoses(patches, 'move:' + selected.join(':'));
       } else return;
       e.preventDefault();
     };
+    const release = () => {
+      space.current.down = false;
+    };
+    const keyup = (e: KeyboardEvent) => {
+      if (e.code === 'Space' && space.current.down) {
+        if (!space.current.used) toggle();
+        release();
+        e.preventDefault();
+      }
+    };
     window.addEventListener('keydown', keydown);
-    return () => window.removeEventListener('keydown', keydown);
+    window.addEventListener('keyup', keyup);
+    window.addEventListener('blur', release);
+    return () => {
+      window.removeEventListener('keydown', keydown);
+      window.removeEventListener('keyup', keyup);
+      window.removeEventListener('blur', release);
+    };
   });
 
   return (
-    <div className={'cr-editor' + (preview ? ' previewing' : '')}>
+    <div className={'cr-editor' + (preview ? ' previewing' : '') + (fullscreen ? ' cr-full' : '')}>
       <header className="cr-toolbar" data-tauri-drag-region>
         {preview ? (
           <>
@@ -345,6 +542,15 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
               Exit preview
             </button>
             <strong>{doc.title}</strong>
+            {monitor && (
+              <small>
+                {monitor.name} · {monitor.width} × {monitor.height}
+              </small>
+            )}
+            <button className="button" onClick={() => void toggleFullscreen(!fullscreen)}>
+              {fullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+              {fullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+            </button>
             <span className="cr-grow" data-tauri-drag-region />
             <button className="button" onClick={toggle}>
               {playing ? 'Pause' : 'Play'}
@@ -378,7 +584,15 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
               title={error || 'Projects save automatically to your Library'}
             >
               {error ? <CircleAlert size={15} /> : !saving && !dirty && <Check size={14} />}
-              {busy ? busy + '…' : error ? 'Unsaved' : saving || dirty ? 'Saving…' : 'Saved'}
+              {busy
+                ? busy + '…'
+                : broken
+                  ? 'Missing media'
+                  : error
+                    ? 'Unsaved'
+                    : saving || dirty
+                      ? 'Saving…'
+                      : 'Saved'}
             </span>
             <span className="cr-divider" />
             <button
@@ -421,7 +635,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
               className="button"
               aria-label="Export project"
               title="Export project folder"
-              disabled={!!busy}
+              disabled={!!busy || !!broken}
               onClick={exportFolder}
             >
               <Download size={15} />
@@ -444,16 +658,100 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
                   : 'Apply to the selected display and keep edits live'
               }
               onClick={apply}
-              disabled={!monitor || !!busy || live}
+              disabled={!monitor || !!busy || live || !!broken}
             >
               <Monitor size={14} />
-              {live ? 'Live on desktop' : 'Set wallpaper'}
+              {live
+                ? monitor.userPaused
+                  ? 'Applied · paused'
+                  : 'Live on desktop'
+                : 'Set wallpaper'}
             </button>
           </>
         )}
         {isWindowsPlatform() && <WindowsCaptionButtons />}
       </header>
-      {error && (
+      {tour && !preview && (
+        <Tour
+          layer={layer}
+          time={position}
+          playing={playing}
+          addText={() => {
+            seek(0);
+            add('text');
+          }}
+          focusText={() => {
+            if (!panels.inspector) panels.toggle('inspector');
+            setPane('layer');
+            requestAnimationFrame(() => {
+              const field = document.querySelector<HTMLTextAreaElement>('#creator-text');
+              const details = field?.closest('details');
+              if (details) details.open = true;
+              field?.focus();
+              field?.select();
+            });
+          }}
+          keyAtStart={() => {
+            if (!layer) return;
+            seek(0);
+            edit((p) => ({
+              ...p,
+              layers: p.layers.map((l) => (l.id === layer.id ? setKey(l, 0) : l)),
+            }));
+          }}
+          seek={seek}
+          move={() => {
+            if (layer) update(layer.id, { x: poseAt(layer, position).x + doc.width * 0.17 });
+          }}
+          play={() => {
+            setTime(0);
+            setPlaying(true);
+          }}
+          preview={() => setPreviewMode(true)}
+          close={() => setTour(false)}
+        />
+      )}
+      {!!broken && !preview && (
+        <div className="cr-missing" role="alert">
+          <CircleAlert size={16} />
+          <span>
+            <strong>
+              {missing.length} missing {missing.length === 1 ? 'file' : 'files'}
+            </strong>{' '}
+            · {broken.name} ({broken.kind}). Relink or remove affected layers to resume saving.
+          </span>
+          <button className="button" disabled={!!busy} onClick={() => add(broken.kind, broken)}>
+            Relink
+          </button>
+          <button
+            className="button"
+            disabled={!!busy}
+            onClick={async () => {
+              if (
+                await confirmAction(
+                  'Remove layers using this missing file?',
+                  'Remove layers',
+                  'All layers using “' +
+                    broken.name +
+                    '” including locked copies will be removed. You can undo this.',
+                )
+              ) {
+                edit((p) =>
+                  tidy({ ...p, layers: p.layers.filter((l) => l.asset !== broken.asset) }),
+                );
+              }
+            }}
+          >
+            Remove missing
+          </button>
+        </div>
+      )}
+      {backupFailed && dirty && (
+        <div className="cr-save-error" role="alert">
+          Recovery storage is full. Keep Creator open until saving finishes.
+        </div>
+      )}
+      {error && !broken && (
         <div role="alert" className="cr-save-error">
           Could not save. {error}{' '}
           <button className="button" onClick={() => void flush().catch(() => {})}>
@@ -461,72 +759,180 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
           </button>
         </div>
       )}
-      <div className="cr-workarea" inert={!!busy}>
-        {!preview && (
-          <LayerList
-            layers={doc.layers}
-            selected={layer}
-            select={select}
-            add={add}
-            change={update}
-            reorder={reorder}
-            remove={remove}
-            clone={clone}
-          />
-        )}
+      <div className="cr-workarea" style={preview ? undefined : panels.style} inert={!!busy}>
+        {!preview &&
+          (panels.layers ? (
+            <LayerList
+              doc={doc}
+              selected={selected}
+              solo={solo}
+              dir={dir}
+              actions={actions}
+              renaming={renaming}
+              posters={posters}
+              missing={missing}
+              handle={panels.handle('layers')}
+              add={add}
+            />
+          ) : (
+            <div />
+          ))}
         <div className="cr-center">
           {!preview && (
             <div className="cr-stage-toolbar">
-              <span>
+              <button
+                className="cr-icon"
+                title="Toggle layers"
+                aria-label="Toggle layers"
+                aria-pressed={!!panels.layers}
+                onClick={() => panels.toggle('layers')}
+              >
+                <PanelLeft size={15} />
+              </button>
+              <span className="cr-size">
                 {doc.width} × {doc.height}
               </span>
+              <div className="cr-grow" />
+              {solo.length > 0 && (
+                <button className="cr-chip" onClick={() => soloLayers([])}>
+                  Exit solo
+                </button>
+              )}
+              <button
+                className="cr-icon"
+                title="Show grid"
+                aria-label="Show grid"
+                aria-pressed={grid}
+                onClick={() => setGrid(!grid)}
+              >
+                <Grid3X3 size={14} />
+              </button>
+              <button
+                className="cr-icon"
+                title="Snap to guides. Hold Alt to bypass."
+                aria-label="Snap to guides"
+                aria-pressed={snap}
+                onClick={() => setSnap(!snap)}
+              >
+                <Magnet size={14} />
+              </button>
+              <button
+                className="cr-icon"
+                title="Fit and recenter"
+                aria-label="Fit and recenter"
+                onClick={() => setView(resetCamera)}
+              >
+                <Scan size={14} />
+              </button>
               <Dropdown
                 label="Canvas zoom"
-                value={zoom}
+                value={view.zoom}
+                placeholder={Math.round(view.zoom * 100) + '%'}
                 options={[
+                  [0.25, '25%'],
                   [0.5, '50%'],
                   [0.75, '75%'],
                   [1, 'Fit'],
                   [1.5, '150%'],
                   [2, '200%'],
+                  [4, '400%'],
+                  [8, '800%'],
                 ]}
-                onChange={setZoom}
+                onChange={(z) => setView(z === 1 ? resetCamera : zoomAt(view, z))}
               />
+              <button
+                className="cr-icon"
+                title="Toggle inspector"
+                aria-label="Toggle inspector"
+                aria-pressed={!!panels.inspector}
+                onClick={() => panels.toggle('inspector')}
+              >
+                <PanelRight size={15} />
+              </button>
             </div>
           )}
           <Stage
-            doc={doc}
+            doc={stageDoc}
+            selected={selected}
             layer={layer}
             preview={preview}
-            zoom={zoom}
+            view={view}
+            setView={setView}
+            grid={grid}
+            snap={snap}
+            space={space}
+            target={monitor}
             playing={active}
             time={time}
             dir={dir}
             canvas={canvas}
             pause={pause}
-            select={select}
-            change={update}
+            select={selectMany}
+            change={applyPoses}
             demo={demo}
+            audio={meter.bands}
+            context={(x, y, ids) => setMenu({ x, y, ids })}
+            onPoster={(name, url) =>
+              setPosters((p) => (p[name] === url ? p : { ...p, [name]: url }))
+            }
             onText={() => {
+              if (!panels.inspector) panels.toggle('inspector');
               setPane('layer');
               requestAnimationFrame(() => document.getElementById('creator-text')?.focus());
             }}
           />
           {!preview && (
             <Timeline
-              duration={doc.duration}
+              doc={doc}
               playing={playing}
               time={position}
               layer={layer}
-              change={replace}
+              change={edit}
+              select={select}
+              toggleKey={toggleKey}
+              currentTrack={track}
+              setTrack={setTrack}
               toggle={toggle}
               seek={seek}
             />
           )}
         </div>
-        {!preview && (
+        {!preview && !!panels.inspector && (
           <aside className="cr-right">
-            {layer ? (
+            {panels.handle('inspector')}
+            {chosen.length > 1 ? (
+              <div className="cr-controls">
+                <h4>{chosen.length} layers selected</h4>
+                <Section title="Arrange">
+                  <Alignment count={chosen.length} align={align} />
+                  <small>
+                    Align to the selection. Select three or more layers to distribute them.
+                  </small>
+                </Section>
+                <button
+                  className="button"
+                  disabled={chosen.some((l) => l.locked)}
+                  onClick={() => actions.group(selected)}
+                >
+                  Group layers
+                </button>
+                {chosen.some((l) => l.group) && (
+                  <button className="button" onClick={() => actions.ungroup(selected)}>
+                    Ungroup layers
+                  </button>
+                )}
+                <button className="button" onClick={() => actions.solo(selected)}>
+                  {solo.length ? 'Exit solo' : 'Solo selection'}
+                </button>
+                <button
+                  className="button"
+                  onClick={() => actions.patch(selected, { locked: !chosen.some((l) => l.locked) })}
+                >
+                  {chosen.some((l) => l.locked) ? 'Unlock selection' : 'Lock selection'}
+                </button>
+                <small>Drag a corner to resize together. Locked layers stay in place.</small>
+              </div>
+            ) : layer ? (
               <Inspector
                 key={layer.id}
                 doc={doc}
@@ -536,7 +942,15 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
                 setPane={setPane}
                 change={(patch, group) => update(layer.id, patch, group)}
                 demo={demo}
+                align={align}
+                meter={meter}
+                liveAudio={liveAudio}
+                toggleAudio={() => {
+                  setDemo(false);
+                  setLiveAudio(!liveAudio);
+                }}
                 toggleDemo={() => {
+                  setLiveAudio(false);
                   setDemo(!demo);
                   setPlaying(!demo);
                 }}
@@ -548,6 +962,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
           </aside>
         )}
       </div>
+      {menu && <LayerMenu actions={actions} point={menu} doc={doc} solo={solo} />}
       {dropping && !preview && <div className="cr-drop">Drop images or videos to add layers</div>}
       {help && (
         <Dialog title="Keyboard shortcuts" close={() => setHelp(false)}>

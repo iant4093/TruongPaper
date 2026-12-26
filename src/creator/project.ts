@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import type { WallpaperItem } from '../types/ipc';
 import { useAppStore, errorMessage } from '../store/useAppStore';
+import { writeDraft, clearDraft, type Draft } from './draft';
 import { newId, readProject, type Project } from './model';
 
 export interface Report {
@@ -13,6 +14,8 @@ export interface Session {
   installDir: string;
   project: Project;
   saved: boolean;
+  missing?: string[];
+  tutorial?: boolean;
 }
 export const isManaged = (item: WallpaperItem) =>
   item.projectJson.truongpaper?.version === 1 &&
@@ -31,6 +34,19 @@ export async function openProject(item: WallpaperItem, copy = false) {
     copy,
   });
   return { ...result, project: readProject(result.project), saved: !copy && isManaged(item) };
+}
+
+export async function recoverDraft(draft: Draft): Promise<Session> {
+  const result = await invoke<Session>('creator_open', {
+    wallpaperId: draft.wallpaperId,
+    copy: false,
+    draft: readProject(draft.project),
+  });
+  return { ...result, project: readProject(result.project), saved: false };
+}
+
+export function missingMedia(doc: Project, files?: string[]) {
+  return files?.filter((name) => doc.layers.some((l) => l.asset === name)) ?? [];
 }
 
 export function thumbnail(canvas: HTMLCanvasElement | null): number[] | null {
@@ -83,6 +99,7 @@ export class History {
 /** At most one save in flight. If another change lands during the IPC, write the newest
  * snapshot next. Apply, export and leaving the workspace all wait for that last write. */
 export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement | null>) {
+  const allowPreview = useRef(true);
   const [history] = useState(() => new History(session.project));
   const [doc, setDoc] = useState(session.project);
   const [dir, setDir] = useState(session.installDir);
@@ -92,19 +109,37 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
   const written = useRef(saved);
   const inFlight = useRef<Promise<void> | null>(null);
   const saveTimer = useRef<number | undefined>(undefined);
+  const [backupFailed, setBackupFailed] = useState(false);
+  const draftTimer = useRef<number | undefined>(undefined);
+  const checkpoint = useCallback(() => {
+    window.clearTimeout(draftTimer.current);
+    draftTimer.current = undefined;
+    if (history.doc === written.current && !inFlight.current) {
+      clearDraft(session.wallpaperId);
+      return;
+    }
+    setBackupFailed(!writeDraft(session.wallpaperId, history.doc));
+  }, [history, session.wallpaperId]);
   const change = useCallback(
     (fn: (p: Project) => Project, group?: string) => {
-      history.edit(fn(history.doc), group);
-      setDoc(history.doc);
+      const next = fn(history.doc);
+      if (next === history.doc) return;
+      history.edit(next, group);
+      setDoc(next);
+      // Avoid serializing a large project for every pixel of a drag.
+      if (group?.startsWith('drag:')) {
+        draftTimer.current ??= window.setTimeout(checkpoint, 100);
+      } else checkpoint();
     },
-    [history],
+    [history, checkpoint],
   );
   const step = useCallback(
     (redo = false) => {
       history.step(redo);
       setDoc(history.doc);
+      checkpoint();
     },
-    [history],
+    [history, checkpoint],
   );
   const flush = useCallback(async () => {
     // A manual save supersedes the pending debounce. Never let an old timer
@@ -112,15 +147,18 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
     window.clearTimeout(saveTimer.current);
     if (inFlight.current) return inFlight.current;
     if (written.current === history.doc) return;
+    if (missingMedia(history.doc, session.missing).length)
+      throw new Error('Relink or remove missing media before saving.');
     setSaving(true);
     setError('');
     const write = async () => {
       while (written.current !== history.doc) {
         const project = history.doc;
+        if (missingMedia(project, session.missing).length) break;
         const item = await invoke<WallpaperItem>('creator_save', {
           wallpaperId: session.wallpaperId,
           project: { ...project, title: project.title.trim() || 'Untitled wallpaper' },
-          preview: thumbnail(canvas.current),
+          preview: allowPreview.current ? thumbnail(canvas.current) : null,
         });
         useAppStore.setState((state) => ({
           wallpapers: state.wallpapers.some((w) => w.wallpaperId === item.wallpaperId)
@@ -130,6 +168,12 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
         written.current = project;
         setSaved(project);
         setDir(item.installDir);
+        if (history.doc === project) {
+          window.clearTimeout(draftTimer.current);
+          draftTimer.current = undefined;
+          clearDraft(session.wallpaperId);
+          setBackupFailed(false);
+        }
       }
     };
     inFlight.current = write()
@@ -142,17 +186,20 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
         setSaving(false);
       });
     return inFlight.current;
-  }, [history, session.wallpaperId, canvas]);
+  }, [history, session.wallpaperId, session.missing, canvas]);
   useEffect(() => {
     if (doc === written.current || inFlight.current) return;
+    if (!written.current && draftTimer.current === undefined) checkpoint();
+    if (missingMedia(doc, session.missing).length) return;
     saveTimer.current = window.setTimeout(
       () => void flush().catch(() => {}),
-      written.current ? 650 : 80,
+      written.current && !backupFailed ? 650 : 80,
     );
     return () => window.clearTimeout(saveTimer.current);
-  }, [doc, flush]);
+  }, [doc, flush, checkpoint, session.missing, backupFailed]);
   useEffect(() => {
     const persist = () => {
+      checkpoint();
       void flush().catch(() => {});
     };
     const visibility = () => {
@@ -161,12 +208,21 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
     document.addEventListener('visibilitychange', visibility);
     window.addEventListener('pagehide', persist);
     return () => {
+      window.clearTimeout(draftTimer.current);
       document.removeEventListener('visibilitychange', visibility);
       window.removeEventListener('pagehide', persist);
     };
-  }, [flush]);
+  }, [flush, checkpoint]);
+  const discard = () => {
+    window.clearTimeout(saveTimer.current);
+    window.clearTimeout(draftTimer.current);
+    clearDraft(session.wallpaperId);
+  };
   return {
     doc,
+    allowPreview,
+    backupFailed,
+    discard,
     change,
     step,
     canUndo: history.past.length > 0,

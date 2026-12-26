@@ -24,6 +24,7 @@ const SAMPLE_ARGS: Record<string, Record<string, unknown>> = {
   },
   creator_open: { wallpaperId: 'workshop:2841928371', copy: true },
   creator_report: { wallpaperId: 'workshop:2841928371' },
+  creator_audio_sample: { stop: true },
   creator_add_asset: { path: 'example.png' },
   creator_release_media: {
     wallpaperId: 'local:creator-00000000000000000000000000000000',
@@ -104,7 +105,7 @@ describe('createMockBackend (browser preview)', () => {
 
   it('answers the plugin commands used by the UI', () => {
     const backend = createMockBackend();
-    expect(backend.handle('plugin:app|version')).toBe('2.0.0');
+    expect(backend.handle('plugin:app|version')).toBe('2.1.0');
     expect(backend.handle('check_update_feed', {})).toEqual({
       available: false,
       version: null,

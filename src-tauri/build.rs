@@ -49,6 +49,7 @@ const APP_COMMANDS: &[&str] = &[
     "library_list_wallpapers",
     "library_delete_wallpaper",
     "creator_save",
+    "creator_audio_sample",
     "creator_add_asset",
     "creator_release_media",
     "creator_open",

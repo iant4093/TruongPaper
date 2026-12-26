@@ -208,7 +208,7 @@ async function test() {
   const pause = (paused) => ipc('playback_set_paused', { monitorId: null, paused });
   await pause(true);
   await click('Set wallpaper');
-  await button('Live on desktop').waitFor();
+  await button('Applied · paused').waitFor();
   const desktop = await webview(
     'Wallpaper',
     () => typeof window.__truongpaper_creator_update === 'function',
@@ -228,6 +228,7 @@ async function test() {
   await saved();
   await onDesktop(false);
   await pause(false);
+  await button('Live on desktop').waitFor();
   await click('Show Blue field');
   await saved();
   await onDesktop(true);

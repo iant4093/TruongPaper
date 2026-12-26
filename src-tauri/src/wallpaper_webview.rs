@@ -1154,11 +1154,12 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                 destroy(&app, &label);
             }
 
-            // 2. Audio loopback worker runs only while an audio-reactive wallpaper plays.
+            // 2. Active desktop audio takes priority over the optional Creator monitor.
             crate::audio_bridge::set_demand(if crate::power::rendering_suspended() {
                 None
             } else {
                 host.audio_demand()
+                    .or_else(crate::audio_bridge::creator_demand)
             });
 
             // 3. Pause / resume (user pause + Smart Pause).

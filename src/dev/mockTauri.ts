@@ -920,6 +920,13 @@ export function createMockBackend(
       };
     },
     creator_open: (args) => {
+      if (args.draft)
+        return {
+          wallpaperId: args.wallpaperId,
+          project: args.draft,
+          installDir: '/mock/' + args.wallpaperId,
+          report: { editable: 0, notes: [] },
+        };
       const item = findWallpaper(args.wallpaperId);
       const doc = creatorProjects.get(item.wallpaperId);
       const wallpaperId = doc && !args.copy ? item.wallpaperId : 'local:creator-' + newId(16);
@@ -934,6 +941,7 @@ export function createMockBackend(
         report: { editable: project.layers.length, notes: [] },
       };
     },
+    creator_audio_sample: () => null,
     creator_add_asset: () => newId() + '.png',
     creator_release_media: () => null,
     creator_export: (args) => args.path,
@@ -1173,7 +1181,7 @@ export function createMockBackend(
   const handlePlugin = (cmd: string, args: Args): unknown => {
     switch (cmd) {
       case 'plugin:app|version':
-        return '2.0.0';
+        return '2.1.0';
       case 'plugin:app|name':
         return 'TruongPaper';
       case 'plugin:shell|open':

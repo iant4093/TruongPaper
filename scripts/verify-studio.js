@@ -1,0 +1,762 @@
+// Runs inside Studio via the Rust CI example. This file never enters the frontend bundle.
+async function verifyStudio(files) {
+  const ipc = (name, args = {}) => window.__TAURI_INTERNALS__.invoke(name, args);
+  const emit = (event, payload) => ipc('plugin:event|emit', { event, payload });
+  const report = (detail, status = 'step') => emit('creator-test', { detail, status });
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const next = () => sleep(45);
+  const $ = (s, el = document) => el.querySelector(s);
+  const all = (s, el = document) => Array.from(el.querySelectorAll(s));
+  const label = (s, el = document) =>
+    all('[aria-label]', el).find((x) => x.getAttribute('aria-label') === s);
+  const name = (b) => b.getAttribute('aria-label') ?? b.textContent.trim();
+  const button = (s, el = document) =>
+    all('button,[role="menuitem"]', el).find((b) => name(b) === s);
+  const assert = (ok, msg) => {
+    if (!ok) throw Error(msg);
+  };
+  let step = 'boot';
+  const mark = async (s) => {
+    step = s;
+    await report(s);
+  };
+  const wait = async (fn, msg, timeout = 9000) => {
+    const deadline = Date.now() + timeout;
+    do {
+      const v = fn();
+      if (v) return v;
+      await sleep(50);
+    } while (Date.now() < deadline);
+    throw Error('Timed out waiting for ' + msg);
+  };
+  const click = async (s, el = document, mods = {}) => {
+    const b = await wait(() => {
+      const b = typeof s === 'string' ? button(s, el) : s;
+      return b && !b.disabled && b;
+    }, s + ' button');
+    b.scrollIntoView({ block: 'nearest' });
+    b.focus({ preventScroll: true });
+    b.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...mods }));
+    await next();
+  };
+  const field = (s, el = document) => {
+    const e = label(s, el);
+    assert(e, 'Missing ' + s);
+    return e;
+  };
+  const change = (el, v) => {
+    const proto =
+      el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, String(v));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  const fill = async (s, v, scope = document) => {
+    const el = typeof s === 'string' ? field(s, scope) : s;
+    assert(!el.matches(':disabled'), 'Field disabled ' + s);
+    el.focus();
+    change(el, v);
+    await next();
+    el.blur();
+    await next();
+  };
+  const key = async (k, mods = {}, el = document.body) => {
+    for (const type of ['keydown', 'keyup'])
+      el.dispatchEvent(
+        new KeyboardEvent(type, {
+          key: k,
+          code: k === ' ' ? 'Space' : k,
+          bubbles: true,
+          cancelable: true,
+          ...mods,
+        }),
+      );
+    await next();
+  };
+  const saved = async () => {
+    await next();
+    await wait(() => $('.cr-status')?.textContent.trim() === 'Saved', 'autosave', 15000);
+  };
+  const project = async (title) => {
+    const item = (await ipc('library_list_wallpapers')).find((w) => w.title === title);
+    assert(item, 'Project not in Library ' + title);
+    return ipc('creator_open', { wallpaperId: item.wallpaperId, copy: false });
+  };
+  const color = () => {
+    const c = $('.cr-art canvas');
+    return c?.getContext('2d').getImageData(Math.floor(c.width / 2), Math.floor(c.height / 2), 1, 1)
+      .data;
+  };
+  const fixture = 'Recovery fixture';
+  const restored = 'Recovered paint';
+  try {
+    await mark('Native ' + files.phase + ' started in ' + navigator.userAgent);
+    await wait(() => button('Creator'), 'Studio');
+    if (!$('.cr-gallery')) await click('Creator');
+    await wait(() => $('.cr-gallery'), 'Creator');
+    if (files.phase === 'edit') {
+      await click('New wallpaper');
+      await wait(() => label('Project title'), 'new project');
+      await fill('Project title', fixture);
+      await click('Add image');
+      await wait(() => button('Hide Blue field'), 'image picker');
+      await wait(() => color()?.[2] > 170, 'image decode');
+      await click('Duplicate layer');
+      await saved();
+      const { project: p } = await project(fixture);
+      assert(
+        p.layers.length === 2 && p.layers[0].asset === p.layers[1].asset,
+        'Duplicated layers must share media',
+      );
+      await mark('Created saved project with one shared asset');
+      change(field('Project title'), restored);
+      assert(
+        JSON.parse(localStorage.getItem('truongpaper.creator.draft.v1'))?.project.title ===
+          restored,
+        'Latest edit missing from backup',
+      );
+      return report('Draft written, interrupting process before autosave', 'interrupt');
+    }
+    await wait(() => button('Recover project'), 'crash recovery');
+    assert($('.cr-recover').textContent.includes(restored), 'Recovery banner shows old title');
+    await click('Recover project');
+    await wait(() => button('Relink'), 'missing asset after crash');
+    assert(
+      button('Export project').disabled && button('Set wallpaper').disabled,
+      'Blocked actions',
+    );
+    await click('Relink');
+    await wait(() => !$('.cr-missing') && color()?.[0] > 183, 'replacement file decoded');
+    await saved();
+    const { project: p } = await project(restored);
+    assert(
+      p.layers.length === 2 && p.layers[0].asset === p.layers[1].asset,
+      'Relink did not fix both copies',
+    );
+    assert(
+      !localStorage.getItem('truongpaper.creator.draft.v1'),
+      'Recovery still pending after save',
+    );
+    await click('Undo');
+    await wait(() => button('Relink'), 'undo relink');
+    await click('Redo');
+    await saved();
+    await click('Export project');
+    await wait(() => !$('.cr-editor [inert]'), 'folder export');
+    await click('Back to projects');
+    await mark('Recovery, missing media, relink, undo, redo and portable export passed');
+    await exercises();
+    await report('Native editor checks complete', 'done');
+  } catch (e) {
+    await report(
+      step +
+        ' | ' +
+        String(e) +
+        ' | ' +
+        (e?.stack ?? '') +
+        ' | ' +
+        document.body.innerText.slice(-1400) +
+        ' | ' +
+        all('button').map(name).filter(Boolean).slice(-40).join(', '),
+      'fail',
+    );
+  }
+  async function exercises() {
+    const rect = (e) => e.getBoundingClientRect();
+    const fit = (s) => {
+      const el = $(s);
+      assert(
+        el && el.scrollWidth <= el.clientWidth + 3,
+        s + ' overflow at ' + innerWidth + 'px (' + el?.scrollWidth + '/' + el?.clientWidth + ')',
+      );
+    };
+    const row = (n) => all('.cr-layer button[title]').find((el) => el.title === n);
+    const menu = async (el) => {
+      el.dispatchEvent(
+        new MouseEvent('contextmenu', {
+          bubbles: true,
+          cancelable: true,
+          clientX: innerWidth - 2,
+          clientY: innerHeight - 2,
+        }),
+      );
+      const m = await wait(() => $('.cr-context'), 'layer menu');
+      assert(
+        rect(m).right <= innerWidth && rect(m).bottom <= innerHeight,
+        'Menu cut off at screen edge',
+      );
+      return m;
+    };
+    const choose = async (n, t) => {
+      const trigger = field(n);
+      await click(trigger);
+      const option = await wait(
+        () => all('[role="option"]').find((o) => o.textContent.trim() === t),
+        n + ' option ' + t,
+      );
+      await click(option);
+      assert(!$('.dropdown [role=listbox]'), n + ' stayed open');
+    };
+    const hex = async (v, index = 0) => {
+      await click(all('.property-color')[index]);
+      const input = await wait(() => $('.color-picker-hex input'), 'color editor');
+      await fill(input, v);
+      await click($('.color-picker-actions [type=submit]'));
+      assert(!$('.color-picker-hex'), 'color was not accepted');
+    };
+    const typeNumber = async (s, v) => {
+      const el = field(s);
+      el.focus();
+      change(el, '');
+      await next();
+      for (let i = 1; i <= v.length; i++) {
+        change(el, v.slice(0, i));
+        await next();
+      }
+      el.blur();
+      await next();
+    };
+    const timeline = () => $('.cr-timeline');
+    const back = async () => {
+      await click('Back to projects');
+      await wait(() => $('.cr-gallery'), 'projects');
+    };
+    await mark('Checking all starter presets and guided first project');
+    const templates = all('.cr-presets button').length;
+    assert(templates > 0, 'No templates');
+    for (let i = 0; i < templates; i++) {
+      await click(all('.cr-presets button')[i]);
+      await wait(() => $('.cr-art canvas')?.width > 5, 'template render');
+      assert(all('[data-layer]').length > 0, 'Empty preset');
+      await saved();
+      await back();
+    }
+    await click('Guided tour');
+    await wait(() => $('.cr-tour'), 'lesson');
+    await click('Add text', $('.cr-tour'));
+    await click('Edit text');
+    await fill('Text content', 'Monterey');
+    for (const s of ['Add first key', 'Go to 2s', 'Move right', 'Play motion', 'Preview result'])
+      await click(s);
+    await click('Exit preview');
+    assert(!$('.cr-tour'), 'Lesson stayed open after preview');
+    await back();
+    const lesson = (await project('My first animation')).project;
+    assert(
+      lesson.layers[0].keys.length === 2 && lesson.layers[0].text === 'Monterey',
+      'Lesson did not save motion',
+    );
+    await mark('Checking layout at 980 x 640, resizable panels, zoom and pan');
+    await click('New wallpaper');
+    const title = 'Animation lab';
+    await fill('Project title', title);
+    await report('Resize to minimum', 'small');
+    await wait(() => innerWidth <= 990, 'minimum Studio window');
+    await sleep(400);
+    for (const s of [
+      '.cr-toolbar',
+      '.cr-controls',
+      '.cr-transport',
+      '.cr-stage-toolbar',
+      '.cr-add',
+    ])
+      fit(s);
+    const left = field('Resize layers'),
+      right = field('Resize inspector');
+    const width = Number(left.getAttribute('aria-valuenow'));
+    await key('ArrowRight', {}, left);
+    await key('ArrowLeft', {}, right);
+    assert(
+      Number(left.getAttribute('aria-valuenow')) === width + 10,
+      'Resize did not update width',
+    );
+    await click('Toggle layers');
+    await click('Toggle inspector');
+    assert(!$('.cr-left') && !$('.cr-right'), 'Panels not collapsed');
+    await click('Toggle layers');
+    await click('Toggle inspector');
+    assert(rect($('.cr-left')).width === width + 10, 'Width not restored');
+    await click('Show grid');
+    assert($('.cr-grid'), 'Grid not shown');
+    await click('Snap to guides');
+    assert(
+      button('Snap to guides').getAttribute('aria-pressed') === 'false',
+      'Could not disable snapping',
+    );
+    await click('Snap to guides');
+    await click('Show grid');
+    const stage = $('.cr-stage');
+    const art = () => rect($('.cr-art'));
+    const before = art().width;
+    stage.dispatchEvent(
+      new WheelEvent('wheel', {
+        bubbles: true,
+        cancelable: true,
+        deltaY: -100,
+        clientX: art().left + 25,
+        clientY: art().top + 20,
+      }),
+    );
+    await next();
+    assert(art().width > before, 'Wheel zoom ineffective');
+    await choose('Canvas zoom', '200%');
+    assert(Math.abs(art().width - 2 * before) < 2, 'Canvas zoom factor');
+    await click('Fit and recenter');
+    assert(Math.abs(art().width - before) < 2, 'Fit did not restore artwork size');
+    await report('Restore window', 'large');
+    await wait(() => innerWidth > 1000, 'normal window');
+    await sleep(350);
+    await mark('Canvas, text, geometry and color controls');
+    await choose('Canvas size', 'Portrait');
+    await choose('Frame rate', '24 fps');
+    await hex('#06112D');
+    await fill('Width', 1920);
+    await fill('Height', 1080);
+    await click('Add text');
+    await fill('Text content', 'High tide');
+    await fill('Layer name', 'Heading');
+    await choose('Font', 'Georgia');
+    await choose('Alignment', 'Right');
+    await fill('Size', 100);
+    await click('Bold');
+    await hex('#FECC88');
+    await click('Canvas settings');
+    await typeNumber('Width', '1920');
+    await click(row('Heading'));
+    assert(field('Size').value === '100', 'Same-width typing resized the text');
+    for (const [s, v] of Object.entries({
+      X: 720,
+      Y: 320,
+      Width: 620,
+      Height: 180,
+      Rotation: 20,
+      'Opacity value': 88,
+    }))
+      await fill(s, v);
+    await click('Reset Opacity');
+    assert(field('Opacity value').value === '100', 'Opacity reset');
+    await choose('Blend mode', 'Screen');
+    await click('Center horizontally');
+    await click('Center vertically');
+    assert(+field('X').value === 960 && +field('Y').value === 540, 'Align to canvas');
+    const summary = $('.cr-section summary');
+    await click(summary);
+    assert(!summary.parentElement.open, 'Collapse appearance');
+    await click(summary);
+    await click('Add shape');
+    await fill('Layer name', 'Moon');
+    await fill('Corners value', 18);
+    for (const style of ['Triangle', 'Mountain ridge', 'Ellipse']) await choose('Shape', style);
+    const gradient = $('.cr-controls input[type=checkbox]');
+    if (!gradient.checked) await click(gradient);
+    await hex('#0055AA', 1);
+    await fill('Angle', 125);
+    await click('Fill canvas');
+    assert(+field('Width').value === 1920, 'Fill canvas');
+    await fill('Width', 250);
+    await fill('Height', 250);
+    await key('ArrowLeft', { shiftKey: true });
+    assert(+field('X').value === 950, 'Keyboard nudge');
+    await click('Add particles');
+    for (const style of ['Rain', 'Snow', 'Sparks', 'Dust', 'Fog'])
+      await choose('Particle style', style);
+    await fill('Density value', 28);
+    await fill('Speed value', 75);
+    await key('F2');
+    await fill('Rename layer', 'Mist');
+    await mark('Layer previews, search, inline rename, groups, solo, locks and context actions');
+    await fill('Find layers', 'mis');
+    assert(all('[data-layer]').length === 1 && row('Mist'), 'Layer filter');
+    await click('Clear layer search');
+    assert(all('.cr-mini').length === 3, 'Layer thumbnails');
+    await click(row('Heading'));
+    await click(row('Mist'), document, { shiftKey: true });
+    assert(all('.cr-layer.selected').length === 3, 'Range select');
+    for (const s of ['Align top', 'Distribute horizontally', 'Distribute vertically'])
+      await click(s);
+    await click('Group layers');
+    const group = $('.cr-group');
+    assert(group && all('.cr-layer.nested').length === 3, 'Group members');
+    await click('Rename group', await menu(group));
+    await fill('Rename group', 'Sky');
+    await click('Collapse Sky');
+    assert(!row('Moon'), 'Group collapse');
+    await click('Expand Sky');
+    await click('Hide group Sky');
+    await click('Show group Sky');
+    await click('Select group Sky');
+    await click('Solo layers');
+    await click('Exit solo');
+    await click('Lock selection');
+    assert(button('Delete layer').disabled, 'Locked delete');
+    await click('Unlock selection');
+    await click('Ungroup layers');
+    assert(!$('.cr-group'), 'Ungroup');
+    await click(row('Moon'));
+    await click(row('Mist'), document, { ctrlKey: true });
+    assert(all('.cr-layer.selected').length === 2, 'Additive selection');
+    await key('g', { ctrlKey: true });
+    assert($('.cr-group'), 'Group shortcut');
+    await key('g', { ctrlKey: true, shiftKey: true });
+    await click('Rename', await menu(row('Moon')));
+    await fill('Rename layer', 'Sun');
+    await click('Hide Sun');
+    await click('Show Sun');
+    await click('Lock Sun');
+    await click('Unlock Sun');
+    await click(row('Sun'));
+    await click('Move up');
+    await click('Move down');
+    await key('d', { ctrlKey: true });
+    assert(all('[data-layer]').length === 4, 'Duplicate');
+    await key('Delete');
+    assert(all('[data-layer]').length === 3, 'Delete shortcut');
+    await key('z', { ctrlKey: true });
+    await key('z', { ctrlKey: true, shiftKey: true });
+    assert(all('[data-layer]').length === 3, 'Undo and redo shortcut');
+    await click(row('Heading'));
+    await mark('Layer effects, live spectrum availability, pulse and published settings');
+    await click('Effects');
+    for (const e of ['Bloom', 'Light', 'Water']) await click('Apply ' + e + ' sample');
+    for (const e of ['Bloom', 'Lighting', 'Water', 'Depth', 'Strength']) {
+      await fill(e + ' value', 45);
+      assert(+field(e).value === 45, e + ' number and slider out of sync');
+      await click('Reset ' + e);
+      assert(+field(e).value === 0, e + ' did not reset');
+    }
+    await fill('Strength value', 75);
+    await choose('Frequency', 'Midrange');
+    await choose('Frequency', 'Treble');
+    await click('Test with a pulse');
+    await wait(() => button('Pause'), 'pulse animates');
+    await click('Stop test pulse');
+    await click('Monitor system audio');
+    await wait(
+      () => all('.cr-meter meter').length === 3 && !$('.cr-meter').innerText.includes('Connecting'),
+      'loopback state',
+      10000,
+    );
+    await mark('Native audio status: ' + $('.cr-meter').innerText);
+    await click('Stop live audio');
+    await wait(() => !$('.cr-meter'), 'stop monitoring');
+    await click('Reset effects');
+    await fill('Depth value', 90);
+    await click('Controls');
+    assert(all('.cr-controls [type=checkbox]').length === 4, 'Published controls');
+    for (const el of all('.cr-controls [type=checkbox]')) if (!el.checked) await click(el);
+    await click('Layer');
+    await key('?', { shiftKey: true });
+    await wait(() => $('.cr-dialog'), 'keyboard guide');
+    await click('Close', $('.cr-dialog'));
+    await animation(title);
+    await playback(title);
+    await imports(title);
+
+    async function drag(el, dx, dy, mods = {}) {
+      // Synthetic DOM pointer events have no OS capture target. Route moves
+      // to the actual capturing element, keeping every app handler intact.
+      const b = rect(el);
+      let owner;
+      const proto = Element.prototype;
+      const original = proto.setPointerCapture,
+        check = proto.hasPointerCapture;
+      proto.setPointerCapture = function () {
+        owner = this;
+      };
+      proto.hasPointerCapture = function () {
+        return owner === this;
+      };
+      const event = (type, x, y) =>
+        new PointerEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 37,
+          pointerType: 'mouse',
+          button: 0,
+          buttons: type === 'pointerup' ? 0 : 1,
+          clientX: b.left + b.width / 2 + x,
+          clientY: b.top + b.height / 2 + y,
+          ...mods,
+        });
+      try {
+        el.dispatchEvent(event('pointerdown', 0, 0));
+        await next();
+        assert(owner, 'Drag did not obtain pointer capture on ' + el.outerHTML.slice(0, 150));
+        owner.dispatchEvent(event('pointermove', dx, dy));
+        await next();
+        owner.dispatchEvent(event('pointerup', dx, dy));
+        owner.dispatchEvent(event('lostpointercapture', dx, dy));
+        await next();
+      } finally {
+        proto.setPointerCapture = original;
+        proto.hasPointerCapture = check;
+      }
+    }
+    async function animation(title) {
+      await mark('Canvas handles, pan, snap and independent transform tracks');
+      let box = art();
+      document.body.dispatchEvent(
+        new KeyboardEvent('keydown', { bubbles: true, code: 'Space', key: ' ' }),
+      );
+      await drag($('.cr-art canvas'), 26, 18);
+      document.body.dispatchEvent(
+        new KeyboardEvent('keyup', { bubbles: true, code: 'Space', key: ' ' }),
+      );
+      await next();
+      assert(Math.abs(art().left - box.left - 26) < 2 && button('Play'), 'Space-drag did not pan');
+      await click('Fit and recenter');
+      const w = +field('Width').value,
+        angle = +field('Rotation').value;
+      await drag($('[data-handle=se]'), 25, 20);
+      assert(+field('Width').value > w, 'Corner resize');
+      await drag($('[data-handle=rotate]'), 43, 25, { shiftKey: true });
+      assert(
+        +field('Rotation').value !== angle && +field('Rotation').value % 15 === 0,
+        'Rotation did not snap',
+      );
+      await click('Undo');
+      await click('Undo');
+      await key('Home', {}, field('Playhead'));
+      await click('Expand timeline');
+      assert(all('.cr-lane').length === 7, 'Expected 3 layer and 4 property tracks');
+      fit('.cr-transport');
+      await click('Zoom timeline in');
+      assert(
+        $('.cr-time-scroll').scrollWidth > $('.cr-time-scroll').clientWidth,
+        'Timeline did not zoom',
+      );
+      await click('Zoom timeline out');
+      for (const t of ['Position', 'Size', 'Rotation', 'Opacity']) await click('Add ' + t + ' key');
+      assert(all('.cr-marker').length === 5, 'Expected four individual and one master key');
+      await fill('Time in seconds', 1.25);
+      await fill('X', 1280);
+      assert($('.cr-auto'), 'Auto-key state');
+      await fill('Time in seconds', 2);
+      await fill('Opacity value', 55);
+      await fill('Time in seconds', 3);
+      await fill('Rotation', 125);
+      await fill('Time in seconds', 4);
+      await fill('Width', 470);
+      const marker = (time, track = '') =>
+        label('Heading ' + (track ? track + ' ' : '') + 'Keyframe at ' + time.toFixed(2) + 's');
+      assert(
+        marker(1.25, 'Position') &&
+          marker(2, 'Opacity') &&
+          marker(3, 'Rotation') &&
+          marker(4, 'Size'),
+        'Missing property keys',
+      );
+      await click(marker(1.25, 'Position'));
+      for (const curve of ['Hold', 'Ease in', 'Ease out', 'Smooth', 'Linear'])
+        await choose('Keyframe easing', curve);
+      await click(marker(2, 'Opacity'), document, { shiftKey: true });
+      await click('Copy keys');
+      await fill('Time in seconds', 5);
+      await click('Paste keys');
+      assert(marker(5, 'Position') && marker(5.75, 'Opacity'), 'Paste changed relative time');
+      await click('Delete keys');
+      assert(!marker(5, 'Position') && !marker(5.75, 'Opacity'), 'Selected keys not removed');
+      await click('Undo');
+      assert(marker(5, 'Position'), 'Undo delete');
+      await click('Redo');
+      assert(!marker(5, 'Position'), 'Redo delete');
+      await click(marker(3, 'Rotation'));
+      await drag(marker(3, 'Rotation'), rect($('.cr-ruler')).width / 10);
+      assert(
+        !marker(3, 'Rotation') && +field('Time in seconds').value > 3.9,
+        'Key drag did not retime',
+      );
+      await click('Undo');
+      assert(marker(3, 'Rotation'), 'Undo key drag');
+      await click('Collapse timeline');
+      await click('Previous keyframe');
+      await click('Next keyframe');
+      await key('End', {}, field('Playhead'));
+      await key('k');
+      assert($('.cr-marker[data-frame="10000"]'), 'K shortcut');
+      await key('k');
+      assert(!$('.cr-marker[data-frame="10000"]'), 'K removal');
+      await click('Play');
+      await sleep(350);
+      await click('Add keyframe');
+      const at = Number(field('Playhead').getAttribute('aria-valuenow'));
+      assert(
+        at % 10 === 0 && $('.cr-marker[data-frame="' + at + '"]'),
+        'Key and playhead disagree while playing',
+      );
+      await click('Remove keyframe');
+      await click('Canvas settings');
+      await typeNumber('Duration', '60');
+      await saved();
+      const p = (await project(title)).project;
+      assert(
+        p.duration === 60000 && p.width === 1920 && p.height === 1080 && p.fps === 24,
+        'Canvas settings did not persist',
+      );
+      const heading = p.layers.find((l) => l.name === 'Heading');
+      assert(
+        heading.keys.length === 5 &&
+          heading.keys[1].time === 7500 &&
+          heading.keys[1].curves?.position === 'linear',
+        'Retiming or curve loss',
+      );
+      assert(
+        heading.controls.length === 4 &&
+          heading.font === 'Georgia' &&
+          heading.align === 'right' &&
+          heading.depth === 90,
+        'Settings lost',
+      );
+      await fill('Duration', 10);
+      await fill('Width', 1080);
+      await saved();
+      await mark('All track channels, multi-key clipboard, easing, drag and retiming passed');
+    }
+    async function playback(title) {
+      await click('Preview');
+      await wait(() => $('.previewing') && art().width > 10, 'preview');
+      await sleep(250);
+      const aspect = $('.cr-toolbar small')?.textContent.match(/(\d+)\s*×\s*(\d+)/);
+      assert(
+        aspect && Math.abs(art().width / art().height - +aspect[1] / +aspect[2]) < 0.02,
+        'Preview aspect differs from target display',
+      );
+      await click('Pause');
+      await click('Play');
+      await click('Fullscreen');
+      await wait(() => $('.cr-full'), 'native fullscreen');
+      await sleep(1400);
+      assert(
+        await ipc('plugin:window|is_fullscreen', { label: 'main' }),
+        'Native window did not enter fullscreen',
+      );
+      await key('Escape');
+      await wait(() => !$('.cr-full'), 'fullscreen exit');
+      await sleep(1200);
+      assert(
+        !(await ipc('plugin:window|is_fullscreen', { label: 'main' })),
+        'Fullscreen not restored',
+      );
+      await click('Exit preview');
+      await click('Add image');
+      await wait(() => button('Hide Blue field'), 'image');
+      await choose('Media fit', 'Contain');
+      await choose('Media fit', 'Stretch');
+      await choose('Media fit', 'Cover');
+      await click('Replace image…');
+      await wait(() => color()?.[0] > 185, 'image replace');
+      await click('Add video');
+      await wait(() => button('Hide Motion'), 'video import');
+      await wait(() => $('.cr-layer.selected img'), 'decoded video poster', 14000);
+      assert(!$('.cr-problem'), 'Video decode failed');
+      await saved();
+      await click('Play');
+      const initial = color();
+      await wait(
+        () => color().some((v, i) => Math.abs(v - initial[i]) > 80),
+        'video frame change',
+        9000,
+      );
+      await click('Pause');
+      await click('Replace video…');
+      await saved();
+      await click('Delete layer');
+      await emit('tauri://drag-drop', { paths: [files.large], position: { x: 20, y: 20 } });
+      await wait(() => button('Hide Large'), 'large dropped PNG', 16000);
+      await saved();
+      await wait(
+        () => $('.cr-layer.selected img')?.naturalWidth === 2560,
+        'large image dimensions',
+      );
+      await mark(
+        'Target crop, fullscreen, media picker, video playback and large native drop passed',
+      );
+      await back();
+      await click(title);
+      await wait(() => row('Large'), 'reopen project');
+      await click(row('Large'));
+      await click('Delete layer');
+      await saved();
+      await back();
+      await click('Duplicate ' + title);
+      await wait(() => label('Project title'), 'duplicate project');
+      await fill('Project title', 'Frame benchmark');
+      await saved();
+      await back();
+      const bench = await project('Frame benchmark');
+      const shape = bench.project.layers.find((l) => l.kind === 'shape');
+      const text = bench.project.layers.find((l) => l.kind === 'text');
+      while (bench.project.layers.length < 60) {
+        const i = bench.project.layers.length;
+        bench.project.layers.push({
+          ...shape,
+          id: 'shape' + i,
+          name: 'Shape ' + i,
+          keys: text.keys.map((k) => ({
+            ...k,
+            x: (k.x + 37 * i) % 1000,
+            y: (k.y + 83 * i) % 1000,
+            width: 70,
+            height: 55,
+          })),
+        });
+      }
+      await ipc('creator_save', {
+        wallpaperId: bench.wallpaperId,
+        project: bench.project,
+        preview: null,
+      });
+      await click('Frame benchmark');
+      await wait(() => all('[data-layer]').length === 60, 'complex scene');
+      await click('Expand timeline');
+      assert(all('.cr-lane').length === 60, 'Expanded scene timeline');
+      await click('Collapse timeline');
+      await click('Preview');
+      const start = performance.now();
+      let frames = 0,
+        last = start,
+        worst = 0;
+      while (performance.now() - start < 12500) {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+        const now = performance.now();
+        frames++;
+        worst = Math.max(worst, now - last);
+        last = now;
+      }
+      await mark(
+        '60-layer playback, 12.5 seconds: ' +
+          frames +
+          ' animation callbacks. Longest interval ' +
+          Math.round(worst) +
+          'ms',
+      );
+      assert(frames > 60 && worst < 3000 && !$('.cr-problem'), 'Preview stalled');
+      await click('Exit preview');
+      await back();
+    }
+    async function imports() {
+      await click('Import');
+      await click('Open folder');
+      await click('Open a copy');
+      await wait(() => row('Greeting'), 'converted scene');
+      await click(row('Greeting'));
+      assert(field('Text content').value === 'Twilight', 'Scene text conversion');
+      await fill('Text content', 'Dawn');
+      await saved();
+      await back();
+      await click('Import');
+      await fill('Search your Library', 'CI Twilight');
+      const entry = await wait(
+        () => all('.cr-source').find((e) => e.textContent.includes('CI Twilight')),
+        'scene in Library',
+      );
+      await click(entry);
+      await click('Open a copy');
+      await wait(() => row('Greeting'), 'reimport');
+      await click(row('Greeting'));
+      assert(field('Text content').value === 'Twilight', 'Import mutated original');
+      await back();
+      await mark('Independent scene import from a folder and the Library passed');
+    }
+  }
+}

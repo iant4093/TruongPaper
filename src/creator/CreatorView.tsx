@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   ArrowUpRight,
   CheckCircle2,
+  GraduationCap,
   ChevronRight,
   Copy,
   FolderOpen,
@@ -15,16 +16,26 @@ import {
 } from 'lucide-react';
 import type { WallpaperItem } from '../types/ipc';
 import { useAppStore, errorMessage } from '../store/useAppStore';
-import { toast } from '../store/feedback';
+import { confirmAction, toast } from '../store/feedback';
+import { clearDraft, readDraft } from './draft';
 import { Dialog } from './Dialog';
 import { wallpaperPreviewSrc } from '../lib/paperFormat';
 import { Thumb } from '../components/Thumb';
 import { templates } from './templates';
 import { blank, type Project } from './model';
 import { createPainter } from './runtime';
-import { fresh, isManaged, isEditable, openProject, type Report, type Session } from './project';
+import {
+  recoverDraft,
+  fresh,
+  isManaged,
+  isEditable,
+  openProject,
+  type Report,
+  type Session,
+} from './project';
 import { Editor } from './Editor';
 import './creator.css';
+import './workspace.css';
 
 function Artwork({ create }: { create: () => Project }) {
   const ref = useRef<HTMLCanvasElement>(null);
@@ -141,6 +152,7 @@ export function CreatorView({
   onEditing: (editing: boolean) => void;
 }) {
   const library = useAppStore((s) => s.wallpapers);
+  const [draft, setDraft] = useState(readDraft);
   const [session, setSession] = useState<Session | null>(null);
   const [picker, setPicker] = useState(false);
   const [search, setSearch] = useState('');
@@ -176,7 +188,7 @@ export function CreatorView({
   );
   const handled = useRef<string | null>(null);
   useEffect(() => {
-    if (!request) {
+    if (!request || draft) {
       handled.current = null;
       return;
     }
@@ -187,7 +199,7 @@ export function CreatorView({
     onConsumed();
     if (isManaged(item)) void edit(item);
     else setSource(item);
-  }, [request, library, onConsumed, edit]);
+  }, [request, library, onConsumed, edit, draft]);
   const fromFolder = async () => {
     setBusy(true);
     try {
@@ -213,6 +225,59 @@ export function CreatorView({
   const entries = library.filter(
     (w) => !isManaged(w) && w.title.toLowerCase().includes(search.trim().toLowerCase()),
   );
+  if (draft)
+    return (
+      <div className="cr-gallery">
+        <div className="cr-recover">
+          <h2>Recover your last edit?</h2>
+          <p>
+            Creator found unsaved changes to{' '}
+            <strong>{draft.project.title || 'Untitled wallpaper'}</strong> from{' '}
+            {new Date(draft.updated).toLocaleString()}. Recovering reopens the project and resumes
+            autosave.
+          </p>
+          <div className="view-actions">
+            <button
+              disabled={busy}
+              className="button"
+              onClick={async () => {
+                if (
+                  !(await confirmAction(
+                    'Discard recovery copy?',
+                    'Discard changes',
+                    'Your last saved version stays in the Library.',
+                  ))
+                )
+                  return;
+                clearDraft(draft.wallpaperId);
+                setDraft(null);
+              }}
+            >
+              Discard edits
+            </button>
+            <button
+              disabled={busy}
+              className="button button-primary"
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  const session = await recoverDraft(draft);
+                  if (request) onConsumed();
+                  setDraft(null);
+                  begin(session);
+                } catch (e) {
+                  toast.error(e, 'Could not recover project');
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              Recover project
+            </button>
+          </div>
+        </div>
+      </div>
+    );
   if (session) return <Editor session={session} exit={() => setSession(null)} />;
   return (
     <div className="cr-gallery">
@@ -224,6 +289,13 @@ export function CreatorView({
           </div>
         </div>
         <div className="view-actions">
+          <button
+            className="button"
+            disabled={busy}
+            onClick={() => begin({ ...fresh(blank('My first animation')), tutorial: true })}
+          >
+            <GraduationCap size={16} /> Guided tour
+          </button>
           <button className="button" disabled={busy} onClick={() => setPicker(true)}>
             <Import size={15} />
             Import

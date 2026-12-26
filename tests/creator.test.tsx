@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { installBrowserPreviewMocksIfNeeded } from '../src/dev/mockTauri';
 import { useAppStore } from '../src/store/useAppStore';
 import { CreatorView } from '../src/creator/CreatorView';
@@ -29,6 +29,9 @@ import {
 } from '../src/creator/runtime';
 import { templates } from '../src/creator/templates';
 import { transform } from '../src/creator/Stage';
+import { captureKeys, refs, placeKeys, deleteKeys } from '../src/creator/keyframes';
+import { CanvasSettings } from '../src/creator/Inspector';
+import { Editor } from '../src/creator/Editor';
 import { History } from '../src/creator/project';
 
 const initial = useAppStore.getState();
@@ -59,6 +62,63 @@ afterEach(() => {
 });
 
 describe('Creator data and player', () => {
+  it('keeps independent tracks, per-track easing and selected ranges across a round trip', () => {
+    const p = blank();
+    let l = layerOf('text', p, { x: 0, opacity: 100 });
+    l = setKey(l, 0, { x: 10, ease: 'hold' }, ['position']);
+    l = setKey(l, 1000, { x: 100 }, ['position']);
+    l = setKey(l, 0, { opacity: 0, ease: 'linear' }, ['opacity']);
+    l = setKey(l, 1000, { opacity: 100 }, ['opacity']);
+    l = setKey(l, 400, { rotation: 30 }, ['rotation']);
+    expect(poseAt(l, 500)).toMatchObject({ x: 10, opacity: 50, rotation: 30 });
+    p.layers = [l];
+    const project = readProject(JSON.parse(JSON.stringify(p)));
+    const selected = l.keys.flatMap((k) =>
+      k.tracks?.includes('position') ? refs(l.id, k, 'position') : [],
+    );
+    const clip = captureKeys(project, selected);
+    expect(clip.length).toBe(2);
+    expect(placeKeys(p, clip, 0)).toHaveProperty('error');
+    expect(placeKeys(p, clip, 9200)).toHaveProperty('error');
+    const move = placeKeys(p, clip, 500, true);
+    if ('error' in move) throw new Error(move.error);
+    const copy = placeKeys(move.doc, clip, 2000);
+    if ('error' in copy) throw new Error(copy.error);
+    expect(poseAt(copy.doc.layers[0], 2600)).toMatchObject({ x: 10, opacity: 100 });
+    const result = deleteKeys(copy.doc, copy.selection);
+    expect(result.layers[0].keys.map((k) => k.time)).toEqual([0, 400, 500, 1000, 1500]);
+    expect(poseAt(result.layers[0], 500)).toMatchObject({ opacity: 50 });
+  });
+  it('does not round away nearby keys or compound temporary numeric drafts', () => {
+    const p = blank();
+    p.duration = 60000;
+    p.layers = [
+      setKey(setKey(setKey(layerOf('text', p, { fontSize: 100 }), 0), 10, { x: 123 }), 60000),
+    ];
+    let doc = p;
+    const changes = (fn: (d: typeof p) => typeof p) => {
+      doc = fn(doc);
+    };
+    const ui = render(<CanvasSettings doc={p} change={changes} />);
+    const type = (label: string, values: string[]) => {
+      const box = screen.getByLabelText(label);
+      fireEvent.focus(box);
+      for (const value of values) fireEvent.change(box, { target: { value } });
+      fireEvent.blur(box);
+      ui.rerender(<CanvasSettings doc={doc} change={changes} />);
+    };
+    type('Width', ['1', '19', '192', '1920']);
+    expect(doc.layers[0].fontSize).toEqual(100);
+    type('Duration', ['1', '10']);
+    expect(doc.layers[0].keys.map((k) => k.time)).toEqual([0, 2, 10000]);
+    expect(retime(doc, 1000).layers[0].keys.map((k) => k.time)).toEqual([0, 1, 1000]);
+  });
+  it('preserves all keyed poses at capacity and allows edits to an existing key', () => {
+    let l = layerOf('shape', blank());
+    for (let i = 0; i < 200; i++) l = setKey(l, i * 10);
+    expect(editLayer(l, 3000, { x: 33 })).toBe(l);
+    expect(poseAt(editLayer(l, 1000, { x: 33 }), 1000).x).toBe(33);
+  });
   it.each(templates)('round trips $name including its animation', ({ create }) => {
     const p = create();
     expect(animated(p)).toBe(true);
@@ -225,6 +285,47 @@ const show = () =>
   render(<CreatorView request={null} onConsumed={() => {}} onEditing={() => {}} />);
 const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
 describe('Creator workflow', () => {
+  it.each(['button', 'keyboard'])(
+    'snaps the playhead and new key together via %s while playing',
+    async (method) => {
+      const p = blank();
+      p.layers = [layerOf('shape', p)];
+      const callbacks = new Map<number, FrameRequestCallback>();
+      let id = 0;
+      const raf = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((fn) => {
+        callbacks.set(++id, fn);
+        return id;
+      });
+      const caf = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation((key) => {
+        callbacks.delete(key);
+      });
+      try {
+        render(
+          <Editor
+            session={{ wallpaperId: 'test', installDir: '', saved: true, project: p }}
+            exit={() => {}}
+          />,
+        );
+        click('Shape');
+        click('Play');
+        for (const ms of [0, 100, 200, 300, 333])
+          act(() => {
+            const frames = [...callbacks.values()];
+            callbacks.clear();
+            for (const f of frames) f(ms);
+          });
+        if (method === 'button') click('Add keyframe');
+        else fireEvent.keyDown(document.body, { key: 'k' });
+        expect(screen.getByLabelText('Playhead').getAttribute('aria-valuenow')).toBe('330');
+        expect(screen.getByLabelText('Keyframe at 0.33s')).toBeTruthy();
+        expect(screen.getByRole('button', { name: 'Remove keyframe' })).toBeTruthy();
+      } finally {
+        raf.mockRestore();
+        caf.mockRestore();
+      }
+    },
+  );
+
   it(
     'creates, animates, exposes a setting, applies, reopens and duplicates a project',
     { timeout: 15_000 },

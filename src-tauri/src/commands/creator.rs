@@ -89,11 +89,15 @@ fn check_file(path: &Path, parent: &Path, limit: u64) -> Result<u64> {
 }
 
 fn read_document(dir: &Path) -> Result<Value> {
-    let path = dir.join("creator.json");
-    check_file(&path, dir, MAX_DOCUMENT as u64)?;
-    let project: Value = serde_json::from_slice(&fs::read(path)?)?;
+    let project = load_document(dir)?;
     validate(&project, dir)?;
     Ok(project)
+}
+
+fn load_document(dir: &Path) -> Result<Value> {
+    let path = dir.join("creator.json");
+    check_file(&path, dir, MAX_DOCUMENT as u64)?;
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
 fn safe_asset(path: &str, video: bool) -> bool {
@@ -110,6 +114,16 @@ fn safe_asset(path: &str, video: bool) -> bool {
 /// Check the portable document independently from the editor. Only allow project-relative
 /// generated media names, including for copies of imported folders.
 fn validate(project: &Value, dir: &Path) -> Result<HashSet<String>> {
+    validate_document(project, dir, None)
+}
+
+// Only a managed editing session can open with absent files. Saving, copying,
+// granting access and exporting still require each referenced file to pass validation.
+fn validate_document(
+    project: &Value,
+    dir: &Path,
+    mut missing: Option<&mut Vec<String>>,
+) -> Result<HashSet<String>> {
     ensure!(
         project["version"] == 1,
         "Unsupported Creator project version."
@@ -158,8 +172,21 @@ fn validate(project: &Value, dir: &Path) -> Result<HashSet<String>> {
                 let file = layer["asset"].as_str().context("Missing media name")?;
                 ensure!(safe_asset(file, kind == "video"), "Invalid media name.");
                 if assets.insert(file.to_owned()) {
-                    total += check_file(&dir.join("assets").join(file), dir, MAX_IMPORT_BYTES)
-                        .with_context(|| format!("Cannot read {file}"))?;
+                    let path = dir.join("assets").join(file);
+                    match check_file(&path, dir, MAX_IMPORT_BYTES) {
+                        Ok(len) => total += len,
+                        Err(e)
+                            if missing.is_some()
+                                && e.downcast_ref::<std::io::Error>().is_some_and(|err| {
+                                    err.kind() == std::io::ErrorKind::NotFound
+                                }) =>
+                        {
+                            if let Some(files) = missing.as_mut() {
+                                files.push(file.to_owned());
+                            }
+                        }
+                        Err(e) => return Err(e.context(format!("Cannot read {file}"))),
+                    }
                     ensure!(total <= MAX_IMPORT_BYTES, "Project media exceeds 4 GB.");
                 }
             }
@@ -350,7 +377,7 @@ pub async fn creator_add_asset(
 ) -> Result<String, String> {
     let root = library::local_dir(&state);
     work(move || {
-        let dir = directory(&root, &wallpaper_id, false)?;
+        let dir = directory(&root, &wallpaper_id, true)?;
         let name = add_file(&path, &dir)?;
         app.asset_protocol_scope()
             .allow_file(dir.join("assets").join(&name))?;
@@ -478,6 +505,7 @@ pub struct Opened {
     install_dir: PathBuf,
     project: Value,
     report: Report,
+    missing: Vec<String>,
 }
 
 fn source(state: &AppState, id: &str) -> Result<WallpaperItem, String> {
@@ -498,10 +526,13 @@ pub async fn creator_report(
 
 // The managed app data directory is distinct from Tauri's app-id folder. Grant
 // Studio just the media this document uses, including when reopening after a restart.
-fn grant_media(app: &AppHandle, dir: &Path, doc: &Value) -> Result<()> {
+fn grant_media(app: &AppHandle, dir: &Path, doc: &Value, missing: &[String]) -> Result<()> {
     let scope = app.asset_protocol_scope();
     for layer in doc["layers"].as_array().into_iter().flatten() {
         if let Some(file) = layer["asset"].as_str() {
+            if missing.iter().any(|name| name == file) {
+                continue;
+            }
             ensure!(
                 safe_asset(file, layer["kind"] == "video"),
                 "Invalid media name."
@@ -520,26 +551,42 @@ pub async fn creator_open(
     state: State<'_, AppState>,
     wallpaper_id: String,
     copy: bool,
+    draft: Option<Value>,
 ) -> Result<Opened, String> {
-    let item = source(&state, &wallpaper_id)?;
-    let core = state.core_assets_root().join("assets");
     let root = library::local_dir(&state);
-    work(move || {
-        if !copy && managed(&wallpaper_id) {
-            let dir = directory(&root, &wallpaper_id, false)?;
-            let project = read_document(&dir)?;
-            grant_media(&app, &dir, &project)?;
+    if !copy && managed(&wallpaper_id) {
+        return work(move || {
+            let dir = directory(&root, &wallpaper_id, draft.is_some())?;
+            let project = match draft {
+                Some(value) => {
+                    ensure!(
+                        serde_json::to_vec(&value)?.len() <= MAX_DOCUMENT,
+                        "Project data is too large."
+                    );
+                    value
+                }
+                None => load_document(&dir)?,
+            };
+            let mut missing = vec![];
+            validate_document(&project, &dir, Some(&mut missing))?;
+            grant_media(&app, &dir, &project, &missing)?;
             let editable = project["layers"].as_array().map_or(0, Vec::len);
-            return Ok(Opened {
+            Ok(Opened {
                 wallpaper_id,
+                missing,
                 install_dir: dir,
                 project,
                 report: Report {
                     editable,
                     notes: vec![],
                 },
-            });
-        }
+            })
+        })
+        .await;
+    }
+    let item = source(&state, &wallpaper_id)?;
+    let core = state.core_assets_root().join("assets");
+    work(move || {
         fs::create_dir_all(&root)?;
         let stage = tempfile::Builder::new()
             .prefix(".import-")
@@ -554,12 +601,13 @@ pub async fn creator_open(
         let key = token();
         let install_dir = root.join(format!("creator-{key}"));
         fs::rename(dir, &install_dir)?;
-        grant_media(&app, &install_dir, &project)?;
+        grant_media(&app, &install_dir, &project, &[])?;
         Ok(Opened {
             wallpaper_id: format!("{PREFIX}{key}"),
             install_dir,
             project,
             report,
+            missing: vec![],
         })
     })
     .await

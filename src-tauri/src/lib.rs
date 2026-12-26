@@ -302,6 +302,15 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(log: std::sync::Arc<error_log::ErrorLog>) {
+    run_with_setup(log, |_| {});
+}
+
+/// Allow a native integration executable to observe the real Studio instance.
+/// The packaged app supplies no callback and exposes no testing commands.
+pub fn run_with_setup(
+    log: std::sync::Arc<error_log::ErrorLog>,
+    ready: impl FnOnce(tauri::AppHandle) + Send + 'static,
+) {
     let context = tauri::generate_context!();
     #[cfg(target_os = "macos")]
     let context = {
@@ -374,7 +383,9 @@ pub fn run(log: std::sync::Arc<error_log::ErrorLog>) {
     )
     .setup(move |app| {
         app.manage(log);
-        setup_app(app)
+        setup_app(app)?;
+        ready(app.handle().clone());
+        Ok(())
     })
     .invoke_handler(tauri::generate_handler![
         settings_file::get_theme,
@@ -417,6 +428,7 @@ pub fn run(log: std::sync::Arc<error_log::ErrorLog>) {
         commands::library::library_list_wallpapers,
         commands::library::library_delete_wallpaper,
         commands::creator::creator_save,
+        audio_bridge::creator_audio_sample,
         commands::creator::creator_add_asset,
         commands::creator::creator_release_media,
         commands::creator::creator_open,

@@ -13,7 +13,18 @@ export interface Pose {
   rotation: number;
   opacity: number;
 }
+export const tracks = ['position', 'size', 'rotation', 'opacity'] as const;
+export type Track = (typeof tracks)[number];
+export const trackFields: Record<Track, readonly (keyof Pose)[]> = {
+  position: ['x', 'y'],
+  size: ['width', 'height'],
+  rotation: ['rotation'],
+  opacity: ['opacity'],
+};
 export interface Key extends Pose {
+  // The original project format keyed all four tracks together.
+  tracks?: Track[];
+  curves?: Partial<Record<Track, Ease>>;
   time: number;
   ease: Ease;
 }
@@ -23,6 +34,7 @@ export interface Layer extends Pose {
   kind: Kind;
   hidden: boolean;
   locked: boolean;
+  group?: string;
   asset?: string;
   fit: 'cover' | 'contain' | 'stretch';
   color: string;
@@ -58,6 +70,7 @@ export interface Project {
   duration: number;
   fps: number;
   layers: Layer[];
+  groups?: Record<string, string>;
 }
 
 export const MAX_LAYERS = 100;
@@ -159,14 +172,40 @@ export function poseOf(layer: Pose): Pose {
 export const snapTime = (ms: number, duration: number) =>
   clamp(Math.round(ms / 10) * 10, 0, duration);
 
+export function tracksOf(k: Key): readonly Track[] {
+  return k.tracks ?? tracks;
+}
+export function curveOf(k: Key, track: Track) {
+  return k.curves?.[track] ?? k.ease;
+}
+export function canKey(layer: Layer, time: number) {
+  return layer.keys.length < MAX_KEYS || layer.keys.some((k) => k.time === time);
+}
+
 export function setKey(
   layer: Layer,
   time: number,
   patch: Partial<Pose> & { ease?: Ease } = {},
+  target?: readonly Track[],
 ): Layer {
   const prev = layer.keys.find((k) => k.time === time);
   if (!prev && layer.keys.length >= MAX_KEYS) return layer;
-  const key = { ...poseAt(layer, time), time, ease: prev?.ease ?? 'smooth', ...patch };
+  const active = target ?? (prev ? tracksOf(prev) : tracks);
+  const combined = prev
+    ? tracks.filter((t) => tracksOf(prev).includes(t) || active.includes(t))
+    : active;
+  const key: Key = { ...poseAt(layer, time), time, ease: prev?.ease ?? 'smooth' };
+  if (combined.length !== tracks.length) key.tracks = [...combined];
+  if (prev?.curves) key.curves = { ...prev.curves };
+  for (const t of active) {
+    for (const f of trackFields[t]) if (patch[f] !== undefined) key[f] = patch[f]!;
+    if (patch.ease !== undefined) {
+      if (!target) {
+        key.ease = patch.ease;
+        delete key.curves;
+      } else (key.curves ??= {})[t] = patch.ease;
+    }
+  }
   return {
     ...layer,
     keys: [...layer.keys.filter((k) => k.time !== time), key].sort((a, b) => a.time - b.time),
@@ -184,23 +223,55 @@ export function moveKey(layer: Layer, from: number, to: number): Layer {
   };
 }
 
-export function removeKey(layer: Layer, time: number): Layer {
-  return { ...layer, ...poseAt(layer, time), keys: layer.keys.filter((k) => k.time !== time) };
+export function removeKey(layer: Layer, time: number, only: readonly Track[] = tracks): Layer {
+  const key = layer.keys.find((k) => k.time === time);
+  if (!key) return layer;
+  const keep = tracksOf(key).filter((t) => !only.includes(t));
+  if (keep.length === tracksOf(key).length) return layer;
+  const pose = poseAt(layer, time),
+    next = { ...layer };
+  for (const track of only)
+    if (tracksOf(key).includes(track)) {
+      for (const f of trackFields[track]) next[f] = pose[f];
+    }
+  next.keys = layer.keys.flatMap((k) =>
+    k !== key
+      ? [k]
+      : keep.length
+        ? [
+            {
+              ...k,
+              tracks: keep,
+              curves: k.curves
+                ? Object.fromEntries(keep.map((t) => [t, curveOf(k, t)]))
+                : undefined,
+            },
+          ]
+        : [],
+  );
+  return next;
 }
 
-/** Once a layer has animation, a transform edit at the playhead writes just that pose. */
+/** The first full key enables auto-key. A track that has never been keyed
+ * stays static until the user adds a key on its row. */
 export function editLayer(layer: Layer, time: number, patch: Partial<Layer>): Layer {
-  if (!layer.keys.length || !poseFields.some((k) => patch[k] !== undefined))
-    return { ...layer, ...patch };
-  const changes = { ...patch };
-  const pose: Partial<Pose> = {};
-  for (const k of poseFields) {
-    if (changes[k] !== undefined) {
-      pose[k] = changes[k];
-      delete changes[k];
+  if (!layer.keys.length) return { ...layer, ...patch };
+  const changes = { ...patch },
+    pose: Partial<Pose> = {};
+  const animated: Track[] = [];
+  for (const track of tracks) {
+    if (!layer.keys.some((k) => tracksOf(k).includes(track))) continue;
+    for (const f of trackFields[track]) {
+      if (changes[f] !== undefined) {
+        pose[f] = changes[f];
+        delete changes[f];
+        if (!animated.includes(track)) animated.push(track);
+      }
     }
   }
-  return setKey({ ...layer, ...changes }, time, pose);
+  if (!animated.length) return { ...layer, ...changes };
+  if (!canKey(layer, time)) return layer;
+  return setKey({ ...layer, ...changes }, time, pose, animated);
 }
 
 export function duplicate(layer: Layer): Layer {
@@ -238,15 +309,26 @@ export function resize(project: Project, width: number, height: number): Project
 }
 
 export function retime(project: Project, duration: number): Project {
+  // Reserve one millisecond for every remaining key. The shortest project
+  // is 1000 ms and there are at most 200 distinct times per layer.
+  if (duration === project.duration) return project;
   return {
     ...project,
     duration,
-    layers: project.layers.map((l) => ({
-      ...l,
-      keys: l.keys
-        .map((k) => ({ ...k, time: Math.round((k.time * duration) / project.duration) }))
-        .filter((k, i, keys) => !i || k.time !== keys[i - 1].time),
-    })),
+    layers: project.layers.map((l) => {
+      let previous = -1;
+      return {
+        ...l,
+        keys: l.keys.map((k, i) => {
+          previous = clamp(
+            Math.round((k.time * duration) / project.duration),
+            previous + 1,
+            duration - (l.keys.length - i - 1),
+          );
+          return { ...k, time: previous };
+        }),
+      };
+    }),
   };
 }
 
@@ -270,6 +352,16 @@ export function readProject(input: Partial<Project>): Project {
     !/^#[0-9a-f]{6}$/i.test(p.background)
   )
     throw new Error('Invalid canvas settings.');
+  if (
+    p.groups &&
+    (typeof p.groups !== 'object' ||
+      Array.isArray(p.groups) ||
+      Object.entries(p.groups).some(
+        ([id, name]) =>
+          !/^[a-z0-9]{1,32}$/.test(id) || typeof name !== 'string' || name.length > 80,
+      ))
+  )
+    throw new Error('Invalid layer groups.');
   const ids = new Set<string>();
   p.layers = input.layers.map((raw) => {
     if (!Object.hasOwn(labels, raw.kind)) throw new Error('Unknown layer type.');
@@ -277,6 +369,8 @@ export function readProject(input: Partial<Project>): Project {
     if (
       !/^[a-z0-9]{1,32}$/.test(l.id) ||
       ids.has(l.id) ||
+      (l.group !== undefined &&
+        (typeof l.group !== 'string' || !Object.hasOwn(p.groups ?? {}, l.group))) ||
       typeof l.name !== 'string' ||
       typeof l.text !== 'string' ||
       typeof l.font !== 'string' ||
@@ -288,6 +382,13 @@ export function readProject(input: Partial<Project>): Project {
       ) ||
       !l.keys.every(
         (k, i) =>
+          (!k.tracks ||
+            (Array.isArray(k.tracks) &&
+              k.tracks.length > 0 &&
+              k.tracks.every((t) => tracks.includes(t)))) &&
+          (!k.curves ||
+            (typeof k.curves === 'object' &&
+              Object.keys(k.curves).every((t) => tracks.includes(t as Track)))) &&
           Number.isInteger(k.time) &&
           k.time >= 0 &&
           k.time <= p.duration &&

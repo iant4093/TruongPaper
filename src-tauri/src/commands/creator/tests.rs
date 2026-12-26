@@ -247,3 +247,38 @@ fn library_video_becomes_an_independent_layer() {
         b"fixture media bytes"
     );
 }
+
+#[test]
+fn only_managed_editing_can_relink_absent_media() {
+    let t = tempfile::tempdir().unwrap();
+    let id = format!("{PREFIX}{}", token());
+    let dir = directory(t.path(), &id, true).unwrap();
+    let mut p = project();
+    p["layers"][0]["kind"] = json!("image");
+    p["layers"][0]["asset"] = json!("old.png");
+    let mut other = p["layers"][0].clone();
+    other["id"] = json!("b");
+    p["layers"].as_array_mut().unwrap().push(other);
+    fs::write(dir.join("assets/old.png"), b"picture").unwrap();
+    write_project(&dir, &p, None).unwrap();
+    fs::remove_file(dir.join("assets/old.png")).unwrap();
+    let mut missing = vec![];
+    let doc = load_document(&dir).unwrap();
+    validate_document(&doc, &dir, Some(&mut missing)).unwrap();
+    assert_eq!(missing, ["old.png"]);
+    assert!(write_project(&dir, &doc, None).is_err());
+    assert!(read_document(&dir).is_err());
+    assert!(export(t.path(), &id, t.path()).is_err());
+    p["layers"][0]["asset"] = json!("../outside.png");
+    assert!(validate_document(&p, &dir, Some(&mut missing)).is_err());
+    // An empty or unreadable file must not be treated as a missing one.
+    fs::write(dir.join("assets/old.png"), b"").unwrap();
+    assert!(validate_document(&doc, &dir, Some(&mut missing)).is_err());
+    let mut fixed = doc;
+    fs::write(dir.join("assets/new.png"), b"replacement").unwrap();
+    for l in fixed["layers"].as_array_mut().unwrap() {
+        l["asset"] = json!("new.png");
+    }
+    write_project(&dir, &fixed, None).unwrap();
+    assert_eq!(read_document(&dir).unwrap(), fixed);
+}

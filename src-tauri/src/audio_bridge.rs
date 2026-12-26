@@ -141,6 +141,44 @@ pub fn audio_capture_status() -> Option<bool> {
     Some(bridge._worker.is_capturing() || bridge.started.elapsed() < CAPTURE_GRACE)
 }
 
+// Creator borrows the shared loopback while the user is monitoring. The short
+// lease releases the device even if Studio crashes without sending a stop.
+static CREATOR_UNTIL: Mutex<Option<Instant>> = parking_lot::const_mutex(None);
+const CREATOR_LEASE: Duration = Duration::from_secs(2);
+
+pub(crate) fn creator_demand() -> Option<f32> {
+    CREATOR_UNTIL
+        .lock()
+        .is_some_and(|end| end > Instant::now())
+        .then_some(1.0)
+}
+
+#[tauri::command]
+pub async fn creator_audio_sample(stop: Option<bool>) -> Option<Vec<f32>> {
+    let now = Instant::now();
+    let listening = !stop.unwrap_or(false);
+    let changed = {
+        let mut end = CREATOR_UNTIL.lock();
+        let was_active = end.is_some_and(|t| t > now);
+        *end = listening.then_some(now + CREATOR_LEASE);
+        listening != was_active
+    };
+    if changed {
+        crate::wallpaper_webview::wake_bridge();
+    }
+    if !listening || crate::power::rendering_suspended() {
+        return None;
+    }
+    let bridge = BRIDGE.lock();
+    let Some(active) = bridge.as_ref() else {
+        return Some(vec![]);
+    };
+    if !active._worker.is_capturing() {
+        return (active.started.elapsed() < CAPTURE_GRACE).then(Vec::new);
+    }
+    Some((active.read)().web_stereo_128.to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

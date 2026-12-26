@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import { confirmAction, toast } from '../../store/feedback';
+import { WriteQueue } from '../../lib/writeQueue';
 import { parseImportLink } from '../../lib/importLinks';
 import {
   ALL_DISPLAYS,
@@ -292,8 +293,13 @@ export const PhotosApiView: React.FC = () => {
 
   const mode = photoStatus?.filterMode ?? 'featured';
   const featuredOnly = photoStatus?.featuredOnly ?? false;
+  const downloadsPerDay =
+    settings?.photoDownloadsPerDay ??
+    photoStatus?.downloadsPerDay ??
+    DEFAULT_PHOTO_DOWNLOADS_PER_DAY;
   const maxCache = photoStatus?.maxCacheBytes ?? settings?.maxPhotoCacheBytes ?? 250 * MB;
   const cached = photoStatus?.cachedBytes ?? 0;
+  const storagePercent = Math.min(100, (cached / Math.max(maxCache, 1)) * 100);
   const activeMonitor =
     monitors.find((monitor) => monitor.monitorId === selectedMonitorId) ?? monitors[0];
   const activeMonitorId = activeMonitor?.monitorId;
@@ -339,18 +345,17 @@ export const PhotosApiView: React.FC = () => {
     }
   };
 
-  // Debounce cache-limit slider commits so we don't spam the backend while dragging.
-  useEffect(() => {
-    if (cacheDraft === null) return;
-    const value = cacheDraft;
-    const t = window.setTimeout(() => {
+  // Keep only the last slider position, including when leaving Photography mid-debounce.
+  const [cacheWrites] = useState(() => new WriteQueue(400));
+  useEffect(() => () => cacheWrites.flush(), [cacheWrites]);
+  const changeCacheLimit = (value: number) => {
+    setCacheDraft(value);
+    void cacheWrites.schedule('limit', () =>
       setCacheLimit(value)
         .catch((error) => toast.error(error, 'Could not change the storage limit'))
-        // A newer drag position may be waiting: only clear the draft this write sent.
-        .finally(() => setCacheDraft((draft) => (draft === value ? null : draft)));
-    }, 400);
-    return () => window.clearTimeout(t);
-  }, [cacheDraft, setCacheLimit]);
+        .finally(() => setCacheDraft((draft) => (draft === value ? null : draft))),
+    );
+  };
 
   const openCatalog = async () => {
     const next = !catalogOpen;
@@ -601,6 +606,140 @@ export const PhotosApiView: React.FC = () => {
         )}
       </div>
 
+      {/* Storage & history Bar */}
+      <SectionTitle>Storage & history</SectionTitle>
+      <div className="card" style={{ padding: 16 }}>
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            fontSize: 13,
+            marginBottom: 6,
+          }}
+        >
+          <span>Photo storage</span>
+          <span>
+            {formatBytes(cached)} / {formatBytes(maxCache)}
+          </span>
+        </div>
+        <div
+          role="progressbar"
+          aria-label="Photo storage used"
+          aria-valuenow={Math.round(storagePercent)}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          style={{
+            height: 8,
+            borderRadius: 999,
+            background: 'rgba(255,255,255,0.12)',
+            overflow: 'hidden',
+          }}
+        >
+          <div
+            style={{
+              width: `${storagePercent}%`,
+              height: '100%',
+              background: 'linear-gradient(90deg, var(--accent-blue), var(--accent-cyan))',
+            }}
+          />
+        </div>
+
+        <label style={{ display: 'block', fontSize: 13, marginTop: 16 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+            <span>Storage limit</span>
+            <span>{formatBytes(displayedCache)}</span>
+          </div>
+          <input
+            type="range"
+            className="slider"
+            aria-label="Storage limit"
+            min={MIN_CACHE}
+            max={MAX_CACHE}
+            step={50 * MB}
+            value={displayedCache}
+            onChange={(e) => changeCacheLimit(Number(e.target.value))}
+          />
+        </label>
+
+        <div className="settings-field" style={{ marginTop: 14 }}>
+          <span>New photos</span>
+          <Dropdown<number>
+            label="New photos"
+            value={downloadsPerDay}
+            options={DOWNLOADS_PER_DAY}
+            onChange={(photoDownloadsPerDay) =>
+              void runPhotoAction(() => updateSettings({ photoDownloadsPerDay }), 'Saved')
+            }
+          />
+          <span className="view-subtitle">
+            {downloadsPerDay
+              ? `New photos downloaded per day; after that, photos on disk keep rotating. ${photoStatus?.downloadsToday ?? 0} of ${downloadsPerDay} today.`
+              : 'Every rotation can download a new photo. Unlimited uses more of the photographer’s bandwidth.'}
+          </span>
+        </div>
+
+        <div style={{ marginTop: 14 }}>
+          <ToggleRow
+            label="Repeat photos after all are shown"
+            description="New downloads can include photos you have seen."
+            checked={settings?.exhaustionAutoReset ?? true}
+            onChange={(next) =>
+              void runPhotoAction(() => updateSettings({ exhaustionAutoReset: next }))
+            }
+          />
+        </div>
+
+        {!!photoStatus?.poolCount && (
+          <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 4 }}>
+            {photoStatus.poolSavedCount ?? 0} of{' '}
+            {plural(photoStatus.poolCount, featuredOnly ? 'featured photo' : 'photo')} saved on this
+            computer
+            {(photoStatus.poolSavedCount ?? 0) < photoStatus.poolCount && cached >= maxCache * 0.95
+              ? '. Raise the storage limit to keep more.'
+              : ''}
+          </div>
+        )}
+        <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 12 }}>
+          {plural(photoStatus?.historyCount ?? 0, 'photo')} shown,{' '}
+          {plural(photoStatus?.blacklistCount ?? 0, 'photo')} hidden
+        </div>
+
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="button button-primary"
+            disabled={photoStatus?.isRefilling}
+            onClick={() =>
+              void runPhotoAction(async () => {
+                const before = useAppStore.getState().photoStatus?.downloadsToday ?? 0;
+                await triggerPhotoRefill();
+                const after = useAppStore.getState().photoStatus;
+                if ((after?.downloadsToday ?? 0) > before) return;
+                toast.info(
+                  after?.downloadsPerDay && (after.downloadsToday ?? 0) >= after.downloadsPerDay
+                    ? 'Today’s new photos are downloaded. More tomorrow, or raise “New photos”.'
+                    : 'No new photos right now.',
+                );
+              })
+            }
+          >
+            <RefreshCw size={14} /> {photoStatus?.isRefilling ? 'Downloading…' : 'Get new photos'}
+          </button>
+          <button type="button" className="button" onClick={() => void clearCache()}>
+            <Trash2 size={14} /> Clear cache
+          </button>
+          <button
+            type="button"
+            className="button"
+            onClick={() =>
+              void runPhotoAction(() => resetPhotoHistory(), 'All photos can show again')
+            }
+          >
+            <History size={14} /> Show all photos again
+          </button>
+        </div>
+      </div>
+
       {/* Browse Official Album Catalog Drawer */}
       <AnimatePresence initial={false}>
         {catalogOpen && (
@@ -802,140 +941,6 @@ export const PhotosApiView: React.FC = () => {
         total={saved.length}
         onMore={() => setQueueShown((n) => n + TILE_PAGE)}
       />
-
-      {/* Storage & history Bar */}
-      <SectionTitle>Storage & history</SectionTitle>
-      <div className="card" style={{ padding: 16 }}>
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            fontSize: 13,
-            marginBottom: 6,
-          }}
-        >
-          <span>Photo storage</span>
-          <span>
-            {formatBytes(cached)} / {formatBytes(maxCache)}
-          </span>
-        </div>
-        <div
-          role="progressbar"
-          aria-label="Photo storage used"
-          aria-valuenow={Math.round((cached / Math.max(maxCache, 1)) * 100)}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          style={{
-            height: 8,
-            borderRadius: 999,
-            background: 'rgba(255,255,255,0.12)',
-            overflow: 'hidden',
-          }}
-        >
-          <div
-            style={{
-              width: `${Math.min(100, (cached / Math.max(maxCache, 1)) * 100)}%`,
-              height: '100%',
-              background: 'linear-gradient(90deg, var(--accent-blue), var(--accent-cyan))',
-            }}
-          />
-        </div>
-
-        <label style={{ display: 'block', fontSize: 13, marginTop: 16 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-            <span>Storage limit</span>
-            <span>{formatBytes(displayedCache)}</span>
-          </div>
-          <input
-            type="range"
-            className="slider"
-            aria-label="Storage limit"
-            min={MIN_CACHE}
-            max={MAX_CACHE}
-            step={50 * MB}
-            value={displayedCache}
-            onChange={(e) => setCacheDraft(Number(e.target.value))}
-          />
-        </label>
-
-        <div className="settings-field" style={{ marginTop: 14 }}>
-          <span>New photos</span>
-          <Dropdown<number>
-            label="New photos"
-            value={settings?.photoDownloadsPerDay ?? DEFAULT_PHOTO_DOWNLOADS_PER_DAY}
-            options={DOWNLOADS_PER_DAY}
-            onChange={(photoDownloadsPerDay) =>
-              void runPhotoAction(() => updateSettings({ photoDownloadsPerDay }), 'Saved')
-            }
-          />
-          <span className="view-subtitle">
-            {photoStatus?.downloadsPerDay
-              ? `New photos downloaded per day; after that, photos on disk keep rotating. ${photoStatus.downloadsToday ?? 0} of ${photoStatus.downloadsPerDay} today.`
-              : 'Every rotation can download a new photo. Unlimited uses more of the photographer’s bandwidth.'}
-          </span>
-        </div>
-
-        <div style={{ marginTop: 14 }}>
-          <ToggleRow
-            label="Repeat photos after all are shown"
-            description="New downloads can include photos you have seen."
-            checked={settings?.exhaustionAutoReset ?? true}
-            onChange={(next) =>
-              void runPhotoAction(() => updateSettings({ exhaustionAutoReset: next }))
-            }
-          />
-        </div>
-
-        {!!photoStatus?.poolCount && (
-          <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 4 }}>
-            {photoStatus.poolSavedCount ?? 0} of{' '}
-            {plural(photoStatus.poolCount, featuredOnly ? 'featured photo' : 'photo')} saved on this
-            computer
-            {(photoStatus.poolSavedCount ?? 0) < photoStatus.poolCount && cached >= maxCache * 0.95
-              ? '. Raise the storage limit to keep more.'
-              : ''}
-          </div>
-        )}
-        <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 12 }}>
-          {plural(photoStatus?.historyCount ?? 0, 'photo')} shown,{' '}
-          {plural(photoStatus?.blacklistCount ?? 0, 'photo')} hidden
-        </div>
-
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button
-            type="button"
-            className="button button-primary"
-            disabled={photoStatus?.isRefilling}
-            onClick={() =>
-              void runPhotoAction(async () => {
-                const before = useAppStore.getState().photoStatus?.downloadsToday ?? 0;
-                await triggerPhotoRefill();
-                const after = useAppStore.getState().photoStatus;
-                if ((after?.downloadsToday ?? 0) > before) return;
-                toast.info(
-                  after?.downloadsPerDay && (after.downloadsToday ?? 0) >= after.downloadsPerDay
-                    ? 'Today’s new photos are downloaded. More tomorrow, or raise “New photos”.'
-                    : 'No new photos right now.',
-                );
-              })
-            }
-          >
-            <RefreshCw size={14} /> {photoStatus?.isRefilling ? 'Downloading…' : 'Get new photos'}
-          </button>
-          <button type="button" className="button" onClick={() => void clearCache()}>
-            <Trash2 size={14} /> Clear cache
-          </button>
-          <button
-            type="button"
-            className="button"
-            onClick={() =>
-              void runPhotoAction(() => resetPhotoHistory(), 'All photos can show again')
-            }
-          >
-            <History size={14} /> Show all photos again
-          </button>
-        </div>
-      </div>
     </div>
   );
 };

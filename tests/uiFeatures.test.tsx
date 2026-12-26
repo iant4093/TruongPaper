@@ -54,6 +54,7 @@ const openApp = async () => {
 const goto = async (label: string, heading: RegExp | string) => {
   await act(async () => {
     fireEvent.click(nav(label));
+    await vi.dynamicImportSettled();
   });
   await screen.findByRole('heading', { level: 2, name: heading });
 };
@@ -139,7 +140,7 @@ describe('Library cards', () => {
     });
   });
 
-  it('no longer has a delete icon on tiles; removal is in the drawer behind a confirm', async () => {
+  it('no longer has a delete icon on tiles; removal is in the dialog behind a confirm', async () => {
     await openApp();
     expect(screen.queryByRole('button', { name: /^Delete / })).toBeNull();
     // Remove a throwaway import so the shared preview backend keeps its sample data.
@@ -149,9 +150,9 @@ describe('Library cards', () => {
     await act(async () => {
       fireEvent.click(await screen.findByRole('button', { name: 'Details for temp' }));
     });
-    const drawer = within(screen.getByRole('complementary', { name: 'Wallpaper details' }));
+    const details = within(screen.getByRole('dialog', { name: 'Wallpaper details' }));
     await act(async () => {
-      fireEvent.click(drawer.getByRole('button', { name: /Remove from library/ }));
+      fireEvent.click(details.getByRole('button', { name: /Remove from library/ }));
     });
     const dialog = screen.getByRole('alertdialog');
     expect(within(dialog).getByText(/Remove “temp” from your library\?/)).toBeTruthy();
@@ -161,7 +162,7 @@ describe('Library cards', () => {
     expect(useAppStore.getState().wallpapers.some((w) => w.title === 'temp')).toBe(true);
 
     await act(async () => {
-      fireEvent.click(drawer.getByRole('button', { name: /Remove from library/ }));
+      fireEvent.click(details.getByRole('button', { name: /Remove from library/ }));
     });
     await act(async () => {
       fireEvent.click(
@@ -204,21 +205,21 @@ describe('Library cards', () => {
     );
   });
 
-  it('stars from the details drawer', async () => {
+  it('stars from the details dialog', async () => {
     await openApp();
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Details for Lo-fi Train Window' }));
     });
-    const drawer = within(screen.getByRole('complementary', { name: 'Wallpaper details' }));
+    const details = within(screen.getByRole('dialog', { name: 'Wallpaper details' }));
     await act(async () => {
-      fireEvent.click(drawer.getByRole('button', { name: /Add to favorites/ }));
+      fireEvent.click(details.getByRole('button', { name: /Add to favorites/ }));
     });
     expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === LOFI)?.isFavorite).toBe(
       true,
     );
-    expect(drawer.getByRole('button', { name: /Favorited/ })).toBeTruthy();
+    expect(details.getByRole('button', { name: /Favorited/ })).toBeTruthy();
     await act(async () => {
-      fireEvent.click(drawer.getByRole('button', { name: /Favorited/ }));
+      fireEvent.click(details.getByRole('button', { name: /Favorited/ }));
     });
     expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === LOFI)?.isFavorite).toBe(
       false,
@@ -717,7 +718,10 @@ describe('Photography page', () => {
     await openApp();
     await goto('Photography', /^Ian Truong Photography$/);
     const titles = [...document.querySelectorAll('.section-title')].map((e) => e.textContent);
-    expect(titles[0]).toBe('Current wallpaper');
+    expect(titles.slice(0, 3)).toEqual(['Current wallpaper', 'Storage & history', 'Saved albums']);
+    expect(screen.getByText('Photo source').closest('.card')?.nextElementSibling?.textContent).toBe(
+      'Storage & history',
+    );
     expect(screen.queryByRole('button', { name: 'Use photos here' })).toBeNull();
     const before = useAppStore.getState().monitors[0].activeSource;
     await act(async () => {
@@ -734,6 +738,21 @@ describe('Photography page', () => {
     await act(async () => {
       await useAppStore.getState().applyMonitorSource('DISPLAY-1', before);
     });
+  });
+
+  it('saves only the final storage limit when leaving Photography immediately', async () => {
+    const setCacheLimit = vi.fn().mockResolvedValue(undefined);
+    useAppStore.setState({ setCacheLimit });
+    await openApp();
+    await goto('Photography', /^Ian Truong Photography$/);
+    const slider = screen.getByRole('slider', { name: 'Storage limit' });
+    fireEvent.change(slider, { target: { value: String(500 * 1024 ** 2) } });
+    fireEvent.change(slider, { target: { value: String(600 * 1024 ** 2) } });
+    expect(setCacheLimit).not.toHaveBeenCalled();
+    await act(async () => {
+      fireEvent.click(nav('Library'));
+    });
+    expect(setCacheLimit).toHaveBeenCalledExactlyOnceWith(600 * 1024 ** 2);
   });
 
   it('confirms before clearing the cache and renames the history reset', async () => {
@@ -885,7 +904,7 @@ describe('Workshop page', () => {
 });
 
 describe('shell', () => {
-  it('has no breadcrumb and a labelled display picker; the drawer overlays instead of resizing the grid', async () => {
+  it('has no breadcrumb and a labelled display picker; the dialog overlays instead of resizing the grid', async () => {
     await openApp();
     expect(document.querySelector('.breadcrumb')).toBeNull();
     expect(screen.getByText('Display:')).toBeTruthy();
@@ -893,7 +912,7 @@ describe('shell', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Details for Neon Rain City' }));
     });
-    expect(document.querySelector('.inspector-scrim')).toBeTruthy();
+    expect(document.querySelector('.inspector-backdrop')).toBeTruthy();
   });
 
   it('explains why Next photo is unavailable', async () => {
@@ -993,6 +1012,7 @@ describe('status banner and photo timer', () => {
     await goto('Photography', /^Ian Truong Photography$/);
     const picker = screen.getByRole('combobox', { name: 'New photos' });
     expect(picker.textContent).toContain('48 a day');
+    expect(screen.getByText(/of 48 today/)).toBeTruthy();
     expect(screen.queryByText(/Full-resolution originals/)).toBeNull();
     fireEvent.click(picker);
     await act(async () => {
@@ -1005,6 +1025,7 @@ describe('status banner and photo timer', () => {
       fireEvent.click(screen.getByRole('option', { name: '48 a day' }));
     });
     expect(useAppStore.getState().settings!.photoDownloadsPerDay).toBe(48);
+    expect(screen.getByText(/of 48 today/)).toBeTruthy();
   });
 });
 

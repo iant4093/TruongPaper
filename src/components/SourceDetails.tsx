@@ -1,4 +1,4 @@
-// Details-drawer panels for the Photography source and for playlists, so their settings can be
+// Dialog panels for the Photography source and for playlists, so their settings can be
 // changed right there instead of on another page.
 import React, { useEffect, useState } from 'react';
 import { SkipForward, Trash2 } from 'lucide-react';
@@ -72,7 +72,7 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
     <div className="source-settings">
       <div className="settings-field">
         <span>Photos from</span>
-        {/* A dropdown: three long labels wrap unevenly as buttons in the narrow drawer. */}
+        {/* A dropdown: three long labels wrap unevenly as buttons in the dialog. */}
         <Dropdown<FilterMode>
           label="Photos from"
           value={mode}
@@ -127,10 +127,9 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
 
 export const PlaylistDetails: React.FC<{
   playlist: Playlist;
-  open?: boolean;
   onClose: () => void;
   onMore: () => void;
-}> = ({ playlist, open = true, onClose, onMore }) => {
+}> = ({ playlist, onClose, onMore }) => {
   const savePlaylist = useAppStore((s) => s.savePlaylist);
   const deletePlaylist = useAppStore((s) => s.deletePlaylist);
   const playbackNext = useAppStore((s) => s.playbackNext);
@@ -187,7 +186,7 @@ export const PlaylistDetails: React.FC<{
           <SkipForward size={14} />
         </button>
       )}
-      {open && <PlaylistEditor value={draft} onChange={setDraft} compact />}
+      <PlaylistEditor value={draft} onChange={setDraft} compact />
       <div className="inspector-buttons">
         <button
           type="button"

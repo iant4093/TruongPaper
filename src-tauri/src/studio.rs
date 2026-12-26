@@ -7,6 +7,24 @@ use crate::tray::Item;
 
 const STUDIO_LABEL: &str = "main";
 
+/// A second launch arrives in WM_COPYDATA on Windows. That callback and the tray menu
+/// must return before WebView2 can finish creating the first Studio window.
+pub fn request_open(app: &AppHandle) {
+    #[cfg(windows)]
+    {
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            // Repeated launches during a cold open should only build one "main" window.
+            static OPENING: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+            if let Some(_opening) = OPENING.try_lock() {
+                crate::main_window::show(&app);
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    crate::main_window::show(app);
+}
+
 /// Studio, built on first use. Closing it hides it: the tray keeps running.
 pub fn window(app: &AppHandle) -> Option<WebviewWindow> {
     if let Some(window) = app.get_webview_window(STUDIO_LABEL) {

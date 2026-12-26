@@ -7,6 +7,7 @@ import {
   OFFLINE_NOTICE,
   offlinePhotosForDisplay,
   photoPreviewSrc,
+  playlistPreviewSrc,
   plural,
   wallpaperPreviewSrc,
 } from '../../lib/paperFormat';
@@ -151,15 +152,6 @@ export const AllWallpapersView: React.FC<{
       ),
     [currentPhoto, photoStatus, activeMonitor, matchOrientation],
   );
-  /** A playlist tile shows its first wallpaper, or the current photo for photo-only lists. */
-  const playlistPreview = (playlist: Playlist) => {
-    const first = playlist.items.find((i) => i.kind === 'workshop');
-    const item =
-      first && first.kind === 'workshop'
-        ? wallpapers.find((w) => w.wallpaperId === first.wallpaperId)
-        : undefined;
-    return wallpaperPreviewSrc(item) ?? photoPreview;
-  };
   const installedTypes = useMemo(() => new Set(wallpapers.map((w) => w.type)), [wallpapers]);
   const filters = TYPE_FILTERS.filter(([type]) => installedTypes.has(type));
   const filter =
@@ -454,7 +446,7 @@ export const AllWallpapersView: React.FC<{
             <WallpaperCard
               id={entry.id}
               title={entry.playlist.name}
-              preview={playlistPreview(entry.playlist)}
+              preview={playlistPreviewSrc(entry.playlist, wallpapers, photoPreview)}
               kind={`Playlist · ${plural(entry.playlist.items.length, 'item')}`}
               active={
                 activeSource?.kind === 'playlist' &&

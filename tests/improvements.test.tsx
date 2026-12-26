@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// tests/improvements.test.tsx — load errors, scene report, drawer focus, library search/sort,
+// tests/improvements.test.tsx — load errors, scene report, dialog focus, library search/sort,
 // offline notice and debounced writes, against the browser-preview mock backend.
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
@@ -137,7 +137,7 @@ describe('wallpaper load errors', () => {
 });
 
 describe('scene report', () => {
-  it('lists diagnostics in a collapsed section of the details drawer', async () => {
+  it('lists diagnostics in a collapsed section of the details dialog', async () => {
     await act(async () => {
       render(<App />);
     });
@@ -160,7 +160,7 @@ describe('scene report', () => {
   });
 });
 
-describe('details drawer', () => {
+describe('details dialog', () => {
   it('focuses the close button on open, closes on Escape and returns focus to the tile', async () => {
     await act(async () => {
       render(<App />);
@@ -174,23 +174,61 @@ describe('details drawer', () => {
     await act(async () => {
       fireEvent.keyDown(close, { key: 'Escape' });
     });
-    expect(screen.queryByRole('complementary', { name: 'Wallpaper details' })).toBeNull();
+    expect(screen.queryByRole('dialog', { name: 'Wallpaper details' })).toBeNull();
     expect(document.activeElement).toBe(tile);
   });
 
-  it('adds a scrim for the overlay layout that closes the drawer', async () => {
+  it('opens with I on the focused tile and keeps focus and nested Escape inside', async () => {
+    await act(async () => {
+      render(<App />);
+    });
+    const tile = await screen.findByRole('button', {
+      name: /^Neon Rain City(, current wallpaper)?$/,
+    });
+    tile.focus();
+    fireEvent.keyDown(tile, { key: 'i' });
+    const dialog = screen.getByRole('dialog', { name: 'Wallpaper details' });
+    expect(dialog.getAttribute('aria-modal')).toBe('true');
+    const close = within(dialog).getByRole('button', { name: 'Close wallpaper details' });
+    fireEvent.keyDown(close, { key: '/' });
+    expect(document.activeElement).toBe(close);
+    fireEvent.keyDown(close, { key: 'Tab', shiftKey: true });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(close);
+    fireEvent.keyDown(document.activeElement!, { key: 'Tab' });
+    expect(document.activeElement).toBe(close);
+
+    const fit = within(dialog).getByRole('combobox', { name: 'Scene fit mode' });
+    fireEvent.click(fit);
+    fireEvent.keyDown(fit, { key: 'Escape' });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(dialog.isConnected).toBe(true);
+    const color = within(dialog).getByRole('button', { name: 'Scheme Color' });
+    fireEvent.click(color);
+    close.focus();
+    fireEvent.keyDown(close, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).not.toBe(close);
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(within(dialog).getByRole('slider', { name: 'Hue' }), { key: 'Escape' });
+    expect(color.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(color);
+    fireEvent.keyDown(color, { key: 'Escape' });
+    expect(document.activeElement).toBe(tile);
+  });
+
+  it('adds a scrim for the overlay layout that closes the dialog', async () => {
     await act(async () => {
       render(<App />);
     });
     await act(async () => {
       fireEvent.click(await screen.findByRole('button', { name: 'Details for Neon Rain City' }));
     });
-    const scrim = document.querySelector('.inspector-scrim')!;
+    const scrim = document.querySelector('.inspector-backdrop')!;
     expect(scrim).toBeTruthy();
     await act(async () => {
       fireEvent.click(scrim);
     });
-    expect(screen.queryByRole('complementary', { name: 'Wallpaper details' })).toBeNull();
+    expect(screen.queryByRole('dialog', { name: 'Wallpaper details' })).toBeNull();
   });
 });
 
@@ -246,7 +284,10 @@ describe('offline notice', () => {
       render(<App />);
     });
     await screen.findByRole('button', { name: 'Details for Neon Rain City' });
-    fireEvent.click(screen.getByRole('button', { name: 'Photography' }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Photography' }));
+      await vi.dynamicImportSettled();
+    });
     await screen.findByRole('heading', { level: 2, name: 'Ian Truong Photography' });
     expect(screen.queryByText(OFFLINE_NOTICE)).toBeNull();
     await act(async () => {

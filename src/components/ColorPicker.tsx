@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
 
 type Hsl = { hue: number; saturation: number; lightness: number };
 
@@ -66,9 +67,27 @@ export function ColorPicker({
   const panel = useRef<HTMLFormElement>(null);
   const valid = normalizeHex(draft);
   const preview = valid ?? hslToHex(hsl);
+  const close = useCallback(() => {
+    setOpen(false);
+    document.getElementById(`${id}-trigger`)?.focus();
+  }, [id]);
   useEffect(() => {
-    if (open) panel.current?.scrollIntoView?.({ block: 'nearest' });
-  }, [open]);
+    if (!open) return;
+    panel.current?.scrollIntoView?.({ block: 'nearest' });
+    const layer = pushEscapeLayer();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && isTopEscapeLayer(layer)) {
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => {
+      popEscapeLayer(layer);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open, close]);
   const setChannel = (channel: keyof Hsl, value: number) => {
     const next = { ...hsl, [channel]: value };
     setHsl(next);
@@ -78,10 +97,6 @@ export function ColorPicker({
     setDraft(value);
     const hex = normalizeHex(value);
     if (hex) setHsl(hexToHsl(hex));
-  };
-  const close = () => {
-    setOpen(false);
-    document.getElementById(`${id}-trigger`)?.focus();
   };
 
   return (
@@ -116,12 +131,6 @@ export function ColorPicker({
             if (!valid) return;
             if (valid !== current) onChange(valid);
             close();
-          }}
-          onKeyDown={(event) => {
-            if (event.key === 'Escape') {
-              event.stopPropagation();
-              close();
-            }
           }}
         >
           <label className="color-picker-channel">

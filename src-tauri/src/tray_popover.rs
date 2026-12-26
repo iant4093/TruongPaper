@@ -189,6 +189,23 @@ fn popover_contains(popover: &WebviewWindow, x: i32, y: i32) -> bool {
 }
 
 pub fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect) {
+    // WebView2 can deadlock if built inside a tray event. This applies again every time
+    // the hidden popover has been closed to reclaim memory.
+    #[cfg(windows)]
+    {
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            static TOGGLING: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+            if let Some(_toggling) = TOGGLING.try_lock() {
+                toggle_now(&app, tray_rect);
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    toggle_now(app, tray_rect);
+}
+
+fn toggle_now(app: &AppHandle, tray_rect: Rect) {
     if app
         .get_webview_window(POPOVER_LABEL)
         .is_some_and(|p| p.is_visible().unwrap_or(false))

@@ -55,6 +55,7 @@ describe('Main studio window', () => {
     for (const [key, label] of STUDIO_TABS) {
       await act(async () => {
         fireEvent.click(within(nav).getByRole('button', { name: label }));
+        await vi.dynamicImportSettled();
       });
       const heading = await screen.findByRole(
         'heading',
@@ -95,7 +96,7 @@ describe('Main studio window', () => {
       render(<App />);
     });
     await screen.findByRole('button', { name: 'Details for Neon Rain City' });
-    expect(screen.queryByRole('complementary', { name: 'Wallpaper details' })).toBeNull();
+    expect(screen.queryByRole('dialog', { name: 'Wallpaper details' })).toBeNull();
     await act(async () => {
       fireEvent.change(screen.getByRole('searchbox', { name: 'Search library' }), {
         target: { value: 'Neon' },
@@ -107,22 +108,20 @@ describe('Main studio window', () => {
     await act(async () => {
       fireEvent.click(tile);
     });
-    expect(screen.queryByRole('complementary', { name: 'Wallpaper details' })).toBeNull();
-    // The i button opens that wallpaper; the top button then offers the current one.
+    expect(screen.queryByRole('dialog', { name: 'Wallpaper details' })).toBeNull();
+    // The i button opens that wallpaper; the top button opens the current one.
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Details for Neon Rain City' }));
     });
-    expect(screen.getByRole('complementary', { name: 'Wallpaper details' })).toBeTruthy();
-    const top = () => screen.getByRole('button', { name: /^(Current wallpaper|Hide details)$/ });
-    await act(async () => {
-      fireEvent.click(top());
-    });
-    expect(top().textContent).toBe('Hide details');
-    await act(async () => {
-      fireEvent.click(top());
-    });
-    expect(screen.queryByRole('complementary', { name: 'Wallpaper details' })).toBeNull();
-    expect(top().textContent).toBe('Current wallpaper');
+    expect(screen.getByRole('dialog', { name: 'Wallpaper details' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Close wallpaper details' }));
+    const top = screen.getByRole('button', { name: 'Current wallpaper' });
+    fireEvent.click(top);
+    const dialog = screen.getByRole('dialog', { name: 'Wallpaper details' });
+    expect(within(dialog).getByText('Current on this display')).toBeTruthy();
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: 'Wallpaper details' })).toBeNull();
+    expect(document.activeElement).toBe(top);
   });
 
   it('saves scene framing from the wallpaper details without changing Photography fit', async () => {
@@ -154,7 +153,7 @@ describe('Main studio window', () => {
     }
   });
 
-  it('changes photo settings right in the Photography details drawer', async () => {
+  it('changes photo settings right in the Photography details dialog', async () => {
     await act(async () => {
       render(<App />);
     });
@@ -163,9 +162,9 @@ describe('Main studio window', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Details for Ian Truong Photography' }));
     });
-    const details = within(screen.getByRole('complementary', { name: 'Wallpaper details' }));
+    const details = within(screen.getByRole('dialog', { name: 'Wallpaper details' }));
     expect(details.getByRole('heading', { name: 'Ian Truong Photography' })).toBeTruthy();
-    // The common photo settings are right in the drawer.
+    // The common photo settings are right in the dialog.
     expect(details.getByRole('combobox', { name: 'Change photo every' })).toBeTruthy();
     const fit = details.getByRole('combobox', { name: 'Photo fit' });
     const [value, label] =
@@ -261,11 +260,12 @@ describe('Main studio window', () => {
     const current = useAppStore.getState().monitors[0].activeSource;
     try {
       fireEvent.click(studioUi.getByRole('button', { name: 'Details for Neon Rain City' }));
-      const drawer = within(studioUi.getByRole('complementary', { name: 'Wallpaper details' }));
+      const dialog = within(studioUi.getByRole('dialog', { name: 'Wallpaper details' }));
       await act(async () => {
-        fireEvent.click(drawer.getByRole('button', { name: 'Set as wallpaper' }));
+        fireEvent.click(dialog.getByRole('button', { name: 'Set as wallpaper' }));
       });
-      expect(drawer.getByText('Current on this display')).toBeTruthy();
+      expect(dialog.getByText('Current on this display')).toBeTruthy();
+      fireEvent.click(dialog.getByRole('button', { name: 'Close wallpaper details' }));
 
       await act(async () => {
         fireEvent.click(studioUi.getByRole('button', { name: 'Pause' }));

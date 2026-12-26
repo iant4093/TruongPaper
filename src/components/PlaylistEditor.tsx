@@ -1,4 +1,4 @@
-// The playlist form, shared by the Playlists page and the details drawer.
+// The playlist form, shared by the Playlists page and the details dialog.
 import React, { useCallback, useMemo, useRef } from 'react';
 import { Check } from 'lucide-react';
 import {

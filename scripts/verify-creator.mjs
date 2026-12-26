@@ -10,6 +10,7 @@ import { chromium } from 'playwright-core';
 const pid = Number(process.argv[2]);
 if (
   process.env.GITHUB_ACTIONS !== 'true' ||
+  process.env.RUNNER_ENVIRONMENT !== 'github-hosted' ||
   process.platform !== 'win32' ||
   !Number.isInteger(pid) ||
   pid <= 0
@@ -20,27 +21,43 @@ const browsers = new Map();
 const problems = [];
 // Studio and the wallpaper have separate WebView2 profiles. Find their ephemeral
 // localhost debugging ports only among the installed process's WebView2 children.
-function endpoints() {
+async function endpoints() {
+  // WebView2 records the bound port in the profile even when Windows starts
+  // the runtime through a broker and the browser isn't a direct child.
+  const local = process.env.LOCALAPPDATA;
+  const ports = new Set();
+  for (const dir of [
+    join(local, 'com.iantruong.truongpaper'),
+    join(local, 'TruongPaper', 'data', 'wallpaper-webview'),
+  ]) {
+    for (const sub of ['EBWebView', '']) {
+      const path = join(dir, sub, 'DevToolsActivePort');
+      const file = await readFile(path, 'utf8').catch(() => null);
+      const port = file?.split(/\r?\n/)[0]?.trim();
+      if (port && /^\d+$/.test(port)) ports.add(port);
+    }
+  }
+  if ([...ports].some((port) => !browsers.has(port))) return ports;
   const script = [
     "$edge = @(Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe' AND ParentProcessId=" +
       pid +
       '" | Select-Object -ExpandProperty ProcessId)',
     'netstat.exe -ano -p tcp | ForEach-Object { if ($_ -match "127\\.0\\.0\\.1:(\\d+)\\s+\\S+\\s+LISTENING\\s+(\\d+)\\s*$" -and $edge -contains [int]$Matches[2]) { $Matches[1] } }',
   ].join('\n');
-  return (
+  const fromProcess =
     execFileSync('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
       encoding: 'utf8',
       windowsHide: true,
       timeout: 12000,
-    }).match(/\d+/g) ?? []
-  );
+    }).match(/\d+/g) ?? [];
+  return new Set([...ports, ...fromProcess]);
 }
 async function webview(name, ready) {
   const end = Date.now() + 35000;
   let next = 0;
   while (Date.now() < end) {
     if (Date.now() >= next) {
-      for (const port of endpoints()) {
+      for (const port of await endpoints()) {
         if (browsers.has(port)) continue;
         const url = 'http://127.0.0.1:' + port;
         const info = await fetch(url + '/json/version', {
@@ -68,6 +85,7 @@ async function webview(name, ready) {
     }
     await delay(300);
   }
+  console.log('Debugging endpoints for the test process:', [...(await endpoints())]);
   throw Error('Did not find ' + name + ' in the installed app');
 }
 async function verifyInk(page, expected) {

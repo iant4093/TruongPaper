@@ -322,7 +322,7 @@ pub fn run(log: std::sync::Arc<error_log::ErrorLog>) {
         context
     };
     let app = main_window::with_standard_plugins(tauri::Builder::default(), |app, _args| {
-        main_window::show(app)
+        studio::request_open(app)
     })
     .plugin(
         tauri_plugin_global_shortcut::Builder::new()

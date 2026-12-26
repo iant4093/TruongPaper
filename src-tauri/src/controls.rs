@@ -265,7 +265,7 @@ pub async fn playback_next(app: AppHandle, monitor_id: String) -> Result<(), Str
 /// just show an existing window.
 #[tauri::command]
 pub async fn show_studio(app: AppHandle) {
-    crate::main_window::show(&app);
+    crate::studio::request_open(&app);
 }
 
 /// Pause every display, or resume them all when every display is already paused. This is

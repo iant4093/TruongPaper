@@ -1,8 +1,33 @@
-name: "TruongPaper: Check the bundled Steam downloader"
-description: "Check the bundled Steam downloader, run by the shared CI workflow (ci-after-build)."
+name: "TruongPaper: Check the downloader and tray startup"
+description: "Check the bundled downloader and reopen the installed Windows app after a hidden start."
 runs:
   using: composite
   steps:
     - name: Verify bundled Steam downloader starts
       shell: bash
       run: node scripts/verify-depotdownloader.mjs
+    - name: Reopen Studio after starting in the Windows tray
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        # The shared launch check just installed the app and tested a normal start.
+        $exe = Join-Path $env:LOCALAPPDATA 'TruongPaper\truongpaper.exe'
+        $app = Start-Process -FilePath $exe -ArgumentList '--autostart' -PassThru -WindowStyle Hidden
+        try {
+          Start-Sleep -Seconds 5
+          if ($app.HasExited) { throw 'The tray process exited during startup' }
+          $second = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden
+          if (!$second.WaitForExit(8000) -or $second.ExitCode -ne 0) {
+            throw 'Second launch failed to hand off to the tray process'
+          }
+          for ($i = 0; $i -lt 30; $i++) {
+            $app.Refresh()
+            if ($app.HasExited) { throw 'Tray process exited while opening Studio' }
+            if ($app.MainWindowTitle -like 'TruongPaper*' -and $app.Responding) { break }
+            Start-Sleep -Milliseconds 500
+          }
+          if ($i -eq 30) { throw 'Studio did not open and respond after the second launch' }
+          Write-Host "Reopened $($app.MainWindowTitle) in the original tray process"
+        } finally {
+          if (!$app.HasExited) { $app.Kill($true) }
+        }

@@ -158,7 +158,7 @@ where
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, event| match event.id.as_ref() {
-            OPEN_ID => crate::main_window::show(app),
+            OPEN_ID => crate::studio::request_open(app),
             QUIT_ID => crate::quit::ask_to_quit(app),
             other => on_item(app, other),
         })

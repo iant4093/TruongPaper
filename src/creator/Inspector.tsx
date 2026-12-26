@@ -1,9 +1,11 @@
-import { useState, type ReactNode } from 'react';
+import { useId, useMemo, useState, type ReactNode } from 'react';
 import { Lock, Maximize, Monitor, Settings2, SlidersHorizontal, Sparkles } from 'lucide-react';
 import { ColorPicker } from '../components/ColorPicker';
 import { Dropdown } from '../components/Dropdown';
 import {
   clamp,
+  layerOf,
+  canKey,
   dimensions,
   fonts,
   resize,
@@ -13,7 +15,6 @@ import {
   type Project,
 } from './model';
 import { poseAt } from './runtime';
-import { canKey } from './model';
 import { Alignment, Section, Reset, EffectSamples } from './Tools';
 import type { Arrange } from './arrange';
 import type { Meter } from './audio';
@@ -29,6 +30,7 @@ export function NumberField({
   onChange,
   unit,
   commitOnBlur = false,
+  reset,
 }: {
   label: string;
   value: number;
@@ -38,12 +40,15 @@ export function NumberField({
   onChange: (n: number) => void;
   unit?: string;
   commitOnBlur?: boolean;
+  reset?: number;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
+  const fieldId = useId();
   return (
-    <label className="cr-num">
-      <span>{label}</span>
+    <div className={'cr-num' + (reset !== undefined ? ' resettable' : '')}>
+      <label htmlFor={fieldId}>{label}</label>
       <input
+        id={fieldId}
         aria-label={label}
         type="number"
         min={min}
@@ -72,7 +77,14 @@ export function NumberField({
         }}
       />
       {unit && <span>{unit}</span>}
-    </label>
+      {reset !== undefined && (
+        <Reset
+          label={label}
+          disabled={Math.abs(value - reset) < 0.001}
+          reset={() => onChange(reset)}
+        />
+      )}
+    </div>
   );
 }
 
@@ -252,6 +264,8 @@ export function Inspector({
   toggleAudio,
 }: Props) {
   const pose = poseAt(l, time);
+  const { width, height } = doc;
+  const defaults = useMemo(() => layerOf(l.kind, { width, height }), [l.kind, width, height]);
   const media = l.kind === 'video' || l.kind === 'image';
   const controls: Control[] = ['visible', 'opacity'];
   if (!media) controls.push('color');
@@ -296,6 +310,7 @@ export function Inspector({
                   label="Size"
                   min={1}
                   max={2000}
+                  reset={defaults.fontSize}
                   value={l.fontSize}
                   onChange={(v) => set('fontSize', v)}
                 />
@@ -359,7 +374,7 @@ export function Inspector({
                     ['fog', 'Fog'],
                     ['sparks', 'Sparks'],
                   ]}
-                  onChange={(v) => change({ weather: v, count: v === 'fog' ? 20 : 150 })}
+                  onChange={(v) => change({ weather: v, count: v === 'fog' ? 20 : 110 })}
                 />
               </Field>
               <Slider
@@ -422,6 +437,7 @@ export function Inspector({
                   />
                   <Slider
                     label="Angle"
+                    reset={90}
                     max={360}
                     value={l.angle}
                     onChange={(v) => set('angle', v)}
@@ -463,6 +479,7 @@ export function Inspector({
                   key={field}
                   label={label}
                   min={field === 'x' || field === 'y' ? -32768 : 1}
+                  reset={defaults[field]}
                   value={pose[field]}
                   onChange={(v) => set(field, v)}
                 />
@@ -471,6 +488,7 @@ export function Inspector({
             <NumberField
               label="Rotation"
               unit="°"
+              reset={0}
               value={pose.rotation}
               onChange={(v) => set('rotation', v)}
             />

@@ -350,7 +350,10 @@ async function verifyStudio(files) {
     const gradient = $('.cr-controls input[type=checkbox]');
     if (!gradient.checked) await click(gradient);
     await hex('#0055AA', 1);
-    await fill('Angle', 125);
+    await fill('Angle value', 125);
+    assert(+field('Angle').value === 125, 'Gradient angle');
+    await click('Reset Angle');
+    assert(+field('Angle').value === 90, 'Restore gradient default');
     await click('Fill canvas');
     assert(+field('Width').value === 1920, 'Fill canvas');
     await fill('Width', 250);
@@ -361,7 +364,10 @@ async function verifyStudio(files) {
     for (const style of ['Rain', 'Snow', 'Sparks', 'Dust', 'Fog'])
       await choose('Particle style', style);
     await fill('Density value', 28);
-    await fill('Speed value', 75);
+    await click('Reset Density');
+    assert(+field('Density').value === 20, 'Restore fog density');
+    await fill('Speed value', 2.5);
+    assert(+field('Speed').value === 2.5, 'Particle speed');
     await key('F2');
     await fill('Rename layer', 'Mist');
     await mark('Layer previews, search, inline rename, groups, solo, locks and context actions');
@@ -398,6 +404,7 @@ async function verifyStudio(files) {
     await key('g', { ctrlKey: true });
     assert($('.cr-group'), 'Group shortcut');
     await key('g', { ctrlKey: true, shiftKey: true });
+    await click(row('Moon'));
     await click('Rename', await menu(row('Moon')));
     await fill('Rename layer', 'Sun');
     await click('Hide Sun');
@@ -451,8 +458,9 @@ async function verifyStudio(files) {
     await animation(title);
     await playback(title);
     await imports(title);
+    await desktop();
 
-    async function drag(el, dx, dy, mods = {}) {
+    async function drag(el, dx, dy = 0, mods = {}) {
       // Synthetic DOM pointer events have no OS capture target. Route moves
       // to the actual capturing element, keeping every app handler intact.
       const b = rect(el);
@@ -733,6 +741,45 @@ async function verifyStudio(files) {
       assert(frames > 60 && worst < 3000 && !$('.cr-problem'), 'Preview stalled');
       await click('Exit preview');
       await back();
+    }
+    async function desktop() {
+      await mark('Checking paused apply, resume and live edits on the native desktop');
+      await ipc('settings_update', {
+        settings: { pauseOnFullscreen: false, pauseOnMaximized: false, batteryPolicy: 'continue' },
+      });
+      await click('New wallpaper');
+      await fill('Project title', 'Live sample');
+      await click('Add shape');
+      await click('Fill canvas');
+      await hex('#242FC1');
+      await saved();
+      const { wallpaperId } = await project('Live sample');
+      await ipc('playback_set_paused', { monitorId: null, paused: true });
+      await click('Set wallpaper');
+      await wait(() => button('Applied · paused'), 'paused display status', 16000);
+      await ipc('playback_set_paused', { monitorId: null, paused: false });
+      await wait(() => button('Live on desktop'), 'active display status');
+      const confirm = async (rgb) => {
+        await report(rgb, 'pixel');
+        await wait(() => window.__verifiedPixel === rgb, 'wallpaper colors ' + rgb, 15000);
+      };
+      await confirm('242fc1');
+      await hex('#12B745');
+      await saved();
+      await confirm('12b745');
+      const monitors = await ipc('monitors_list');
+      const monitor = monitors.find((m) => m.activeWallpaperId === wallpaperId);
+      assert(monitor, 'No monitor owns applied project');
+      await ipc('monitor_apply_wallpaper', {
+        monitorId: monitor.monitorId,
+        source: { kind: 'none' },
+      });
+      assert(
+        !(await ipc('monitors_list')).some((m) => m.activeWallpaperId === wallpaperId),
+        'Live wallpaper did not detach',
+      );
+      await back();
+      await mark('Paused apply, resume, live color changes and detaching passed');
     }
     async function imports() {
       await click('Import');

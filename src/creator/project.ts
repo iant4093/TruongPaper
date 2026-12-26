@@ -103,6 +103,7 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
   const [history] = useState(() => new History(session.project));
   const [doc, setDoc] = useState(session.project);
   const [dir, setDir] = useState(session.installDir);
+  const [missingFiles, setMissingFiles] = useState(session.missing);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(session.saved ? session.project : null);
@@ -147,14 +148,13 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
     window.clearTimeout(saveTimer.current);
     if (inFlight.current) return inFlight.current;
     if (written.current === history.doc) return;
-    if (missingMedia(history.doc, session.missing).length)
-      throw new Error('Relink or remove missing media before saving.');
     setSaving(true);
     setError('');
     const write = async () => {
       while (written.current !== history.doc) {
         const project = history.doc;
-        if (missingMedia(project, session.missing).length) break;
+        if (missingMedia(project, missingFiles).length)
+          throw new Error('Relink or remove missing media before saving.');
         const item = await invoke<WallpaperItem>('creator_save', {
           wallpaperId: session.wallpaperId,
           project: { ...project, title: project.title.trim() || 'Untitled wallpaper' },
@@ -177,7 +177,21 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
       }
     };
     inFlight.current = write()
-      .catch((err) => {
+      .catch(async (err) => {
+        // Media can disappear after opening (for instance a synced folder).
+        // Ask the host to check the current snapshot, including unsaved layers.
+        if (
+          history.doc.layers.some((l) => l.asset) &&
+          !missingMedia(history.doc, missingFiles).length
+        ) {
+          const check = await invoke<Session>('creator_open', {
+            wallpaperId: session.wallpaperId,
+            copy: false,
+            draft: history.doc,
+          }).catch(() => null);
+          if (check?.missing?.length)
+            setMissingFiles((old) => [...new Set([...(old ?? []), ...check.missing!])]);
+        }
         setError(errorMessage(err));
         throw err;
       })
@@ -186,17 +200,17 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
         setSaving(false);
       });
     return inFlight.current;
-  }, [history, session.wallpaperId, session.missing, canvas]);
+  }, [history, session.wallpaperId, missingFiles, canvas]);
   useEffect(() => {
     if (doc === written.current || inFlight.current) return;
     if (!written.current && draftTimer.current === undefined) checkpoint();
-    if (missingMedia(doc, session.missing).length) return;
+    if (missingMedia(doc, missingFiles).length) return;
     saveTimer.current = window.setTimeout(
       () => void flush().catch(() => {}),
       written.current && !backupFailed ? 650 : 80,
     );
     return () => window.clearTimeout(saveTimer.current);
-  }, [doc, flush, checkpoint, session.missing, backupFailed]);
+  }, [doc, flush, checkpoint, missingFiles, backupFailed]);
   useEffect(() => {
     const persist = () => {
       checkpoint();
@@ -220,6 +234,7 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
   };
   return {
     doc,
+    missingFiles,
     allowPreview,
     backupFailed,
     discard,

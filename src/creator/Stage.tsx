@@ -308,7 +308,8 @@ export function Stage({
       return;
     }
     const poses = new Map(group.map((l) => [l.id, poseAt(l, time)]));
-    const pose = group.length === 1 ? poses.get(id)! : enclosing([...poses.values()].map(bounds));
+    const pose =
+      group.length === 1 ? poses.get(group[0].id)! : enclosing([...poses.values()].map(bounds));
     e.currentTarget.setPointerCapture(e.pointerId);
     drag.current = {
       handle: handle ?? 'move',

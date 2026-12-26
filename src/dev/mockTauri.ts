@@ -3,7 +3,7 @@
 // opened at http://localhost:1420 without the Tauri shell and implements every
 // command with in-memory sample data so the whole studio is interactive.
 import { newId, blank, layerOf, type Project } from '../creator/model';
-import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
+import { mockConvertFileSrc, mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 import type {
   AppSettings,
   FilterMode,
@@ -1236,6 +1236,7 @@ export function installBrowserPreviewMocksIfNeeded(): void {
   }
 
   mockWindows('main', 'tray-popover');
+  mockConvertFileSrc('windows');
 
   // Minimal event bus (instead of mockIPC's `shouldMockEvents`, whose unlisten
   // leaves stale handler ids behind and logs "Couldn't find callback id").

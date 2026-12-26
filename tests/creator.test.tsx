@@ -28,11 +28,22 @@ import {
   withProperties,
 } from '../src/creator/runtime';
 import { templates } from '../src/creator/templates';
-import { transform } from '../src/creator/Stage';
+import { transform, transformGroup, zoomAt, resetCamera } from '../src/creator/Stage';
+import {
+  arrange,
+  bounds,
+  cloneLayers,
+  enclosing,
+  groupLayers,
+  reorderLayers,
+  snapMove,
+  ungroup,
+} from '../src/creator/arrange';
+import { readDraft, writeDraft } from '../src/creator/draft';
 import { captureKeys, refs, placeKeys, deleteKeys } from '../src/creator/keyframes';
 import { CanvasSettings } from '../src/creator/Inspector';
 import { Editor } from '../src/creator/Editor';
-import { History } from '../src/creator/project';
+import { fresh, History, missingMedia } from '../src/creator/project';
 
 const initial = useAppStore.getState();
 beforeAll(() => {
@@ -58,10 +69,76 @@ beforeAll(() => {
 });
 afterEach(() => {
   cleanup();
+  localStorage.clear();
   useAppStore.setState(initial, true);
 });
 
 describe('Creator data and player', () => {
+  it('snaps screen-space edges, centres, grid and equal gaps without changing zoom focus', () => {
+    const p = blank();
+    const layer = layerOf('shape', p, { x: 100, y: 120, width: 60, height: 40 });
+    const left = bounds(layer),
+      right = bounds({ ...layer, x: 400 });
+    expect(snapMove({ ...layer, x: 249 }, [left, right], p, 1, 0)).toMatchObject({
+      x: 250,
+      guides: expect.arrayContaining([expect.objectContaining({ gap: true, at: 130 })]),
+    });
+    expect(snapMove({ ...layer, x: 702 }, [left, right], p, 1, 0).x).toBe(700);
+    expect(snapMove({ ...layer, x: 33 }, [], p, 1, 0).x).toBe(30);
+    expect(snapMove({ ...layer, x: 33 }, [], p, 2, 0).x).toBe(33);
+    expect(snapMove({ ...layer, x: 958, y: 541 }, [], p, 1, 0)).toMatchObject({ x: 960, y: 540 });
+    expect(snapMove({ ...layer, x: 317 }, [], p, 1, 80).x).toBe(320);
+    expect(zoomAt(resetCamera, 2, 140, 80)).toEqual({ zoom: 2, x: -140, y: -80 });
+    expect(zoomAt(zoomAt(resetCamera, 2, 140, 80), 1, 140, 80)).toEqual(resetCamera);
+    expect(zoomAt(resetCamera, 50).zoom).toBe(8);
+  });
+  it('arranges rotated bounds, moves groups together and leaves locked layers untouched', () => {
+    const p = blank();
+    p.layers = [100, 140, 500, 550].map((x, i) =>
+      layerOf('shape', p, {
+        x,
+        y: 140,
+        width: 70,
+        height: 30,
+        rotation: i === 1 ? 90 : 0,
+        locked: i === 3,
+      }),
+    );
+    const ids = p.layers.map((l) => l.id);
+    const aligned = arrange(p, ids, 0, 'left');
+    expect(aligned.layers.map((l) => Math.round(l.x))).toEqual([100, 80, 100, 550]);
+    const spread = arrange(p, ids, 0, 'space-x');
+    expect(spread.layers[1].x).toBeCloseTo(300);
+    const two = [p.layers[0], p.layers[2]];
+    const box = enclosing(two.map(bounds));
+    const poses = new Map(two.map((l) => [l.id, poseOf(l)]));
+    const rotate = transformGroup(poses, box, { rotation: 90 });
+    expect(rotate.get(ids[0])?.x).toBeCloseTo(300);
+    expect(rotate.get(ids[0])?.y).toBeCloseTo(-60);
+    const grow = transformGroup(poses, box, { width: box.width * 2, height: box.height * 2 });
+    expect(grow.get(ids[2])).toMatchObject({ x: 700, width: 140, height: 60 });
+    expect(groupLayers(p, ids)).toBe(p);
+    const grouped = groupLayers(p, ids.slice(0, 2), 'pair');
+    expect(reorderLayers(grouped, [ids[3]], 0)).toBe(grouped);
+    const ordered = reorderLayers(grouped, [ids[2]], 1);
+    expect(ordered.layers.map((l) => l.id)).toEqual([ids[2], ids[0], ids[1], ids[3]]);
+    const copy = cloneLayers(grouped, ids.slice(0, 2))!;
+    expect(copy.doc.layers[4].group).toBe(copy.doc.layers[5].group);
+    expect(copy.doc.layers[4].group).not.toBe('pair');
+    expect(ungroup(grouped, [ids[0]]).layers.every((l) => !l.group)).toBe(true);
+  });
+  it('validates group ownership and key channels in imported data', () => {
+    const p = blank();
+    const l = layerOf('shape', p);
+    expect(() => readProject({ ...p, layers: [{ ...l, group: 'absent' }] })).toThrow();
+    const bad = JSON.parse(JSON.stringify(setKey(l, 0)));
+    bad.keys[0].tracks = ['no-such-track'];
+    expect(() => readProject({ ...p, layers: [bad] })).toThrow();
+    expect(() => readProject({ ...p, layers: [{ ...l, group: 'constructor' }] })).toThrow();
+    expect(
+      missingMedia({ ...p, layers: [{ ...l, kind: 'image', asset: 'a.png' }] }, ['a.png', 'b.png']),
+    ).toEqual(['a.png']);
+  });
   it('keeps independent tracks, per-track easing and selected ranges across a round trip', () => {
     const p = blank();
     let l = layerOf('text', p, { x: 0, opacity: 100 });
@@ -284,7 +361,168 @@ describe('Creator data and player', () => {
 const show = () =>
   render(<CreatorView request={null} onConsumed={() => {}} onEditing={() => {}} />);
 const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+const api21 = () =>
+  (
+    window as unknown as {
+      __TAURI_INTERNALS__: {
+        invoke(cmd: string, args?: Record<string, unknown>): Promise<unknown>;
+      };
+    }
+  ).__TAURI_INTERNALS__;
+const input21 = (label: string, value: string) => {
+  const el = screen.getByLabelText(label);
+  fireEvent.change(el, { target: { value } });
+  fireEvent.blur(el);
+};
 describe('Creator workflow', () => {
+  it('retains a recoverable draft across teardown and clears it only after a native save', async () => {
+    const session = { ...fresh(blank('Saved title')), saved: true };
+    render(<Editor session={session} exit={() => {}} />);
+    input21('Project title', 'New draft');
+    expect(readDraft()?.project.title).toBe('New draft');
+    cleanup();
+    show();
+    expect(screen.getByText('New draft')).toBeTruthy();
+    click('Recover project');
+    await screen.findByText('Saved');
+    expect((screen.getByLabelText('Project title') as HTMLInputElement).value).toBe('New draft');
+    expect(readDraft()).toBeNull();
+    expect(
+      useAppStore.getState().wallpapers.find((w) => w.wallpaperId === session.wallpaperId)?.title,
+    ).toBe('New draft');
+  });
+  it('does not reopen a draft outside a managed project', () => {
+    writeDraft('local:../imported', blank());
+    expect(readDraft()).toBeNull();
+  });
+  it('relinks all references without touching unrelated files and disables exporting until resolved', async () => {
+    const p = blank('Missing pictures');
+    p.layers = ['a', 'a', 'b'].map((name, i) =>
+      layerOf('image', p, { asset: name + '.png', locked: i === 1 }),
+    );
+    const session = { ...fresh(p), installDir: '/managed', saved: true, missing: ['a.png'] };
+    const api = api21(),
+      invoke = api.invoke;
+    const ipc = vi.spyOn(api, 'invoke').mockImplementation(async (cmd, args) => {
+      if (cmd === 'plugin:dialog|open') return 'new image.png';
+      if (cmd === 'creator_add_asset') return 'linked.png';
+      return invoke(cmd, args);
+    });
+    try {
+      render(<Editor session={session} exit={() => {}} />);
+      expect(
+        (screen.getByRole('button', { name: 'Export project' }) as HTMLButtonElement).disabled,
+      ).toBe(true);
+      click('Relink');
+      await waitFor(() => expect(screen.queryByText('Relink')).toBeNull());
+      expect(readDraft()?.project.layers.map((l) => l.asset)).toEqual([
+        'linked.png',
+        'linked.png',
+        'b.png',
+      ]);
+      click('Undo');
+      expect(screen.getByText('Relink')).toBeTruthy();
+      click('Redo');
+      fireEvent.keyDown(document.body, { key: 's', ctrlKey: true });
+      await screen.findByText('Saved');
+      expect(ipc.mock.calls.filter(([c]) => c === 'creator_save')).toHaveLength(1);
+    } finally {
+      ipc.mockRestore();
+    }
+  });
+  it('detects missing files when media disappears during editing', async () => {
+    const p = blank('Lost file');
+    p.layers = [layerOf('image', p, { asset: 'lost.png' })];
+    const session = { ...fresh(p), installDir: '/managed', saved: true };
+    const api = api21(),
+      invoke = api.invoke;
+    const ipc = vi.spyOn(api, 'invoke').mockImplementation(async (cmd, args) => {
+      if (cmd === 'creator_save') throw Error('Cannot read lost.png');
+      if (cmd === 'creator_open') return { ...session, missing: ['lost.png'] };
+      return invoke(cmd, args);
+    });
+    try {
+      render(<Editor session={session} exit={() => {}} />);
+      input21('Project title', 'Now edited');
+      fireEvent.keyDown(document.body, { key: 's', ctrlKey: true });
+      await screen.findByText('Relink');
+      expect(readDraft()?.project.title).toBe('Now edited');
+    } finally {
+      ipc.mockRestore();
+    }
+  });
+  it('previews the selected display aspect and reports a paused wallpaper accurately', async () => {
+    await useAppStore.getState().refreshLive();
+    const session = { ...fresh(blank()), saved: true };
+    const first = useAppStore.getState().monitors[0];
+    useAppStore.setState({
+      monitors: [
+        {
+          ...first,
+          width: 1080,
+          height: 1920,
+          userPaused: true,
+          activeWallpaperId: session.wallpaperId,
+        },
+      ],
+    });
+    const { container } = render(<Editor session={session} exit={() => {}} />);
+    expect(screen.getByText('Applied · paused')).toBeTruthy();
+    click('Preview');
+    const c = container.querySelector<HTMLCanvasElement>('.cr-art canvas')!;
+    expect(c.width / c.height).toBeCloseTo(1080 / 1920);
+    click('Exit preview');
+    expect(c.width / c.height).toBeCloseTo(1920 / 1080);
+  });
+  it('drives all three live bands from stereo frames and releases the monitor when switching to a pulse', async () => {
+    const p = blank();
+    p.layers = [layerOf('shape', p, { audio: 50 })];
+    const api = api21(),
+      invoke = api.invoke;
+    const ipc = vi.spyOn(api, 'invoke').mockImplementation(async (cmd, args) => {
+      if (cmd === 'creator_audio_sample')
+        return Array.from(
+          { length: 128 },
+          (_, i) => [0.04, 0.25, 0.64][i % 64 < 8 ? 0 : i % 64 < 32 ? 1 : 2],
+        );
+      return invoke(cmd, args);
+    });
+    try {
+      render(<Editor session={{ ...fresh(p), saved: true }} exit={() => {}} />);
+      click('Shape');
+      click('Effects');
+      click('Monitor system audio');
+      await screen.findByText('Listening to system output');
+      for (const [band, value] of Object.entries({ bass: 0.2, mid: 0.5, treble: 0.8 }))
+        expect((screen.getByLabelText(band + ' level') as HTMLMeterElement).value).toBeCloseTo(
+          value,
+        );
+      click('Test with a pulse');
+      expect(screen.queryByText('Listening to system output')).toBeNull();
+      expect(
+        ipc.mock.calls.some(([cmd, args]) => cmd === 'creator_audio_sample' && args?.stop === true),
+      ).toBe(true);
+    } finally {
+      ipc.mockRestore();
+    }
+  });
+  it('keeps the playhead proportional and never deletes stale timeline selections', () => {
+    const p = blank();
+    p.layers = [
+      setKey(layerOf('text', p, { name: 'First' }), 2000),
+      setKey(layerOf('text', p, { name: 'Second' }), 3000),
+    ];
+    render(<Editor session={{ ...fresh(p), saved: true }} exit={() => {}} />);
+    click('First');
+    click('Expand timeline');
+    fireEvent.click(screen.getByLabelText('First Position Keyframe at 2.00s'));
+    expect((screen.getByLabelText('Delete keys') as HTMLButtonElement).disabled).toBe(false);
+    click('Canvas settings');
+    input21('Duration', '60');
+    expect((screen.getByLabelText('Time in seconds') as HTMLInputElement).value).toBe('12');
+    expect((screen.getByLabelText('Delete keys') as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByLabelText('First Keyframe at 12.00s')).toBeTruthy();
+  });
   it.each(['button', 'keyboard'])(
     'snaps the playhead and new key together via %s while playing',
     async (method) => {

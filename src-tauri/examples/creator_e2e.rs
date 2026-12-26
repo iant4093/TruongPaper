@@ -98,6 +98,51 @@ fn remove_fixture() {
     panic!("The recovery fixture wasn't saved, or the interrupted change reached disk");
 }
 
+// Sample the actual wallpaper webview. No test API is installed in wallpaper
+// pages, which have a different permission set from Studio.
+fn check_desktop(app: &AppHandle, expected: &str) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut last = String::new();
+    let probe = r#"(() => {
+      const c = document.querySelector('canvas');
+      if (!c || !window.__truongpaper_creator_update) return 0;
+      const rgba = c.getContext('2d').getImageData(Math.floor(c.width/2), Math.floor(c.height/2), 1, 1).data;
+      return rgba[0]*65536 + rgba[1]*256 + rgba[2];
+    })()"#;
+    while Instant::now() < deadline {
+        for (label, window) in app.webview_windows() {
+            if !label.starts_with("wallpaper-") {
+                continue;
+            }
+            let (tx, rx) = mpsc::channel();
+            if window
+                .eval_with_callback(probe, move |value| {
+                    let _ = tx.send(value);
+                })
+                .is_err()
+            {
+                continue;
+            }
+            if let Ok(value) = rx.recv_timeout(Duration::from_millis(900)) {
+                if let Ok(pixel) = value.trim_matches('"').parse::<u32>() {
+                    let color = format!("{pixel:06x}");
+                    if color.eq_ignore_ascii_case(expected) {
+                        let main = app.get_webview_window("main").unwrap();
+                        main.eval(format!("window.__verifiedPixel='{color}'"))
+                            .unwrap();
+                        println!("Creator E2E confirmed desktop #{color} on {label}");
+                        return;
+                    }
+                }
+                last = value;
+            }
+        }
+        thread::sleep(Duration::from_millis(160));
+    }
+    eprintln!("Desktop did not render #{expected}, last RGB value {last}");
+    std::process::exit(1);
+}
+
 fn drive(app: AppHandle, root: PathBuf, phase: String) {
     let (tx, rx) = mpsc::channel();
     app.listen("creator-test", move |event| {
@@ -122,7 +167,15 @@ fn drive(app: AppHandle, root: PathBuf, phase: String) {
                     message["detail"].as_str().unwrap_or_default()
                 );
                 match message["status"].as_str().unwrap_or_default() {
-                    "fail" => std::process::exit(1),
+                    "fail" => {
+                        let message = message["detail"].as_str().unwrap_or_default();
+                        println!(
+                            "::error file=scripts/verify-studio.js::{}",
+                            message.lines().next().unwrap_or_default()
+                        );
+                        std::process::exit(1);
+                    }
+                    "pixel" => check_desktop(&app, message["detail"].as_str().unwrap()),
                     "interrupt" if phase == "edit" => {
                         // Terminate before the 650ms autosave, without a pagehide or close.
                         thread::sleep(Duration::from_millis(275));

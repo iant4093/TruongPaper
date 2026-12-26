@@ -92,7 +92,32 @@ export function Timeline({
   const scroll = useRef<HTMLDivElement>(null);
   const rail = useRef<HTMLDivElement>(null);
   const focus = useRef<HTMLDivElement>(null);
+  // Edits from the inspector, a layer switch or undo can remove keys
+  // without going through this timeline. Never act on stale references.
+  useLayoutEffect(() => {
+    setSelection((prev) => {
+      if (!prev.length) return prev;
+      const next = prev.filter((r) => {
+        const row = doc.layers.find((l) => l.id === r.id);
+        const key = row?.keys.find((k) => k.time === r.time);
+        return !!key && tracksOf(key).includes(r.track);
+      });
+      if (!next.some((r) => r.id === layer?.id)) return [];
+      return next.length === prev.length ? prev : next;
+    });
+  }, [doc, layer?.id]);
   const keys = layer?.keys ?? [];
+  const animatedTracks = tracks.filter((track) =>
+    keys.some((key) => tracksOf(key).includes(track)),
+  );
+  const autoKey = currentTrack ? animatedTracks.includes(currentTrack) : keys.length > 0;
+  const targetTrack = currentTrack
+    ? names[currentTrack]
+    : animatedTracks.length === 1
+      ? names[animatedTracks[0]]
+      : animatedTracks.length === tracks.length
+        ? 'Transform'
+        : animatedTracks.length + ' tracks';
   const active = keys.find((k) => k.time === time);
   const k = currentTrack && active && !tracksOf(active).includes(currentTrack) ? undefined : active;
   const prev = keys.filter((k) => k.time < time).at(-1),
@@ -170,10 +195,10 @@ export function Timeline({
         ? rest
         : [...rest, ...hits]
       : hits;
+    if (l.id !== layer?.id) select(l.id);
     setSelection(chosen);
     setTrack(track);
     setMessage('');
-    if (l.id !== layer?.id) select(l.id);
     seek(key.time);
     return chosen;
   };
@@ -193,8 +218,8 @@ export function Timeline({
       let chosen = selection;
       if (!multi && refs(l.id, key, track).every((r) => selected.has(keyToken(r)))) {
         seek(key.time);
-        setTrack(track);
         select(l.id);
+        setTrack(track);
       } else chosen = pick(l, key, track, multi);
       if (multi || l.locked || chosen.some((r) => doc.layers.find((l) => l.id === r.id)?.locked))
         return;
@@ -272,6 +297,13 @@ export function Timeline({
                 className="cr-icon"
                 aria-label={(onKey ? 'Remove ' : 'Add ') + (track ? name : l.name) + ' key'}
                 disabled={l.locked || !canKey(l, time)}
+                title={
+                  l.locked
+                    ? 'Unlock this layer to animate it'
+                    : !canKey(l, time)
+                      ? 'This layer has 200 keys'
+                      : (onKey ? 'Remove ' : 'Add ') + (track ? name : l.name) + ' key'
+                }
                 onClick={() => {
                   select(l.id);
                   setTrack(track);
@@ -294,7 +326,7 @@ export function Timeline({
                   data-frame={key.time}
                   className={'cr-marker' + (picked ? ' picked' : '')}
                   aria-label={expanded ? l.name + ' ' + text : text}
-                  title={text + ' · ' + (track ? curveOf(key, track) : key.ease)}
+                  title={text + ' · ' + curveOf(key, track ?? tracksOf(key)[0])}
                   style={{ left: 'clamp(9px, ' + (key.time / duration) * 100 + '%, 100% - 9px)' }}
                   aria-pressed={time === key.time}
                   onClick={(e) => {
@@ -436,14 +468,21 @@ export function Timeline({
         />
       </div>
       <div className="cr-key-tools">
-        <span className={limit ? 'cr-limit' : keys.length ? 'cr-auto' : ''}>
+        <span
+          className={limit ? 'cr-limit' : autoKey && !layer?.locked ? 'cr-auto' : ''}
+          title={
+            autoKey
+              ? 'Auto-key records edits to ' + animatedTracks.map((t) => names[t]).join(', ')
+              : 'Add a key on a track to animate it.'
+          }
+        >
           {limit
             ? '200 keys · edit an existing key'
             : layer?.locked
               ? 'Layer locked'
-              : keys.length
-                ? 'Auto-key · ' + (currentTrack ? names[currentTrack] : 'Transform')
-                : 'Add a key to animate'}
+              : autoKey
+                ? 'Auto-key · ' + targetTrack
+                : 'Add a key to animate' + (currentTrack ? ' ' + names[currentTrack] : '')}
         </span>
         <span className="cr-grow" />
         {expanded && (

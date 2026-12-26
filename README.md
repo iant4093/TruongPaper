@@ -46,11 +46,14 @@ TruongPaper draws wallpapers behind your desktop icons on every display: photos 
 
 ## Make a wallpaper
 
-1. Open **Creator** and choose a preset or **New wallpaper**. Drag in an image or video. Add text, shapes or particles above it.
-2. Select a layer on the canvas or in the list. Drag to position it, resize from a corner or rotate with the handle above it. Lock a finished layer to keep it in place.
-3. Press **K** to set a keyframe. Move the playhead and change the position, size, rotation or opacity to create the next one. Drag a diamond to retime it. Use **Space** to watch the loop.
-4. In **Effects**, try pointer depth, water, light, bloom or audio response. Use **Controls** to expose a layer’s settings in the Library. A saved Library override takes precedence over that layer’s default.
-5. Check **Preview**, select a display and choose **Set wallpaper**. While the project is active on that display, saved edits appear there automatically.
+1. Open **Creator**. Try **Guided tour** to animate your first title, start with a preset or choose **New wallpaper**. Drag in images or videos and add text, shapes or particles.
+2. Use the wheel to zoom around the pointer. Hold **Space** and drag to pan. **Fit and recenter** restores the view. Turn on the grid or snapping for alignment and equal spacing. Hold **Alt** to drag freely.
+3. Select a layer on the canvas or in the stack. Drag a corner to resize or the handle above it to rotate. Double-click a name to rename it. Use **Ctrl** (Mac **⌘**) and click to select several layers, or **Shift** and click for a range. Right-click for grouping, solo, lock and other actions. Solo only changes your editing view.
+4. Press **K** to set a keyframe. Move the playhead and edit the layer to record another. Expand the timeline to animate position, size, rotation and opacity independently. Only keyed properties record changes over time. Shift-click diamonds to select several, then drag, copy, paste or delete them together. Type a time in seconds for precise placement. Use **Space** for playback.
+5. In **Effects**, try a sample, set a precise value or reset an effect. **Monitor system audio** uses system output while the editor is visible. macOS needs a loopback device such as BlackHole. **Test with a pulse** works without a device. **Controls** lets you choose the settings exposed in the Library.
+6. Choose a display and open **Preview** to check its actual crop and saved Library overrides. Use **Fullscreen** for an unobstructed view. Press **Esc** to leave fullscreen and again to return to editing. **Set wallpaper** applies the project. Saved edits update that display automatically.
+
+Drag either panel edge to resize it or double-click to reset. Creator remembers the layout. After an interruption, choose **Recover project** to resume an unsaved draft. If a project file is missing, **Relink** replaces that media in all of its layers. Saving and exporting resume once all references are resolved.
 
 Projects save locally in the Library. Duplicate a project to try a different direction. **Export** creates a portable folder with the editable document, web player and referenced media. Keep the folder together and import it on another computer with **Creator → Import**. Video layers loop silently and need a codec the system webview can play.
 

@@ -126,6 +126,62 @@ async function verifyInk(page, expected) {
   );
   throw Error(page.url() + ' expected ' + expected + ' but saw ' + JSON.stringify(rgb));
 }
+async function directManipulation(page) {
+  const art = page.locator('.cr-art canvas');
+  await art.waitFor();
+  const canvas = await art.boundingBox();
+  assert.ok(canvas?.width > 200 && canvas.height > 100, 'Visible editor canvas');
+  const x = Math.round(canvas.x + canvas.width / 2);
+  const y = Math.round(canvas.y + canvas.height / 2);
+  const field = (name) => page.getByLabel(name, { exact: true });
+  const button = (name) => page.getByRole('button', { name, exact: true });
+  const down = async (x, y) => {
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+  };
+  await down(x, y);
+  await page.mouse.move(x + 45, y + 1, { steps: 5 });
+  await page.locator('.cr-guide-y').waitFor({ timeout: 3000 });
+  await page.mouse.up();
+  assert.ok(Number(await field('X').inputValue()) > 960, 'Shape moved');
+  assert.equal(Number(await field('Y').inputValue()), 540, 'Snapped to center');
+  await button('Undo').click();
+  assert.equal(Number(await field('X').inputValue()), 960, 'One undo for whole drag');
+  await page.mouse.move(x, y);
+  await page.mouse.wheel(0, -120);
+  await page.waitForFunction(
+    (width) => document.querySelector('.cr-art').getBoundingClientRect().width > width + 5,
+    canvas.width,
+  );
+  await button('Fit and recenter').click();
+  await page.locator('.cr-stage').focus();
+  await page.keyboard.down('Space');
+  await down(x, y);
+  await page.mouse.move(x + 36, y + 30, { steps: 5 });
+  await page.mouse.up();
+  await page.keyboard.up('Space');
+  const shifted = await art.boundingBox();
+  assert.ok(shifted && Math.abs(shifted.x - canvas.x - 36) < 2, 'Space-drag pans canvas');
+  assert.equal(Number(await field('X').inputValue()), 960, 'Pan left shape unchanged');
+  await button('Fit and recenter').click();
+  const handle = field('Resize layers');
+  const divider = await handle.boundingBox();
+  const before = Number(await handle.getAttribute('aria-valuenow'));
+  await down(divider.x + divider.width / 2, divider.y + 50);
+  await page.mouse.move(divider.x + divider.width / 2 + 20, divider.y + 50, { steps: 4 });
+  await page.mouse.up();
+  assert.ok(Number(await handle.getAttribute('aria-valuenow')) > before, 'Panel resize');
+  await handle.dblclick();
+  await page.mouse.click(x, y, { button: 'right' });
+  await page.getByRole('menuitem', { name: 'Rename', exact: true }).click();
+  await field('Rename layer').fill('Backdrop');
+  await field('Rename layer').press('Enter');
+  await button('Hide Backdrop').waitFor();
+  console.log(
+    'Real mouse snap, grouped undo, zoom, Space drag, panel resize, context menu and inline rename passed',
+  );
+}
+
 async function test() {
   const root = await mkdtemp(join(tmpdir(), 'Creator E2E '));
   const app = await webview(
@@ -143,6 +199,7 @@ async function test() {
   await click('New wallpaper');
   await field('Project title').fill(title);
   await click('Add shape');
+  await directManipulation(app);
   await click('Add text');
   await field('Text content').fill('Good morning');
   await click('Add keyframe');

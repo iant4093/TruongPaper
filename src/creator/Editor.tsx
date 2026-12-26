@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Grid3X3,
@@ -105,6 +105,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
     saving,
     discard,
     backupFailed,
+    missingFiles,
     allowPreview,
   } = useProject(session, canvas);
   const [ids, pick] = useState<string[]>([]);
@@ -140,7 +141,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
   const userProps = useAppStore(
     (s) => s.wallpapers.find((w) => w.wallpaperId === session.wallpaperId)?.userProperties,
   );
-  const missing = useMemo(() => missingMedia(doc, session.missing), [doc, session.missing]);
+  const missing = useMemo(() => missingMedia(doc, missingFiles), [doc, missingFiles]);
   const broken = doc.layers.find((l) => l.asset && missing.includes(l.asset));
   allowPreview.current = !preview && !solo.length && !broken;
   const stageDoc = useMemo(() => {
@@ -160,6 +161,13 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
   const live = !!monitor && monitor.activeWallpaperId === session.wallpaperId;
   const selectMonitor = useAppStore((s) => s.selectMonitor);
   const applySource = useAppStore((s) => s.applyMonitorSource);
+  const lastDuration = useRef(doc.duration);
+  useLayoutEffect(() => {
+    const previous = lastDuration.current;
+    if (previous === doc.duration) return;
+    lastDuration.current = doc.duration;
+    setTime((ms) => Math.round((loopTime(ms, previous) * doc.duration) / previous));
+  }, [doc.duration]);
   const playerTime = useRef(time);
   playerTime.current = time;
 
@@ -224,7 +232,10 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
   }, []);
   const setPreviewMode = (on: boolean) => {
     if (!on && fullscreen) void toggleFullscreen(false);
-    if (on) setTour(false);
+    if (on) {
+      setTour(false);
+      setDemo(false);
+    }
     setPreview(on);
     setPlaying(on);
   };
@@ -393,7 +404,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
     });
   const addFiles = async (paths: string[], existing?: Layer) => {
     const relink = existing?.asset && missing.includes(existing.asset);
-    if (!broken) await flush();
+    if (!broken && !dir) await flush();
     let count = doc.layers.length;
     for (const path of paths) {
       if (!existing && count >= MAX_LAYERS)
@@ -654,7 +665,9 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
               className="button button-primary"
               title={
                 live
-                  ? 'Saved edits update this display automatically'
+                  ? monitor.userPaused
+                    ? 'Resume playback on this display to see your edits'
+                    : 'Saved edits update this display automatically'
                   : 'Apply to the selected display and keep edits live'
               }
               onClick={apply}
@@ -878,14 +891,19 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
             onText={() => {
               if (!panels.inspector) panels.toggle('inspector');
               setPane('layer');
-              requestAnimationFrame(() => document.getElementById('creator-text')?.focus());
+              requestAnimationFrame(() => {
+                const input = document.getElementById('creator-text');
+                const section = input?.closest('details');
+                if (section) section.open = true;
+                input?.focus();
+              });
             }}
           />
           {!preview && (
             <Timeline
               doc={doc}
               playing={playing}
-              time={position}
+              time={at}
               layer={layer}
               change={edit}
               select={select}
@@ -937,7 +955,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
                 key={layer.id}
                 doc={doc}
                 layer={layer}
-                time={position}
+                time={at}
                 pane={pane}
                 setPane={setPane}
                 change={(patch, group) => update(layer.id, patch, group)}

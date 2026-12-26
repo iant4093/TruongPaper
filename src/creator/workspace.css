@@ -52,6 +52,7 @@
 .cr-stage-toolbar .cr-icon {width:26px;height:26px}
 .cr-stage-toolbar .cr-icon[aria-pressed=true],.cr-stack-actions .cr-icon[aria-pressed=true],.cr-timeline .cr-icon[aria-pressed=true] { color:var(--cr-selection);background:#98b8ff17 }
 .cr-size {margin-left:6px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.cr-monitor { display:inline-flex; align-items:center; gap:5px; min-height:26px; cursor:pointer }
 .cr-chip,.cr-equal { font:inherit;font-size:11px; border:1px solid #a3bfff44;color:#cae0ff;background:#293448;border-radius:5px;padding:3px 7px;white-space:nowrap }
 .cr-equal {position:absolute; pointer-events:none; top:4px;left:4px;z-index:2}
 .cr-guide-x.gap,.cr-guide-y.gap {background:var(--cr-selection)}
@@ -104,8 +105,8 @@
 .cr-section:not([open]) summary svg {transform:rotate(-90deg)}
 .cr-section > div,.cr-transform {display:flex;flex-direction:column;gap:11px; min-width:0}
 .cr-section > div {padding-top:12px}
-.cr-transform {padding:0;border:0;margin:0}
-.cr-transform[disabled] {opacity:.58}
+.cr-transform fieldset {padding:0;border:0;margin:0;min-width:0}
+.cr-transform fieldset[disabled] {opacity:.58}
 .cr-alignment {display:flex;justify-content:space-between;flex:1}
 .cr-alignment .cr-icon {width:26px;height:25px;flex-shrink:1}
 .cr-slider {gap:5px}

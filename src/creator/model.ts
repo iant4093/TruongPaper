@@ -182,6 +182,22 @@ export function canKey(layer: Layer, time: number) {
   return layer.keys.length < MAX_KEYS || layer.keys.some((k) => k.time === time);
 }
 
+// At capacity only edits that would create a new timestamp need to stop.
+// An unanimated track is still editable across the entire loop.
+export function canEditTracks(layer: Layer, time: number, ...affected: Track[]) {
+  return (
+    canKey(layer, time) ||
+    !layer.keys.some((key) => tracksOf(key).some((t) => affected.includes(t)))
+  );
+}
+export function canEditPose(layer: Layer, time: number, patch: Partial<Pose>) {
+  return canEditTracks(
+    layer,
+    time,
+    ...tracks.filter((t) => trackFields[t].some((f) => patch[f] !== undefined)),
+  );
+}
+
 export function setKey(
   layer: Layer,
   time: number,

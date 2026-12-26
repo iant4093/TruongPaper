@@ -34,7 +34,8 @@ import {
   layerOf,
   canKey,
   tracksOf,
-  poseFields,
+  canEditTracks,
+  canEditPose,
   type Track,
   MAX_LAYERS,
   removeKey,
@@ -53,6 +54,7 @@ import {
   arrange,
   cloneLayers,
   groupLayers,
+  selectedGroup,
   reorderLayers,
   tidy,
   ungroup,
@@ -138,6 +140,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
   const selection = selected.at(-1) ?? null;
   const layer = doc.layers.find((l) => l.id === selection);
   const chosen = doc.layers.filter((l) => selected.includes(l.id));
+  const groupId = selectedGroup(doc, chosen);
   const userProps = useAppStore(
     (s) => s.wallpapers.find((w) => w.wallpaperId === session.wallpaperId)?.userProperties,
   );
@@ -246,7 +249,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
   const update = (id: string, patch: Partial<Layer>, group?: string) => {
     const at = playing ? snapTime(position, doc.duration) : position;
     const target = doc.layers.find((l) => l.id === id);
-    if (target && poseFields.some((f) => patch[f] !== undefined) && !canKey(target, at)) {
+    if (target && !canEditPose(target, at, patch)) {
       toast.error('This layer has 200 keys. Edit an existing key or remove one first.');
       return;
     }
@@ -276,7 +279,11 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
   };
   const at = playing ? snapTime(position, doc.duration) : position;
   const applyPoses = (patches: PoseEdits, group: string) => {
-    if (doc.layers.some((l) => patches.has(l.id) && !canKey(l, at))) {
+    if (
+      doc.layers.some(
+        (l) => !l.locked && patches.has(l.id) && !canEditPose(l, at, patches.get(l.id)!),
+      )
+    ) {
       toast.error('Edit an existing key or remove one. This layer has 200 keys.');
       return;
     }
@@ -291,7 +298,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
     );
   };
   const align = (mode: Arrange) => {
-    if (chosen.some((l) => !canKey(l, at)))
+    if (chosen.some((l) => !l.locked && !canEditTracks(l, at, 'position')))
       return toast.error('Edit an existing key or remove one first.');
     edit((p) => arrange(p, selected, at, mode));
   };
@@ -502,7 +509,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
       else if (modifier && (key === 'z' || key === 'y')) moveHistory(key === 'y' || e.shiftKey);
       else if (modifier && key === 'd') actions.clone(selected);
       else if (modifier && key === 'g') (e.shiftKey ? actions.ungroup : actions.group)(selected);
-      else if (key === 'f2' && selection) actions.editName(selection);
+      else if (key === 'f2' && selection) actions.editName(groupId ?? selection);
       else if (modifier && key === 'a') selectMany(doc.layers.map((l) => l.id));
       else if (key === 'backspace' || key === 'delete') actions.remove(selected);
       else if (key === '?' || (key === '/' && e.shiftKey)) setHelp(true);
@@ -543,6 +550,29 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
     };
   });
 
+  const monitorControl = (liveAudio || demo) && (
+    <button
+      className="cr-chip cr-monitor"
+      title={demo ? 'Stop test pulse' : 'Stop monitoring system audio'}
+      aria-label={demo ? 'Stop test pulse from toolbar' : 'Stop monitoring system audio'}
+      onClick={() => {
+        if (demo) {
+          setDemo(false);
+          pause();
+        }
+        setLiveAudio(false);
+      }}
+    >
+      {demo
+        ? 'Test pulse'
+        : meter.status === 'unavailable'
+          ? 'Audio unavailable'
+          : meter.status === 'starting'
+            ? 'Connecting…'
+            : 'Live audio'}
+      <X size={12} />
+    </button>
+  );
   return (
     <div className={'cr-editor' + (preview ? ' previewing' : '') + (fullscreen ? ' cr-full' : '')}>
       <header className="cr-toolbar" data-tauri-drag-region>
@@ -563,6 +593,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
               {fullscreen ? 'Exit fullscreen' : 'Fullscreen'}
             </button>
             <span className="cr-grow" data-tauri-drag-region />
+            {monitorControl}
             <button className="button" onClick={toggle}>
               {playing ? 'Pause' : 'Play'}
             </button>
@@ -625,6 +656,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
               <Redo2 size={16} />
             </button>
             <span className="cr-grow" data-tauri-drag-region />
+            {monitorControl}
             <button
               className="cr-icon cr-help"
               aria-label="Keyboard shortcuts"
@@ -927,15 +959,21 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
                     Align to the selection. Select three or more layers to distribute them.
                   </small>
                 </Section>
-                <button
-                  className="button"
-                  disabled={chosen.some((l) => l.locked)}
-                  onClick={() => actions.group(selected)}
-                >
-                  Group layers
-                </button>
+                {!groupId && (
+                  <button
+                    className="button"
+                    disabled={chosen.some((l) => l.locked)}
+                    onClick={() => actions.group(selected)}
+                  >
+                    Group layers
+                  </button>
+                )}
                 {chosen.some((l) => l.group) && (
-                  <button className="button" onClick={() => actions.ungroup(selected)}>
+                  <button
+                    className="button"
+                    disabled={chosen.some((l) => l.locked)}
+                    onClick={() => actions.ungroup(selected)}
+                  >
                     Ungroup layers
                   </button>
                 )}

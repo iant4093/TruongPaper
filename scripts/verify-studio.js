@@ -383,7 +383,12 @@ async function verifyStudio(files) {
     await click('Group layers');
     const group = $('.cr-group');
     assert(group && all('.cr-layer.nested').length === 3, 'Group members');
-    await click('Rename group', await menu(group));
+    const groupMenu = await menu(group);
+    await key('End', {}, document.activeElement);
+    assert(name(document.activeElement) === 'Delete', 'Menu End');
+    await key('ArrowDown', {}, document.activeElement);
+    assert(name(document.activeElement) === 'Rename group', 'Menu key navigation');
+    await click('Rename group', groupMenu);
     await fill('Rename group', 'Sky');
     await click('Collapse Sky');
     assert(!row('Moon'), 'Group collapse');
@@ -391,6 +396,13 @@ async function verifyStudio(files) {
     await click('Hide group Sky');
     await click('Show group Sky');
     await click('Select group Sky');
+    await key('g', { ctrlKey: true });
+    assert(button('Select group Sky') && !button('Group layers'), 'Regroup erased name');
+    await key('F2');
+    const rename = field('Rename group');
+    change(rename, 'Other');
+    await key('Escape', {}, rename);
+    assert(button('Select group Sky'), 'Escape did not cancel rename');
     await click('Solo layers');
     await click('Exit solo');
     await click('Lock selection');
@@ -443,7 +455,12 @@ async function verifyStudio(files) {
       'loopback state',
       10000,
     );
-    await mark('Native audio status: ' + $('.cr-meter').innerText);
+    await mark('Native audio status: ' + $('.cr-meter small').textContent);
+    await click('Layer');
+    await click('Stop monitoring system audio');
+    await click('Effects');
+    assert(!$('.cr-meter') && button('Monitor system audio'), 'Toolbar did not stop loopback');
+    await click('Monitor system audio');
     await click('Stop live audio');
     await wait(() => !$('.cr-meter'), 'stop monitoring');
     await click('Reset effects');
@@ -700,7 +717,7 @@ async function verifyStudio(files) {
           ...shape,
           id: 'shape' + i,
           name: 'Shape ' + i,
-          keys: text.keys.map((k) => ({
+          keys: [...text.keys, { ...text.keys[0], time: bench.project.duration }].map((k) => ({
             ...k,
             x: (k.x + 37 * i) % 1000,
             y: (k.y + 83 * i) % 1000,
@@ -720,7 +737,16 @@ async function verifyStudio(files) {
       assert(all('.cr-lane').length === 60, 'Expanded scene timeline');
       await click('Collapse timeline');
       await click('Preview');
+      // A responsive webview alone does not prove that the wallpaper is changing.
+      // Compare a small downsample once per second without reading back a full frame.
+      const miniature = document.createElement('canvas');
+      miniature.width = 32;
+      miniature.height = 18;
+      const ctx = miniature.getContext('2d', { willReadFrequently: true });
       const start = performance.now();
+      let lastSample = start - 1000,
+        image,
+        changes = 0;
       let frames = 0,
         last = start,
         worst = 0;
@@ -730,15 +756,24 @@ async function verifyStudio(files) {
         frames++;
         worst = Math.max(worst, now - last);
         last = now;
+        if (now - lastSample >= 1000) {
+          ctx.drawImage($('.cr-art canvas'), 0, 0, 32, 18);
+          const data = ctx.getImageData(0, 0, 32, 18).data;
+          if (image && data.some((d, i) => Math.abs(d - image[i]) > 3)) changes++;
+          image = data;
+          lastSample = now;
+        }
       }
       await mark(
         '60-layer playback, 12.5 seconds: ' +
           frames +
-          ' animation callbacks. Longest interval ' +
+          ' animation callbacks, ' +
+          changes +
+          ' visibly changed samples. Longest interval ' +
           Math.round(worst) +
           'ms',
       );
-      assert(frames > 60 && worst < 3000 && !$('.cr-problem'), 'Preview stalled');
+      assert(frames > 60 && changes >= 4 && worst < 3000 && !$('.cr-problem'), 'Preview stalled');
       await click('Exit preview');
       await back();
     }
@@ -759,14 +794,24 @@ async function verifyStudio(files) {
       await wait(() => button('Applied · paused'), 'paused display status', 16000);
       await ipc('playback_set_paused', { monitorId: null, paused: false });
       await wait(() => button('Live on desktop'), 'active display status');
-      const confirm = async (rgb) => {
-        await report(rgb, 'pixel');
+      const confirm = async (rgb, mode = 'pixel') => {
+        window.__verifiedPixel = undefined;
+        await report(rgb, mode);
         await wait(() => window.__verifiedPixel === rgb, 'wallpaper colors ' + rgb, 15000);
       };
       await confirm('242fc1');
       await hex('#12B745');
       await saved();
       await confirm('12b745');
+      await fill('Width', 500);
+      await fill('Height', 500);
+      await click('Effects');
+      await fill('Strength value', 100);
+      await saved();
+      await confirm('101521', 'silence');
+      await confirm('12b745', 'bass');
+      await confirm('101521', 'silence');
+      await mark('Desktop responds to analyzed bass and returns to rest in silence');
       const monitors = await ipc('monitors_list');
       const monitor = monitors.find((m) => m.activeWallpaperId === wallpaperId);
       assert(monitor, 'No monitor owns applied project');
@@ -780,6 +825,37 @@ async function verifyStudio(files) {
       );
       await back();
       await mark('Paused apply, resume, live color changes and detaching passed');
+      const sample = await project('Live sample');
+      const subject = sample.project.layers[0];
+      const { x, y, width, height, opacity, rotation } = subject;
+      subject.keys = Array.from({ length: 200 }, (_, i) => ({
+        time: i * 10,
+        x: x + i,
+        y,
+        width,
+        height,
+        opacity,
+        rotation,
+        ease: 'smooth',
+        tracks: ['position'],
+      }));
+      await ipc('creator_save', { wallpaperId, project: sample.project, preview: null });
+      await click('Live sample');
+      await wait(() => row(subject.name), 'open project with 200 keys');
+      await click(row(subject.name));
+      await fill('Time in seconds', 4);
+      assert(field('X').matches(':disabled') && button('Add keyframe').disabled, 'New-key guard');
+      await fill('Opacity value', 65);
+      await fill('Time in seconds', 1);
+      await fill('X', 460);
+      await saved();
+      const checked = (await project('Live sample')).project.layers[0];
+      assert(
+        checked.keys.length === 200 && checked.keys[100].x === 460 && checked.opacity === 65,
+        'Full layer did not preserve edits',
+      );
+      await back();
+      await mark('200-key limit, static opacity edit and in-place position edit passed');
     }
     async function imports() {
       await click('Import');

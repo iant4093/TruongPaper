@@ -1,5 +1,5 @@
 import {
-  canKey,
+  canEditTracks,
   duplicate,
   editLayer,
   MAX_LAYERS,
@@ -40,7 +40,7 @@ export function arrange(doc: Project, ids: string[], time: number, mode: Arrange
   const rows = doc.layers
     .filter((l) => ids.includes(l.id) && !l.locked)
     .map((l) => ({ l, p: poseAt(l, time) }));
-  if (!rows.length || rows.some(({ l }) => !canKey(l, time))) return doc;
+  if (!rows.length || rows.some(({ l }) => !canEditTracks(l, time, 'position'))) return doc;
   const all =
     rows.length === 1
       ? { left: 0, top: 0, right: doc.width, bottom: doc.height }
@@ -77,9 +77,18 @@ export function tidy(doc: Project): Project {
   );
   return { ...doc, groups };
 }
+// Selecting an entire group and pressing Ctrl+G again must not erase its name.
+export function selectedGroup(doc: Project, rows: Layer[]) {
+  const id = rows[0]?.group;
+  return id &&
+    rows.every((l) => l.group === id) &&
+    doc.layers.filter((l) => l.group === id).length === rows.length
+    ? id
+    : undefined;
+}
 export function groupLayers(doc: Project, ids: string[], group = newId()) {
   const inside = doc.layers.filter((l) => ids.includes(l.id));
-  if (inside.length < 2 || inside.some((l) => l.locked)) return doc;
+  if (inside.length < 2 || inside.some((l) => l.locked) || selectedGroup(doc, inside)) return doc;
   const top = doc.layers.indexOf(inside[inside.length - 1]);
   const unselected = doc.layers.slice(0, top).filter((l) => !ids.includes(l.id));
   return tidy({
@@ -89,7 +98,10 @@ export function groupLayers(doc: Project, ids: string[], group = newId()) {
   });
 }
 export function ungroup(doc: Project, ids: string[]) {
-  const groups = new Set(doc.layers.filter((l) => ids.includes(l.id)).map((l) => l.group));
+  const groups = new Set(
+    doc.layers.filter((l) => l.group && ids.includes(l.id)).map((l) => l.group),
+  );
+  if (!groups.size || doc.layers.some((l) => l.locked && groups.has(l.group))) return doc;
   return tidy({
     ...doc,
     layers: doc.layers.map((l) =>

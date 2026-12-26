@@ -6,6 +6,7 @@ import {
   clamp,
   layerOf,
   canKey,
+  canEditTracks,
   dimensions,
   fonts,
   resize,
@@ -264,6 +265,9 @@ export function Inspector({
   toggleAudio,
 }: Props) {
   const pose = poseAt(l, time);
+  const positionLocked = !canEditTracks(l, time, 'position');
+  const sizeLocked = !canEditTracks(l, time, 'size');
+  const rotationLocked = !canEditTracks(l, time, 'rotation');
   const { width, height } = doc;
   const defaults = useMemo(() => layerOf(l.kind, { width, height }), [l.kind, width, height]);
   const media = l.kind === 'video' || l.kind === 'image';
@@ -450,15 +454,17 @@ export function Inspector({
         <Section title="Transform">
           {!canKey(l, time) && (
             <small role="alert">
-              All 200 keys are in use. Select an existing key or remove one.
+              All 200 keys are in use. Select an existing key or remove one to edit an animated
+              track.
             </small>
           )}
-          <fieldset className="cr-transform" disabled={!canKey(l, time)}>
-            <div className="cr-row">
+          <div className="cr-transform">
+            <fieldset className="cr-row" disabled={positionLocked}>
               <Alignment count={1} align={align} />
               <button
                 className="cr-icon"
                 aria-label="Fill canvas"
+                disabled={sizeLocked || rotationLocked}
                 title="Fill canvas"
                 onClick={() =>
                   change({
@@ -472,33 +478,41 @@ export function Inspector({
               >
                 <Maximize size={14} />
               </button>
-            </div>
+            </fieldset>
             <div className="cr-pair">
               {fields.map(([field, label]) => (
-                <NumberField
+                <fieldset
                   key={field}
-                  label={label}
-                  min={field === 'x' || field === 'y' ? -32768 : 1}
-                  reset={defaults[field]}
-                  value={pose[field]}
-                  onChange={(v) => set(field, v)}
-                />
+                  disabled={field === 'x' || field === 'y' ? positionLocked : sizeLocked}
+                >
+                  <NumberField
+                    label={label}
+                    min={field === 'x' || field === 'y' ? -32768 : 1}
+                    reset={defaults[field]}
+                    value={pose[field]}
+                    onChange={(v) => set(field, v)}
+                  />
+                </fieldset>
               ))}
             </div>
-            <NumberField
-              label="Rotation"
-              unit="°"
-              reset={0}
-              value={pose.rotation}
-              onChange={(v) => set('rotation', v)}
-            />
-            <Slider
-              label="Opacity"
-              reset={100}
-              value={pose.opacity}
-              onChange={(v) => set('opacity', v)}
-            />
-          </fieldset>
+            <fieldset disabled={rotationLocked}>
+              <NumberField
+                label="Rotation"
+                unit="°"
+                reset={0}
+                value={pose.rotation}
+                onChange={(v) => set('rotation', v)}
+              />
+            </fieldset>
+            <fieldset disabled={!canEditTracks(l, time, 'opacity')}>
+              <Slider
+                label="Opacity"
+                reset={100}
+                value={pose.opacity}
+                onChange={(v) => set('opacity', v)}
+              />
+            </fieldset>
+          </div>
           <Field label="Blend">
             <Dropdown
               label="Blend mode"

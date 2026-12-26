@@ -10,7 +10,15 @@ import {
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { RotateCw, Lock, Move } from 'lucide-react';
 import { createPainter, loopTime, poseAt, hitLayer, type Painter } from './runtime';
-import { clamp, canKey, type Layer, type Pose, type Project } from './model';
+import {
+  clamp,
+  canEditTracks,
+  snapTime,
+  type Track,
+  type Layer,
+  type Pose,
+  type Project,
+} from './model';
 import { bounds, enclosing, snapMove, type Guide } from './arrange';
 import type { Bands } from './runtime';
 import { toast } from '../store/feedback';
@@ -303,11 +311,20 @@ export function Stage({
     select(ids);
     const group = doc.layers.filter((l) => !l.locked && !l.hidden && ids.includes(l.id));
     if (!group.length) return;
-    if (group.some((l) => !canKey(l, time))) {
+    const affected: Track[] =
+      handle === 'rotate'
+        ? group.length > 1
+          ? ['rotation', 'position']
+          : ['rotation']
+        : !handle || handle === 'move'
+          ? ['position']
+          : ['position', 'size'];
+    const at = playing ? snapTime(time, doc.duration) : time;
+    if (group.some((l) => !canEditTracks(l, at, ...affected))) {
       toast.error('Select an existing key or remove one before moving this layer.');
       return;
     }
-    const poses = new Map(group.map((l) => [l.id, poseAt(l, time)]));
+    const poses = new Map(group.map((l) => [l.id, poseAt(l, at)]));
     const pose =
       group.length === 1 ? poses.get(group[0].id)! : enclosing([...poses.values()].map(bounds));
     e.currentTarget.setPointerCapture(e.pointerId);

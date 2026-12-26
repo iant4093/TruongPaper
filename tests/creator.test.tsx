@@ -119,6 +119,7 @@ describe('Creator data and player', () => {
     expect(grow.get(ids[2])).toMatchObject({ x: 700, width: 140, height: 60 });
     expect(groupLayers(p, ids)).toBe(p);
     const grouped = groupLayers(p, ids.slice(0, 2), 'pair');
+    expect(groupLayers(grouped, ids.slice(0, 2))).toBe(grouped);
     expect(reorderLayers(grouped, [ids[3]], 0)).toBe(grouped);
     const ordered = reorderLayers(grouped, [ids[2]], 1);
     expect(ordered.layers.map((l) => l.id)).toEqual([ids[2], ids[0], ids[1], ids[3]]);
@@ -506,6 +507,33 @@ describe('Creator workflow', () => {
       ipc.mockRestore();
     }
   });
+  it('at the key limit only blocks animated fields that would require a new timestamp', () => {
+    const p = blank();
+    let shape = layerOf('shape', p, { name: 'Moving shape' });
+    for (let i = 0; i < 200; i++) shape = setKey(shape, i * 10, { x: 500 + i }, ['position']);
+    p.layers = [shape];
+    render(<Editor session={{ ...fresh(p), saved: true }} exit={() => {}} />);
+    click('Moving shape');
+    input21('Time in seconds', '3');
+    expect(screen.getByLabelText('X').matches(':disabled')).toBe(true);
+    expect(screen.getByLabelText('Add keyframe').matches(':disabled')).toBe(true);
+    expect(screen.getByLabelText('Fill canvas').matches(':disabled')).toBe(true);
+    for (const field of ['Rotation', 'Height', 'Opacity value']) {
+      expect(screen.getByLabelText(field).matches(':disabled')).toBe(false);
+      input21(field, '44');
+    }
+    expect(readDraft()?.project.layers[0]).toMatchObject({
+      rotation: 44,
+      height: 44,
+      opacity: 44,
+      keys: shape.keys,
+    });
+    input21('Time in seconds', '1');
+    expect(screen.getByLabelText('X').matches(':disabled')).toBe(false);
+    input21('X', '789');
+    expect(readDraft()?.project.layers[0].keys).toHaveLength(200);
+    expect(readDraft()?.project.layers[0].keys[100].x).toBe(789);
+  });
   it('keeps the playhead proportional and never deletes stale timeline selections', () => {
     const p = blank();
     p.layers = [
@@ -522,6 +550,8 @@ describe('Creator workflow', () => {
     expect((screen.getByLabelText('Time in seconds') as HTMLInputElement).value).toBe('12');
     expect((screen.getByLabelText('Delete keys') as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByLabelText('First Keyframe at 12.00s')).toBeTruthy();
+    expect(screen.queryByText('No layer')).toBeNull();
+    expect(document.querySelectorAll('.cr-lane')).toHaveLength(2);
   });
   it.each(['button', 'keyboard'])(
     'snaps the playhead and new key together via %s while playing',

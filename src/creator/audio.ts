@@ -9,14 +9,24 @@ export function useSpectrum(active: boolean) {
     if (!active) return;
     let alive = true,
       timer = 0;
+    const started = performance.now();
     const read = async () => {
       try {
         const bins = await invoke<number[] | null>('creator_audio_sample');
         if (!alive) return;
         update(bins?.length ? spectrum(bins) : undefined);
-        setStatus(bins === null ? 'unavailable' : bins.length ? 'listening' : 'starting');
+        setStatus(
+          bins?.length
+            ? 'listening'
+            : bins === null || performance.now() - started > 5000
+              ? 'unavailable'
+              : 'starting',
+        );
       } catch {
-        if (alive) setStatus('unavailable');
+        if (alive) {
+          update(undefined);
+          setStatus('unavailable');
+        }
       }
       if (alive) timer = window.setTimeout(read, 65);
     };

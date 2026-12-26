@@ -100,23 +100,44 @@ fn remove_fixture() {
 
 // Sample the actual wallpaper webview. No test API is installed in wallpaper
 // pages, which have a different permission set from Studio.
-fn check_desktop(app: &AppHandle, expected: &str) {
+fn check_desktop(app: &AppHandle, expected: &str, mode: &str) {
+    // Runners have no guaranteed loopback device. Exercise the same FFT,
+    // desktop audio dispatcher and paint path without playing any sound.
+    let dispatch = (mode != "pixel").then(|| {
+        use truongpaper_audio::{SpectrumAnalyzer, FFT_SIZE};
+        let pcm = std::array::from_fn(|i| {
+            if mode == "bass" {
+                (std::f32::consts::TAU * i as f32 / FFT_SIZE as f32).sin()
+            } else {
+                0.0
+            }
+        });
+        let mut analyzer = SpectrumAnalyzer::new(48_000.0);
+        let frame = analyzer.process_stereo_pcm(&pcm, &pcm, 1.0);
+        truongpaper_renderer::audio_dispatch_js(&frame.web_stereo_128)
+    });
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut last = String::new();
     let probe = r#"(() => {
       const c = document.querySelector('canvas');
       if (!c || !window.__truongpaper_creator_update) return 0;
-      const rgba = c.getContext('2d').getImageData(Math.floor(c.width/2), Math.floor(c.height/2), 1, 1).data;
+      const scale = Math.max(c.width/1920, c.height/1080);
+      const rgba = c.getContext('2d').getImageData(Math.floor(c.width/2 + OFFSET * scale), Math.floor(c.height/2), 1, 1).data;
       return rgba[0]*65536 + rgba[1]*256 + rgba[2];
     })()"#;
+    // The shape's right edge is 250 project pixels from the centre at rest.
+    let probe = probe.replace("OFFSET", if dispatch.is_some() { "264" } else { "0" });
     while Instant::now() < deadline {
         for (label, window) in app.webview_windows() {
             if !label.starts_with("wallpaper-") {
                 continue;
             }
+            if let Some(script) = &dispatch {
+                window.eval(script).unwrap();
+            }
             let (tx, rx) = mpsc::channel();
             if window
-                .eval_with_callback(probe, move |value| {
+                .eval_with_callback(&probe, move |value| {
                     let _ = tx.send(value);
                 })
                 .is_err()
@@ -130,7 +151,7 @@ fn check_desktop(app: &AppHandle, expected: &str) {
                         let main = app.get_webview_window("main").unwrap();
                         main.eval(format!("window.__verifiedPixel='{color}'"))
                             .unwrap();
-                        println!("Creator E2E confirmed desktop #{color} on {label}");
+                        println!("Creator E2E confirmed desktop #{color} on {label} ({mode})");
                         return;
                     }
                 }
@@ -175,7 +196,9 @@ fn drive(app: AppHandle, root: PathBuf, phase: String) {
                         );
                         std::process::exit(1);
                     }
-                    "pixel" => check_desktop(&app, message["detail"].as_str().unwrap()),
+                    mode @ ("pixel" | "silence" | "bass") => {
+                        check_desktop(&app, message["detail"].as_str().unwrap(), mode)
+                    }
                     "interrupt" if phase == "edit" => {
                         // Terminate before the 650ms autosave, without a pagehide or close.
                         thread::sleep(Duration::from_millis(275));

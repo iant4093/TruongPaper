@@ -570,7 +570,7 @@ export function Timeline({
               <span key={i}>{+((duration * i) / (5000 * zoom)).toFixed(3)}s</span>
             ))}
           </div>
-          {row(layer)}
+          {(!expanded || layer || doc.layers.length === 0) && row(layer)}
           {expanded && layer && tracks.map((t) => row(layer, t))}
           {expanded &&
             doc.layers

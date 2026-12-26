@@ -34,6 +34,7 @@ import {
 } from 'lucide-react';
 import { blank, MAX_LAYERS, type Kind, type Layer, type Project } from './model';
 import { createPainter } from './runtime';
+import { selectedGroup } from './arrange';
 const icons = { image: Image, video: Video, text: Type, shape: Shapes, particles: Sparkles };
 const types = [
   ['image', 'Image'],
@@ -347,7 +348,7 @@ export function LayerList({
           className="cr-icon"
           aria-label="Group selected layers"
           title="Group selected layers"
-          disabled={!move || rows.length < 2}
+          disabled={!move || rows.length < 2 || !!selectedGroup(doc, rows)}
           onClick={() => actions.group(selected)}
         >
           <FolderPlus size={14} />
@@ -477,23 +478,41 @@ export function LayerMenu({
       box = el.getBoundingClientRect();
     el.style.left = Math.max(4, Math.min(point.x, innerWidth - box.width - 8)) + 'px';
     el.style.top = Math.max(4, Math.min(point.y, innerHeight - box.height - 8)) + 'px';
-    el.querySelector('button')?.focus();
+    const previous = document.activeElement;
+    el.querySelector<HTMLButtonElement>('button:enabled')?.focus();
+    return () => {
+      if (el.contains(document.activeElement) && previous instanceof HTMLElement)
+        previous.focus({ preventScroll: true });
+    };
   }, [point]);
   useEffect(() => {
     const outside = (e: globalThis.PointerEvent) => {
       if (!ref.current?.contains(e.target as Node)) actions.menu(null);
     };
-    const escape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
+    const navigate = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' || e.key === 'Tab') {
+        if (e.key === 'Escape') e.preventDefault();
         actions.menu(null);
+        return;
       }
+      const el = ref.current;
+      if (!el || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+      const items = Array.from(el.querySelectorAll<HTMLButtonElement>('button:enabled'));
+      const current = items.findIndex((item) => item === document.activeElement);
+      const next =
+        e.key === 'Home'
+          ? 0
+          : e.key === 'End'
+            ? items.length - 1
+            : (current + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+      e.preventDefault();
+      items[next]?.focus();
     };
     document.addEventListener('pointerdown', outside, true);
-    document.addEventListener('keydown', escape, true);
+    document.addEventListener('keydown', navigate, true);
     return () => {
       document.removeEventListener('pointerdown', outside, true);
-      document.removeEventListener('keydown', escape, true);
+      document.removeEventListener('keydown', navigate, true);
     };
   }, [actions]);
   function option(name: string, fn: () => void, disabled = false) {
@@ -525,7 +544,9 @@ export function LayerMenu({
       )}
       {option(hidden ? 'Show' : 'Hide', () => actions.patch(point.ids, { hidden: !hidden }))}
       {option(locked ? 'Unlock' : 'Lock', () => actions.patch(point.ids, { locked: !locked }))}
-      {selected.length > 1 && option('Group selection', () => actions.group(point.ids), locked)}
+      {selected.length > 1 &&
+        !selectedGroup(doc, selected) &&
+        option('Group selection', () => actions.group(point.ids), locked)}
       {selected.some((l) => l.group) && option('Ungroup', () => actions.ungroup(point.ids), locked)}
       {option(
         'Duplicate',

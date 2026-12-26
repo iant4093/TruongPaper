@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Check, Star, Trash2, X } from 'lucide-react';
+import { Check, Star, Trash2, X, PenTool, ListChecks } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useModalFocus } from '../lib/useModalFocus';
 import { PresetBar } from './PresetBar';
@@ -24,7 +24,8 @@ import type { StudioTab } from '../App';
 export const DetailsDialog: React.FC<{
   onClose: () => void;
   onNavigate: (tab: StudioTab) => void;
-}> = ({ onClose, onNavigate }) => {
+  onCreator?: (id: string) => void;
+}> = ({ onClose, onNavigate, onCreator }) => {
   const dialogRef = useRef<HTMLDivElement>(null);
   const photoSource = useAppStore((s) => s.selectedPhotoSource);
   const selected = useAppStore((s) =>
@@ -186,6 +187,25 @@ export const DetailsDialog: React.FC<{
                   onClick={() => void apply()}
                 >
                   {applying ? 'Applying…' : 'Set as wallpaper'}
+                </button>
+              )}
+              {selected && onCreator && (
+                <button
+                  type="button"
+                  className="button"
+                  onClick={() => onCreator(selected.wallpaperId)}
+                >
+                  {selected.projectJson.truongpaper ||
+                  selected.type === 'scene' ||
+                  selected.type === 'video' ? (
+                    <>
+                      <PenTool size={14} /> Open in Creator
+                    </>
+                  ) : (
+                    <>
+                      <ListChecks size={14} /> Compatibility report
+                    </>
+                  )}
                 </button>
               )}
               {selected && (

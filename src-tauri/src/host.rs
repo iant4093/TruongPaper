@@ -593,6 +593,20 @@ impl WallpaperHost {
             .collect()
     }
 
+    /// A Creator project can gain or lose its last reactive layer while it is playing.
+    pub fn update_audio_demand(&self, wallpaper_id: &str, reactive: bool) {
+        let mut changed = false;
+        for rt in self.monitors.lock().values_mut() {
+            if rt.wallpaper_id.as_deref() == Some(wallpaper_id) && rt.audio_reactive != reactive {
+                rt.audio_reactive = reactive;
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump();
+        }
+    }
+
     /// Updates adjustments and compositor uniforms on every monitor showing `wallpaper_id`.
     pub fn update_adjustments_for_wallpaper(
         &self,

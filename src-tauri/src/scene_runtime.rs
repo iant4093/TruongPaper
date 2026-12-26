@@ -834,7 +834,7 @@ impl SceneRuntime {
     /// Key of the top-most layer that takes cursor events at `cursor_norm`.
     fn layer_under_cursor(&self, cursor_norm: [f32; 2]) -> Option<String> {
         let [x, y] = finite_cursor(cursor_norm);
-        (0..self.graph.layers.len()).rev().find_map(|li| {
+        self.graph.draw_order().iter().rev().find_map(|&li| {
             let l = &self.graph.layers[li];
             // Image (also solid-colour), text and model layers; composition layers cover
             // the whole scene and would swallow every click.
@@ -897,6 +897,22 @@ impl SceneRuntime {
             if !l.effects.is_empty() {
                 effects.push(EffectControls {
                     layer: key.clone(),
+                    materials: l
+                        .effects
+                        .iter()
+                        .map(|effect| {
+                            effect
+                                .passes
+                                .iter()
+                                .map(|pass| {
+                                    pass.constantshadervalues
+                                        .iter()
+                                        .map(|(k, v)| (k.clone(), resolve_bound_value(v, props)))
+                                        .collect()
+                                })
+                                .collect()
+                        })
+                        .collect(),
                     effects: (0..l.effects.len())
                         .map(|i| {
                             let e = &l.effects[i];
@@ -963,6 +979,11 @@ impl SceneRuntime {
                         self.graph.set_effect_visible(&c.layer, i, c.arg == "1");
                     }
                 }
+                "material" if c.name.starts_with("effect.") => {
+                    self.graph
+                        .apply_script_output(&format!("{}/{}", c.layer, c.name), &c.arg);
+                }
+                "sort" => self.graph.sort_layer(&c.layer, &c.name, c.arg == "after"),
                 "sound" => self.sound_command(c.layer, &c.name, &c.arg),
                 "destroy" => self.destroy_layer(&c.layer),
                 _ => {}
@@ -1265,7 +1286,7 @@ impl SceneRuntime {
                         name: key.clone(),
                         origin: t.origin.to_array(),
                         scale: t.scale.to_array(),
-                        angles: t.angles.to_array(),
+                        angles: t.angles.to_array().map(f32::to_degrees),
                         size: [0.0; 2],
                         color: [1.0; 3],
                         alpha: 1.0,
@@ -1306,7 +1327,7 @@ impl SceneRuntime {
                 name: key.to_string(),
                 origin: l.transform.origin.to_array(),
                 scale: l.transform.scale.to_array(),
-                angles: l.transform.angles.to_array(),
+                angles: l.transform.angles.to_array().map(f32::to_degrees),
                 size: l.transform.size.to_array(),
                 color: l.color.to_array(),
                 alpha: l.alpha,
@@ -1379,7 +1400,7 @@ impl SceneRuntime {
                 &s.name,
                 s.origin.into(),
                 s.scale.into(),
-                s.angles.into(),
+                s.angles.map(f32::to_radians).into(),
                 s.size.into(),
                 s.color.into(),
                 s.alpha,
@@ -1408,7 +1429,7 @@ fn layer_equals(l: &SceneLayer, st: &LayerState) -> bool {
     text_eq
         && l.transform.origin.to_array() == st.origin
         && l.transform.scale.to_array() == st.scale
-        && l.transform.angles.to_array() == st.angles
+        && l.transform.angles.to_array().map(f32::to_degrees) == st.angles
         && l.transform.size.to_array() == st.size
         && l.color.to_array() == st.color
         && l.alpha == st.alpha
@@ -1583,6 +1604,61 @@ mod tests {
         let rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
         assert!(!layer(&rt, "Art").visible);
         assert!(layer(&rt, "Plain").visible);
+    }
+
+    #[test]
+    fn scene_scripts_change_layer_order_and_use_world_space_and_degrees() {
+        let t = scene_dir("layer-geometry");
+        t.write("scene.json",br#"{
+          "general":{"orthogonalprojection":{"width":1920,"height":1080}},
+          "objects":[
+            {"id":7,"name":"Parent","image":"models/solid.json","origin":"100 200 0","scale":"2 2 1","angles":"0 0 1.5707963"},
+            {"name":"Child","parent":7,"image":"models/solid.json","origin":"5 0 0",
+             "alpha":{"value":1,"script":"export function init(v) { const p=thisLayer.localToWorld(new Vec3(4,2,0)); const local=thisLayer.worldToLocal(p); thisScene.sortLayer('Child',0); return thisScene.getLayerCount()===2 && thisScene.getLayer(0)===thisLayer && thisScene.getLayerIndex('Parent')===1 && thisScene.getLayer('7').name==='Parent' && Math.round(local.x)===4 && Math.round(p.x)===96 && Math.round(p.y)===218 ? 0.75 : 0.1; }"},
+             "visible":{"value":true,"script":"export function init(v) { const original=thisScene.getInitialLayerConfig(thisLayer); original.origin.x=900; return thisScene.getInitialLayerConfig(thisLayer).origin.x===5 && thisLayer.origin.x===5; }"},
+             "angles":{"value":"0 0 0","script":"export function init(v){v.z = thisLayer.getParent().angles.z / 2;return v;}"}
+            }
+          ]
+        }"#);
+        let rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        assert_eq!(rt.graph().draw_order(), &[1, 0]);
+        assert!(layer(&rt, "Child").visible);
+        assert!((layer(&rt, "Child").alpha - 0.75).abs() < 0.001);
+        assert!(
+            (layer(&rt, "Child").transform.angles.z - std::f32::consts::FRAC_PI_4).abs() < 0.001
+        );
+    }
+
+    #[test]
+    fn direct_material_changes_from_scripts_drive_the_correct_pass() {
+        let t = scene_dir("material-control");
+        t.write("scene.json",br#"{
+          "general":{"orthogonalprojection":{"width":1920,"height":1080}},
+          "objects":[{"name":"Backdrop","image":"models/solid.json",
+            "visible":{"value":true,"script":"export function update(v){const fx=thisLayer.getEffect('Tint');const m=fx.getMaterial(0);fx.setMaterialProperty('alpha',0.6); const color=m.color; color.x=0.2; color.y=0.7; color.z=0.1; m.color=color; return fx.getMaterialCount()===2 && m.alpha===0.6; }"},
+            "effects":[{"name":"Tint","file":"effects/tint/effect.json","passes":[
+              {"constantshadervalues":{"color":"1 0 0","alpha":0.1}},
+              {"constantshadervalues":{"alpha":0.9,"intensity":{"value":1,"script":"export function update(v){ return thisObject.alpha * 2; }"}}}
+            ]}]
+          }]
+        }"#);
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        step(&mut rt);
+        assert!(layer(&rt, "Backdrop").visible);
+        for index in 0..2 {
+            let pass = rt
+                .graph()
+                .effect_constant_overrides(0, 0, index)
+                .expect("live pass");
+            let floats =
+                |k: &str| truongpaper_renderer::scene_renderer::json_value_floats(&pass[k]);
+            assert_eq!(floats("alpha"), Some(vec![0.6]));
+            if index == 0 {
+                assert_eq!(floats("color"), Some(vec![0.2, 0.7, 0.1]));
+            } else {
+                assert_eq!(floats("intensity"), Some(vec![1.2]));
+            }
+        }
     }
 
     #[test]

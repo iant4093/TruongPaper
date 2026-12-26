@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use truongpaper_platform::MonitorPlaybackPolicy;
 use truongpaper_renderer::{
-    audio_dispatch_js, cursor_event_js, pack_web_audio_frame, video_set_paused_js,
+    audio_dispatch_js, cursor_event_js_with_drag, pack_web_audio_frame, video_set_paused_js,
 };
 use truongpaper_we_formats::WeVirtualFileSystem;
 
@@ -1329,7 +1329,12 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                 let sample = cursor.poll(&geoms, &page.monitor_id);
                 let (w, h) = page.css_size;
                 for (kind, pos) in cursor_transitions(page.last_cursor, sample) {
-                    match cursor_event_js(kind, f64::from(pos[0]) * w, f64::from(pos[1]) * h) {
+                    match cursor_event_js_with_drag(
+                        kind,
+                        f64::from(pos[0]) * w,
+                        f64::from(pos[1]) * h,
+                        page.last_cursor.is_some_and(|c| c.left_down),
+                    ) {
                         Ok(js) => eval(&app, &page.label, &js),
                         Err(err) => tracing::debug!("cursor event: {err}"),
                     }

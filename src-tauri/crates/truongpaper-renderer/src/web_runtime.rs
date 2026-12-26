@@ -146,17 +146,39 @@ impl WebCursorEventKind {
 /// Dispatches a synthetic bubbling `MouseEvent` at `(x_px, y_px)` (CSS pixels, top-left origin)
 /// on `document.elementFromPoint(x, y) || document`. Rejects non-finite coordinates.
 pub fn cursor_event_js(kind: WebCursorEventKind, x_px: f64, y_px: f64) -> Result<String, String> {
+    cursor_event_js_with_drag(kind, x_px, y_px, false)
+}
+
+/// Mouse and pointer listeners share the same target and button state. The move
+/// before a release still belongs to the drag.
+pub fn cursor_event_js_with_drag(
+    kind: WebCursorEventKind,
+    x_px: f64,
+    y_px: f64,
+    was_down: bool,
+) -> Result<String, String> {
     if !x_px.is_finite() || !y_px.is_finite() {
         return Err(format!("non-finite cursor position ({x_px}, {y_px})"));
     }
+    let buttons = if was_down && kind == WebCursorEventKind::Move {
+        1
+    } else {
+        kind.buttons()
+    };
+    let pointer = match kind {
+        WebCursorEventKind::Move => "pointermove",
+        WebCursorEventKind::Down => "pointerdown",
+        WebCursorEventKind::Up => "pointerup",
+        WebCursorEventKind::Click => "",
+    };
     Ok(format!(
-        "(function(){{var x={x:.2},y={y:.2};var t=document.elementFromPoint(x,y)||document;\
-t.dispatchEvent(new MouseEvent('{ty}',{{clientX:x,clientY:y,screenX:x,screenY:y,\
-button:0,buttons:{buttons},bubbles:true,cancelable:true,view:window}}));}})();",
-        x = x_px,
-        y = y_px,
-        ty = kind.dom_event_type(),
-        buttons = kind.buttons(),
+        "(function(){{var x={x_px:.2},y={y_px:.2};var t=document.elementFromPoint(x,y)||document;\
+var o={{clientX:x,clientY:y,screenX:x,screenY:y,button:0,buttons:{buttons},bubbles:true,cancelable:true,composed:true,view:window}};\
+if('{pointer}' && window.PointerEvent) t.dispatchEvent(new PointerEvent('{pointer}',Object.assign({{}},o,{{pointerId:1,pointerType:'mouse',isPrimary:true,pressure:{pressure},button:{button}}})));\
+t.dispatchEvent(new MouseEvent('{ty}',o));}})();",
+        ty=kind.dom_event_type(),
+        button=if kind==WebCursorEventKind::Move {-1}else{0},
+        pressure=if buttons==1 {"0.5"}else{"0"},
     ))
 }
 

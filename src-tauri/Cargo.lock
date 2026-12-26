@@ -49,6 +49,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "allocator-api2"
+version = "0.2.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
+
+[[package]]
 name = "alsa"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1932,6 +1938,8 @@ version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
+ "allocator-api2",
+ "equivalent",
  "foldhash 0.2.0",
 ]
 
@@ -4035,9 +4043,12 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "relative-path"
-version = "1.9.3"
+version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba39f3699c378cd8970968dcbff9c43159ea4cfbd88d43c00b22f2ef10a435d2"
+checksum = "efd67dfe9799ae99114bb9b722150079d2b907a178d66492f4402df6b84f4d68"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "renderdoc-sys"
@@ -4138,28 +4149,29 @@ dependencies = [
 
 [[package]]
 name = "rquickjs"
-version = "0.8.1"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d16661bff09e9ed8e01094a188b463de45ec0693ade55b92ed54027d7ba7c40c"
+checksum = "7a4dcc7db1e888829a16605ecec1c3a9a77aced8f768f2edd8206aabfeeef5eb"
 dependencies = [
  "rquickjs-core",
 ]
 
 [[package]]
 name = "rquickjs-core"
-version = "0.8.1"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c8db6379e204ef84c0811e90e7cc3e3e4d7688701db68a00d14a6db6849087b"
+checksum = "4e1d41096cc0f517c0549e590c4aeca7ddde905b5e8db4a30b184210378f5bc5"
 dependencies = [
+ "hashbrown 0.17.1",
  "relative-path",
  "rquickjs-sys",
 ]
 
 [[package]]
 name = "rquickjs-sys"
-version = "0.8.1"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bc352c6b663604c3c186c000cfcc6c271f4b50bc135a285dd6d4f2a42f9790a"
+checksum = "a0204d8d85764c3e52c58764a91cfcd962d4f3eeb7cba6f37f570e86d4c3a940"
 dependencies = [
  "cc",
 ]
@@ -5890,11 +5902,12 @@ dependencies = [
 
 [[package]]
 name = "truongpaper"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "block2",
  "chrono",
+ "glam",
  "image",
  "keyring",
  "objc2",
@@ -5916,6 +5929,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tauri-plugin-window-state",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -5935,7 +5949,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-audio"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -5951,7 +5965,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-core"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5966,7 +5980,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-photo-api"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "image",
@@ -5986,7 +6000,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-platform"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "block2",
@@ -6011,7 +6025,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-renderer"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -6032,7 +6046,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-scenescript"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6047,7 +6061,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-steam"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -6070,7 +6084,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-we-formats"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "bytemuck",

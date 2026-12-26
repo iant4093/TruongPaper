@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-creator-release-media"
+description = "Enables the creator_release_media command without any pre-configured scope."
+commands.allow = ["creator_release_media"]
+
+[[permission]]
+identifier = "deny-creator-release-media"
+description = "Denies the creator_release_media command without any pre-configured scope."
+commands.deny = ["creator_release_media"]

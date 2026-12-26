@@ -42,6 +42,19 @@ precision highp float;
 #define CAST3(x) (vec3(x))
 #define CAST4(x) (vec4(x))
 #define CAST3X3(x) (mat3(x))
+#define float2x2 mat2
+#define float3x3 mat3
+#define float4x4 mat4
+#define half float
+#define half2 vec2
+#define half3 vec3
+#define half4 vec4
+#define bool2 bvec2
+#define bool3 bvec3
+#define bool4 bvec4
+#define uint2 uvec2
+#define uint3 uvec3
+#define uint4 uvec4
 #define float2 vec2
 #define float3 vec3
 #define float4 vec4
@@ -49,6 +62,14 @@ precision highp float;
 #define int3 ivec3
 #define int4 ivec4
 #define saturate(x) (clamp(x, 0.0, 1.0))
+#define rsqrt inversesqrt
+#define rcp(x) (1.0 / (x))
+#define mad(a,b,c) (((a) * (b)) + (c))
+#define tex2D texture
+#define tex2Dlod(s,p) textureLod(s,(p).xy,(p).w)
+#define tex2Dgrad textureGrad
+#define tex2Dbias(s,p) texture(s,(p).xy,(p).w)
+#define texSample2DGrad textureGrad
 #define texSample2D texture
 #define texSample2DLod textureLod
 #define log10(x) (log2(x) * 0.301029995663981)
@@ -60,11 +81,25 @@ precision highp float;
 #define sample we_sample
 "#;
 
-const LIGHTING_V1_STUB: &str = r#"
+// Approximate the environment part of LightingV1 with the scene's own lights.
+// Direct, shadow-casting point lights still require the original lighting pipeline.
+const LIGHTING_V1: &str = r#"
+#ifndef TP_HAS_LIGHTING_V1
+#define TP_HAS_LIGHTING_V1 1
 vec3 PerformLighting_V1(vec3 worldPos, vec3 albedo, vec3 normal, vec3 viewDir,
     vec3 specularTint, vec3 baseReflectance, float roughness, float metallic) {
-    return vec3(0.0);
+    vec3 n = normal * inversesqrt(dot(normal, normal) + 0.00001);
+    vec3 v = viewDir * inversesqrt(dot(viewDir, viewDir) + 0.00001);
+    float sky = clamp(0.5 + n.y * 0.5, 0.0, 1.0);
+    vec3 irradiance = g_LightAmbientColor + g_LightSkylightColor * sky;
+    float gloss = 1.0 - clamp(roughness, 0.0, 1.0);
+    float metal = clamp(metallic, 0.0, 1.0);
+    float grazing = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 5.0);
+    vec3 f0 = mix(baseReflectance * specularTint, albedo, metal);
+    vec3 reflection = mix(f0, vec3(1.0), grazing);
+    return irradiance * (albedo * (1.0 - metal) + reflection * (0.25 + 0.75 * gloss));
 }
+#endif
 "#;
 
 pub fn preprocess_we_shader(
@@ -186,9 +221,22 @@ fn prepare_shader_stage(
     }
 
     // Rule 3: Replace #require LightingV1 and gl_FragColor -> out_FragColor
+    if expanded_body.contains("#require LightingV1") {
+        for name in ["g_LightAmbientColor", "g_LightSkylightColor"] {
+            if !expanded_body.lines().any(|line| {
+                line.trim().starts_with("uniform ")
+                    && line
+                        .split(';')
+                        .next()
+                        .is_some_and(|decl| decl.trim_end().ends_with(name))
+            }) {
+                out.push_str(&format!("uniform vec3 {name};\n"));
+            }
+        }
+    }
     for line in expanded_body.lines() {
         if line.trim().starts_with("#require LightingV1") {
-            out.push_str(LIGHTING_V1_STUB);
+            out.push_str(LIGHTING_V1);
             out.push('\n');
         } else if stage == WeShaderStage::Fragment {
             out.push_str(&line.replace("gl_FragColor", "out_FragColor"));
@@ -1233,9 +1281,19 @@ fn std140_align_and_size(glsl_type: &str, raw_name: &str) -> (usize, usize) {
 /// Maps the HLSL-style aliases from the preamble (`float2` .. `int4`) to their GLSL type names.
 fn normalize_glsl_type(ty: &str) -> &str {
     match ty {
-        "float2" => "vec2",
-        "float3" => "vec3",
-        "float4" => "vec4",
+        "float2" | "half2" => "vec2",
+        "float3" | "half3" => "vec3",
+        "float4" | "half4" => "vec4",
+        "half" => "float",
+        "float2x2" => "mat2",
+        "float3x3" => "mat3",
+        "float4x4" => "mat4",
+        "bool2" => "bvec2",
+        "bool3" => "bvec3",
+        "bool4" => "bvec4",
+        "uint2" => "uvec2",
+        "uint3" => "uvec3",
+        "uint4" => "uvec4",
         "int2" => "ivec2",
         "int3" => "ivec3",
         "int4" => "ivec4",
@@ -1248,9 +1306,9 @@ pub fn we_glsl_preamble() -> &'static str {
     WE_GLSL_PREAMBLE
 }
 
-/// The `#require LightingV1` replacement stub (rule 3).
-pub fn lighting_v1_stub() -> &'static str {
-    LIGHTING_V1_STUB
+/// Environment lighting used for `#require LightingV1`.
+pub fn lighting_v1_fallback() -> &'static str {
+    LIGHTING_V1
 }
 
 /// Metadata carried in the trailing JSON comment of a WE uniform declaration, e.g.

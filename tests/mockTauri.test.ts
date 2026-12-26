@@ -18,6 +18,18 @@ const SAMPLE_ARGS: Record<string, Record<string, unknown>> = {
   photo_reset_history: { albumSlug: 'bald-mountain-11-1' },
   steam_browse_workshop: { query: { search: '', sort: 'trending', page: 1, days: 7, tags: [] } },
   steam_guest_availability: { workshopIds: ['3800000001', '3800000002'] },
+  creator_save: {
+    wallpaperId: 'local:creator-00000000000000000000000000000000',
+    project: { title: 'Project', layers: [] },
+  },
+  creator_open: { wallpaperId: 'workshop:2841928371', copy: true },
+  creator_report: { wallpaperId: 'workshop:2841928371' },
+  creator_add_asset: { path: 'example.png' },
+  creator_release_media: {
+    wallpaperId: 'local:creator-00000000000000000000000000000000',
+    candidates: ['clip.webm'],
+  },
+  creator_export: { path: '/tmp' },
   library_import_local: { path: '/Users/me/Videos/clip.mp4' },
   steam_inspect_url: {
     urlOrId: 'https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371',
@@ -92,7 +104,7 @@ describe('createMockBackend (browser preview)', () => {
 
   it('answers the plugin commands used by the UI', () => {
     const backend = createMockBackend();
-    expect(backend.handle('plugin:app|version')).toBe('1.0.0');
+    expect(backend.handle('plugin:app|version')).toBe('2.0.0');
     expect(backend.handle('check_update_feed', {})).toEqual({
       available: false,
       version: null,

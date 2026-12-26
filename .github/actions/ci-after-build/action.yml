@@ -1,19 +1,28 @@
-name: "TruongPaper: Check the downloader and tray startup"
-description: "Check the bundled downloader and reopen the installed Windows app after a hidden start."
+name: "TruongPaper: Check the downloader, tray startup and Creator"
+description: "Verify the downloader, then reopen the installed Windows app and exercise the Creator workflow."
 runs:
   using: composite
   steps:
     - name: Verify bundled Steam downloader starts
       shell: bash
       run: node scripts/verify-depotdownloader.mjs
-    - name: Reopen Studio after starting in the Windows tray
-      if: runner.os == 'Windows'
+    - name: Reopen Studio and test Creator on the installed Windows app
+      if: runner.os == 'Windows' && runner.environment == 'github-hosted'
       shell: pwsh
       run: |
         # The shared launch check just installed the app and tested a normal start.
         $exe = Join-Path $env:LOCALAPPDATA 'TruongPaper\truongpaper.exe'
-        $app = Start-Process -FilePath $exe -ArgumentList '--autostart' -PassThru -WindowStyle Hidden
+        # WebView2 ignores environment overrides for elevated hosts. Set its documented
+        # per-executable option only on this disposable VM. A dynamic port gives Studio
+        # and the desktop's separate WebView2 profile their own localhost endpoints.
+        if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Requires a disposable runner' }
+        $key = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+        $name = Split-Path $exe -Leaf
+        if (!(Test-Path -LiteralPath $key)) { New-Item -Path $key -Force | Out-Null }
+        New-ItemProperty -LiteralPath $key -Name $name -PropertyType String -Value '--remote-debugging-port=0' -ErrorAction Stop | Out-Null
+        $app = $null
         try {
+          $app = Start-Process -FilePath $exe -ArgumentList '--autostart' -PassThru -WindowStyle Hidden
           Start-Sleep -Seconds 5
           if ($app.HasExited) { throw 'The tray process exited during startup' }
           $second = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden
@@ -28,6 +37,9 @@ runs:
           }
           if ($i -eq 30) { throw 'Studio did not open and respond after the second launch' }
           Write-Host "Reopened $($app.MainWindowTitle) in the original tray process"
+          node scripts/verify-creator.mjs $app.Id
+          if ($LASTEXITCODE -ne 0) { throw 'Installed Creator verification failed' }
         } finally {
-          if (!$app.HasExited) { $app.Kill($true) }
+          Remove-ItemProperty -LiteralPath $key -Name $name
+          if ($app -and !$app.HasExited) { $app.Kill($true) }
         }

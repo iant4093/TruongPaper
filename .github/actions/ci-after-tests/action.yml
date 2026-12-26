@@ -1,8 +1,12 @@
-name: "TruongPaper: Windows wallpaper smoke test"
-description: "Windows wallpaper smoke test, run by the shared CI workflow (ci-after-tests)."
+name: "TruongPaper: Desktop wallpaper tests"
+description: "Exercise native desktop wallpaper rendering on disposable runners."
 runs:
   using: composite
   steps:
+    - name: Test Creator playback, properties, cursor and audio in macOS WebKit
+      if: runner.os == 'macOS'
+      shell: bash
+      run: swift scripts/verify-creator-webkit.swift
     - name: Windows desktop wallpaper smoke test
       if: runner.os == 'Windows'
       shell: bash

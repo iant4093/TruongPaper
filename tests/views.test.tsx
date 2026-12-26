@@ -15,6 +15,7 @@ const HEADINGS: Record<string, RegExp> = {
   all: /^Library$/,
   photos: /^Ian Truong Photography$/,
   workshop: /^Workshop$/,
+  creator: /^Creator$/,
   playlists: /^Playlists$/,
   monitors: /^Displays$/,
   settings: /^Settings$/,
@@ -30,7 +31,9 @@ beforeAll(() => {
         {},
         {
           get: (_t, prop) =>
-            prop === 'createRadialGradient' ? () => ({ addColorStop() {} }) : () => {},
+            prop === 'createRadialGradient' || prop === 'createLinearGradient'
+              ? () => ({ addColorStop() {} })
+              : () => {},
         },
       ) as never,
   );

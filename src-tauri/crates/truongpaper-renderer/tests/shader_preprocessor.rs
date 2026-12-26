@@ -5,7 +5,7 @@ mod common;
 use common::TempDir;
 use std::collections::HashMap;
 use truongpaper_renderer::shader_preprocessor::{
-    lighting_v1_stub, preprocess_we_shader_pair, we_glsl_preamble, WE_SAMPLER_BINDING_OFFSET,
+    lighting_v1_fallback, preprocess_we_shader_pair, we_glsl_preamble, WE_SAMPLER_BINDING_OFFSET,
 };
 use truongpaper_renderer::*;
 use truongpaper_we_formats::{TexFormat, WeVirtualFileSystem};
@@ -312,7 +312,7 @@ fn rule2_sampler_comment_combo_activates_only_when_slot_bound() {
 }
 
 #[test]
-fn rule3_require_lighting_v1_is_replaced_with_stub() {
+fn rule3_lighting_v1_uses_the_scene_environment() {
     let tmp = TempDir::new("rule3");
     tmp.write(
         "wall/shaders/a.frag",
@@ -328,7 +328,9 @@ fn rule3_require_lighting_v1_is_replaced_with_stub() {
         &NO_SLOTS,
     );
     assert!(!f.contains("#require"));
-    assert!(f.contains(lighting_v1_stub().trim()));
+    assert!(f.contains(lighting_v1_fallback().trim()));
+    assert!(f.contains("uniform vec3 g_LightAmbientColor;"));
+    assert!(f.contains("uniform vec3 g_LightSkylightColor;"));
     assert!(f.contains(
         "vec3 PerformLighting_V1(vec3 worldPos, vec3 albedo, vec3 normal, vec3 viewDir,"
     ));
@@ -494,6 +496,48 @@ fn we_pair_vfs(tmp: &TempDir) -> WeVirtualFileSystem {
 }
 
 #[test]
+fn mixed_hlsl_sampling_matrices_and_half_precision_translate_to_wgsl() {
+    let tmp = TempDir::new("extended-dialect");
+    let vfs = we_pair_vfs(&tmp);
+    tmp.write(
+        "wall/shaders/effect.frag",
+        r#"
+uniform sampler2D g_Texture0;
+uniform half3 g_LightAmbientColor;
+varying vec2 v_TexCoord;
+#require LightingV1
+void main(){
+    float2x2 m = float2x2(1.0, 0.0, 0.0, 1.0);
+    half2 uv = m * v_TexCoord;
+    half4 c = tex2D(g_Texture0, uv);
+    half4 d = tex2Dlod(g_Texture0,float4(uv, 0.0, 0.0));
+    half4 e = tex2Dgrad(g_Texture0,uv,ddx(uv),ddy(uv));
+    float f = mad(rsqrt(4.0), rcp(2.0), 0.2);
+    gl_FragColor = (c + d + e) * f;
+}"#,
+    );
+    let slots = [true; 8];
+    let v = pp(
+        &vfs,
+        "shaders/effect.vert",
+        WeShaderStage::Vertex,
+        &HashMap::new(),
+        None,
+        &slots,
+    );
+    let f = pp(
+        &vfs,
+        "shaders/effect.frag",
+        WeShaderStage::Fragment,
+        &HashMap::new(),
+        None,
+        &slots,
+    );
+    assert_eq!(f.matches("g_LightAmbientColor;").count(), 1);
+    translate_we_shader_pair("extended", &v, &f).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
 fn we_shader_pair_translates_and_validates_through_naga() {
     let tmp = TempDir::new("e2e");
     let vfs = we_pair_vfs(&tmp);
@@ -561,12 +605,14 @@ fn we_shader_pair_translates_and_validates_through_naga() {
         vec![
             ("g_ModelViewProjectionMatrix", 0, 64),
             ("g_Time", 64, 4),
-            ("g_Speed", 68, 4),
-            ("g_Color4", 80, 16),
-            ("g_AudioSpectrum16Left[16]", 96, 256),
+            ("g_LightAmbientColor", 80, 12),
+            ("g_LightSkylightColor", 96, 12),
+            ("g_Speed", 108, 4),
+            ("g_Color4", 112, 16),
+            ("g_AudioSpectrum16Left[16]", 128, 256),
         ]
     );
-    assert_eq!(t.uniform_buffer_size, 352);
+    assert_eq!(t.uniform_buffer_size, 384);
     assert!(t.fragment_glsl450.contains("    vec4 g_Color4;"));
 
     // Entry points survived and the WGSL re-emission parses again.

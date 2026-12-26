@@ -1,0 +1,249 @@
+use super::*;
+use crate::models::IpcFitMode;
+use truongpaper_steam::local_import::{import_local, scan_local_root};
+
+fn item(conn: &rusqlite::Connection, found: &DiscoveredWorkshopWallpaper) -> WallpaperItem {
+    library::upsert_local(conn, found).unwrap();
+    db::get_wallpaper(conn, &found.wallpaper_id)
+        .unwrap()
+        .unwrap()
+        .to_item(IpcFitMode::Fill)
+        .unwrap()
+}
+
+fn project() -> Value {
+    json!({
+        "version":1,"title":"Sunset","width":1920,"height":1080,"duration":5000,"fps":30,"background":"#000000",
+        "layers":[{"id":"a","name":"Caption","kind":"text","x":960,"y":540,"width":800,"height":400,"opacity":100,"rotation":0,
+          "text":"</script><b>Studio</b>","color":"#ff0080","font":"Arial","keys":[],"controls":["text","visible","color","opacity"],"audio":15}]
+    })
+}
+
+#[test]
+fn project_library_edit_export_and_reimport() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("local");
+    let conn = truongpaper_core::open_and_initialize_db(&t.path().join("test.db")).unwrap();
+    let id = format!("{PREFIX}{}", token());
+    let mut doc = project();
+    let found = save(&root, &id, &doc, None).unwrap();
+    let first = item(&conn, &found);
+    assert_eq!(first.wallpaper_type, "web");
+    assert!(first.audio_reactive);
+    assert!(first.workshop_id.is_none());
+    let props = &first.project_json["general"]["properties"];
+    assert_eq!(props["tp_a_color"]["value"], "1.00000 0.00000 0.50196");
+    assert_eq!(props["tp_a_visible"]["value"], true);
+    assert_eq!(props["tp_a_opacity"]["value"], 100);
+    assert_eq!(props["tp_a_text"]["value"], doc["layers"][0]["text"]);
+    let dir = PathBuf::from(&first.install_dir);
+    let html = fs::read_to_string(dir.join("index.html")).unwrap();
+    assert!(html.contains("installPlayer(document.querySelector"));
+    assert!(html.contains(r"\u003c/script>"));
+    assert!(!html.contains("</script><b>"));
+    db::set_wallpaper_favorite(&conn, &id, true).unwrap();
+    let png = t.path().join("a photo.PNG");
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([245, 56, 4, 255]))
+        .save(&png)
+        .unwrap();
+    let name = add_file(&png, &dir).unwrap();
+    let unused = add_file(&png, &dir).unwrap();
+    fs::remove_file(&png).unwrap();
+    doc["layers"][0]["kind"] = json!("image");
+    doc["layers"][0]["asset"] = json!(name);
+    doc["layers"][0]["audio"] = json!(0);
+    doc["title"] = json!("Sunrise");
+    let second = item(&conn, &save(&root, &id, &doc, None).unwrap());
+    assert!(second.is_favorite);
+    assert!(!second.audio_reactive);
+    assert_eq!(second.title, "Sunrise");
+    assert_eq!(scan_local_root(&root).len(), 1);
+    assert_eq!(read_document(&dir).unwrap(), doc);
+    let external = export(&root, &id, t.path()).unwrap();
+    assert_ne!(export(&root, &id, t.path()).unwrap(), external);
+    assert!(!external.join("assets").join(&unused).exists());
+    // The file is retained for Undo until the session ends. Hidden or shared
+    // media referenced by the saved document must never be removed.
+    assert!(dir.join("assets").join(&unused).is_file());
+    let other = add_file(&dir.join("assets").join(&name), &dir).unwrap();
+    release_media(
+        &root,
+        &id,
+        &[
+            name.clone(),
+            unused.clone(),
+            "../preview.jpg".into(),
+            "../creator.json".into(),
+        ],
+    )
+    .unwrap();
+    assert!(!dir.join("assets").join(&unused).exists());
+    assert!(dir.join("assets").join(other).is_file());
+    assert!(dir.join("assets").join(&name).is_file());
+    assert_eq!(read_document(&dir).unwrap(), doc);
+    assert_eq!(read_document(&external).unwrap(), doc);
+    assert!(export(&root, &id, &root).is_err());
+    let again = import_local(&external, &root).unwrap();
+    let reopened = item(&conn, &again);
+    assert_ne!(reopened.wallpaper_id, id);
+    let copy = t.path().join("copy");
+    let (new_doc, report) = convert::read(&reopened, PathBuf::new(), Some(&copy)).unwrap();
+    assert_eq!(report.editable, 1);
+    assert_eq!(new_doc["layers"], doc["layers"]);
+    assert!(copy.join("assets").join(name).is_file());
+    assert!(!copy.join("index.html").exists());
+
+    // Windows strips trailing spaces. An emoji-only title still needs a valid folder.
+    doc["title"] = json!("🌅");
+    save(&root, &id, &doc, None).unwrap();
+    let sunrise = export(&root, &id, t.path()).unwrap();
+    assert_eq!(sunrise.file_name().unwrap(), "TruongPaper - Untitled");
+    assert_eq!(read_document(&sunrise).unwrap()["title"], "🌅");
+}
+
+#[test]
+fn invalid_updates_do_not_corrupt_the_previous_save() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let id = format!("{PREFIX}{}", token());
+    let doc = project();
+    save(root, &id, &doc, None).unwrap();
+    let dir = directory(root, &id, false).unwrap();
+    for filename in [
+        "../data.png",
+        "/data.png",
+        "data.svg",
+        r"..\data.png",
+        "C:foo.mp4",
+        "name.jpg.exe",
+        "missing.png",
+    ] {
+        let mut bad = doc.clone();
+        bad["layers"][0]["kind"] = json!("image");
+        bad["layers"][0]["asset"] = json!(filename);
+        assert!(save(root, &id, &bad, None).is_err());
+    }
+    assert!(save(root, "local:creator-../outside", &doc, None).is_err());
+    assert!(save(root, "workshop:12", &doc, None).is_err());
+    assert!(save(root, &id, &doc, Some(b"broken")).is_err());
+    assert_eq!(read_document(&dir).unwrap(), doc);
+}
+
+fn package(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut bytes = b"\x08\0\0\0PKGV0019".to_vec();
+    bytes.extend((entries.len() as i32).to_le_bytes());
+    let mut offset = 0i32;
+    for (name, data) in entries {
+        bytes.extend((name.len() as i32).to_le_bytes());
+        bytes.extend(name.as_bytes());
+        bytes.extend(offset.to_le_bytes());
+        bytes.extend((data.len() as i32).to_le_bytes());
+        offset += data.len() as i32;
+    }
+    for (_, data) in entries {
+        bytes.extend_from_slice(data);
+    }
+    bytes
+}
+
+#[test]
+fn packed_scene_to_creator_preserves_pixels_text_placement_and_reports_omissions() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("local");
+    let src = t.path().join("demo");
+    fs::create_dir(&src).unwrap();
+    let conn = truongpaper_core::open_and_initialize_db(&t.path().join("test.db")).unwrap();
+    fs::write(
+        src.join("project.json"),
+        r#"{"type":"scene","file":"scene.json","title":"Demo"}"#,
+    )
+    .unwrap();
+    let scene = br#"{"general":{"orthogonalprojection":{"width":1280,"height":720}},
+      "objects":[
+        {"name":"Sky","origin":"640 360 0","image":"models/sky.json","effects":[{"file":"effects/custom/effect.json","name":"Unusual"}]},
+        {"name":"Caption","origin":"100 250 0","size":"220 100","text":"Hello",
+         "alpha":{"value":0.5,"script":"export function update(v){return v;}" },
+         "angles":{"value":"0 0 2.96706","animation":{
+           "c0":[{"frame":0,"value":0}],"c1":[{"frame":0,"value":0}],
+           "c2":[{"frame":0,"value":2.96706},{"frame":30,"value":3.31613}],
+           "options":{"fps":30,"length":30,"mode":"single"}
+         }}},
+        {"name":"Absent","image":"models/missing.json"}
+      ]}"#;
+    let mut tex = b"TEXV0005\0TEXI0001\0".to_vec();
+    for v in [0_i32, 0, 1, 1, 1, 1, 0] {
+        tex.extend(v.to_le_bytes());
+    }
+    tex.extend(b"TEXB0001\0");
+    for v in [1_i32, 1, 1, 1, 4] {
+        tex.extend(v.to_le_bytes());
+    }
+    tex.extend([3, 71, 122, 255]);
+    let bytes = package(&[
+        ("scene.json", scene),
+        (
+            "models/sky.json",
+            br#"{"width":1280,"height":720,"material":"materials/sky.json"}"#,
+        ),
+        (
+            "materials/sky.json",
+            br#"{"passes":[{"shader":"genericimage","textures":["sky"]}]}"#,
+        ),
+        ("materials/sky.tex", &tex),
+    ]);
+    fs::write(src.join("scene.pkg"), &bytes).unwrap();
+    let input = item(&conn, &import_local(&src, &root).unwrap());
+    let core = t.path().join("core");
+    let (_, dry) = convert::read(&input, core.clone(), None).unwrap();
+    let output = t.path().join("editable");
+    fs::create_dir_all(output.join("assets")).unwrap();
+    let (doc, report) = convert::read(&input, core, Some(&output)).unwrap();
+    assert_eq!(dry.editable, 2, "{:?}", dry.notes);
+    assert_eq!(report.editable, 2);
+    assert!(report.notes.iter().any(|text| text.contains("Unusual")));
+    assert!(report.notes.iter().any(|text| text.contains("SceneScript")));
+    assert!(report.notes.iter().any(|text| text.contains("Absent")));
+    let layer = &doc["layers"][0];
+    assert_eq!(layer["kind"], "image");
+    let img = image::open(output.join("assets").join(layer["asset"].as_str().unwrap()))
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(img.get_pixel(0, 0).0, [3, 71, 122, 255]);
+    let caption = &doc["layers"][1];
+    assert_eq!(caption["text"], "Hello");
+    assert_eq!(caption["opacity"], 50.0);
+    assert_eq!(caption["x"], 100.0);
+    assert_eq!(caption["y"], 470.0);
+    let angles: Vec<_> = caption["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| key["rotation"].as_f64().unwrap())
+        .collect();
+    assert!((angles[0] + 170.0).abs() < 0.1, "{angles:?}");
+    assert!((angles.last().unwrap() + 190.0).abs() < 0.1, "{angles:?}");
+    assert!(angles
+        .windows(2)
+        .all(|pair| (pair[1] - pair[0]).abs() < 21.0));
+    assert_eq!(fs::read(src.join("scene.pkg")).unwrap(), bytes);
+}
+
+#[test]
+fn library_video_becomes_an_independent_layer() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("local");
+    let video = t.path().join("Demo.webm");
+    fs::write(&video, b"fixture media bytes").unwrap();
+    let conn = truongpaper_core::open_and_initialize_db(&t.path().join("test.db")).unwrap();
+    let input = item(&conn, &import_local(&video, &root).unwrap());
+    let output = t.path().join("editable");
+    fs::create_dir_all(output.join("assets")).unwrap();
+    let (doc, report) = convert::read(&input, PathBuf::new(), Some(&output)).unwrap();
+    assert_eq!(report.editable, 1);
+    assert_eq!(doc["layers"][0]["kind"], "video");
+    let name = doc["layers"][0]["asset"].as_str().unwrap();
+    assert_eq!(
+        fs::read(output.join("assets").join(name)).unwrap(),
+        b"fixture media bytes"
+    );
+}

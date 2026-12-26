@@ -1622,7 +1622,7 @@ const MAX_IMAGE_DIMENSION: u32 = 16384;
 const MAX_IMAGE_ALLOC: u64 = 512 * 1024 * 1024;
 
 /// Decodes a container image with size limits, so a tiny file cannot expand into gigabytes.
-fn decode_container_image(bytes: &[u8]) -> Result<image::RgbaImage, String> {
+pub fn decode_container_image(bytes: &[u8]) -> Result<image::RgbaImage, String> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
@@ -3174,6 +3174,11 @@ impl SceneRenderer {
         self.we_pipelines
             .get_mut()
             .retain(|_, (used, _)| *used == generation);
+        if self.we_pipelines.get_mut().keys().any(|key| {
+            key.vert.contains("TP_HAS_LIGHTING_V1") || key.frag.contains("TP_HAS_LIGHTING_V1")
+        }) {
+            self.diagnostics.push("LightingV1 uses scene ambient and sky colors. Individual lights and shadows are not rendered.");
+        }
         warnings
     }
 
@@ -4316,7 +4321,10 @@ impl SceneRenderer {
             }
         }
 
-        for li in 0..layer_count {
+        for &li in graph.draw_order() {
+            if li >= layer_count {
+                continue;
+            }
             if self.group_owner.get(li).copied().flatten().is_none() {
                 self.draw_layer(
                     device,

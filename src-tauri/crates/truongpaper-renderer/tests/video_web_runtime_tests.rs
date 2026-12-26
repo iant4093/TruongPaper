@@ -494,6 +494,17 @@ fn cursor_events_dispatch_on_element_under_point() {
     let js = cursor_event_js(WebCursorEventKind::Move, 12.5, 40.0).unwrap();
     assert!(js.contains("document.elementFromPoint(x,y)||document"));
     assert!(js.contains("new MouseEvent('mousemove'"));
+    assert!(js.contains("new PointerEvent('pointermove'"));
+    let drag =
+        truongpaper_renderer::cursor_event_js_with_drag(WebCursorEventKind::Move, 10., 20., true)
+            .unwrap();
+    assert!(drag.contains("buttons:1"));
+    assert!(drag.contains("pressure:0.5"));
+    let up =
+        truongpaper_renderer::cursor_event_js_with_drag(WebCursorEventKind::Up, 10., 20., true)
+            .unwrap();
+    assert!(up.contains("buttons:0"));
+    assert!(up.contains("new PointerEvent('pointerup'"));
     assert!(js.contains("var x=12.50,y=40.00"));
     assert!(js.contains("bubbles:true"));
     assert!(js.contains("clientX:x,clientY:y"));

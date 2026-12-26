@@ -74,7 +74,11 @@ export function photoPreviewSrc(
  * and animated previews made the Studio window hold hundreds of MB of image memory.
  */
 export function wallpaperPreviewSrc(
-  item: Pick<WallpaperItem, 'wallpaperId' | 'previewPath' | 'bytes'> | null | undefined,
+  item:
+    | (Pick<WallpaperItem, 'wallpaperId' | 'previewPath' | 'bytes'> &
+        Partial<Pick<WallpaperItem, 'projectJson'>>)
+    | null
+    | undefined,
 ): string | undefined {
   if (!item?.previewPath) return undefined;
   // The browser demo and remote previews pass through unchanged.
@@ -82,11 +86,15 @@ export function wallpaperPreviewSrc(
   const internals = (window as unknown as { __TAURI_INTERNALS__?: { convertFileSrc?: unknown } })
     .__TAURI_INTERNALS__;
   if (!internals || typeof internals.convertFileSrc !== 'function') return item.previewPath;
-  return `${convertFileSrc(item.wallpaperId, 'wallpaper-preview')}?v=${item.bytes}`;
+  return `${convertFileSrc(item.wallpaperId, 'wallpaper-preview')}?v=${encodeURIComponent(item.projectJson?.truongpaper?.revision ?? item.bytes)}`;
 }
 
 /** The first wallpaper in a playlist, or a photo for photo-only lists. */
-export function playlistPreviewSrc(playlist: Playlist, wallpapers: WallpaperItem[], photo?: string) {
+export function playlistPreviewSrc(
+  playlist: Playlist,
+  wallpapers: WallpaperItem[],
+  photo?: string,
+) {
   const first = playlist.items.find((item) => item.kind === 'workshop');
   const wallpaper = first && wallpapers.find((w) => w.wallpaperId === first.wallpaperId);
   return wallpaperPreviewSrc(wallpaper) ?? photo;

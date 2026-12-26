@@ -1,0 +1,339 @@
+// @vitest-environment jsdom
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { installBrowserPreviewMocksIfNeeded } from '../src/dev/mockTauri';
+import { useAppStore } from '../src/store/useAppStore';
+import { CreatorView } from '../src/creator/CreatorView';
+import {
+  blank,
+  duplicate,
+  editLayer,
+  layerOf,
+  moveKey,
+  poseOf,
+  readProject,
+  removeKey,
+  resize,
+  retime,
+  setKey,
+} from '../src/creator/model';
+import {
+  animated,
+  createFrameClock,
+  createPainter,
+  loopTime,
+  hitLayer,
+  poseAt,
+  spectrum,
+  withProperties,
+} from '../src/creator/runtime';
+import { templates } from '../src/creator/templates';
+import { transform } from '../src/creator/Stage';
+import { History } from '../src/creator/project';
+
+const initial = useAppStore.getState();
+beforeAll(() => {
+  installBrowserPreviewMocksIfNeeded();
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
+    () =>
+      new Proxy(
+        {},
+        {
+          get: (_, key) =>
+            String(key).includes('Gradient') ? () => ({ addColorStop() {} }) : () => {},
+        },
+      ) as never,
+  );
+  vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('data:image/jpeg;base64,/9j/');
+});
+afterEach(() => {
+  cleanup();
+  useAppStore.setState(initial, true);
+});
+
+describe('Creator data and player', () => {
+  it.each(templates)('round trips $name including its animation', ({ create }) => {
+    const p = create();
+    expect(animated(p)).toBe(true);
+    expect(readProject(JSON.parse(JSON.stringify(p)))).toEqual(p);
+    expect(new Set(p.layers.map((l) => l.id)).size).toBe(p.layers.length);
+  });
+  it('keeps the requested frame rate across refresh rates and avoids bursts after sleep', () => {
+    for (const hz of [60, 90, 120, 144, 165])
+      for (const fps of [15, 24, 30, 60]) {
+        const clock = createFrameClock();
+        expect(clock(0, fps)).toBe(0);
+        let frames = 0,
+          elapsed = 0;
+        for (let i = 1; i <= hz * 10; i++) {
+          const dt = clock((i * 1000) / hz, fps);
+          if (dt !== null) {
+            frames++;
+            elapsed += dt;
+          }
+        }
+        expect(frames).toBe(10 * fps);
+        expect(elapsed).toBeCloseTo(10000);
+        expect(clock(30000, fps)).toBe(150);
+        expect(clock(30001, fps)).toBeNull();
+        expect(clock(30002, fps, true)).toBe(2);
+      }
+  });
+
+  it('repeats transform keys without resetting the rain field or hiding the last key', () => {
+    const project = blank();
+    const rain = layerOf('particles', project, { weather: 'rain', count: 2 });
+    project.layers = [setKey(setKey(rain, 0), project.duration, { x: 0, ease: 'linear' })];
+    const target = document.createElement('canvas');
+    const ctx = target.getContext('2d')!;
+    const move = vi.fn(),
+      translate = vi.fn();
+    const canvas = {
+      width: 1920,
+      height: 1080,
+      getContext: () =>
+        new Proxy(ctx, {
+          get: (o, k) =>
+            k === 'moveTo' ? move : k === 'translate' ? translate : Reflect.get(o, k),
+        }),
+    } as unknown as HTMLCanvasElement;
+    const painter = createPainter(canvas);
+    painter.draw(project, 100);
+    const start = move.mock.calls[0];
+    const pose = translate.mock.calls[1];
+    move.mockClear();
+    translate.mockClear();
+    painter.draw(project, project.duration + 100);
+    expect(move.mock.calls[0]).not.toEqual(start);
+    expect(translate.mock.calls[1]).toEqual(pose);
+    expect(loopTime(project.duration, project.duration)).toBe(project.duration);
+    painter.dispose();
+  });
+
+  it('interpolates, holds, moves keys without overwriting and removes the last key at its pose', () => {
+    const l = layerOf('shape', blank(), { x: 0 });
+    const start = setKey(l, 0, { ease: 'in' });
+    const end = editLayer(start, 1000, { x: 100, rotation: 60, opacity: 50 });
+    expect(poseAt(end, 500)).toMatchObject({ x: 25, rotation: 15, opacity: 87.5 });
+    expect(poseAt(end, 5000).x).toBe(100);
+    const hold = setKey(end, 0, { ease: 'hold' });
+    expect(poseAt(hold, 999).x).toBe(0);
+    expect(poseAt(hold, 1000).x).toBe(100);
+    expect(moveKey(end, 1000, 0)).toBe(end);
+    expect(moveKey(end, 1000, 600).keys.map((k) => k.time)).toEqual([0, 600]);
+    expect(removeKey(removeKey(end, 0), 1000)).toMatchObject({ x: 100, keys: [] });
+    expect(editLayer(end, 100, { name: 'Renamed' }).keys).toBe(end.keys);
+    const copy = duplicate(end);
+    expect(copy.id).not.toBe(l.id);
+    expect(poseAt(copy, 500)).toMatchObject({ x: 49 });
+  });
+  it('keeps keyframes relative when changing size and duration', () => {
+    const p = blank();
+    const l = layerOf('shape', p);
+    p.layers = [setKey(setKey(l, 0), p.duration, { x: p.width })];
+    const result = retime(resize(p, 960, 540), 5000);
+    expect(result.layers[0].keys[1]).toMatchObject({ time: 5000, x: 960, y: 270 });
+    expect(p.layers[0].keys[1].time).toBe(10000);
+  });
+  it('hits the rotated shape through unused and locked areas', () => {
+    const p = blank();
+    const a = layerOf('shape', p, { x: 100, y: 100, width: 100, height: 40, rotation: 90 });
+    const b = { ...a, id: 'b', locked: true };
+    const c = layerOf('particles', p);
+    expect(hitLayer([a, b, c], 0, 100, 142)).toBe(a.id);
+    expect(hitLayer([a, b, c], 0, 142, 100)).toBe(c.id);
+    expect(hitLayer([{ ...a, shape: 'ellipse' }], 0, 119, 148)).toBeNull();
+    expect(hitLayer([{ ...a, shape: 'ridge' }], 0, 119, 100)).toBeNull();
+    expect(hitLayer([{ ...a, hidden: true }], 0, 100, 100)).toBeNull();
+  });
+  it('rotates with snapping and resizes a rotated rectangle around a fixed corner', () => {
+    const p = poseOf(
+      layerOf('shape', blank(), { x: 100, y: 100, width: 100, height: 50, rotation: 90 }),
+    );
+    const drag = {
+      handle: 'se' as const,
+      id: 'layer',
+      pose: p,
+      start: { x: 75, y: 150 },
+      preserve: false,
+      group: 'drag:1',
+    };
+    const result = transform(drag, 65, 170, false);
+    expect(result.width).toBeCloseTo(120);
+    expect(result.height).toBeCloseTo(60);
+    expect(result.x).toBeCloseTo(95);
+    expect(result.y).toBeCloseTo(110);
+    expect(
+      transform({ ...drag, handle: 'rotate', start: { x: 100, y: 0 } }, 200, 104, true).rotation,
+    ).toBe(180);
+  });
+  it('maps both stereo channels and only applies exposed properties without mutating the document', () => {
+    const bins = Array(128).fill(0);
+    bins[64] = 1;
+    expect(spectrum(bins)).toEqual({ bass: 0.25, mid: 0, treble: 0 });
+    const p = blank();
+    const l = layerOf('text', p, { id: 'a', controls: ['text', 'color', 'opacity'], opacity: 48 });
+    p.layers = [setKey(l, 0)];
+    const out = withProperties(p, {
+      tp_a_text: 'Hello',
+      tp_a_color: '1 0.5 0',
+      tp_a_visible: false,
+      tp_a_opacity: 50,
+    });
+    expect(out.layers[0]).toMatchObject({
+      text: 'Hello',
+      color: '#ff8000',
+      hidden: false,
+      opacity: 24,
+    });
+    expect(poseAt(out.layers[0], 0).opacity).toBe(24);
+    expect(p.layers[0].opacity).toBe(48);
+    expect(animated(p)).toBe(false);
+  });
+  it('rejects invalid, ambiguous or external media references', () => {
+    const p = blank();
+    const l = layerOf('image', p, { asset: 'file.png' });
+    for (const asset of ['../file.png', 'https://bad.example/photo.jpg', 'bad.svg', '/file.webm']) {
+      expect(() => readProject({ ...p, layers: [{ ...l, asset }] })).toThrow();
+    }
+    expect(() => readProject({ ...p, layers: [l, l] })).toThrow();
+    expect(() => readProject({ ...p, width: 0 })).toThrow();
+  });
+  it('undo coalesces a drag, then discards only the stale redo branch', () => {
+    const h = new History(blank('A'));
+    h.edit(blank('B'), 'drag:one');
+    h.edit(blank('C'), 'drag:one');
+    h.step(false);
+    expect(h.doc.title).toBe('A');
+    h.step(true);
+    expect(h.doc.title).toBe('C');
+    h.step(false);
+    h.edit(blank('D'));
+    h.step(true);
+    expect(h.doc.title).toBe('D');
+  });
+});
+
+const show = () =>
+  render(<CreatorView request={null} onConsumed={() => {}} onEditing={() => {}} />);
+const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+describe('Creator workflow', () => {
+  it(
+    'creates, animates, exposes a setting, applies, reopens and duplicates a project',
+    { timeout: 15_000 },
+    async () => {
+      await useAppStore.getState().refreshLive();
+      show();
+      click('New wallpaper');
+      fireEvent.change(screen.getByLabelText('Project title'), {
+        target: { value: 'Golden hour' },
+      });
+      click('Add text');
+      fireEvent.change(screen.getByLabelText('Text content'), { target: { value: 'Hello' } });
+      click('Add keyframe');
+      const rail = screen.getByRole('slider', { name: 'Playhead' });
+      fireEvent.keyDown(rail, { key: 'End' });
+      fireEvent.change(screen.getByLabelText('X'), { target: { value: '1234' } });
+      expect(screen.getByLabelText('Keyframe at 10.00s')).toBeTruthy();
+      click('Undo');
+      expect(screen.queryByLabelText('Keyframe at 10.00s')).toBeNull();
+      click('Redo');
+      click('Controls');
+      fireEvent.click(screen.getByLabelText('Text content'));
+      click('Set wallpaper');
+      await screen.findByText('Live on desktop');
+      const item = useAppStore.getState().wallpapers.find((w) => w.title === 'Golden hour')!;
+      expect(Object.values(item.projectJson.general!.properties!)[0].value).toBe('Hello');
+      expect(item.title).toBe('Golden hour');
+      click('Back to projects');
+      fireEvent.click(await screen.findByRole('button', { name: 'Golden hour' }));
+      await screen.findByLabelText('Project title');
+      click('Text');
+      expect((screen.getByLabelText('Text content') as HTMLTextAreaElement).value).toBe('Hello');
+      expect(screen.getAllByLabelText(/^Keyframe at/)).toHaveLength(2);
+      click('Duplicate layer');
+      expect(screen.getByRole('button', { name: 'Text copy' })).toBeTruthy();
+      click('Delete layer');
+      click('Back to projects');
+      fireEvent.click(await screen.findByRole('button', { name: 'Duplicate Golden hour' }));
+      await waitFor(() =>
+        expect((screen.getByLabelText('Project title') as HTMLInputElement).value).toBe(
+          'Golden hour copy',
+        ),
+      );
+      click('Back to projects');
+      await screen.findByRole('button', { name: 'Golden hour copy' });
+    },
+  );
+  it('keeps the latest edit when a write is pending and lets the user retry a failed save', async () => {
+    const api = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke(cmd: string, args?: Record<string, unknown>): Promise<unknown>;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const invoke = api.invoke;
+    const titles: string[] = [];
+    let resume!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const ipc = vi.spyOn(api, 'invoke').mockImplementation(async (cmd, args) => {
+      if (cmd === 'creator_save') {
+        titles.push((args?.project as { title: string }).title);
+        if (titles.length === 1) await pending;
+        if (titles.length === 2) throw new Error('Disk full');
+      }
+      return invoke(cmd, args);
+    });
+    try {
+      show();
+      click('New wallpaper');
+      const title = screen.getByLabelText('Project title');
+      fireEvent.change(title, { target: { value: 'Draft' } });
+      fireEvent.keyDown(title, { ctrlKey: true, key: 's' });
+      await waitFor(() => expect(titles).toEqual(['Draft']));
+      fireEvent.change(title, { target: { value: 'Final copy' } });
+      fireEvent.keyDown(title, { ctrlKey: true, key: 's' });
+      expect(titles).toEqual(['Draft']);
+      resume();
+      await screen.findByText(/Disk full/);
+      expect(screen.queryByText('Saved')).toBeNull();
+      click('Retry');
+      await screen.findByText('Saved');
+      expect(titles).toEqual(['Draft', 'Final copy', 'Final copy']);
+      expect(screen.queryByText(/Disk full/)).toBeNull();
+      click('Back to projects');
+      expect(await screen.findByRole('button', { name: 'Final copy' })).toBeTruthy();
+    } finally {
+      resume();
+      ipc.mockRestore();
+    }
+  });
+
+  it('explains unsupported web projects before offering a scene copy', async () => {
+    await useAppStore.getState().refreshAll();
+    show();
+    click('Import');
+    fireEvent.click(screen.getByRole('button', { name: /Audio Orb Visualizer/ }));
+    await screen.findByText('0 editable layers');
+    expect(screen.queryByRole('button', { name: 'Open a copy' })).toBeNull();
+    click('Library');
+    fireEvent.click(screen.getByRole('button', { name: /Neon Rain City/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open a copy' }));
+    await screen.findByLabelText('Project title');
+    click('Back to projects');
+    await screen.findByText('Your projects');
+    expect(
+      useAppStore.getState().wallpapers.filter((w) => w.title === 'Neon Rain City'),
+    ).toHaveLength(2);
+  });
+});

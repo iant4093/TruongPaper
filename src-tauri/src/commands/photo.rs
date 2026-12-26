@@ -1309,11 +1309,14 @@ pub async fn photo_set_cache_limit(
     max_bytes: u64,
 ) -> Result<(), String> {
     let displayed_ids = {
+        // Match settings_update's lock order. A concurrent settings save must not write
+        // the previous limit back between updating SQLite and updating the live settings.
+        let mut settings = state.settings.lock();
         let conn = state.db.lock();
         save_max_cache_bytes(&conn, max_bytes).map_err(e)?;
+        settings.max_photo_cache_bytes = max_bytes;
         list_displayed_photo_ids(&conn).map_err(e)?
     };
-    state.settings.lock().max_photo_cache_bytes = max_bytes;
 
     let db = Arc::clone(&state.db);
     let dir = state.app_data_dir.clone();

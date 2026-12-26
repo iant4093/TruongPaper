@@ -6,6 +6,7 @@ import {
   LayoutGrid,
   ListMusic,
   Monitor,
+  PenTool,
   Settings as SettingsIcon,
 } from 'lucide-react';
 import { PaperContextMenu } from './components/PaperContextMenu';
@@ -37,6 +38,7 @@ const loaders = {
   monitors: () => import('./components/views/MonitorsView'),
   settings: () => import('./components/views/SettingsView'),
 };
+const CreatorView = lazyView(() => import('./creator/CreatorView'), 'CreatorView');
 const PhotosApiView = lazyView(loaders.photos, 'PhotosApiView');
 const SteamWorkshopView = lazyView(loaders.workshop, 'SteamWorkshopView');
 const PlaylistsView = lazyView(loaders.playlists, 'PlaylistsView');
@@ -48,11 +50,13 @@ const WorkshopPreviewModal = lazyView(
   'WorkshopPreviewModal',
 );
 
-export type StudioTab = 'all' | 'photos' | 'workshop' | 'playlists' | 'monitors' | 'settings';
+export type StudioTab =
+  'all' | 'creator' | 'photos' | 'workshop' | 'playlists' | 'monitors' | 'settings';
 export const STUDIO_TABS = [
   ['all', 'Library', LayoutGrid],
   ['photos', 'Photography', Images],
   ['workshop', 'Workshop', Gamepad2],
+  ['creator', 'Creator', PenTool],
   ['playlists', 'Playlists', ListMusic],
   ['monitors', 'Displays', Monitor],
   ['settings', 'Settings', SettingsIcon],
@@ -121,6 +125,8 @@ export const App: React.FC = () => {
     ),
   );
   useEffect(() => rememberPage(activeTab), [activeTab]);
+  const [creatorRequest, setCreatorRequest] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
@@ -173,9 +179,10 @@ export const App: React.FC = () => {
     setActiveTab(tab);
   };
   const openSettings = useCallback(() => {
+    if (editing) return;
     setDetailsOpen(false);
     setActiveTab('settings');
-  }, []);
+  }, [editing]);
   // Command+comma on a Mac, Ctrl+comma on Windows: opens Settings, like other desktop apps.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -191,6 +198,14 @@ export const App: React.FC = () => {
     switch (activeTab) {
       case 'all':
         return <AllWallpapersView onOpenDetails={openDetails} onNavigate={navigate} />;
+      case 'creator':
+        return (
+          <CreatorView
+            request={creatorRequest}
+            onConsumed={() => setCreatorRequest(null)}
+            onEditing={setEditing}
+          />
+        );
       case 'photos':
         return <PhotosApiView />;
       case 'workshop':
@@ -215,15 +230,15 @@ export const App: React.FC = () => {
 
   return (
     <div
-      className={`app-window-frame studio-shell${nativeMacTitlebar ? ' native-titlebar' : ''}${windowsCaption ? ' windows-caption' : ''}`}
+      className={`app-window-frame studio-shell${editing ? ' creator-focused' : ''}${nativeMacTitlebar ? ' native-titlebar' : ''}${windowsCaption ? ' windows-caption' : ''}`}
     >
       <Suspense fallback={null}>
         {authOpen && <SteamAuthModal />}
         {previewOpen && <WorkshopPreviewModal />}
       </Suspense>
       <WhatsNewNotice appName="TruongPaper" />
-      <FeedbackHost floatingToasts={false} />
-      <PaperContextMenu onOpenSettings={openSettings} />
+      <FeedbackHost floatingToasts={editing} />
+      {!editing && <PaperContextMenu onOpenSettings={openSettings} />}
       <Sidebar
         appName="TruongPaper"
         pages={STUDIO_TABS.filter(([key]) => key !== 'settings').map(([key, label, icon]) => ({
@@ -232,7 +247,9 @@ export const App: React.FC = () => {
           icon,
         }))}
         active={activeTab}
-        onSelect={setActiveTab}
+        onSelect={(tab) => {
+          if (!editing) setActiveTab(tab);
+        }}
         status={{
           page: 'photos',
           rows: [
@@ -245,7 +262,7 @@ export const App: React.FC = () => {
         appName="TruongPaper"
         check={checkForUpdate}
         onView={openSettings}
-        hidden={activeTab === 'settings'}
+        hidden={editing || activeTab === 'settings'}
       />
 
       <div className="workspace">
@@ -294,15 +311,22 @@ export const App: React.FC = () => {
               key={activeTab}
               className={`view-content${activeTab === 'settings' ? ' settings-enter' : ''}`}
             >
-              <Suspense fallback={<SkeletonList rows={6} />}>{dormant ? null : view}</Suspense>
+              <Suspense fallback={<SkeletonList rows={6} />}>
+                {dormant && !editing ? null : view}
+              </Suspense>
             </div>
           </main>
         </div>
-        <PlaybackBar />
+        {!editing && <PlaybackBar />}
       </div>
       {detailsOpen && (
         <DetailsDialog
           onClose={closeDetails}
+          onCreator={(id) => {
+            closeDetails();
+            setCreatorRequest(id);
+            navigate('creator');
+          }}
           onNavigate={(tab) => {
             closeDetails();
             navigate(tab);

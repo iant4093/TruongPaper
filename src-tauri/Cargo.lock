@@ -5890,11 +5890,12 @@ dependencies = [
 
 [[package]]
 name = "truongpaper"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "block2",
  "chrono",
+ "glam",
  "image",
  "keyring",
  "objc2",
@@ -5916,6 +5917,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tauri-plugin-window-state",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -5935,7 +5937,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-audio"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -5951,7 +5953,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-core"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5966,7 +5968,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-photo-api"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "image",
@@ -5986,7 +5988,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-platform"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "block2",
@@ -6011,7 +6013,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-renderer"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -6032,7 +6034,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-scenescript"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6047,7 +6049,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-steam"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -6070,7 +6072,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-we-formats"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "bytemuck",

@@ -95,7 +95,7 @@ impl LibraryCache {
     }
 }
 
-fn default_fit(state: &AppState) -> IpcFitMode {
+pub(super) fn default_fit(state: &AppState) -> IpcFitMode {
     IpcFitMode::from_setting(&state.settings.lock().default_fit_mode)
 }
 
@@ -157,8 +157,13 @@ pub async fn library_list_wallpapers(
     state: State<'_, AppState>,
 ) -> Result<Vec<WallpaperItem>, String> {
     let items = list_items(&state).await?;
+    allow_previews(&app, &state, &items);
+    Ok(items)
+}
+
+pub(super) fn allow_previews(app: &AppHandle, state: &AppState, items: &[WallpaperItem]) {
     let scope = app.asset_protocol_scope();
-    for item in &items {
+    for item in items {
         let preview = Path::new(&item.preview_path);
         // Local Steam installs live outside app data. Grant only a real preview image
         // within its wallpaper directory, never the whole Steam library or a symlink escape.
@@ -174,15 +179,14 @@ pub async fn library_list_wallpapers(
             }
         }
     }
-    Ok(items)
 }
 
 /// Local imports in progress, so an automatic update waits for them.
 static IMPORTS_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-struct ImportRunning;
+pub(super) struct ImportRunning;
 impl ImportRunning {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         IMPORTS_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Self
     }

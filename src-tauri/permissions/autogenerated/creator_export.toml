@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-creator-export"
+description = "Enables the creator_export command without any pre-configured scope."
+commands.allow = ["creator_export"]
+
+[[permission]]
+identifier = "deny-creator-export"
+description = "Denies the creator_export command without any pre-configured scope."
+commands.deny = ["creator_export"]

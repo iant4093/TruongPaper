@@ -1,0 +1,541 @@
+import { useState, type ReactNode } from 'react';
+import { Lock, Maximize, Monitor, Settings2, SlidersHorizontal, Sparkles } from 'lucide-react';
+import { ColorPicker } from '../components/ColorPicker';
+import { Dropdown } from '../components/Dropdown';
+import {
+  clamp,
+  dimensions,
+  fonts,
+  resize,
+  retime,
+  type Control,
+  type Layer,
+  type Project,
+} from './model';
+import { poseAt } from './runtime';
+
+export type Pane = 'layer' | 'effects' | 'controls';
+
+export function NumberField({
+  label,
+  value,
+  min = -32768,
+  max = 32768,
+  step = 1,
+  onChange,
+  unit,
+}: {
+  label: string;
+  value: number;
+  min?: number;
+  max?: number;
+  step?: number;
+  onChange: (n: number) => void;
+  unit?: string;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <label className="cr-num">
+      <span>{label}</span>
+      <input
+        aria-label={label}
+        type="number"
+        min={min}
+        max={max}
+        step={step}
+        value={draft ?? Number(value.toFixed(2))}
+        onChange={(e) => {
+          setDraft(e.target.value);
+          const n = e.target.valueAsNumber;
+          if (Number.isFinite(n) && n >= min && n <= max) onChange(n);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') e.currentTarget.blur();
+        }}
+        onFocus={(e) => e.currentTarget.select()}
+        onBlur={(e) => {
+          const n = e.target.valueAsNumber;
+          if (Number.isFinite(n) && draft !== null && (n > max || n < min))
+            onChange(clamp(n, min, max));
+          setDraft(null);
+        }}
+      />
+      {unit && <span>{unit}</span>}
+    </label>
+  );
+}
+
+function Slider({
+  label,
+  value,
+  onChange,
+  min = 0,
+  max = 100,
+  step = 1,
+}: {
+  label: string;
+  value: number;
+  onChange: (value: number) => void;
+  min?: number;
+  max?: number;
+  step?: number;
+}) {
+  return (
+    <label className="cr-slider">
+      <span>{label}</span>
+      <input
+        type="range"
+        aria-label={label}
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(+e.target.value)}
+      />
+      <output>{Number(value.toFixed(2))}</output>
+    </label>
+  );
+}
+function Field({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="cr-field">
+      <span>{label}</span>
+      {children}
+    </div>
+  );
+}
+export function CanvasSettings({
+  doc,
+  change,
+}: {
+  doc: Project;
+  change: (fn: (p: Project) => Project, group?: string) => void;
+}) {
+  const size = dimensions.find(([, w, h]) => doc.width === w && doc.height === h);
+  const setSize = (w: number, h: number) =>
+    change((p) => resize(p, Math.round(w), Math.round(h)), 'canvas:size');
+  return (
+    <div className="cr-controls">
+      <h4>
+        <Monitor size={15} />
+        Canvas
+      </h4>
+      <Field label="Size">
+        <Dropdown
+          label="Canvas size"
+          value={size?.[0] ?? ''}
+          placeholder="Custom"
+          options={dimensions.map(([name]) => [name, name])}
+          onChange={(name) => {
+            const option = dimensions.find(([id]) => id === name);
+            if (option) setSize(option[1], option[2]);
+          }}
+        />
+      </Field>
+      <div className="cr-pair">
+        <NumberField
+          label="Width"
+          min={64}
+          max={8192}
+          value={doc.width}
+          onChange={(n) => setSize(n, doc.height)}
+        />
+        <NumberField
+          label="Height"
+          min={64}
+          max={8192}
+          value={doc.height}
+          onChange={(n) => setSize(doc.width, n)}
+        />
+      </div>
+      <ColorPicker
+        label="Background"
+        value={doc.background}
+        onChange={(background) => change((p) => ({ ...p, background }))}
+      />
+      <h4>Playback</h4>
+      <NumberField
+        label="Duration"
+        min={1}
+        max={600}
+        step={0.1}
+        value={doc.duration / 1000}
+        unit="sec"
+        onChange={(s) => change((p) => retime(p, Math.round(s * 1000)), 'canvas:duration')}
+      />
+      <Field label="Frame rate">
+        <Dropdown
+          label="Frame rate"
+          value={doc.fps}
+          options={[15, 24, 30, 60].map((f) => [f, f + ' fps'])}
+          onChange={(fps) => change((p) => ({ ...p, fps }))}
+        />
+      </Field>
+      <small>Changing the duration stretches the keyframes to fit the loop.</small>
+      <h4>Quick start</h4>
+      <ol>
+        <li>Add a layer and drag it on the canvas.</li>
+        <li>Set a keyframe, move the playhead, then change the layer’s position or size.</li>
+        <li>Press Space to play the loop.</li>
+      </ol>
+    </div>
+  );
+}
+
+interface Props {
+  doc: Project;
+  layer: Layer;
+  time: number;
+  pane: Pane;
+  setPane: (name: Pane) => void;
+  change: (patch: Partial<Layer>, group?: string) => void;
+  demo: boolean;
+  toggleDemo: () => void;
+  replaceMedia: () => void;
+}
+
+const panes = [
+  ['layer', 'Layer', Settings2],
+  ['effects', 'Effects', Sparkles],
+  ['controls', 'Controls', SlidersHorizontal],
+] as const;
+const fields = [
+  ['x', 'X'],
+  ['y', 'Y'],
+  ['width', 'Width'],
+  ['height', 'Height'],
+] as const;
+export function Inspector({
+  doc,
+  layer: l,
+  time,
+  pane,
+  setPane,
+  change,
+  demo,
+  toggleDemo,
+  replaceMedia,
+}: Props) {
+  const pose = poseAt(l, time);
+  const media = l.kind === 'video' || l.kind === 'image';
+  const controls: Control[] = ['visible', 'opacity'];
+  if (!media) controls.push('color');
+  if (l.kind === 'text') controls.push('text');
+  const set = <K extends keyof Layer>(key: K, value: Layer[K]) =>
+    change({ [key]: value }, l.id + ':' + key);
+  const tab =
+    pane === 'layer' ? (
+      <>
+        <input
+          className="cr-input"
+          aria-label="Layer name"
+          value={l.name}
+          maxLength={80}
+          onChange={(e) => set('name', e.target.value)}
+          onBlur={() => {
+            if (!l.name.trim()) set('name', l.kind);
+          }}
+        />
+        {l.kind === 'text' && (
+          <>
+            <textarea
+              className="cr-input"
+              id="creator-text"
+              aria-label="Text content"
+              rows={2}
+              maxLength={2048}
+              value={l.text}
+              onChange={(e) => set('text', e.target.value)}
+            />
+            <Field label="Font">
+              <Dropdown
+                label="Font"
+                value={l.font}
+                options={fonts.map((f) => [f, f])}
+                onChange={(v) => set('font', v)}
+              />
+            </Field>
+            <div className="cr-pair">
+              <NumberField
+                label="Size"
+                min={1}
+                max={2000}
+                value={l.fontSize}
+                onChange={(v) => set('fontSize', v)}
+              />
+              <button className="button" aria-pressed={l.bold} onClick={() => set('bold', !l.bold)}>
+                <strong>Bold</strong>
+              </button>
+            </div>
+            <Field label="Alignment">
+              <Dropdown
+                label="Alignment"
+                value={l.align}
+                options={[
+                  ['left', 'Left'],
+                  ['center', 'Center'],
+                  ['right', 'Right'],
+                ]}
+                onChange={(v) => set('align', v)}
+              />
+            </Field>
+          </>
+        )}
+        {l.kind === 'shape' && (
+          <>
+            <Field label="Shape">
+              <Dropdown
+                label="Shape"
+                value={l.shape}
+                onChange={(v) => set('shape', v)}
+                options={[
+                  ['rectangle', 'Rectangle'],
+                  ['ellipse', 'Ellipse'],
+                  ['triangle', 'Triangle'],
+                  ['ridge', 'Mountain ridge'],
+                ]}
+              />
+            </Field>
+            {l.shape === 'rectangle' && (
+              <Slider
+                label="Corners"
+                value={l.radius}
+                onChange={(v) => set('radius', v)}
+                max={Math.max(1, Math.round(Math.min(pose.width, pose.height) / 2))}
+              />
+            )}
+          </>
+        )}
+        {l.kind === 'particles' && (
+          <>
+            <Field label="Style">
+              <Dropdown
+                label="Particle style"
+                value={l.weather}
+                options={[
+                  ['dust', 'Dust'],
+                  ['rain', 'Rain'],
+                  ['snow', 'Snow'],
+                  ['fog', 'Fog'],
+                  ['sparks', 'Sparks'],
+                ]}
+                onChange={(v) => change({ weather: v, count: v === 'fog' ? 20 : 150 })}
+              />
+            </Field>
+            <Slider
+              label="Density"
+              min={1}
+              max={l.weather === 'fog' ? 48 : 800}
+              value={l.count}
+              onChange={(v) => set('count', v)}
+            />
+            <Slider
+              label="Speed"
+              min={0.1}
+              max={4}
+              step={0.1}
+              value={l.speed}
+              onChange={(v) => set('speed', v)}
+            />
+          </>
+        )}
+        {media ? (
+          <>
+            <button className="button" onClick={replaceMedia}>
+              Replace {l.kind}…
+            </button>
+            <Field label="Fit">
+              <Dropdown
+                label="Media fit"
+                value={l.fit}
+                options={[
+                  ['cover', 'Cover'],
+                  ['contain', 'Contain'],
+                  ['stretch', 'Stretch'],
+                ]}
+                onChange={(v) => set('fit', v)}
+              />
+            </Field>
+            {l.kind === 'video' && <small>Videos loop without sound.</small>}
+          </>
+        ) : (
+          <ColorPicker label="Color" value={l.color} onChange={(v) => set('color', v)} />
+        )}
+        {l.kind === 'shape' && (
+          <>
+            <label className="cr-check">
+              <input
+                type="checkbox"
+                checked={!!l.gradient}
+                onChange={(e) => set('gradient', e.target.checked ? '#303060' : '')}
+              />{' '}
+              Gradient fill
+            </label>
+            {l.gradient && (
+              <>
+                <ColorPicker
+                  label="End color"
+                  value={l.gradient}
+                  onChange={(v) => set('gradient', v)}
+                />
+                <Slider label="Angle" max={360} value={l.angle} onChange={(v) => set('angle', v)} />
+              </>
+            )}
+          </>
+        )}
+        <h4>
+          Transform{' '}
+          <button
+            className="cr-icon"
+            aria-label="Fill canvas"
+            title="Fill canvas"
+            onClick={() =>
+              change({
+                x: doc.width / 2,
+                y: doc.height / 2,
+                width: doc.width,
+                height: doc.height,
+                rotation: 0,
+              })
+            }
+          >
+            <Maximize size={14} />
+          </button>
+        </h4>
+        <div className="cr-pair">
+          {fields.map(([field, label]) => (
+            <NumberField
+              key={field}
+              label={label}
+              min={field === 'x' || field === 'y' ? -32768 : 1}
+              value={pose[field]}
+              onChange={(v) => set(field, v)}
+            />
+          ))}
+        </div>
+        <NumberField
+          label="Rotation"
+          unit="°"
+          value={pose.rotation}
+          onChange={(v) => set('rotation', v)}
+        />
+        <Slider label="Opacity" value={pose.opacity} onChange={(v) => set('opacity', v)} />
+        <Field label="Blend">
+          <Dropdown
+            label="Blend mode"
+            value={l.blend}
+            options={[
+              ['source-over', 'Normal'],
+              ['screen', 'Screen'],
+              ['multiply', 'Multiply'],
+              ['overlay', 'Overlay'],
+              ['lighter', 'Add'],
+            ]}
+            onChange={(v) => set('blend', v)}
+          />
+        </Field>
+        {l.keys.length > 0 && <small>Transform edits add a keyframe at the playhead.</small>}
+      </>
+    ) : pane === 'effects' ? (
+      <>
+        <h4>Light and motion</h4>
+        <Slider label="Bloom" value={l.bloom} onChange={(v) => set('bloom', v)} />
+        <Slider label="Lighting" value={l.light} onChange={(v) => set('light', v)} />
+        <Slider label="Water" value={l.water} onChange={(v) => set('water', v)} />
+        <h4>Mouse parallax</h4>
+        <Slider
+          label="Depth"
+          min={-250}
+          max={250}
+          value={l.depth}
+          onChange={(v) => set('depth', v)}
+        />
+        <small>Move the pointer during playback. Negative values reverse direction.</small>
+        <h4>Audio response</h4>
+        <Field label="Frequency">
+          <Dropdown
+            label="Frequency"
+            value={l.band}
+            options={[
+              ['bass', 'Bass'],
+              ['mid', 'Midrange'],
+              ['treble', 'Treble'],
+            ]}
+            onChange={(v) => set('band', v)}
+          />
+        </Field>
+        <Slider label="Strength" value={l.audio} onChange={(v) => set('audio', v)} />
+        <button
+          className="button"
+          disabled={!l.audio && !demo}
+          aria-pressed={demo}
+          onClick={toggleDemo}
+        >
+          {demo ? 'Stop test pulse' : 'Test with a pulse'}
+        </button>
+        <small>On the desktop, the layer grows and glows with system audio.</small>
+        <button
+          className="button"
+          onClick={() => change({ bloom: 0, light: 0, water: 0, audio: 0, depth: 0 })}
+        >
+          Reset effects
+        </button>
+      </>
+    ) : (
+      <>
+        <h4>Wallpaper settings</h4>
+        <small>
+          Choose what people can adjust for this layer in the Library without opening Creator.
+        </small>
+        {controls.map((key) => (
+          <label className="cr-check" key={key}>
+            <input
+              type="checkbox"
+              checked={l.controls.includes(key)}
+              onChange={(e) =>
+                change({
+                  controls: e.target.checked
+                    ? [...l.controls, key]
+                    : l.controls.filter((k) => k !== key),
+                })
+              }
+            />
+            {
+              { visible: 'Show layer', opacity: 'Opacity', color: 'Color', text: 'Text content' }[
+                key
+              ]
+            }
+          </label>
+        ))}
+        <small>Saved Library settings override the defaults on your desktop.</small>
+      </>
+    );
+  return (
+    <>
+      <div className="cr-tabs">
+        {panes.map(([id, label, Icon]) => (
+          <button key={id} aria-pressed={pane === id} onClick={() => setPane(id)}>
+            <Icon size={13} />
+            {label}
+          </button>
+        ))}
+      </div>
+      <div key={pane} className="cr-controls">
+        {l.locked ? (
+          <>
+            <h4>
+              <Lock size={14} />
+              {l.name}
+            </h4>
+            <small>Unlock this layer to edit it.</small>
+            <button className="button" onClick={() => change({ locked: false })}>
+              Unlock layer
+            </button>
+          </>
+        ) : (
+          tab
+        )}
+      </div>
+    </>
+  );
+}

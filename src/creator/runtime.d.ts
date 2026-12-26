@@ -1,0 +1,28 @@
+import type { Layer, Pose, Project } from './model';
+
+export type Bands = Record<Layer['band'], number>;
+export interface Frame {
+  pointer?: { x: number; y: number };
+  audio?: Bands;
+  playing?: boolean;
+  cover?: boolean;
+}
+export interface Painter {
+  draw(project: Project, ms: number, state?: Frame): void;
+  dispose(): void;
+}
+export function poseAt(layer: Layer, ms: number): Pose;
+export function hitLayer(layers: Layer[], time: number, x: number, y: number): string | null;
+export function animated(project: Project): boolean;
+export function spectrum(bins: number[]): Bands;
+export function withProperties(project: Project, props: Record<string, unknown>): Project;
+export function createPainter(
+  canvas: HTMLCanvasElement,
+  options?: {
+    resolve?: (asset: string) => string;
+    redraw?: () => void;
+    problem?: (asset: string) => void;
+    crossOrigin?: boolean;
+  },
+): Painter;
+export function installPlayer(canvas: HTMLCanvasElement, original: Project): void;

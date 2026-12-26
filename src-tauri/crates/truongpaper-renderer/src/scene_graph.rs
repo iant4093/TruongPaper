@@ -502,6 +502,8 @@ pub struct SceneGraph {
     pub clear_color: Vec3,
     pub clear_enabled: bool,
     pub layers: Vec<SceneLayer>,
+    /// Draw indices remain stable even when SceneScript reorders the scene.
+    draw_order: Vec<usize>,
     /// Non-fatal problems found while loading (missing assets, bad parents, ...).
     pub warnings: Vec<String>,
     /// Short user-facing notes about content that is skipped or approximated.
@@ -859,6 +861,7 @@ impl SceneGraph {
             clear_color: Vec3::ZERO,
             clear_enabled: true,
             layers: Vec::new(),
+            draw_order: Vec::new(),
             warnings,
             diagnostics: DiagnosticsLog::default(),
             nodes: Vec::new(),
@@ -880,6 +883,7 @@ impl SceneGraph {
                 .is_none_or(Value::is_null);
         graph.resolve_general(perspective);
         graph.build_nodes(vfs);
+        graph.draw_order = (0..graph.layers.len()).collect();
         if let Some(raw) = &raw {
             graph.apply_attachments(vfs, raw);
         }
@@ -1504,6 +1508,31 @@ impl SceneGraph {
         }
     }
 
+    /// Draw order and hit order share this list. GPU plans and script slots keep
+    /// referring to their original indices even after a layer moves.
+    pub fn draw_order(&self) -> &[usize] {
+        &self.draw_order
+    }
+
+    pub fn sort_layer(&mut self, layer: &str, anchor: &str, after: bool) {
+        let (Some(li), Some(other)) = (self.find_layer(layer), self.find_layer(anchor)) else {
+            return;
+        };
+        if li == other {
+            return;
+        }
+        let Some(from) = self.draw_order.iter().position(|i| *i == li) else {
+            return;
+        };
+        self.draw_order.remove(from);
+        let to = self
+            .draw_order
+            .iter()
+            .position(|i| *i == other)
+            .map_or(self.draw_order.len(), |i| i + usize::from(after));
+        self.draw_order.insert(to, li);
+    }
+
     /// Whether the cursor (`[0,1]`, top-left origin) is over layer `li`'s quad as drawn, with
     /// its transform, parents, parallax and the camera. Layers without a size never hit.
     pub fn layer_hit(&self, li: usize, camera: &CameraState, cursor_norm: Vec2) -> bool {
@@ -1796,7 +1825,14 @@ impl SceneGraph {
                 ScriptProperty::Angles.as_str(),
                 obj.angles.script(),
                 obj.angles.script_properties(),
-                obj.angles.default_value().clone(),
+                fmt_vec3(
+                    layer
+                        .transform
+                        .angles
+                        .to_array()
+                        .map(f32::to_degrees)
+                        .into(),
+                ),
             );
             push(
                 ScriptProperty::Alpha.as_str(),
@@ -1878,7 +1914,9 @@ impl SceneGraph {
         Some(match prop {
             ScriptProperty::Origin => fmt_vec3(l.transform.origin),
             ScriptProperty::Scale => fmt_vec3(l.transform.scale),
-            ScriptProperty::Angles => fmt_vec3(l.transform.angles),
+            ScriptProperty::Angles => {
+                fmt_vec3(l.transform.angles.to_array().map(f32::to_degrees).into())
+            }
             ScriptProperty::Alpha => l.alpha.to_string(),
             ScriptProperty::Visible => l.visible.to_string(),
             ScriptProperty::Color => fmt_vec3(l.color),
@@ -1998,7 +2036,12 @@ impl SceneGraph {
             | ScriptProperty::Angles
             | ScriptProperty::Size
             | ScriptProperty::Color => {
-                let comps = parse_script_components(value);
+                let mut comps = parse_script_components(value);
+                if prop == ScriptProperty::Angles {
+                    for angle in &mut comps {
+                        *angle = angle.to_radians();
+                    }
+                }
                 self.apply_property_components(li, prop, &comps)
             }
             ScriptProperty::Alpha | ScriptProperty::Brightness => match raw.parse::<f32>() {

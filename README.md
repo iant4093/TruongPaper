@@ -4,7 +4,7 @@
 
 # TruongPaper
 
-Live and photo wallpapers for Mac and Windows: Ian Truong's photography, Steam Workshop and Wallpaper Engine scenes.
+Create and play live wallpapers on Mac and Windows. Browse Ian Truong’s photography and Steam Workshop.
 
 [![Download for macOS](https://img.shields.io/badge/Download_for_macOS-0A84FF?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/iant4093/TruongPaper/releases/latest/download/TruongPaper-macOS.dmg)
 [![Download for Windows](https://img.shields.io/badge/Download_for_Windows-0A84FF?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/iant4093/TruongPaper/releases/latest/download/TruongPaper-Windows-Setup.exe)
@@ -37,11 +37,28 @@ TruongPaper draws wallpapers behind your desktop icons on every display: photos 
 
 - **Photography:** all photos, featured or chosen albums, shuffled without repeats, sized for your displays (2560–5120 px), up to 48 new a day with a disk cache, optional caption with time, album and camera settings.
 - **Workshop:** browse, search and download from Steam Workshop (bundled `DepotDownloader`, Steam app QR sign-in), or use items from a local Steam install; import folders and videos too.
+- **Creator** lets you design a live wallpaper with layers, keyframes, effects and customizable Library controls.
 - **Wallpaper Engine:** scenes (native `.pkg` / `.tex` readers, shader translation to WGSL, particles, puppets, scripts), videos, web wallpapers and Windows applications.
 - **Properties:** every wallpaper's own settings as sliders, switches and colors, plus brightness, speed, fit and presets.
 - **Displays:** a wallpaper or playlist per display, span across displays, GPU transitions, lock screen still, Windows accent color from the wallpaper.
 - **Audio:** audio-reactive wallpapers from system audio (WASAPI loopback, or a loopback device on Mac) through a 2048-point FFT.
 - **Background care:** smart pause for games, battery and lock, menu bar / tray mini view, global shortcuts, backup and restore, signed in-place updates.
+
+## Make a wallpaper
+
+1. Open **Creator** and choose a preset or **New wallpaper**. Drag in an image or video. Add text, shapes or particles above it.
+2. Select a layer on the canvas or in the list. Drag to position it, resize from a corner or rotate with the handle above it. Lock a finished layer to keep it in place.
+3. Press **K** to set a keyframe. Move the playhead and change the position, size, rotation or opacity to create the next one. Drag a diamond to retime it. Use **Space** to watch the loop.
+4. In **Effects**, try pointer depth, water, light, bloom or audio response. Use **Controls** to expose a layer’s settings in the Library. A saved Library override takes precedence over that layer’s default.
+5. Check **Preview**, select a display and choose **Set wallpaper**. While the project is active on that display, saved edits appear there automatically.
+
+Projects save locally in the Library. Duplicate a project to try a different direction. **Export** creates a portable folder with the editable document, web player and referenced media. Keep the folder together and import it on another computer with **Creator → Import**. Video layers loop silently and need a codec the system webview can play.
+
+## Bring in Wallpaper Engine projects
+
+Use **Creator → Import** or the **Compatibility report** in the Library. Review the layer count and conversion notes, then choose **Open a copy**. The original stays intact. Supported scene images, solid colors, text, embedded videos and sampled animation tracks become editable. The editor flattens hierarchies and perspective. It can substitute effects and use a sprite’s first frame. SceneScript, puppet rigs, custom shaders, sounds and 3D models stay in the source. Arbitrary web and application wallpapers cannot be converted into layers.
+
+Playback supports more content than conversion. Version 2 expands SceneScript layer ordering, coordinate transforms and material controls, translates more shader operations and forwards drag and pointer events to web wallpapers. LightingV1 approximates environment lighting. Some scenes still look or behave differently.
 
 ## Install
 

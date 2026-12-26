@@ -99,6 +99,7 @@ export interface ProjectJsonProperty {
 }
 
 export interface ProjectJsonSchema {
+  truongpaper?: { version: number; revision: string };
   title: string;
   type: 'scene' | 'video' | 'web' | 'application';
   file: string;
@@ -345,6 +346,11 @@ export const IPC_COMMANDS = [
   'steam_sync_local_folders',
   'library_list_wallpapers',
   'library_import_local',
+  'creator_save',
+  'creator_open',
+  'creator_report',
+  'creator_export',
+  'creator_add_asset',
   'library_delete_wallpaper',
   'library_set_favorite',
   // Monitor, Playback & Property Customization

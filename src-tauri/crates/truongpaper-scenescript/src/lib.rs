@@ -151,7 +151,7 @@ globalThis.Vec2 = Vec2;
 globalThis.Vec3 = Vec3;
 globalThis.Vec4 = Vec4;
 globalThis.shared = {};
-globalThis.__layers = {};
+globalThis.__layers = Object.create(null);
 // Keys of the layers handed to scripts: only these can change script-side, so only these are
 // diffed each frame.
 globalThis.__touched = new Set();
@@ -184,23 +184,72 @@ globalThis.input = {
     cursorLeftDown: false,
 };
 
+
+globalThis.__order = [];
+globalThis.__initial = new Map();
+globalThis.__rememberLayer = function (l) {
+    if (!globalThis.__initial.has(l.name)) globalThis.__order.push(l.name);
+    const copy = {};
+    for (const k of ['name','origin','scale','angles','size','color','alpha','visible','text']) copy[k] = l[k];
+    globalThis.__initial.set(l.name, JSON.stringify(copy));
+};
+globalThis.__orderedKeys = function () {
+    return globalThis.__order.filter(k => {
+        const l = globalThis.__layers[k];
+        return l && !l.__group && !globalThis.__destroyed.has(k);
+    });
+};
 globalThis.thisScene = {
     getLayer(name) {
-        const l = globalThis.__layers[name];
-        if (l === undefined) return null;
-        globalThis.__touched.add(String(name));
+        if (typeof name === 'number') name = globalThis.__orderedKeys()[name];
+        if (name == null) return null;
+        const key = String(name);
+        const l = globalThis.__layers[key];
+        if (!l) return this.getLayerByID(key);
+        if (globalThis.__destroyed.has(key)) return null;
+        globalThis.__touched.add(key);
         return l;
     },
     getLayerByID(id) {
         for (const [k, l] of Object.entries(globalThis.__layers)) {
-            if (l.id === id) { globalThis.__touched.add(k); return l; }
+            if (l.id != null && String(l.id) === String(id) && !globalThis.__destroyed.has(k)) {
+                globalThis.__touched.add(k); return l;
+            }
         }
         return null;
     },
+    getLayerCount() { return globalThis.__orderedKeys().length; },
     enumerateLayers() {
-        return Object.entries(globalThis.__layers)
-            .filter(([k, l]) => !l.__group && !globalThis.__destroyed.has(k))
-            .map(([k, l]) => { globalThis.__touched.add(k); return l; });
+        return globalThis.__orderedKeys().map(k => { globalThis.__touched.add(k); return globalThis.__layers[k]; });
+    },
+    getLayerIndex(x) {
+        const l = x !== null && typeof x === 'object' ? x : this.getLayer(x);
+        return l ? globalThis.__orderedKeys().indexOf(l.name) : -1;
+    },
+    getInitialLayerConfig(x) {
+        const l = x !== null && typeof x === 'object' ? x : this.getLayer(x);
+        const data = l && globalThis.__initial.get(l.name);
+        if (!data) return null;
+        // Vec.toJSON serializes to the engine's space-separated representation.
+        // Rehydrate a fresh copy so a script can edit it without changing the snapshot.
+        const copy = JSON.parse(data);
+        for (const k of ['origin', 'scale', 'angles', 'color']) copy[k] = new Vec3(copy[k]);
+        copy.size = new Vec2(copy.size);
+        if (l.id != null) copy.id = l.id;
+        return copy;
+    },
+    sortLayer(x, index) {
+        const from = this.getLayerIndex(x);
+        if (from < 0 || !Number.isFinite(index)) return false;
+        const keys = globalThis.__orderedKeys();
+        const to = Math.max(0, Math.min(keys.length - 1, Math.trunc(index)));
+        if (from === to) return true;
+        const key = keys[from], anchor = keys[to];
+        const order = globalThis.__order;
+        order.splice(order.indexOf(key),1);
+        order.splice(order.indexOf(anchor) + (to > from ? 1 : 0),0,key);
+        globalThis.__cmds.push('sort', key, anchor, to > from ? 'after' : 'before');
+        return true;
     },
 };
 
@@ -413,7 +462,17 @@ globalThis.Mat4 = class Mat4 {
     }
     translation(v) { if (v === undefined) return new Vec3(this.m[12], this.m[13], this.m[14]); const r = this.copy(); r.m[12] += v.x; r.m[13] += v.y; r.m[14] += v.z; return r; }
     scale(v) { if (v === undefined) return new Vec3(Math.hypot(this.m[0], this.m[1], this.m[2]), Math.hypot(this.m[4], this.m[5], this.m[6]), Math.hypot(this.m[8], this.m[9], this.m[10])); const s = new Mat4(); s.m[0] = v.x; s.m[5] = v.y; s.m[10] = v.z; return this.multiply(s); }
-    transformPoint(v) { const m = this.m; return new Vec3(m[0] * v.x + m[4] * v.y + m[8] * v.z + m[12], m[1] * v.x + m[5] * v.y + m[9] * v.z + m[13], m[2] * v.x + m[6] * v.y + m[10] * v.z + m[14]); }
+    // Invert an affine transform including non-uniform scale and parent shear.
+    inverse() {
+        const m = this.m;
+        const x = new Vec3(m[0],m[1],m[2]), y = new Vec3(m[4],m[5],m[6]), z = new Vec3(m[8],m[9],m[10]);
+        const u = y.cross(z), v = z.cross(x), w = x.cross(y), det = x.dot(u);
+        if (!Number.isFinite(det) || Math.abs(det)<1e-12) return Mat4.identity();
+        const o = this.translation();
+        return new Mat4([u.x/det,v.x/det,w.x/det,0,u.y/det,v.y/det,w.y/det,0,u.z/det,v.z/det,w.z/det,0,
+            -u.dot(o)/det,-v.dot(o)/det,-w.dot(o)/det,1]);
+    }
+    transformPoint(v) { const m = this.m; return new Vec3(m[0] * v.x + m[4] * v.y + m[8] * (v.z || 0) + m[12], m[1] * v.x + m[5] * v.y + m[9] * (v.z || 0) + m[13], m[2] * v.x + m[6] * v.y + m[10] * (v.z || 0) + m[14]); }
     toString() { return this.m.join(' '); }
 };
 globalThis.__localMatrix = function (l) {
@@ -550,9 +609,45 @@ globalThis.__sounds = {};
         name: '', visible: true, getMaterial() { return null; }, getMaterialCount() { return 1; },
         setMaterialProperty() {}, executeMaterialFunction() {}, getAnimation() { return globalThis.__animStub(); },
     });
-    const effectCtl = (layer, i, name, visible) => {
+    // Dynamic shader properties have ordinary, readable scalar/vector accessors.
+    const materialCtl = (layer, effect, pass, values) => {
+        const mat = Object.create(null);
+        const cast = value => {
+            const v = typeof value === 'string' ? value.trim().split(/[ ,]+/).map(Number) :
+                Array.isArray(value) ? value : typeof value === 'number' ? [value] :
+                value && typeof value === 'object' ? [value.x,value.y,value.z,value.w].filter(x=>x!==undefined) : [];
+            if (!v.length || !v.every(Number.isFinite)) return undefined;
+            if (v.length === 1) return v[0];
+            if (v.length === 2) return new Vec2(...v);
+            if (v.length === 3) return new Vec3(...v);
+            if (v.length === 4) return new Vec4(...v);
+        };
+        for (const [key, raw] of Object.entries(values)) {
+            let current = cast(raw);
+            if (current === undefined) continue;
+            Object.defineProperty(mat, key, {
+                enumerable:true, get() { return current; },
+                set(value) {
+                    const next = cast(value);
+                    if (next === undefined) return;
+                    const payload = JSON.stringify(next);
+                    if (payload === JSON.stringify(current)) return;
+                    current = next;
+                    cmd('material',layer,'effect.'+effect+'.'+pass+'.'+key.split('/').join('_'),payload);
+                }
+            });
+        }
+        return mat;
+    };
+    const effectCtl = (layer, i, name, visible, passes) => {
         let on = !!visible;
         const e = inertEffect();
+        const materials = (passes && passes.length ? passes : [{}]).map((v,j) => materialCtl(layer,i,j,v));
+        e.getMaterial = (index = 0) => materials[index] || null;
+        e.getMaterialCount = () => materials.length;
+        e.setMaterialProperty = (key,value) => {
+            for (const m of materials) if (Object.prototype.hasOwnProperty.call(m,key)) m[key] = value;
+        };
         e.name = name;
         Object.defineProperty(e, 'visible', {
             get() { return on; },
@@ -607,7 +702,7 @@ globalThis.__sounds = {};
             (g.__anims[r.layer] || (g.__anims[r.layer] = [])).push(a);
         }
         for (const r of c.effects) {
-            g.__effects[r.layer] = r.effects.map(([name, visible], i) => effectCtl(r.layer, i, name, visible));
+            g.__effects[r.layer] = r.effects.map(([name, visible], i) => effectCtl(r.layer, i, name, visible, r.materials[i]));
         }
         for (const r of c.sounds) {
             const s = { playing: !!r.playing, volume: r.volume };
@@ -664,12 +759,17 @@ globalThis.__layerStubs = function () {
                 .filter((k) => globalThis.__parents[k] === me && globalThis.__layers[k])
                 .map((k) => { globalThis.__touched.add(k); return globalThis.__layers[k]; });
         },
-        getBoundingBox() { return null; },
-        getInitialLayer() { return this; },
+        getBoundingBox() {
+            const m = this.getTransformMatrix(), x = this.size.x/2, y = this.size.y/2;
+            const points = [[-x,-y],[x,-y],[-x,y],[x,y]].map(([u,v]) => m.transformPoint(new Vec3(u,v,0)));
+            const bounds = f => new Vec3(...['x','y','z'].map(k => f(...points.map(p=>p[k]))));
+            return { min:bounds(Math.min), max:bounds(Math.max) };
+        },
+        getInitialLayer() { return globalThis.thisScene.getInitialLayerConfig(this); },
         setParent() {},
-        destroy() {},
-        localToWorld(p) { return p; },
-        worldToLocal(p) { return p; },
+        destroy() { return globalThis.thisScene.destroyLayer(this); },
+        localToWorld(p) { return this.getTransformMatrix().transformPoint(p); },
+        worldToLocal(p) { return this.getTransformMatrix().inverse().transformPoint(p); },
     };
 };
 {
@@ -680,7 +780,7 @@ globalThis.__layerStubs = function () {
     globalThis.thisScene.getAnimation = function (name) { return globalThis.__sceneAnimation(name); };
     // Removed by the host once the current call (e.g. this frame's updates) has finished.
     globalThis.thisScene.destroyLayer = function (x) {
-        const key = x !== null && typeof x === 'object' ? x.name : String(x);
+        const key = x !== null && typeof x === 'object' ? x.name : this.getLayer(x)?.name;
         const l = globalThis.__layers[key];
         if (!l || l.__group || globalThis.__destroyed.has(key)) return false;
         globalThis.__destroyed.add(key);
@@ -688,8 +788,6 @@ globalThis.__layerStubs = function () {
         return true;
     };
     globalThis.thisScene.createLayer = function (d) { return stubLayer(typeof d === 'string' ? d : 'layer'); };
-    globalThis.thisScene.sortLayer = function () {};
-    globalThis.thisScene.getLayerIndex = function () { return 0; };
     globalThis.thisScene.bloom = {}; globalThis.thisScene.camera = {};
     globalThis.thisScene.clearColor = new Vec3(0, 0, 0);
 }
@@ -814,6 +912,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 text: strs[2 * i + 1],
                 ...g.__layerStubs(),
             };
+            g.__rememberLayer(g.__layers[name]);
             remember(name, g.__layers[name]);
         }
     };
@@ -915,6 +1014,9 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             if (g.__scripts[s].layer === k) { delete g.__scripts[s]; LAST.delete(s); ERR.delete(s); g.__timersOff.add(s); }
         }
         delete g.__layers[k];
+        g.__initial.delete(k);
+        const pos = g.__order.indexOf(k);
+        if (pos !== -1) g.__order.splice(pos,1);
         g.__touched.delete(k);
     };
     // Lock the host internals (`__*`) only. Public globals (`shared`, `console`, `engine`,
@@ -924,6 +1026,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         '__log', '__now', '__resetDiff', '__callAll', '__fireTimers', '__step', '__sync', '__register', '__collectLayers',
         '__disable', '__timersOff', '__hasHandler', '__cursor', '__layerStubs', '__animStub', '__videoStub',
         '__localMatrix', '__WEMath', '__WEColor', '__layers', '__scripts', '__parents', '__audioBuffers',
+        '__order','__initial','__rememberLayer','__orderedKeys',
         '__touched', '__clearTimers', '__cmds', '__destroyed', '__anims', '__texAnims', '__effects',
         '__sounds', '__layerControls', '__sceneAnimation', '__regControls', '__regTex', '__soundStates',
         '__takeCmds', '__removeLayer', '__storageLoad', '__storageTake', '__storageLimit']) {
@@ -1246,6 +1349,8 @@ pub struct AnimationControl {
 pub struct EffectControls {
     pub layer: String,
     pub effects: Vec<(String, bool)>,
+    /// Numeric property values, indexed by effect and material pass.
+    pub materials: Vec<Vec<std::collections::BTreeMap<String, serde_json::Value>>>,
 }
 
 /// A sound layer as scripts see it.
@@ -1441,7 +1546,7 @@ fn load_script_module<'js>(
     source: &str,
 ) -> anyhow::Result<rquickjs::Object<'js>> {
     let full = format!(
-        "let thisObject = globalThis.__cur.thisLayer, thisLayer = thisObject;\nconst createScriptProperties = globalThis.__cur.createScriptProperties;\n{source}"
+        "let thisLayer = globalThis.__cur.thisLayer, thisObject = globalThis.__cur.material || thisLayer;\nconst createScriptProperties = globalThis.__cur.createScriptProperties;\n{source}"
     );
     let module = Module::declare(ctx.clone(), format!("__slot{unique}"), full)
         .map_err(|e| js_err(ctx, e))?;
@@ -1764,6 +1869,7 @@ impl SceneScriptEngine {
                     text: '',
                     ...__layerStubs()
                 }};
+                globalThis.__rememberLayer(globalThis.__layers[{name}]);
                 globalThis.__touched.add({name});",
                 js_num(origin[0]),
                 js_num(origin[1]),
@@ -1922,7 +2028,10 @@ impl SceneScriptEngine {
                         }};
                         globalThis.__curSlot = {slot_key};
                         if (globalThis.__layers[{layer_name}]) globalThis.__touched.add({layer_name});
+                        const prop = globalThis.__curSlot.slice(globalThis.__curSlot.lastIndexOf('/')+1).split('.');
+                        const fx = prop[0] === 'effect' && globalThis.__effects[{layer_name}];
                         globalThis.__cur = {{
+                            material: fx && fx[prop[1]] && fx[prop[1]].getMaterial(Number(prop[2])),
                             thisLayer: globalThis.__layers[{layer_name}] || {{}},
                             createScriptProperties() {{ return builder; }},
                             store: __spStore,
@@ -2834,6 +2943,7 @@ mod tests {
             effects: vec![EffectControls {
                 layer: "L".into(),
                 effects: vec![("blur".into(), true), ("tint".into(), false)],
+                materials: Vec::new(),
             }],
             ..Default::default()
         })

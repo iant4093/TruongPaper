@@ -1,6 +1,6 @@
 [package]
 name = "truongpaper"
-version = "1.0.0"
+version = "2.0.0"
 description = "TruongPaper — dynamic desktop wallpaper engine & Ian Truong Photography API client"
 authors = ["Ian Truong"]
 edition = "2021"
@@ -27,7 +27,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.82"
@@ -42,6 +42,8 @@ all = { level = "warn", priority = -1 }
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+tempfile = "3"
+glam.workspace = true
 image.workspace = true
 chrono.workspace = true
 truongpaper-core = { path = "crates/truongpaper-core" }

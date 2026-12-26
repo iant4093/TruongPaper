@@ -1,7 +1,7 @@
 {
   "name": "truongpaper",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.0.0",
   "type": "module",
   "scripts": {
     "test": "vitest run",
@@ -40,6 +40,7 @@
     "eslint-plugin-react-hooks": "^7.1.1",
     "globals": "^17.15.0",
     "jsdom": "^25.0.1",
+    "playwright-core": "1.66.1",
     "prettier": "^3.10.3",
     "typescript": "~5.9.3",
     "typescript-eslint": "^8.76.0",

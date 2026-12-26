@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-creator-save"
+description = "Enables the creator_save command without any pre-configured scope."
+commands.allow = ["creator_save"]
+
+[[permission]]
+identifier = "deny-creator-save"
+description = "Denies the creator_save command without any pre-configured scope."
+commands.deny = ["creator_save"]

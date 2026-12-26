@@ -6,12 +6,13 @@ runs:
     - name: Verify bundled Steam downloader starts
       shell: bash
       run: node scripts/verify-depotdownloader.mjs
-    - name: Reopen Studio after starting in the Windows tray
+    - name: Reopen Studio and test Creator on the installed Windows app
       if: runner.os == 'Windows'
       shell: pwsh
       run: |
         # The shared launch check just installed the app and tested a normal start.
         $exe = Join-Path $env:LOCALAPPDATA 'TruongPaper\truongpaper.exe'
+        $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=0'
         $app = Start-Process -FilePath $exe -ArgumentList '--autostart' -PassThru -WindowStyle Hidden
         try {
           Start-Sleep -Seconds 5
@@ -28,6 +29,8 @@ runs:
           }
           if ($i -eq 30) { throw 'Studio did not open and respond after the second launch' }
           Write-Host "Reopened $($app.MainWindowTitle) in the original tray process"
+          node scripts/verify-creator.mjs $app.Id
+          if ($LASTEXITCODE -ne 0) { throw 'Installed Creator verification failed' }
         } finally {
           if (!$app.HasExited) { $app.Kill($true) }
         }

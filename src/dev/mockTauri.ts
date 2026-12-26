@@ -2,6 +2,7 @@
 // Browser-preview mock. Activates automatically when the UI is
 // opened at http://localhost:1420 without the Tauri shell and implements every
 // command with in-memory sample data so the whole studio is interactive.
+import { newId, blank, layerOf, type Project } from '../creator/model';
 import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 import type {
   AppSettings,
@@ -525,6 +526,7 @@ export function createMockBackend(
     return w;
   };
 
+  const creatorProjects = new Map<string, Project>();
   const handlers: Record<Exclude<IpcCommand, ExtraCommand>, (args: Args) => unknown> = {
     // --- Settings › Theme ---
     get_theme: () => mockTheme,
@@ -850,6 +852,90 @@ export function createMockBackend(
     steam_account: () => steamAccount,
     steam_sync_local_folders: () => wallpapers,
     library_list_wallpapers: () => wallpapers,
+    creator_save: (args) => {
+      const project = args.project as Project;
+      const wallpaperId = String(args.wallpaperId);
+      const preview = args.preview as number[] | null;
+      const old = wallpapers.find((w) => w.wallpaperId === wallpaperId);
+      const previewPath = preview?.length
+        ? 'data:image/jpeg;base64,' + btoa(preview.map((b) => String.fromCharCode(b)).join(''))
+        : (old?.previewPath ?? '');
+      const properties: NonNullable<NonNullable<ProjectJsonSchema['general']>['properties']> = {};
+      for (const l of project.layers)
+        for (const control of l.controls) {
+          properties['tp_' + l.id + '_' + control] = {
+            text: l.name + ' · ' + control,
+            type:
+              control === 'text'
+                ? 'textinput'
+                : control === 'visible'
+                  ? 'bool'
+                  : control === 'opacity'
+                    ? 'slider'
+                    : 'color',
+            value:
+              control === 'text'
+                ? l.text
+                : control === 'visible'
+                  ? !l.hidden
+                  : control === 'opacity'
+                    ? 100
+                    : [1, 3, 5].map((i) => parseInt(l.color.slice(i, i + 2), 16) / 255).join(' '),
+            min: 0,
+            max: 100,
+            step: 1,
+          };
+        }
+      const item: WallpaperItem = {
+        wallpaperId,
+        type: 'web',
+        title: project.title,
+        bytes: preview?.length ?? 0,
+        previewPath,
+        installDir: '/mock/' + wallpaperId,
+        windowsOnly: false,
+        audioReactive: project.layers.some((l) => l.audio > 0),
+        projectJson: {
+          title: project.title,
+          type: 'web',
+          file: 'index.html',
+          truongpaper: { version: 1, revision: newId() },
+          general: { properties },
+        },
+        isFavorite: old?.isFavorite,
+        userProperties: old?.userProperties ?? {},
+        adjustments: old?.adjustments ?? { ...DEFAULT_ADJUSTMENTS },
+      };
+      creatorProjects.set(wallpaperId, project);
+      wallpapers = [item, ...wallpapers.filter((w) => w.wallpaperId !== wallpaperId)];
+      return item;
+    },
+    creator_report: (args) => {
+      const item = findWallpaper(args.wallpaperId);
+      if (item.type === 'application' || (item.type === 'web' && !item.projectJson.truongpaper))
+        return { editable: 0, notes: ['This wallpaper has no editable layers.'] };
+      return {
+        editable: creatorProjects.get(item.wallpaperId)?.layers.length ?? 1,
+        notes: ['Browser preview uses a sample layer.'],
+      };
+    },
+    creator_open: (args) => {
+      const item = findWallpaper(args.wallpaperId);
+      const doc = creatorProjects.get(item.wallpaperId);
+      const wallpaperId = doc && !args.copy ? item.wallpaperId : 'local:creator-' + newId(16);
+      const project = doc
+        ? { ...doc, title: args.copy ? doc.title + ' copy' : doc.title }
+        : blank(item.title);
+      if (!doc) project.layers = [layerOf('text', project, { text: item.title })];
+      return {
+        wallpaperId,
+        project,
+        installDir: '/mock/' + wallpaperId,
+        report: { editable: project.layers.length, notes: [] },
+      };
+    },
+    creator_add_asset: () => newId() + '.png',
+    creator_export: (args) => args.path,
     library_import_local: (args) => {
       const path = String(args.path ?? '');
       if (!path) throw new Error('Choose a folder or a video file.');
@@ -885,6 +971,7 @@ export function createMockBackend(
       return item;
     },
     library_delete_wallpaper: (args) => {
+      creatorProjects.delete(String(args.wallpaperId));
       wallpapers = wallpapers.filter((w) => w.wallpaperId !== args.wallpaperId);
       return null;
     },
@@ -1085,7 +1172,7 @@ export function createMockBackend(
   const handlePlugin = (cmd: string, args: Args): unknown => {
     switch (cmd) {
       case 'plugin:app|version':
-        return '1.0.0';
+        return '2.0.0';
       case 'plugin:app|name':
         return 'TruongPaper';
       case 'plugin:shell|open':

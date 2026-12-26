@@ -6,7 +6,7 @@
 //! (e.g. `"layer7.alpha"`); `update` runs for every slot each frame via [`SceneScriptEngine::step_frame`].
 
 use parking_lot::Mutex;
-use rquickjs::loader::{Loader, Resolver};
+use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::{CaughtError, Context, Ctx, Function, Module, Runtime};
 use std::cell::{Cell, RefCell};
@@ -1396,12 +1396,14 @@ pub fn create_sandboxed_runtime() -> rquickjs::Result<(Runtime, Context)> {
     rt.set_gc_threshold(GC_THRESHOLD_BYTES);
     rt.set_loader(WeModuleResolver, WeModuleLoader);
     let ctx = Context::full(&rt)?;
-    ctx.with(|ctx| -> rquickjs::Result<()> {
-        let offset = Function::new(ctx.clone(), |ms: f64| tz_offset_minutes(ms))?;
-        ctx.globals().set("__tzOffset", offset)?;
-        ctx.eval::<(), _>(LOCAL_TIME_JS)?;
-        Ok(())
-    })?;
+    if cfg!(windows) {
+        ctx.with(|ctx| -> rquickjs::Result<()> {
+            let offset = Function::new(ctx.clone(), |ms: f64| tz_offset_minutes(ms))?;
+            ctx.globals().set("__tzOffset", offset)?;
+            ctx.eval::<(), _>(LOCAL_TIME_JS)?;
+            Ok(())
+        })?;
+    }
     Ok((rt, ctx))
 }
 
@@ -1420,17 +1422,13 @@ pub fn tz_offset_minutes(ms: f64) -> f64 {
     }
 }
 
-/// QuickJS gets the local time zone wrong on Windows: it reads `TIME_ZONE_INFORMATION.Bias`
-/// (already minutes) and divides it by 60, and ignores daylight saving, so `new Date()`
-/// shows UTC give or take a few minutes and every scene clock is hours off. When the engine
-/// disagrees with the OS, local-time `Date` methods are rebuilt on the UTC ones with the OS
-/// offset (`__tzOffset`). Elsewhere the engine is right and nothing changes.
+/// QuickJS on Windows asks GetTimeZoneInformation for today's offset even
+/// for a date in another season. Use the OS offset for the actual instant so
+/// clocks, calendars and scheduled effects agree across daylight saving changes.
 const LOCAL_TIME_JS: &str = r#"
 (() => {
     const D = Date, P = D.prototype, g = globalThis, off = g.__tzOffset;
     delete g.__tzOffset;
-    const now = D.now();
-    if (new D(now).getTimezoneOffset() === off(now)) return;
     const getTime = P.getTime, setTime = P.setTime, engineOff = P.getTimezoneOffset;
     const MIN = 60000;
     // A date whose UTC fields read as this instant's local fields, and back.
@@ -1500,6 +1498,7 @@ impl Resolver for WeModuleResolver {
         _ctx: &Ctx<'js>,
         base: &str,
         name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<String> {
         if we_module_source(name).is_some() {
             Ok(name.to_string())
@@ -1512,7 +1511,12 @@ impl Resolver for WeModuleResolver {
 struct WeModuleLoader;
 
 impl Loader for WeModuleLoader {
-    fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str) -> rquickjs::Result<Module<'js, Declared>> {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<Module<'js, Declared>> {
         match we_module_source(name) {
             Some(src) => Module::declare(ctx.clone(), name, src),
             None => Err(rquickjs::Error::new_loading(name)),

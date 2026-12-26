@@ -88,20 +88,43 @@ async function webview(name, ready) {
   console.log('Debugging endpoints for the test process:', [...(await endpoints())]);
   throw Error('Did not find ' + name + ' in the installed app');
 }
+// Poll from Node. A desktop paused by the user withholds both animation
+// callbacks and JS timers, but must still display the selected still.
 async function verifyInk(page, expected) {
-  await page.waitForFunction(
-    (want) => {
+  const end = Date.now() + 12000;
+  let rgb;
+  do {
+    rgb = await page.evaluate(() => {
       const el = document.querySelector('.cr-art canvas') ?? document.querySelector('canvas');
-      if (!el?.width || !el.height) return false;
-      const [r, g, b] = el.getContext('2d').getImageData(el.width / 4, el.height / 4, 1, 1).data;
-      if (want === 'red') return r > 180 && g < 80 && b < 80;
-      if (want === 'green') return g > 180 && r < 80 && b < 80;
-      const blue = Math.abs(r - 14) + Math.abs(g - 108) + Math.abs(b - 195) < 6;
-      return blue === want;
-    },
-    expected,
-    { timeout: 15000 },
+      if (!el?.width || !el.height) return [];
+      return Array.from(el.getContext('2d').getImageData(el.width / 4, el.height / 4, 1, 1).data);
+    });
+    const [r, g, b] = rgb;
+    if (expected === 'red' && r > 180 && g < 80 && b < 80) return;
+    if (expected === 'green' && g > 180 && r < 80 && b < 80) return;
+    if (expected === true && Math.abs(r - 14) + Math.abs(g - 108) + Math.abs(b - 195) < 6) return;
+    if (expected === false && Math.abs(r - 16) + Math.abs(g - 21) + Math.abs(b - 33) < 6) return;
+    await delay(100);
+  } while (Date.now() < end);
+  console.warn(
+    'Unexpected canvas',
+    await page.evaluate(() => {
+      const canvas = document.querySelector('.cr-art canvas') ?? document.querySelector('canvas');
+      return {
+        visibility: document.visibilityState,
+        viewport: [innerWidth, innerHeight, devicePixelRatio],
+        canvas: [canvas?.width, canvas?.height],
+        resources: performance
+          .getEntriesByType('resource')
+          .slice(-8)
+          .map((r) => [r.name, r.responseStatus, r.decodedBodySize]),
+        layers: JSON.parse(document.getElementById('project')?.textContent || 'null')?.layers?.map(
+          (l) => [l.kind, l.hidden, l.asset, l.width, l.height],
+        ),
+      };
+    }),
   );
+  throw Error(page.url() + ' expected ' + expected + ' but saw ' + JSON.stringify(rgb));
 }
 async function test() {
   const root = await mkdtemp(join(tmpdir(), 'Creator E2E '));
@@ -178,20 +201,37 @@ async function test() {
   assert.equal(project.layers[1].keys[1].x, 1234);
   assert.deepEqual(project.layers[1].controls, ['text']);
   console.log('Native media drop, thumbnail, Library and reopen passed');
+  // Isolate explicit pause/resume from fullscreen and battery policy in the VM.
+  await ipc('settings_update', {
+    settings: { pauseOnFullscreen: false, pauseOnMaximized: false, batteryPolicy: 'continue' },
+  });
+  const pause = (paused) => ipc('playback_set_paused', { monitorId: null, paused });
+  await pause(true);
   await click('Set wallpaper');
   await button('Live on desktop').waitFor();
   const desktop = await webview(
     'Wallpaper',
     () => typeof window.__truongpaper_creator_update === 'function',
   );
-  await verifyInk(desktop, true);
+  const onDesktop = async (color) => {
+    try {
+      await verifyInk(desktop, color);
+    } catch (error) {
+      // Still test export and scene conversion, then fail the entire check.
+      problems.push(error.message);
+      console.error(error.message);
+    }
+  };
+  console.log('Active displays', await ipc('monitors_list'));
+  await onDesktop(true);
   await click('Hide Blue field');
   await saved();
-  await verifyInk(desktop, false);
+  await onDesktop(false);
+  await pause(false);
   await click('Show Blue field');
   await saved();
-  await verifyInk(desktop, true);
-  console.log('Desktop playback and live updates passed');
+  await onDesktop(true);
+  if (!problems.length) console.log('Desktop playback and live updates passed');
 
   const folder = await ipc('creator_export', { wallpaperId, path: root });
   const metadata = JSON.parse(await readFile(join(folder, 'project.json'), 'utf8'));
@@ -213,6 +253,8 @@ async function test() {
     c.width = 96;
     c.height = 54;
     const ctx = c.getContext('2d');
+    ctx.fillStyle = 'red';
+    ctx.fillRect(0, 0, c.width, c.height);
     const stream = c.captureStream(12);
     const recorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8' });
     const chunks = [];
@@ -237,12 +279,12 @@ async function test() {
   await button('Hide Colors').waitFor();
   await verifyInk(app, 'red');
   await saved();
-  await verifyInk(desktop, 'red');
-  await verifyInk(desktop, 'green');
+  await onDesktop('red');
+  await onDesktop('green');
   await click('Delete layer');
   await saved();
-  await verifyInk(desktop, true);
-  console.log('Video decode, live playback and removal passed');
+  await onDesktop(true);
+  if (!problems.length) console.log('Video decode, live playback and removal passed');
 
   const scene = join(root, 'Scene');
   await mkdir(scene);

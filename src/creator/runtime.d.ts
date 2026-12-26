@@ -4,6 +4,7 @@ export type Bands = Record<Layer['band'], number>;
 export interface Frame {
   pointer?: { x: number; y: number };
   audio?: Bands;
+  /** Omit to paint the current video frame without playing or seeking. */
   playing?: boolean;
   cover?: boolean;
 }

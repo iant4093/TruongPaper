@@ -352,7 +352,7 @@ export function createPainter(canvas, options = {}) {
         h = p.height;
       const el = getMedia(l);
       if (el) used.add(l.asset);
-      if (el && l.kind === 'video') {
+      if (el && l.kind === 'video' && state.playing !== undefined) {
         if (state.playing) {
           if (el.paused && el.readyState >= 2) void el.play().catch(() => {});
         } else {
@@ -471,8 +471,11 @@ export function installPlayer(canvas, original) {
     if (!frame) frame = requestAnimationFrame(tick);
   }
   function refresh() {
+    // A paused or covered desktop may withhold every animation frame. Paint
+    // the current pose on load, resize and edits without advancing video.
+    painter.draw(scene, elapsed, { pointer, audio, cover: true });
     immediate = true;
-    request();
+    if (running) request();
   }
   function resize() {
     const ratio = Math.min(window.devicePixelRatio || 1, 4096 / Math.max(innerWidth, innerHeight));

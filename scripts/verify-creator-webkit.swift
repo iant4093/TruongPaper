@@ -52,6 +52,9 @@ const check = async (x, expected, step) => {
   throw Error(step + ' received ' + rgb);
 };
 installPlayer(canvas,doc);
+// Before the first animation frame, including a desktop started paused.
+if (canvas.getContext('2d').getImageData(canvas.width/2,canvas.height/2,1,1).data[0] !== 255)
+  throw Error('The first still required an animation frame');
 await check(320,'255,0,0','initial');
 window.wallpaperPropertyListener.applyUserProperties({tp_a_color:{value:'0 1 0'}});
 await check(320,'0,255,0','property');

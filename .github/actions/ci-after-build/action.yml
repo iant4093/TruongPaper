@@ -1,5 +1,5 @@
-name: "TruongPaper: Check the downloader and tray startup"
-description: "Check the bundled downloader and reopen the installed Windows app after a hidden start."
+name: "TruongPaper: Check the downloader, tray startup and Creator"
+description: "Verify the downloader, then reopen the installed Windows app and exercise the Creator workflow."
 runs:
   using: composite
   steps:

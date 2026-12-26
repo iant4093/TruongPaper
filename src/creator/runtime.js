@@ -6,6 +6,22 @@ const bound = (n, lo, hi) => Math.max(lo, Math.min(n, hi));
 const fract = (n) => n - Math.floor(n);
 const mix = (a, b, t) => a + (b - a) * t;
 
+// Carry fractional frame time forward. Resetting the clock to each actual paint
+// would turn a 60 fps project into 48 fps on a 144 Hz display.
+export function createFrameClock() {
+  let previous,
+    due = 0;
+  return (now, fps, immediate = false) => {
+    const interval = 1000 / Math.max(1, fps);
+    const reset = immediate || previous === undefined || now < previous;
+    if (!reset && now + 0.5 < due) return null;
+    const dt = previous === undefined ? 0 : bound(now - previous, 0, 150);
+    previous = now;
+    due = (reset || now - due >= interval ? now : due) + interval;
+    return dt;
+  };
+}
+
 function ease(t, curve) {
   switch (curve) {
     case 'hold':
@@ -19,6 +35,12 @@ function ease(t, curve) {
     default:
       return t;
   }
+}
+
+// Only the keyframe timeline repeats. Keep weather, water and video on the
+// continuous clock so the whole field never jumps back to its starting pose.
+export function loopTime(ms, duration) {
+  return ms > duration ? ms % duration : ms;
 }
 
 export function poseAt(layer, ms) {
@@ -310,6 +332,7 @@ export function createPainter(canvas, options = {}) {
   }
   function draw(project, ms, state = {}) {
     const t = ms / 1000;
+    const time = loopTime(ms, project.duration);
     const scale = state.cover
       ? Math.max(canvas.width / project.width, canvas.height / project.height)
       : canvas.width / project.width;
@@ -324,7 +347,7 @@ export function createPainter(canvas, options = {}) {
     const used = new Set();
     for (const l of project.layers) {
       if (l.hidden) continue;
-      const p = poseAt(l, ms);
+      const p = poseAt(l, time);
       const w = p.width,
         h = p.height;
       const el = getMedia(l);
@@ -428,38 +451,39 @@ export function installPlayer(canvas, original) {
     scene = original,
     frame = 0,
     elapsed = 0,
-    last = 0,
     running = animated(scene),
-    dirty = true;
+    immediate = true;
+  const clock = createFrameClock();
   let pointer = { x: 0, y: 0 },
     audio = spectrum([]);
-  const painter = createPainter(canvas, { redraw: request });
+  const painter = createPainter(canvas, { redraw: refresh });
   function tick(now) {
     frame = 0;
-    const interval = 1000 / Math.min(scene.fps, window.__truongpaper_fps_limit || 60);
-    const dt = last ? now - last : 0;
-    if (dirty || !last || dt >= interval - 0.75) {
-      if (running) elapsed += Math.min(150, dt);
-      last = now;
-      dirty = false;
-      painter.draw(scene, elapsed % scene.duration, { pointer, audio, playing: true, cover: true });
+    const dt = clock(now, Math.min(scene.fps, window.__truongpaper_fps_limit || 60), immediate);
+    if (dt !== null) {
+      if (running) elapsed += dt;
+      immediate = false;
+      painter.draw(scene, elapsed, { pointer, audio, playing: true, cover: true });
     }
-    if (running && !frame) frame = requestAnimationFrame(tick);
+    if (running || dt === null) request();
   }
   function request() {
-    dirty = true;
     if (!frame) frame = requestAnimationFrame(tick);
+  }
+  function refresh() {
+    immediate = true;
+    request();
   }
   function resize() {
     const ratio = Math.min(window.devicePixelRatio || 1, 4096 / Math.max(innerWidth, innerHeight));
     canvas.width = Math.max(1, Math.round(innerWidth * ratio));
     canvas.height = Math.max(1, Math.round(innerHeight * ratio));
-    request();
+    refresh();
   }
   function update() {
     scene = withProperties(original, props);
     running = animated(scene);
-    request();
+    refresh();
   }
   window.wallpaperPropertyListener = {
     applyUserProperties(payload) {

@@ -11,6 +11,12 @@ export interface Painter {
   draw(project: Project, ms: number, state?: Frame): void;
   dispose(): void;
 }
+export function createFrameClock(): (
+  now: number,
+  fps: number,
+  immediate?: boolean,
+) => number | null;
+export function loopTime(ms: number, duration: number): number;
 export function poseAt(layer: Layer, ms: number): Pose;
 export function hitLayer(layers: Layer[], time: number, x: number, y: number): string | null;
 export function animated(project: Project): boolean;

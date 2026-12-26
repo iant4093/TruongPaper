@@ -384,7 +384,12 @@ fn export(root: &Path, id: &str, parent: &Path) -> Result<PathBuf> {
         .filter(|c| c.is_alphanumeric() || " -_".contains(*c))
         .take(64)
         .collect();
-    let stem = format!("TruongPaper - {}", clean.trim());
+    let title = clean.trim();
+    let stem = if title.is_empty() {
+        "TruongPaper - Untitled".to_owned()
+    } else {
+        format!("TruongPaper - {title}")
+    };
     // A new folder only. Never replace an existing export, even on a name collision.
     let mut dest = parent.join(&stem);
     for n in 2.. {

@@ -8,7 +8,7 @@ import {
 } from 'react';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { RotateCw, Lock, Move } from 'lucide-react';
-import { createPainter, poseAt, hitLayer, type Painter } from './runtime';
+import { createPainter, loopTime, poseAt, hitLayer, type Painter } from './runtime';
 import { clamp, type Layer, type Pose, type Project } from './model';
 
 type Handle = 'move' | 'rotate' | 'nw' | 'ne' | 'sw' | 'se';
@@ -73,7 +73,7 @@ export function Stage({
   doc,
   dir,
   layer,
-  time,
+  time: elapsed,
   playing,
   preview,
   zoom,
@@ -83,6 +83,7 @@ export function Stage({
   change,
   onText,
 }: Props) {
+  const time = loopTime(elapsed, doc.duration);
   const viewport = useRef<HTMLDivElement>(null);
   const painter = useRef<Painter | null>(null);
   const drag = useRef<Gesture | null>(null);
@@ -128,13 +129,13 @@ export function Stage({
     };
   }, [dir, canvas]);
   useLayoutEffect(() => {
-    const beat = (period: number) => Math.pow(1 - (time % period) / period, 3);
-    painter.current?.draw(doc, time, {
+    const beat = (period: number) => Math.pow(1 - (elapsed % period) / period, 3);
+    painter.current?.draw(doc, elapsed, {
       playing,
       pointer: preview || playing ? pointer : undefined,
       audio: demo ? { bass: beat(520), mid: beat(260), treble: beat(130) } : undefined,
     });
-  }, [doc, time, playing, preview, revision, pointer, demo, dir, resolution]);
+  }, [doc, elapsed, playing, preview, revision, pointer, demo, dir, resolution]);
   useEffect(() => {
     if (!layer || layer.hidden || layer.locked) drag.current = null;
   }, [layer]);
@@ -255,7 +256,7 @@ export function Stage({
         {guides.x && <i className="cr-guide-x" />}
         {guides.y && <i className="cr-guide-y" />}
         {!doc.layers.length && !preview && (
-          <div className="cr-stage-hint">Add a layer to begin</div>
+          <div className="cr-stage-hint">Add a layer or drop an image or video here</div>
         )}
       </div>
       {problem && (

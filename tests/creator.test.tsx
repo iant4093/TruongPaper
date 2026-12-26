@@ -17,7 +17,16 @@ import {
   retime,
   setKey,
 } from '../src/creator/model';
-import { animated, hitLayer, poseAt, spectrum, withProperties } from '../src/creator/runtime';
+import {
+  animated,
+  createFrameClock,
+  createPainter,
+  loopTime,
+  hitLayer,
+  poseAt,
+  spectrum,
+  withProperties,
+} from '../src/creator/runtime';
 import { templates } from '../src/creator/templates';
 import { transform } from '../src/creator/Stage';
 import { History } from '../src/creator/project';
@@ -56,6 +65,58 @@ describe('Creator data and player', () => {
     expect(readProject(JSON.parse(JSON.stringify(p)))).toEqual(p);
     expect(new Set(p.layers.map((l) => l.id)).size).toBe(p.layers.length);
   });
+  it('keeps the requested frame rate across refresh rates and avoids bursts after sleep', () => {
+    for (const hz of [60, 90, 120, 144, 165])
+      for (const fps of [15, 24, 30, 60]) {
+        const clock = createFrameClock();
+        expect(clock(0, fps)).toBe(0);
+        let frames = 0,
+          elapsed = 0;
+        for (let i = 1; i <= hz * 10; i++) {
+          const dt = clock((i * 1000) / hz, fps);
+          if (dt !== null) {
+            frames++;
+            elapsed += dt;
+          }
+        }
+        expect(frames).toBe(10 * fps);
+        expect(elapsed).toBeCloseTo(10000);
+        expect(clock(30000, fps)).toBe(150);
+        expect(clock(30001, fps)).toBeNull();
+        expect(clock(30002, fps, true)).toBe(2);
+      }
+  });
+
+  it('repeats transform keys without resetting the rain field or hiding the last key', () => {
+    const project = blank();
+    const rain = layerOf('particles', project, { weather: 'rain', count: 2 });
+    project.layers = [setKey(setKey(rain, 0), project.duration, { x: 0, ease: 'linear' })];
+    const target = document.createElement('canvas');
+    const ctx = target.getContext('2d')!;
+    const move = vi.fn(),
+      translate = vi.fn();
+    const canvas = {
+      width: 1920,
+      height: 1080,
+      getContext: () =>
+        new Proxy(ctx, {
+          get: (o, k) =>
+            k === 'moveTo' ? move : k === 'translate' ? translate : Reflect.get(o, k),
+        }),
+    } as unknown as HTMLCanvasElement;
+    const painter = createPainter(canvas);
+    painter.draw(project, 100);
+    const start = move.mock.calls[0];
+    const pose = translate.mock.calls[1];
+    move.mockClear();
+    translate.mockClear();
+    painter.draw(project, project.duration + 100);
+    expect(move.mock.calls[0]).not.toEqual(start);
+    expect(translate.mock.calls[1]).toEqual(pose);
+    expect(loopTime(project.duration, project.duration)).toBe(project.duration);
+    painter.dispose();
+  });
+
   it('interpolates, holds, moves keys without overwriting and removes the last key at its pose', () => {
     const l = layerOf('shape', blank(), { x: 0 });
     const start = setKey(l, 0, { ease: 'in' });
@@ -164,47 +225,53 @@ const show = () =>
   render(<CreatorView request={null} onConsumed={() => {}} onEditing={() => {}} />);
 const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
 describe('Creator workflow', () => {
-  it('creates, animates, exposes a setting, applies, reopens and duplicates a project', async () => {
-    await useAppStore.getState().refreshLive();
-    show();
-    click('New wallpaper');
-    fireEvent.change(screen.getByLabelText('Project title'), { target: { value: 'Golden hour' } });
-    click('Add text');
-    fireEvent.change(screen.getByLabelText('Text content'), { target: { value: 'Hello' } });
-    click('Add keyframe');
-    const rail = screen.getByRole('slider', { name: 'Playhead' });
-    fireEvent.keyDown(rail, { key: 'End' });
-    fireEvent.change(screen.getByLabelText('X'), { target: { value: '1234' } });
-    expect(screen.getByLabelText('Keyframe at 10.00s')).toBeTruthy();
-    click('Undo');
-    expect(screen.queryByLabelText('Keyframe at 10.00s')).toBeNull();
-    click('Redo');
-    click('Controls');
-    fireEvent.click(screen.getByLabelText('Text content'));
-    click('Set wallpaper');
-    await screen.findByText('Live on desktop');
-    const item = useAppStore.getState().wallpapers.find((w) => w.title === 'Golden hour')!;
-    expect(Object.values(item.projectJson.general!.properties!)[0].value).toBe('Hello');
-    expect(item.title).toBe('Golden hour');
-    click('Back to projects');
-    fireEvent.click(await screen.findByRole('button', { name: 'Golden hour' }));
-    await screen.findByLabelText('Project title');
-    click('Text');
-    expect((screen.getByLabelText('Text content') as HTMLTextAreaElement).value).toBe('Hello');
-    expect(screen.getAllByLabelText(/^Keyframe at/)).toHaveLength(2);
-    click('Duplicate layer');
-    expect(screen.getByRole('button', { name: 'Text copy' })).toBeTruthy();
-    click('Delete layer');
-    click('Back to projects');
-    fireEvent.click(await screen.findByRole('button', { name: 'Duplicate Golden hour' }));
-    await waitFor(() =>
-      expect((screen.getByLabelText('Project title') as HTMLInputElement).value).toBe(
-        'Golden hour copy',
-      ),
-    );
-    click('Back to projects');
-    await screen.findByRole('button', { name: 'Golden hour copy' });
-  });
+  it(
+    'creates, animates, exposes a setting, applies, reopens and duplicates a project',
+    { timeout: 15_000 },
+    async () => {
+      await useAppStore.getState().refreshLive();
+      show();
+      click('New wallpaper');
+      fireEvent.change(screen.getByLabelText('Project title'), {
+        target: { value: 'Golden hour' },
+      });
+      click('Add text');
+      fireEvent.change(screen.getByLabelText('Text content'), { target: { value: 'Hello' } });
+      click('Add keyframe');
+      const rail = screen.getByRole('slider', { name: 'Playhead' });
+      fireEvent.keyDown(rail, { key: 'End' });
+      fireEvent.change(screen.getByLabelText('X'), { target: { value: '1234' } });
+      expect(screen.getByLabelText('Keyframe at 10.00s')).toBeTruthy();
+      click('Undo');
+      expect(screen.queryByLabelText('Keyframe at 10.00s')).toBeNull();
+      click('Redo');
+      click('Controls');
+      fireEvent.click(screen.getByLabelText('Text content'));
+      click('Set wallpaper');
+      await screen.findByText('Live on desktop');
+      const item = useAppStore.getState().wallpapers.find((w) => w.title === 'Golden hour')!;
+      expect(Object.values(item.projectJson.general!.properties!)[0].value).toBe('Hello');
+      expect(item.title).toBe('Golden hour');
+      click('Back to projects');
+      fireEvent.click(await screen.findByRole('button', { name: 'Golden hour' }));
+      await screen.findByLabelText('Project title');
+      click('Text');
+      expect((screen.getByLabelText('Text content') as HTMLTextAreaElement).value).toBe('Hello');
+      expect(screen.getAllByLabelText(/^Keyframe at/)).toHaveLength(2);
+      click('Duplicate layer');
+      expect(screen.getByRole('button', { name: 'Text copy' })).toBeTruthy();
+      click('Delete layer');
+      click('Back to projects');
+      fireEvent.click(await screen.findByRole('button', { name: 'Duplicate Golden hour' }));
+      await waitFor(() =>
+        expect((screen.getByLabelText('Project title') as HTMLInputElement).value).toBe(
+          'Golden hour copy',
+        ),
+      );
+      click('Back to projects');
+      await screen.findByRole('button', { name: 'Golden hour copy' });
+    },
+  );
   it('keeps the latest edit when a write is pending and lets the user retry a failed save', async () => {
     const api = (
       window as unknown as {

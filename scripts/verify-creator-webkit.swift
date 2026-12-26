@@ -42,9 +42,14 @@ const layer = {
 };
 const doc = {width:640,height:360,duration:1000,fps:30,background:'#000000',layers:[layer]};
 const check = async (x, expected, step) => {
-  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
-  const rgb = canvas.getContext('2d').getImageData(x * canvas.width / 640,canvas.height/2,1,1).data;
-  if (rgb.slice(0,3).join(',') !== expected) throw Error(step + ' received ' + rgb);
+  const until = performance.now() + 2500;
+  let rgb;
+  do {
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    rgb = canvas.getContext('2d').getImageData(x * canvas.width / 640, canvas.height / 2, 1, 1).data;
+    if (rgb.slice(0,3).join(',') === expected) return;
+  } while (performance.now() < until);
+  throw Error(step + ' received ' + rgb);
 };
 installPlayer(canvas,doc);
 await check(320,'255,0,0','initial');

@@ -33,7 +33,7 @@ import {
   type Layer,
   type Project,
 } from './model';
-import { poseAt } from './runtime';
+import { createFrameClock, loopTime, poseAt } from './runtime';
 import { Stage } from './Stage';
 import { LayerList } from './LayerList';
 import { Timeline } from './Timeline';
@@ -76,7 +76,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
   const [dropping, setDropping] = useState(false);
   const visible = usePageVisible();
   const active = playing && visible;
-  const position = Math.min(doc.duration, time);
+  const position = loopTime(time, doc.duration);
   const layer = doc.layers.find((l) => l.id === selection);
   const monitors = useAppStore((s) => s.monitors);
   const selectedMonitor = useAppStore((s) => s.selectedMonitorId);
@@ -84,25 +84,25 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
   const live = !!monitor && monitor.activeWallpaperId === session.wallpaperId;
   const selectMonitor = useAppStore((s) => s.selectMonitor);
   const applySource = useAppStore((s) => s.applyMonitorSource);
-  const playerTime = useRef(position);
-  playerTime.current = position;
+  const playerTime = useRef(time);
+  playerTime.current = time;
 
   useEffect(() => {
     if (!active) return;
     let handle = 0,
-      cursor = playerTime.current,
-      last = performance.now();
+      cursor = playerTime.current;
+    const clock = createFrameClock();
     const frame = (now: number) => {
-      if (now - last >= 1000 / doc.fps - 0.75) {
-        cursor = (cursor + Math.min(now - last, 150)) % doc.duration;
+      const dt = clock(now, doc.fps);
+      if (dt !== null) {
+        cursor += dt;
         setTime(Math.round(cursor));
-        last = now;
       }
       handle = requestAnimationFrame(frame);
     };
     handle = requestAnimationFrame(frame);
     return () => cancelAnimationFrame(handle);
-  }, [active, doc.fps, doc.duration]);
+  }, [active, doc.fps]);
 
   const select = (id: string | null) => {
     if (id !== selection) setPane('layer');
@@ -113,7 +113,9 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
     setTime(Math.round(Math.max(0, Math.min(ms, doc.duration))));
   };
   const pause = () => {
-    if (playing) seek(snapTime(position, doc.duration));
+    if (!playing) return;
+    setPlaying(false);
+    setTime(time - position + snapTime(position, doc.duration));
   };
   const toggle = () => {
     if (playing) pause();
@@ -484,7 +486,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
             preview={preview}
             zoom={zoom}
             playing={active}
-            time={position}
+            time={time}
             dir={dir}
             canvas={canvas}
             pause={pause}

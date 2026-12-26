@@ -168,15 +168,20 @@ describe('download previews', () => {
       previewUrl = (await useAppStore.getState().inspectWorkshopUrl('3800000777')).previewUrl;
     });
     expect(previewUrl).toBeTruthy();
-    await act(async () => {
-      await useAppStore.getState().downloadWorkshopItem('3800000777');
-      useAppStore.getState().closeWorkshopPreview();
-    });
-    // The browser-preview mock emits progress events for the download.
-    await vi.waitFor(() =>
-      expect(useAppStore.getState().downloadsById['3800000777']?.previewUrl).toBe(previewUrl),
-    );
-    const bar = await screen.findByRole('progressbar', { name: /^Downloading / });
-    expect(bar.closest('article')!.querySelector('img')).toBeTruthy();
+    // Inspect the first progress event even on a loaded runner. The mock finishes
+    // its entire download in 2.8 s, sometimes before the UI query completes.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      await act(async () => {
+        await useAppStore.getState().downloadWorkshopItem('3800000777');
+        useAppStore.getState().closeWorkshopPreview();
+        await vi.advanceTimersByTimeAsync(350);
+      });
+      expect(useAppStore.getState().downloadsById['3800000777']?.previewUrl).toBe(previewUrl);
+      const bar = screen.getByRole('progressbar', { name: /^Downloading / });
+      expect(bar.closest('article')!.querySelector('img')).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

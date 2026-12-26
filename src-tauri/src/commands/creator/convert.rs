@@ -17,7 +17,12 @@ fn hex(c: Vec3) -> String {
 }
 
 fn document(title: &str, w: u32, h: u32) -> Value {
-    json!({"version":1,"title":title.chars().take(96).collect::<String>(),"width":w,"height":h,"background":"#000000","duration":10000,"fps":30,"layers":[]})
+    json!({
+        "version": 1,
+        "title": title.chars().take(96).collect::<String>(),
+        "width": w, "height": h, "background": "#000000",
+        "duration": 10000, "fps": 30, "layers": []
+    })
 }
 
 pub(super) fn read(
@@ -44,27 +49,33 @@ pub(super) fn read(
         return Ok((doc, report));
     }
     let mut doc = document(&item.title, 1920, 1080);
-    match item.wallpaper_type.as_str(){
-        "video"=>{
-            let path=src.join(WeVirtualFileSystem::sanitize_virtual_path(file)?);
-            check_file(&path,src,MAX_IMPORT_BYTES)?;
-            let ext=path.extension().and_then(|e|e.to_str()).unwrap_or("").to_ascii_lowercase();
-            ensure!(VIDEOS.contains(&ext.as_str()),"Unsupported video format.");
-            let asset=dest.map(|dir|add_file(&path,dir)).transpose()?;
-            doc["layers"]=json!([{"kind":"video","asset":asset,"name":"Video","fit":"contain"}]);
-            report.editable=1;
-            report.notes.push("The video becomes a muted, looping layer. Playback depends on system codecs.".to_owned());
+    match item.wallpaper_type.as_str() {
+        "video" => {
+            let path = src.join(WeVirtualFileSystem::sanitize_virtual_path(file)?);
+            check_file(&path, src, MAX_IMPORT_BYTES)?;
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            ensure!(VIDEOS.contains(&ext.as_str()), "Unsupported video format.");
+            let asset = dest.map(|dir| add_file(&path, dir)).transpose()?;
+            doc["layers"] = json!([{"kind":"video", "asset":asset, "name":"Video", "fit":"contain"}]);
+            report.editable = 1;
+            report.notes.push(
+                "The video becomes a muted, looping layer. Playback depends on system codecs.".into(),
+            );
         }
-        "scene"=>{
-            let core=truongpaper_steam::find_local_we_core_assets_dir().unwrap_or(core);
-            let vfs=WeVirtualFileSystem::mount(src.to_path_buf(),core);
-            let props=monitor::effective_user_properties(&item.project_json,&item.user_properties);
-            let path=if file.is_empty(){"scene.json"}else{file};
-            let graph=SceneGraph::load(&vfs,path,Some(&Value::Object(props).to_string()),Vec2::new(1920.,1080.))?;
-            doc=scene(&item.title,&vfs,graph,dest,&mut report)?;
+        "scene" => {
+            let core = truongpaper_steam::find_local_we_core_assets_dir().unwrap_or(core);
+            let vfs = WeVirtualFileSystem::mount(src.to_path_buf(), core);
+            let props = monitor::effective_user_properties(&item.project_json, &item.user_properties);
+            let path = if file.is_empty() { "scene.json" } else { file };
+            let graph = SceneGraph::load(
+                &vfs, path, Some(&Value::Object(props).to_string()), Vec2::new(1920., 1080.),
+            )?;
+            doc = scene(&item.title, &vfs, graph, dest, &mut report)?;
         }
-        "web"=>report.notes.push("This web wallpaper has no Creator document. Its HTML and JavaScript can play in the Library, but cannot be converted into layers.".into()),
-        _=>report.notes.push("Application wallpapers cannot be edited as layers.".into()),
+        "web" => report.notes.push(
+            "This web wallpaper has no Creator document. Its HTML and JavaScript can play in the Library, but cannot be converted into layers.".into(),
+        ),
+        _ => report.notes.push("Application wallpapers cannot be edited as layers.".into()),
     }
     Ok((doc, report))
 }
@@ -248,7 +259,13 @@ fn scene(
         }
         for (layer, mut track) in layers.iter_mut().zip(tracks) {
             if track.windows(2).any(|ab| ab[0] != ab[1]) {
+                // atan2 wraps at ±180°. Keep neighboring samples continuous so
+                // a layer passing through 180° does not spin the long way round.
+                let mut previous = track[0]["rotation"].as_f64().unwrap_or_default();
                 for (j, key) in track.iter_mut().enumerate() {
+                    let angle = key["rotation"].as_f64().unwrap_or(previous);
+                    previous += (angle - previous + 180.0).rem_euclid(360.0) - 180.0;
+                    key["rotation"] = json!(previous);
                     key["time"] = json!(j as u32 * duration / samples);
                     key["ease"] = json!("linear");
                 }

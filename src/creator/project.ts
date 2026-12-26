@@ -91,6 +91,7 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
   const [saved, setSaved] = useState(session.saved ? session.project : null);
   const written = useRef(saved);
   const inFlight = useRef<Promise<void> | null>(null);
+  const saveTimer = useRef<number | undefined>(undefined);
   const change = useCallback(
     (fn: (p: Project) => Project, group?: string) => {
       history.edit(fn(history.doc), group);
@@ -106,6 +107,9 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
     [history],
   );
   const flush = useCallback(async () => {
+    // A manual save supersedes the pending debounce. Never let an old timer
+    // silently retry a failed write while the user is reading its error.
+    window.clearTimeout(saveTimer.current);
     if (inFlight.current) return inFlight.current;
     if (written.current === history.doc) return;
     setSaving(true);
@@ -140,9 +144,12 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
     return inFlight.current;
   }, [history, session.wallpaperId, canvas]);
   useEffect(() => {
-    if (doc === written.current) return;
-    const timer = setTimeout(() => void flush().catch(() => {}), written.current ? 650 : 80);
-    return () => clearTimeout(timer);
+    if (doc === written.current || inFlight.current) return;
+    saveTimer.current = window.setTimeout(
+      () => void flush().catch(() => {}),
+      written.current ? 650 : 80,
+    );
+    return () => window.clearTimeout(saveTimer.current);
   }, [doc, flush]);
   useEffect(() => {
     const persist = () => {

@@ -625,13 +625,17 @@ globalThis.__sounds = {};
         for (const [key, raw] of Object.entries(values)) {
             let current = cast(raw);
             if (current === undefined) continue;
+            // A script can edit a vector in place and then assign it back.
+            // Compare with the last value sent to the renderer, not that same object.
+            let sent = JSON.stringify(current);
             Object.defineProperty(mat, key, {
                 enumerable:true, get() { return current; },
                 set(value) {
                     const next = cast(value);
                     if (next === undefined) return;
                     const payload = JSON.stringify(next);
-                    if (payload === JSON.stringify(current)) return;
+                    if (payload === sent) return;
+                    sent = payload;
                     current = next;
                     cmd('material',layer,'effect.'+effect+'.'+pass+'.'+key.split('/').join('_'),payload);
                 }

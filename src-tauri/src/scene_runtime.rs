@@ -1635,7 +1635,7 @@ mod tests {
         t.write("scene.json",br#"{
           "general":{"orthogonalprojection":{"width":1920,"height":1080}},
           "objects":[{"name":"Backdrop","image":"models/solid.json",
-            "visible":{"value":true,"script":"export function update(v){const fx=thisLayer.getEffect('Tint');const m=fx.getMaterial(0);fx.setMaterialProperty('alpha',0.6); m.color=new Vec3(0.2,0.7,0.1);return fx.getMaterialCount()===2 && m.alpha===0.6; }"},
+            "visible":{"value":true,"script":"export function update(v){const fx=thisLayer.getEffect('Tint');const m=fx.getMaterial(0);fx.setMaterialProperty('alpha',0.6); const color=m.color; color.x=0.2; color.y=0.7; color.z=0.1; m.color=color; return fx.getMaterialCount()===2 && m.alpha===0.6; }"},
             "effects":[{"name":"Tint","file":"effects/tint/effect.json","passes":[
               {"constantshadervalues":{"color":"1 0 0","alpha":0.1}},
               {"constantshadervalues":{"alpha":0.9,"intensity":{"value":1,"script":"export function update(v){ return thisObject.alpha * 2; }"}}}

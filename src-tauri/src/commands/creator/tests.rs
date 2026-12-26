@@ -73,6 +73,13 @@ fn project_library_edit_export_and_reimport() {
     assert_eq!(new_doc["layers"], doc["layers"]);
     assert!(copy.join("assets").join(name).is_file());
     assert!(!copy.join("index.html").exists());
+
+    // Windows strips trailing spaces. An emoji-only title still needs a valid folder.
+    doc["title"] = json!("🌅");
+    save(&root, &id, &doc, None).unwrap();
+    let sunrise = export(&root, &id, t.path()).unwrap();
+    assert_eq!(sunrise.file_name().unwrap(), "TruongPaper - Untitled");
+    assert_eq!(read_document(&sunrise).unwrap()["title"], "🌅");
 }
 
 #[test]
@@ -132,10 +139,16 @@ fn packed_scene_to_creator_preserves_pixels_text_placement_and_reports_omissions
         r#"{"type":"scene","file":"scene.json","title":"Demo"}"#,
     )
     .unwrap();
-    let scene=br#"{"general":{"orthogonalprojection":{"width":1280,"height":720}},
+    let scene = br#"{"general":{"orthogonalprojection":{"width":1280,"height":720}},
       "objects":[
         {"name":"Sky","origin":"640 360 0","image":"models/sky.json","effects":[{"file":"effects/custom/effect.json","name":"Unusual"}]},
-        {"name":"Caption","origin":"100 250 0","size":"220 100","text":"Hello","alpha":{"value":0.5,"script":"export function update(v){return v;}" }},
+        {"name":"Caption","origin":"100 250 0","size":"220 100","text":"Hello",
+         "alpha":{"value":0.5,"script":"export function update(v){return v;}" },
+         "angles":{"value":"0 0 2.96706","animation":{
+           "c0":[{"frame":0,"value":0}],"c1":[{"frame":0,"value":0}],
+           "c2":[{"frame":0,"value":2.96706},{"frame":30,"value":3.31613}],
+           "options":{"fps":30,"length":30,"mode":"single"}
+         }}},
         {"name":"Absent","image":"models/missing.json"}
       ]}"#;
     let mut tex = b"TEXV0005\0TEXI0001\0".to_vec();
@@ -182,6 +195,17 @@ fn packed_scene_to_creator_preserves_pixels_text_placement_and_reports_omissions
     assert_eq!(caption["opacity"], 50.0);
     assert_eq!(caption["x"], 100.0);
     assert_eq!(caption["y"], 470.0);
+    let angles: Vec<_> = caption["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| key["rotation"].as_f64().unwrap())
+        .collect();
+    assert!((angles[0] + 170.0).abs() < 0.1, "{angles:?}");
+    assert!((angles.last().unwrap() + 190.0).abs() < 0.1, "{angles:?}");
+    assert!(angles
+        .windows(2)
+        .all(|pair| (pair[1] - pair[0]).abs() < 21.0));
     assert_eq!(fs::read(src.join("scene.pkg")).unwrap(), bytes);
 }
 

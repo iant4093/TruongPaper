@@ -38,6 +38,7 @@ const loaders = {
   monitors: () => import('./components/views/MonitorsView'),
   settings: () => import('./components/views/SettingsView'),
 };
+import { readDraft } from './creator/draft';
 const CreatorView = lazyView(() => import('./creator/CreatorView'), 'CreatorView');
 const PhotosApiView = lazyView(loaders.photos, 'PhotosApiView');
 const SteamWorkshopView = lazyView(loaders.workshop, 'SteamWorkshopView');
@@ -119,10 +120,12 @@ export const App: React.FC = () => {
   const authOpen = useEverTrue(useAppStore((s) => s.authModalOpen));
   const previewOpen = useEverTrue(useAppStore((s) => !!s.inspectedWorkshop));
   const [activeTab, setActiveTab] = useState<StudioTab>(() =>
-    initialPage(
-      STUDIO_TABS.map(([key]) => key),
-      'all',
-    ),
+    readDraft()
+      ? 'creator'
+      : initialPage(
+          STUDIO_TABS.map(([key]) => key),
+          'all',
+        ),
   );
   useEffect(() => rememberPage(activeTab), [activeTab]);
   const [creatorRequest, setCreatorRequest] = useState<string | null>(null);

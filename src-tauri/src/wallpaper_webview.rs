@@ -1109,14 +1109,19 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
     let mut display_check_at: Option<Instant> = None;
     let mut last_epoch = u64::MAX;
     let mut last_suspended = false;
+    let mut last_monitoring = false;
     let mut reassert_at = Instant::now();
 
     while !host.is_shutting_down() {
         let epoch = host.epoch();
         let suspended = crate::power::rendering_suspended();
-        // Pause / audio / source bookkeeping only runs when the host changed (or the display
-        // slept); a live Web page below still ticks on its own.
-        let changed = epoch != last_epoch || suspended != last_suspended;
+        // An abandoned Creator audio monitor must also expire on an idle desktop,
+        // even when the host sends no new events.
+        let lease = crate::audio_bridge::creator_remaining();
+        let monitoring = lease.is_some();
+        let changed =
+            epoch != last_epoch || suspended != last_suspended || monitoring != last_monitoring;
+        last_monitoring = monitoring;
         last_epoch = epoch;
         last_suspended = suspended;
         let mut has_windows = !WINDOWS.lock().is_empty();
@@ -1154,11 +1159,11 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                 destroy(&app, &label);
             }
 
-            // 2. Audio loopback worker runs only while an audio-reactive wallpaper plays.
+            // 2. Active desktop audio takes priority over the optional Creator monitor.
             crate::audio_bridge::set_demand(if crate::power::rendering_suspended() {
                 None
             } else {
-                host.audio_demand()
+                host.audio_demand().or(monitoring.then_some(1.0))
             });
 
             // 3. Pause / resume (user pause + Smart Pause).
@@ -1345,7 +1350,8 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
             }
         }
 
-        host.wait_for_change(epoch, bridge_wait(!live.is_empty(), has_windows));
+        let wait = bridge_wait(!live.is_empty(), has_windows);
+        host.wait_for_change(epoch, lease.map_or(wait, |remaining| wait.min(remaining)));
     }
     close_all();
 }

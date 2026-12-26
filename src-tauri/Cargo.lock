@@ -5902,7 +5902,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "block2",
@@ -5949,7 +5949,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-audio"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -5965,7 +5965,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-core"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5980,7 +5980,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-photo-api"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "image",
@@ -6000,7 +6000,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-platform"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "block2",
@@ -6025,7 +6025,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-renderer"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -6046,7 +6046,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-scenescript"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6061,7 +6061,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-steam"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -6084,7 +6084,7 @@ dependencies = [
 
 [[package]]
 name = "truongpaper-we-formats"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",

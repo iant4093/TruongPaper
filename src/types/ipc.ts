@@ -350,6 +350,7 @@ export const IPC_COMMANDS = [
   'creator_open',
   'creator_report',
   'creator_export',
+  'creator_audio_sample',
   'creator_add_asset',
   'creator_release_media',
   'library_delete_wallpaper',

@@ -43,24 +43,45 @@ export function loopTime(ms, duration) {
   return ms > duration ? ms % duration : ms;
 }
 
+// Keys from pre-2.1 projects carry all four tracks. Cache per-track
+// lists by immutable key array, so playback never filters per frame.
+const lanes = new WeakMap();
+const channels = ['position', 'size', 'rotation', 'opacity'];
+function sample(keys, ms, track, fallback) {
+  if (!keys.length) return [fallback, fallback, 0];
+  let lo = 0,
+    hi = keys.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (keys[mid].time <= ms) lo = mid + 1;
+    else hi = mid;
+  }
+  const a = keys[Math.max(0, lo - 1)],
+    b = keys[lo] || a;
+  return [a, b, a === b ? 0 : ease((ms - a.time) / (b.time - a.time), a.curves?.[track] ?? a.ease)];
+}
 export function poseAt(layer, ms) {
   const keys = layer.keys;
-  let a = layer,
-    b = layer,
-    t = 0;
-  if (keys.length) {
-    const i = keys.findIndex((k) => k.time > ms);
-    a = keys[i < 0 ? keys.length - 1 : Math.max(0, i - 1)];
-    b = keys[i] || a;
-    if (a !== b) t = ease((ms - a.time) / (b.time - a.time), a.ease);
+  let indices = lanes.get(keys);
+  if (!indices) {
+    const split = keys.some((k) => k.tracks || k.curves);
+    indices = split
+      ? channels.map((t) => keys.filter((k) => !k.tracks || k.tracks.includes(t)))
+      : [];
+    lanes.set(keys, indices);
   }
+  const position = sample(indices[0] ?? keys, ms, 'position', layer);
+  const [a, b, t] = position;
+  const [s, d, u] = indices.length ? sample(indices[1], ms, 'size', layer) : position;
+  const [r, q, v] = indices.length ? sample(indices[2], ms, 'rotation', layer) : position;
+  const [o, p, w] = indices.length ? sample(indices[3], ms, 'opacity', layer) : position;
   return {
     x: mix(a.x, b.x, t),
     y: mix(a.y, b.y, t),
-    width: mix(a.width, b.width, t),
-    height: mix(a.height, b.height, t),
-    rotation: mix(a.rotation, b.rotation, t),
-    opacity: mix(a.opacity, b.opacity, t),
+    width: mix(s.width, d.width, u),
+    height: mix(s.height, d.height, u),
+    rotation: mix(r.rotation, q.rotation, v),
+    opacity: mix(o.opacity, p.opacity, w),
   };
 }
 
@@ -325,8 +346,14 @@ export function createPainter(canvas, options = {}) {
       el.muted = true;
       el.playsInline = true;
       el.preload = 'auto';
-      el.onloadeddata = el.onseeked = options.redraw;
-    } else el.onload = options.redraw;
+      el.onseeked = options.redraw;
+    }
+    const loaded = () => {
+      options.redraw?.();
+      options.decoded?.(l.asset, el);
+    };
+    if (video) el.onloadeddata = loaded;
+    else el.onload = loaded;
     el.src = options.resolve ? options.resolve(l.asset) : 'assets/' + l.asset;
     return el;
   }

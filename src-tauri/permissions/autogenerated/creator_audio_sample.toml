@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-creator-audio-sample"
+description = "Enables the creator_audio_sample command without any pre-configured scope."
+commands.allow = ["creator_audio_sample"]
+
+[[permission]]
+identifier = "deny-creator-audio-sample"
+description = "Denies the creator_audio_sample command without any pre-configured scope."
+commands.deny = ["creator_audio_sample"]

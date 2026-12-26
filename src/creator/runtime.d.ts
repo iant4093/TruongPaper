@@ -29,6 +29,7 @@ export function createPainter(
     resolve?: (asset: string) => string;
     redraw?: () => void;
     problem?: (asset: string) => void;
+    decoded?: (asset: string, el: HTMLImageElement | HTMLVideoElement) => void;
     crossOrigin?: boolean;
   },
 ): Painter;

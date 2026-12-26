@@ -166,7 +166,6 @@ textarea.cr-input { resize: vertical; min-height: 50px; }
   .cr-tabs button { font-size: 11px; }
   .cr-tabs button svg { display: none; }
   .cr-transport { gap: 2px; }
-  .cr-toolbar .cr-help { display: none; }
   .cr-toolbar .cr-display { width: 110px; }
   .cr-toolbar .cr-title { width: 134px; }
 }

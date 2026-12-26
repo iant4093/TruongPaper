@@ -141,9 +141,59 @@ pub fn audio_capture_status() -> Option<bool> {
     Some(bridge._worker.is_capturing() || bridge.started.elapsed() < CAPTURE_GRACE)
 }
 
+// Creator borrows the shared loopback while the user is monitoring. The short
+// lease releases the device even if Studio crashes without sending a stop.
+static CREATOR_UNTIL: Mutex<Option<Instant>> = parking_lot::const_mutex(None);
+const CREATOR_LEASE: Duration = Duration::from_secs(2);
+
+pub(crate) fn creator_remaining() -> Option<Duration> {
+    CREATOR_UNTIL
+        .lock()
+        .and_then(|end| end.checked_duration_since(Instant::now()))
+}
+
+#[tauri::command]
+pub async fn creator_audio_sample(stop: Option<bool>) -> Option<Vec<f32>> {
+    let now = Instant::now();
+    let listening = !stop.unwrap_or(false);
+    let changed = {
+        let mut end = CREATOR_UNTIL.lock();
+        let was_active = end.is_some_and(|t| t > now);
+        *end = listening.then_some(now + CREATOR_LEASE);
+        listening != was_active
+    };
+    if changed {
+        crate::wallpaper_webview::wake_bridge();
+    }
+    if !listening || crate::power::rendering_suspended() {
+        return None;
+    }
+    let bridge = BRIDGE.lock();
+    let Some(active) = bridge.as_ref() else {
+        return Some(vec![]);
+    };
+    if !active._worker.is_capturing() {
+        return (active.started.elapsed() < CAPTURE_GRACE).then(Vec::new);
+    }
+    Some((active.read)().web_stereo_128.to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn creator_monitor_lease_expires_and_stops_without_a_device() {
+        // No host is running in this test. Sampling itself must never start a worker.
+        let _ = creator_audio_sample(None).await;
+        assert!(creator_remaining().is_some_and(|left| left <= CREATOR_LEASE));
+        *CREATOR_UNTIL.lock() = Some(Instant::now() - Duration::from_millis(1));
+        assert_eq!(creator_remaining(), None);
+        let _ = creator_audio_sample(None).await;
+        assert_eq!(creator_audio_sample(Some(true)).await, None);
+        assert_eq!(creator_remaining(), None);
+        assert!(latest_frame().is_none());
+    }
 
     #[test]
     fn sensitivity_is_clamped() {

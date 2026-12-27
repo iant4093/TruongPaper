@@ -8,9 +8,17 @@ runs:
       shell: bash
       working-directory: src-tauri
       run: |
-        for phase in edit recover photos photos-reopen; do
+        for phase in photos photos-reopen edit recover; do
           cargo run --locked --example creator_e2e --features tauri/custom-protocol -- "$phase"
         done
+    - name: Check application wallpaper attachment and native video on the disposable desktop
+      if: runner.environment == 'github-hosted' && runner.os == 'Windows'
+      shell: bash
+      working-directory: src-tauri
+      run: |
+        cargo test --locked -p truongpaper-platform --lib -- --ignored --nocapture --test-threads=1 \
+          application::tests::application_window_is_attached_behind_the_desktop_icons \
+          win_video::tests::decodes_generated_h264_clip
     - name: Test Creator playback, properties, cursor and audio in macOS WebKit
       if: runner.os == 'macOS'
       shell: bash

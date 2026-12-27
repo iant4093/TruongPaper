@@ -777,12 +777,19 @@ async function verifyStudio(files) {
       await click('Expand timeline');
       assert(all('.cr-lane').length === 7, 'Expected 3 layer and 4 property tracks');
       fit('.cr-transport');
+      const rulerWidth = () => $('.cr-ruler').getBoundingClientRect().width;
+      const original = rulerWidth();
+      assert(original > 0, 'Timeline ruler is missing');
       await click('Zoom timeline in');
-      assert(
-        $('.cr-time-scroll').scrollWidth > $('.cr-time-scroll').clientWidth,
-        'Timeline did not zoom',
-      );
+      await wait(() => {
+        const scroller = $('.cr-time-scroll');
+        return scroller.scrollWidth > scroller.clientWidth && rulerWidth() > original * 1.8;
+      }, 'timeline to expand and scroll at 2×');
       await click('Zoom timeline out');
+      await wait(
+        () => Math.abs(rulerWidth() - original) < 2,
+        'timeline to return to its original width',
+      );
       for (const t of ['Position', 'Size', 'Rotation', 'Opacity']) await click('Add ' + t + ' key');
       assert(all('.cr-marker').length === 5, 'Expected four individual and one master key');
       await fill('Time in seconds', 1.25);

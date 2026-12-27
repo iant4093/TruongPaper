@@ -1196,7 +1196,7 @@ impl SceneRuntime {
                     .map(|v| resolve_bound_value(v, &self.graph.user_props))
             })
             .unwrap_or(1.0);
-        Some((visible, effective_volume(volume, 1.0)))
+        Some((visible, effective_volume(volume, 1.0) as f32))
     }
 
     /// Sound layers ready for `SceneSoundPlayer::play_plans` (same rules as

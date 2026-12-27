@@ -25,10 +25,13 @@ import { usePageVisible } from './lib/hooks';
 import { SkeletonList } from './components/Skeleton';
 import { WhatsNewNotice } from './components/WhatsNewNotice';
 import { initialPage, rememberPage } from './lib/lastPage';
+import { drainCreatorMedia, readDraft } from './creator/draft';
+import { useAutoUpdateBusy } from './lib/autoUpdate';
+import { usePlaylistDrafts } from './store/playlistDrafts';
 
 // Everything except the Library is split out, so the first screen loads (and parses) less code.
-const lazyView = <K extends string>(
-  load: () => Promise<Record<K, React.ComponentType<any>>>,
+const lazyView = <K extends string, M extends Record<K, Exclude<React.ElementType, string>>>(
+  load: () => Promise<M>,
   name: K,
 ) => lazy(() => load().then((m) => ({ default: m[name] })));
 const loaders = {
@@ -38,9 +41,6 @@ const loaders = {
   monitors: () => import('./components/views/MonitorsView'),
   settings: () => import('./components/views/SettingsView'),
 };
-import { drainCreatorMedia, readDraft } from './creator/draft';
-import { useAutoUpdateBusy } from './lib/autoUpdate';
-import { usePlaylistDrafts } from './store/playlistDrafts';
 const CreatorView = lazyView(() => import('./creator/CreatorView'), 'CreatorView');
 const PhotosApiView = lazyView(loaders.photos, 'PhotosApiView');
 const SteamWorkshopView = lazyView(loaders.workshop, 'SteamWorkshopView');

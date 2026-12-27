@@ -39,9 +39,10 @@ export const WorkshopPreviewModal: React.FC = () => {
     setStarting(null);
     setCancelling(false);
   }, [preview?.workshopId]);
+  const previewId = preview?.workshopId;
   React.useEffect(() => {
-    if (preview) void loadGuestAvailability([preview.workshopId]);
-  }, [preview?.workshopId, loadGuestAvailability]);
+    if (previewId) void loadGuestAvailability([previewId]);
+  }, [previewId, loadGuestAvailability]);
   const progressState = preview ? downloadsById[preview.workshopId]?.state : undefined;
   // A finished, failed or cancelled download ends the "Cancelling…" state, so a new download starts clean.
   React.useEffect(() => {

@@ -164,11 +164,19 @@ pub fn restore_persisted(conn: &Connection, host: &WallpaperHost) {
 /// Event the frontend emits when the user selects a display in Studio: `{ "monitorId": "..." }`.
 pub const EVENT_SELECTED_MONITOR: &str = "ui://selected-monitor";
 
-/// Display currently selected in Studio (`None` until the UI reports one).
+const SETTING_SELECTED_MONITOR: &str = "selected_monitor";
+
+/// The last Studio selection also drives Next when launched at login without a webview.
 static SELECTED_MONITOR: Mutex<Option<String>> = parking_lot::const_mutex(None);
 
-pub fn set_selected_monitor(monitor_id: Option<String>) {
-    *SELECTED_MONITOR.lock() = monitor_id.filter(|id| !id.trim().is_empty());
+pub fn set_selected_monitor(monitor_id: Option<String>) -> bool {
+    let id = monitor_id.filter(|id| crate::commands::monitor::validate_monitor_id(id).is_ok());
+    let mut current = SELECTED_MONITOR.lock();
+    if *current == id {
+        return false;
+    }
+    *current = id;
+    true
 }
 
 pub fn selected_monitor() -> Option<String> {
@@ -184,10 +192,36 @@ fn parse_selected_payload(payload: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Tracks the Studio display selection so the tray and hotkeys act on it.
+fn persist_selected_monitor(conn: &Connection, id: &str) -> CoreResult<()> {
+    if get_setting::<String>(conn, SETTING_SELECTED_MONITOR)?.as_deref() != Some(id) {
+        set_setting(conn, SETTING_SELECTED_MONITOR, &id)?;
+    }
+    Ok(())
+}
+
+/// The picker checks the saved ID against live displays each time Next runs.
 pub fn listen_selected_monitor(app: &AppHandle) {
-    app.listen(EVENT_SELECTED_MONITOR, |event| {
-        set_selected_monitor(parse_selected_payload(event.payload()));
+    let db = app.state::<AppState>().db.clone();
+    set_selected_monitor(
+        get_setting(&db.lock(), SETTING_SELECTED_MONITOR)
+            .ok()
+            .flatten(),
+    );
+    app.listen(EVENT_SELECTED_MONITOR, move |event| {
+        if !set_selected_monitor(parse_selected_payload(event.payload())) {
+            return;
+        }
+        let db = db.clone();
+        // Never wait for SQLite in the native event handler. Read the latest choice
+        // after acquiring the database so queued writes cannot restore an older one.
+        tauri::async_runtime::spawn_blocking(move || {
+            let conn = db.lock();
+            if let Some(id) = selected_monitor() {
+                if let Err(err) = persist_selected_monitor(&conn, &id) {
+                    tracing::warn!("could not remember the selected display: {err}");
+                }
+            }
+        });
     });
 }
 
@@ -461,10 +495,29 @@ mod tests {
         );
         assert_eq!(parse_selected_payload(r#"{"monitorId":null}"#), None);
         assert_eq!(parse_selected_payload("garbage"), None);
-        set_selected_monitor(Some("DISPLAY-2".into()));
+        assert!(set_selected_monitor(Some("DISPLAY-2".into())));
+        assert!(!set_selected_monitor(Some("DISPLAY-2".into())));
         assert_eq!(selected_monitor().as_deref(), Some("DISPLAY-2"));
         set_selected_monitor(Some("  ".into()));
         assert_eq!(selected_monitor(), None);
+    }
+
+    #[test]
+    fn silent_start_recalls_the_last_display_and_falls_back_if_unplugged() {
+        let conn = test_db();
+        persist_selected_monitor(&conn, "A").unwrap();
+        persist_selected_monitor(&conn, "B").unwrap();
+        let writes = conn.total_changes();
+        persist_selected_monitor(&conn, "B").unwrap();
+        assert_eq!(conn.total_changes(), writes);
+        let saved = get_setting::<String>(&conn, SETTING_SELECTED_MONITOR).unwrap();
+        let monitors = [("A", true), ("B", false)];
+        let pick = |count| {
+            pick_target_monitor(saved.as_deref(), &monitors[..count], |m| m.0, |m| m.1).map(|m| m.0)
+        };
+        assert_eq!(pick(2), Some("B"));
+        assert_eq!(pick(1), Some("A"));
+        assert_eq!(pick(0), None);
     }
 
     #[test]

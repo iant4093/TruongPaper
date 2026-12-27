@@ -3,6 +3,10 @@ description: "Exercise native desktop wallpaper rendering on disposable runners.
 runs:
   using: composite
   steps:
+    - name: Run the Studio and player regression suites on the target OS
+      if: runner.environment == 'github-hosted' && (runner.os == 'macOS' || runner.os == 'Windows')
+      shell: bash
+      run: npm test -- --maxWorkers=2
     - name: Exercise Studio, recovery, Photography, Library and backup on the native desktop
       if: runner.environment == 'github-hosted' && (runner.os == 'macOS' || runner.os == 'Windows')
       shell: bash

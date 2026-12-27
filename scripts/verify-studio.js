@@ -330,7 +330,7 @@ async function verifyStudio(files) {
       );
 
       await click('Playlists');
-      await click('New playlist');
+      await click('Create your first playlist');
       await wait(() => label('Playlist name'), 'new playlist editor');
       await fill('Playlist name', 'Album rotation');
       await click('Photos');

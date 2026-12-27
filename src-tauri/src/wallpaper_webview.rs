@@ -451,6 +451,11 @@ struct WebWindow {
     wallpaper_id: String,
     audio_reactive: bool,
     loaded: bool,
+    needs_reload: bool,
+    battery_hidden: bool,
+    fps_sent: Option<u32>,
+    on_load_scripts: Vec<String>,
+    updated_properties: serde_json::Map<String, serde_json::Value>,
     preview_ready_at: Instant,
     paused_sent: Option<bool>,
     /// The OS webview is suspended (covered / hidden only, see [`os_suspend_wanted`]).
@@ -462,6 +467,79 @@ struct WebWindow {
     /// CSS pixel size of the page (logical monitor size) for cursor coordinates.
     css_size: (f64, f64),
     last_cursor: Option<CursorSample>,
+}
+
+impl WebWindow {
+    fn sync_page_settings(&mut self, rt: &MonitorRuntime, fps: u32) -> Option<String> {
+        if self.kind != WebviewKind::Web || !self.loaded || !window_matches_host(self, Some(rt)) {
+            return None;
+        }
+        self.audio_reactive = rt.audio_reactive;
+        if self.fps_sent == Some(fps) {
+            return None;
+        }
+        self.fps_sent = Some(fps);
+        Some(web_fps_script(fps))
+    }
+
+    fn reusable(&self, spec: &WebviewSpec) -> bool {
+        !self.needs_reload
+            && self.loaded
+            && self.kind == spec.kind
+            && self.wallpaper_id == spec.wallpaper_id
+            && self.url == spec.url
+    }
+
+    /// New JS context, so the bridge must deliver everything even if the user didn't
+    /// touch any controls in between. Keep at most the latest change to each property.
+    fn reload_scripts(&mut self) -> Vec<String> {
+        self.loaded = true;
+        self.paused_sent = None;
+        self.os_suspended = false;
+        self.audio_sent = None;
+        self.fps_sent = None;
+        self.last_cursor = None;
+        let mut scripts = self.on_load_scripts.clone();
+        if !self.updated_properties.is_empty() {
+            if let Ok(script) =
+                crate::commands::monitor::web_properties_js(&self.updated_properties)
+            {
+                scripts.push(script);
+            }
+        }
+        scripts
+    }
+}
+
+/// Keep the visible webview until the next Apply, but never reuse a page
+/// whose entry or media files were replaced at the same local URL.
+pub(crate) fn invalidate_player(id: &str) {
+    for window in WINDOWS.lock().values_mut().filter(|w| w.wallpaper_id == id) {
+        window.needs_reload = true;
+    }
+}
+
+pub(crate) fn remember_web_properties(
+    id: &str,
+    changes: &serde_json::Map<String, serde_json::Value>,
+) {
+    for window in WINDOWS
+        .lock()
+        .values_mut()
+        .filter(|w| w.wallpaper_id == id && w.kind == WebviewKind::Web)
+    {
+        window.updated_properties.extend(changes.clone());
+    }
+}
+
+fn web_fps(app: &AppHandle) -> u32 {
+    app.try_state::<crate::AppState>()
+        .map(|state| crate::desktop_host::fps_for_cap(&state.settings.lock().fps_cap))
+        .unwrap_or(60)
+}
+
+fn web_fps_script(fps: u32) -> String {
+    format!("window.__truongpaper_dispatch_properties?.(null, {{fps:{fps}}});")
 }
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
@@ -542,15 +620,18 @@ pub async fn show(
     let reuse = WINDOWS
         .lock()
         .get(&spec.monitor_id)
-        .filter(|w| w.kind == spec.kind && w.wallpaper_id == spec.wallpaper_id && w.url == spec.url)
-        .map(|w| w.label.clone())
-        .filter(|label| app.get_webview_window(label).is_some());
+        .filter(|w| w.reusable(&spec))
+        .map(|w| w.label.clone());
+    let reuse = reuse.filter(|label| app.get_webview_window(label).is_some());
     if let Some(label) = reuse {
         host.set_webview_vfs(&label, &spec.wallpaper_id, vfs);
         activate(label.clone())?;
         if let Some(w) = WINDOWS.lock().get_mut(&spec.monitor_id) {
             // The page keeps its volume, but re-sent scripts may reset it: resend ours.
             w.audio_sent = None;
+            w.on_load_scripts.clone_from(&spec.on_load_scripts);
+            w.updated_properties.clear();
+            w.audio_reactive = spec.audio_reactive;
         }
         for js in &spec.on_load_scripts {
             eval(app, &label, js);
@@ -580,7 +661,6 @@ pub async fn show(
     let ready_sender = Arc::new(Mutex::new(Some(ready_sender)));
     #[cfg(not(target_os = "macos"))]
     let page_ready = Arc::clone(&ready_sender);
-    #[cfg(target_os = "macos")]
     let kind = spec.kind;
     let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::CustomProtocol(url))
         // Wallpaper pages are untrusted: no popups or extra windows.
@@ -599,27 +679,32 @@ pub async fn show(
                 return;
             }
             page_loaded.store(true, Ordering::Release);
-            if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
-                w.loaded = true;
-                // The bridge re-sends the pause state for the fresh page.
-                w.paused_sent = None;
-                w.os_suspended = false;
-            }
-            wake_bridge();
-            for js in &load_scripts {
+            let reload = WINDOWS
+                .lock()
+                .values_mut()
+                .find(|w| w.label == load_label)
+                .map(WebWindow::reload_scripts);
+            for js in reload.as_ref().unwrap_or(&load_scripts) {
                 if let Err(err) = window.eval(js) {
                     tracing::debug!("initial script on {}: {err}", window.label());
                 }
             }
             #[cfg(target_os = "macos")]
-            if kind == WebviewKind::Web {
+            if reload.is_some() {
+                // The original ready receiver was consumed. Reveal every replacement
+                // document directly, even if its JS animation callbacks are paused.
+                let _ = window.eval("window.__truongpaper_reveal?.()");
+            } else if kind == WebviewKind::Web {
                 let _ = window.eval("window.__truongpaper_signal_ready?.()");
             }
-            // WebView2 has no stage script: a loaded page is ready.
+            // Windows Videos signal readiness from loadeddata, never from document load.
             #[cfg(not(target_os = "macos"))]
-            if let Some(sender) = page_ready.lock().take() {
-                let _ = sender.send(Ok(()));
+            if kind == WebviewKind::Web {
+                if let Some(sender) = page_ready.lock().take() {
+                    let _ = sender.send(Ok(()));
+                }
             }
+            wake_bridge();
         });
     #[cfg(target_os = "macos")]
     {
@@ -649,7 +734,9 @@ pub async fn show(
         wallpaper_navigation_allowed(url, cfg!(target_os = "macos"))
     });
     if spec.kind == WebviewKind::Web {
+        let initial_fps = web_fps(app);
         builder = builder
+            .initialization_script(format!("window.__truongpaper_fps_limit = {initial_fps};"))
             .initialization_script(WEB_PLAYBACK_PRELOAD_JS)
             .initialization_script(truongpaper_platform::WEB_WALLPAPER_PRELOAD_JS);
     }
@@ -708,6 +795,11 @@ pub async fn show(
             wallpaper_id: spec.wallpaper_id.clone(),
             audio_reactive: spec.audio_reactive,
             loaded: loaded.load(Ordering::Acquire),
+            needs_reload: false,
+            battery_hidden: false,
+            fps_sent: None,
+            on_load_scripts: spec.on_load_scripts,
+            updated_properties: Default::default(),
             preview_ready_at,
             paused_sent: None,
             os_suspended: false,
@@ -742,8 +834,12 @@ pub async fn show(
 fn report_video_error(label: &str, monitor_id: &str, wallpaper_id: &str) {
     let current = WINDOWS
         .lock()
-        .get(monitor_id)
-        .is_some_and(|w| w.label == label);
+        .get_mut(monitor_id)
+        .filter(|w| w.label == label)
+        .is_some_and(|w| {
+            w.needs_reload = true;
+            true
+        });
     let Some(app) = APP.get().filter(|_| current) else {
         return;
     };
@@ -793,12 +889,23 @@ fn attach_to_desktop(
 }
 
 #[cfg(target_os = "windows")]
+struct SendDesktop(truongpaper_platform::win_desktop::DesktopHandles);
+// SAFETY: plain Win32 handles from query-only enumeration, consumed by the main thread.
+#[cfg(target_os = "windows")]
+unsafe impl Send for SendDesktop {}
+
+#[cfg(target_os = "windows")]
 fn attach_to_desktop(
     app: &AppHandle,
     window: tauri::WebviewWindow,
     physical: (i32, i32, u32, u32),
 ) {
     let (x, y, w, h) = physical;
+    // This queries Explorer with SendMessageTimeout. Do not block the Studio/tray event
+    // loop on it, particularly when resuming a desktop with multiple wallpaper windows.
+    // SAFETY: desktop enumeration is valid on the bridge or asynchronous apply thread.
+    let desktop =
+        unsafe { truongpaper_platform::win_desktop::setup_desktop_layer() }.map(SendDesktop);
     let dispatched = app.run_on_main_thread(move || {
         let Ok(tauri_hwnd) = window.hwnd() else {
             tracing::warn!("wallpaper window has no HWND");
@@ -813,10 +920,10 @@ fn attach_to_desktop(
         };
         // SAFETY: `hwnd` belongs to this process; desktop handles are freshly queried.
         unsafe {
-            match truongpaper_platform::win_desktop::setup_desktop_layer() {
+            match desktop {
                 Some(desktop) => {
                     if !truongpaper_platform::win_desktop::attach_hwnd_to_desktop(
-                        hwnd, &desktop, rect,
+                        hwnd, &desktop.0, rect,
                     ) {
                         tracing::warn!("attaching the wallpaper window to the desktop failed");
                     }
@@ -862,6 +969,9 @@ fn apply_geometry_updates(app: &AppHandle, updates: Vec<GeometryUpdate>) {
                     let Some(w) = windows.get_mut(&monitor_id) else {
                         continue;
                     };
+                    if w.battery_hidden {
+                        continue;
+                    }
                     w.logical = logical;
                     w.css_size = (logical.2, logical.3);
                     w.label.clone()
@@ -949,6 +1059,9 @@ fn keep_windows_over_monitors(app: &AppHandle, monitors: &[LiveMonitor]) {
         .lock()
         .iter()
         .filter_map(|(id, w)| {
+            if w.battery_hidden {
+                return None;
+            }
             let m = monitors.iter().find(|m| &m.id == id)?;
             let rect = windows::Win32::Foundation::RECT {
                 left: m.x,
@@ -974,9 +1087,6 @@ fn keep_windows_over_monitors(app: &AppHandle, monitors: &[LiveMonitor]) {
             .and_then(|w| w.hwnd().ok())
             .is_some_and(|h| !attached(windows::Win32::Foundation::HWND(h.0)))
     });
-    struct SendDesktop(truongpaper_platform::win_desktop::DesktopHandles);
-    // SAFETY: plain window handles, only used on the main thread below.
-    unsafe impl Send for SendDesktop {}
     let desktop = any_unattached
         // SAFETY: plain Win32 window lookups.
         .then(|| unsafe { truongpaper_platform::win_desktop::setup_desktop_layer() })
@@ -1110,6 +1220,7 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
     let mut last_epoch = u64::MAX;
     let mut last_suspended = false;
     let mut last_monitoring = false;
+    let mut last_fps = 0;
     let mut reassert_at = Instant::now();
 
     while !host.is_shutting_down() {
@@ -1119,8 +1230,18 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
         // even when the host sends no new events.
         let lease = crate::audio_bridge::creator_remaining();
         let monitoring = lease.is_some();
-        let changed =
-            epoch != last_epoch || suspended != last_suspended || monitoring != last_monitoring;
+        let fps = if epoch != last_epoch
+            || display_check_at.is_none_or(|at| at.elapsed() >= GEOMETRY_REFRESH)
+        {
+            web_fps(&app)
+        } else {
+            last_fps
+        };
+        let changed = epoch != last_epoch
+            || suspended != last_suspended
+            || monitoring != last_monitoring
+            || fps != last_fps;
+        last_fps = fps;
         last_monitoring = monitoring;
         last_epoch = epoch;
         last_suspended = suspended;
@@ -1157,6 +1278,47 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
             };
             for label in stale {
                 destroy(&app, &label);
+            }
+
+            // Capture subscriptions and playback caps can change while the same page stays
+            // open. Hiding for battery also waits for a successful still on that display.
+            let ids: Vec<String> = WINDOWS.lock().keys().cloned().collect();
+            let mut reveal = Vec::new();
+            for id in ids {
+                let Some(rt) = host.monitor(&id) else {
+                    continue;
+                };
+                let hidden = host.battery_photo_visible(&id, &rt);
+                let (label, script, toggle) = {
+                    let mut windows = WINDOWS.lock();
+                    let Some(w) = windows.get_mut(&id) else {
+                        continue;
+                    };
+                    let script = w.sync_page_settings(&rt, fps);
+                    let toggle = w.battery_hidden != hidden;
+                    w.battery_hidden = hidden;
+                    (w.label.clone(), script, toggle)
+                };
+                if let Some(script) = script {
+                    eval(&app, &label, &script);
+                }
+                if toggle && hidden {
+                    if let Some(window) = app.get_webview_window(&label) {
+                        let _ = window.hide();
+                    }
+                } else if toggle {
+                    reveal.push(id);
+                }
+            }
+            if !reveal.is_empty() {
+                let rects: Vec<_> = window_rects()
+                    .into_iter()
+                    .filter(|(id, _)| reveal.contains(id))
+                    .collect();
+                apply_geometry_updates(
+                    &app,
+                    plan_geometry_updates(&rects, &live_monitors_cached(&app), true),
+                );
             }
 
             // 2. Active desktop audio takes priority over the optional Creator monitor.
@@ -1577,13 +1739,18 @@ mod tests {
 
     #[test]
     fn windows_are_kept_only_while_the_host_shows_them() {
-        let window = WebWindow {
+        let mut window = WebWindow {
             label: "wallpaper-A".into(),
             url: "wpe://localhost/index.html".into(),
             kind: WebviewKind::Web,
             wallpaper_id: "w1".into(),
             audio_reactive: false,
             loaded: true,
+            needs_reload: false,
+            battery_hidden: false,
+            fps_sent: None,
+            on_load_scripts: vec!["initial".to_string()],
+            updated_properties: Default::default(),
             preview_ready_at: Instant::now(),
             paused_sent: None,
             os_suspended: false,
@@ -1592,6 +1759,31 @@ mod tests {
             css_size: (100.0, 100.0),
             last_cursor: None,
         };
+        let spec = WebviewSpec {
+            monitor_id: "A".into(),
+            kind: window.kind,
+            wallpaper_id: window.wallpaper_id.clone(),
+            url: window.url.clone(),
+            audio_reactive: false,
+            on_load_scripts: vec![],
+        };
+        assert!(window.reusable(&spec));
+        window.needs_reload = true;
+        assert!(!window.reusable(&spec), "retry must create a new player");
+        window.needs_reload = false;
+        window.audio_sent = Some("old".into());
+        window.fps_sent = Some(60);
+        window.paused_sent = Some(false);
+        window
+            .updated_properties
+            .insert("title".into(), serde_json::json!("changed"));
+        let scripts = window.reload_scripts();
+        assert!(scripts.last().unwrap().contains("changed"));
+        assert!(
+            window.paused_sent.is_none()
+                && window.audio_sent.is_none()
+                && window.fps_sent.is_none()
+        );
         let host = WallpaperHost::new();
         host.set_source(
             "A",
@@ -1612,6 +1804,21 @@ mod tests {
             false,
         );
         assert!(window_matches_host(&window, host.monitor("A").as_ref()));
+        assert!(window
+            .sync_page_settings(&host.monitor("A").unwrap(), 60)
+            .unwrap()
+            .contains("fps:60"));
+        host.update_audio_demand("w1", true);
+        assert!(window
+            .sync_page_settings(&host.monitor("A").unwrap(), 60)
+            .is_none());
+        assert!(window.audio_reactive);
+        host.update_audio_demand("w1", false);
+        assert!(window
+            .sync_page_settings(&host.monitor("A").unwrap(), 30)
+            .unwrap()
+            .contains("fps:30"));
+        assert!(!window.audio_reactive);
         // Same monitor now shows a video page: the web window must go.
         host.set_runtime(
             "A",

@@ -1,6 +1,7 @@
 // Dialog panels for the Photography source and for playlists, so their settings can be
 // changed right there instead of on another page.
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
+import { usePlaylistDrafts } from '../store/playlistDrafts';
 import { SkipForward, Trash2 } from 'lucide-react';
 import {
   FIT_MODE_HINT,
@@ -141,16 +142,16 @@ export const PlaylistDetails: React.FC<{
     const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
     return m?.activeSource.kind === 'playlist' && m.activeSource.playlistId === playlist.playlistId;
   });
-  const [draft, setDraft] = useState<Playlist>(playlist);
+  const draft = usePlaylistDrafts((s) => s.drafts[playlist.playlistId]) ?? playlist;
+  const { edit, discard } = usePlaylistDrafts.getState();
   const [saving, setSaving] = useState(false);
-  // A different playlist, or a save from elsewhere, resets the form.
-  useEffect(() => setDraft(playlist), [playlist]);
-  const dirty = JSON.stringify(draft) !== JSON.stringify(playlist);
+  const dirty = draft !== playlist;
 
   const save = async () => {
     setSaving(true);
     try {
       await savePlaylist(draft);
+      discard(playlist.playlistId, draft);
       toast.success(`Saved “${draft.name}”`);
     } catch (err) {
       toast.error(err, 'Could not save the playlist');
@@ -163,6 +164,7 @@ export const PlaylistDetails: React.FC<{
       return;
     try {
       await deletePlaylist(playlist.playlistId);
+      discard(playlist.playlistId);
       onClose();
       toast.info(`Deleted “${playlist.name}”`, async () => {
         await savePlaylist(playlist);
@@ -186,7 +188,14 @@ export const PlaylistDetails: React.FC<{
           <SkipForward size={14} />
         </button>
       )}
-      <PlaylistEditor value={draft} onChange={setDraft} compact />
+      <PlaylistEditor
+        value={draft}
+        onChange={(next) => {
+          if (JSON.stringify(next) === JSON.stringify(playlist)) discard(playlist.playlistId);
+          else edit(next);
+        }}
+        compact
+      />
       <div className="inspector-buttons">
         <button
           type="button"
@@ -197,7 +206,12 @@ export const PlaylistDetails: React.FC<{
           {saving ? 'Saving…' : 'Save changes'}
         </button>
         {dirty && (
-          <button type="button" className="button" onClick={() => setDraft(playlist)}>
+          <button
+            type="button"
+            className="button"
+            disabled={saving}
+            onClick={() => discard(playlist.playlistId)}
+          >
             Undo changes
           </button>
         )}

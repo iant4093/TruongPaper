@@ -5,6 +5,7 @@ import { installBrowserPreviewMocksIfNeeded } from '../src/dev/mockTauri';
 import { useAppStore } from '../src/store/useAppStore';
 import { useFeedback } from '../src/store/feedback';
 import { CreatorView } from '../src/creator/CreatorView';
+import type { WallpaperItem } from '../src/types/ipc';
 import {
   blank,
   duplicate,
@@ -22,6 +23,7 @@ import {
   animated,
   createFrameClock,
   createPainter,
+  installPlayer,
   fontPixels,
   loopTime,
   hitLayer,
@@ -41,7 +43,7 @@ import {
   snapMove,
   ungroup,
 } from '../src/creator/arrange';
-import { readDraft, writeDraft } from '../src/creator/draft';
+import { clearDraft, drainCreatorMedia, readDraft, writeDraft } from '../src/creator/draft';
 import { captureKeys, refs, placeKeys, deleteKeys } from '../src/creator/keyframes';
 import { CanvasSettings } from '../src/creator/Inspector';
 import { Editor } from '../src/creator/Editor';
@@ -141,6 +143,28 @@ describe('Creator data and player', () => {
     expect(
       missingMedia({ ...p, layers: [{ ...l, kind: 'image', asset: 'a.png' }] }, ['a.png', 'b.png']),
     ).toEqual(['a.png']);
+  });
+
+  it('keeps both parts of a regrouped stack under their own headings', () => {
+    const p = blank();
+    p.layers = ['one', 'two', 'three', 'four'].map((name) => layerOf('shape', p, { name }));
+    const ids = p.layers.map((l) => l.id);
+    const original = groupLayers(p, ids, 'original');
+    const regrouped = groupLayers(original, ids.slice(1, 3), 'pair');
+    expect(regrouped.layers.map((l) => l.group)).toEqual(['original', 'original', 'pair', 'pair']);
+    expect(regrouped.layers.map((l) => l.name)).toEqual(['one', 'four', 'two', 'three']);
+    const clone = cloneLayers(regrouped, ids.slice(1, 3))!;
+    const moved = reorderLayers(clone.doc, clone.ids, 1);
+    expect(moved.layers.slice(-4).map((l) => l.group)).toEqual([
+      'original',
+      'original',
+      'pair',
+      'pair',
+    ]);
+    const history = new History(original);
+    history.edit(regrouped);
+    history.step(false);
+    expect(history.doc).toBe(original);
   });
   it('keeps independent tracks, per-track easing and selected ranges across a round trip', () => {
     const p = blank();
@@ -290,6 +314,46 @@ describe('Creator data and player', () => {
     painter.dispose();
   });
 
+  it.each([30, 60])('caps live %i fps Creator playback after general settings change', (fps) => {
+    const p = blank();
+    p.fps = fps;
+    p.layers = [layerOf('particles', p, { count: 1 })];
+    const draw = vi.fn();
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d')!;
+    canvas.getContext = (() =>
+      new Proxy(ctx, {
+        get: (obj, key) => (key === 'setTransform' ? draw : Reflect.get(obj, key)),
+      })) as unknown as typeof canvas.getContext;
+    let tick!: FrameRequestCallback;
+    const raf = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((f) => {
+      tick = f;
+      return 1;
+    });
+    const listen = vi.spyOn(window, 'addEventListener').mockImplementation(() => {});
+    const player = window as unknown as {
+      wallpaperPropertyListener?: { applyGeneralProperties(props: { fps: number }): void };
+      __truongpaper_creator_update?: unknown;
+      __truongpaper_fps_limit?: number;
+    };
+    try {
+      installPlayer(canvas, p);
+      let frame = 0;
+      for (const cap of [60, 30, 60]) {
+        player.wallpaperPropertyListener!.applyGeneralProperties({ fps: cap });
+        draw.mockClear();
+        for (let i = 0; i < 120; i++) tick((frame++ * 1000) / 120);
+        expect(draw).toHaveBeenCalledTimes(Math.min(fps, cap));
+      }
+    } finally {
+      raf.mockRestore();
+      listen.mockRestore();
+      delete player.wallpaperPropertyListener;
+      delete player.__truongpaper_creator_update;
+      delete player.__truongpaper_fps_limit;
+    }
+  });
+
   it('interpolates, holds, moves keys without overwriting and removes the last key at its pose', () => {
     const l = layerOf('shape', blank(), { x: 0 });
     const start = setKey(l, 0, { ease: 'in' });
@@ -411,6 +475,175 @@ const input21 = (label: string, value: string) => {
   fireEvent.blur(el);
 };
 describe('Creator workflow', () => {
+  it('rejects competing opens during loading and editing, and isolates pending removals', async () => {
+    const api = api21(),
+      invoke = api.invoke;
+    const create = async (title: string, text: string) => {
+      const p = blank(title);
+      p.layers = [layerOf('text', p, { text })];
+      return (await invoke('creator_save', { ...fresh(p), create: true })) as WallpaperItem;
+    };
+    const a = await create('Mountain', 'Forest');
+    const b = await create('Ocean', 'Sunset');
+    useAppStore.setState({ wallpapers: [a, b], removingWallpaperIds: [b.wallpaperId] });
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const ipc = vi.spyOn(api, 'invoke').mockImplementation(async (cmd, args) => {
+      if (cmd === 'creator_open' && args?.wallpaperId === a.wallpaperId) await pending;
+      return invoke(cmd, args);
+    });
+    const onOpening = vi.fn(),
+      onConsumed = vi.fn(),
+      onEditing = vi.fn();
+    const gallery = (request: string | null) => (
+      <CreatorView {...{ request, onOpening, onConsumed, onEditing }} />
+    );
+    try {
+      const view = render(gallery(null));
+      expect(screen.getByRole('button', { name: 'Ocean' }).matches(':disabled')).toBe(true);
+      expect(screen.getByRole('button', { name: 'Duplicate Ocean' }).matches(':disabled')).toBe(
+        true,
+      );
+      view.rerender(gallery(b.wallpaperId));
+      expect(ipc.mock.calls.some(([c]) => c === 'creator_open')).toBe(false);
+      view.rerender(gallery(null));
+      act(() => useAppStore.setState({ removingWallpaperIds: [] }));
+      click('Mountain');
+      expect(onOpening).toHaveBeenLastCalledWith(true);
+      view.rerender(gallery(b.wallpaperId));
+      view.rerender(gallery(null));
+      await act(async () => finish());
+      await screen.findByLabelText('Project title');
+      expect(onOpening).toHaveBeenLastCalledWith(false);
+      view.rerender(gallery(b.wallpaperId));
+      input21('Project title', 'Evergreen');
+      await screen.findByText('Saved');
+      expect(ipc.mock.calls.filter(([c]) => c === 'creator_open')).toHaveLength(1);
+      const writes = ipc.mock.calls.filter(([c]) => c === 'creator_save');
+      expect(writes).toHaveLength(1);
+      expect(writes[0][1]).toMatchObject({
+        wallpaperId: a.wallpaperId,
+        create: false,
+        project: { title: 'Evergreen', layers: [{ text: 'Forest' }] },
+      });
+      expect(
+        await invoke('creator_open', { wallpaperId: b.wallpaperId, copy: false }),
+      ).toMatchObject({ project: { title: 'Ocean', layers: [{ text: 'Sunset' }] } });
+    } finally {
+      finish();
+      ipc.mockRestore();
+    }
+  });
+
+  it.each([true, false])(
+    'releases a duplicate completed after unmount (media: %s)',
+    async (media) => {
+      const p = blank('Duplicate source');
+      p.layers = [media ? layerOf('video', p, { asset: 'clip.mp4' }) : layerOf('text', p)];
+      const api = api21(),
+        invoke = api.invoke;
+      const item = (await invoke('creator_save', { ...fresh(p), create: true })) as WallpaperItem;
+      useAppStore.setState({ wallpapers: [item] });
+      let finish!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const copy = fresh(p);
+      const ipc = vi.spyOn(api, 'invoke').mockImplementation(async (cmd, args) => {
+        if (cmd === 'creator_open') {
+          await pending;
+          return copy;
+        }
+        return invoke(cmd, args);
+      });
+      const onOpening = vi.fn();
+      try {
+        const gallery = render(
+          <CreatorView
+            request={null}
+            onOpening={onOpening}
+            onConsumed={() => {}}
+            onEditing={() => {}}
+          />,
+        );
+        click('Duplicate Duplicate source');
+        gallery.unmount();
+        expect(onOpening).toHaveBeenLastCalledWith(false);
+        await act(async () => finish());
+        expect(ipc.mock.calls.find(([c]) => c === 'creator_release_media')?.[1]).toEqual({
+          wallpaperId: copy.wallpaperId,
+          candidates: media ? ['clip.mp4'] : [],
+        });
+        expect(ipc.mock.calls.some(([c]) => c === 'creator_save')).toBe(false);
+      } finally {
+        finish();
+        ipc.mockRestore();
+      }
+    },
+  );
+
+  it('keeps removed files available for Undo, then checks them after a quit and any draft', async () => {
+    const p = blank('Cleanup');
+    p.layers = [layerOf('video', p, { asset: 'clip.mp4', name: 'Clip' })];
+    const session = { ...fresh(p), installDir: '/mock', saved: true };
+    const ipc = vi.spyOn(api21(), 'invoke');
+    const pause = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
+    const load = vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {});
+    try {
+      const editor = render(<Editor session={session} exit={() => {}} />);
+      click('Clip');
+      click('Delete layer');
+      await screen.findByText('Saved');
+      expect(ipc.mock.calls.some(([cmd]) => cmd === 'creator_release_media')).toBe(false);
+      click('Undo');
+      expect(readDraft()?.project.layers[0].asset).toBe('clip.mp4');
+      editor.unmount();
+      await drainCreatorMedia();
+      expect(ipc.mock.calls.some(([cmd]) => cmd === 'creator_release_media')).toBe(false);
+      clearDraft(session.wallpaperId);
+      await drainCreatorMedia();
+      await drainCreatorMedia();
+      const cleanup = ipc.mock.calls.filter(([cmd]) => cmd === 'creator_release_media');
+      expect(cleanup).toHaveLength(1);
+      expect(cleanup[0][1]).toEqual({ wallpaperId: session.wallpaperId, candidates: ['clip.mp4'] });
+    } finally {
+      pause.mockRestore();
+      load.mockRestore();
+      ipc.mockRestore();
+    }
+  });
+
+  it('writes a complete thumbnail while the editor is soloing a hidden layer', async () => {
+    const p = blank('Solo');
+    p.layers = ['Base', 'Top'].map((text) => layerOf('text', p, { text, name: text }));
+    const saved = { ...fresh(p), saved: true };
+    const ipc = vi.spyOn(api21(), 'invoke');
+    const paint = vi.fn();
+    const contexts = vi.mocked(HTMLCanvasElement.prototype.getContext);
+    const original = contexts.getMockImplementation()!;
+    try {
+      contexts.mockImplementation(function (this: HTMLCanvasElement, ...args) {
+        const ctx = original.apply(this, args)!;
+        return new Proxy(ctx, {
+          get: (target, key) =>
+            key === 'fillText' && this.width === 512 ? paint : Reflect.get(target, key),
+        });
+      });
+      render(<Editor session={saved} exit={() => {}} />);
+      fireEvent.click(screen.getByLabelText('Hide Top'), { altKey: true });
+      click('Hide Top');
+      await screen.findByText('Saved');
+      expect(ipc.mock.calls.find(([cmd]) => cmd === 'creator_save')?.[1]?.preview).toEqual([
+        255, 216, 255,
+      ]);
+      expect(paint.mock.calls.map(([text]) => text)).toEqual(['Base']);
+    } finally {
+      contexts.mockImplementation(original);
+      ipc.mockRestore();
+    }
+  });
   it('retains a recoverable draft across teardown and clears it only after a native save', async () => {
     const session = { ...fresh(blank('Saved title')), saved: true };
     render(<Editor session={session} exit={() => {}} />);
@@ -431,6 +664,46 @@ describe('Creator workflow', () => {
     writeDraft('local:../imported', blank());
     expect(readDraft()).toBeNull();
   });
+  it(
+    'keeps undo from filling the last slot while media is being copied',
+    { timeout: 15_000 },
+    async () => {
+      const p = blank('At capacity');
+      p.layers = Array.from({ length: 100 }, (_, i) => layerOf('shape', p, { name: 'Item ' + i }));
+      const session = { ...fresh(p), saved: true, installDir: '/managed' };
+      const api = api21(),
+        invoke = api.invoke;
+      let finish!: (asset: string) => void;
+      const pending = new Promise<string>((resolve) => {
+        finish = resolve;
+      });
+      const ipc = vi.spyOn(api, 'invoke').mockImplementation(async (cmd, args) => {
+        if (cmd === 'plugin:dialog|open') return ['new.png'];
+        if (cmd === 'creator_add_asset') return pending;
+        return invoke(cmd, args);
+      });
+      try {
+        render(<Editor session={session} exit={() => {}} />);
+        fireEvent.click(screen.getByTitle('Item 99'));
+        fireEvent.keyDown(document.body, { key: 'Delete' });
+        fireEvent.click(screen.getByLabelText('Add image'));
+        await waitFor(() =>
+          expect(ipc.mock.calls.some(([cmd]) => cmd === 'creator_add_asset')).toBe(true),
+        );
+        const undo = screen.getByLabelText('Undo');
+        expect(undo.matches(':disabled')).toBe(true);
+        fireEvent.click(undo);
+        fireEvent.keyDown(document.body, { key: 'z', ctrlKey: true });
+        await act(async () => finish('new.png'));
+        const recovered = readProject(readDraft()!.project);
+        expect(recovered.layers).toHaveLength(100);
+        expect(recovered.layers.at(-1)?.asset).toBe('new.png');
+      } finally {
+        finish('new.png');
+        ipc.mockRestore();
+      }
+    },
+  );
   it('relinks all references without touching unrelated files and disables exporting until resolved', async () => {
     const p = blank('Missing pictures');
     p.layers = ['a', 'a', 'b'].map((name, i) =>
@@ -451,6 +724,9 @@ describe('Creator workflow', () => {
       ).toBe(true);
       click('Relink');
       await waitFor(() => expect(screen.queryByText('Relink')).toBeNull());
+      expect(ipc.mock.calls.find(([cmd]) => cmd === 'creator_add_asset')?.[1]?.retained).toEqual([
+        'b.png',
+      ]);
       expect(readDraft()?.project.layers.map((l) => l.asset)).toEqual([
         'linked.png',
         'linked.png',
@@ -488,6 +764,11 @@ describe('Creator workflow', () => {
         await waitFor(() =>
           expect(useFeedback.getState().confirm?.confirmLabel).toBe('Discard changes'),
         );
+        const before = ipc.mock.calls.filter(([cmd]) => cmd === 'creator_save').length;
+        await act(async () => {
+          window.dispatchEvent(new Event('pagehide'));
+        });
+        expect(ipc.mock.calls.filter(([cmd]) => cmd === 'creator_save')).toHaveLength(before);
         await act(async () => useFeedback.getState().answer(discard));
       };
       await leave(false);
@@ -605,33 +886,48 @@ describe('Creator workflow', () => {
       ipc.mockRestore();
     }
   });
-  it('at the key limit only blocks animated fields that would require a new timestamp', () => {
-    const p = blank();
-    let shape = layerOf('shape', p, { name: 'Moving shape' });
-    for (let i = 0; i < 200; i++) shape = setKey(shape, i * 10, { x: 500 + i }, ['position']);
-    p.layers = [shape];
-    render(<Editor session={{ ...fresh(p), saved: true }} exit={() => {}} />);
-    click('Moving shape');
-    input21('Time in seconds', '3');
-    expect(screen.getByLabelText('X').matches(':disabled')).toBe(true);
-    expect(screen.getByLabelText('Add keyframe').matches(':disabled')).toBe(true);
-    expect(screen.getByLabelText('Fill canvas').matches(':disabled')).toBe(true);
-    for (const field of ['Rotation', 'Height', 'Opacity value']) {
-      expect(screen.getByLabelText(field).matches(':disabled')).toBe(false);
-      input21(field, '44');
-    }
-    expect(readDraft()?.project.layers[0]).toMatchObject({
-      rotation: 44,
-      height: 44,
-      opacity: 44,
-      keys: shape.keys,
-    });
-    input21('Time in seconds', '1');
-    expect(screen.getByLabelText('X').matches(':disabled')).toBe(false);
-    input21('X', '789');
-    expect(readDraft()?.project.layers[0].keys).toHaveLength(200);
-    expect(readDraft()?.project.layers[0].keys[100].x).toBe(789);
-  });
+  it(
+    'at the key limit only blocks animated fields that would require a new timestamp',
+    { timeout: 15_000 },
+    () => {
+      const p = blank();
+      let shape = layerOf('shape', p, { name: 'Moving shape' });
+      for (let i = 0; i < 200; i++) shape = setKey(shape, i * 10, { x: 500 + i }, ['position']);
+      p.layers = [shape];
+      const { container } = render(
+        <Editor session={{ ...fresh(p), saved: true }} exit={() => {}} />,
+      );
+      // Avoid rediscovering 200 timeline button labels for every input change.
+      const control = (name: string) =>
+        container.querySelector<HTMLElement>(`[aria-label="${name}"]`)!;
+      const enter = (name: string, value: string) => {
+        const el = control(name);
+        fireEvent.change(el, { target: { value } });
+        fireEvent.blur(el);
+      };
+      fireEvent.click(screen.getByTitle('Moving shape'));
+      enter('Time in seconds', '3');
+      expect(control('X').matches(':disabled')).toBe(true);
+      expect(control('Add keyframe').matches(':disabled')).toBe(true);
+      expect(control('Fill canvas').matches(':disabled')).toBe(true);
+      for (const field of ['Rotation', 'Height', 'Opacity value']) {
+        expect(control(field).matches(':disabled')).toBe(false);
+        enter(field, '44');
+      }
+      const edited = readDraft()?.project.layers[0];
+      expect(edited).toMatchObject({
+        rotation: 44,
+        height: 44,
+        opacity: 44,
+      });
+      expect(edited?.keys).toEqual(shape.keys);
+      enter('Time in seconds', '1');
+      expect(control('X').matches(':disabled')).toBe(false);
+      enter('X', '789');
+      expect(readDraft()?.project.layers[0].keys).toHaveLength(200);
+      expect(readDraft()?.project.layers[0].keys[100].x).toBe(789);
+    },
+  );
   it.each([
     ['Delete', { ctrlKey: true }],
     ['Backspace', { metaKey: true }],

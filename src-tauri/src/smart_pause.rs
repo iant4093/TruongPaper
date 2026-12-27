@@ -6,8 +6,9 @@
 use crate::host::WallpaperHost;
 use crate::models::{PolicyStatePayload, EVENT_POLICY_STATE_CHANGED};
 use parking_lot::Mutex;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use truongpaper_core::AppSettings;
 use truongpaper_platform::{
     apply_system_policy, BatteryPolicy, MonitorPlaybackPolicy, OcclusionPrefs, PolicyMonitor,
@@ -51,6 +52,22 @@ pub fn evaluate_tick(
     }
     pm.retain_monitors(occlusion.iter().map(|(id, _)| id.as_str()));
     changes
+}
+
+/// A monitor may have been removed and recreated between two probes. Its
+/// runtime starts in Playing even if the policy itself has not changed.
+fn reconcile_after_refresh(
+    host: &WallpaperHost,
+    pm: &PolicyMonitor,
+    occlusion: &[(String, MonitorPlaybackPolicy)],
+) {
+    for (id, _) in occlusion {
+        if let Some(policy) = pm.get(id) {
+            if host.monitor(id).is_some_and(|rt| rt.policy != policy) {
+                host.set_policy(id, policy);
+            }
+        }
+    }
 }
 
 fn prefs_from(settings: &AppSettings) -> (OcclusionPrefs, BatteryPolicy) {
@@ -205,6 +222,31 @@ impl OcclusionProbe {
     }
 }
 
+// A battery still is a temporary presentation choice. It must not download,
+// consume the next photo, or change the saved source on any display.
+fn cached_still(
+    conn: &rusqlite::Connection,
+    data: &Path,
+    previous: Option<&Path>,
+) -> truongpaper_core::CoreResult<Option<PathBuf>> {
+    let (_, filter, _) = truongpaper_core::load_active_filter(conn, None)?;
+    let photos = truongpaper_core::list_saved_photos(conn, data, &filter)?;
+    let mut first = None;
+    for photo in photos {
+        let path = PathBuf::from(photo.file_path);
+        if previous == Some(&path) && path.is_file() {
+            return Ok(Some(path));
+        }
+        if first.is_none() && path.is_file() {
+            if previous.is_none() {
+                return Ok(Some(path));
+            }
+            first = Some(path);
+        }
+    }
+    Ok(first)
+}
+
 /// Spawns the dedicated Smart Pause thread for the lifetime of the process.
 pub fn spawn(app: AppHandle, settings: Arc<Mutex<AppSettings>>, host: Arc<WallpaperHost>) {
     let spawned = std::thread::Builder::new()
@@ -215,9 +257,12 @@ pub fn spawn(app: AppHandle, settings: Arc<Mutex<AppSettings>>, host: Arc<Wallpa
             let mut on_battery = false;
             let mut refresh_at = std::time::Instant::now();
             let mut first = true;
+            let mut still: Option<PathBuf> = None;
+            let mut still_checked_at = None;
             let mut stable_ticks: u32 = 0;
             loop {
-                if first || refresh_at.elapsed() >= SLOW_REFRESH {
+                let refresh = first || refresh_at.elapsed() >= SLOW_REFRESH;
+                if refresh {
                     first = false;
                     probe.refresh_monitors(&app);
                     on_battery = truongpaper_platform::is_on_battery_or_low_power();
@@ -225,6 +270,29 @@ pub fn spawn(app: AppHandle, settings: Arc<Mutex<AppSettings>>, host: Arc<Wallpa
                 }
 
                 let (prefs, battery) = prefs_from(&settings.lock());
+                if on_battery && battery == BatteryPolicy::SwitchToPhoto {
+                    if refresh || still_checked_at.is_none() {
+                        if let Some(state) = app.try_state::<crate::AppState>() {
+                            if let Some(conn) = state.db.try_lock() {
+                                let version = conn.total_changes();
+                                if still_checked_at != Some(version)
+                                    || still.as_ref().is_some_and(|p| !p.is_file())
+                                {
+                                    if let Ok(path) =
+                                        cached_still(&conn, &state.app_data_dir, still.as_deref())
+                                    {
+                                        still_checked_at = Some(version);
+                                        still = path;
+                                        host.set_battery_photo(still.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if still_checked_at.take().is_some() {
+                    still = None;
+                    host.set_battery_photo(None);
+                }
                 let system = SystemPowerState {
                     on_battery_or_low_power: on_battery,
                     display_asleep: crate::power::rendering_suspended(),
@@ -242,6 +310,9 @@ pub fn spawn(app: AppHandle, settings: Arc<Mutex<AppSettings>>, host: Arc<Wallpa
                     }
                     let _ = app.emit(EVENT_POLICY_STATE_CHANGED, change);
                 }
+                if refresh {
+                    reconcile_after_refresh(&host, &pm, &occlusion);
+                }
                 std::thread::sleep(next_poll_interval(stable_ticks));
             }
         });
@@ -253,6 +324,82 @@ pub fn spawn(app: AppHandle, settings: Arc<Mutex<AppSettings>>, host: Arc<Wallpa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_battery_still_respects_hidden_and_missing_files_without_consuming_history() {
+        let conn = crate::state::test_db();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        assert!(cached_still(&conn, dir, None).unwrap().is_none());
+        for id in ["hidden", "missing", "first", "second"] {
+            let rel_path = format!("{id}.jpg");
+            if id != "missing" {
+                std::fs::write(dir.join(&rel_path), b"test").unwrap();
+            }
+            truongpaper_core::upsert_cached_photo(
+                &conn,
+                &truongpaper_core::NewCachedPhoto {
+                    id: id.into(),
+                    rel_path,
+                    album_slug: "album".into(),
+                    album_url: String::new(),
+                    featured: true,
+                    fallback_used: false,
+                    width: 10,
+                    height: 10,
+                    bytes: 4,
+                    downloaded_at: 1,
+                },
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO photos_blacklist VALUES ('hidden', NULL, 1)",
+            [],
+        )
+        .unwrap();
+        let changes = conn.total_changes();
+        let first = dir.join("first.jpg");
+        let second = dir.join("second.jpg");
+        assert_eq!(
+            cached_still(&conn, dir, None).unwrap().as_ref(),
+            Some(&first)
+        );
+        assert_eq!(
+            cached_still(&conn, dir, Some(&second)).unwrap().as_ref(),
+            Some(&second)
+        );
+        std::fs::remove_file(second).unwrap();
+        assert_eq!(cached_still(&conn, dir, None).unwrap(), Some(first.clone()));
+        std::fs::remove_file(first).unwrap();
+        assert!(cached_still(&conn, dir, None).unwrap().is_none());
+        assert_eq!(conn.total_changes(), changes);
+    }
+
+    #[test]
+    fn fast_reconnect_reapplies_an_unchanged_pause_policy() {
+        let host = WallpaperHost::new();
+        let mut pm = PolicyMonitor::new();
+        let occ = vec![("A".to_owned(), MonitorPlaybackPolicy::PausedFullscreen)];
+        let tick = |pm: &mut PolicyMonitor| {
+            evaluate_tick(
+                pm,
+                &occ,
+                SystemPowerState::default(),
+                BatteryPolicy::Continue,
+            )
+        };
+        tick(&mut pm);
+        host.set_policy("A", MonitorPlaybackPolicy::PausedFullscreen);
+        host.retain_monitors(&[]);
+        host.ensure_photo_runtime("A");
+        assert!(tick(&mut pm).is_empty());
+        reconcile_after_refresh(&host, &pm, &occ);
+        assert_eq!(
+            host.monitor("A").unwrap().policy,
+            MonitorPlaybackPolicy::PausedFullscreen
+        );
+    }
 
     #[test]
     fn tick_emits_only_transitions_and_applies_system_state() {

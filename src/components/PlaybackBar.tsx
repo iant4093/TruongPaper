@@ -65,7 +65,6 @@ const LoadErrors: React.FC = () => {
     // (re-applying only the item would take the display off its playlist).
     const source: WallpaperSource | undefined =
       monitor?.activeSource ?? (wallpaperId ? { kind: 'workshop', wallpaperId } : undefined);
-    dismiss(monitorId);
     if (!source) return;
     // A playlist's program wallpaper that was refused asks here (a single wallpaper asks in apply).
     const allowed =

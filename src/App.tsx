@@ -38,7 +38,9 @@ const loaders = {
   monitors: () => import('./components/views/MonitorsView'),
   settings: () => import('./components/views/SettingsView'),
 };
-import { readDraft } from './creator/draft';
+import { drainCreatorMedia, readDraft } from './creator/draft';
+import { useAutoUpdateBusy } from './lib/autoUpdate';
+import { usePlaylistDrafts } from './store/playlistDrafts';
 const CreatorView = lazyView(() => import('./creator/CreatorView'), 'CreatorView');
 const PhotosApiView = lazyView(loaders.photos, 'PhotosApiView');
 const SteamWorkshopView = lazyView(loaders.workshop, 'SteamWorkshopView');
@@ -131,6 +133,25 @@ export const App: React.FC = () => {
   const [creatorRequest, setCreatorRequest] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [openingProject, setOpeningProject] = useState(false);
+  const playlistDirty = usePlaylistDrafts((s) => Object.keys(s.drafts).length > 0);
+  const removing = useAppStore((s) => s.removingWallpaperIds.length > 0);
+  useAutoUpdateBusy(
+    editing || openingProject
+      ? 'Creator is open on a project'
+      : playlistDirty
+        ? 'A playlist has unsaved changes'
+        : removing
+          ? 'A wallpaper is being removed'
+          : null,
+  );
+  useEffect(() => {
+    void drainCreatorMedia();
+  }, []);
+  const onEditing = useCallback((active: boolean) => {
+    if (active) setDetailsOpen(false);
+    setEditing(active);
+  }, []);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
 
@@ -206,7 +227,8 @@ export const App: React.FC = () => {
           <CreatorView
             request={creatorRequest}
             onConsumed={() => setCreatorRequest(null)}
-            onEditing={setEditing}
+            onEditing={onEditing}
+            onOpening={setOpeningProject}
           />
         );
       case 'photos':
@@ -286,7 +308,7 @@ export const App: React.FC = () => {
             type="button"
             className="button"
             aria-haspopup="dialog"
-            disabled={monitors.length === 0}
+            disabled={openingProject || monitors.length === 0}
             onClick={(event) => {
               event.currentTarget.focus();
               openCurrentDetails();

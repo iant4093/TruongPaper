@@ -1129,6 +1129,28 @@ export function createMockBackend(
 
     // --- Playlists, Auto-Updater & Global Settings ---
     playlist_list: () => playlists,
+    playlist_import: (args) => {
+      const bundle = args.bundle as { playlists: Playlist[]; savedAlbums: SavedAlbum[]; albumSlugs: string[]; presets: WallpaperPreset[] };
+      const ids = new Set(playlists.map((p) => p.playlistId));
+      for (const p of bundle.playlists) {
+        if (ids.has(p.playlistId) || !p.name.trim()) throw new Error('Invalid or duplicate playlist');
+        ids.add(p.playlistId);
+      }
+      const newAlbums = bundle.albumSlugs.filter((slug) => !savedAlbums.some((a) => a.albumSlug === slug))
+        .map((slug) => bundle.savedAlbums.find((a) => a.albumSlug === slug) ?? {
+          albumSlug: slug,
+          displayName: slug,
+          albumUrl: `https://iantruongphotography.com/album/${slug}`,
+          isEnabled: true,
+          addedAt: Date.now(),
+        });
+      const imported = bundle.presets.filter((p) =>
+        wallpapers.some((w) => w.wallpaperId === p.wallpaperId) && !presets.some((q) => p.presetId === q.presetId));
+      playlists = [...playlists, ...bundle.playlists];
+      savedAlbums = [...savedAlbums, ...newAlbums];
+      presets.push(...imported);
+      return { albums: newAlbums.length, presets: imported.length, skippedPresets: bundle.presets.length - imported.length };
+    },
     playlist_save: (args) => {
       const playlist = args.playlist as Playlist;
       playlists = [...playlists.filter((p) => p.playlistId !== playlist.playlistId), playlist];

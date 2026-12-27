@@ -78,6 +78,12 @@ pub async fn settings_update(
     if before.render_gpu != after.render_gpu {
         state.host.request_renderer_restart();
     }
+    if before.fps_cap != after.fps_cap
+        || before.quality_preset != after.quality_preset
+        || before.multi_monitor_mode != after.multi_monitor_mode
+    {
+        state.host.wake();
+    }
 
     let overlay = crate::photo_caption::CaptionSettings::from_settings(&after);
     if crate::photo_caption::CaptionSettings::from_settings(&before) != overlay {

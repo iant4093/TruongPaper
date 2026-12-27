@@ -71,7 +71,8 @@ impl Settings {
         if serde_json::to_vec(&value).map_or(0, |b| b.len()) > MAX_VALUE_BYTES {
             return Err("Setting is too large".into());
         }
-        let mut values = self.lock();
+        let mut saved = self.lock();
+        let mut values = saved.clone();
         if value.is_null() {
             if values.remove(key).is_none() {
                 return Ok(());
@@ -85,7 +86,9 @@ impl Settings {
             }
             values.insert(key.to_string(), value);
         }
-        save(&self.path, &values)
+        save(&self.path, &values)?;
+        *saved = values;
+        Ok(())
     }
 
     pub fn all(&self) -> Map<String, Value> {
@@ -189,6 +192,30 @@ mod tests {
         assert_eq!(again.get_str("theme").as_deref(), Some("nord"));
         assert!(again.get("lastPage").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_write_does_not_make_a_same_value_retry_a_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let settings = Settings::load(path.clone());
+        let blocker = path.with_extension("json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        assert!(settings.set("theme", Value::from("nord")).is_err());
+        assert!(settings.get("theme").is_none());
+        std::fs::remove_dir(&blocker).unwrap();
+        settings.set("theme", Value::from("nord")).unwrap();
+        assert_eq!(
+            Settings::load(path.clone()).get_str("theme").as_deref(),
+            Some("nord")
+        );
+
+        std::fs::create_dir(&blocker).unwrap();
+        assert!(settings.set("theme", Value::Null).is_err());
+        assert_eq!(settings.get_str("theme").as_deref(), Some("nord"));
+        std::fs::remove_dir(&blocker).unwrap();
+        settings.set("theme", Value::Null).unwrap();
+        assert!(Settings::load(path).get("theme").is_none());
     }
 
     #[test]

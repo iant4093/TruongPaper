@@ -164,6 +164,44 @@ fn finish(dest: &Path, folder: &str) -> Result<DiscoveredWorkshopWallpaper> {
     Ok(found)
 }
 
+/// Validate the staged copy while its predecessor is still intact. Loose
+/// files and packaged scenes must resolve the same way as during playback.
+pub fn validate_entry(dir: &Path, item: &DiscoveredWorkshopWallpaper) -> Result<()> {
+    let kind = item.r#type.as_str();
+    ensure!(
+        matches!(kind, "scene" | "video" | "web" | "application"),
+        "Unsupported wallpaper type '{kind}'. Choose a Scene, Video, Web, or Application project."
+    );
+    let entry = item.project_json["file"]
+        .as_str()
+        .unwrap_or_default()
+        .trim();
+    let entry = if kind == "scene" && entry.is_empty() {
+        "scene.json"
+    } else {
+        entry
+    };
+    ensure!(
+        !entry.is_empty(),
+        "The wallpaper project does not specify its main file."
+    );
+    let rel = truongpaper_we_formats::WeVirtualFileSystem::sanitize_virtual_path(entry)?;
+    let loose = dir.join(&rel);
+    if loose.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return Ok(());
+    }
+    if kind != "application" {
+        for package in ["scene.pkg", "gifscene.pkg"] {
+            if let Ok(pkg) = truongpaper_we_formats::MappedPkg::open(&dir.join(package)) {
+                if pkg.read_entry(&rel).is_some_and(|bytes| !bytes.is_empty()) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    bail!("The wallpaper's main file '{entry}' is missing or empty.")
+}
+
 /// Copies a Wallpaper Engine item folder or a video file into `<local_root>/<slug>-<hash>`.
 pub fn import_local(source: &Path, local_root: &Path) -> Result<DiscoveredWorkshopWallpaper> {
     let meta = fs::symlink_metadata(source).context("That path does not exist.")?;
@@ -229,8 +267,13 @@ pub fn import_local(source: &Path, local_root: &Path) -> Result<DiscoveredWorksh
         bail!("Choose a folder or a video file.");
     }
 
+    let mut item = finish(&staged, &folder)?;
+    validate_entry(&staged, &item)?;
+    let preview = Path::new(&item.preview_path).strip_prefix(&staged)?;
     let dest = install(&staged, &root, &folder)?;
-    finish(&dest, &folder)
+    item.install_dir = dest.to_string_lossy().into_owned();
+    item.preview_path = dest.join(preview).to_string_lossy().into_owned();
+    Ok(item)
 }
 
 /// Lists the imported items under `local_root` (ids `local:<folder>`).
@@ -276,6 +319,7 @@ mod tests {
             r#"{"title":"One","type":"scene"}"#,
         )
         .unwrap();
+        fs::write(src.join("scene.json"), b"{}").unwrap();
         fs::write(src.join("old.bin"), [1u8; 4]).unwrap();
         let root = base.join("local");
         let first = import_local(&src, &root).unwrap();
@@ -310,6 +354,7 @@ mod tests {
             r#"{"title":"Neon","type":"scene"}"#,
         )
         .unwrap();
+        fs::write(src.join("scene.json"), b"{}").unwrap();
         fs::write(src.join("sub/a.bin"), [1u8; 8]).unwrap();
         let root = base.join("local");
 
@@ -325,6 +370,63 @@ mod tests {
         assert_eq!(scan_local_root(&root).len(), 1);
         assert_eq!(scan_local_root(&root)[0].wallpaper_id, a.wallpaper_id);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn invalid_reimport_leaves_the_working_copy_intact() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("source");
+        let root = temp.path().join("local");
+        fs::create_dir_all(src.join("clips")).unwrap();
+        let manifest = r#"{"type":"Video","file":"clips\\first.mp4","preview":"thumb.jpg"}"#;
+        fs::write(src.join("project.json"), manifest).unwrap();
+        fs::write(src.join("clips/first.mp4"), b"video").unwrap();
+        let saved = import_local(&src, &root).unwrap();
+        let dir = Path::new(&saved.install_dir);
+        assert_eq!(Path::new(&saved.preview_path), dir.join("thumb.jpg"));
+        for invalid in [
+            "invalid json",
+            r#"{"type":"video"}"#,
+            r#"{"type":"web","file":"missing.html"}"#,
+            r#"{"type":"application","file":"lost.exe"}"#,
+            r#"{"type":"scene"}"#,
+            r#"{"type":"Preset","file":"clips/first.mp4"}"#,
+        ] {
+            fs::write(src.join("project.json"), invalid).unwrap();
+            assert!(import_local(&src, &root).is_err(), "{invalid}");
+            assert_eq!(
+                fs::read_to_string(dir.join("project.json")).unwrap(),
+                manifest
+            );
+            assert_eq!(fs::read(dir.join("clips/first.mp4")).unwrap(), b"video");
+            assert_eq!(scan_local_root(&root).len(), 1);
+        }
+    }
+
+    #[test]
+    fn recognizes_an_entry_inside_a_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("scene");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("project.json"), r#"{"type":"scene"}"#).unwrap();
+        let mut pkg = 8_i32.to_le_bytes().to_vec();
+        pkg.extend(b"PKGV0019");
+        pkg.extend(1_i32.to_le_bytes());
+        pkg.extend(10_i32.to_le_bytes());
+        pkg.extend(b"SCENE.JSON");
+        pkg.extend(0_i32.to_le_bytes());
+        pkg.extend(2_i32.to_le_bytes());
+        pkg.extend(b"{}");
+        fs::write(src.join("scene.pkg"), pkg).unwrap();
+        let root = temp.path().join("local");
+        let saved = import_local(&src, &root).unwrap();
+        fs::write(
+            src.join("project.json"),
+            r#"{"type":"scene","file":"absent.json"}"#,
+        )
+        .unwrap();
+        assert!(import_local(&src, &root).is_err());
+        assert_eq!(scan_local_root(&root)[0].wallpaper_id, saved.wallpaper_id);
     }
 
     #[test]

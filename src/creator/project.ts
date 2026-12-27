@@ -3,8 +3,9 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import type { WallpaperItem } from '../types/ipc';
 import { useAppStore, errorMessage } from '../store/useAppStore';
 import { toast } from '../store/feedback';
-import { writeDraft, clearDraft, type Draft } from './draft';
-import { newId, readProject, type Project } from './model';
+import { writeDraft, clearDraft, releaseUnused, rememberRemoved, type Draft } from './draft';
+import { MAX_LAYERS, newId, readProject, type Project } from './model';
+import type { Painter } from './runtime';
 
 export interface Report {
   editable: number;
@@ -15,6 +16,7 @@ export interface Session {
   installDir: string;
   project: Project;
   saved: boolean;
+  create?: boolean;
   missing?: string[];
   tutorial?: boolean;
 }
@@ -34,7 +36,23 @@ export async function openProject(item: WallpaperItem, copy = false) {
     wallpaperId: item.wallpaperId,
     copy,
   });
-  return { ...result, project: readProject(result.project), saved: !copy && isManaged(item) };
+  try {
+    return { ...result, project: readProject(result.project), saved: !copy && isManaged(item) };
+  } catch (error) {
+    if (copy && result.wallpaperId !== item.wallpaperId) await abandonCopy(result);
+    throw error;
+  }
+}
+
+export async function abandonCopy(session: Session) {
+  const layers = session.project?.layers;
+  if (!Array.isArray(layers)) return;
+  const names = new Set(layers.flatMap((layer) => (layer?.asset ? [layer.asset] : [])));
+  if (names.size) return releaseMedia(session.wallpaperId, names);
+  // The native import already created a folder for text-only projects too.
+  await invoke('creator_release_media', { wallpaperId: session.wallpaperId, candidates: [] }).catch(
+    (e) => toast.error(e, 'Unused project copy could not be removed'),
+  );
 }
 
 export async function recoverDraft(draft: Draft): Promise<Session> {
@@ -42,8 +60,14 @@ export async function recoverDraft(draft: Draft): Promise<Session> {
     wallpaperId: draft.wallpaperId,
     copy: false,
     draft: readProject(draft.project),
+    create: draft.create ?? true,
   });
-  return { ...result, project: readProject(result.project), saved: false };
+  return {
+    ...result,
+    project: readProject(result.project),
+    saved: false,
+    create: draft.create ?? true,
+  };
 }
 
 export function missingMedia(doc: Project, files?: string[]) {
@@ -53,22 +77,26 @@ export function missingMedia(doc: Project, files?: string[]) {
 // The host checks candidates against the last committed document. This matters
 // on discard, when an earlier autosave may already have used a new copy.
 export async function releaseMedia(wallpaperId: string, candidates: Set<string>) {
-  if (!candidates.size) return;
-  await invoke('creator_release_media', { wallpaperId, candidates: [...candidates] }).catch((e) =>
+  await releaseUnused(wallpaperId, candidates).catch((e) =>
     toast.error(e, 'Unused media could not be removed'),
   );
 }
 
-export function thumbnail(canvas: HTMLCanvasElement | null): number[] | null {
+export function thumbnail(
+  canvas: HTMLCanvasElement | null,
+  full?: { project: Project; painter: Painter; time: number },
+): number[] | null {
   if (!canvas?.width || !canvas.height) return null;
   const copy = document.createElement('canvas');
-  const scale = Math.min(1, 512 / Math.max(canvas.width, canvas.height));
-  copy.width = Math.max(1, Math.round(canvas.width * scale));
-  copy.height = Math.max(1, Math.round(canvas.height * scale));
+  const { width, height } = full?.project ?? canvas;
+  const scale = Math.min(1, 512 / Math.max(width, height));
+  copy.width = Math.max(1, Math.round(width * scale));
+  copy.height = Math.max(1, Math.round(height * scale));
   try {
     const ctx = copy.getContext('2d');
     if (!ctx) return null;
-    ctx.drawImage(canvas, 0, 0, copy.width, copy.height);
+    if (full) full.painter.draw(full.project, full.time, { output: copy });
+    else ctx.drawImage(canvas, 0, 0, copy.width, copy.height);
     const jpg = copy.toDataURL('image/jpeg', 0.86);
     if (!jpg.startsWith('data:image/jpeg;base64,')) return null;
     return Array.from(atob(jpg.split(',')[1]), (c) => c.charCodeAt(0));
@@ -109,7 +137,8 @@ export class History {
 /** At most one save in flight. If another change lands during the IPC, write the newest
  * snapshot next. Apply, export and leaving the workspace all wait for that last write. */
 export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement | null>) {
-  const allowPreview = useRef(true);
+  const painter = useRef<Painter | null>(null);
+  const fullPreviewTime = useRef<number | null>(null);
   const [history] = useState(() => new History(session.project));
   const [doc, setDoc] = useState(session.project);
   const [dir, setDir] = useState(session.installDir);
@@ -118,6 +147,8 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(session.saved ? session.project : null);
   const written = useRef(saved);
+  const canCreate = useRef(session.create ?? !session.saved);
+  const leaving = useRef(false);
   const inFlight = useRef<Promise<void> | null>(null);
   const saveTimer = useRef<number | undefined>(undefined);
   const [backupFailed, setBackupFailed] = useState(false);
@@ -129,12 +160,18 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
       clearDraft(session.wallpaperId);
       return;
     }
-    setBackupFailed(!writeDraft(session.wallpaperId, history.doc));
+    setBackupFailed(!writeDraft(session.wallpaperId, history.doc, canCreate.current));
   }, [history, session.wallpaperId]);
   const change = useCallback(
     (fn: (p: Project) => Project, group?: string) => {
+      if (leaving.current) return;
       const next = fn(history.doc);
       if (next === history.doc) return;
+      if (next.layers.length > MAX_LAYERS) {
+        toast.error('This wallpaper has reached the layer limit.');
+        return;
+      }
+      if (!group?.startsWith('drag:')) rememberRemoved(session.wallpaperId, history.doc, next);
       history.edit(next, group);
       setDoc(next);
       // Avoid serializing a large project for every pixel of a drag.
@@ -142,15 +179,18 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
         draftTimer.current ??= window.setTimeout(checkpoint, 100);
       } else checkpoint();
     },
-    [history, checkpoint],
+    [history, checkpoint, session.wallpaperId],
   );
   const step = useCallback(
     (redo = false) => {
+      if (leaving.current) return;
+      const before = history.doc;
       history.step(redo);
+      rememberRemoved(session.wallpaperId, before, history.doc);
       setDoc(history.doc);
       checkpoint();
     },
-    [history, checkpoint],
+    [history, checkpoint, session.wallpaperId],
   );
   const flush = useCallback(async () => {
     // A manual save supersedes the pending debounce. Never let an old timer
@@ -167,8 +207,14 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
           throw new Error('Relink or remove missing media before saving.');
         const item = await invoke<WallpaperItem>('creator_save', {
           wallpaperId: session.wallpaperId,
+          create: canCreate.current,
           project: { ...project, title: project.title.trim() || 'Untitled wallpaper' },
-          preview: allowPreview.current ? thumbnail(canvas.current) : null,
+          preview: thumbnail(
+            canvas.current,
+            fullPreviewTime.current !== null && painter.current
+              ? { project, painter: painter.current, time: fullPreviewTime.current }
+              : undefined,
+          ),
         });
         useAppStore.setState((state) => ({
           wallpapers: state.wallpapers.some((w) => w.wallpaperId === item.wallpaperId)
@@ -176,6 +222,7 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
             : [item, ...state.wallpapers],
         }));
         written.current = project;
+        canCreate.current = false;
         setSaved(project);
         setDir(item.installDir);
         if (history.doc === project) {
@@ -198,6 +245,7 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
             wallpaperId: session.wallpaperId,
             copy: false,
             draft: history.doc,
+            create: canCreate.current,
           }).catch(() => null);
           if (check?.missing?.length)
             setMissingFiles((old) => [...new Set([...(old ?? []), ...check.missing!])]);
@@ -212,17 +260,20 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
     return inFlight.current;
   }, [history, session.wallpaperId, missingFiles, canvas]);
   useEffect(() => {
-    if (doc === written.current || inFlight.current) return;
+    if (leaving.current || doc === written.current || inFlight.current) return;
     if (!written.current && draftTimer.current === undefined) checkpoint();
     if (missingMedia(doc, missingFiles).length) return;
     saveTimer.current = window.setTimeout(
-      () => void flush().catch(() => {}),
+      () => {
+        if (!leaving.current) void flush().catch(() => {});
+      },
       written.current && !backupFailed ? 650 : 80,
     );
     return () => window.clearTimeout(saveTimer.current);
   }, [doc, flush, checkpoint, missingFiles, backupFailed]);
   useEffect(() => {
     const persist = () => {
+      if (leaving.current) return;
       checkpoint();
       void flush().catch(() => {});
     };
@@ -244,8 +295,11 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
   };
   return {
     doc,
+    current: () => history.doc,
+    leaving,
     missingFiles,
-    allowPreview,
+    painter,
+    fullPreviewTime,
     backupFailed,
     discard,
     change,

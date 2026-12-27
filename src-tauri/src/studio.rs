@@ -98,10 +98,21 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         PAUSE_ID => crate::controls::toggle_pause(app),
         _ => {}
     })?;
-    let handle = app.clone();
-    app.listen(crate::models::EVENT_PLAYBACK_PAUSE_CHANGED, move |_| {
-        let _ = crate::tray::set_items(&handle, &tray_items(&handle));
-    });
+    for event in [
+        crate::models::EVENT_PLAYBACK_PAUSE_CHANGED,
+        crate::desktop_host::EVENT_MONITORS_CHANGED,
+    ] {
+        let handle = app.clone();
+        app.listen(event, move |_| {
+            // Do not wait for a main-thread display query from a Tauri event callback.
+            let app = handle.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                static REFRESH: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+                let _refresh = REFRESH.lock();
+                let _ = crate::tray::set_items(&app, &tray_items(&app));
+            });
+        });
+    }
     Ok(())
 }
 

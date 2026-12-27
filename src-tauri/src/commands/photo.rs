@@ -63,6 +63,7 @@ pub struct PhotoServiceState {
     pub limiter: Arc<SlidingRateLimiter>,
     pub is_refilling: Arc<AtomicBool>,
     pub refill_mutex: Arc<tokio::sync::Mutex<()>>,
+    cached: tokio::sync::watch::Sender<()>,
     /// Held from picking a display's next photo until it is recorded as shown (not while
     /// downloading): displays whose timers fire together would otherwise both pick (and show)
     /// the same photo while the first one is still decoding.
@@ -90,6 +91,7 @@ impl PhotoServiceState {
             is_refilling: Arc::new(AtomicBool::new(false)),
             quiet_filters: Arc::default(),
             refill_mutex: Arc::new(tokio::sync::Mutex::new(())),
+            cached: tokio::sync::watch::channel(()).0,
             rotation_mutex: Arc::new(tokio::sync::Mutex::new(())),
             settings,
         }
@@ -150,9 +152,28 @@ impl PhotoServiceState {
     }
 
     fn emit_status(&self, app: &AppHandle) {
-        if let Ok(status) = self.status() {
+        if let Ok(status) = self.display_status(app) {
             let _ = app.emit(EVENT_PHOTO_QUEUE_UPDATED, status);
         }
+    }
+
+    fn display_status(&self, app: &AppHandle) -> Result<PhotoStatus, String> {
+        let mut status = self.status()?;
+        if let Some(runtime) = app.try_state::<AppState>() {
+            if let Some(leader) = runtime.host.span_source_id() {
+                let shown = status
+                    .current_photo_by_monitor
+                    .get(&leader)
+                    .cloned()
+                    .flatten();
+                for (id, _) in live_monitor_orientations(app) {
+                    if runtime.host.route_apply(&id, true) == leader {
+                        status.current_photo_by_monitor.insert(id, shown.clone());
+                    }
+                }
+            }
+        }
+        Ok(status)
     }
 
     fn show_prepared(
@@ -333,8 +354,8 @@ impl PhotoServiceState {
             }
         }
         let budget = self.download_budget(filter);
-        let outcome = refill_queue_with_deck(
-            &self.http,
+        let outcome = refill_queue_with_updates(
+            &PhotoApiClient::new(&self.http),
             &self.limiter,
             &self.db,
             &self.app_data_dir,
@@ -343,9 +364,16 @@ impl PhotoServiceState {
             displayed,
             budget,
             force_deck_refresh,
+            Some(&self.cached),
         )
         .await;
-        if let Some(quiet) = outcome.as_ref().ok().and_then(quiet_period) {
+        let partial = photo_deck_refreshed_at(&self.db.lock(), &filter.deck_key())? == Some(0);
+        if let Some(quiet) = outcome
+            .as_ref()
+            .ok()
+            .and_then(quiet_period)
+            .filter(|_| !partial)
+        {
             self.quiet_filters
                 .lock()
                 .insert(key, std::time::Instant::now() + quiet);
@@ -626,8 +654,11 @@ pub(crate) async fn decode_for_desktop(
 
 /// 1. `photo_get_status`
 #[tauri::command]
-pub async fn photo_get_status(state: State<'_, PhotoServiceState>) -> Result<PhotoStatus, String> {
-    state.status()
+pub async fn photo_get_status(
+    app: AppHandle,
+    state: State<'_, PhotoServiceState>,
+) -> Result<PhotoStatus, String> {
+    state.display_status(&app)
 }
 
 /// Every photo of the active pool saved on this computer (not hidden), not-yet-shown first.
@@ -680,7 +711,8 @@ pub async fn photo_rotate_next(
     state: State<'_, PhotoServiceState>,
     monitor_id: Option<String>,
 ) -> Result<PhotoItem, String> {
-    let item = rotate_photo_next(&app, &state, monitor_id.clone()).await?;
+    let monitor_id = monitor_id.map(|id| app.state::<AppState>().host.route_apply(&id, true));
+    let item = rotate_photo_next(&app, &state, monitor_id.clone(), true).await?;
     crate::scheduler::note_manual_rotation(monitor_id.as_deref(), false);
     Ok(item)
 }
@@ -691,13 +723,20 @@ pub(crate) async fn rotate_photo_next(
     app: &AppHandle,
     state: &PhotoServiceState,
     monitor_id: Option<String>,
+    user_requested: bool,
 ) -> Result<PhotoItem, String> {
     let live = live_monitor_orientations(app);
     let assigned = crate::db::monitor_sources(&state.db.lock())?;
     let targets = select_rotation_targets(&live, &assigned, monitor_id.as_deref());
+    let requested = monitor_id
+        .as_deref()
+        .map(|id| (id, super::monitor::take_apply_ticket(id)));
     // Acquire every target in stable order, including clone-mode draws. Re-read the source
     // after waiting: a queued photo command must not overwrite a Workshop apply.
     let _apply = lock_monitor_applies(targets.iter().map(|(id, _)| id.as_str())).await;
+    if requested.is_some_and(|(id, version)| super::monitor::apply_version(id) != version) {
+        return Err("A newer wallpaper was selected.".into());
+    }
     let current = crate::db::monitor_sources(&state.db.lock())?;
     let host = app.try_state::<AppState>().map(|s| Arc::clone(&s.host));
     let targets = targets
@@ -712,7 +751,12 @@ pub(crate) async fn rotate_photo_next(
             unchanged && photo_rotation_allowed(&source, monitor_id.is_some(), photo_runtime)
         })
         .collect();
-    rotate_photo_targets(app, state, targets, Draw::Next).await
+    let draw = if user_requested {
+        Draw::ManualNext
+    } else {
+        Draw::Next
+    };
+    rotate_photo_targets(app, state, targets, draw, None).await
 }
 
 /// Only called by `show_photo` while its caller holds this monitor's apply lock.
@@ -721,6 +765,7 @@ pub(crate) async fn rotate_photo_for_locked_monitor(
     state: &PhotoServiceState,
     monitor_id: &str,
     mix_favorites: bool,
+    source: &WallpaperSource,
 ) -> Result<PhotoItem, String> {
     let live = live_monitor_orientations(app);
     let targets = select_rotation_targets(&live, &HashMap::new(), Some(monitor_id));
@@ -729,7 +774,7 @@ pub(crate) async fn rotate_photo_for_locked_monitor(
     } else {
         Draw::Next
     };
-    rotate_photo_targets(app, state, targets, draw).await
+    rotate_photo_targets(app, state, targets, draw, Some(source)).await
 }
 
 fn photo_rotation_allowed(source: &WallpaperSource, explicit: bool, photo_runtime: bool) -> bool {
@@ -740,10 +785,28 @@ fn photo_rotation_allowed(source: &WallpaperSource, explicit: bool, photo_runtim
 #[derive(Clone, Copy, PartialEq)]
 enum Draw {
     Next,
+    ManualNext,
     MixFavorites,
     /// Use a cached replacement immediately. Never keep a hidden photo on
     /// screen waiting for the network.
     AfterHide,
+}
+
+/// Saved assignments protect files for reconnect, but a disconnected monitor does
+/// not reserve an image from the active offline rotation.
+fn visible_photo_ids(
+    state: &PhotoServiceState,
+    live: &[(String, bool)],
+) -> Result<Vec<String>, String> {
+    let conn = state.db.lock();
+    if live.is_empty() {
+        return list_displayed_photo_ids(&conn).map_err(e);
+    }
+    let assigned = current_photo_by_monitor(&conn, &state.app_data_dir).map_err(e)?;
+    Ok(live
+        .iter()
+        .filter_map(|(id, _)| assigned.get(id)?.as_ref().map(|item| item.id.clone()))
+        .collect())
 }
 
 async fn rotate_photo_targets(
@@ -751,12 +814,14 @@ async fn rotate_photo_targets(
     state: &PhotoServiceState,
     target_monitors: Vec<(String, bool)>,
     draw: Draw,
+    requested_source: Option<&WallpaperSource>,
 ) -> Result<PhotoItem, String> {
     if target_monitors.is_empty() {
         return Err("No monitor is showing the Photos API source".into());
     }
-    let (_, mut base_filter, max_cache_bytes, mut displayed_ids) =
-        state.load_active_filter(None)?;
+    let (_, mut base_filter, max_cache_bytes, _) = state.load_active_filter(None)?;
+    let live = live_monitor_orientations(app);
+    let mut displayed_ids = visible_photo_ids(state, &live)?;
     if base_filter.no_albums_selected() {
         return Err("Add or enable a saved album to continue rotating photos.".into());
     }
@@ -774,6 +839,7 @@ async fn rotate_photo_targets(
     let mut refill_needed = false;
 
     for (mid, is_portrait) in &target_monitors {
+        let mut choice = super::monitor::watch_apply(mid);
         base_filter.required_orientation =
             skip_mismatched.then(|| display_orientation(*is_portrait).as_str().into());
 
@@ -783,18 +849,16 @@ async fn rotate_photo_targets(
         // Downloads happen first, without the rotation lock: a slow refill for one display must
         // not hold up Next on another that has photos ready.
         if draw != Draw::AfterHide {
-            refill_for_rotation(
-                state,
-                &base_filter,
-                max_cache_bytes,
-                &displayed_ids,
-                prefer_favorite,
-            )
-            .await;
+            tokio::select! {
+                _ = choice.changed() => return Err("A newer wallpaper was selected.".into()),
+                _ = refill_for_rotation(app, state, &base_filter, max_cache_bytes,
+                    &displayed_ids, prefer_favorite) => {}
+            }
         }
         // Pick, decode and record under the lock, reading what other displays show now.
         let _rotating = state.rotation_mutex.lock().await;
-        let (_, current_filter, _, on_screen) = state.load_active_filter(None)?;
+        let (_, current_filter, _, _) = state.load_active_filter(None)?;
+        let on_screen = visible_photo_ids(state, &live)?;
         if current_filter.pool_key() != base_filter.pool_key() {
             return Err("The photo source changed. Try again.".into());
         }
@@ -822,15 +886,30 @@ async fn rotate_photo_targets(
                     continue;
                 }
             };
+            if choice.has_changed().unwrap_or(true) {
+                return Err("A newer wallpaper was selected.".into());
+            }
             {
                 let mut conn = state.db.lock();
                 let tx = conn.transaction().map_err(e)?;
+                if !get_cached_photo(&tx, &chosen.id)
+                    .map_err(e)?
+                    .is_some_and(|p| p.file_present)
+                {
+                    return Err("The selected photo is no longer cached.".into());
+                }
+                if let Some(source) = requested_source {
+                    super::monitor::persist_source(&tx, mid, source, None)?;
+                }
                 mark_photo_shown_in_transaction(&tx, &chosen.id).map_err(e)?;
                 assign_photo_to_monitor(&tx, mid, &chosen.id).map_err(e)?;
                 tx.commit().map_err(e)?;
             }
             displayed_ids.push(chosen.id.clone());
             state.show_prepared(app, mid, &chosen, decoded)?;
+            if draw == Draw::ManualNext {
+                crate::commands::backup::forget_pending_display(&state.db.lock(), mid);
+            }
             last_applied_item = Some(chosen);
         }
         refill_needed |= needs_deck_refill(
@@ -852,7 +931,7 @@ async fn rotate_photo_targets(
     last_applied_item.ok_or_else(no_other_photo_ready)
 }
 
-fn refill_in_background(app: &AppHandle) {
+pub(super) fn refill_in_background(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         if let Some(state) = app.try_state::<PhotoServiceState>() {
@@ -882,6 +961,7 @@ fn pick_for_rotation(
 /// Downloads new photos when no unseen one is ready for `filter`. Errors are logged: rotation
 /// then falls back to photos already on disk.
 async fn refill_for_rotation(
+    app: &AppHandle,
     state: &PhotoServiceState,
     filter: &PhotoFilter,
     max_cache_bytes: u64,
@@ -903,16 +983,38 @@ async fn refill_for_rotation(
     let network_ok = !state.limiter.is_offline() || state.limiter.cooldown_remaining().is_none();
     let can_refill = network_ok
         && (state.download_budget(filter) > 0 || filter.auto_reset_history_on_exhaustion);
-    if can_refill {
-        let _refill = state.refill_mutex.lock().await;
-        if fresh(state) {
+    if !can_refill {
+        return;
+    }
+    let mut ready = state.cached.subscribe();
+    let worker = state.clone();
+    let target = filter.clone();
+    let displayed = displayed_ids.to_vec();
+    let app = app.clone();
+    // The worker owns the refill lock, never the display lock. A superseding apply
+    // can stop waiting immediately without abandoning an in-progress file write.
+    let mut task = tokio::spawn(async move {
+        let _refill = worker.refill_mutex.lock().await;
+        if worker
+            .fresh_rotation_candidate(&target, &displayed, prefer_favorite)
+            .ok()
+            .flatten()
+            .is_some()
+        {
             return;
         }
-        if let Err(err) = state
-            .refill(filter, max_cache_bytes, displayed_ids, false)
+        if let Err(err) = worker
+            .refill(&target, max_cache_bytes, &displayed, false)
             .await
         {
             tracing::warn!("photo refill failed: {err}");
+        }
+        worker.emit_status(&app);
+    });
+    while !fresh(state) {
+        tokio::select! {
+            _ = &mut task => break,
+            changed = ready.changed() => if changed.is_err() { break; },
         }
     }
 }
@@ -1128,8 +1230,35 @@ pub async fn photo_add_album(
     url_or_slug: String,
     display_name: Option<String>,
 ) -> Result<SavedAlbum, String> {
+    let album = resolve_album(&state, &url_or_slug, display_name).await?;
+    {
+        let _rotating = state.rotation_mutex.lock().await;
+        upsert_saved_album(&state.db.lock(), &album).map_err(e)?;
+    }
+
+    state.emit_status(&app);
+    if state.load_active_filter(None)?.0 == FilterMode::Albums {
+        refill_in_background(&app);
+    }
+    Ok(SavedAlbum {
+        album_slug: album.album_slug,
+        title: album.title,
+        album_url: album.album_url,
+        is_enabled: true,
+        cover_thumbnail_url: album.cover_thumbnail_url,
+        image_count: album.image_count,
+        added_at: album.added_at,
+    })
+}
+
+/// Lookup without a write, so a playlist file can resolve all legacy slugs before committing.
+pub(super) async fn resolve_album(
+    state: &PhotoServiceState,
+    url_or_slug: &str,
+    display_name: Option<String>,
+) -> Result<SavedAlbumUpsert, String> {
     let slug =
-        parse_album_slug(&url_or_slug).ok_or_else(|| "Invalid album URL or slug".to_string())?;
+        parse_album_slug(url_or_slug).ok_or_else(|| "Invalid album URL or slug".to_string())?;
 
     if !state.limiter.try_acquire() {
         return Err("Photo API request budget reached; try again in a few minutes".into());
@@ -1165,41 +1294,16 @@ pub async fn photo_add_album(
         .map(|c| c.cover_thumbnail_url.clone())
         .or_else(|| Some(sample.image_url.clone()));
     let image_count = catalog_entry.as_ref().map(|c| c.image_count);
-    let added_at = now_ms();
-
-    {
-        let _rotating = state.rotation_mutex.lock().await;
-        let conn = state.db.lock();
-        upsert_saved_album(
-            &conn,
-            &SavedAlbumUpsert {
-                album_slug: slug.clone(),
-                title: title.clone(),
-                description: catalog_entry.as_ref().map(|c| c.description.clone()),
-                category: catalog_entry.as_ref().map(|c| c.category.clone()),
-                album_url: sample.album_url.clone(),
-                cover_thumbnail_url: cover_thumb.clone(),
-                cover_blurhash: catalog_entry.as_ref().map(|c| c.cover_blurhash.clone()),
-                image_count,
-                added_at,
-            },
-        )
-        .map_err(e)?;
-    }
-
-    state.emit_status(&app);
-
-    if state.load_active_filter(None)?.0 == FilterMode::Albums {
-        refill_in_background(&app);
-    }
-    Ok(SavedAlbum {
+    Ok(SavedAlbumUpsert {
         album_slug: slug,
         title,
+        description: catalog_entry.as_ref().map(|c| c.description.clone()),
+        category: catalog_entry.as_ref().map(|c| c.category.clone()),
         album_url: sample.album_url,
-        is_enabled: true,
         cover_thumbnail_url: cover_thumb,
+        cover_blurhash: catalog_entry.as_ref().map(|c| c.cover_blurhash.clone()),
         image_count,
-        added_at,
+        added_at: now_ms(),
     })
 }
 
@@ -1289,7 +1393,12 @@ pub async fn photo_apply_favorite(
     photo_id: String,
 ) -> Result<(), String> {
     validate_monitor_id(&monitor_id)?;
+    let monitor_id = runtime.host.route_apply(&monitor_id, true);
+    let ticket = super::monitor::take_apply_ticket(&monitor_id);
     let _apply = lock_monitor_apply(&monitor_id).await;
+    if super::monitor::apply_version(&monitor_id) != ticket {
+        return Err("A newer wallpaper was selected.".into());
+    }
     let item = {
         let conn = state.db.lock();
         let item = query_photo_item_by_id(&conn, &state.app_data_dir, &photo_id)
@@ -1298,6 +1407,9 @@ pub async fn photo_apply_favorite(
         item.ok_or("This favorite is no longer available on disk")?
     };
     let decoded = prepare_photo(Some(&runtime.host), &item).await?;
+    if super::monitor::apply_version(&monitor_id) != ticket {
+        return Err("A newer wallpaper was selected.".into());
+    }
     {
         let mut conn = state.db.lock();
         let tx = conn.transaction().map_err(e)?;
@@ -1313,6 +1425,7 @@ pub async fn photo_apply_favorite(
         tx.commit().map_err(e)?;
     }
     state.show_prepared(&app, &monitor_id, &item, decoded)?;
+    crate::commands::backup::forget_pending_display(&state.db.lock(), &monitor_id);
     crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
     state.emit_status(&app);
     Ok(())
@@ -1332,6 +1445,9 @@ pub async fn photo_blacklist_and_skip(
         let _rotating = state.rotation_mutex.lock().await;
         let (path, affected) =
             blacklist_photo(&mut state.db.lock(), &state.app_data_dir, &photo_id).map_err(e)?;
+        if let Some(file) = path.as_deref() {
+            runtime.host.invalidate_photo(file);
+        }
         if let Some(file) = path.clone() {
             let _ = tokio::task::spawn_blocking(move || remove_cached_photo_files(&file)).await;
         }
@@ -1351,7 +1467,7 @@ pub async fn photo_blacklist_and_skip(
         }
         let live = live_monitor_orientations(&app);
         let targets = select_rotation_targets(&live, &HashMap::new(), Some(&mid));
-        match rotate_photo_targets(&app, &state, targets, Draw::AfterHide).await {
+        match rotate_photo_targets(&app, &state, targets, Draw::AfterHide, None).await {
             Ok(_) => crate::scheduler::note_manual_rotation(Some(&mid), false),
             Err(err) => {
                 tracing::debug!("Waiting for another photo on {mid}: {err}");
@@ -1424,11 +1540,11 @@ pub async fn photo_clear_cache(
         plan_clear_cache(&conn, &state.app_data_dir, &displayed_ids).map_err(e)?
     };
 
-    for (id, full_path) in files_to_remove {
-        let _ = tokio::task::spawn_blocking(move || remove_cached_photo_files(&full_path)).await;
-        let conn = state.db.lock();
-        let _ = mark_file_evicted(&conn, &id);
-    }
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || remove_evictable_files(&db, files_to_remove))
+        .await
+        .map_err(e)?
+        .map_err(e)?;
 
     state.emit_status(&app);
     Ok(())

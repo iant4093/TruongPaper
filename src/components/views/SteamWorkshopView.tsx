@@ -8,7 +8,7 @@ import { WallpaperCard } from '../WallpaperCard';
 import { VirtualGrid } from '../VirtualGrid';
 import { isCancelMessage, useAppStore } from '../../store/useAppStore';
 import { toast } from '../../store/feedback';
-import { WALLPAPER_TYPE_LABEL, wallpaperPreviewSrc } from '../../lib/paperFormat';
+import { wallpaperTypeLabel, wallpaperPreviewSrc } from '../../lib/paperFormat';
 import { useSlashToFocus } from '../../lib/hooks';
 import type { WallpaperItem } from '../../types/ipc';
 import { SectionTitle, SegmentedControl, ViewHeader } from '../ui';
@@ -286,12 +286,12 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
             id={w.wallpaperId}
             title={w.title}
             preview={wallpaperPreviewSrc(w)}
-            kind={WALLPAPER_TYPE_LABEL[w.type]}
+            kind={wallpaperTypeLabel(w.type)}
             badge={isLocalSteamItem(w) ? 'Steam app' : w.windowsOnly ? 'Windows only' : undefined}
             audioReactive={w.audioReactive}
             active={activeSource?.kind === 'workshop' && activeSource.wallpaperId === w.wallpaperId}
             favorite={!!w.isFavorite}
-            canApply={!!activeMonitorId}
+            canApply={!!activeMonitorId && wallpaperTypeLabel(w.type) !== 'Unsupported'}
             tabIndex={cell.tabIndex}
             onApply={apply}
             onDetails={details}

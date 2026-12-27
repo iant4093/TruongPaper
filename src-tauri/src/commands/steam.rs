@@ -201,8 +201,9 @@ impl SteamSession {
         self.two_fa_tx.lock().as_ref().map(|(_, tx)| tx.clone())
     }
 
-    pub fn running_count(&self) -> usize {
-        self.tasks.lock().len()
+    // The registry also covers GGNetwork and the install after a sidecar exits.
+    pub fn is_busy(&self) -> bool {
+        !self.downloads.lock().is_empty() || !self.tasks.lock().is_empty()
     }
 
     /// Kills every sidecar process right away and aborts its task. The kill does not wait for
@@ -557,48 +558,29 @@ fn install_staged(staged: &Path, target: &Path, backup: &Path) -> std::io::Resul
 }
 
 /// Scans `<app_data>/wallpapers/workshop` + local Steam `431960` folders into the library.
-/// Rows whose folder under a scanned root is gone leave the library.
-pub async fn sync_library(state: &AppState) -> Result<Vec<WallpaperItem>, String> {
+/// An offline folder disappears from list_items, but keeps its settings,
+/// playlists and monitor assignments until an explicit library removal.
+type ScanResult = (Vec<WallpaperItem>, crate::commands::backup::AppliedSources);
+
+async fn sync_with_steam_roots(
+    state: &AppState,
+    steam_roots: fn() -> Vec<PathBuf>,
+) -> Result<ScanResult, String> {
     let root = state.workshop_dir();
     let local_root = crate::commands::library::local_dir(state);
     let existing: HashMap<String, db::WallpaperRow> = db::list_wallpapers(&state.db.lock())?
         .into_iter()
         .map(|r| (r.wallpaper_id.clone(), r))
         .collect();
-    // Folders being (re)installed right now are briefly missing.
-    let active: HashSet<String> = state
-        .steam
-        .downloads
-        .lock()
-        .keys()
-        .map(|id| format!("workshop:{id}"))
-        .collect();
-    let (found, local, missing) = tokio::task::spawn_blocking(move || {
+    let (found, local, discovered) = tokio::task::spawn_blocking(move || {
         let mut roots = Vec::new();
         if root.is_dir() {
             roots.push(root);
         }
-        roots.extend(truongpaper_steam::local_sync::local_workshop_content_dirs());
+        roots.extend(steam_roots());
         let found = truongpaper_steam::local_sync::scan_workshop_roots(&roots);
         let local = truongpaper_steam::local_import::scan_local_root(&local_root);
-        if local_root.is_dir() {
-            roots.push(local_root);
-        }
-        let seen: HashSet<&str> = found
-            .iter()
-            .chain(&local)
-            .map(|w| w.wallpaper_id.as_str())
-            .collect();
-        let missing: Vec<String> = existing
-            .values()
-            .filter(|row| !seen.contains(row.wallpaper_id.as_str()))
-            .filter(|row| !active.contains(&row.wallpaper_id))
-            .filter(|row| {
-                let dir = Path::new(&row.install_dir);
-                dir.parent().is_some_and(|p| roots.iter().any(|r| r == p)) && !dir.exists()
-            })
-            .map(|row| row.wallpaper_id.clone())
-            .collect();
+        let discovered: Vec<_> = found.iter().map(|w| w.wallpaper_id.clone()).collect();
         let found: Vec<_> = found
             .into_iter()
             .filter(|w| !row_matches(existing.get(&w.wallpaper_id), w, Some(&w.workshop_id)))
@@ -607,12 +589,12 @@ pub async fn sync_library(state: &AppState) -> Result<Vec<WallpaperItem>, String
             .into_iter()
             .filter(|w| !row_matches(existing.get(&w.wallpaper_id), w, None))
             .collect();
-        (found, local, missing)
+        (found, local, discovered)
     })
     .await
     .map_err(|e| e.to_string())?;
     // One transaction: thousands of autocommits would hold the lock for seconds.
-    {
+    let restored = {
         let conn = state.db.lock();
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
         for w in &found {
@@ -621,18 +603,15 @@ pub async fn sync_library(state: &AppState) -> Result<Vec<WallpaperItem>, String
         for w in &local {
             crate::commands::library::upsert_local(&tx, w)?;
         }
-        for id in &missing {
-            db::delete_wallpaper(&tx, id)?;
-        }
+        let restored = crate::commands::backup::restore_registered(
+            &tx,
+            discovered.iter().map(String::as_str),
+            &state.host,
+        )?;
         tx.commit().map_err(|e| e.to_string())?;
-    }
-    if !missing.is_empty() {
-        crate::scheduler::invalidate_playlist_cache();
-        for id in &missing {
-            crate::wallpaper_preview::remove_cached(&state.layout.cache, id);
-        }
-    }
-    list_items(state).await
+        restored
+    };
+    Ok((list_items(state).await?, restored))
 }
 
 /// `true` when the stored row already says what the scan found.
@@ -652,22 +631,29 @@ fn row_matches(
     })
 }
 
-/// Reads the one folder a download just installed into the library, then lists it.
+/// Register only the completed item. Full scans run on Refresh library.
 async fn sync_installed_item(
     state: &AppState,
     dir: PathBuf,
     folder: String,
-) -> Result<Vec<WallpaperItem>, String> {
+) -> Result<crate::commands::backup::AppliedSources, String> {
     let found = tokio::task::spawn_blocking(move || {
         truongpaper_steam::local_sync::read_item_dir(&dir, &folder)
     })
     .await
-    .map_err(|e| e.to_string())?;
-    if let Some(w) = &found {
-        db::upsert_discovered(&state.db.lock(), w)?;
-        state.library.invalidate(Path::new(&w.install_dir));
-    }
-    list_items(state).await
+    .map_err(|e| e.to_string())?
+    .ok_or("Download finished but the item has no readable project.json")?;
+    let conn = state.db.lock();
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    db::upsert_discovered(&tx, &found)?;
+    let restored = crate::commands::backup::restore_registered(
+        &tx,
+        [found.wallpaper_id.as_str()],
+        &state.host,
+    )?;
+    tx.commit().map_err(|e| e.to_string())?;
+    state.library.invalidate(Path::new(&found.install_dir));
+    Ok(restored)
 }
 
 /// First-run Wallpaper Engine core `assets/` bootstrap (skipped when a local WE install exists).
@@ -762,10 +748,16 @@ pub async fn steam_download_workshop_item(
     // complete, so a failed or cancelled (re)download never leaves a half-written item.
     let staging_dir = staging_dir_for(&state.workshop_dir(), &workshop_id);
     let backup_dir = backup_dir_for(&state.workshop_dir(), &workshop_id);
-    // Tidy what a crash or a locked file left behind before this download looks at the folders.
-    let active: Vec<String> = state.steam.downloads.lock().keys().cloned().collect();
-    let root = state.workshop_dir();
-    let _ = tokio::task::spawn_blocking(move || recover_install_leftovers(&root, &active)).await;
+    // Never recover or clear another in-flight install's backup. Launch
+    // recovery handles orphans, and this attempt owns only its own ID.
+    if !out_dir.exists() && backup_dir.is_dir() {
+        tokio::fs::create_dir_all(state.workshop_dir())
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::fs::rename(&backup_dir, &out_dir)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     let existed = out_dir.exists();
     let staging = staging_dir.clone();
     let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(staging)).await;
@@ -811,10 +803,20 @@ pub async fn steam_download_workshop_item(
         // Re-downloading the wallpaper on screen: let go of its files first (Windows cannot
         // rename a folder with open files) and show it again afterwards.
         let showing = if existed {
-            crate::commands::library::release_wallpaper_files(&app, &state, &wallpaper_id).await
+            crate::commands::library::release_wallpaper_files(&app, &state, &wallpaper_id).await?
         } else {
             Vec::new()
         };
+        let guard = crate::commands::library::lock_wallpaper_changes(&wallpaper_id).await;
+        if !state.host.monitors_showing(&wallpaper_id).is_empty() {
+            drop(guard);
+            crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
+                .await;
+            return Err(
+                "This wallpaper was selected during installation. Please try again.".into(),
+            );
+        }
+        state.host.unmount_if(&wallpaper_id);
         let from_mirror = username.is_none();
         let installed = tokio::task::spawn_blocking(move || {
             let Some(found) = truongpaper_steam::local_sync::read_item_dir(&staged, &folder) else {
@@ -829,21 +831,21 @@ pub async fn steam_download_workshop_item(
                         .to_string(),
                 );
             }
+            truongpaper_steam::local_import::validate_entry(&staged, &found)
+                .map_err(|e| e.to_string())?;
             crate::commands::library::with_io_retry(|| install_staged(&staged, &target, &backup))
                 .map_err(|e| e.to_string())
         })
         .await
-        .map_err(|e| e.to_string())?;
-        let items = sync_installed_item(&state, out_dir.clone(), workshop_id.clone()).await;
+        .map_err(|e| e.to_string())
+        .and_then(|result| result);
+        let restored = match installed {
+            Ok(()) => sync_installed_item(&state, out_dir.clone(), workshop_id.clone()).await,
+            Err(e) => Err(e),
+        };
+        drop(guard);
         crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing).await;
-        installed?;
-        let items = items?;
-        if !items.iter().any(|w| w.wallpaper_id == wallpaper_id) {
-            if !existed {
-                let _ = std::fs::remove_dir_all(&out_dir);
-            }
-            return Err("Download finished but the item has no readable project.json".to_string());
-        }
+        crate::commands::backup::refresh_restored_displays(&app, &state, restored?).await;
         Ok(wallpaper_id)
     }
     .await;
@@ -1022,9 +1024,17 @@ pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn steam_sync_local_folders(
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<WallpaperItem>, String> {
-    sync_library(&state).await
+    let (items, restored) = sync_with_steam_roots(
+        &state,
+        truongpaper_steam::local_sync::local_workshop_content_dirs,
+    )
+    .await?;
+    crate::commands::library::allow_previews(&app, &state, &items);
+    crate::commands::backup::refresh_restored_displays(&app, &state, restored).await;
+    Ok(items)
 }
 
 /// One availability batch at a time, so a fast UI cannot hammer the third-party mirror.
@@ -1069,6 +1079,90 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[tokio::test]
+    async fn a_missing_folder_can_return_with_its_customizations_and_links() {
+        use crate::models::{Playlist, PlaylistItem, PlaylistMode, WallpaperSource};
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let state = AppState::new(
+            crate::state::test_db(),
+            crate::data_dir::Layout {
+                home: home.to_owned(),
+                data: home.join("data"),
+                cache: home.join("cache"),
+                auto_update: home.join("auto_update.json"),
+            },
+            reqwest::Client::new(),
+        );
+        let dir = state.workshop_dir().join("100000001");
+        let offline = home.join("offline");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("project.json"), r#"{"type":"web","title":"One"}"#).unwrap();
+        let scan = || async {
+            sync_with_steam_roots(&state, Vec::new)
+                .await
+                .map(|result| result.0)
+        };
+        let item = scan().await.unwrap().pop().unwrap();
+        let id = &item.wallpaper_id;
+        let source = WallpaperSource::Workshop {
+            wallpaper_id: id.clone(),
+        };
+        {
+            let conn = state.db.lock();
+            db::set_wallpaper_favorite(&conn, id, true).unwrap();
+            conn.execute("UPDATE wallpaper_configs SET user_properties_json=?1, adjustments_json=?2 WHERE wallpaper_id=?3",
+                [r#"{"speed":3}"#, r#"{"zoom":1.5}"#, id.as_str()]).unwrap();
+            db::save_preset(&conn, id, "Saved", Default::default()).unwrap();
+            for name in ["A", "B"] {
+                db::set_monitor_source(&conn, name, &source).unwrap();
+                db::save_playlist(
+                    &conn,
+                    Playlist {
+                        playlist_id: String::new(),
+                        name: name.into(),
+                        mode: PlaylistMode::Mixed,
+                        interval_seconds: 60,
+                        items: vec![PlaylistItem::Workshop {
+                            wallpaper_id: id.clone(),
+                        }],
+                        transition: None,
+                    },
+                )
+                .unwrap();
+            }
+        }
+        std::fs::rename(&dir, &offline).unwrap();
+        assert!(scan().await.unwrap().is_empty());
+        std::fs::rename(&offline, &dir).unwrap();
+        std::fs::write(
+            dir.join("project.json"),
+            r#"{"type":"web","title":"New name"}"#,
+        )
+        .unwrap();
+        let restored = scan().await.unwrap().pop().unwrap();
+        assert_eq!(restored.title, "New name");
+        assert!(restored.is_favorite);
+        assert_eq!(restored.user_properties["speed"], 3);
+        assert_eq!(restored.adjustments.zoom, 1.5);
+        let conn = state.db.lock();
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM wallpaper_presets", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        let playlists = db::list_playlists(&conn).unwrap();
+        assert_eq!(playlists.len(), 2);
+        assert!(playlists.iter().all(|p| p.items
+            == vec![PlaylistItem::Workshop {
+                wallpaper_id: id.clone()
+            }]));
+        let assignments = db::monitor_sources(&conn).unwrap();
+        assert_eq!(assignments.len(), 2);
+        assert!(assignments.values().all(|s| s == &source));
+    }
+
     #[test]
     fn cancel_is_reported_as_cancelled_not_error() {
         assert_eq!(progress_state_for_error(DOWNLOAD_CANCELLED), "cancelled");
@@ -1090,10 +1184,17 @@ mod tests {
     fn cancel_download_only_hits_running_ids() {
         let session = SteamSession::default();
         assert!(!session.cancel_download("1"));
+        assert!(!session.is_busy());
         let guard = session.track_download("1").unwrap();
+        assert!(session.is_busy(), "a guest transfer has no sidecar");
         assert!(session.track_download("1").is_err());
         assert!(session.cancel_download("1"));
+        assert!(
+            session.is_busy(),
+            "stay busy through cleanup and final installation"
+        );
         drop(guard);
+        assert!(!session.is_busy());
         assert!(!session.cancel_download("1"));
         assert!(session.track_download("1").is_ok());
     }
@@ -1232,7 +1333,7 @@ mod tests {
         });
         let (tx, mut rx) = mpsc::channel(1);
         let id = session.register(task.abort_handle(), SidecarHandle::default(), Some(tx));
-        assert_eq!(session.running_count(), 1);
+        assert!(session.is_busy());
         session
             .two_fa_sender()
             .unwrap()
@@ -1244,7 +1345,7 @@ mod tests {
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(session.two_fa_sender().is_none());
         session.unregister(id);
-        assert_eq!(session.running_count(), 0);
+        assert!(!session.is_busy());
     }
 
     #[tokio::test]
@@ -1262,7 +1363,7 @@ mod tests {
         session.cancel_logins();
         assert!(login.await.unwrap_err().is_cancelled());
         assert!(session.two_fa_sender().is_none());
-        assert_eq!(session.running_count(), 1);
+        assert!(session.is_busy());
         assert!(!download.is_finished());
         session.abort_all();
     }

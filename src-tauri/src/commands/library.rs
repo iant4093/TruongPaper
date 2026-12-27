@@ -2,7 +2,9 @@
 //! `wallpaper_save_preset`, `wallpaper_apply_preset`.
 
 use crate::db::{self, WallpaperRow};
-use crate::models::{IpcFitMode, IpcTransitionType, WallpaperItem, WallpaperPreset};
+use crate::models::{
+    IpcFitMode, IpcTransitionType, WallpaperItem, WallpaperPreset, WallpaperSource,
+};
 use crate::state::AppState;
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -10,6 +12,25 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Manager, State};
+
+/// Serialize the final file and database changes to one project. Never hold the
+/// registry lock during I/O, and do not keep entries for old Library items.
+pub(crate) async fn lock_wallpaper_changes(id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    use std::sync::{Arc, LazyLock, Weak};
+    type Locks = Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>;
+    static LOCKS: LazyLock<Locks> = LazyLock::new(Default::default);
+    let lock = {
+        let mut locks = LOCKS.lock();
+        locks.retain(|_, v| v.strong_count() > 0);
+        let entry = locks.entry(id.to_owned()).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            *entry = Arc::downgrade(&lock);
+            lock
+        })
+    };
+    lock.lock_owned().await
+}
 
 /// Parsed `project.json` per wallpaper folder, validated by the file's mtime and size, so
 /// `library_list_wallpapers` stops re-reading and re-parsing every file on each call. Entries
@@ -224,8 +245,33 @@ pub async fn library_import_local(
         db::get_wallpaper(&conn, &found.wallpaper_id)?
     };
     state.library.invalidate(Path::new(&found.install_dir));
+    crate::wallpaper_webview::invalidate_player(&found.wallpaper_id);
     row.and_then(|r| state.library.item(&r, fit))
         .ok_or_else(|| "The imported wallpaper could not be read".to_string())
+}
+
+const CHANGED_DURING_REMOVAL: &str =
+    "This wallpaper changed while it was being removed. Review the latest version and try again.";
+
+fn verify_removal(
+    conn: &rusqlite::Connection,
+    before: &WallpaperRow,
+    revision: Option<&str>,
+) -> Result<(), String> {
+    if db::get_wallpaper(conn, &before.wallpaper_id)?.as_ref() != Some(before) {
+        return Err(CHANGED_DURING_REMOVAL.into());
+    }
+    if let Some(expected) = revision {
+        let manifest = db::read_project_json(Path::new(&before.install_dir));
+        if manifest
+            .as_ref()
+            .and_then(|m| m["truongpaper"]["revision"].as_str())
+            != Some(expected)
+        {
+            return Err(CHANGED_DURING_REMOVAL.into());
+        }
+    }
+    Ok(())
 }
 
 /// Removes the wallpaper from the library. Files are deleted only for items TruongPaper
@@ -236,54 +282,49 @@ pub async fn library_delete_wallpaper(
     app: AppHandle,
     state: State<'_, AppState>,
     wallpaper_id: String,
+    expected_revision: Option<String>,
 ) -> Result<(), String> {
     let row = {
         let conn = state.db.lock();
         db::get_wallpaper(&conn, &wallpaper_id)?
     }
     .ok_or_else(|| format!("Wallpaper '{wallpaper_id}' is not in the library"))?;
-    // Displays whose playlist is showing it go back to that playlist afterwards; switching off
-    // saves photos as their source.
-    let saved = db::monitor_sources(&state.db.lock()).unwrap_or_default();
-    let playlists: Vec<(String, crate::models::WallpaperSource)> = state
-        .host
-        .monitors_showing(&wallpaper_id)
-        .into_iter()
-        .filter_map(|(id, _)| match saved.get(&id) {
-            Some(source @ crate::models::WallpaperSource::Playlist { .. }) => {
-                Some((id, source.clone()))
-            }
-            _ => None,
-        })
-        .collect();
-    let switched = switch_monitors_off(&app, &state, &wallpaper_id).await;
-    state.host.unmount_if(&wallpaper_id);
-
+    // No file lock while waiting for a display or a photo. An acknowledged
+    // edit during that wait wins, including edits that leave the title intact.
     let install_dir = PathBuf::from(&row.install_dir);
-    let workshop_root = state.workshop_dir();
-    let local_root = local_dir(&state);
-    // The render thread releases the scene (and its mmap of scene.pkg) a moment after the
-    // monitor switched; give it that moment before the first attempt.
-    let first_delay = if switched {
-        DELETE_SETTLE
-    } else {
-        Duration::ZERO
-    };
-    let dir = install_dir.clone();
-    // Files go first: the row stays when they can't be deleted, so the user can try again.
-    let deleted = tokio::task::spawn_blocking(move || {
-        if is_strictly_within(&dir, &workshop_root) || is_direct_child(&dir, &local_root) {
-            std::thread::sleep(first_delay);
-            remove_dir_all_with_retry(&dir, DELETE_RETRY_DELAYS, |p| std::fs::remove_dir_all(p))
-                .map_err(|e| format!("Deleting the wallpaper's files failed: {e}"))
-        } else {
-            Ok(())
+    let revision = expected_revision.or_else(|| {
+        db::read_project_json(&install_dir)?["truongpaper"]["revision"]
+            .as_str()
+            .map(str::to_owned)
+    });
+    let mut released = release_wallpaper_files(&app, &state, &wallpaper_id).await?;
+    let guard = lock_wallpaper_changes(&wallpaper_id).await;
+    let deleted = async {
+        if !state.host.monitors_showing(&wallpaper_id).is_empty() {
+            return Err(CHANGED_DURING_REMOVAL.to_string());
         }
-    })
-    .await
-    .map_err(|e| e.to_string())
-    .and_then(|result| result)
-    .and_then(|()| db::delete_wallpaper(&state.db.lock(), &wallpaper_id).map(|_| ()));
+        state.host.unmount_if(&wallpaper_id);
+        let workshop_root = state.workshop_dir();
+        let local_root = local_dir(&state);
+        let db = state.db.clone();
+        let before = row.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let _guard = guard;
+            verify_removal(&db.lock(), &before, revision.as_deref())?;
+            let dir = Path::new(&before.install_dir);
+            if is_strictly_within(dir, &workshop_root) || is_direct_child(dir, &local_root) {
+                remove_dir_all_with_retry(dir, DELETE_RETRY_DELAYS, |p| std::fs::remove_dir_all(p))
+                    .map_err(|e| format!("Deleting the wallpaper's files failed: {e}"))?;
+            }
+            let conn = db.lock();
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            db::delete_wallpaper(&tx, &before.wallpaper_id)?;
+            tx.commit().map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    .await;
 
     if deleted.is_ok() {
         crate::scheduler::invalidate_playlist_cache();
@@ -292,19 +333,9 @@ pub async fn library_delete_wallpaper(
             state.library.forget_preview(Path::new(preview));
         }
         crate::wallpaper_preview::remove_cached(&state.layout.cache, &wallpaper_id);
+        released.retain(|r| matches!(r.original, WallpaperSource::Playlist { .. }));
     }
-
-    if let Some(photo) = app.try_state::<crate::commands::photo::PhotoServiceState>() {
-        for (monitor_id, source) in &playlists {
-            let _apply = crate::commands::monitor::lock_monitor_apply(monitor_id).await;
-            if let Err(err) =
-                crate::commands::monitor::apply_source(&app, &state, &photo, monitor_id, source)
-                    .await
-            {
-                tracing::warn!("could not return {monitor_id} to its playlist: {err}");
-            }
-        }
-    }
+    reapply_wallpaper(&app, &state, &wallpaper_id, &released).await;
     deleted
 }
 
@@ -320,54 +351,93 @@ const DELETE_RETRY_DELAYS: &[Duration] = &[
     Duration::from_millis(2000),
 ];
 
-/// Before an install replaces `wallpaper_id`'s folder: switches every monitor showing it to
-/// photos and unmounts its files, then waits for the renderer to let go. Windows refuses to
-/// rename a folder while a file inside it is open or memory-mapped. Returns the monitors to
-/// give the wallpaper back to with [`reapply_wallpaper`].
+pub(crate) struct ReleasedMonitor {
+    id: String,
+    original: WallpaperSource,
+    version: u64,
+    generation: u64,
+    fallback: WallpaperSource,
+}
+
+impl ReleasedMonitor {
+    fn owns_fallback(
+        &self,
+        current: Option<&crate::host::MonitorRuntime>,
+        persisted: Option<&WallpaperSource>,
+    ) -> bool {
+        crate::commands::monitor::apply_version(&self.id) == self.version
+            && persisted == Some(&self.fallback)
+            && current
+                .is_some_and(|rt| rt.generation == self.generation && rt.source == self.fallback)
+    }
+}
+
+/// Release files before removal or replacement. Snapshot each display under
+/// its apply lock and remember which temporary fallback belongs to this task.
 pub(crate) async fn release_wallpaper_files(
     app: &AppHandle,
     state: &AppState,
     wallpaper_id: &str,
-) -> Vec<(String, crate::models::WallpaperSource)> {
-    // Each monitor's saved source (the wallpaper itself, or a playlist that is showing it).
-    let saved = db::monitor_sources(&state.db.lock()).unwrap_or_default();
-    let monitors: Vec<(String, crate::models::WallpaperSource)> = state
-        .host
-        .monitors_showing(wallpaper_id)
-        .into_iter()
-        .map(|(id, _)| {
-            let source = saved.get(&id).cloned().unwrap_or_else(|| {
-                crate::models::WallpaperSource::Workshop {
-                    wallpaper_id: wallpaper_id.to_string(),
-                }
+) -> Result<Vec<ReleasedMonitor>, String> {
+    use crate::commands::monitor;
+    let mut released = Vec::new();
+    for (id, _) in state.host.monitors_showing(wallpaper_id) {
+        let apply = monitor::lock_monitor_apply(&id).await;
+        let Some(current) = state
+            .host
+            .monitor(&id)
+            .filter(|rt| rt.wallpaper_id.as_deref() == Some(wallpaper_id))
+        else {
+            continue;
+        };
+        let photo = app.state::<crate::commands::photo::PhotoServiceState>();
+        let version = monitor::apply_version(&id);
+        if let Err(err) = monitor::fall_back_after_removal(app, state, &photo, &id).await {
+            drop(apply);
+            reapply_wallpaper(app, state, wallpaper_id, &released).await;
+            return Err(err);
+        }
+        if let Some(fallback) = state.host.monitor(&id) {
+            released.push(ReleasedMonitor {
+                id,
+                original: current.source,
+                version,
+                generation: fallback.generation,
+                fallback: fallback.source,
             });
-            (id, source)
-        })
-        .collect();
-    let switched = switch_monitors_off(app, state, wallpaper_id).await;
-    state.host.unmount_if(wallpaper_id);
-    if switched {
+        }
+    }
+    if !released.is_empty() {
         tokio::time::sleep(DELETE_SETTLE).await;
     }
-    monitors
+    Ok(released)
 }
 
-/// Gives each monitor its saved source back after [`release_wallpaper_files`].
+/// Never overwrite an apply, stop, or rotation that happened during file work.
 pub(crate) async fn reapply_wallpaper(
     app: &AppHandle,
     state: &AppState,
     wallpaper_id: &str,
-    monitors: &[(String, crate::models::WallpaperSource)],
+    monitors: &[ReleasedMonitor],
 ) {
     let Some(photo) = app.try_state::<crate::commands::photo::PhotoServiceState>() else {
         return;
     };
-    for (monitor_id, source) in monitors {
-        let _apply = crate::commands::monitor::lock_monitor_apply(monitor_id).await;
+    for released in monitors {
+        let id = &released.id;
+        let _apply = crate::commands::monitor::lock_monitor_apply(id).await;
+        let Ok(saved) = db::monitor_sources(&state.db.lock()) else {
+            continue;
+        };
+        if !released.owns_fallback(state.host.monitor(id).as_ref(), saved.get(id)) {
+            continue;
+        }
         if let Err(err) =
-            crate::commands::monitor::apply_source(app, state, &photo, monitor_id, source).await
+            crate::commands::monitor::apply_source(app, state, &photo, id, &released.original).await
         {
-            tracing::warn!("could not show the updated {wallpaper_id} on {monitor_id}: {err}");
+            tracing::warn!(
+                "could not return {id} to its source after changing {wallpaper_id}: {err}"
+            );
         }
     }
 }
@@ -406,35 +476,6 @@ where
             },
         }
     }
-}
-
-/// Moves every monitor showing `wallpaper_id` back to the Photo API so nothing holds the
-/// wallpaper's files open. Returns whether any monitor was switched. Failures are logged: the
-/// delete still goes ahead.
-async fn switch_monitors_off(app: &AppHandle, state: &AppState, wallpaper_id: &str) -> bool {
-    let showing = state.host.monitors_showing(wallpaper_id);
-    let Some(photo) = app.try_state::<crate::commands::photo::PhotoServiceState>() else {
-        return false;
-    };
-    let mut switched = false;
-    for (monitor_id, _) in showing {
-        let _apply = crate::commands::monitor::lock_monitor_apply(&monitor_id).await;
-        match crate::commands::monitor::apply_source(
-            app,
-            state,
-            &photo,
-            &monitor_id,
-            &crate::models::WallpaperSource::PhotoApi,
-        )
-        .await
-        {
-            Ok(()) => switched = true,
-            Err(err) => {
-                tracing::warn!("could not switch {monitor_id} off a deleted wallpaper: {err}");
-            }
-        }
-    }
-    switched
 }
 
 /// Marks / unmarks any library wallpaper as a favorite.
@@ -504,7 +545,12 @@ fn preset_property_changes(
 ) -> serde_json::Map<String, serde_json::Value> {
     use crate::commands::monitor::effective_user_properties;
     let before = effective_user_properties(project, old_user);
-    let after = effective_user_properties(project, new_user);
+    let mut after = effective_user_properties(project, new_user);
+    // Properties with no declared default disappear on a fresh load. Send
+    // an explicit reset to a web page that might still hold the old value.
+    for key in before.keys() {
+        after.entry(key).or_insert(Value::Null);
+    }
     after
         .into_iter()
         .filter(|(key, value)| before.get(key) != Some(value))
@@ -515,6 +561,58 @@ fn preset_property_changes(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn saved_revision_cancels_an_older_removal_even_when_metadata_matches() {
+        let temp = tempfile::tempdir().unwrap();
+        let conn = crate::state::test_db();
+        let save = |revision: &str| {
+            let project = json!({"type":"web","title":"Orbit","truongpaper":{"revision":revision}});
+            std::fs::write(temp.path().join("project.json"), project.to_string()).unwrap();
+            let mut item =
+                truongpaper_steam::local_sync::read_item_dir(temp.path(), "orbit").unwrap();
+            item.wallpaper_id = "local:orbit".into();
+            upsert_local(&conn, &item).unwrap();
+        };
+        save("one");
+        let row = db::get_wallpaper(&conn, "local:orbit").unwrap().unwrap();
+        assert!(verify_removal(&conn, &row, Some("one")).is_ok());
+        save("two");
+        assert_eq!(
+            verify_removal(&conn, &row, Some("one")).unwrap_err(),
+            CHANGED_DURING_REMOVAL
+        );
+        assert!(verify_removal(&conn, &row, Some("two")).is_ok());
+    }
+
+    #[test]
+    fn a_later_choice_or_rotation_owns_the_display_even_if_the_source_matches() {
+        use crate::commands::monitor::{apply_version, take_apply_ticket};
+        let id = "release-test-monitor";
+        let released = ReleasedMonitor {
+            id: id.into(),
+            original: WallpaperSource::Playlist {
+                playlist_id: "mix".into(),
+            },
+            version: apply_version(id),
+            generation: 19,
+            fallback: WallpaperSource::PhotoApi,
+        };
+        let mut current = crate::host::MonitorRuntime {
+            generation: 19,
+            ..Default::default()
+        };
+        let photo = WallpaperSource::PhotoApi;
+        assert!(released.owns_fallback(Some(&current), Some(&photo)));
+        assert!(!released.owns_fallback(None, Some(&photo)));
+        assert!(!released.owns_fallback(Some(&current), Some(&WallpaperSource::None)));
+        assert!(!released.owns_fallback(Some(&current), Some(&released.original)));
+        current.generation += 1;
+        assert!(!released.owns_fallback(Some(&current), Some(&photo)));
+        current.generation -= 1;
+        take_apply_ticket(id);
+        assert!(!released.owns_fallback(Some(&current), Some(&photo)));
+    }
 
     #[test]
     fn a_preset_resets_properties_it_does_not_store() {
@@ -533,6 +631,15 @@ mod tests {
             serde_json::Value::Object(changed),
             json!({"clouds": true, "tint": "1 1 1", "speed": 2})
         );
+    }
+
+    #[test]
+    fn preset_clears_a_property_with_no_default() {
+        let project = json!({"general":{"properties":{"caption":{"type":"textinput"}}}});
+        let old = json!({"caption":"custom"});
+        let changed =
+            preset_property_changes(&project, old.as_object().unwrap(), &Default::default());
+        assert_eq!(changed.get("caption"), Some(&Value::Null));
     }
 
     #[test]

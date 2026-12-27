@@ -44,6 +44,9 @@
     }
     activeMedia.add(element);
     syncMedia(element);
+    // Creator draws detached videos on a canvas. Their play events never
+    // reach the document, including when the host resumes them.
+    syncRate(element);
   }
   const { play, pause } = media;
   media.pause = function () {
@@ -162,9 +165,6 @@
       else element.playbackRate = rate;
     } catch {}
   }
-  document.addEventListener('play', (event) => {
-    if (event.target instanceof HTMLMediaElement) syncRate(event.target);
-  }, true);
   document.addEventListener('animationstart', () => {
     if (rate !== 1) for (const a of document.getAnimations()) a.playbackRate = rate;
   }, true);

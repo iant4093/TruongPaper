@@ -518,8 +518,8 @@ pub fn parse_layer_composite(name: &str) -> Option<i32> {
         .and_then(|id| id.parse().ok())
 }
 
-/// Composite layer ids sampled by the texture slots of a model's material.
-fn model_composite_refs(vfs: &WeVirtualFileSystem, mdl_path: &str) -> Vec<i32> {
+/// Diffuse and mask slots used by load_model3d, including composite layer references.
+fn model_texture_names(vfs: &WeVirtualFileSystem, mdl_path: &str) -> Vec<String> {
     let Ok(bytes) = vfs.read_bytes(mdl_path) else {
         return Vec::new();
     };
@@ -544,8 +544,11 @@ fn model_composite_refs(vfs: &WeVirtualFileSystem, mdl_path: &str) -> Vec<i32> {
                 .map(|p| {
                     p.textures
                         .iter()
+                        .step_by(2)
+                        .take(2)
                         .flatten()
-                        .filter_map(|n| parse_layer_composite(n))
+                        .filter(|n| !n.is_empty())
+                        .cloned()
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default()
@@ -1204,9 +1207,11 @@ pub struct SceneRenderer {
     textures: HashMap<String, GpuTexture>,
     /// Embedded MP4 `.tex` paths -> placeholder texture size.
     video_textures: HashMap<String, (u32, u32)>,
+    /// Layers sharing each video, including users of it in effect and particle passes.
+    video_consumers: HashMap<String, Vec<usize>>,
     /// CPU-decoded `.tex` assets handed in by [`SceneRenderer::load_with_decoded`]; consumed by
     /// `ensure_texture`.
-    predecoded: HashMap<String, Result<TexDecode, String>>,
+    predecoded: PredecodedTextures,
     /// Paths `ensure_texture` was asked for since the last load started; `reload` drops the rest.
     used_textures: std::collections::HashSet<String>,
     layers: Vec<Option<GpuLayer>>,
@@ -1445,9 +1450,22 @@ enum TexDecode {
 #[derive(Default)]
 pub struct PredecodedTextures {
     map: HashMap<String, Result<TexDecode, String>>,
+    model_textures: HashMap<String, Vec<String>>,
 }
 
 impl PredecodedTextures {
+    /// Desktop scene worker entry point. Cache MP4 files from the buffers already read
+    /// here, leaving the shared render thread only decoder creation and texture upload.
+    pub fn for_wallpaper(
+        vfs: &WeVirtualFileSystem,
+        graph: &SceneGraph,
+        should_continue: &(dyn Fn() -> bool + Sync),
+        bc_textures: bool,
+        directory: &std::path::Path,
+    ) -> (Self, HashMap<String, std::path::PathBuf>) {
+        predecode_assets(vfs, graph, should_continue, bc_textures, Some(directory))
+    }
+
     pub fn len(&self) -> usize {
         self.map.len()
     }
@@ -1457,9 +1475,12 @@ impl PredecodedTextures {
     }
 }
 
-/// Texture paths `SceneRenderer::load` will request for image, composition and particle layers
-/// (model and puppet textures are decoded on demand at load time).
-fn scene_texture_paths(vfs: &WeVirtualFileSystem, graph: &SceneGraph) -> Vec<String> {
+/// Include model materials so embedded clips there also get decoder files on the worker.
+fn scene_texture_paths(
+    vfs: &WeVirtualFileSystem,
+    graph: &SceneGraph,
+    models: &mut HashMap<String, Vec<String>>,
+) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     let mut add = |p: &str| {
@@ -1472,6 +1493,16 @@ fn scene_texture_paths(vfs: &WeVirtualFileSystem, graph: &SceneGraph) -> Vec<Str
             SceneLayerKind::Image { texture_paths, .. } => {
                 for p in texture_paths.iter().flatten() {
                     add(p);
+                }
+            }
+            SceneLayerKind::Model { mdl_path } => {
+                let names = models
+                    .entry(mdl_path.clone())
+                    .or_insert_with(|| model_texture_names(vfs, mdl_path));
+                for name in names {
+                    if parse_layer_composite(name).is_none() {
+                        add(&material_texture_path(name));
+                    }
                 }
             }
             SceneLayerKind::Particle { spec, .. } => {
@@ -1524,12 +1555,24 @@ pub fn predecode_textures(
     should_continue: &(dyn Fn() -> bool + Sync),
     bc_textures: bool,
 ) -> PredecodedTextures {
+    predecode_assets(vfs, graph, should_continue, bc_textures, None).0
+}
+
+fn predecode_assets(
+    vfs: &WeVirtualFileSystem,
+    graph: &SceneGraph,
+    should_continue: &(dyn Fn() -> bool + Sync),
+    bc_textures: bool,
+    directory: Option<&std::path::Path>,
+) -> (PredecodedTextures, HashMap<String, std::path::PathBuf>) {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-    let paths = scene_texture_paths(vfs, graph);
+    let mut model_textures = HashMap::new();
+    let paths = scene_texture_paths(vfs, graph, &mut model_textures);
     let next = AtomicUsize::new(0);
     let bytes = AtomicU64::new(0);
     let big = AtomicBool::new(false);
     let results = std::sync::Mutex::new(HashMap::with_capacity(paths.len()));
+    let videos = std::sync::Mutex::new(HashMap::new());
     let max_threads = std::thread::available_parallelism()
         .map_or(2, |n| n.get())
         .clamp(1, 4)
@@ -1540,16 +1583,41 @@ pub fn predecode_textures(
             if id >= limit && big.load(Ordering::Relaxed) {
                 break;
             }
-            // Over budget: the rest decodes on the render thread when it is needed.
-            if bytes.load(Ordering::Relaxed) >= PREDECODE_BUDGET_BYTES {
+            // Only MP4 descriptors are needed past the image budget. They do not retain
+            // the video payload, and must still be prepared before touching the GPU.
+            let videos_only = bytes.load(Ordering::Relaxed) >= PREDECODE_BUDGET_BYTES;
+            if videos_only && directory.is_none() {
                 break;
             }
             let i = next.fetch_add(1, Ordering::Relaxed);
             let Some(path) = paths.get(i) else { break };
-            let decoded = vfs
-                .read_bytes(path)
-                .map_err(|e| e.to_string())
-                .and_then(|b| decode_tex_file(&b, bc_textures));
+            let decoded = match vfs.read_bytes(path) {
+                Err(err) => Err(err.to_string()),
+                Ok(buffer) => {
+                    if videos_only && !parse_tex(&buffer).is_ok_and(|tex| tex.is_mp4()) {
+                        continue;
+                    }
+                    let decoded = decode_tex_file(&buffer, bc_textures);
+                    if let (Some(dir), Ok(TexDecode::EmbeddedVideo { .. })) = (directory, &decoded)
+                    {
+                        if !should_continue() {
+                            break;
+                        }
+                        if let Ok(tex) = parse_tex(&buffer) {
+                            match crate::video_runtime::extract_embedded_tex_mp4(&tex, dir, path) {
+                                Ok(Some(file)) => {
+                                    if let Ok(mut files) = videos.lock() {
+                                        files.insert(path.clone(), file);
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => tracing::warn!("embedded video {path}: {err}"),
+                            }
+                        }
+                    }
+                    decoded
+                }
+            };
             if let Ok(TexDecode::Image(d)) = &decoded {
                 bytes.fetch_add(d.rgba.len() as u64, Ordering::Relaxed);
                 if u64::from(d.width) * u64::from(d.height) > PREDECODE_BIG_PIXELS {
@@ -1568,9 +1636,11 @@ pub fn predecode_textures(
         }
         work(PREDECODE_BIG_THREADS, 0);
     });
-    PredecodedTextures {
+    let textures = PredecodedTextures {
         map: results.into_inner().unwrap_or_default(),
-    }
+        model_textures,
+    };
+    (textures, videos.into_inner().unwrap_or_default())
 }
 
 /// Total decoded RGBA the predecoder may hold before the rest is left to the render thread.
@@ -2039,7 +2109,8 @@ impl SceneRenderer {
             quad_indices,
             textures: HashMap::new(),
             video_textures: HashMap::new(),
-            predecoded: HashMap::new(),
+            video_consumers: HashMap::new(),
+            predecoded: PredecodedTextures::default(),
             used_textures: std::collections::HashSet::new(),
             layers: Vec::new(),
             group_owner: Vec::new(),
@@ -2351,13 +2422,19 @@ impl SceneRenderer {
     ) -> bool {
         self.used_textures.insert(path.to_string());
         if self.textures.contains_key(path) {
+            if self.video_textures.contains_key(path) {
+                self.video_consumers
+                    .entry(path.to_owned())
+                    .or_default()
+                    .push(self.layers.len());
+            }
             return true;
         }
         let bc = device
             .features()
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
         // BC blocks predecoded for another device are decoded again for this one.
-        let predecoded = self.predecoded.remove(path).filter(|d| {
+        let predecoded = self.predecoded.map.remove(path).filter(|d| {
             bc || !matches!(d, Ok(TexDecode::Image(t)) if t.gpu_format.is_compressed())
         });
         let decoded = match predecoded {
@@ -2462,6 +2539,10 @@ impl SceneRenderer {
                 );
                 self.video_textures
                     .insert(path.to_string(), (width, height));
+                self.video_consumers
+                    .entry(path.to_owned())
+                    .or_default()
+                    .push(self.layers.len());
                 true
             }
             Err(e) => {
@@ -2483,6 +2564,22 @@ impl SceneRenderer {
         let mut paths: Vec<String> = self.video_textures.keys().cloned().collect();
         paths.sort();
         paths
+    }
+
+    /// A hidden layer may still feed a composite requested by another layer. The same
+    /// test used when rendering the source keeps that texture moving for its consumers.
+    pub fn video_in_use(&self, graph: &SceneGraph, path: &str) -> bool {
+        self.video_consumers.get(path).is_some_and(|users| {
+            users.iter().any(|&i| {
+                graph.layers.get(i).is_none_or(|layer| {
+                    !layer.removed
+                        && (graph.effective_visible(i)
+                            || layer
+                                .id
+                                .is_some_and(|id| self.layer_outputs.contains_key(&id)))
+                })
+            })
+        })
     }
 
     /// Writes a decoded frame into the embedded-video texture loaded for `path`. BGRA frames of
@@ -2775,10 +2872,10 @@ impl SceneRenderer {
         graph: &SceneGraph,
         decoded: PredecodedTextures,
     ) -> Vec<String> {
-        self.predecoded = decoded.map;
+        self.predecoded = decoded;
         let warnings = self.load(device, queue, vfs, graph);
         // Free whatever the scene never asked for.
-        self.predecoded = HashMap::new();
+        self.predecoded = PredecodedTextures::default();
         warnings
     }
 
@@ -2825,6 +2922,7 @@ impl SceneRenderer {
         self.load_generation += 1;
         // Free what the previous scene left behind; this scene reloads what it needs.
         self.used_textures.clear();
+        self.video_consumers.clear();
         if !keep_textures {
             self.textures.clear();
             self.video_textures.clear();
@@ -2872,7 +2970,12 @@ impl SceneRenderer {
         // hidden image layer).
         for layer in &graph.layers {
             if let SceneLayerKind::Model { mdl_path } = &layer.kind {
-                referenced.extend(model_composite_refs(vfs, mdl_path));
+                let names = self
+                    .predecoded
+                    .model_textures
+                    .entry(mdl_path.clone())
+                    .or_insert_with(|| model_texture_names(vfs, mdl_path));
+                referenced.extend(names.iter().filter_map(|name| parse_layer_composite(name)));
             }
         }
         for (layer, plan) in graph.layers.iter().zip(&plans) {

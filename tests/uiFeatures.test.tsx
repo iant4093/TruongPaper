@@ -10,6 +10,7 @@ import { FeedbackHost } from '../src/components/Feedback';
 import { VirtualGrid } from '../src/components/VirtualGrid';
 import { WallpaperCard } from '../src/components/WallpaperCard';
 import { useAppStore } from '../src/store/useAppStore';
+import { usePlaylistDrafts } from '../src/store/playlistDrafts';
 import { confirmAction, toast, useFeedback } from '../src/store/feedback';
 
 /** Wallpaper tiles (focusable, not clickable: the highlight marks the current wallpaper). */
@@ -34,6 +35,7 @@ beforeAll(() => {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  usePlaylistDrafts.setState({ drafts: {} });
   localStorage.clear();
   useFeedback.setState({ toasts: [], confirm: null });
   useAppStore.setState(initial, true);
@@ -127,6 +129,42 @@ describe('toasts and confirmations', () => {
 });
 
 describe('Library cards', () => {
+  it('survives a saved Type sort and search for unsupported projects and keeps removal available', async () => {
+    localStorage.setItem('truongpaper.library', JSON.stringify({ sort: 'type', filter: 'all' }));
+    await openApp();
+    const previous = useAppStore.getState().wallpapers;
+    const unknown = {
+      ...previous[0],
+      title: 'Broken preset',
+      wallpaperId: 'local:bad',
+      type: 'preset' as never,
+    };
+    act(() => useAppStore.setState({ wallpapers: [...previous, unknown] }));
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search library' }), {
+      target: { value: 'unsupported' },
+    });
+    fireEvent.click(await screen.findByRole('button', { name: 'Details for Broken preset' }));
+    const dialog = within(screen.getByRole('dialog', { name: 'Wallpaper details' }));
+    expect(dialog.getByText(/cannot play/)).toBeTruthy();
+    expect(dialog.queryByRole('button', { name: 'Set as wallpaper' })).toBeNull();
+    expect(dialog.getByRole('button', { name: /Remove from library/ })).toBeTruthy();
+    act(() => useAppStore.setState({ wallpapers: previous, selectedWallpaperId: null }));
+    expect(screen.queryByRole('dialog', { name: 'Wallpaper details' })).toBeNull();
+    act(() => useAppStore.getState().selectWallpaper(NEON));
+    expect(screen.queryByRole('dialog', { name: 'Wallpaper details' })).toBeNull();
+  });
+
+  it('does not offer Creator or cosmetic edits while removal is in progress', async () => {
+    await openApp();
+    fireEvent.click(screen.getByRole('button', { name: 'Details for Neon Rain City' }));
+    act(() => useAppStore.setState({ removingWallpaperIds: [NEON] }));
+    const dialog = within(screen.getByRole('dialog', { name: 'Wallpaper details' }));
+    expect(dialog.getByText(/Removing wallpaper/)).toBeTruthy();
+    expect(
+      dialog.queryByRole('button', { name: /creator|remove from library|favorite/i }),
+    ).toBeNull();
+    expect(dialog.queryByText('Master Volume')).toBeNull();
+  });
   it('applies from the full-width button and confirms with a toast', async () => {
     await openApp();
     const before = useAppStore.getState().monitors[0].activeSource;
@@ -432,6 +470,28 @@ describe('VirtualGrid windowing', () => {
 });
 
 describe('Displays: Shows picker', () => {
+  it('shows the Windows mixer hint instead of an ineffective volume control for a program', async () => {
+    await openApp();
+    await goto('Displays', /^Displays$/);
+    const { monitors, wallpapers } = useAppStore.getState();
+    const program = { ...wallpapers[0], type: 'application' as const };
+    act(() =>
+      useAppStore.setState({
+        selectedMonitorId: monitors[0].monitorId,
+        wallpapers: [program],
+        monitors: [
+          {
+            ...monitors[0],
+            volume: 0.6,
+            activeSource: { kind: 'workshop', wallpaperId: program.wallpaperId },
+            activeWallpaperId: program.wallpaperId,
+          },
+        ],
+      }),
+    );
+    expect(screen.getByText(/Windows volume mixer/)).toBeTruthy();
+    expect(screen.queryByRole('slider', { name: /Volume for/ })).toBeNull();
+  });
   it('lets each display show photos, one wallpaper or a playlist', async () => {
     await openApp();
     await goto('Displays', /^Displays$/);
@@ -602,7 +662,16 @@ describe('Playlists', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Create your first playlist' }));
     });
-    expect(screen.getByRole('textbox', { name: 'Playlist name' })).toBeTruthy();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Playlist name' }), {
+      target: { value: 'Unsaved rotation' },
+    });
+    await goto('Photography', /^Ian Truong Photography$/);
+    await goto('Playlists', /^Playlists$/);
+    const editor = screen.getByRole('textbox', { name: 'Playlist name' }) as HTMLInputElement;
+    expect(editor.value).toBe('Unsaved rotation');
+    expect(localStorage.getItem('truongpaper.playlistDrafts')).toContain('Unsaved rotation');
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(localStorage.getItem('truongpaper.playlistDrafts')).toBeNull();
   });
 
   it('uses plain labels instead of jargon', async () => {

@@ -4,7 +4,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Copy, Lock } from 'lucide-react';
 import { currentWallpaperForMonitor, useAppStore } from '../../store/useAppStore';
-import { sourceFromKey, sourceKey } from '../../lib/paperFormat';
+import { sourceFromKey, sourceKey, wallpaperTypeLabel } from '../../lib/paperFormat';
 import { toast } from '../../store/feedback';
 import { Dropdown } from '../Dropdown';
 import type { MonitorInfo, WallpaperSource } from '../../types/ipc';
@@ -96,7 +96,7 @@ export const MonitorsView: React.FC = () => {
     () => [
       ['photo_api', 'Photos'] as const,
       ...wallpapers
-        .filter((w) => w.type !== 'photo')
+        .filter((w) => w.type !== 'photo' && wallpaperTypeLabel(w.type) !== 'Unsupported')
         .map((w) => [`w:${w.wallpaperId}`, w.title] as const),
       ...playlists.map((p) => [`p:${p.playlistId}`, `Playlist: ${p.name}`] as const),
       ['none', 'No wallpaper (system wallpaper)'] as const,
@@ -141,7 +141,7 @@ export const MonitorsView: React.FC = () => {
         if (m.monitorId !== active.monitorId)
           await applyMonitorSource(m.monitorId, active.activeSource);
       }
-      toast.success(`Showing ${describeSource(active.activeSource, lookup)} on all displays`);
+      toast.success(`Copied ${describeSource(active.activeSource, lookup)} to all displays`);
     } catch (err) {
       toast.error(err, 'Could not show it on every display');
     }
@@ -261,7 +261,13 @@ export const MonitorsView: React.FC = () => {
         <>
           <SectionTitle>{active.name}</SectionTitle>
           <div className="card" style={{ padding: 16 }}>
-            <VolumeSlider key={active.monitorId} monitor={active} onError={setMsg} />
+            {wallpaper?.type === 'application' ? (
+              <p className="view-subtitle">
+                Use the Windows volume mixer to adjust this program’s sound.
+              </p>
+            ) : (
+              <VolumeSlider key={active.monitorId} monitor={active} onError={setMsg} />
+            )}
           </div>
         </>
       )}
@@ -321,8 +327,11 @@ export const MonitorsView: React.FC = () => {
           disabled={!active || monitors.length < 2}
           onClick={() => void cloneToAll()}
         >
-          <Copy size={14} /> Show the same on all displays
+          <Copy size={14} /> Copy source to all displays
         </button>
+        <div className="view-subtitle">
+          In independent mode each display rotates photos and playlists separately.
+        </div>
       </div>
     </div>
   );

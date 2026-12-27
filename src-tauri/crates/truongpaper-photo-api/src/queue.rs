@@ -63,12 +63,13 @@ fn note_rejection(app_data_dir: &Path, id: &str) -> bool {
     true
 }
 use truongpaper_core::{
-    classify_candidate, count_eligible_in_deck, count_unused_in_queue,
-    evict_old_cached_files_preserving_history_unlocked, invalidate_photo_deck, local_day,
-    next_deck_candidates, now_ms, photo_deck_count, photo_deck_refreshed_at, prune_other_decks,
-    record_photo_download, reset_exhausted_filter_history, set_cached_photo_shuffle_order,
-    sync_photo_deck, update_deck_photo_dimensions, upsert_cached_photo, CandidateStatus,
-    DeckPhotoEntry, NewCachedPhoto, Orientation, PhotoFilter,
+    cached_bytes_total, classify_candidate, count_eligible_in_deck, count_unused_in_queue,
+    evict_old_cached_files_preserving_history_unlocked, get_setting, invalidate_photo_deck,
+    local_day, next_deck_candidates, now_ms, photo_deck_count, photo_deck_refreshed_at,
+    prune_other_decks, record_photo_download, reset_exhausted_filter_history,
+    set_cached_photo_shuffle_order, set_setting, sync_photo_deck, update_deck_photo_dimensions,
+    upsert_cached_photo, CandidateStatus, DeckPhotoEntry, NewCachedPhoto, Orientation, PhotoFilter,
+    SETTING_MAX_CACHE_BYTES,
 };
 
 /// Largest image the refill loop will accept. The API serves display-sized JPEGs (quality 92,
@@ -221,6 +222,7 @@ pub async fn refill_queue_with_budget<T: PhotoTransport>(
         max_cache_bytes,
         currently_displayed_ids,
         max_downloads,
+        None,
     )
     .await
 }
@@ -245,6 +247,7 @@ pub async fn refill_queue_with_client<T: PhotoTransport>(
         max_cache_bytes,
         currently_displayed_ids,
         usize::MAX,
+        None,
     )
     .await
 }
@@ -287,7 +290,12 @@ fn request_albums(filter: &PhotoFilter) -> PhotoApiResult<Option<Vec<String>>> {
         Some(slugs) if slugs.is_empty() => Err(PhotoApiError::InvalidFilter(
             "no valid album slug in filter".into(),
         )),
-        Some(slugs) => Ok(Some(slugs)),
+        Some(mut slugs) => {
+            // A persisted scan index must always refer to the same canonical album.
+            slugs.sort();
+            slugs.dedup();
+            Ok(Some(slugs))
+        }
     }
 }
 
@@ -303,6 +311,35 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
     currently_displayed_ids: &[String],
     max_downloads: usize,
     force_deck_refresh: bool,
+) -> PhotoApiResult<RefillOutcome> {
+    refill_queue_with_updates(
+        client,
+        limiter,
+        db,
+        app_data_dir,
+        filter,
+        max_cache_bytes,
+        currently_displayed_ids,
+        max_downloads,
+        force_deck_refresh,
+        None,
+    )
+    .await
+}
+
+/// The display can pick the first ready image while prefetch continues in the background.
+#[allow(clippy::too_many_arguments)]
+pub async fn refill_queue_with_updates<T: PhotoTransport>(
+    client: &PhotoApiClient<T>,
+    limiter: &SlidingRateLimiter,
+    db: &Arc<Mutex<Connection>>,
+    app_data_dir: &Path,
+    filter: &PhotoFilter,
+    max_cache_bytes: u64,
+    currently_displayed_ids: &[String],
+    max_downloads: usize,
+    force_deck_refresh: bool,
+    ready: Option<&tokio::sync::watch::Sender<()>>,
 ) -> PhotoApiResult<RefillOutcome> {
     let Some(slugs) = request_albums(filter)? else {
         return Ok(RefillOutcome::FilterExhaustedHoldingLast);
@@ -325,6 +362,8 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
         match fetch_deck_entries(
             client,
             limiter,
+            db,
+            &deck_key,
             &slugs,
             filter.featured_only,
             filter.image_width,
@@ -341,14 +380,21 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                     max_cache_bytes,
                     currently_displayed_ids,
                     max_downloads,
+                    ready,
                 )
                 .await;
             }
             DeckFetch::RateLimited => return Ok(RefillOutcome::RateLimitedOrBackedOff),
             DeckFetch::Offline => return Ok(RefillOutcome::Offline),
-            DeckFetch::Entries(entries) => {
+            DeckFetch::Entries(entries, complete) => {
                 let mut conn = db.lock();
-                sync_photo_deck(&mut conn, &deck_key, &entries, now_ms())?;
+                // An incomplete deck is usable right now, but the next refill resumes the scan.
+                sync_photo_deck(
+                    &mut conn,
+                    &deck_key,
+                    &entries,
+                    if complete { now_ms() } else { 0 },
+                )?;
                 // Decks of an earlier filter or width tier are not used any more.
                 prune_other_decks(&conn, filter)?;
             }
@@ -405,6 +451,8 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
 
         let mut progressed = false;
         let mut all_ready = true;
+        let mut protected = currently_displayed_ids.to_vec();
+        protected.extend(candidates.iter().map(|c| c.entry.id.clone()));
         for cand in &candidates {
             if cand.already_on_disk {
                 continue;
@@ -448,7 +496,7 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 &photos_dir,
                 &meta,
                 max_cache_bytes,
-                currently_displayed_ids,
+                &protected,
                 &mut downloads,
             )
             .await?
@@ -458,6 +506,9 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                         let conn = db.lock();
                         set_cached_photo_shuffle_order(&conn, &meta.id, cand.sort_order)?;
                         update_deck_photo_dimensions(&conn, &meta.id, width, height)?;
+                    }
+                    if let Some(ready) = ready {
+                        ready.send_replace(());
                     }
                     progressed = true;
                     if filter
@@ -470,6 +521,11 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                     }
                 }
                 DownloadStep::RateLimited => return Ok(RefillOutcome::RateLimitedOrBackedOff),
+                DownloadStep::CacheFull => {
+                    return Ok(RefillOutcome::SmallPoolFullyQueued {
+                        unused_count: unused_count(db, filter)?,
+                    })
+                }
                 DownloadStep::Offline => return Ok(RefillOutcome::Offline),
                 DownloadStep::Rejected { stale_url } => {
                     // Refresh the list once per photo; a photo rejected again is held back.
@@ -519,15 +575,28 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
 }
 
 enum DeckFetch {
-    Entries(Vec<DeckPhotoEntry>),
+    Entries(Vec<DeckPhotoEntry>, bool),
     Unsupported,
     RateLimited,
     Offline,
 }
 
+const SCAN_PROGRESS: &str = "photo_deck_scan";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DeckScan {
+    key: String,
+    query: usize,
+    page: usize,
+    cursor: Option<String>,
+    entries: Vec<DeckPhotoEntry>,
+}
+
 async fn fetch_deck_entries<T: PhotoTransport>(
     client: &PhotoApiClient<T>,
     limiter: &SlidingRateLimiter,
+    db: &Arc<Mutex<Connection>>,
+    deck_key: &str,
     slugs: &[String],
     featured_only: bool,
     width: Option<u32>,
@@ -565,21 +634,45 @@ async fn fetch_deck_entries<T: PhotoTransport>(
             .collect(),
         None => vec![None],
     };
-    let mut entries = Vec::new();
-    let mut seen = HashSet::new();
+    // Keep a single resumable scan. Interrupted large album selections must not spend
+    // every five-minute budget requesting the same prefix of pages.
+    let mut scan = get_setting::<DeckScan>(&db.lock(), SCAN_PROGRESS)?
+        .filter(|scan| scan.key == deck_key)
+        .unwrap_or_else(|| DeckScan {
+            key: deck_key.into(),
+            query: 0,
+            page: 0,
+            cursor: None,
+            entries: Vec::new(),
+        });
+    let resumed = scan.query != 0 || scan.page != 0;
+    let mut seen: HashSet<_> = scan.entries.iter().map(|item| item.id.clone()).collect();
     let mut tiered_queries = Vec::with_capacity(tiers.len() * queries.len());
     for &width in &tiers {
         for q in &queries {
             tiered_queries.push(RandomPhotoQuery { width, ..q.clone() });
         }
     }
-    for query in &tiered_queries {
-        let mut cursor: Option<String> = None;
-        for _ in 0..MAX_PHOTO_LIST_PAGES {
-            if !limiter.try_acquire() {
-                return Ok(DeckFetch::RateLimited);
+    let mut fetched = false;
+    let reserve = QUEUE_TARGET_UNUSED.min(limiter.max_requests().saturating_sub(1));
+    for (index, query) in tiered_queries.iter().enumerate().skip(scan.query) {
+        for page_index in scan.page..MAX_PHOTO_LIST_PAGES {
+            if (fetched && !scan.entries.is_empty() && limiter.remaining() <= reserve)
+                || !limiter.try_acquire()
+            {
+                if !fetched {
+                    return Ok(DeckFetch::RateLimited);
+                }
+                scan.query = index;
+                scan.page = page_index;
+                set_setting(&db.lock(), SCAN_PROGRESS, &scan)?;
+                return Ok(DeckFetch::Entries(scan.entries, false));
             }
-            match client.fetch_photo_list_page(query, cursor.as_deref()).await {
+            fetched = true;
+            match client
+                .fetch_photo_list_page(query, scan.cursor.as_deref())
+                .await
+            {
                 Ok(page) => {
                     limiter.note_success();
                     for item in page.items {
@@ -589,7 +682,7 @@ async fn fetch_deck_entries<T: PhotoTransport>(
                         {
                             continue;
                         }
-                        entries.push(DeckPhotoEntry {
+                        scan.entries.push(DeckPhotoEntry {
                             id: item.id,
                             album_slug: item.album_slug,
                             album_url: item.album_url,
@@ -602,7 +695,7 @@ async fn fetch_deck_entries<T: PhotoTransport>(
                         });
                     }
                     match page.next_cursor {
-                        Some(next) if !next.is_empty() => cursor = Some(next),
+                        Some(next) if !next.is_empty() => scan.cursor = Some(next),
                         _ => break,
                     }
                 }
@@ -620,12 +713,18 @@ async fn fetch_deck_entries<T: PhotoTransport>(
                 Err(e) => return Err(e),
             }
         }
+        scan.page = 0;
+        scan.cursor = None;
     }
-    Ok(DeckFetch::Entries(entries))
+    if resumed {
+        set_setting(&db.lock(), SCAN_PROGRESS, &())?;
+    }
+    Ok(DeckFetch::Entries(scan.entries, true))
 }
 
 enum DownloadStep {
     Cached { width: u32, height: u32 },
+    CacheFull,
     RateLimited,
     Offline,
     Rejected { stale_url: bool },
@@ -694,6 +793,12 @@ async fn download_and_cache_photo<T: PhotoTransport>(
             }
         };
 
+        let max_cache_bytes =
+            get_setting::<u64>(&db.lock(), SETTING_MAX_CACHE_BYTES)?.unwrap_or(max_cache_bytes);
+        if downloaded_bytes > max_cache_bytes {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Ok(DownloadStep::CacheFull);
+        }
         // Evict only now that the download succeeded, so a failed download never costs
         // the user cached photos.
         if let Err(e) = evict_old_cached_files_preserving_history_unlocked(
@@ -705,6 +810,11 @@ async fn download_and_cache_photo<T: PhotoTransport>(
         ) {
             let _ = tokio::fs::remove_file(&part_path).await;
             return Err(e.into());
+        }
+        if cached_bytes_total(&db.lock())?.saturating_add(downloaded_bytes) > max_cache_bytes {
+            // Favorites, displayed files or the first queued photos already use the budget.
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Ok(DownloadStep::CacheFull);
         }
         if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
             let _ = tokio::fs::remove_file(&part_path).await;
@@ -774,6 +884,7 @@ async fn refill_queue_limited<T: PhotoTransport>(
     max_cache_bytes: u64,
     currently_displayed_ids: &[String],
     max_downloads: usize,
+    ready: Option<&tokio::sync::watch::Sender<()>>,
 ) -> PhotoApiResult<RefillOutcome> {
     let Some(slugs) = request_albums(filter)? else {
         return Ok(RefillOutcome::FilterExhaustedHoldingLast);
@@ -916,7 +1027,16 @@ async fn refill_queue_limited<T: PhotoTransport>(
         )
         .await?
         {
-            DownloadStep::Cached { .. } => {}
+            DownloadStep::Cached { .. } => {
+                if let Some(ready) = ready {
+                    ready.send_replace(());
+                }
+            }
+            DownloadStep::CacheFull => {
+                return Ok(RefillOutcome::SmallPoolFullyQueued {
+                    unused_count: unused_count(db, filter)?,
+                })
+            }
             DownloadStep::RateLimited => return Ok(RefillOutcome::RateLimitedOrBackedOff),
             DownloadStep::Offline => return Ok(RefillOutcome::Offline),
             DownloadStep::Rejected { .. } => {
@@ -2001,6 +2121,136 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn album_scans_reserve_downloads_and_resume_at_the_next_query() {
+        let db = new_db();
+        let dir = TempDir::new();
+        let (transport, counters) = deck_api(|_| 1);
+        let filter = filter(&["f", "e", "d", "c", "b", "a"]);
+        let budget = || SlidingRateLimiter::with_limits(QUEUE_TARGET_UNUSED + 4, RATE_LIMIT_WINDOW);
+        for complete in [false, true] {
+            refill_queue_with_deck(
+                &transport,
+                &budget(),
+                &db,
+                &dir.0,
+                &filter,
+                1 << 30,
+                &[],
+                usize::MAX,
+                false,
+            )
+            .await
+            .unwrap();
+            let conn = db.lock();
+            assert_eq!(
+                get_setting::<DeckScan>(&conn, SCAN_PROGRESS)
+                    .unwrap()
+                    .is_none(),
+                complete
+            );
+            assert_eq!(
+                photo_deck_refreshed_at(&conn, &filter.deck_key())
+                    .unwrap()
+                    .unwrap()
+                    > 0,
+                complete
+            );
+            assert_eq!(
+                counters.images.load(Ordering::SeqCst),
+                1,
+                "partial deck is playable"
+            );
+        }
+        let albums: Vec<_> = counters
+            .queries
+            .lock()
+            .iter()
+            .flat_map(|query| query.iter())
+            .filter(|(key, _)| key == "album")
+            .map(|(_, value)| value.clone())
+            .collect();
+        assert_eq!(albums, ["a", "b", "c", "d", "e", "f"]);
+    }
+
+    #[tokio::test]
+    async fn prefetch_stops_when_the_ready_queue_fills_the_cache_limit() {
+        let db = new_db();
+        let dir = TempDir::new();
+        let (transport, _) = deck_api(|_| QUEUE_TARGET_UNUSED);
+        let max = 2 * make_jpeg(64, 48).len() as u64;
+        refill_queue_with_deck(
+            &transport,
+            &SlidingRateLimiter::new(),
+            &db,
+            &dir.0,
+            &filter(&[]),
+            max,
+            &[],
+            usize::MAX,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached_bytes_total(&db.lock()).unwrap(), max);
+        assert_eq!(unused_count(&db, &filter(&[])).unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_first_image_is_announced_while_later_downloads_are_blocked() {
+        struct HoldAfterFirst<T> {
+            inner: T,
+            attempts: AtomicUsize,
+            release: tokio::sync::Notify,
+        }
+        impl<T: PhotoTransport> PhotoTransport for HoldAfterFirst<T> {
+            async fn fetch(
+                &self,
+                url: &str,
+                query: &[(&str, &str)],
+            ) -> PhotoApiResult<HttpResponse> {
+                if url != crate::API_PHOTOS_URL && self.attempts.fetch_add(1, Ordering::SeqCst) == 1
+                {
+                    self.release.notified().await;
+                }
+                self.inner.fetch(url, query).await
+            }
+        }
+        let db = new_db();
+        let dir = TempDir::new();
+        let transport = HoldAfterFirst {
+            inner: deck_api(|_| QUEUE_TARGET_UNUSED).0,
+            attempts: AtomicUsize::new(0),
+            release: tokio::sync::Notify::new(),
+        };
+        let client = PhotoApiClient::new(&transport);
+        let limiter = SlidingRateLimiter::new();
+        let filter = filter(&[]);
+        let (tx, mut rx) = tokio::sync::watch::channel(());
+        let refill = refill_queue_with_updates(
+            &client,
+            &limiter,
+            &db,
+            &dir.0,
+            &filter,
+            1 << 30,
+            &[],
+            usize::MAX,
+            false,
+            Some(&tx),
+        );
+        tokio::pin!(refill);
+        tokio::select! {
+            done = &mut refill => panic!("refill unexpectedly ended: {done:?}"),
+            ready = rx.changed() => ready.unwrap(),
+            _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("first image was not delivered"),
+        }
+        assert_eq!(unused_count(&db, &filter).unwrap(), 1);
+        transport.release.notify_one();
+        refill.await.unwrap();
+        assert_eq!(unused_count(&db, &filter).unwrap(), QUEUE_TARGET_UNUSED);
     }
 
     #[tokio::test]

@@ -124,7 +124,12 @@
           held.hidden = true;
           video.style.visibility = 'visible';
         }
-        window.__truongpaper_signal_ready?.();
+        if (window.__truongpaper_signal_ready) {
+          window.__truongpaper_signal_ready();
+        } else if (window.location.hostname === 'wpe.localhost') {
+          // WebView2 document load can complete before the decoder has a first frame.
+          window.location.href = '/__truongpaper_ready__';
+        }
       });
       // The app shows the message (and the codec hint for this OS); this navigation is cancelled.
       video.addEventListener('error', () => {

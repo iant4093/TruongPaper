@@ -63,6 +63,27 @@ describe('CaptionControls', () => {
     ).toBe(true);
   });
 
+  it('can edit or clear a surviving override when only that display is connected', () => {
+    const onChange = vi.fn();
+    const s = settings({ photoCaptionByMonitor: { B: { time: false, album: true, exif: false } } });
+    const { rerender } = render(
+      <CaptionControls settings={s} monitors={[two[1]]} onChange={onChange} />,
+    );
+    expect(
+      (screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked,
+    ).toBe(false);
+    fireEvent.click(screen.getByRole('checkbox', { name: /Camera settings/ }));
+    expect(onChange).toHaveBeenCalledWith({
+      photoCaptionByMonitor: { B: { time: false, album: true, exif: true } },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Use All displays setting' }));
+    expect(onChange).toHaveBeenLastCalledWith({ photoCaptionByMonitor: {} });
+    rerender(<CaptionControls settings={settings()} monitors={[two[1]]} onChange={onChange} />);
+    expect(screen.queryByRole('combobox', { name: 'Caption display' })).toBeNull();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Time and date' }));
+    expect(onChange).toHaveBeenLastCalledWith({ photoShowTime: false });
+  });
+
   it('turns a part on for one display only', async () => {
     const onChange = vi.fn();
     render(<CaptionControls settings={settings()} monitors={two} onChange={onChange} />);

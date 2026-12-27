@@ -3,7 +3,7 @@
   'use strict';
 
   const audioCallbacks = [];
-  window.__truongpaper_fps_limit = 60;
+  window.__truongpaper_fps_limit = window.__truongpaper_fps_limit || 60;
 
   // 1. Wallpaper Engine Audio Listener Registration (128-float array: 0..63 Left, 64..127 Right)
   window.wallpaperRegisterAudioListener = function (callback) {
@@ -25,6 +25,8 @@
 
   // 2. Called by Rust backend on startup and whenever user changes a property in PropertyInspector
   window.__truongpaper_dispatch_properties = function (propsPayload, generalSettings) {
+    const fps = generalSettings?.fps;
+    if (Number.isFinite(fps) && fps > 0) window.__truongpaper_fps_limit = fps;
     if (window.wallpaperPropertyListener) {
       if (
         propsPayload &&

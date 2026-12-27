@@ -102,6 +102,8 @@ export function transformGroup(
 }
 interface Props {
   canvas: RefObject<HTMLCanvasElement | null>;
+  painter: RefObject<Painter | null>;
+  preserveMedia: boolean;
   doc: Project;
   dir: string;
   layer?: Layer;
@@ -126,6 +128,8 @@ interface Props {
 }
 export function Stage({
   canvas,
+  painter,
+  preserveMedia,
   doc,
   dir,
   layer,
@@ -150,7 +154,6 @@ export function Stage({
 }: Props) {
   const time = loopTime(elapsed, doc.duration);
   const viewport = useRef<HTMLDivElement>(null);
-  const painter = useRef<Painter | null>(null);
   const drag = useRef<(Gesture & { startPoses: Map<string, Pose> }) | null>(null);
   const pan = useRef<{ x: number; y: number } | null>(null);
   const [area, setArea] = useState([0, 0]);
@@ -219,17 +222,20 @@ export function Stage({
       player.dispose();
       painter.current = null;
     };
-  }, [dir, canvas]);
+  }, [dir, canvas, painter]);
   useLayoutEffect(() => {
     const beat = (period: number) => Math.pow(1 - (elapsed % period) / period, 3);
     painter.current?.draw(doc, elapsed, {
       playing,
+      preserveMedia,
       cover: preview,
       pointer: preview || playing ? pointer : undefined,
       audio: demo ? { bass: beat(520), mid: beat(260), treble: beat(130) } : audio,
     });
   }, [
     doc,
+    painter,
+    preserveMedia,
     elapsed,
     playing,
     preview,

@@ -7,6 +7,8 @@ export interface Frame {
   /** Omit to paint the current video frame without playing or seeking. */
   playing?: boolean;
   cover?: boolean;
+  output?: HTMLCanvasElement;
+  preserveMedia?: boolean;
 }
 export interface Painter {
   draw(project: Project, ms: number, state?: Frame): void;

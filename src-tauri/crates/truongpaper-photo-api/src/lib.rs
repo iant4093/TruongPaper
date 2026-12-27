@@ -34,7 +34,7 @@ pub use limiter::SlidingRateLimiter;
 pub use queue::{
     classify_candidate_photo, classify_candidate_photo_with_displayed, needs_refill, refill_queue,
     refill_queue_with_budget, refill_queue_with_client, refill_queue_with_deck,
-    refill_queue_with_deck_client, RefillOutcome,
+    refill_queue_with_deck_client, refill_queue_with_updates, RefillOutcome,
 };
 
 pub use truongpaper_core::error::{CoreError, CoreResult};

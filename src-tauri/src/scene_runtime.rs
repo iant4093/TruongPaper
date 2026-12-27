@@ -1019,6 +1019,10 @@ impl SceneRuntime {
             },
             _ => return,
         };
+        self.queue_sound_command(cmd);
+    }
+
+    fn queue_sound_command(&mut self, cmd: SoundCommand) {
         if self.sound_cmds.len() >= MAX_SOUND_COMMANDS {
             self.sound_cmds.remove(0);
         }
@@ -1132,6 +1136,9 @@ impl SceneRuntime {
     /// values re-resolve) and calls `applyUserProperties(changedProps)` on every script.
     pub fn apply_user_properties(&mut self, changed_json: &str) -> anyhow::Result<()> {
         let changed_json = plain_properties_json(changed_json);
+        let before: Vec<_> = (0..self.graph.layers.len())
+            .filter_map(|i| self.sound_binding(i).map(|binding| (i, binding)))
+            .collect();
         self.reapply_all = true;
         self.reenable_disabled_slots();
         self.graph.apply_user_properties(&changed_json)?;
@@ -1148,7 +1155,48 @@ impl SceneRuntime {
         self.pull_layers()?;
         self.settle_scripts();
         self.run_commands();
+        // Update only the affected voices. Rebuilding every plan on a slider movement
+        // would restart unrelated loops and replay completed one-shots.
+        for (i, (visible, volume)) in before {
+            let Some((now_visible, now_volume)) = self.sound_binding(i) else {
+                continue;
+            };
+            let layer = &self.graph.layers[i];
+            let key = layer.key();
+            if visible && !now_visible {
+                self.queue_sound_command(SoundCommand::Stop(key));
+            } else if !visible && now_visible {
+                let wanted = self.sound_ctl.get(&key).and_then(|ctl| ctl.playing);
+                if wanted.unwrap_or(
+                    self.graph.scene.objects[layer.object_index].startsilent != Some(true),
+                ) {
+                    self.queue_sound_command(SoundCommand::Play(key));
+                }
+            } else if now_visible && volume != now_volume {
+                self.queue_sound_command(SoundCommand::Volume(key, now_volume));
+            }
+        }
         Ok(())
+    }
+
+    fn sound_binding(&self, i: usize) -> Option<(bool, f32)> {
+        let layer = &self.graph.layers[i];
+        if layer.removed || !matches!(layer.kind, SceneLayerKind::Sound { .. }) {
+            return None;
+        }
+        let obj = &self.graph.scene.objects[layer.object_index];
+        let visible = resolve_bound_bool(&obj.visible, &self.graph.user_props);
+        let volume = self
+            .sound_ctl
+            .get(&layer.key())
+            .and_then(|ctl| ctl.volume)
+            .or_else(|| {
+                obj.volume
+                    .as_ref()
+                    .map(|v| resolve_bound_value(v, &self.graph.user_props))
+            })
+            .unwrap_or(1.0);
+        Some((visible, effective_volume(volume, 1.0)))
     }
 
     /// Sound layers ready for `SceneSoundPlayer::play_plans` (same rules as
@@ -1189,8 +1237,7 @@ impl SceneRuntime {
         rng: &mut SoundRng,
     ) -> Option<SoundLayerPlan> {
         let li = self.graph.find_layer(key)?;
-        let l = &self.graph.layers[li];
-        if !matches!(l.kind, SceneLayerKind::Sound { .. }) || l.removed {
+        if !self.sound_binding(li)?.0 {
             return None;
         }
         self.sound_plan_at(li, vfs, master_volume, rng)
@@ -1203,7 +1250,6 @@ impl SceneRuntime {
         master_volume: f32,
         rng: &mut SoundRng,
     ) -> Option<SoundLayerPlan> {
-        let user_props = &self.graph.user_props;
         let l = &self.graph.layers[li];
         let obj = &self.graph.scene.objects[l.object_index];
         let paths = obj.sound.as_ref().filter(|p| !p.is_empty())?;
@@ -1218,14 +1264,7 @@ impl SceneRuntime {
             return None;
         }
         let key = l.key();
-        let layer_volume = match self.sound_ctl.get(&key).and_then(|c| c.volume) {
-            Some(v) => v,
-            None => obj
-                .volume
-                .as_ref()
-                .map(|v| resolve_bound_value(v, user_props))
-                .unwrap_or(1.0),
-        };
+        let layer_volume = self.sound_binding(li)?.1;
         Some(SoundLayerPlan {
             object_name: key,
             path: rel.clone(),
@@ -1583,6 +1622,31 @@ mod tests {
         }
         assert!(!layer(&rt, "Viz").visible);
         assert!(!layer(&rt, "Ret").visible);
+    }
+
+    #[test]
+    fn effect_visibility_return_values_toggle_the_effect_without_hiding_the_layer() {
+        let t = scene_dir("script-effect-visibility");
+        let scene = r#"{
+            "general":{"orthogonalprojection":{"width":1920,"height":1080}},
+            "objects":[{"name":"Picture","image":"models/solid.json",
+              "effects":[{"file":"effects/tint/effect.json","passes":[],
+                "visible":{"value":true,"script":"export function update(){ return false; }"}
+              }]}]
+        }"#;
+        t.write("scene.json", format!("\u{feff}{scene}").as_bytes());
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        rt.step(0.016, [0.5, 0.5], false, &[0.0; 64], &[0.0; 64]);
+        assert!(layer(&rt, "Picture").visible);
+        assert!(!layer(&rt, "Picture").effect_on(0, &rt.graph().user_props));
+        let epoch = rt.graph.render_epoch();
+        let slot = format!("{}/effectvisible.0", layer(&rt, "Picture").key());
+        assert!(rt.graph.apply_script_output(&slot, "true"));
+        assert!(layer(&rt, "Picture").effect_on(0, &rt.graph().user_props));
+        assert_eq!(rt.graph.render_epoch(), epoch + 1);
+        assert!(!rt.graph.apply_script_output(&slot, "invalid"));
+        assert!(rt.graph.apply_script_output(&slot, "0"));
+        assert_eq!(rt.graph.render_epoch(), epoch + 2);
     }
 
     #[test]
@@ -2084,10 +2148,37 @@ mod tests {
 
         rt.apply_user_properties(r#"{"vol": 1.0, "show": true}"#)
             .unwrap();
+        assert_eq!(
+            rt.take_sound_commands(),
+            vec![
+                SoundCommand::Volume("Ambience".into(), 1.0),
+                SoundCommand::Play("Hidden".into()),
+            ]
+        );
         let plans = rt.sound_plans(&vfs, 1.0, &mut SoundRng::from_time());
         let names: Vec<&str> = plans.iter().map(|p| p.object_name.as_str()).collect();
         assert_eq!(names, ["Ambience", "Rain", "Hidden"]);
         assert_eq!(plans[0].volume, 1.0);
+        rt.apply_user_properties(r#"{"vol": 0.0, "show": false}"#)
+            .unwrap();
+        assert_eq!(
+            rt.take_sound_commands(),
+            vec![
+                SoundCommand::Volume("Ambience".into(), 0.0),
+                SoundCommand::Stop("Hidden".into()),
+            ]
+        );
+        assert!(rt
+            .sound_plan(&vfs, "Hidden", 1.0, &mut SoundRng::new(1))
+            .is_none());
+        rt.apply_user_properties(r#"{"unrelated": true}"#).unwrap();
+        assert!(rt.take_sound_commands().is_empty());
+        rt.apply_user_properties(r#"{"vol": {"value": null}}"#)
+            .unwrap();
+        assert_eq!(
+            rt.take_sound_commands(),
+            vec![SoundCommand::Volume("Ambience".into(), 0.5)]
+        );
         assert_eq!(t.path().join("sounds").read_dir().unwrap().count(), 3);
     }
 

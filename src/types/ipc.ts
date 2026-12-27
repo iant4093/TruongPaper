@@ -375,6 +375,7 @@ export const IPC_COMMANDS = [
   // Playlists, Auto-Updater & Global Settings
   'playlist_list',
   'playlist_save',
+  'playlist_import',
   'playlist_delete',
   'settings_get',
   'settings_update',

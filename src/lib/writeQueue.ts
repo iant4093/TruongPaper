@@ -44,6 +44,12 @@ export class WriteQueue {
     return [...this.pending.keys()].some((key) => key.startsWith(prefix));
   }
 
+  private active = new Set<string>();
+
+  hasUnsettled(prefix: string): boolean {
+    return this.hasPending(prefix) || [...this.active].some((key) => key.startsWith(prefix));
+  }
+
   private run(key: string): void {
     const entry = this.pending.get(key);
     if (!entry) return;
@@ -56,10 +62,15 @@ export class WriteQueue {
     } catch (error) {
       result = Promise.reject(error);
     }
+    this.active.add(key);
     result.then(
-      () => entry.waiters.forEach((w) => w.resolve()),
+      () => {
+        if (this.sequence.get(key) === seq) this.active.delete(key);
+        entry.waiters.forEach((w) => w.resolve());
+      },
       (error) => {
         const superseded = this.sequence.get(key) !== seq;
+        if (!superseded) this.active.delete(key);
         entry.waiters.forEach((w) => (superseded ? w.resolve() : w.reject(error)));
       },
     );

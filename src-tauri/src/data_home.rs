@@ -315,6 +315,26 @@ fn with_sidecars(old: &Path, new: &Path) -> Vec<(PathBuf, PathBuf)> {
     pairs
 }
 
+/// A committed layout owns its data even when the final journal cleanup was interrupted.
+/// Recover before choosing a legacy root: the old database may be in the backup directory.
+pub fn recover(home: &Home) -> io::Result<()> {
+    let journal_path = home.root.join(JOURNAL_FILE);
+    if !journal_path.try_exists()? {
+        return Ok(());
+    }
+    if home.is_current() {
+        let _ = std::fs::remove_file(journal_path);
+        return Ok(());
+    }
+    if home.root.join(LAYOUT_FILE).try_exists()? {
+        return Err(io::Error::other("cannot verify the existing data layout"));
+    }
+    let journal: Journal =
+        serde_json::from_slice(&std::fs::read(&journal_path)?).map_err(io::Error::other)?;
+    undo(&journal)?;
+    std::fs::remove_file(journal_path)
+}
+
 /// Moves the old layout into `home` once. Safe to call at every start: it does nothing once
 /// `layout.json` exists, and undoes a move a crash left half done.
 pub fn migrate(home: &Home, items: &[Item]) -> Outcome {
@@ -330,15 +350,9 @@ pub fn migrate(home: &Home, items: &[Item]) -> Outcome {
         paths,
     };
     let journal_path = home.root.join(JOURNAL_FILE);
-    if journal_path.exists() {
-        // A move was cut short: put everything back, then try again below.
-        if let Some(journal) = read_json::<Journal>(&journal_path) {
-            if let Err(err) = undo(&journal) {
-                outcome.error = Some(format!("could not undo an unfinished move: {err}"));
-                return outcome;
-            }
-        }
-        let _ = std::fs::remove_file(&journal_path);
+    if let Err(err) = recover(home) {
+        outcome.error = Some(format!("could not undo an unfinished move: {err}"));
+        return outcome;
     }
     if home.is_current() {
         outcome.current = true;
@@ -358,18 +372,15 @@ pub fn migrate(home: &Home, items: &[Item]) -> Outcome {
                     outcome.moved = moved;
                 }
                 Err(err) => {
-                    let journal = read_json::<Journal>(&journal_path).unwrap_or_default();
-                    let _ = undo(&journal);
-                    let _ = std::fs::remove_file(&journal_path);
-                    outcome.error = Some(format!("could not finish the move: {err}"));
+                    outcome.error = Some(match recover(home) {
+                        Ok(()) => format!("could not finish the move: {err}"),
+                        Err(undo_err) => format!("{err}; undo failed: {undo_err}"),
+                    });
                 }
             }
         }
         Err(err) => {
-            let journal = read_json::<Journal>(&journal_path).unwrap_or_default();
-            let undone = undo(&journal);
-            let _ = std::fs::remove_file(&journal_path);
-            outcome.error = Some(match undone {
+            outcome.error = Some(match recover(home) {
                 Ok(()) => format!("{err}; kept the old folders"),
                 Err(undo_err) => format!("{err}; undo failed: {undo_err}"),
             });
@@ -457,9 +468,7 @@ fn run_move(home: &Home, items: &[Item], journal_path: &Path) -> io::Result<Move
         journal.backed_up.push((old.clone(), backup.clone()));
         write_json(journal_path, &journal)?;
         if std::fs::rename(old, &backup).is_err() {
-            // Another drive: copy it to the backup folder, then remove the old one.
-            journal.backed_up.pop();
-            write_json(journal_path, &journal)?;
+            // Keep the rollback entry until the old file has been safely restored.
             copy_all(old, &backup)?;
             if !same_contents(old, &backup)? {
                 return Err(io::Error::other(format!(
@@ -479,11 +488,23 @@ fn run_move(home: &Home, items: &[Item], journal_path: &Path) -> io::Result<Move
 /// Puts back what a failed or cut-short move did, newest step first.
 fn undo(journal: &Journal) -> io::Result<()> {
     for (old, backup) in journal.backed_up.iter().rev() {
-        if backup.exists() && !old.exists() {
+        if !old.try_exists()? {
+            if !backup.try_exists()? {
+                return Err(io::Error::other("missing backup for interrupted move"));
+            }
             if let Some(parent) = old.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::rename(backup, old)?;
+            if std::fs::rename(backup, old).is_err() {
+                // Backup and profile can be on different drives. Restore via a
+                // sibling temporary file so a partial copy never looks valid.
+                let tmp = old.with_extension("restore.tmp");
+                copy_all(backup, &tmp)?;
+                if !same_contents(backup, &tmp)? {
+                    return Err(io::Error::other("could not verify the restored backup"));
+                }
+                std::fs::rename(tmp, old)?;
+            }
         }
     }
     for (old, new) in journal.renamed.iter().rev() {

@@ -127,9 +127,17 @@ export const CaptionControls: React.FC<{
   monitors: MonitorInfo[];
   onChange: (patch: Partial<AppSettings>) => void;
 }> = ({ settings, monitors, onChange }) => {
-  const [scope, setScope] = useState<string>(ALL_DISPLAYS);
+  const [scope, setScope] = useState<string | null>(null);
   // A display that was unplugged falls back to "All displays".
-  const current = monitors.some((m) => m.monitorId === scope) ? scope : ALL_DISPLAYS;
+  const soleOverride =
+    monitors.length === 1 && hasOwnCaption(settings, monitors[0].monitorId)
+      ? monitors[0].monitorId
+      : undefined;
+  const current =
+    scope === ALL_DISPLAYS ||
+    (scope && (monitors.length > 1 || soleOverride) && monitors.some((m) => m.monitorId === scope))
+      ? scope
+      : (soleOverride ?? ALL_DISPLAYS);
   const parts = captionFor(settings, current);
   const own = hasOwnCaption(settings, current);
   const nameOf = (id: string) => monitors.find((m) => m.monitorId === id)?.name;
@@ -147,7 +155,7 @@ export const CaptionControls: React.FC<{
   return (
     <>
       <div style={{ fontSize: 13, fontWeight: 600, margin: '14px 0 4px' }}>On the wallpaper</div>
-      {monitors.length > 1 && (
+      {(monitors.length > 1 || soleOverride) && (
         <div className="settings-field" style={{ marginBottom: 4 }}>
           <span>Display</span>
           <Dropdown<string>

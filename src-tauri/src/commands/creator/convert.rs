@@ -112,6 +112,7 @@ fn scene(
     }
     let mut layers = Vec::new();
     let mut images = HashMap::new();
+    let mut videos = HashMap::new();
     let mut indices = Vec::new();
     for (index, l) in graph.layers.iter().enumerate() {
         if layers.len() >= MAX_LAYERS {
@@ -124,7 +125,8 @@ fn scene(
         let mut layer = pose(l, &graph);
         layer["name"] = json!(name.chars().take(80).collect::<String>());
         layer["hidden"] = json!(!graph.effective_visible(index));
-        layer["color"] = json!(hex(l.color));
+        let tint = l.color * l.brightness;
+        layer["color"] = json!(hex(tint));
         if graph.camera.parallax_enabled {
             layer["depth"] = json!(
                 (l.parallax_depth.x * graph.camera.parallax_amount * size.x).clamp(-250., 250.)
@@ -141,9 +143,8 @@ fn scene(
                     notes.push(format!("{name} uses a system font in the copy."));
                 }
             }
-            SceneLayerKind::Solid { color } => {
+            SceneLayerKind::Solid { .. } => {
                 layer["kind"] = json!("shape");
-                layer["color"] = json!(hex(*color));
             }
             SceneLayerKind::Image {
                 texture_paths,
@@ -174,16 +175,31 @@ fn scene(
                     notes.push(format!("{name} has no base texture and is skipped."));
                     continue;
                 };
+                // Bake separate PNGs for distinct tints, but keep sharing the
+                // same original clip for every use of an embedded video.
+                let variant = *videos
+                    .get(path)
+                    .unwrap_or(&tint.to_array().map(f32::to_bits));
                 let media = images
-                    .entry(path.to_owned())
-                    .or_insert_with(|| texture(vfs, path, dest).map_err(|e| e.to_string()));
+                    .entry((path.to_owned(), variant))
+                    .or_insert_with(|| texture(vfs, path, dest, tint).map_err(|e| e.to_string()));
                 match media {
                     Ok((file, sprite)) => {
-                        layer["kind"] = json!(if file.ends_with(".mp4") {
-                            "video"
-                        } else {
-                            "image"
-                        });
+                        let video = file.ends_with(".mp4");
+                        if video {
+                            videos.insert(path.to_owned(), variant);
+                        }
+                        layer["kind"] = json!(if video { "video" } else { "image" });
+                        if video && tint != Vec3::ONE {
+                            notes.push(format!("{name} keeps its original video without tint or brightness adjustments."));
+                        }
+                        if truongpaper_renderer::scene_renderer::is_color_blend_mode(
+                            l.color_blend_mode,
+                        ) {
+                            notes.push(format!(
+                                "{name} does not retain its backdrop color blend mode."
+                            ));
+                        }
                         layer["asset"] = json!(file);
                         layer["fit"] = json!("stretch");
                         if *sprite {
@@ -291,7 +307,12 @@ fn pose(layer: &SceneLayer, graph: &SceneGraph) -> Value {
         "opacity":layer.alpha.clamp(0.,1.)*100.})
 }
 
-fn texture(vfs: &WeVirtualFileSystem, path: &str, dest: Option<&Path>) -> Result<(String, bool)> {
+fn texture(
+    vfs: &WeVirtualFileSystem,
+    path: &str,
+    dest: Option<&Path>,
+    tint: Vec3,
+) -> Result<(String, bool)> {
     let file = vfs.open_asset(path)?;
     let len = file.size();
     ensure!(len <= 512 * 1024 * 1024, "texture exceeds 512 MB");
@@ -338,18 +359,24 @@ fn texture(vfs: &WeVirtualFileSystem, path: &str, dest: Option<&Path>) -> Result
             )
         };
         let (x, y, cw, ch) = crop;
-        if cw > 0
+        let mut pixels = if cw > 0
             && ch > 0
             && x.saturating_add(cw) <= w
             && y.saturating_add(ch) <= h
             && (cw < w || ch < h)
         {
-            image::imageops::crop_imm(&pixels, x, y, cw, ch)
-                .to_image()
-                .save(output)?;
+            image::imageops::crop_imm(&pixels, x, y, cw, ch).to_image()
         } else {
-            pixels.save(output)?;
+            pixels
+        };
+        if tint != Vec3::ONE {
+            for pixel in pixels.pixels_mut() {
+                for (channel, multiplier) in pixel.0[..3].iter_mut().zip(tint.to_array()) {
+                    *channel = (f32::from(*channel) * multiplier).round().clamp(0., 255.) as u8;
+                }
+            }
         }
+        pixels.save(output)?;
     }
     Ok((name, sprite))
 }

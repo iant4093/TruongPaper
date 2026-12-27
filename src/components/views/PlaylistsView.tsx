@@ -2,11 +2,13 @@
 // View 3: "Unified Playlists & Rotation" View
 import React, { useRef, useState } from 'react';
 import { save as saveDialog } from '@tauri-apps/plugin-dialog';
+import { invoke } from '@tauri-apps/api/core';
 import { Download, Pencil, Plus, Save, Trash2, Upload } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
+import { usePlaylistDrafts } from '../../store/playlistDrafts';
 import { PLAYLIST_MODE_LABEL, ROTATION_INTERVALS, plural } from '../../lib/paperFormat';
 import { confirmAction, toast } from '../../store/feedback';
-import type { Playlist, WallpaperPreset } from '../../types/ipc';
+import type { Playlist, SavedAlbum, WallpaperPreset } from '../../types/ipc';
 import { SectionTitle, ViewHeader } from '../ui';
 import { PlaylistEditor, playlistIsValid } from '../PlaylistEditor';
 import { SkeletonList } from '../Skeleton';
@@ -19,6 +21,7 @@ export interface PlaylistExportFile {
   playlists: Playlist[];
   presets: WallpaperPreset[];
   albumSlugs: string[];
+  savedAlbums?: SavedAlbum[];
 }
 
 const newPlaylistId = () =>
@@ -28,7 +31,11 @@ const newPlaylistId = () =>
 
 export function parsePlaylistExport(raw: string): PlaylistExportFile {
   const data = JSON.parse(raw) as Partial<PlaylistExportFile>;
-  if (data.format !== 'truongpaper-playlists' || !Array.isArray(data.playlists)) {
+  if (
+    data?.format !== 'truongpaper-playlists' ||
+    data.version !== 1 ||
+    !Array.isArray(data.playlists)
+  ) {
     throw new Error('Not a TruongPaper playlist export file');
   }
   const playlists = data.playlists.filter(
@@ -37,18 +44,35 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
       typeof p.playlistId === 'string' &&
       typeof p.name === 'string' &&
       ['photos_only', 'workshop_only', 'mixed'].includes(p.mode) &&
-      typeof p.intervalSeconds === 'number' &&
-      Array.isArray(p.items),
+      !!p.name.trim() &&
+      p.name.trim().length <= 128 &&
+      Number.isSafeInteger(p.intervalSeconds) &&
+      p.intervalSeconds >= 0 &&
+      Array.isArray(p.items) &&
+      p.items.every(
+        (item) =>
+          item?.kind === 'photo_api_draw' ||
+          (item?.kind === 'workshop' && typeof item.wallpaperId === 'string' && !!item.wallpaperId),
+      ),
   );
+  if (
+    playlists.length !== data.playlists.length ||
+    (data.presets != null && !Array.isArray(data.presets)) ||
+    (data.albumSlugs != null &&
+      (!Array.isArray(data.albumSlugs) ||
+        data.albumSlugs.some((slug) => typeof slug !== 'string'))) ||
+    (data.savedAlbums != null && !Array.isArray(data.savedAlbums))
+  ) {
+    throw new Error('The playlist file contains invalid entries. Nothing was imported.');
+  }
   return {
     format: 'truongpaper-playlists',
     version: 1,
     exportedAt: Number(data.exportedAt ?? Date.now()),
     playlists,
-    presets: Array.isArray(data.presets) ? data.presets : [],
-    albumSlugs: Array.isArray(data.albumSlugs)
-      ? data.albumSlugs.filter((s) => typeof s === 'string')
-      : [],
+    presets: data.presets ?? [],
+    albumSlugs: data.albumSlugs ?? [],
+    savedAlbums: data.savedAlbums ?? [],
   };
 }
 
@@ -64,7 +88,7 @@ export const PlaylistsView: React.FC = () => {
   const savePlaylist = useAppStore((s) => s.savePlaylist);
   const exportPlaylistsFile = useAppStore((s) => s.exportPlaylists);
   const deletePlaylist = useAppStore((s) => s.deletePlaylist);
-  const addAlbum = useAppStore((s) => s.addAlbum);
+  const [importing, setImporting] = useState(false);
 
   /** Which displays currently play each playlist. */
   const usedBy = (playlistId: string) =>
@@ -72,26 +96,43 @@ export const PlaylistsView: React.FC = () => {
       .filter((m) => m.activeSource.kind === 'playlist' && m.activeSource.playlistId === playlistId)
       .map((m) => m.name);
 
-  const [draft, setDraft] = useState<Playlist | null>(null);
+  const drafts = usePlaylistDrafts((s) => s.drafts);
+  const { edit, discard } = usePlaylistDrafts.getState();
+  const [editingId, setEditingId] = useState<string | null>(() => Object.keys(drafts)[0] ?? null);
+  const [saving, setSaving] = useState(false);
+  const savedDraft = playlists.find((p) => p.playlistId === editingId);
+  const draft = editingId ? (drafts[editingId] ?? savedDraft) : undefined;
+  const unsaved = Object.values(drafts).filter(
+    (p) => !playlists.some((s) => s.playlistId === p.playlistId),
+  );
   const fileRef = useRef<HTMLInputElement | null>(null);
 
-  const startNewPlaylist = () =>
-    setDraft({
-      playlistId: newPlaylistId(),
+  const startNewPlaylist = () => {
+    const playlistId = newPlaylistId();
+    setEditingId(playlistId);
+    edit({
+      playlistId,
       name: 'New playlist',
       mode: 'mixed',
-      intervalSeconds: settings?.rotationIntervalSeconds || 1800,
+      intervalSeconds: settings?.rotationIntervalSeconds ?? 1800,
       items: [{ kind: 'photo_api_draw' }],
     });
+  };
 
   const saveDraft = async () => {
-    if (!draft) return;
+    if (!draft || saving) return;
+    setSaving(true);
     try {
       const saved = await savePlaylist(draft);
-      setDraft(null);
+      discard(draft.playlistId, draft);
+      if (!usePlaylistDrafts.getState().drafts[draft.playlistId]) {
+        setEditingId((id) => (id === draft.playlistId ? null : id));
+      }
       toast.success(`Saved playlist “${saved.name}”. Set it from Library.`);
     } catch (err) {
       toast.error(err);
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -107,7 +148,8 @@ export const PlaylistsView: React.FC = () => {
     if (!ok) return;
     try {
       await deletePlaylist(p.playlistId);
-      if (draft?.playlistId === p.playlistId) setDraft(null);
+      discard(p.playlistId);
+      setEditingId((id) => (id === p.playlistId ? null : id));
       toast.info(`Deleted “${p.name}”`, async () => {
         await savePlaylist(p);
       });
@@ -131,6 +173,7 @@ export const PlaylistsView: React.FC = () => {
         .filter(([id]) => referenced.has(id))
         .flatMap(([, list]) => list),
       albumSlugs: savedAlbums.map((a) => a.albumSlug),
+      savedAlbums,
     };
     try {
       const path = await saveDialog({
@@ -148,19 +191,48 @@ export const PlaylistsView: React.FC = () => {
 
   const importPlaylists = async (fileList: FileList | null) => {
     const file = fileList?.[0];
-    if (!file) return;
+    if (!file || importing) return;
+    setImporting(true);
     try {
       const parsed = parsePlaylistExport(await file.text());
-      for (const p of parsed.playlists) await savePlaylist(p);
-      for (const slug of parsed.albumSlugs) {
-        if (!savedAlbums.some((a) => a.albumSlug === slug)) await addAlbum(slug);
+      const reserved = new Set([
+        ...useAppStore.getState().playlists.map((p) => p.playlistId),
+        ...Object.keys(usePlaylistDrafts.getState().drafts),
+      ]);
+      const collisions = parsed.playlists.filter((p) => reserved.has(p.playlistId));
+      if (collisions.length) {
+        if (
+          !(await confirmAction(
+            'Keep existing playlists and load copies?',
+            'Load copies',
+            `${plural(collisions.length, 'playlist')} already in use. Your originals and unsaved edits will stay unchanged.`,
+            'primary',
+          ))
+        )
+          return;
+        for (const p of collisions) {
+          p.playlistId = newPlaylistId();
+          p.name = `${p.name.slice(0, 120)} (copy)`;
+        }
       }
-      toast.success(
-        `Loaded ${plural(parsed.playlists.length, 'playlist')} and ${plural(parsed.albumSlugs.length, 'album')}`,
+      const result = await invoke<{ albums: number; presets: number; skippedPresets: number }>(
+        'playlist_import',
+        { bundle: parsed },
       );
+      const summary = `Loaded ${plural(parsed.playlists.length, 'playlist')}, ${plural(result.albums, 'album')} and ${plural(result.presets, 'preset')}.`;
+      if (result.skippedPresets) {
+        toast.info(
+          `${summary} Skipped ${plural(result.skippedPresets, 'preset')} for unavailable wallpapers or existing presets.`,
+        );
+      } else toast.success(summary);
+      await useAppStore
+        .getState()
+        .refreshAll()
+        .catch((err) => toast.error(err, 'Playlists imported, but Studio could not refresh'));
     } catch (err) {
       toast.error(err);
     } finally {
+      setImporting(false);
       if (fileRef.current) fileRef.current.value = '';
     }
   };
@@ -179,7 +251,12 @@ export const PlaylistsView: React.FC = () => {
             <button type="button" className="button" onClick={() => void exportPlaylists()}>
               <Download size={14} /> Save playlists to a file
             </button>
-            <button type="button" className="button" onClick={() => fileRef.current?.click()}>
+            <button
+              type="button"
+              className="button"
+              disabled={importing}
+              onClick={() => fileRef.current?.click()}
+            >
               <Upload size={14} /> Load playlists from a file
             </button>
             <input
@@ -204,7 +281,10 @@ export const PlaylistsView: React.FC = () => {
               className={`card playlist-row row-enter${leaving ? ' is-leaving' : ''}`}
             >
               <div className="playlist-row-main">
-                <div className="playlist-name">{p.name}</div>
+                <div className="playlist-name">
+                  {p.name}
+                  {drafts[p.playlistId] && ' · Unsaved edits'}
+                </div>
                 <div className="view-subtitle" style={{ marginTop: 2 }}>
                   {PLAYLIST_MODE_LABEL[p.mode]} · {plural(p.items.length, 'item')} ·{' '}
                   {intervalLabel(p.intervalSeconds)}
@@ -217,7 +297,7 @@ export const PlaylistsView: React.FC = () => {
                 type="button"
                 className="button"
                 aria-label={`Edit ${p.name}`}
-                onClick={() => setDraft(JSON.parse(JSON.stringify(p)) as Playlist)}
+                onClick={() => setEditingId(p.playlistId)}
               >
                 <Pencil size={13} /> Edit
               </button>
@@ -232,6 +312,18 @@ export const PlaylistsView: React.FC = () => {
             </div>
           );
         })}
+        {unsaved
+          .filter((p) => p.playlistId !== editingId)
+          .map((p) => (
+            <button
+              key={p.playlistId}
+              type="button"
+              className="button"
+              onClick={() => setEditingId(p.playlistId)}
+            >
+              Continue editing {p.name || 'untitled playlist'}
+            </button>
+          ))}
         {playlists.length === 0 &&
           !draft &&
           !loaded &&
@@ -266,17 +358,33 @@ export const PlaylistsView: React.FC = () => {
 
       {draft && (
         <div className="card" style={{ padding: 16, marginTop: 12 }}>
-          <PlaylistEditor value={draft} onChange={setDraft} />
+          <PlaylistEditor
+            key={draft.playlistId}
+            value={draft}
+            onChange={(next) => {
+              if (savedDraft && JSON.stringify(next) === JSON.stringify(savedDraft))
+                discard(next.playlistId);
+              else edit(next);
+            }}
+          />
           <div style={{ display: 'flex', gap: 8, marginTop: 14 }}>
             <button
               type="button"
               className="button button-primary"
-              disabled={!playlistIsValid(draft)}
+              disabled={saving || !playlistIsValid(draft)}
               onClick={() => void saveDraft()}
             >
               <Save size={14} /> Save playlist
             </button>
-            <button type="button" className="button" onClick={() => setDraft(null)}>
+            <button
+              type="button"
+              className="button"
+              disabled={saving}
+              onClick={() => {
+                discard(draft.playlistId);
+                setEditingId(null);
+              }}
+            >
               Cancel
             </button>
           </div>

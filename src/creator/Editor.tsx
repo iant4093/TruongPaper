@@ -97,6 +97,8 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
   const [tour, setTour] = useState(session.tutorial ?? false);
   const {
     doc,
+    current,
+    leaving,
     dir,
     change,
     step,
@@ -109,7 +111,8 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
     discard,
     backupFailed,
     missingFiles,
-    allowPreview,
+    painter,
+    fullPreviewTime,
   } = useProject(session, canvas);
   const [ids, pick] = useState<string[]>([]);
   const [solo, soloLayers] = useState<string[]>([]);
@@ -148,7 +151,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
   );
   const missing = useMemo(() => missingMedia(doc, missingFiles), [doc, missingFiles]);
   const broken = doc.layers.find((l) => l.asset && missing.includes(l.asset));
-  allowPreview.current = !preview && !solo.length && !broken;
+  fullPreviewTime.current = preview || solo.length ? time : null;
   const stageDoc = useMemo(() => {
     const visible = missing.length
       ? { ...doc, layers: doc.layers.filter((l) => !l.asset || !missing.includes(l.asset)) }
@@ -366,6 +369,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
   }
   const leave = () =>
     void run('Save', async () => {
+      leaving.current = true;
       const unused = new Set(addedMedia.current);
       try {
         await flush();
@@ -378,8 +382,10 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
             'Discard changes',
             'Stay in Creator to retry, or return to projects and lose unsaved edits.',
           ))
-        )
+        ) {
+          leaving.current = false;
           return;
+        }
         discard();
         // Recovered drafts and imported copies can contain media from before
         // this session that never made it into a committed document.
@@ -418,9 +424,9 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
   const addFiles = async (paths: string[], existing?: Layer) => {
     const relink = existing?.asset && missing.includes(existing.asset);
     if (!broken && !dir) await flush();
-    let count = doc.layers.length;
     for (const path of paths) {
-      if (!existing && count >= MAX_LAYERS)
+      const before = current();
+      if (!existing && before.layers.length >= MAX_LAYERS)
         throw new Error('This wallpaper has reached the layer limit.');
       const ext = path.split('.').pop()?.toLowerCase() ?? '';
       const kind = imageTypes.includes(ext) ? 'image' : videoTypes.includes(ext) ? 'video' : null;
@@ -430,7 +436,19 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
       const asset = await invoke<string>('creator_add_asset', {
         wallpaperId: session.wallpaperId,
         path,
+        retained: before.layers.flatMap((l) =>
+          l.asset && (relink ? l.asset !== existing?.asset : l.id !== existing?.id)
+            ? [l.asset]
+            : [],
+        ),
       });
+      if (current() !== before) {
+        await invoke('creator_release_media', {
+          wallpaperId: session.wallpaperId,
+          candidates: [asset],
+        });
+        throw new Error('The project changed during import. Try adding the media again.');
+      }
       addedMedia.current.add(asset);
       if (relink && existing) {
         edit((p) => ({
@@ -449,8 +467,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
           .pop()
           ?.replace(/\.[^.]+$/, '')
           .slice(0, 80) || 'Media';
-      addLayer(layerOf(kind, doc, { name, asset }));
-      count++;
+      addLayer(layerOf(kind, before, { name, asset }));
     }
   };
   const add = (kind: Kind, existing?: Layer) => {
@@ -622,6 +639,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
             <input
               className="cr-title"
               aria-label="Project title"
+              disabled={!!busy}
               maxLength={96}
               value={doc.title}
               placeholder="Untitled wallpaper"
@@ -652,7 +670,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
               title={'Undo (' + mod + ' Z)'}
               aria-label="Undo"
               onClick={() => moveHistory(false)}
-              disabled={!canUndo}
+              disabled={!canUndo || !!busy}
             >
               <Undo2 size={16} />
             </button>
@@ -661,7 +679,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
               title={'Redo (' + mod + ' Shift Z)'}
               aria-label="Redo"
               onClick={() => moveHistory(true)}
-              disabled={!canRedo}
+              disabled={!canRedo || !!busy}
             >
               <Redo2 size={16} />
             </button>
@@ -773,7 +791,8 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
             <strong>
               {missing.length} missing {missing.length === 1 ? 'file' : 'files'}
             </strong>{' '}
-            · {broken.name} ({broken.kind}). Relink or remove affected layers to resume saving.
+            · {broken.name} ({broken.kind}). Check for missing or empty media and the 4 GB limit.
+            Relink or remove affected layers to resume saving.
           </span>
           <button className="button" disabled={!!busy} onClick={() => add(broken.kind, broken)}>
             Relink
@@ -908,6 +927,8 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
           )}
           <Stage
             doc={stageDoc}
+            painter={painter}
+            preserveMedia={preview || !!solo.length}
             selected={selected}
             layer={layer}
             preview={preview}

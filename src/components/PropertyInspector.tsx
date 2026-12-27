@@ -231,45 +231,51 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           />
         </section>
       )}
-      <section>
-        <h4>Playback &amp; audio</h4>
-        <label className="property-field">
-          <span className="property-row">
-            <span>Master Volume</span>
-            <span className="property-value" aria-hidden="true">
-              {Math.round(adjustments.volume * 100)}%
+      {String(project.type).trim().toLowerCase() === 'application' ? (
+        <p className="view-subtitle" role="note">
+          This program controls its own playback. Use the Windows volume mixer for sound.
+        </p>
+      ) : (
+        <section>
+          <h4>Playback &amp; audio</h4>
+          <label className="property-field">
+            <span className="property-row">
+              <span>Master Volume</span>
+              <span className="property-value" aria-hidden="true">
+                {Math.round(adjustments.volume * 100)}%
+              </span>
             </span>
-          </span>
-          <input
-            type="range"
-            className="slider"
-            min={0}
-            max={1}
-            step={0.01}
-            value={adjustments.volume}
-            onChange={(e) => handleAdjustmentChange({ volume: Number(e.target.value) })}
-            {...flushHandlers}
-          />
-        </label>
-        <label className="property-field">
-          <span className="property-row">
-            <span>Playback Speed</span>
-            <span className="property-value" aria-hidden="true">
-              {adjustments.playbackSpeed.toFixed(2)}x
+            <input
+              type="range"
+              className="slider"
+              min={0}
+              max={1}
+              step={0.01}
+              value={adjustments.volume}
+              onChange={(e) => handleAdjustmentChange({ volume: Number(e.target.value) })}
+              {...flushHandlers}
+            />
+          </label>
+          <label className="property-field">
+            <span className="property-row">
+              <span>Playback Speed</span>
+              <span className="property-value" aria-hidden="true">
+                {adjustments.playbackSpeed.toFixed(2)}x
+              </span>
             </span>
-          </span>
-          <input
-            type="range"
-            className="slider"
-            min={0.1}
-            max={Math.max(2, adjustments.playbackSpeed)}
-            step={0.05}
-            value={adjustments.playbackSpeed}
-            onChange={(e) => handleAdjustmentChange({ playbackSpeed: Number(e.target.value) })}
-            {...flushHandlers}
-          />
-        </label>
-      </section>
+            <input
+              type="range"
+              className="slider"
+              min={0.1}
+              max={Math.max(2, adjustments.playbackSpeed)}
+              step={0.05}
+              value={adjustments.playbackSpeed}
+              onChange={(e) => handleAdjustmentChange({ playbackSpeed: Number(e.target.value) })}
+              {...flushHandlers}
+            />
+          </label>
+        </section>
+      )}
 
       {/* Auto-Generated project.json Properties */}
       {sortedProperties.length > 0 && (

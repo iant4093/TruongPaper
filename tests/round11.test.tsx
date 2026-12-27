@@ -24,7 +24,9 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
 import { useModalFocus } from '../src/lib/useModalFocus';
 import { SteamAuthModal } from '../src/components/SteamAuthModal';
 import { PresetBar } from '../src/components/PresetBar';
-import { PlaylistsView } from '../src/components/views/PlaylistsView';
+import { parsePlaylistExport, PlaylistsView } from '../src/components/views/PlaylistsView';
+import { removeWallpaperFromDrafts, usePlaylistDrafts } from '../src/store/playlistDrafts';
+import type { Playlist } from '../src/types/ipc';
 import { useAppStore } from '../src/store/useAppStore';
 import { useFeedback } from '../src/store/feedback';
 
@@ -34,6 +36,7 @@ beforeEach(() => {
   invokeMock.mockClear();
   saveMock.mockClear();
   useAppStore.setState(initial, true);
+  usePlaylistDrafts.setState({ drafts: {} });
   useFeedback.setState({ toasts: [] });
 });
 afterEach(() => cleanup());
@@ -151,13 +154,77 @@ describe('PresetBar', () => {
 });
 
 describe('Playlist export', () => {
-  const playlist = {
+  const playlist: Playlist = {
     playlistId: 'pl1',
     name: 'Mix',
     mode: 'mixed',
     intervalSeconds: 60,
     items: [{ kind: 'photo_api_draw' }],
   };
+
+  it('does not silently import just the valid rows of a broken export', () => {
+    expect(() =>
+      parsePlaylistExport(
+        JSON.stringify({
+          format: 'truongpaper-playlists',
+          version: 1,
+          playlists: [playlist, { ...playlist, name: '' }],
+        }),
+      ),
+    ).toThrow(/Nothing was imported/);
+  });
+
+  it('keeps newer edits on late save completion and removes deleted wallpaper references', () => {
+    const { edit, discard } = usePlaylistDrafts.getState();
+    edit(playlist);
+    edit({
+      ...playlist,
+      name: 'New name',
+      items: [...playlist.items, { kind: 'workshop', wallpaperId: 'deleted' }],
+    });
+    discard(playlist.playlistId, playlist);
+    removeWallpaperFromDrafts('deleted');
+    expect(usePlaylistDrafts.getState().drafts.pl1).toEqual({ ...playlist, name: 'New name' });
+  });
+
+  it('imports a confirmed copy in one command and reports unavailable presets', async () => {
+    const refreshAll = vi.fn(async () => {});
+    useAppStore.setState({ playlists: [playlist], refreshAll });
+    invokeMock.mockResolvedValueOnce({ albums: 0, presets: 0, skippedPresets: 1 });
+    render(<PlaylistsView />);
+    const file = {
+      text: async () =>
+        JSON.stringify({
+          format: 'truongpaper-playlists',
+          version: 1,
+          playlists: [{ ...playlist, intervalSeconds: 0 }],
+          presets: [{ presetId: 'p1', wallpaperId: 'unavailable' }],
+        }),
+    };
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText('Import playlist file'), {
+        target: { files: [file] },
+      });
+    });
+    expect(useFeedback.getState().confirm?.confirmLabel).toBe('Load copies');
+    expect(invokeMock).not.toHaveBeenCalled();
+    await act(async () => useFeedback.getState().answer(true));
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith('playlist_import', {
+      bundle: expect.objectContaining({
+        playlists: [
+          {
+            ...playlist,
+            playlistId: expect.not.stringMatching(/^pl1$/),
+            name: 'Mix (copy)',
+            intervalSeconds: 0,
+          },
+        ],
+        presets: [{ presetId: 'p1', wallpaperId: 'unavailable' }],
+      }),
+    });
+    expect(refreshAll).toHaveBeenCalledOnce();
+    expect(useFeedback.getState().toasts.at(-1)?.message).toContain('Skipped 1 preset');
+  });
 
   it('writes through the save dialog and a backend command', async () => {
     useAppStore.setState({ playlists: [playlist as never] });

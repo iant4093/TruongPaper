@@ -976,8 +976,14 @@ pub fn sync_photo_deck(
             ],
         )?;
         tx.execute(
-            "UPDATE photos_cache SET shuffle_order = ?1 WHERE id = ?2",
-            params![sort_order, entry.id],
+            "UPDATE photos_cache SET shuffle_order = ?1, featured = ?3, album_slug = ?4, album_url = ?5
+             WHERE id = ?2",
+            params![sort_order, entry.id, entry.featured, entry.album_slug, entry.album_url],
+        )?;
+        // History participates in the same featured/album exhaustion filter. Keep timestamps.
+        tx.execute(
+            "UPDATE photos_history SET featured = ?2, album_slug = ?3 WHERE photo_id = ?1",
+            params![entry.id, entry.featured, entry.album_slug],
         )?;
     }
 
@@ -1183,7 +1189,7 @@ pub fn cached_bytes_total(conn: &Connection) -> CoreResult<u64> {
 /// Chooses which files must go to fit `incoming_bytes` under `max_cache_bytes`: oldest
 /// already-shown, non-favorite, non-displayed first. Then photos shown before whose history was
 /// cleared (an exhausted filter starting over, possibly since switched away from), oldest first.
-/// Never-shown (queued) photos are never chosen.
+/// Reclaim unshown files last, starting with old queues from inactive filters.
 pub fn plan_cache_eviction(
     conn: &Connection,
     app_data_dir: &Path,
@@ -1191,7 +1197,7 @@ pub fn plan_cache_eviction(
     max_cache_bytes: u64,
     currently_displayed_ids: &[String],
 ) -> CoreResult<Vec<(String, PathBuf)>> {
-    let current_bytes = evictable_cache_bytes(conn)?;
+    let current_bytes = cached_bytes_total(conn)?;
     if current_bytes.saturating_add(incoming_bytes) <= max_cache_bytes {
         return Ok(Vec::new());
     }
@@ -1203,8 +1209,11 @@ pub fn plan_cache_eviction(
         "SELECT id, file_path, bytes FROM photos_cache
          WHERE file_present = 1
            AND is_favorite = 0
-           AND last_shown_at IS NOT NULL
-         ORDER BY id NOT IN (SELECT photo_id FROM photos_history), last_shown_at ASC",
+           AND NOT EXISTS (SELECT 1 FROM monitor_assignments WHERE current_photo_id = photos_cache.id)
+         ORDER BY last_shown_at IS NULL,
+                  id NOT IN (SELECT photo_id FROM photos_history),
+                  CASE WHEN last_shown_at IS NULL THEN id IN (SELECT photo_id FROM photo_deck) END,
+                  last_shown_at ASC, downloaded_at ASC, id",
     )?;
     let candidates = stmt
         .query_map([], |r| {
@@ -1284,25 +1293,22 @@ pub fn evict_old_cached_files_preserving_history_unlocked(
             currently_displayed_ids,
         )?
     };
+    remove_evictable_files(db, plan)
+}
+
+/// Clear Cache and budget eviction share the same last-moment protection check.
+pub fn remove_evictable_files(
+    db: &Arc<Mutex<Connection>>,
+    plan: Vec<(String, PathBuf)>,
+) -> CoreResult<Vec<String>> {
     let mut evicted = Vec::with_capacity(plan.len());
     for (id, path) in plan {
-        // The plan is a snapshot; a photo may have been favorited or put on screen since.
-        // Re-check against fresh state under the lock and flip `file_present` in the same
-        // critical section, so nothing can pick the file once it is condemned.
-        let claimed = {
-            let conn = db.lock();
-            let mut displayed = list_displayed_photo_ids(&conn)?;
-            displayed.extend(currently_displayed_ids.iter().cloned());
-            if displayed.contains(&id) {
-                false
-            } else {
-                conn.execute(
-                    "UPDATE photos_cache SET file_present = 0
-                     WHERE id = ?1 AND file_present = 1 AND is_favorite = 0",
-                    params![id],
-                )? > 0
-            }
-        };
+        let claimed = db.lock().execute(
+            "UPDATE photos_cache SET file_present = 0
+             WHERE id = ?1 AND file_present = 1 AND is_favorite = 0
+               AND NOT EXISTS (SELECT 1 FROM monitor_assignments WHERE current_photo_id = ?1)",
+            params![id],
+        )? > 0;
         if claimed {
             remove_cached_photo_files(&path);
             evicted.push(id);
@@ -1411,7 +1417,8 @@ pub fn current_photo_by_monitor(
     let mut stmt = conn.prepare(
         "SELECT m.monitor_id, p.id, p.album_slug, p.album_url, p.file_path, p.width, p.height,
                 p.bytes, p.featured, p.is_favorite, p.downloaded_at, p.last_shown_at
-         FROM monitor_assignments m LEFT JOIN photos_cache p ON p.id = m.current_photo_id",
+         FROM monitor_assignments m LEFT JOIN photos_cache p ON p.id = m.current_photo_id
+         AND p.file_present = 1 AND p.id NOT IN (SELECT photo_id FROM photos_blacklist)",
     )?;
     let rows = stmt.query_map([], |r| {
         let monitor_id: String = r.get(0)?;
@@ -2062,12 +2069,12 @@ mod tests {
         }
         set_favorite(&conn, "fav", true).unwrap();
 
-        // Evictable bytes = 400 (queued + old + mid + shown_now); budget 250, incoming 100 => free 250.
+        // All 500 bytes count against the limit, including favorites. Oldest shown files go first.
         let evicted = evict_old_cached_files_preserving_history(
             &conn,
             &dir.0,
             100,
-            250,
+            400,
             &["shown_now".to_string()],
         )
         .unwrap();
@@ -2122,6 +2129,30 @@ mod tests {
         );
         for id in ["reset_new", "queued"] {
             assert!(get_cached_photo(&conn, id).unwrap().unwrap().file_present);
+        }
+    }
+
+    #[test]
+    fn cache_limit_can_reclaim_unused_old_albums_but_not_displayed_photos_or_favorites() {
+        let mut conn = db();
+        let dir = TempDir::new();
+        for id in ["favorite", "displayed", "inactive", "ready"] {
+            add(&conn, &dir, &photo(id, "s", 100, 100, 100, 1));
+        }
+        set_favorite(&conn, "favorite", true).unwrap();
+        assign_photo_to_monitor(&conn, "offline", "displayed").unwrap();
+        sync_photo_deck(&mut conn, &filter().deck_key(), &[deck_entry("ready")], 1).unwrap();
+        let shared = Arc::new(Mutex::new(conn));
+        let removed =
+            evict_old_cached_files_preserving_history_unlocked(&shared, &dir.0, 100, 400, &[])
+                .unwrap();
+        assert_eq!(removed, ["inactive"]);
+        let plan = plan_clear_cache(&shared.lock(), &dir.0, &[]).unwrap();
+        set_favorite(&shared.lock(), "ready", true).unwrap();
+        assert!(remove_evictable_files(&shared, plan).unwrap().is_empty());
+        assert_eq!(cached_bytes_total(&shared.lock()).unwrap(), 300);
+        for id in ["ready", "displayed", "favorite"] {
+            assert!(dir.0.join(format!("wallpapers/photos/{id}.jpg")).is_file());
         }
     }
 
@@ -2286,6 +2317,33 @@ mod tests {
     }
 
     #[test]
+    fn catalog_refresh_updates_the_featured_picker_and_history_in_place() {
+        let mut conn = db();
+        let dir = TempDir::new();
+        let mut f = filter();
+        f.featured_only = true;
+        for id in ["ready", "seen"] {
+            add(&conn, &dir, &photo(id, "old", 100, 100, 100, 1));
+        }
+        mark_photo_shown(&mut conn, "seen").unwrap();
+        let before = get_history_entry(&conn, "seen").unwrap().unwrap();
+        assert!(pop_next_queued_photo(&conn, &dir.0, &f).unwrap().is_none());
+        let entries = ["ready", "seen"].map(|id| DeckPhotoEntry {
+            featured: true,
+            ..deck_entry(id)
+        });
+        sync_photo_deck(&mut conn, &f.deck_key(), &entries, 2).unwrap();
+        assert_eq!(
+            pop_next_queued_photo(&conn, &dir.0, &f).unwrap().unwrap().0,
+            "ready"
+        );
+        let updated = get_history_entry(&conn, "seen").unwrap().unwrap();
+        assert!(updated.featured);
+        assert_eq!(updated.album_slug, "s");
+        assert_eq!(updated.last_shown_at, before.last_shown_at);
+    }
+
+    #[test]
     fn deck_key_includes_the_width_tier_and_other_decks_are_pruned() {
         let mut conn = db();
         let mut f = filter();
@@ -2351,6 +2409,14 @@ mod tests {
 
     #[test]
     fn new_installs_start_on_featured_and_earlier_ones_keep_all_photos() {
+        let fresh = db();
+        save_photo_filter(&fresh, FilterMode::Featured, true).unwrap();
+        // On subsequent launches this profile also counts as an existing install.
+        assert!(!keep_all_photos_pool_of_earlier_install(&fresh).unwrap());
+        let retained = load_photo_settings(&fresh).unwrap();
+        assert_eq!(retained.filter_mode, FilterMode::Featured);
+        assert!(retained.featured_only);
+
         let conn = db();
         assert_eq!(
             load_photo_settings(&conn).unwrap().filter_mode,

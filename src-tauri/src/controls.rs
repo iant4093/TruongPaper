@@ -95,8 +95,8 @@ pub fn validate_volume(volume: f32) -> Result<f32, String> {
 
 /// Moves per-display data stored under an old monitor id to its new id, for each
 /// `(old, new)` pair: the display's wallpaper, playlist position, pause and volume. Data already
-/// stored under the new id wins. Used once at startup on Windows, where ids moved from GDI
-/// names (`\\.\DISPLAY5`) to stable monitor ids.
+/// stored under the new id wins. Used at startup when switching from a Windows GDI name
+/// or a macOS display name to a persistent panel ID.
 pub fn migrate_monitor_ids(conn: &Connection, renames: &[(String, String)]) -> CoreResult<usize> {
     let mut moved = 0;
     let mut pause = load_pause(conn);
@@ -130,8 +130,11 @@ pub fn migrate_monitor_ids(conn: &Connection, renames: &[(String, String)]) -> C
     Ok(moved + usize::from(pause_changed) + usize::from(volumes_changed))
 }
 
-/// `(GDI name, stable id)` for every connected Windows display whose id changed.
-pub fn legacy_monitor_id_renames() -> Vec<(String, String)> {
+/// Old display name and stable ID for every connected panel whose ID changed.
+pub fn legacy_monitor_id_renames(_app: &AppHandle) -> Vec<(String, String)> {
+    #[cfg(target_os = "macos")]
+    return crate::commands::monitor::mac_legacy_monitor_ids(_app);
+    #[cfg(not(target_os = "macos"))]
     truongpaper_platform::display_identity::display_identities()
         .into_iter()
         .filter(|d| d.gdi_name != d.stable_id)
@@ -235,17 +238,29 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
     if !live_monitors(app).iter().any(|m| m.id == monitor_id) {
         return Err(format!("Monitor '{monitor_id}' is not connected"));
     }
+    let target = state.host.route_apply(monitor_id, true);
+    let monitor_id = target.as_str();
     let source = crate::db::monitor_sources(&state.db.lock())?
         .remove(monitor_id)
         .unwrap_or_default();
     match source {
         WallpaperSource::PhotoApi => {
-            rotate_photo_next(app, &photo, Some(monitor_id.to_string())).await?;
+            rotate_photo_next(app, &photo, Some(monitor_id.to_string()), true).await?;
             crate::scheduler::note_manual_rotation(Some(monitor_id), false);
             Ok(())
         }
         WallpaperSource::Playlist { .. } => {
+            let ticket = crate::commands::monitor::take_apply_ticket(monitor_id);
+            let _apply = crate::commands::monitor::lock_monitor_apply(monitor_id).await;
+            if crate::commands::monitor::apply_version(monitor_id) != ticket {
+                return Ok(());
+            }
+            let conn = state.db.lock();
+            if crate::db::monitor_sources(&conn)?.get(monitor_id) != Some(&source) {
+                return Ok(());
+            }
             crate::scheduler::request_next(monitor_id);
+            crate::commands::backup::forget_pending_display(&conn, monitor_id);
             Ok(())
         }
         WallpaperSource::Workshop { .. } => {

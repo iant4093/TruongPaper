@@ -86,6 +86,16 @@ const SAMPLE_ARGS: Record<string, Record<string, unknown>> = {
       items: [{ kind: 'photo_api_draw' }],
     },
   },
+  playlist_import: {
+    bundle: {
+      format: 'truongpaper-playlists',
+      version: 1,
+      playlists: [],
+      albumSlugs: [],
+      savedAlbums: [],
+      presets: [],
+    },
+  },
   settings_update: { settings: { fpsCap: 120 } },
 };
 

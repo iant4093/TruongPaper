@@ -274,7 +274,7 @@ pub fn parse_vec4_or(raw: &str, default: Vec4) -> Vec4 {
 
 /// Parses a `scene.json` document.
 pub fn parse_scene_json(json: &str) -> serde_json::Result<SceneFile> {
-    serde_json::from_str(json)
+    serde_json::from_str(json.strip_prefix('\u{feff}').unwrap_or(json))
 }
 
 /// Parses a JSON object of user-property values into a [`UserPropertyMap`].
@@ -739,6 +739,14 @@ mod tests {
         ],
         "version": 3
     }"#;
+
+    #[test]
+    fn scenes_allow_a_single_leading_utf8_bom() {
+        let scene = r#"{"general":{"orthogonalprojection":{"width":64,"height":64}},"objects":[]}"#;
+        assert!(parse_scene_json(&format!("\u{feff}{scene}")).is_ok());
+        assert!(parse_scene_json("\u{feff}{bad").is_err());
+        assert!(parse_scene_json(&format!("\u{feff}\u{feff}{scene}")).is_err());
+    }
 
     #[test]
     fn parses_realistic_scene_json() {

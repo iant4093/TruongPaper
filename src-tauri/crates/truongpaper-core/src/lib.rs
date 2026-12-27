@@ -427,6 +427,12 @@ pub fn open_and_initialize_db(db_path: &Path) -> rusqlite::Result<Connection> {
         backup_before_migration(&conn, db_path, version);
     }
     migrate(&mut conn)?;
+    // Earlier releases could leave a hidden photo assigned when rotation failed.
+    conn.execute(
+        "UPDATE monitor_assignments SET current_photo_id = NULL
+         WHERE current_photo_id IN (SELECT photo_id FROM photos_blacklist)",
+        [],
+    )?;
     Ok(conn)
 }
 
@@ -669,6 +675,27 @@ mod tests {
             .unwrap();
         assert_eq!(n, 1);
         assert!(path.with_file_name("truongpaper.db.bak-v1").exists());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn reopening_repairs_only_hidden_photo_assignments() {
+        let path = temp_db_path("hidden");
+        {
+            let conn = open_and_initialize_db(&path).unwrap();
+            assign_photo_to_monitor(&conn, "A", "hidden").unwrap();
+            assign_photo_to_monitor(&conn, "B", "kept").unwrap();
+            conn.execute(
+                "INSERT INTO photos_blacklist VALUES ('hidden', 'album', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let conn = open_and_initialize_db(&path).unwrap();
+        assert!(monitors_showing_photo(&conn, "hidden").unwrap().is_empty());
+        assert_eq!(monitors_showing_photo(&conn, "kept").unwrap(), ["B"]);
+        assert_eq!(blacklist_count(&conn).unwrap(), 1);
+        drop(conn);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

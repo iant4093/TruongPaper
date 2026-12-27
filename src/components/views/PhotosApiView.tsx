@@ -290,8 +290,10 @@ export const PhotosApiView: React.FC = () => {
   const [queueShown, setQueueShown] = useState(TILE_PAGE);
   const favoritesSection = useRef<HTMLElement>(null);
   const catalogSection = useRef<HTMLDivElement>(null);
+  const albumField = useRef<HTMLInputElement>(null);
 
   const mode = photoStatus?.filterMode ?? 'featured';
+  const noAlbums = photoStatus?.noAlbumsSelected;
   const featuredOnly = photoStatus?.featuredOnly ?? false;
   const downloadsPerDay =
     settings?.photoDownloadsPerDay ??
@@ -382,10 +384,16 @@ export const PhotosApiView: React.FC = () => {
   };
   const onPhotos = activeMonitor?.activeSource.kind === 'photo_api';
   const hide = (photo: PhotoItem) =>
-    runPhotoAction(
-      () => blacklistAndSkipPhoto(photo.id),
-      'Photo hidden. “Show all photos again” in Storage brings hidden photos back.',
-    );
+    runPhotoAction(async () => {
+      const waiting = await blacklistAndSkipPhoto(photo.id);
+      if (waiting) {
+        toast.info('Photo hidden. The system wallpaper will show until another photo is ready.');
+      } else {
+        toast.success(
+          'Photo hidden. “Show all photos again” in Storage brings hidden photos back.',
+        );
+      }
+    });
   const clearCache = async () => {
     if (
       !(await confirmAction(
@@ -496,7 +504,7 @@ export const PhotosApiView: React.FC = () => {
               <button
                 type="button"
                 className="button"
-                disabled={!activeMonitorId || photoActionPending}
+                disabled={!activeMonitorId || photoActionPending || noAlbums}
                 onClick={() => void runPhotoAction(() => rotateNextPhoto(activeMonitorId))}
               >
                 <SkipForward size={14} /> Next photo
@@ -534,7 +542,12 @@ export const PhotosApiView: React.FC = () => {
           </div>
         </div>
       ) : (
-        <div className="view-subtitle">No photo on this display yet.</div>
+        <div className="view-subtitle">
+          {onPhotos ||
+          (activeMonitor?.activeSource.kind === 'playlist' && !activeMonitor.activeWallpaperId)
+            ? 'Showing the system wallpaper until a photo is ready.'
+            : 'No photo on this display yet.'}
+        </div>
       )}
 
       {/* Filter Controls Card */}
@@ -551,6 +564,18 @@ export const PhotosApiView: React.FC = () => {
         />
         {mode === 'albums' && (
           <div style={{ marginTop: 12 }}>
+            {noAlbums && (
+              <div className="offline-notice" role="status">
+                <span>Add or enable a saved album to resume photo rotation.</span>
+                <button
+                  type="button"
+                  className="button"
+                  onClick={() => albumField.current?.focus()}
+                >
+                  Manage albums
+                </button>
+              </div>
+            )}
             <ToggleRow
               label="Featured only"
               checked={featuredOnly}
@@ -708,7 +733,7 @@ export const PhotosApiView: React.FC = () => {
           <button
             type="button"
             className="button button-primary"
-            disabled={photoStatus?.isRefilling}
+            disabled={photoStatus?.isRefilling || noAlbums}
             onClick={() =>
               void runPhotoAction(async () => {
                 const before = useAppStore.getState().photoStatus?.downloadsToday ?? 0;
@@ -732,7 +757,10 @@ export const PhotosApiView: React.FC = () => {
             type="button"
             className="button"
             onClick={() =>
-              void runPhotoAction(() => resetPhotoHistory(), 'All photos can show again')
+              void runPhotoAction(
+                () => resetPhotoHistory(),
+                'History reset. Hidden photos can show again.',
+              )
             }
           >
             <History size={14} /> Show all photos again
@@ -793,6 +821,7 @@ export const PhotosApiView: React.FC = () => {
       <SectionTitle>Saved albums</SectionTitle>
       <form onSubmit={submitAlbum} className="saved-album-form">
         <input
+          ref={albumField}
           type="text"
           aria-label="Ian Truong Photography album link or slug"
           value={albumInput}
@@ -815,7 +844,7 @@ export const PhotosApiView: React.FC = () => {
             <div key={album.albumSlug} className="card" style={{ padding: 12 }}>
               <Thumb src={album.coverThumbnailUrl} alt={album.displayName} height={90} lazy />
               <div className="album-title">{album.displayName}</div>
-              {album.imageCount !== undefined && (
+              {album.imageCount != null && (
                 <div className="view-subtitle" style={{ marginTop: 2 }}>
                   {plural(album.imageCount, 'photo')}
                 </div>

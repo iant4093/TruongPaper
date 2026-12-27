@@ -104,12 +104,7 @@ fn filter_clause(filter: &PhotoFilter) -> (String, Vec<Value>) {
         sql.push_str(" AND orientation = ?");
         values.push(Value::Text(orientation.as_str().to_string()));
     }
-    if !filter.album_slugs.is_empty() {
-        let slugs: Vec<String> = filter
-            .album_slugs
-            .iter()
-            .filter_map(|s| parse_album_slug(s))
-            .collect();
+    if let Some(slugs) = filter.normalized_albums() {
         if slugs.is_empty() {
             sql.push_str(" AND 0");
         } else {
@@ -607,6 +602,45 @@ pub fn reset_exhausted_filter_history(
     currently_displayed_ids: &[String],
 ) -> CoreResult<usize> {
     let tx = conn.transaction()?;
+    let requeued = requeue_history(&tx, filter, currently_displayed_ids)?;
+    tx.commit()?;
+    Ok(requeued)
+}
+
+/// User-initiated "Show all photos again". Automatic reshuffles must keep hidden photos hidden.
+pub fn reset_photo_history(
+    conn: &mut Connection,
+    album_slug: Option<&str>,
+    image_width: u32,
+) -> CoreResult<()> {
+    let tx = conn.transaction()?;
+    let album_slugs = if let Some(raw) = album_slug {
+        let slug = parse_album_slug(raw)
+            .ok_or_else(|| CoreError::InvalidInput("Invalid album slug".into()))?;
+        tx.execute(
+            "DELETE FROM photos_blacklist WHERE album_slug = ?1",
+            [&slug],
+        )?;
+        Some(vec![slug])
+    } else {
+        tx.execute("DELETE FROM photos_blacklist", [])?;
+        None
+    };
+    let filter = PhotoFilter {
+        album_slugs,
+        image_width: Some(image_width),
+        ..Default::default()
+    };
+    requeue_history(&tx, &filter, &list_displayed_photo_ids(&tx)?)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn requeue_history(
+    tx: &rusqlite::Transaction<'_>,
+    filter: &PhotoFilter,
+    currently_displayed_ids: &[String],
+) -> CoreResult<usize> {
     let (clause, filter_values) = filter_clause(filter);
 
     let (hist_excl, hist_excl_values) = exclusion_clause("photo_id", currently_displayed_ids);
@@ -684,9 +718,7 @@ pub fn reset_exhausted_filter_history(
         }
     }
 
-    let requeued = cached_ids.len();
-    tx.commit()?;
-    Ok(requeued)
+    Ok(cached_ids.len())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1110,6 +1142,9 @@ pub fn needs_deck_refill(
     threshold: usize,
     target: usize,
 ) -> CoreResult<bool> {
+    if filter.no_albums_selected() {
+        return Ok(false);
+    }
     if count_unused_in_queue(conn, filter)? <= threshold {
         return Ok(true);
     }
@@ -1308,14 +1343,16 @@ pub fn set_favorite(conn: &Connection, photo_id: &str, favorite: bool) -> CoreRe
     Ok(())
 }
 
-/// "Hide / never show again": records the blacklist row and marks the cached file gone.
-/// Returns the absolute file path the caller should delete, if the photo was cached.
+/// Detach every display before the cached file can be removed. Keep each source
+/// (including playlists) so it can continue when another photo is available.
 pub fn blacklist_photo(
-    conn: &Connection,
+    conn: &mut Connection,
     app_data_dir: &Path,
     photo_id: &str,
-) -> CoreResult<Option<PathBuf>> {
-    let meta: Option<(String, String)> = conn
+) -> CoreResult<(Option<PathBuf>, Vec<String>)> {
+    let tx = conn.transaction()?;
+    let monitors = monitors_showing_photo(&tx, photo_id)?;
+    let meta: Option<(String, String)> = tx
         .query_row(
             "SELECT album_slug, file_path FROM photos_cache WHERE id = ?1",
             params![photo_id],
@@ -1326,17 +1363,22 @@ pub fn blacklist_photo(
         Some((slug, rel)) => (Some(slug), Some(app_data_dir.join(rel))),
         None => (None, None),
     };
-    conn.execute(
+    tx.execute(
         "INSERT INTO photos_blacklist (photo_id, album_slug, hidden_at)
          VALUES (?1, ?2, ?3)
          ON CONFLICT(photo_id) DO NOTHING",
         params![photo_id, album_slug, now_ms()],
     )?;
-    conn.execute(
+    tx.execute(
         "UPDATE photos_cache SET file_present = 0, is_favorite = 0 WHERE id = ?1",
         params![photo_id],
     )?;
-    Ok(abs_path)
+    tx.execute(
+        "UPDATE monitor_assignments SET current_photo_id = NULL WHERE current_photo_id = ?1",
+        [photo_id],
+    )?;
+    tx.commit()?;
+    Ok((abs_path, monitors))
 }
 
 /// Monitors currently showing a photo.
@@ -1624,9 +1666,9 @@ pub fn load_active_filter(
 ) -> CoreResult<(PhotoSettings, PhotoFilter, Vec<String>)> {
     let settings = load_photo_settings(conn)?;
     let album_slugs = if settings.filter_mode == FilterMode::Albums {
-        list_enabled_album_slugs(conn)?
+        Some(list_enabled_album_slugs(conn)?)
     } else {
-        Vec::new()
+        None
     };
     let filter = PhotoFilter {
         album_slugs,
@@ -1776,23 +1818,155 @@ mod tests {
             .unwrap();
 
         let mut f = filter();
-        f.album_slugs = vec!["https://iantruongphotography.com/album/alpha".into()];
+        f.album_slugs = Some(vec!["https://iantruongphotography.com/album/alpha".into()]);
         f.required_orientation = Some("portrait".into());
         assert_eq!(count_unused_in_queue(&conn, &f).unwrap(), 1);
         f.featured_only = true;
         assert_eq!(count_unused_in_queue(&conn, &f).unwrap(), 1);
-        f.album_slugs = vec!["beta".into()];
+        f.album_slugs = Some(vec!["beta".into()]);
         assert_eq!(count_unused_in_queue(&conn, &f).unwrap(), 0);
 
         // Invalid slugs match nothing instead of widening to "all albums".
         f.featured_only = false;
         f.required_orientation = None;
-        f.album_slugs = vec!["x'); DROP TABLE photos_cache;--".into()];
+        f.album_slugs = Some(vec!["x'); DROP TABLE photos_cache;--".into()]);
         assert_eq!(count_unused_in_queue(&conn, &f).unwrap(), 0);
         assert_eq!(
             list_unused_queue(&conn, &dir.0, &filter()).unwrap().len(),
             3
         );
+    }
+
+    #[test]
+    fn zero_enabled_albums_never_match_cached_public_photos_or_their_deck() {
+        let mut conn = db();
+        let dir = TempDir::new();
+        for id in ["fresh", "favorite", "seen"] {
+            let mut p = photo(id, "alpha", 640, 360, 1, 1);
+            p.featured = true;
+            add(&conn, &dir, &p);
+        }
+        set_favorite(&conn, "favorite", true).unwrap();
+        mark_photo_shown(&mut conn, "seen").unwrap();
+        for featured in [false, true] {
+            let public = PhotoFilter {
+                featured_only: featured,
+                ..filter()
+            };
+            sync_photo_deck(&mut conn, &public.deck_key(), &[deck_entry("fresh")], 1).unwrap();
+            save_photo_filter(&conn, FilterMode::Albums, featured).unwrap();
+            let selection = || load_active_filter(&conn, None).unwrap().1;
+            let check_empty = || {
+                let empty = selection();
+                assert!(empty.no_albums_selected());
+                assert_ne!(empty.deck_key(), public.deck_key());
+                assert_eq!(photo_pool_counts(&conn, &empty).unwrap(), (0, 0));
+                assert_eq!(count_cached_for_filter(&conn, &empty).unwrap(), 0);
+                assert!(list_saved_photos(&conn, &dir.0, &empty).unwrap().is_empty());
+                assert!(!needs_deck_refill(&conn, &dir.0, &empty, &[], 2, 5).unwrap());
+                for pool in [
+                    RotationPhotoPool::Unused,
+                    RotationPhotoPool::PreviouslyShown,
+                    RotationPhotoPool::Favorites,
+                ] {
+                    assert!(pick_cached_rotation_photo(&conn, &dir.0, &empty, &[], pool)
+                        .unwrap()
+                        .is_none());
+                }
+            };
+            check_empty();
+            conn.execute(
+                "INSERT INTO saved_albums (album_slug, title, album_url, added_at)
+                VALUES ('alpha','Alpha','url',1)",
+                [],
+            )
+            .unwrap();
+            assert_eq!(count_cached_for_filter(&conn, &selection()).unwrap(), 3);
+            set_album_enabled(&conn, "alpha", false).unwrap();
+            check_empty();
+            set_album_enabled(&conn, "alpha", true).unwrap();
+            assert_eq!(count_cached_for_filter(&conn, &selection()).unwrap(), 3);
+            remove_saved_album(&conn, "alpha").unwrap();
+            check_empty();
+            assert_eq!(count_cached_for_filter(&conn, &public).unwrap(), 3);
+        }
+    }
+
+    #[test]
+    fn only_manual_reset_restores_hidden_photos_and_preserves_on_screen_history() {
+        let mut conn = db();
+        let dir = TempDir::new();
+        for (id, slug) in [("a", "alpha"), ("b", "beta"), ("current", "alpha")] {
+            add(&conn, &dir, &photo(id, slug, 640, 360, 1, 1));
+            mark_photo_shown(&mut conn, id).unwrap();
+        }
+        assign_photo_to_monitor(&conn, "A", "current").unwrap();
+        for id in ["a", "b"] {
+            blacklist_photo(&mut conn, &dir.0, id).unwrap();
+        }
+        reset_exhausted_filter_history(&mut conn, &filter(), &["current".into()]).unwrap();
+        assert_eq!(blacklist_count(&conn).unwrap(), 2);
+        assert!(reset_photo_history(&mut conn, Some("invalid slug!"), 2560).is_err());
+        assert_eq!(blacklist_count(&conn).unwrap(), 2);
+        reset_photo_history(&mut conn, Some("alpha"), 2560).unwrap();
+        assert_eq!(list_blacklist(&conn).unwrap()[0].photo_id, "b");
+        assert_eq!(
+            classify_candidate(&conn, "a", None, None, None, &[]).unwrap(),
+            CandidateStatus::UniqueAndUnseen
+        );
+        assert_eq!(
+            classify_candidate(&conn, "b", None, None, None, &[]).unwrap(),
+            CandidateStatus::Blacklisted
+        );
+        reset_photo_history(&mut conn, None, 2560).unwrap();
+        assert_eq!(blacklist_count(&conn).unwrap(), 0);
+        assert_eq!(history_count(&conn).unwrap(), 1);
+        assert!(get_history_entry(&conn, "current").unwrap().is_some());
+        assert_eq!(
+            classify_candidate(&conn, "b", None, None, None, &[]).unwrap(),
+            CandidateStatus::UniqueAndUnseen
+        );
+        assert_eq!(
+            count_unused_in_queue(&conn, &filter()).unwrap(),
+            0,
+            "no phantom cache files"
+        );
+    }
+
+    #[test]
+    fn hiding_detaches_every_affected_display_even_when_the_queue_is_empty() {
+        let mut conn = db();
+        let dir = TempDir::new();
+        add(&conn, &dir, &photo("solo", "s", 640, 360, 1, 1));
+        set_favorite(&conn, "solo", true).unwrap();
+        for display in ["A", "B"] {
+            assign_photo_to_monitor(&conn, display, "solo").unwrap();
+        }
+        assign_photo_to_monitor(&conn, "other", "unrelated").unwrap();
+        conn.execute(
+            "UPDATE monitor_assignments SET source_json = 'playlist' WHERE monitor_id = 'A'",
+            [],
+        )
+        .unwrap();
+        let (file, mut affected) = blacklist_photo(&mut conn, &dir.0, "solo").unwrap();
+        affected.sort();
+        assert_eq!(affected, ["A", "B"]);
+        assert!(file.unwrap().ends_with("solo.jpg"));
+        assert_eq!(list_displayed_photo_ids(&conn).unwrap(), ["unrelated"]);
+        let current = current_photo_by_monitor(&conn, &dir.0).unwrap();
+        assert!(current["A"].is_none() && current["B"].is_none());
+        let source: String = conn
+            .query_row(
+                "SELECT source_json FROM monitor_assignments WHERE monitor_id = 'A'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(source, "playlist");
+        assert!(pop_next_queued_photo(&conn, &dir.0, &filter())
+            .unwrap()
+            .is_none());
+        assert!(list_favorite_photos(&conn, &dir.0).unwrap().is_empty());
     }
 
     #[test]
@@ -1983,7 +2157,7 @@ mod tests {
         mark_file_evicted(&conn, "b").unwrap();
 
         let mut f = filter();
-        f.album_slugs = vec!["album-x".into()];
+        f.album_slugs = Some(vec!["album-x".into()]);
         let requeued = reset_exhausted_filter_history(&mut conn, &f, &["c".to_string()]).unwrap();
         assert_eq!(
             requeued, 1,
@@ -2115,7 +2289,7 @@ mod tests {
     fn deck_key_includes_the_width_tier_and_other_decks_are_pruned() {
         let mut conn = db();
         let mut f = filter();
-        f.album_slugs = vec!["b-2".into(), "a-1".into()];
+        f.album_slugs = Some(vec!["b-2".into(), "a-1".into()]);
         assert_eq!(f.deck_key(), "f=0;a=a-1,b-2");
         f.image_width = Some(3840);
         assert_eq!(f.pool_key(), "f=0;a=a-1,b-2");
@@ -2166,7 +2340,7 @@ mod tests {
         )
         .unwrap();
         mark_file_evicted(&conn, "gone").unwrap();
-        blacklist_photo(&conn, &dir.0, "hidden").unwrap();
+        blacklist_photo(&mut conn, &dir.0, "hidden").unwrap();
         let ids: Vec<String> = list_saved_photos(&conn, &dir.0, &f)
             .unwrap()
             .into_iter()
@@ -2209,7 +2383,7 @@ mod tests {
             add(&conn, &dir, &photo(&e.id, "s", 4000, 3000, 10, 0));
         }
         mark_file_evicted(&conn, "p2").unwrap();
-        blacklist_photo(&conn, &dir.0, "p5").unwrap();
+        blacklist_photo(&mut conn, &dir.0, "p5").unwrap();
         // The counts do not depend on the width tier the deck was fetched at.
         f.image_width = None;
         assert_eq!(photo_pool_counts(&conn, &f).unwrap(), (5, 2));
@@ -2337,7 +2511,9 @@ mod tests {
         assert_eq!(favorites[0].id, "fav");
         assert!(favorites[0].last_shown_at.is_some());
 
-        let path = blacklist_photo(&conn, &dir.0, "junk").unwrap().unwrap();
+        let (path, monitors) = blacklist_photo(&mut conn, &dir.0, "junk").unwrap();
+        assert!(monitors.is_empty());
+        let path = path.unwrap();
         assert!(path.ends_with("junk.jpg"));
         assert_eq!(blacklist_count(&conn).unwrap(), 1);
         assert_eq!(
@@ -2413,7 +2589,7 @@ mod tests {
         assert_eq!(s.max_cache_bytes, 1234);
 
         let (_, f, displayed) = load_active_filter(&conn, Some("portrait".into())).unwrap();
-        assert_eq!(f.album_slugs, vec!["cape-horn-11-7"]);
+        assert_eq!(f.album_slugs, Some(vec!["cape-horn-11-7".into()]));
         assert!(f.featured_only && !f.auto_reset_history_on_exhaustion);
         assert_eq!(f.required_orientation.as_deref(), Some("portrait"));
         assert!(displayed.is_empty());
@@ -2421,7 +2597,7 @@ mod tests {
         save_photo_filter(&conn, FilterMode::All, true).unwrap();
         let (_, all, _) = load_active_filter(&conn, None).unwrap();
         assert!(!all.featured_only);
-        assert!(all.album_slugs.is_empty());
+        assert!(all.album_slugs.is_none());
 
         remove_saved_album(&conn, "cape-horn-11-7").unwrap();
         assert!(list_saved_albums(&conn).unwrap().is_empty());

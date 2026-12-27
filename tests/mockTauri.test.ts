@@ -146,6 +146,26 @@ describe('createMockBackend (browser preview)', () => {
     expect(events).toContain('photo-queue://updated');
   });
 
+  it('keeps an empty album selection, switches to the system wallpaper on hide and resets hidden photos', () => {
+    const backend = createMockBackend();
+    const status = () => backend.handle('photo_get_status');
+    backend.handle('photo_set_filter', { mode: 'albums', featuredOnly: false });
+    backend.handle('photo_remove_album', { albumSlug: 'bald-mountain-11-1' });
+    expect(status()).toMatchObject({ noAlbumsSelected: true, unusedQueue: [] });
+    expect(() => backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' })).toThrow(
+      /enable a saved album/,
+    );
+    expect(backend.handle('photo_blacklist_and_skip', { photoId: 'demo-photo-0001' })).toBe(true);
+    expect(status()).toMatchObject({
+      blacklistCount: 1,
+      currentPhotoByMonitor: { 'DISPLAY-1': null },
+    });
+    backend.handle('photo_reset_history');
+    expect(status()).toMatchObject({ blacklistCount: 0, historyCount: 0, noAlbumsSelected: true });
+    backend.handle('photo_add_album', { urlOrSlug: 'bald-mountain-11-1' });
+    expect(status()).toMatchObject({ noAlbumsSelected: false });
+  });
+
   it('simulates download progress and adds the item to the library', () => {
     const progress: Array<{ progressPercent: number; state: string }> = [];
     const backend = createMockBackend(

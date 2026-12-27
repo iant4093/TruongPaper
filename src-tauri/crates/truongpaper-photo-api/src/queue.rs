@@ -65,10 +65,10 @@ fn note_rejection(app_data_dir: &Path, id: &str) -> bool {
 use truongpaper_core::{
     classify_candidate, count_eligible_in_deck, count_unused_in_queue,
     evict_old_cached_files_preserving_history_unlocked, invalidate_photo_deck, local_day,
-    next_deck_candidates, now_ms, parse_album_slug, photo_deck_count, photo_deck_refreshed_at,
-    prune_other_decks, record_photo_download, reset_exhausted_filter_history,
-    set_cached_photo_shuffle_order, sync_photo_deck, update_deck_photo_dimensions,
-    upsert_cached_photo, CandidateStatus, DeckPhotoEntry, NewCachedPhoto, Orientation, PhotoFilter,
+    next_deck_candidates, now_ms, photo_deck_count, photo_deck_refreshed_at, prune_other_decks,
+    record_photo_download, reset_exhausted_filter_history, set_cached_photo_shuffle_order,
+    sync_photo_deck, update_deck_photo_dimensions, upsert_cached_photo, CandidateStatus,
+    DeckPhotoEntry, NewCachedPhoto, Orientation, PhotoFilter,
 };
 
 /// Largest image the refill loop will accept. The API serves display-sized JPEGs (quality 92,
@@ -278,6 +278,19 @@ pub async fn refill_queue_with_deck<T: PhotoTransport>(
     .await
 }
 
+/// The API treats requests without a slug as public. An empty saved-album
+/// selection must make no request at all, including on the random fallback.
+fn request_albums(filter: &PhotoFilter) -> PhotoApiResult<Option<Vec<String>>> {
+    match filter.normalized_albums() {
+        None => Ok(Some(Vec::new())),
+        Some(_) if filter.no_albums_selected() => Ok(None),
+        Some(slugs) if slugs.is_empty() => Err(PhotoApiError::InvalidFilter(
+            "no valid album slug in filter".into(),
+        )),
+        Some(slugs) => Ok(Some(slugs)),
+    }
+}
+
 /// [`refill_queue_with_deck`] against an explicit [`PhotoApiClient`] (custom endpoints / tests).
 #[allow(clippy::too_many_arguments)]
 pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
@@ -291,16 +304,9 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
     max_downloads: usize,
     force_deck_refresh: bool,
 ) -> PhotoApiResult<RefillOutcome> {
-    let slugs: Vec<String> = filter
-        .album_slugs
-        .iter()
-        .filter_map(|s| parse_album_slug(s))
-        .collect();
-    if !filter.album_slugs.is_empty() && slugs.is_empty() {
-        return Err(PhotoApiError::InvalidFilter(
-            "no valid album slug in filter".into(),
-        ));
-    }
+    let Some(slugs) = request_albums(filter)? else {
+        return Ok(RefillOutcome::FilterExhaustedHoldingLast);
+    };
 
     let photos_dir = app_data_dir.join("wallpapers").join("photos");
     tokio::fs::create_dir_all(&photos_dir).await?;
@@ -769,16 +775,9 @@ async fn refill_queue_limited<T: PhotoTransport>(
     currently_displayed_ids: &[String],
     max_downloads: usize,
 ) -> PhotoApiResult<RefillOutcome> {
-    let slugs: Vec<String> = filter
-        .album_slugs
-        .iter()
-        .filter_map(|s| parse_album_slug(s))
-        .collect();
-    if !filter.album_slugs.is_empty() && slugs.is_empty() {
-        return Err(PhotoApiError::InvalidFilter(
-            "no valid album slug in filter".into(),
-        ));
-    }
+    let Some(slugs) = request_albums(filter)? else {
+        return Ok(RefillOutcome::FilterExhaustedHoldingLast);
+    };
 
     let photos_dir = app_data_dir.join("wallpapers").join("photos");
     tokio::fs::create_dir_all(&photos_dir).await?;
@@ -987,7 +986,8 @@ mod tests {
 
     fn filter(albums: &[&str]) -> PhotoFilter {
         PhotoFilter {
-            album_slugs: albums.iter().map(|s| s.to_string()).collect(),
+            album_slugs: (!albums.is_empty())
+                .then(|| albums.iter().map(|s| s.to_string()).collect()),
             featured_only: false,
             required_orientation: None,
             auto_reset_history_on_exhaustion: true,
@@ -1684,6 +1684,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_saved_albums_never_request_the_public_deck_or_random_endpoint() {
+        let dir = TempDir::new();
+        let db = new_db();
+        let (t, counters) = fake(|_| panic!("unexpected network request"), vec![]);
+        let limiter = SlidingRateLimiter::new();
+        let mut selection = filter(&[]);
+        selection.album_slugs = Some(vec![]);
+        for featured in [false, true] {
+            selection.featured_only = featured;
+            let deck =
+                refill_queue_with_deck(&t, &limiter, &db, &dir.0, &selection, 1024, &[], 5, true)
+                    .await
+                    .unwrap();
+            let random = refill_queue(&t, &limiter, &db, &dir.0, &selection, 1024, &[])
+                .await
+                .unwrap();
+            assert_eq!(deck, RefillOutcome::FilterExhaustedHoldingLast);
+            assert_eq!(random, deck);
+        }
+        assert_eq!(counters.json.load(Ordering::SeqCst), 0);
+        assert_eq!(counters.images.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn invalid_filter_slugs_are_an_error() {
         let dir = TempDir::new();
         let db = new_db();
@@ -1977,6 +2001,42 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_manual_reset_allows_a_hidden_file_to_download_and_rotate_again() {
+        use truongpaper_core::{
+            blacklist_photo, pop_next_queued_photo, remove_cached_photo_files, reset_photo_history,
+        };
+
+        let dir = TempDir::new();
+        let db = new_db();
+        let (api, counts) = deck_api(|_| 1);
+        let mut selection = filter(&["a"]);
+        selection.image_width = Some(2560);
+        deck_refill(&api, &db, &dir.0, &selection, &[]).await;
+        let (id, path) = pop_next_queued_photo(&db.lock(), &dir.0, &selection)
+            .unwrap()
+            .unwrap();
+        mark_photo_shown(&mut db.lock(), &id).unwrap();
+        let (file, _) = blacklist_photo(&mut db.lock(), &dir.0, &id).unwrap();
+        remove_cached_photo_files(&file.unwrap());
+
+        deck_refill(&api, &db, &dir.0, &selection, &[]).await;
+        assert_eq!(counts.images.load(Ordering::SeqCst), 1);
+        assert!(!path.exists());
+        assert!(pop_next_queued_photo(&db.lock(), &dir.0, &selection)
+            .unwrap()
+            .is_none());
+
+        reset_photo_history(&mut db.lock(), None, 2560).unwrap();
+        deck_refill(&api, &db, &dir.0, &selection, &[]).await;
+        assert_eq!(counts.images.load(Ordering::SeqCst), 2);
+        assert!(path.is_file());
+        assert_eq!(
+            pop_next_queued_photo(&db.lock(), &dir.0, &selection).unwrap(),
+            Some((id, path))
+        );
     }
 
     #[tokio::test]

@@ -107,16 +107,24 @@ export const TrayApp: React.FC = () => {
   );
   const isPlaylist = activeMonitor?.activeSource.kind === 'playlist';
   const canRotate = isPlaylist || activeMonitor?.activeSource.kind === 'photo_api';
+  const noAlbums =
+    activeMonitor?.activeSource.kind === 'photo_api' && photoStatus?.noAlbumsSelected;
   const albumTitles = useAppStore((s) => s.photoStatus?.albumTitles);
   const currentTitle =
     currentWallpaper?.title ??
-    (currentPhoto ? photoAlbumTitle(currentPhoto, albumTitles) : 'No wallpaper selected');
+    (currentPhoto
+      ? photoAlbumTitle(currentPhoto, albumTitles)
+      : canRotate
+        ? 'System wallpaper'
+        : 'No wallpaper selected');
   const currentPreview = wallpaperPreviewSrc(currentWallpaper) || photoPreviewSrc(currentPhoto);
-  const currentDetails = currentWallpaper
-    ? `${WALLPAPER_TYPE_LABEL[currentWallpaper.type]} · ${formatBytes(currentWallpaper.bytes)}`
-    : currentPhoto?.width && currentPhoto?.height
-      ? `${currentPhoto.width} × ${currentPhoto.height} · ${formatBytes(currentPhoto.bytes)}`
-      : null;
+  const currentDetails = noAlbums
+    ? 'Choose a saved album in Photography'
+    : currentWallpaper
+      ? `${WALLPAPER_TYPE_LABEL[currentWallpaper.type]} · ${formatBytes(currentWallpaper.bytes)}`
+      : currentPhoto?.width && currentPhoto?.height
+        ? `${currentPhoto.width} × ${currentPhoto.height} · ${formatBytes(currentPhoto.bytes)}`
+        : null;
 
   const loadFailure = activeMonitorId ? wallpaperErrors[activeMonitorId] : undefined;
   const failedTitle = loadFailure
@@ -234,7 +242,7 @@ export const TrayApp: React.FC = () => {
               ref={nextRef}
               className="button button-primary"
               style={{ flex: 1 }}
-              disabled={!activeMonitorId || switching}
+              disabled={!activeMonitorId || switching || noAlbums}
               onClick={() => void showPhotos()}
             >
               {switching

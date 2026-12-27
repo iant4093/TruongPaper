@@ -28,8 +28,8 @@ export interface SavedAlbum {
   displayName: string;
   albumUrl: string;
   isEnabled: boolean;
-  coverThumbnailUrl?: string;
-  imageCount?: number;
+  coverThumbnailUrl?: string | null;
+  imageCount?: number | null;
   addedAt: number;
 }
 
@@ -48,6 +48,7 @@ export interface PublicCatalogAlbum {
 
 export interface PhotoStatus {
   filterMode: FilterMode;
+  noAlbumsSelected?: boolean;
   featuredOnly: boolean;
   unusedQueue: PhotoItem[];
   favoritePhotos: PhotoItem[];

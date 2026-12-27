@@ -23,15 +23,16 @@ async function verifyStudio(files) {
   const wait = async (fn, msg, timeout = 9000) => {
     const deadline = Date.now() + timeout;
     do {
-      const v = fn();
+      const v = await fn();
       if (v) return v;
       await sleep(50);
     } while (Date.now() < deadline);
     throw Error('Timed out waiting for ' + msg);
   };
   const fixtureStep = async (mode) => {
+    window.__fixtureStep = null;
     await report('Fixture ' + mode, mode);
-    await wait(() => window.__fixtureStep === mode, mode);
+    await wait(() => window.__fixtureStep === mode, mode, 22000);
   };
   const click = async (s, el = document, mods = {}) => {
     const b = await wait(() => {
@@ -96,6 +97,10 @@ async function verifyStudio(files) {
   try {
     await mark('Native ' + files.phase + ' started in ' + navigator.userAgent);
     await wait(() => button('Creator'), 'Studio');
+    if (files.phase.startsWith('photos')) {
+      await photography();
+      return report('Native Photography checks complete', 'done');
+    }
     if (!$('.cr-gallery')) await click('Creator');
     await wait(() => $('.cr-gallery'), 'Creator');
     if (files.phase === 'edit') {
@@ -203,6 +208,158 @@ async function verifyStudio(files) {
         all('button').map(name).filter(Boolean).slice(-40).join(', '),
       'fail',
     );
+  }
+  async function photography() {
+    const status = () => ipc('photo_get_status');
+    const monitors = await ipc('monitors_list');
+    assert(monitors.length, 'No test display');
+    const { monitorId } = monitors[0];
+    const current = (s) => s.currentPhotoByMonitor[monitorId];
+    for (const m of monitors) {
+      await ipc('monitor_apply_wallpaper', {
+        monitorId: m.monitorId,
+        source: { kind: m.monitorId === monitorId ? 'photo_api' : 'none' },
+      });
+    }
+    await click('Photography');
+    await wait(() => button('Manage albums'), 'empty selection notice');
+    const toggle = async (title, enabled) => {
+      const field = await wait(() => label('Use ' + title), title);
+      assert(field.checked !== enabled, 'Unexpected starting state for ' + title);
+      await click(field);
+      await wait(() => label('Use ' + title)?.checked === enabled, title + ' toggle');
+    };
+    const waitStatus = async (test, description) =>
+      wait(
+        async () => {
+          const s = await status();
+          return test(s) && s;
+        },
+        description,
+        20000,
+      );
+    const verifyEmpty = async () => {
+      await waitStatus((s) => s.noAlbumsSelected && !s.unusedQueue.length, 'empty queue');
+      assert(
+        (await ipc('photo_list_saved')).length === 0,
+        'Public cache leaked through empty albums',
+      );
+      await wait(() => button('Get new photos')?.disabled, 'refill disabled');
+      await click('Manage albums');
+      assert(
+        document.activeElement === label('Ian Truong Photography album link or slug'),
+        'Album shortcut missed its target',
+      );
+      let blocked = false;
+      try {
+        await ipc('photo_rotate_next', { monitorId });
+      } catch (error) {
+        blocked = String(error).includes('enable a saved album');
+      }
+      assert(blocked, 'Manual rotation escaped an empty selection');
+    };
+    await verifyEmpty();
+    const initial = await status();
+    assert(initial.filterMode === 'albums' && !current(initial), 'Unexpected initial source');
+    if (files.phase === 'photos') {
+      assert(initial.blacklistCount === 1, 'Missing old hidden photo');
+      await toggle('CI Peaks', true);
+      const first = current(
+        await waitStatus((s) => current(s)?.albumSlug === 'ci-peaks', 'first photo'),
+      );
+      await fixtureStep('photo-presented');
+      await toggle('CI Peaks', false);
+      await verifyEmpty();
+      assert(
+        current(await status())?.id === first.id,
+        'Deselecting albums replaced the current photo',
+      );
+      await mark('Empty selection held current photo and blocked public cache, Next and refill');
+      await toggle('CI Peaks', true);
+      await wait(() => $('.photo-current'), 'current photo');
+      await click('Hide', $('.photo-current'));
+      await waitStatus(
+        (s) =>
+          s.blacklistCount === 2 &&
+          current(s)?.albumSlug === 'ci-peaks' &&
+          current(s).id !== first.id,
+        'cached replacement',
+      );
+      await fixtureStep('photo-presented');
+      await mark('Hide immediately replaced a photo from the selected album');
+      await click('Hide', $('.photo-current'));
+      await waitStatus(
+        (s) => s.blacklistCount === 3 && !current(s),
+        'empty display after last hide',
+      );
+      await wait(
+        () => document.body.textContent.includes('Showing the system wallpaper'),
+        'fallback notice',
+      );
+      await fixtureStep('photo-system');
+      await toggle('CI Peaks', false);
+      await verifyEmpty();
+      await mark('Hiding last photo detached the deleted files and preserved the source');
+    } else {
+      assert(initial.blacklistCount === 3, 'Restart lost hidden photos');
+      await fixtureStep('photo-system');
+      await toggle('CI Forest', true);
+      await waitStatus(
+        (s) => current(s)?.id === 'forest',
+        'automatic recovery from system wallpaper',
+      );
+      await fixtureStep('photo-presented');
+      await mark('Restart retained hidden photos and enabling an album resumed the desktop');
+      await click('Show all photos again');
+      await waitStatus(
+        (s) => s.blacklistCount === 0 && s.historyCount === 1 && current(s)?.id === 'forest',
+        'manual reset preserving visible photo',
+      );
+      await fixtureStep('photo-restore');
+      await click('Remove CI Forest');
+      const confirm = await wait(() => $('[role="alertdialog"]'), 'remove album confirmation');
+      await click('Remove album', confirm);
+      await verifyEmpty();
+      assert(current(await status())?.id === 'forest', 'Last album removal replaced wallpaper');
+      await toggle('CI Peaks', true);
+      await click('Next photo', $('.photo-current'));
+      await waitStatus((s) => current(s)?.id === 'peak-a', 'previously hidden photo');
+      await fixtureStep('photo-presented');
+      await mark(
+        'Manual reset restored hidden IDs, retained on-screen history and allowed redisplay',
+      );
+
+      await click('Playlists');
+      await click('Create your first playlist');
+      await wait(() => label('Playlist name'), 'new playlist editor');
+      await fill('Playlist name', 'Album rotation');
+      await click('Photos');
+      await click('Save playlist');
+      await wait(() => button('Edit Album rotation'), 'saved photo playlist');
+      await click('Library');
+      await click('Set as wallpaper: Album rotation');
+      await wait(() => button('Currently using Album rotation'), 'active playlist');
+      const display = async () =>
+        (await ipc('monitors_list')).find((m) => m.monitorId === monitorId);
+      const source = (await display()).activeSource;
+      assert(source.kind === 'playlist' && source.playlistId, 'Missing active playlist');
+      await click('Pause', $('.playback-bar'));
+      await wait(async () => (await display()).userPaused, 'paused playlist');
+      await click('Resume', $('.playback-bar'));
+      await wait(async () => !(await display()).userPaused, 'resumed playlist');
+      await click('Photography');
+      const card = await wait(() => $('.photo-current'), 'current playlist photo');
+      await click('Hide', card);
+      await waitStatus((s) => s.blacklistCount === 1 && !current(s), 'empty photo playlist');
+      await fixtureStep('photo-system');
+      await click('All public photos');
+      await waitStatus((s) => current(s)?.id === 'forest', 'playlist resumes from the cache');
+      await fixtureStep('photo-presented');
+      assert((await display()).activeSource.playlistId === source.playlistId, 'Hide lost playlist');
+      await mark(
+        'Playlist survived pause, resume, hiding the last photo and changing photo source',
+      );
+    }
   }
   async function exercises() {
     const rect = (e) => e.getBoundingClientRect();
@@ -620,12 +777,19 @@ async function verifyStudio(files) {
       await click('Expand timeline');
       assert(all('.cr-lane').length === 7, 'Expected 3 layer and 4 property tracks');
       fit('.cr-transport');
+      const rulerWidth = () => $('.cr-ruler').getBoundingClientRect().width;
+      const original = rulerWidth();
+      assert(original > 0, 'Timeline ruler is missing');
       await click('Zoom timeline in');
-      assert(
-        $('.cr-time-scroll').scrollWidth > $('.cr-time-scroll').clientWidth,
-        'Timeline did not zoom',
-      );
+      await wait(() => {
+        const scroller = $('.cr-time-scroll');
+        return scroller.scrollWidth > scroller.clientWidth && rulerWidth() > original * 1.8;
+      }, 'timeline to expand and scroll at 2×');
       await click('Zoom timeline out');
+      await wait(
+        () => Math.abs(rulerWidth() - original) < 2,
+        'timeline to return to its original width',
+      );
       for (const t of ['Position', 'Size', 'Rotation', 'Opacity']) await click('Add ' + t + ' key');
       assert(all('.cr-marker').length === 5, 'Expected four individual and one master key');
       await fill('Time in seconds', 1.25);

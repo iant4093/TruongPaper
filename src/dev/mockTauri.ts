@@ -433,10 +433,13 @@ export function createMockBackend(
   ];
   const presets: WallpaperPreset[] = [];
 
+  const noAlbumsSelected = () =>
+    filterMode === 'albums' && !savedAlbums.some((album) => album.isEnabled);
   const photoStatus = (): PhotoStatus => ({
     filterMode,
+    noAlbumsSelected: noAlbumsSelected(),
     featuredOnly: filterMode === 'featured' || (filterMode === 'albums' && featuredOnly),
-    unusedQueue: queue,
+    unusedQueue: noAlbumsSelected() ? [] : queue,
     favoritePhotos: [...favorites.values()],
     currentPhotoByMonitor: currentByMonitor,
     cachedBytes,
@@ -460,6 +463,7 @@ export function createMockBackend(
   };
 
   const refillQueue = () => {
+    if (noAlbumsSelected()) return;
     while (queue.length < 5) {
       const p = makePhoto();
       queue = [...queue, p];
@@ -469,6 +473,8 @@ export function createMockBackend(
   };
 
   const rotate = (monitorId: string): PhotoItem => {
+    if (noAlbumsSelected())
+      throw new Error('Add or enable a saved album to continue rotating photos.');
     if (queue.length === 0) refillQueue();
     const [next, ...rest] = queue;
     queue = rest;
@@ -545,7 +551,7 @@ export function createMockBackend(
     take_version_change: () => null,
     // --- Photo API & Cache ---
     photo_get_status: () => photoStatus(),
-    photo_list_saved: () => queue,
+    photo_list_saved: () => (noAlbumsSelected() ? [] : queue),
     request_quit: () => null,
     log_error: () => null,
     recent_errors: () => [],
@@ -581,6 +587,7 @@ export function createMockBackend(
         addedAt: Date.now(),
       };
       savedAlbums = [...savedAlbums.filter((a) => a.albumSlug !== slug), created];
+      emitEvent('photo-queue://updated', photoStatus());
       return created;
     },
     photo_list_albums: () => savedAlbums,
@@ -588,15 +595,18 @@ export function createMockBackend(
       savedAlbums = savedAlbums.map((a) =>
         a.albumSlug === args.albumSlug ? { ...a, isEnabled: Boolean(args.enabled) } : a,
       );
+      emitEvent('photo-queue://updated', photoStatus());
       return null;
     },
     photo_remove_album: (args) => {
       savedAlbums = savedAlbums.filter((a) => a.albumSlug !== args.albumSlug);
+      emitEvent('photo-queue://updated', photoStatus());
       return null;
     },
     photo_set_filter: (args) => {
       filterMode = (args.mode as FilterMode) ?? 'all';
       featuredOnly = Boolean(args.featuredOnly);
+      emitEvent('photo-queue://updated', photoStatus());
       return null;
     },
     photo_set_favorite: (args) => {
@@ -635,13 +645,21 @@ export function createMockBackend(
     },
     photo_blacklist_and_skip: (args) => {
       const id = String(args.photoId);
+      let waiting = false;
       blacklistCount += 1;
       favorites.delete(id);
       queue = queue.filter((p) => p.id !== id);
       for (const [monitorId, p] of Object.entries(currentByMonitor)) {
-        if (p?.id === id) rotate(monitorId);
+        if (p?.id !== id) continue;
+        if (noAlbumsSelected() || !queue.length) {
+          currentByMonitor = { ...currentByMonitor, [monitorId]: null };
+          waiting = true;
+        } else {
+          rotate(monitorId);
+        }
       }
-      return null;
+      emitEvent('photo-queue://updated', photoStatus());
+      return waiting;
     },
     photo_set_cache_limit: (args) => {
       settings = { ...settings, maxPhotoCacheBytes: Number(args.maxBytes) };
@@ -660,6 +678,8 @@ export function createMockBackend(
     },
     photo_reset_history: () => {
       historyCount = 0;
+      blacklistCount = 0;
+      emitEvent('photo-queue://updated', photoStatus());
       return null;
     },
 

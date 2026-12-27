@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Listener, Manager};
 use truongpaper_lib::{error_log, home};
 
+#[path = "support/photography.rs"]
+mod photography;
+
 struct Fixtures {
     root: PathBuf,
     imported_export: AtomicBool,
@@ -111,7 +114,9 @@ fn remove_fixture() {
 }
 
 fn fixture_step(app: &AppHandle, step: &str) {
-    if step == "stale-player" {
+    if step.starts_with("photo-") {
+        photography::check(app, step);
+    } else if step == "stale-player" {
         let (dir, _) = saved_fixture("Live sample");
         // Like a pre-2.1 player, this portable copy treats every key as a full pose.
         let path = dir.join("index.html");
@@ -268,13 +273,18 @@ fn drive(app: AppHandle, root: PathBuf, phase: String) {
                     mode @ ("pixel" | "silence" | "bass") => {
                         check_desktop(&app, message["detail"].as_str().unwrap(), mode)
                     }
-                    step @ ("block-save" | "check-cancel" | "check-discard" | "stale-player") => {
+                    step @ ("block-save" | "check-cancel" | "check-discard" | "stale-player"
+                    | "photo-system" | "photo-presented" | "photo-restore") => {
                         fixture_step(&app, step)
                     }
                     "interrupt" if phase == "edit" => {
                         // Terminate before the 650ms autosave, without a pagehide or close.
                         thread::sleep(Duration::from_millis(275));
                         std::process::exit(0);
+                    }
+                    "done" if phase.starts_with("photos") => {
+                        app.exit(0);
+                        return;
                     }
                     "done" if phase == "recover" => {
                         let exported =
@@ -317,9 +327,17 @@ fn main() {
         std::env::var("RUNNER_ENVIRONMENT").as_deref(),
         Ok("github-hosted")
     );
-    let root = PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap()).join("Creator integration");
     let phase = std::env::args().nth(1).unwrap();
-    assert!(phase == "edit" || phase == "recover");
+    assert!(matches!(
+        phase.as_str(),
+        "edit" | "recover" | "photos" | "photos-reopen"
+    ));
+    let photos = phase.starts_with("photos");
+    let root = PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap()).join(if photos {
+        "Photography integration"
+    } else {
+        "Creator integration"
+    });
     fs::create_dir_all(&root).unwrap();
     // This process has no other threads yet. Isolate the test library from
     // subsequent packaged installer tests on the same disposable VM.
@@ -331,10 +349,11 @@ fn main() {
         },
         &root,
     );
-    if phase == "edit" {
-        prepare(&root)
-    } else {
-        remove_fixture()
+    match phase.as_str() {
+        "edit" => prepare(&root),
+        "recover" => remove_fixture(),
+        "photos" => photography::prepare(),
+        _ => {}
     }
     let log = error_log::ErrorLog::open(home().logs());
     let _ = tracing_subscriber::fmt()
@@ -346,6 +365,12 @@ fn main() {
         std::process::exit(1);
     });
     truongpaper_lib::run_with_setup(log, move |app| {
+        if photos {
+            // Exercise normal offline cache behavior without depending on network or catalog changes.
+            app.state::<truongpaper_lib::commands::photo::PhotoServiceState>()
+                .limiter
+                .trigger_cooldown_at(Instant::now(), Duration::from_secs(300));
+        }
         app.manage(Fixtures {
             root: root.clone(),
             imported_export: AtomicBool::new(false),

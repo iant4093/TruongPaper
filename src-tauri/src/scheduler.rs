@@ -308,6 +308,11 @@ impl RotationScheduler {
     pub fn mark_disconnected(&mut self, monitor_id: &str) {
         if let Some(schedule) = self.monitors.get_mut(monitor_id) {
             schedule.restore_pending = true;
+        } else {
+            // An empty display can receive its first refill before the first
+            // tick. The earlier manual apply must not suppress its initial restore.
+            self.manual
+                .retain(|note| note.monitor_id.as_deref() != Some(monitor_id));
         }
     }
 
@@ -1422,6 +1427,33 @@ mod tests {
         );
         note_monitor_disconnected("EXT");
         assert!(take_disconnected().contains(&"EXT".to_string()));
+    }
+
+    #[test]
+    fn refill_before_the_first_tick_restores_an_empty_manually_assigned_display() {
+        let mut scheduler = RotationScheduler::new(0);
+        for id in ["empty", "playing"] {
+            scheduler.note_manual(ManualNote {
+                monitor_id: Some(id.into()),
+                restart_playlist: true,
+            });
+        }
+        // The first photo arrived after a manual apply but before startup's initial plan.
+        scheduler.mark_disconnected("empty");
+        let plans = scheduler.plan(
+            Instant::now(),
+            &[retry_tick("empty"), retry_tick("playing")],
+            0,
+            false,
+        );
+        assert_eq!(
+            summary(&plans),
+            vec![(
+                "empty".into(),
+                RotationTrigger::AppLaunch,
+                RotationAction::Restore
+            )]
+        );
     }
 
     #[test]

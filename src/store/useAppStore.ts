@@ -135,7 +135,7 @@ export interface AppState {
   setPhotoFilter: (mode: FilterMode, featuredOnly: boolean) => Promise<void>;
   setPhotoFavorite: (photoId: string, favorite: boolean) => Promise<void>;
   applyFavoritePhoto: (monitorId: string, photoId: string) => Promise<void>;
-  blacklistAndSkipPhoto: (photoId: string) => Promise<void>;
+  blacklistAndSkipPhoto: (photoId: string) => Promise<boolean>;
   setCacheLimit: (maxBytes: number) => Promise<void>;
   clearPhotoCache: () => Promise<void>;
   resetPhotoHistory: (albumSlug?: string) => Promise<void>;
@@ -792,8 +792,9 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     blacklistAndSkipPhoto: async (photoId) => {
-      await invoke('photo_blacklist_and_skip', { photoId });
+      const waiting = await invoke<boolean>('photo_blacklist_and_skip', { photoId });
       await refreshPhotoStatus();
+      return waiting;
     },
 
     setCacheLimit: async (maxBytes) => {

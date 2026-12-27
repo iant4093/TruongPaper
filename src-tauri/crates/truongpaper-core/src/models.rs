@@ -90,8 +90,8 @@ pub enum FilterMode {
 /// Active selection filter for queue pops, refills and history resets.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhotoFilter {
-    /// Empty = all public photos; otherwise one or more enabled album slugs.
-    pub album_slugs: Vec<String>,
+    /// None = public catalog. Some(empty) = saved albums selected, none enabled.
+    pub album_slugs: Option<Vec<String>>,
     pub featured_only: bool,
     /// `Some("landscape")` or `Some("portrait")` when orientation filtering is enabled.
     pub required_orientation: Option<String>,
@@ -103,6 +103,16 @@ pub struct PhotoFilter {
 }
 
 impl PhotoFilter {
+    pub fn no_albums_selected(&self) -> bool {
+        self.album_slugs.as_ref().is_some_and(Vec::is_empty)
+    }
+
+    pub fn normalized_albums(&self) -> Option<Vec<String>> {
+        self.album_slugs
+            .as_ref()
+            .map(|albums| albums.iter().filter_map(|s| parse_album_slug(s)).collect())
+    }
+
     /// Typed view of [`PhotoFilter::required_orientation`]. Any value other than
     /// `"portrait"` is treated as landscape (matches the reference SQL).
     pub fn orientation(&self) -> Option<Orientation> {
@@ -117,14 +127,17 @@ impl PhotoFilter {
 
     /// Key of the API photo pool (albums and featured flag), shared by every width tier.
     pub fn pool_key(&self) -> String {
-        let mut slugs: Vec<String> = self
-            .album_slugs
-            .iter()
-            .filter_map(|s| parse_album_slug(s))
-            .collect();
-        slugs.sort();
-        slugs.dedup();
-        format!("f={};a={}", u8::from(self.featured_only), slugs.join(","))
+        let albums = match self.normalized_albums() {
+            None => String::new(),
+            // Keep the empty selection separate from the existing public deck.
+            Some(slugs) if slugs.is_empty() => "!".into(),
+            Some(mut slugs) => {
+                slugs.sort();
+                slugs.dedup();
+                slugs.join(",")
+            }
+        };
+        format!("f={};a={albums}", u8::from(self.featured_only))
     }
 
     /// Canonical key identifying the API photo list for `photo_deck`: the pool plus the width
@@ -365,6 +378,7 @@ pub struct CatalogPage {
 #[serde(rename_all = "camelCase")]
 pub struct PhotoStatus {
     pub filter_mode: FilterMode,
+    pub no_albums_selected: bool,
     pub featured_only: bool,
     pub unused_queue: Vec<PhotoItem>,
     pub favorite_photos: Vec<PhotoItem>,

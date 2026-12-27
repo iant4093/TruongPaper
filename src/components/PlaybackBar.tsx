@@ -23,6 +23,8 @@ function usePlaybackInfo() {
         paused: monitor?.userPaused ?? false,
         autoPaused,
         kind: monitor?.activeSource.kind,
+        waiting: monitor?.activeSource.kind === 'photo_api' && !photo,
+        noAlbums: monitor?.activeSource.kind === 'photo_api' && s.photoStatus?.noAlbumsSelected,
         canRotate:
           monitor?.activeSource.kind === 'photo_api' || monitor?.activeSource.kind === 'playlist',
         playlistName:
@@ -98,11 +100,15 @@ export const PlaybackBar: React.FC = () => {
   const none = info.kind === 'none';
   const state = none
     ? 'System wallpaper'
-    : info.paused
-      ? 'Paused'
-      : info.autoPaused
-        ? 'Auto-paused'
-        : 'Playing';
+    : info.noAlbums
+      ? 'Choose a saved album'
+      : info.waiting
+        ? 'Waiting for photos'
+        : info.paused
+          ? 'Paused'
+          : info.autoPaused
+            ? 'Auto-paused'
+            : 'Playing';
   const removeWallpaper = () => {
     if (!info.monitorId) return;
     applyMonitorSource(info.monitorId, { kind: 'none' }).then(
@@ -119,7 +125,7 @@ export const PlaybackBar: React.FC = () => {
           <Thumb src={info.preview} alt={info.title} height={36} />
         </div>
         <div className="now-playing-copy">
-          <div className="now-playing-title">{info.title}</div>
+          <div className="now-playing-title">{info.waiting ? 'System wallpaper' : info.title}</div>
           <div className="now-playing-meta">
             {state}
             {info.monitorName ? ` on ${info.monitorName}` : ''}
@@ -158,7 +164,7 @@ export const PlaybackBar: React.FC = () => {
         <button
           type="button"
           className="button playback-control"
-          disabled={!info.canRotate || !info.monitorId}
+          disabled={!info.canRotate || !info.monitorId || info.noAlbums}
           aria-describedby={info.canRotate ? undefined : 'next-photo-hint'}
           onClick={() => {
             if (info.monitorId)

@@ -3,12 +3,12 @@ description: "Exercise native desktop wallpaper rendering on disposable runners.
 runs:
   using: composite
   steps:
-    - name: Exercise Studio editor and crash recovery in the native webview
+    - name: Exercise Studio editor, crash recovery and Photography in the native webview
       if: runner.environment == 'github-hosted' && (runner.os == 'macOS' || runner.os == 'Windows')
       shell: bash
       working-directory: src-tauri
       run: |
-        for phase in edit recover; do
+        for phase in edit recover photos photos-reopen; do
           cargo run --locked --example creator_e2e --features tauri/custom-protocol -- "$phase"
         done
     - name: Test Creator playback, properties, cursor and audio in macOS WebKit

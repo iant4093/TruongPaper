@@ -48,6 +48,7 @@ export interface PublicCatalogAlbum {
 
 export interface PhotoStatus {
   filterMode: FilterMode;
+  noAlbumsSelected?: boolean;
   featuredOnly: boolean;
   unusedQueue: PhotoItem[];
   favoritePhotos: PhotoItem[];

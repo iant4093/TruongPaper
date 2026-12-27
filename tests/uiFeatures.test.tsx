@@ -781,6 +781,37 @@ describe('Photography page', () => {
     expect(await screen.findByText('Cache cleared')).toBeTruthy();
   });
 
+  it('explains an empty album selection and resumes controls after an album is enabled', async () => {
+    await openApp();
+    await goto('Photography', /^Ian Truong Photography$/);
+    const select = (name: string) => screen.getByRole('button', { name });
+    const album = screen.getByRole('checkbox', { name: /Use Bald Mountain/ });
+    const next = () => screen.getAllByRole('button', { name: 'Next photo' }) as HTMLButtonElement[];
+    try {
+      await act(async () => {
+        fireEvent.click(select('Selected saved albums'));
+      });
+      await act(async () => {
+        fireEvent.click(album);
+      });
+      expect(await screen.findByText(/Add or enable a saved album/)).toBeTruthy();
+      expect(next().every((b) => b.disabled)).toBe(true);
+      expect((select('Get new photos') as HTMLButtonElement).disabled).toBe(true);
+      fireEvent.click(select('Manage albums'));
+      expect(document.activeElement).toBe(screen.getByLabelText(/album link or slug/));
+      await act(async () => {
+        fireEvent.click(album);
+      });
+      expect(screen.queryByText(/Add or enable a saved album/)).toBeNull();
+      expect(next().every((b) => !b.disabled)).toBe(true);
+    } finally {
+      await act(async () => {
+        await useAppStore.getState().toggleAlbum('bald-mountain-11-1', true);
+        await useAppStore.getState().setPhotoFilter('featured', true);
+      });
+    }
+  });
+
   it('confirms before removing a saved album', async () => {
     await openApp();
     useAppStore.setState({

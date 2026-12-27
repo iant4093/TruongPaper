@@ -3282,10 +3282,8 @@ impl MonitorRenderer {
         let needs_still = self.dirty
             && !matches!(self.content, Content::None)
             && !crate::power::rendering_suspended();
-        if !should_render
-            && !needs_still
-            && !(playback.advance && matches!(self.content, Content::Scene(_)))
-        {
+        let advancing_scene = playback.advance && matches!(self.content, Content::Scene(_));
+        if !(should_render || needs_still || advancing_scene) {
             if let Content::Scene(scene) = &mut self.content {
                 for v in &mut scene.videos {
                     v.configure(true, scene.video_settings);

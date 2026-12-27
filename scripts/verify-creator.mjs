@@ -382,8 +382,14 @@ async function test() {
   console.log('Removed unused project media and preserved the original');
   // Let Studio release its view while the wallpaper keeps running. A second
   // launch must reach the original process and rebuild a responsive gallery.
+  await app.locator('.cr-gallery').waitFor();
   await click('Close window');
-  await delay(22000);
+  const dormantDeadline = Date.now() + 40000;
+  while (!(await app.evaluate(() => document.hidden && !document.querySelector('.cr-gallery')))) {
+    assert.ok(Date.now() < dormantDeadline, 'Studio did not hide and release the gallery');
+    await delay(250);
+  }
+  console.log('Verified hidden Studio unmounted the gallery before relaunch');
   execFileSync(join(process.env.LOCALAPPDATA, 'TruongPaper', 'truongpaper.exe'), [], {
     timeout: 12000,
     windowsHide: true,

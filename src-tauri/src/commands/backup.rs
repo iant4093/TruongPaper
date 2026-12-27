@@ -140,6 +140,11 @@ fn pending_items(conn: &Connection) -> Result<PendingItems, String> {
 
 /// A later explicit apply or Next wins even when it ends on the same source.
 pub(crate) fn forget_pending_display(conn: &Connection, monitor_id: &str) {
+    // Registration may already have removed the pending item while a favorite
+    // was decoding. Invalidate its staged apply even for Photos → Photos.
+    if let Some(count) = DISPLAY_COMMITS.lock().get_mut(monitor_id) {
+        *count = count.wrapping_add(1);
+    }
     let Ok(mut pending) = pending_items(conn) else {
         return;
     };
@@ -307,9 +312,30 @@ pub fn parse_backup(text: &str) -> Result<Backup, String> {
     serde_json::from_value(value).map_err(|e| format!("Invalid backup: {e}"))
 }
 
+// A click can arrive after staging, or finish while a restore is queued
+// behind its display lock. Track both without cancelling newer queued clicks.
+static DISPLAY_COMMITS: parking_lot::Mutex<BTreeMap<String, u64>> =
+    parking_lot::const_mutex(BTreeMap::new());
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreTicket {
+    requested: u64,
+    committed: u64,
+}
+
+fn restore_ticket(monitor: &str) -> RestoreTicket {
+    RestoreTicket {
+        requested: crate::commands::monitor::apply_version(monitor),
+        committed: *DISPLAY_COMMITS
+            .lock()
+            .entry(monitor.to_owned())
+            .or_default(),
+    }
+}
+
 /// Live displays are committed by apply_source only after launch succeeds.
 /// Disconnected displays have no runtime and can be persisted immediately.
-pub type AppliedSources = Vec<(String, WallpaperSource, Option<u64>)>;
+pub type AppliedSources = Vec<(String, WallpaperSource, Option<RestoreTicket>)>;
 
 #[derive(Default)]
 struct RestoreContext {
@@ -325,7 +351,7 @@ fn stage_source(
     applied: &mut AppliedSources,
 ) -> Result<(), String> {
     let version = if connected {
-        Some(crate::commands::monitor::apply_version(monitor))
+        Some(restore_ticket(monitor))
     } else {
         db::set_monitor_source(conn, monitor, source)?;
         None
@@ -818,7 +844,7 @@ pub(super) async fn refresh_restored_displays(
             let Some(version) = version else { continue };
             let res = {
                 let _apply = crate::commands::monitor::lock_monitor_apply(&monitor_id).await;
-                if crate::commands::monitor::apply_version(&monitor_id) != version {
+                if restore_ticket(&monitor_id) != version {
                     continue;
                 }
                 crate::commands::monitor::apply_source(app, state, &photo, &monitor_id, &source)
@@ -1078,6 +1104,57 @@ mod tests {
             db::monitor_sources(&conn).unwrap()["A"],
             WallpaperSource::PhotoApi
         );
+    }
+
+    #[tokio::test]
+    async fn workshop_restore_cannot_undo_a_favorite_already_decoding_at_registration() {
+        let monitor = "restore-during-favorite";
+        let id = "workshop:456";
+        let src = test_db();
+        add_wallpaper(&src, id, Some("456"));
+        db::set_monitor_source(
+            &src,
+            monitor,
+            &WallpaperSource::Workshop {
+                wallpaper_id: id.to_owned(),
+            },
+        )
+        .unwrap();
+        let conn = test_db();
+        let host = crate::host::WallpaperHost::new();
+        host.ensure_photo_runtime(monitor);
+        db::set_monitor_source(&conn, monitor, &WallpaperSource::PhotoApi).unwrap();
+        apply_backup_atomic_in(
+            &conn,
+            &build_backup(&src, json!({})).unwrap(),
+            &RestoreContext {
+                live: HashSet::from([monitor.to_owned()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // A user has already picked a different photo while still on Photos.
+        let click = crate::commands::monitor::take_apply_ticket(monitor);
+        let guard = crate::commands::monitor::lock_monitor_apply(monitor).await;
+        add_wallpaper(&conn, id, Some("456"));
+        let staged = restore_registered(&conn, [id], &host).unwrap();
+        let captured = staged[0].2.unwrap();
+        assert_eq!(captured, restore_ticket(monitor));
+        assert_eq!(captured.requested, click);
+        truongpaper_core::assign_photo_to_monitor(&conn, monitor, "favorite").unwrap();
+        forget_pending_display(&conn, monitor);
+        drop(guard);
+        let _apply = crate::commands::monitor::lock_monitor_apply(monitor).await;
+        assert_ne!(captured, restore_ticket(monitor));
+        assert_eq!(crate::commands::monitor::apply_version(monitor), click);
+        assert_eq!(
+            db::monitor_sources(&conn).unwrap()[monitor],
+            WallpaperSource::PhotoApi
+        );
+        let before_next = restore_ticket(monitor);
+        crate::commands::monitor::take_apply_ticket(monitor);
+        assert_ne!(before_next, restore_ticket(monitor));
     }
 
     #[test]

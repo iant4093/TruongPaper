@@ -812,6 +812,28 @@ describe('Photography page', () => {
     }
   });
 
+  it('shows saved albums with missing native metadata and distinguishes a known zero count', async () => {
+    await openApp();
+    const album = {
+      albumUrl: 'https://iantruongphotography.com/',
+      isEnabled: false,
+      addedAt: 0,
+      coverThumbnailUrl: null,
+    };
+    await act(async () => {
+      useAppStore.setState({
+        savedAlbums: [
+          { ...album, albumSlug: 'older', displayName: 'Older album', imageCount: null },
+          { ...album, albumSlug: 'empty', displayName: 'Empty album', imageCount: 0 },
+        ],
+      });
+    });
+    await goto('Photography', /^Ian Truong Photography$/);
+    const card = (name: string) => screen.getByText(name).closest('.card')!.textContent;
+    expect(card('Older album')).not.toContain('photos');
+    expect(card('Empty album')).toContain('0 photos');
+  });
+
   it('confirms before removing a saved album', async () => {
     await openApp();
     useAppStore.setState({
@@ -978,6 +1000,29 @@ describe('shell', () => {
 });
 
 describe('Tray popover', () => {
+  it('shows the system wallpaper with Next disabled until albums are available', async () => {
+    await act(async () => {
+      render(<TrayApp />);
+    });
+    const next = (await screen.findByRole('button', { name: 'Next photo' })) as HTMLButtonElement;
+    const setEmpty = (noAlbumsSelected: boolean) =>
+      act(() => {
+        useAppStore.setState((s) => ({
+          photoStatus: {
+            ...s.photoStatus!,
+            noAlbumsSelected,
+            currentPhotoByMonitor: { 'DISPLAY-1': null },
+          },
+        }));
+      });
+    await setEmpty(true);
+    expect(screen.getByText('System wallpaper')).toBeTruthy();
+    expect(screen.getByText('Choose a saved album in Photography')).toBeTruthy();
+    expect(next.disabled).toBe(true);
+    await setEmpty(false);
+    expect(next.disabled).toBe(false);
+  });
+
   it('uses a display dropdown, a bigger preview slot, wrapped errors and a retry for offline mode', async () => {
     await act(async () => {
       render(<TrayApp />);

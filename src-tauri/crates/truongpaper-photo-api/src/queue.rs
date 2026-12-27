@@ -2004,6 +2004,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_manual_reset_allows_a_hidden_file_to_download_and_rotate_again() {
+        use truongpaper_core::{
+            blacklist_photo, pop_next_queued_photo, remove_cached_photo_files, reset_photo_history,
+        };
+
+        let dir = TempDir::new();
+        let db = new_db();
+        let (api, counts) = deck_api(|_| 1);
+        let mut selection = filter(&["a"]);
+        selection.image_width = Some(2560);
+        deck_refill(&api, &db, &dir.0, &selection, &[]).await;
+        let (id, path) = pop_next_queued_photo(&db.lock(), &dir.0, &selection)
+            .unwrap()
+            .unwrap();
+        mark_photo_shown(&mut db.lock(), &id).unwrap();
+        let (file, _) = blacklist_photo(&mut db.lock(), &dir.0, &id).unwrap();
+        remove_cached_photo_files(&file.unwrap());
+
+        deck_refill(&api, &db, &dir.0, &selection, &[]).await;
+        assert_eq!(counts.images.load(Ordering::SeqCst), 1);
+        assert!(!path.exists());
+        assert!(pop_next_queued_photo(&db.lock(), &dir.0, &selection)
+            .unwrap()
+            .is_none());
+
+        reset_photo_history(&mut db.lock(), None, 2560).unwrap();
+        deck_refill(&api, &db, &dir.0, &selection, &[]).await;
+        assert_eq!(counts.images.load(Ordering::SeqCst), 2);
+        assert!(path.is_file());
+        assert_eq!(
+            pop_next_queued_photo(&db.lock(), &dir.0, &selection).unwrap(),
+            Some((id, path))
+        );
+    }
+
+    #[tokio::test]
     async fn deck_is_fetched_per_width_tier_without_redownloading_cached_photos() {
         let dir = TempDir::new();
         let db = new_db();

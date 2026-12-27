@@ -543,7 +543,8 @@ export const PhotosApiView: React.FC = () => {
         </div>
       ) : (
         <div className="view-subtitle">
-          {onPhotos
+          {onPhotos ||
+          (activeMonitor?.activeSource.kind === 'playlist' && !activeMonitor.activeWallpaperId)
             ? 'Showing the system wallpaper until a photo is ready.'
             : 'No photo on this display yet.'}
         </div>
@@ -843,7 +844,7 @@ export const PhotosApiView: React.FC = () => {
             <div key={album.albumSlug} className="card" style={{ padding: 12 }}>
               <Thumb src={album.coverThumbnailUrl} alt={album.displayName} height={90} lazy />
               <div className="album-title">{album.displayName}</div>
-              {album.imageCount !== undefined && (
+              {album.imageCount != null && (
                 <div className="view-subtitle" style={{ marginTop: 2 }}>
                   {plural(album.imageCount, 'photo')}
                 </div>

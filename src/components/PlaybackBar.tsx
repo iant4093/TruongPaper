@@ -23,7 +23,11 @@ function usePlaybackInfo() {
         paused: monitor?.userPaused ?? false,
         autoPaused,
         kind: monitor?.activeSource.kind,
-        waiting: monitor?.activeSource.kind === 'photo_api' && !photo,
+        waiting:
+          (monitor?.activeSource.kind === 'photo_api' ||
+            monitor?.activeSource.kind === 'playlist') &&
+          !monitor.activeWallpaperId &&
+          !photo,
         noAlbums: monitor?.activeSource.kind === 'photo_api' && s.photoStatus?.noAlbumsSelected,
         canRotate:
           monitor?.activeSource.kind === 'photo_api' || monitor?.activeSource.kind === 'playlist',

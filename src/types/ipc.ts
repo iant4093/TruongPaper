@@ -28,8 +28,8 @@ export interface SavedAlbum {
   displayName: string;
   albumUrl: string;
   isEnabled: boolean;
-  coverThumbnailUrl?: string;
-  imageCount?: number;
+  coverThumbnailUrl?: string | null;
+  imageCount?: number | null;
   addedAt: number;
 }
 

@@ -109,7 +109,10 @@ pub fn check(app: &AppHandle, step: &str) {
         let status = photos.status().unwrap();
         let displays = state.host.monitors_snapshot();
         let ready = displays.iter().any(|(id, rt)| {
-            if rt.source != WallpaperSource::PhotoApi {
+            if !matches!(
+                rt.source,
+                WallpaperSource::PhotoApi | WallpaperSource::Playlist { .. }
+            ) {
                 return false;
             }
             let photo = status
@@ -131,6 +134,11 @@ pub fn check(app: &AppHandle, step: &str) {
         });
         if ready {
             if step == "photo-system" {
+                assert!(
+                    truongpaper_core::list_displayed_photo_ids(&photos.db.lock())
+                        .unwrap()
+                        .is_empty()
+                );
                 assert!(status
                     .current_photo_by_monitor
                     .values()

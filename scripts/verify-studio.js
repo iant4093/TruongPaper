@@ -328,6 +328,37 @@ async function verifyStudio(files) {
       await mark(
         'Manual reset restored hidden IDs, retained on-screen history and allowed redisplay',
       );
+
+      await click('Playlists');
+      await click('New playlist');
+      await wait(() => label('Playlist name'), 'new playlist editor');
+      await fill('Playlist name', 'Album rotation');
+      await click('Photos');
+      await click('Save playlist');
+      await wait(() => button('Edit Album rotation'), 'saved photo playlist');
+      await click('Library');
+      await click('Set as wallpaper: Album rotation');
+      await wait(() => button('Currently using Album rotation'), 'active playlist');
+      const display = async () =>
+        (await ipc('monitors_list')).find((m) => m.monitorId === monitorId);
+      const source = (await display()).activeSource;
+      assert(source.kind === 'playlist' && source.playlistId, 'Missing active playlist');
+      await click('Pause', $('.playback-bar'));
+      await wait(async () => (await display()).userPaused, 'paused playlist');
+      await click('Resume', $('.playback-bar'));
+      await wait(async () => !(await display()).userPaused, 'resumed playlist');
+      await click('Photography');
+      const card = await wait(() => $('.photo-current'), 'current playlist photo');
+      await click('Hide', card);
+      await waitStatus((s) => s.blacklistCount === 1 && !current(s), 'empty photo playlist');
+      await fixtureStep('photo-system');
+      await click('All public photos');
+      await waitStatus((s) => current(s)?.id === 'forest', 'playlist resumes from the cache');
+      await fixtureStep('photo-presented');
+      assert((await display()).activeSource.playlistId === source.playlistId, 'Hide lost playlist');
+      await mark(
+        'Playlist survived pause, resume, hiding the last photo and changing photo source',
+      );
     }
   }
   async function exercises() {

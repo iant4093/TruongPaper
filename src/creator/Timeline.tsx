@@ -28,15 +28,7 @@ import {
   type Track,
   type Key,
 } from './model';
-import {
-  captureKeys,
-  deleteKeys,
-  keyToken,
-  placeKeys,
-  refs,
-  type KeyClip,
-  type KeyRef,
-} from './keyframes';
+import { captureKeys, keyToken, placeKeys, refs, type KeyClip, type KeyRef } from './keyframes';
 import { toast } from '../store/feedback';
 
 interface Props {
@@ -46,6 +38,9 @@ interface Props {
   layer?: Layer;
   change: (fn: (doc: Project) => Project, group?: string) => void;
   select: (id: string) => void;
+  selection: KeyRef[];
+  setSelection: React.Dispatch<React.SetStateAction<KeyRef[]>>;
+  removeSelectedKeys: () => void;
   seek: (time: number) => void;
   toggle: () => void;
   toggleKey: (layer: Layer, track?: Track) => void;
@@ -76,6 +71,9 @@ export function Timeline({
   layer,
   change,
   select,
+  selection,
+  setSelection,
+  removeSelectedKeys,
   seek,
   toggle,
   toggleKey,
@@ -85,7 +83,6 @@ export function Timeline({
   const { duration } = doc;
   const [expanded, expand] = useState(false);
   const [zoom, setZoom] = useState(1);
-  const [selection, setSelection] = useState<KeyRef[]>([]);
   const [clipboard, setClipboard] = useState<KeyClip[]>([]);
   const [text, setText] = useState<string | null>(null);
   const drag = useRef<Drag | null>(null);
@@ -105,7 +102,7 @@ export function Timeline({
       if (!next.some((r) => r.id === layer?.id)) return [];
       return next.length === prev.length ? prev : next;
     });
-  }, [doc, layer?.id]);
+  }, [doc, layer?.id, setSelection]);
   const keys = layer?.keys ?? [];
   const animatedTracks = tracks.filter((track) =>
     keys.some((key) => tracksOf(key).includes(track)),
@@ -146,9 +143,7 @@ export function Timeline({
     }
   };
   const erase = () => {
-    if (!selection.length) return;
-    change((p) => deleteKeys(p, selection));
-    setSelection([]);
+    removeSelectedKeys();
     setMessage('');
   };
   const paste = () => {
@@ -415,7 +410,11 @@ export function Timeline({
             onChange={(e) => setText(e.target.value)}
             onBlur={commitTime}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') e.currentTarget.blur();
+              if (e.key === 'Enter' || ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's')) {
+                // Moving focus commits on blur and keeps paste/delete in the timeline.
+                focus.current?.focus({ preventScroll: true });
+                if (e.key === 'Enter') e.preventDefault();
+              }
               if (e.key === 'Escape') {
                 setText(null);
                 e.preventDefault();

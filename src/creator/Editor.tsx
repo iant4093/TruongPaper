@@ -28,7 +28,7 @@ import { Dropdown } from '../components/Dropdown';
 import { WindowsCaptionButtons, isWindowsPlatform } from '../components/WindowControls';
 import { usePageVisible } from '../lib/hooks';
 import { Tour } from './Tour';
-import { missingMedia, useProject, type Session } from './project';
+import { missingMedia, releaseMedia, useProject, type Session } from './project';
 import {
   editLayer,
   layerOf,
@@ -62,6 +62,7 @@ import {
 } from './arrange';
 import { Alignment, Section } from './Tools';
 import { Timeline } from './Timeline';
+import { deleteKeys, type KeyRef } from './keyframes';
 import { Inspector, CanvasSettings, type Pane } from './Inspector';
 import { Dialog } from './Dialog';
 
@@ -125,6 +126,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
   const [pane, setPane] = useState<Pane>('layer');
   const [time, setTime] = useState(0);
   const [track, setTrack] = useState<Track>();
+  const [keySelection, setKeySelection] = useState<KeyRef[]>([]);
   const [playing, setPlaying] = useState(false);
   const [preview, setPreview] = useState(false);
   const [demo, setDemo] = useState(false);
@@ -191,7 +193,8 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
     return () => cancelAnimationFrame(handle);
   }, [active, doc.fps]);
 
-  const selectMany = (items: string[]) => {
+  const selectMany = (items: string[], fromTimeline = false) => {
+    if (!fromTimeline) setKeySelection([]);
     if (items.at(-1) !== selection) {
       setPane('layer');
       setTrack(undefined);
@@ -238,6 +241,8 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
     if (on) {
       setTour(false);
       setDemo(false);
+      setKeySelection([]);
+      setTrack(undefined);
     }
     setPreview(on);
     setPlaying(on);
@@ -245,6 +250,11 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
   const edit = (fn: (p: Project) => Project, group?: string) => {
     pause();
     change(fn, group);
+  };
+  const removeSelectedKeys = () => {
+    if (!keySelection.length) return;
+    edit((p) => deleteKeys(p, keySelection));
+    setKeySelection([]);
   };
   const update = (id: string, patch: Partial<Layer>, group?: string) => {
     const at = playing ? snapTime(position, doc.duration) : position;
@@ -356,8 +366,11 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
   }
   const leave = () =>
     void run('Save', async () => {
+      const unused = new Set(addedMedia.current);
       try {
         await flush();
+        for (const l of session.project.layers) if (l.asset) unused.add(l.asset);
+        for (const l of doc.layers) if (l.asset) unused.delete(l.asset);
       } catch {
         if (
           !(await confirmAction(
@@ -368,20 +381,13 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
         )
           return;
         discard();
-        return exit();
+        // Recovered drafts and imported copies can contain media from before
+        // this session that never made it into a committed document.
+        if (!session.saved)
+          for (const l of session.project.layers) if (l.asset) unused.add(l.asset);
       }
       exit();
-      // The undo stack lives for one editing session. Don't release copies
-      // while a layer can still be restored or if its last save failed.
-      const unused = new Set(addedMedia.current);
-      for (const l of session.project.layers) if (l.asset) unused.add(l.asset);
-      for (const l of doc.layers) if (l.asset) unused.delete(l.asset);
-      if (unused.size) {
-        await invoke('creator_release_media', {
-          wallpaperId: session.wallpaperId,
-          candidates: [...unused],
-        }).catch((e) => toast.error(e, 'Project saved, but unused media could not be removed'));
-      }
+      await releaseMedia(session.wallpaperId, unused);
     });
   const apply = () =>
     void run('Apply', async () => {
@@ -511,8 +517,12 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
       else if (modifier && key === 'g') (e.shiftKey ? actions.ungroup : actions.group)(selected);
       else if (key === 'f2' && selection) actions.editName(groupId ?? selection);
       else if (modifier && key === 'a') selectMany(doc.layers.map((l) => l.id));
-      else if (key === 'backspace' || key === 'delete') actions.remove(selected);
-      else if (key === '?' || (key === '/' && e.shiftKey)) setHelp(true);
+      else if (key === 'backspace' || key === 'delete') {
+        // A focused control can disappear or lose focus after an edit. A visible
+        // key selection still owns Delete, even when the event lands on the page.
+        if (keySelection.length) removeSelectedKeys();
+        else if (!e.repeat) actions.remove(selected);
+      } else if (key === '?' || (key === '/' && e.shiftKey)) setHelp(true);
       else if (!layer || layer.locked || modifier) return;
       else if (key === 'k' && !e.repeat) {
         toggleKey(layer, track);
@@ -938,7 +948,10 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
               time={at}
               layer={layer}
               change={edit}
-              select={select}
+              select={(id) => selectMany([id], true)}
+              selection={keySelection}
+              setSelection={setKeySelection}
+              removeSelectedKeys={removeSelectedKeys}
               toggleKey={toggleKey}
               currentTrack={track}
               setTrack={setTrack}

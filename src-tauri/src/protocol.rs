@@ -7,9 +7,18 @@
 use crate::host::WallpaperHost;
 use std::borrow::Cow;
 use tauri::http::{header, Request, Response, StatusCode};
-use truongpaper_platform::handle_wpe_protocol_request;
+use truongpaper_platform::{handle_wpe_protocol_request, WpeAssetSource};
+use truongpaper_we_formats::vfs::VfsAsset;
 
 pub const WPE_SCHEME: &str = "wpe";
+
+struct CreatorPage(String);
+
+impl WpeAssetSource for CreatorPage {
+    fn open_asset(&self, _path: &str) -> std::io::Result<VfsAsset<'_>> {
+        Ok(VfsAsset::Bytes(self.0.as_bytes()))
+    }
+}
 
 /// Answers one request from webview `webview_label`; `404` when no wallpaper VFS is mounted.
 pub fn serve(
@@ -17,6 +26,18 @@ pub fn serve(
     webview_label: &str,
     request: Request<Vec<u8>>,
 ) -> Response<Cow<'static, [u8]>> {
+    if request.uri().path() == "/index.html" {
+        if let Some((id, vfs)) = host.and_then(|h| h.webview_mount(webview_label)) {
+            if let Some(page) = crate::commands::creator::desktop_page(&id, &vfs.wallpaper_dir) {
+                let mut response = handle_wpe_protocol_request(&CreatorPage(page), request);
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static("no-store"),
+                );
+                return response;
+            }
+        }
+    }
     match host.and_then(|h| h.vfs_for_webview(webview_label)) {
         Some(vfs) => handle_wpe_protocol_request(vfs.as_ref(), request),
         None => Response::builder()

@@ -15,7 +15,7 @@ import {
   type Layer,
   type Project,
 } from './model';
-import { poseAt } from './runtime';
+import { fontPixels, poseAt } from './runtime';
 import { Alignment, Section, Reset, EffectSamples } from './Tools';
 import type { Arrange } from './arrange';
 import type { Meter } from './audio';
@@ -315,7 +315,7 @@ export function Inspector({
                   min={1}
                   max={2000}
                   reset={defaults.fontSize}
-                  value={l.fontSize}
+                  value={fontPixels(l.fontSize)}
                   onChange={(v) => set('fontSize', v)}
                 />
                 <button

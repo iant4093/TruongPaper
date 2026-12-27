@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import type { WallpaperItem } from '../types/ipc';
 import { useAppStore, errorMessage } from '../store/useAppStore';
+import { toast } from '../store/feedback';
 import { writeDraft, clearDraft, type Draft } from './draft';
 import { newId, readProject, type Project } from './model';
 
@@ -47,6 +48,15 @@ export async function recoverDraft(draft: Draft): Promise<Session> {
 
 export function missingMedia(doc: Project, files?: string[]) {
   return files?.filter((name) => doc.layers.some((l) => l.asset === name)) ?? [];
+}
+
+// The host checks candidates against the last committed document. This matters
+// on discard, when an earlier autosave may already have used a new copy.
+export async function releaseMedia(wallpaperId: string, candidates: Set<string>) {
+  if (!candidates.size) return;
+  await invoke('creator_release_media', { wallpaperId, candidates: [...candidates] }).catch((e) =>
+    toast.error(e, 'Unused media could not be removed'),
+  );
 }
 
 export function thumbnail(canvas: HTMLCanvasElement | null): number[] | null {

@@ -84,7 +84,7 @@ fn prepare(root: &Path) {
     fs::write(scene.join("scene.json"), json!({"general":{"orthogonalprojection":{"width":1280,"height":720}},"objects":[{"id":1,"name":"Greeting","origin":"640 360 0","size":"700 150","text":"Twilight","pointsize":48,"color":"1 1 1"}]}).to_string()).unwrap();
 }
 
-fn remove_fixture() {
+fn saved_fixture(title: &str) -> (PathBuf, Value) {
     let local = home().data().join("wallpapers/local");
     for entry in fs::read_dir(&local).unwrap().flatten() {
         let dir = entry.path();
@@ -92,18 +92,79 @@ fn remove_fixture() {
             continue;
         };
         let doc: Value = serde_json::from_slice(&data).unwrap();
-        if doc["title"] == "Recovery fixture" {
-            let file = doc["layers"][0]["asset"].as_str().unwrap();
-            let asset = dir.join("assets").join(file);
-            assert_eq!(
-                asset.canonicalize().unwrap().parent(),
-                Some(dir.join("assets").canonicalize().unwrap().as_path())
-            );
-            fs::rename(asset, local.join("moved-by-test.png")).unwrap();
-            return;
+        if doc["title"] == title {
+            return (dir, doc);
         }
     }
-    panic!("The recovery fixture wasn't saved, or the interrupted change reached disk");
+    panic!("Missing saved fixture: {title}");
+}
+
+fn remove_fixture() {
+    let (dir, doc) = saved_fixture("Recovery fixture");
+    let file = doc["layers"][0]["asset"].as_str().unwrap();
+    let asset = dir.join("assets").join(file);
+    assert_eq!(
+        asset.canonicalize().unwrap().parent(),
+        Some(dir.join("assets").canonicalize().unwrap().as_path())
+    );
+    fs::rename(asset, dir.parent().unwrap().join("moved-by-test.png")).unwrap();
+}
+
+fn fixture_step(app: &AppHandle, step: &str) {
+    if step == "stale-player" {
+        let (dir, _) = saved_fixture("Live sample");
+        // Like a pre-2.1 player, this portable copy treats every key as a full pose.
+        let path = dir.join("index.html");
+        let page = fs::read_to_string(&path).unwrap();
+        let legacy = r#"
+const update = window.__truongpaper_creator_update;
+window.__truongpaper_creator_update = (doc, props) => {
+  for (const layer of doc.layers) for (const key of layer.keys) {
+    delete key.tracks;
+    delete key.curves;
+  }
+  update(doc, props);
+};
+</script></body>"#;
+        let old = page.replace("</script></body>", legacy);
+        assert_ne!(page, old);
+        fs::write(path, old).unwrap();
+    } else {
+        let (dir, doc) = saved_fixture("Independent portable copy");
+        let index = dir.join("index.html");
+        let backup = dir.join("previous.html");
+        let assets = dir.join("assets");
+        let count = || fs::read_dir(&assets).unwrap().count();
+        assert!(assets
+            .join(doc["layers"][0]["asset"].as_str().unwrap())
+            .is_file());
+        match step {
+            "block-save" => {
+                assert_eq!(count(), 1);
+                // An empty directory in the target's place forces a real persist error.
+                fs::rename(&index, backup).unwrap();
+                fs::create_dir(index).unwrap();
+            }
+            "check-cancel" => assert_eq!(count(), 2),
+            "check-discard" => {
+                let until = Instant::now() + Duration::from_secs(5);
+                while count() != 1 && Instant::now() < until {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                assert_eq!(count(), 1);
+                assert!(assets
+                    .join(doc["layers"][0]["asset"].as_str().unwrap())
+                    .is_file());
+                fs::remove_dir(&index).unwrap();
+                fs::rename(backup, index).unwrap();
+            }
+            _ => unreachable!(),
+        }
+    }
+    app.get_webview_window("main")
+        .unwrap()
+        .eval(format!("window.__fixtureStep='{step}'"))
+        .unwrap();
 }
 
 // Sample the actual wallpaper webview. No test API is installed in wallpaper
@@ -206,6 +267,9 @@ fn drive(app: AppHandle, root: PathBuf, phase: String) {
                     }
                     mode @ ("pixel" | "silence" | "bass") => {
                         check_desktop(&app, message["detail"].as_str().unwrap(), mode)
+                    }
+                    step @ ("block-save" | "check-cancel" | "check-discard" | "stale-player") => {
+                        fixture_step(&app, step)
                     }
                     "interrupt" if phase == "edit" => {
                         // Terminate before the 650ms autosave, without a pagehide or close.

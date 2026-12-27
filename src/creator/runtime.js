@@ -215,9 +215,13 @@ function media(ctx, l, element, w, h) {
   ctx.restore();
 }
 
+export function fontPixels(size) {
+  return bound(size, 1, 2000);
+}
+
 function text(ctx, l, w, h) {
   const lines = l.text.split('\n');
-  const size = Math.min(l.fontSize, h / (1.15 * lines.length));
+  const size = Math.min(fontPixels(l.fontSize), h / (1.15 * lines.length));
   ctx.textAlign = l.align;
   ctx.textBaseline = 'middle';
   ctx.font =

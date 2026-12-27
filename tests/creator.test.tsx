@@ -22,6 +22,7 @@ import {
   animated,
   createFrameClock,
   createPainter,
+  fontPixels,
   loopTime,
   hitLayer,
   poseAt,
@@ -213,6 +214,17 @@ describe('Creator data and player', () => {
         expect(restore(version).layers[0].fontSize).toBeCloseTo(100, 9);
       }
     }
+  });
+  it('keeps the original size when an intermediate canvas hits a font limit', () => {
+    const p = blank();
+    p.layers = [1, 1300].map((fontSize) => layerOf('text', p, { fontSize }));
+    const tall = resize(p, 1920, 1920);
+    expect(fontPixels(tall.layers[1].fontSize)).toBe(2000);
+    const portrait = resize(readProject(JSON.parse(JSON.stringify(tall))), 1080, 1920);
+    expect(portrait.layers[1].fontSize).toBeCloseTo(1300);
+    const small = resize(p, 64, 64);
+    expect(fontPixels(small.layers[0].fontSize)).toBe(1);
+    expect(resize(small, 1920, 1080).layers[0].fontSize).toBeCloseTo(1);
   });
   it('preserves all keyed poses at capacity and allows edits to an existing key', () => {
     let l = layerOf('shape', blank());

@@ -388,6 +388,16 @@ async function verifyStudio(files) {
     await choose('Canvas size', 'Landscape');
     await click(row('Heading'));
     assert(+field('Size').value === 100, '4K round trip shrank the text');
+    await fill('Size', 1300);
+    await click('Canvas settings');
+    await fill('Height', 1920);
+    await fill('Width', 1080);
+    await click(row('Heading'));
+    assert(+field('Size').value === 1300, 'Intermediate canvas clipped the saved font size');
+    await fill('Size', 100);
+    await click('Canvas settings');
+    await choose('Canvas size', 'Landscape');
+    await click(row('Heading'));
     await mark('Preset, custom 4K and portrait text scaling passed');
     for (const [s, v] of Object.entries({
       X: 720,

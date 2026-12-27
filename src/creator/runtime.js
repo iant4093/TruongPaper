@@ -10,13 +10,19 @@ const mix = (a, b, t) => a + (b - a) * t;
 // would turn a 60 fps project into 48 fps on a 144 Hz display.
 export function createFrameClock() {
   let previous,
+    previousPlayTime,
     due = 0;
-  return (now, fps, immediate = false) => {
+  return (now, fps, immediate = false, playTime = now) => {
     const interval = 1000 / Math.max(1, fps);
     const reset = immediate || previous === undefined || now < previous;
     if (!reset && now + 0.5 < due) return null;
-    const dt = previous === undefined ? 0 : bound(now - previous, 0, 150);
+    // Clamp long sleeps in real time. At 3×, a regular 15 fps frame already
+    // spans 200 ms of animation time and should advance the full distance.
+    const realDelta = previous === undefined ? 0 : now - previous;
+    const step = realDelta > 0 ? Math.max(0, playTime - previousPlayTime) : 0;
+    const dt = realDelta > 150 ? (step / realDelta) * 150 : step;
     previous = now;
+    previousPlayTime = playTime;
     due = (reset || now - due >= interval ? now : due) + interval;
     return dt;
   };
@@ -497,9 +503,14 @@ export function installPlayer(canvas, original) {
   let pointer = { x: 0, y: 0 },
     audio = spectrum([]);
   const painter = createPainter(canvas, { redraw: refresh });
-  function tick(now) {
+  function tick(playTime) {
     frame = 0;
-    const dt = clock(now, Math.min(scene.fps, window.__truongpaper_fps_limit || 60), immediate);
+    const dt = clock(
+      window.__truongpaper_frame_time ?? playTime,
+      Math.min(scene.fps, window.__truongpaper_fps_limit || 60),
+      immediate,
+      playTime,
+    );
     if (dt !== null) {
       if (running) elapsed += dt;
       immediate = false;

@@ -47,6 +47,7 @@ pub struct WallpaperRow {
     pub user_properties_json: String,
     pub adjustments_json: String,
     pub is_favorite: bool,
+    pub updated_at: i64,
 }
 
 impl WallpaperRow {
@@ -62,7 +63,15 @@ impl WallpaperRow {
     /// Returns `None` when the folder or its `project.json` is gone.
     pub fn to_item(&self, default_fit: IpcFitMode) -> Option<WallpaperItem> {
         let project_json = read_project_json(Path::new(&self.install_dir))?;
-        Some(WallpaperItem {
+        Some(self.item_with_project(default_fit, project_json))
+    }
+
+    pub(crate) fn item_with_project(
+        &self,
+        default_fit: IpcFitMode,
+        project_json: Value,
+    ) -> WallpaperItem {
+        WallpaperItem {
             wallpaper_id: self.wallpaper_id.clone(),
             workshop_id: self.workshop_id.clone(),
             title: self.title.clone(),
@@ -80,7 +89,7 @@ impl WallpaperRow {
             user_properties: self.user_properties(),
             adjustments: self.adjustments(default_fit),
             is_favorite: self.is_favorite,
-        })
+        }
     }
 }
 
@@ -92,7 +101,8 @@ pub fn read_project_json(install_dir: &Path) -> Option<Value> {
 
 const WALLPAPER_COLUMNS: &str = "wallpaper_id, workshop_id, title, wallpaper_type, install_dir,
     preview_path, bytes, audio_reactive, user_properties_json, adjustments_json,
-    EXISTS(SELECT 1 FROM wallpaper_favorites f WHERE f.wallpaper_id = wallpaper_configs.wallpaper_id)";
+    EXISTS(SELECT 1 FROM wallpaper_favorites f WHERE f.wallpaper_id = wallpaper_configs.wallpaper_id),
+    updated_at";
 
 fn wallpaper_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WallpaperRow> {
     Ok(WallpaperRow {
@@ -107,6 +117,7 @@ fn wallpaper_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WallpaperRow> {
         user_properties_json: r.get(8)?,
         adjustments_json: r.get(9)?,
         is_favorite: r.get::<_, i64>(10)? != 0,
+        updated_at: r.get(11)?,
     })
 }
 
@@ -125,7 +136,7 @@ pub fn upsert_discovered(conn: &Connection, w: &DiscoveredWorkshopWallpaper) -> 
             preview_path = excluded.preview_path,
             bytes = excluded.bytes,
             audio_reactive = excluded.audio_reactive,
-            updated_at = excluded.updated_at",
+            updated_at = MAX(wallpaper_configs.updated_at + 1, excluded.updated_at)",
         params![
             w.wallpaper_id,
             w.workshop_id,
@@ -761,6 +772,7 @@ mod tests {
                 user_properties_json: "{}".into(),
                 adjustments_json: "{}".into(),
                 is_favorite: false,
+                updated_at: 0,
             };
             let item = row.to_item(IpcFitMode::FitBlur).unwrap();
             assert_eq!(item.windows_only, expected, "{ty}");

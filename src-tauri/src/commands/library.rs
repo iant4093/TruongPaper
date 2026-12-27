@@ -96,23 +96,7 @@ impl LibraryCache {
     /// Same as `WallpaperRow::to_item`, with a cached `project.json`.
     pub fn item(&self, row: &WallpaperRow, default_fit: IpcFitMode) -> Option<WallpaperItem> {
         let project_json = self.project_json(Path::new(&row.install_dir))?;
-        Some(WallpaperItem {
-            wallpaper_id: row.wallpaper_id.clone(),
-            workshop_id: row.workshop_id.clone(),
-            title: row.title.clone(),
-            wallpaper_type: row.wallpaper_type.clone(),
-            preview_path: row.preview_path.clone().unwrap_or_default(),
-            install_dir: row.install_dir.clone(),
-            bytes: row.bytes,
-            audio_reactive: row.audio_reactive,
-            windows_only: !truongpaper_platform::is_wallpaper_type_supported_on_this_os(
-                &row.wallpaper_type,
-            ),
-            project_json,
-            user_properties: row.user_properties(),
-            adjustments: row.adjustments(default_fit),
-            is_favorite: row.is_favorite,
-        })
+        Some(row.item_with_project(default_fit, project_json))
     }
 }
 
@@ -229,25 +213,40 @@ pub async fn library_import_local(
     state: State<'_, AppState>,
     path: String,
 ) -> Result<WallpaperItem, String> {
-    let _running = ImportRunning::start();
+    let importing = ImportRunning::start();
     let root = local_dir(&state);
     let source = PathBuf::from(path);
-    let found = tokio::task::spawn_blocking(move || {
-        truongpaper_steam::local_import::import_local(&source, &root)
+    let staged = tokio::task::spawn_blocking(move || {
+        truongpaper_steam::local_import::stage_local(&source, &root)
     })
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
+    let db = state.db.clone();
+    let cache = state.library.clone();
     let fit = default_fit(&state);
-    let row = {
-        let conn = state.db.lock();
-        upsert_local(&conn, &found)?;
-        db::get_wallpaper(&conn, &found.wallpaper_id)?
-    };
-    state.library.invalidate(Path::new(&found.install_dir));
-    crate::wallpaper_webview::invalidate_player(&found.wallpaper_id);
-    row.and_then(|r| state.library.item(&r, fit))
-        .ok_or_else(|| "The imported wallpaper could not be read".to_string())
+    let guard = lock_wallpaper_changes(staged.wallpaper_id()).await;
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let _running = importing;
+        let item = staged
+            .install_and_register(|found| {
+                let mut conn = db.lock();
+                let tx = conn.transaction()?;
+                upsert_local(&tx, &found).map_err(anyhow::Error::msg)?;
+                let row = db::get_wallpaper(&tx, &found.wallpaper_id)
+                    .map_err(anyhow::Error::msg)?
+                    .ok_or_else(|| anyhow::anyhow!("The imported wallpaper could not be read"))?;
+                tx.commit()?;
+                Ok(row.item_with_project(fit, found.project_json))
+            })
+            .map_err(|e| e.to_string())?;
+        cache.invalidate(Path::new(&item.install_dir));
+        crate::wallpaper_webview::invalidate_player(&item.wallpaper_id);
+        Ok(item)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 const CHANGED_DURING_REMOVAL: &str =
@@ -582,7 +581,15 @@ mod tests {
             verify_removal(&conn, &row, Some("one")).unwrap_err(),
             CHANGED_DURING_REMOVAL
         );
-        assert!(verify_removal(&conn, &row, Some("two")).is_ok());
+        let current = db::get_wallpaper(&conn, "local:orbit").unwrap().unwrap();
+        assert!(verify_removal(&conn, &current, Some("one")).is_err());
+        assert!(verify_removal(&conn, &current, Some("two")).is_ok());
+        // A byte-for-byte identical reimport still represents a newer installation.
+        save("two");
+        assert_eq!(
+            verify_removal(&conn, &current, None).unwrap_err(),
+            CHANGED_DURING_REMOVAL
+        );
     }
 
     #[test]

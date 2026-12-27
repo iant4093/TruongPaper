@@ -121,7 +121,8 @@ fn migrate_display_settings(
     renames: &[(String, String)],
 ) -> truongpaper_core::CoreResult<usize> {
     let tx = conn.unchecked_transaction()?;
-    let mut moved = controls::migrate_monitor_ids(&tx, renames)?;
+    let mut moved = commands::backup::migrate_pending_displays(&tx, renames)?;
+    moved += controls::migrate_monitor_ids(&tx, renames)?;
     let mut next = settings.clone();
     for (old, new) in renames.iter().filter(|(old, new)| old != new) {
         if let Some(parts) = next.photo_caption_by_monitor.remove(old) {
@@ -134,10 +135,54 @@ fn migrate_display_settings(
     if next.photo_caption_by_monitor != settings.photo_caption_by_monitor {
         state::persist_settings(&tx, &next)?;
     }
+    #[cfg(target_os = "windows")]
     truongpaper_core::set_setting(&tx, "monitor_ids_migrated", &true)?;
     tx.commit()?;
     *settings = next;
     Ok(moved)
+}
+
+/// Resolve names before taking the settings or database lock. MacBooks can
+/// start away from the dock, so retry on a topology change before restoring it.
+fn sync_display_settings(
+    app: &tauri::AppHandle,
+    state: &AppState,
+) -> truongpaper_core::CoreResult<bool> {
+    if cfg!(target_os = "windows")
+        && truongpaper_core::get_setting::<bool>(&state.db.lock(), "monitor_ids_migrated")?
+            .unwrap_or(false)
+    {
+        return Ok(false);
+    }
+    let renames = controls::legacy_monitor_id_renames(app);
+    let mut settings = state.settings.lock();
+    let conn = state.db.lock();
+    #[cfg(target_os = "macos")]
+    let renames = controls::mac_monitor_renames(&conn, &renames, &settings)?;
+    let moved = migrate_display_settings(&conn, &mut settings, &renames)?;
+    if moved > 0 {
+        tracing::info!("moved {moved} per-display records to stable monitor ids");
+        state
+            .host
+            .set_overlay_prefs(photo_caption::CaptionSettings::from_settings(&settings));
+        #[cfg(target_os = "macos")]
+        {
+            let pause = controls::load_pause(&conn);
+            let volumes = controls::load_monitor_volumes(&conn);
+            for (_, id) in renames {
+                if let Some(paused) = pause.monitors.get(&id) {
+                    state.host.set_user_paused(Some(&id), *paused);
+                }
+                if let Some(volume) = volumes
+                    .get(&id)
+                    .and_then(|v| controls::validate_volume(*v).ok())
+                {
+                    state.host.set_monitor_volume(&id, volume);
+                }
+            }
+        }
+    }
+    Ok(moved > 0)
 }
 
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
@@ -237,29 +282,8 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // Move legacy GDI numbers and macOS display names to physical display IDs.
     // Never remap the saved data onto another panel that inherited the old name.
     if cfg!(any(target_os = "windows", target_os = "macos")) {
-        let done = truongpaper_core::get_setting::<bool>(&state.db.lock(), "monitor_ids_migrated")
-            .ok()
-            .flatten()
-            .unwrap_or(false);
-        if !done {
-            let renames = controls::legacy_monitor_id_renames(app.handle());
-            let mut settings = state.settings.lock();
-            let conn = state.db.lock();
-            match migrate_display_settings(&conn, &mut settings, &renames) {
-                Ok(n) => {
-                    if n > 0 {
-                        tracing::info!("moved {n} per-display records to stable monitor ids");
-                    }
-                    state
-                        .host
-                        .set_overlay_prefs(photo_caption::CaptionSettings::from_settings(
-                            &settings,
-                        ));
-                }
-                Err(err) => {
-                    tracing::warn!("could not move per-display records to stable ids: {err}")
-                }
-            }
+        if let Err(err) = sync_display_settings(app.handle(), &state) {
+            tracing::warn!("could not move per-display records to stable ids: {err}");
         }
     }
     // Pause and display volumes survive restarts; restore them before any renderer starts.

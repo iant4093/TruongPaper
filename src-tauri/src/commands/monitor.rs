@@ -127,14 +127,31 @@ fn monitor_ids_and_names(os_names: &[Option<String>]) -> (Vec<Option<String>>, V
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn panel_id_renames(
+fn panel_id_candidates(
     names: &[Option<String>],
     panel_ids: &[Option<String>],
 ) -> Vec<(String, String)> {
-    assign_monitor_ids(names)
-        .into_iter()
-        .zip(assign_monitor_ids(panel_ids))
-        .filter(|(old, new)| old != new)
+    // A generated index (including " #2") is only meaningful for one enumeration.
+    // Pass duplicate names through unchanged so the migration can reject both.
+    names
+        .iter()
+        .zip(panel_ids)
+        .filter_map(|(name, id)| {
+            let name = name.as_deref()?.trim();
+            let id = id.as_deref()?;
+            if name.is_empty()
+                || name.starts_with("MAC-")
+                || !id.starts_with("MAC-")
+                || panel_ids
+                    .iter()
+                    .filter(|p| p.as_deref() == Some(id))
+                    .count()
+                    != 1
+            {
+                return None;
+            }
+            Some((name.to_owned(), id.to_owned()))
+        })
         .collect()
 }
 
@@ -190,7 +207,7 @@ pub fn live_monitors(app: &AppHandle) -> Vec<LiveMonitor> {
 pub fn mac_legacy_monitor_ids(app: &AppHandle) -> Vec<(String, String)> {
     let monitors = app.available_monitors().unwrap_or_default();
     let names: Vec<_> = monitors.iter().map(|m| m.name().cloned()).collect();
-    panel_id_renames(&names, &stable_panel_ids(&monitors))
+    panel_id_candidates(&names, &stable_panel_ids(&monitors))
 }
 
 /// `(monitor_id, is_portrait)` for every connected display.
@@ -1344,16 +1361,18 @@ mod tests {
         let names = [Some("Studio".into()), Some("Studio".into())];
         let ids = [Some("MAC-a".into()), Some("MAC-b".into())];
         assert_eq!(
-            panel_id_renames(&names, &ids),
+            panel_id_candidates(&names, &ids),
             vec![
                 ("Studio".into(), "MAC-a".into()),
-                ("Studio #2".into(), "MAC-b".into())
+                ("Studio".into(), "MAC-b".into())
             ]
         );
         assert_eq!(assign_monitor_ids(&ids[1..]), ["MAC-b"]);
         let reversed = [ids[1].clone(), ids[0].clone()];
         assert_eq!(assign_monitor_ids(&reversed), ["MAC-b", "MAC-a"]);
-        assert!(panel_id_renames(&names, &names).is_empty());
+        assert!(panel_id_candidates(&names, &names).is_empty());
+        assert!(panel_id_candidates(&[None, None], &ids).is_empty());
+        assert!(panel_id_candidates(&names, &[ids[0].clone(), ids[0].clone()]).is_empty());
     }
 
     #[test]

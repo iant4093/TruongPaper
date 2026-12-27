@@ -18,6 +18,7 @@ export function createFrameClock(): (
   now: number,
   fps: number,
   immediate?: boolean,
+  playTime?: number,
 ) => number | null;
 export function loopTime(ms: number, duration: number): number;
 export function fontPixels(size: number): number;

@@ -314,16 +314,19 @@ describe('Creator data and player', () => {
     painter.dispose();
   });
 
-  it.each([30, 60])('caps live %i fps Creator playback after general settings change', (fps) => {
+  it.each([15, 30, 60])('caps live %i fps paints independently of playback speed', (fps) => {
     const p = blank();
     p.fps = fps;
-    p.layers = [layerOf('particles', p, { count: 1 })];
-    const draw = vi.fn();
+    const start = setKey(layerOf('shape', p, { x: 0 }), 0, { ease: 'linear' });
+    p.layers = [setKey(start, p.duration, { x: 1000 })];
+    const draw = vi.fn(),
+      translate = vi.fn();
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d')!;
     canvas.getContext = (() =>
       new Proxy(ctx, {
-        get: (obj, key) => (key === 'setTransform' ? draw : Reflect.get(obj, key)),
+        get: (obj, key) =>
+          key === 'setTransform' ? draw : key === 'translate' ? translate : Reflect.get(obj, key),
       })) as unknown as typeof canvas.getContext;
     let tick!: FrameRequestCallback;
     const raf = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((f) => {
@@ -335,15 +338,32 @@ describe('Creator data and player', () => {
       wallpaperPropertyListener?: { applyGeneralProperties(props: { fps: number }): void };
       __truongpaper_creator_update?: unknown;
       __truongpaper_fps_limit?: number;
+      __truongpaper_frame_time?: number;
     };
     try {
       installPlayer(canvas, p);
-      let frame = 0;
-      for (const cap of [60, 30, 60]) {
+      let frame = 0,
+        elapsed = 0;
+      for (const [cap, speed] of [
+        [60, 1],
+        [30, 0.5],
+        [30, 1.5],
+        [30, 2],
+        [60, 3],
+      ]) {
         player.wallpaperPropertyListener!.applyGeneralProperties({ fps: cap });
         draw.mockClear();
-        for (let i = 0; i < 120; i++) tick((frame++ * 1000) / 120);
-        expect(draw).toHaveBeenCalledTimes(Math.min(fps, cap));
+        for (let i = 0; i < 120; i++) {
+          // Start as a standalone export, then simulate desktop speed adjustments.
+          if (speed !== 1) player.__truongpaper_frame_time = (frame * 1000) / 120;
+          tick(elapsed);
+          elapsed += (1000 * speed) / 120;
+          frame++;
+        }
+        const paints = Math.min(fps, cap);
+        expect(draw).toHaveBeenCalledTimes(paints);
+        const lastPaint = elapsed - (1000 * speed) / paints;
+        expect(translate.mock.calls.at(-1)?.[0]).toBeCloseTo((1000 * lastPaint) / p.duration);
       }
     } finally {
       raf.mockRestore();
@@ -351,6 +371,7 @@ describe('Creator data and player', () => {
       delete player.wallpaperPropertyListener;
       delete player.__truongpaper_creator_update;
       delete player.__truongpaper_fps_limit;
+      delete player.__truongpaper_frame_time;
     }
   });
 

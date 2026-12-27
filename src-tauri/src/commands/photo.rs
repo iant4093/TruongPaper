@@ -1859,6 +1859,26 @@ mod tests {
     }
 
     #[test]
+    fn only_connected_displays_reserve_photos_for_rotation() {
+        let (state, dir) = temp_state("undock");
+        seed_shown_favorites(&state, &dir, 1, true);
+        assign_photo_to_monitor(&state.db.lock(), "B", "f00").unwrap();
+        let displays = [("A".to_owned(), false), ("B".to_owned(), false)];
+        let choose = |count| {
+            let visible = visible_photo_ids(&state, &displays[..count]).unwrap();
+            state
+                .rotation_candidate(&PhotoFilter::default(), &visible, true)
+                .unwrap()
+                .map(|p| p.id)
+        };
+        assert_eq!(choose(2), None);
+        assert_eq!(choose(1).as_deref(), Some("f00"));
+        assert_eq!(list_displayed_photo_ids(&state.db.lock()).unwrap(), ["f00"]);
+        assert_eq!(choose(2), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn cached_photos_without_camera_settings_are_dropped_once() {
         let (state, dir) = temp_state("camera-settings");
         let exif = crate::photo_caption::tests::sample_exif();

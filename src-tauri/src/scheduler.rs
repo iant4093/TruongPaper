@@ -781,6 +781,31 @@ pub fn spawn(app: AppHandle) {
     });
 }
 
+#[cfg(target_os = "macos")]
+fn restore_mac_display_settings(app: &AppHandle, scheduler: &mut RotationScheduler) {
+    use tauri::Emitter;
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    match crate::sync_display_settings(app, &state) {
+        Ok(false) => return,
+        Err(err) => {
+            tracing::warn!("could not migrate display settings: {err}");
+            return;
+        }
+        Ok(true) => {}
+    }
+    match crate::db::load_playlist_positions(&state.db.lock()) {
+        Ok(positions) => scheduler.restore_positions(positions),
+        Err(err) => tracing::warn!("cannot reload display positions: {err}"),
+    }
+    // The OS hotplug event may already have refreshed Studio with the old
+    // display IDs. Publish the newly resolved caption, pause and volume values.
+    let settings = state.settings.lock().clone();
+    let _ = app.emit(crate::models::EVENT_SETTINGS_CHANGED, settings);
+    let _ = app.emit(crate::desktop_host::EVENT_MONITORS_CHANGED, ());
+}
+
 async fn run_loop(app: AppHandle, first_start: bool) {
     {
         if first_start {
@@ -807,6 +832,10 @@ async fn run_loop(app: AppHandle, first_start: bool) {
             if refresh_in == 0 {
                 let fresh: Vec<String> = live_monitors(&app).into_iter().map(|m| m.id).collect();
                 needed |= fresh != live;
+                #[cfg(target_os = "macos")]
+                if fresh.iter().any(|id| !live.contains(id)) {
+                    restore_mac_display_settings(&app, &mut scheduler);
+                }
                 live = fresh;
                 refresh_in = LIVE_MONITOR_REFRESH_TICKS;
             }

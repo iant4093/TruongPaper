@@ -173,16 +173,42 @@ pub fn step(app: &AppHandle, root: &Path, step: &str) {
             web("Restored wallpaper");
         }
         "library-waiting" => {
+            let original: Value =
+                serde_json::from_slice(&fs::read(root.join("source.json")).unwrap()).unwrap();
             let backup: Value =
                 serde_json::from_slice(&fs::read(root.join("waiting.json")).unwrap()).unwrap();
-            assert_eq!(
-                backup["wallpaperProperties"][format!("workshop:{ID}")]["speed"],
-                3
-            );
-            assert_eq!(
-                backup["wallpaperPresets"][format!("workshop:{ID}")][0]["name"],
-                "Initial"
-            );
+            let id = format!("workshop:{ID}");
+            let expected = json!({"kind":"workshop","wallpaperId":id});
+            // Compare the exported file itself. Reinstalling in this process can
+            // otherwise succeed using only the separate pending rows in SQLite.
+            assert!(original["monitorSources"]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|v| v == &expected));
+            assert_eq!(backup["monitorSources"], original["monitorSources"]);
+            assert!(backup["favorites"].as_array().unwrap().contains(&json!(id)));
+            let entry = backup["libraryIndex"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["wallpaperId"] == id)
+                .expect("missing pending item");
+            assert_eq!(entry["workshopId"], ID);
+            assert_eq!(entry["title"], "Returned wallpaper");
+            for key in [
+                "wallpaperProperties",
+                "wallpaperAdjustments",
+                "wallpaperPresets",
+            ] {
+                assert_eq!(
+                    backup[key][&id], original[key][&id],
+                    "re-export changed {key}"
+                );
+            }
+            assert_eq!(backup["wallpaperProperties"][&id]["speed"], 3);
+            assert_eq!(backup["wallpaperAdjustments"][&id]["zoom"], 1.5);
+            assert_eq!(backup["wallpaperPresets"][&id][0]["name"], "Initial");
         }
         "library-stopped" => {
             let state = app.state::<AppState>();

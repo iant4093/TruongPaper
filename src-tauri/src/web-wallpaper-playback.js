@@ -111,6 +111,8 @@
     frame.handle = requestFrame((time) => {
       frame.handle = null;
       if (paused || !frames.delete(id)) return;
+      // Creator limits paints in real time while its animation follows page time.
+      window.__truongpaper_frame_time = time;
       frame.callback.call(window, pageClock(time));
     });
   }

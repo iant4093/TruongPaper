@@ -142,6 +142,56 @@ pub fn legacy_monitor_id_renames(_app: &AppHandle) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Legacy Mac profiles only know the display's name. Remember which physical panel
+/// had that name, including conflicts, so unplugging a twin cannot make an
+/// ambiguous name look unique on the next launch. A failed enumeration supplies
+/// no candidates and never marks the remaining profile as migrated.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn mac_monitor_renames(
+    conn: &Connection,
+    candidates: &[(String, String)],
+    settings: &truongpaper_core::AppSettings,
+) -> CoreResult<Vec<(String, String)>> {
+    const KEY: &str = "mac_display_name_history";
+    let mut names = get_setting::<BTreeMap<String, Option<String>>>(conn, KEY)?.unwrap_or_default();
+    let before = names.clone();
+    for (name, id) in candidates {
+        let saved = names
+            .entry(name.clone())
+            .or_insert_with(|| Some(id.clone()));
+        if saved.as_ref() != Some(id) {
+            *saved = None;
+        }
+    }
+
+    // A second panel may have been unplugged before this version ever ran.
+    let mut duplicates = conn.prepare(
+        "SELECT EXISTS(SELECT 1 FROM monitor_assignments WHERE monitor_id = ?1
+                       UNION ALL SELECT 1 FROM playlist_positions WHERE monitor_id = ?1)",
+    )?;
+    let pause = load_pause(conn);
+    let volumes = load_monitor_volumes(conn);
+    let pending = crate::commands::backup::pending_display_ids(conn)?;
+    for (name, panel) in names.iter_mut().filter(|(_, panel)| panel.is_some()) {
+        let twin = format!("{name} #2");
+        if settings.photo_caption_by_monitor.contains_key(&twin)
+            || pause.monitors.contains_key(&twin)
+            || volumes.contains_key(&twin)
+            || pending.contains(&twin)
+            || duplicates.query_row([&twin], |r| r.get::<_, bool>(0))?
+        {
+            *panel = None;
+        }
+    }
+    if before != names {
+        set_setting(conn, KEY, &names)?;
+    }
+    Ok(names
+        .into_iter()
+        .filter_map(|(name, id)| Some((name, id?)))
+        .collect())
+}
+
 /// Applies the persisted pause and display volumes to the host. Called once during setup,
 /// before the render thread and the webview bridge start, so the first frame already honors them.
 pub fn restore_persisted(conn: &Connection, host: &WallpaperHost) {
@@ -518,6 +568,34 @@ mod tests {
         assert_eq!(pick(2), Some("B"));
         assert_eq!(pick(1), Some("A"));
         assert_eq!(pick(0), None);
+    }
+
+    #[test]
+    fn mac_monitor_history_rejects_twins_even_after_one_disconnects() {
+        let conn = test_db();
+        let settings = truongpaper_core::AppSettings::default();
+        let panels = [
+            ("Built-in".into(), "MAC-laptop".into()),
+            ("Studio".into(), "MAC-left".into()),
+            ("Studio".into(), "MAC-right".into()),
+            ("Desk".into(), "MAC-desk".into()),
+        ];
+        // A prior layout used two Desk panels, only one is attached at upgrade.
+        persist_monitor_volume(&conn, "Desk #2", 0.0).unwrap();
+        let expected = vec![panels[0].clone()];
+        assert_eq!(
+            mac_monitor_renames(&conn, &panels, &settings).unwrap(),
+            expected
+        );
+        assert_eq!(
+            mac_monitor_renames(&conn, &panels[..2], &settings).unwrap(),
+            expected
+        );
+        // The same name encountered later on a different panel is ambiguous too.
+        let replacement = [("Built-in".into(), "MAC-other".into())];
+        assert!(mac_monitor_renames(&conn, &replacement, &settings)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

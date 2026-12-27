@@ -104,7 +104,12 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 /// Replaces `<local_root>/<folder>` with the staged copy. An earlier import is moved aside
 /// first and deleted only after the new copy is in place: deleting it in place could stop half
 /// way (a file still in use on screen on Windows) and leave a broken wallpaper.
-fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<PathBuf> {
+fn install<T>(
+    staging: &Path,
+    local_root: &Path,
+    folder: &str,
+    register: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     let dest = local_root.join(folder);
     let previous = if dest.exists() {
         let aside = local_root.join(format!(".{folder}.previous"));
@@ -122,10 +127,21 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<PathBuf> {
         }
         return Err(err).context("Could not finish the import");
     }
+    // Do not discard the working copy until SQLite has accepted the new one.
+    let result = match register() {
+        Ok(result) => result,
+        Err(error) => {
+            fs::rename(&dest, staging).context("Could not undo the failed import")?;
+            if let Some(aside) = previous {
+                fs::rename(aside, dest).context("Could not restore the previous import")?;
+            }
+            return Err(error);
+        }
+    };
     if let Some(aside) = previous {
         let _ = fs::remove_dir_all(aside);
     }
-    Ok(dest)
+    Ok(result)
 }
 
 /// Cleans what an import stopped by a quit or crash left in `local_root`: `.import-*` staging
@@ -202,8 +218,39 @@ pub fn validate_entry(dir: &Path, item: &DiscoveredWorkshopWallpaper) -> Result<
     bail!("The wallpaper's main file '{entry}' is missing or empty.")
 }
 
+/// A validated copy ready to publish. Large copies and validation can finish
+/// before the caller acquires the same per-item lock used by removal and Apply.
+pub struct StagedImport {
+    staging: tempfile::TempDir,
+    root: PathBuf,
+    folder: String,
+    item: DiscoveredWorkshopWallpaper,
+}
+
+impl StagedImport {
+    pub fn wallpaper_id(&self) -> &str {
+        &self.item.wallpaper_id
+    }
+
+    pub fn install_and_register<T>(
+        self,
+        register: impl FnOnce(DiscoveredWorkshopWallpaper) -> Result<T>,
+    ) -> Result<T> {
+        install(
+            &self.staging.path().join("item"),
+            &self.root,
+            &self.folder,
+            || register(self.item),
+        )
+    }
+}
+
 /// Copies a Wallpaper Engine item folder or a video file into `<local_root>/<slug>-<hash>`.
 pub fn import_local(source: &Path, local_root: &Path) -> Result<DiscoveredWorkshopWallpaper> {
+    stage_local(source, local_root)?.install_and_register(Ok)
+}
+
+pub fn stage_local(source: &Path, local_root: &Path) -> Result<StagedImport> {
     let meta = fs::symlink_metadata(source).context("That path does not exist.")?;
     ensure!(
         !meta.file_type().is_symlink(),
@@ -270,10 +317,15 @@ pub fn import_local(source: &Path, local_root: &Path) -> Result<DiscoveredWorksh
     let mut item = finish(&staged, &folder)?;
     validate_entry(&staged, &item)?;
     let preview = Path::new(&item.preview_path).strip_prefix(&staged)?;
-    let dest = install(&staged, &root, &folder)?;
+    let dest = root.join(&folder);
     item.install_dir = dest.to_string_lossy().into_owned();
     item.preview_path = dest.join(preview).to_string_lossy().into_owned();
-    Ok(item)
+    Ok(StagedImport {
+        staging,
+        root,
+        folder,
+        item,
+    })
 }
 
 /// Lists the imported items under `local_root` (ids `local:<folder>`).
@@ -342,6 +394,27 @@ mod tests {
         assert_eq!(left.len(), 1, "{left:?}");
         assert_eq!(scan_local_root(&root).len(), 1);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn registration_failure_keeps_the_working_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let video = temp.path().join("Orbit.mp4");
+        let root = temp.path().join("local");
+        fs::write(&video, b"working copy").unwrap();
+        let first = import_local(&video, &root).unwrap();
+        let installed = Path::new(&first.install_dir).join("orbit.mp4");
+        fs::write(&video, b"edited video").unwrap();
+        let staged = stage_local(&video, &root).unwrap();
+        assert_eq!(staged.wallpaper_id(), first.wallpaper_id);
+        assert_eq!(fs::read(&installed).unwrap(), b"working copy");
+        let failed: Result<()> = staged.install_and_register(|_| {
+            assert_eq!(fs::read(&installed).unwrap(), b"edited video");
+            bail!("simulated database failure")
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read(&installed).unwrap(), b"working copy");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     }
 
     #[test]

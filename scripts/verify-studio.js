@@ -261,6 +261,10 @@ async function verifyStudio(files) {
     const remove = (id) => ipc('library_delete_wallpaper', { wallpaperId: id });
     const prop = (propKey, propValue) =>
       ipc('monitor_update_property', { wallpaperId, propKey, propValue });
+    const playlistName = 'Restart fixture';
+    const draftName = 'Unfinished playlist edit';
+    const savedPlaylist = async () =>
+      (await ipc('playlist_list')).find((p) => p.name === playlistName);
     const expectFailure = async (work, why) => {
       try {
         await work;
@@ -286,7 +290,25 @@ async function verifyStudio(files) {
         !(await list()).some((w) => w.title === 'Original clip' || w.title === 'Legacy preset'),
         'Removed item returned',
       );
-      await mark('Restart preserved No wallpaper, customizations and both removals');
+      const original = await savedPlaylist();
+      assert(original, 'Draft overwrote the saved playlist on restart');
+      await click('Playlists');
+      await wait(() => label('Playlist name')?.value === draftName, 'restored playlist edit');
+      await click('Cancel', $('.playlist-editor').parentElement);
+      await wait(() => !label('Playlist name') && button('Edit ' + playlistName), 'cancel draft');
+      await click('Library');
+      await wait(() => label('Search library'), 'Library after cancellation');
+      await click('Playlists');
+      await click('Edit ' + playlistName);
+      await wait(() => label('Playlist name')?.value === playlistName, 'original playlist');
+      assert(
+        (await savedPlaylist())?.playlistId === original.playlistId,
+        'Cancel replaced playlist',
+      );
+      await click('Cancel', $('.playlist-editor').parentElement);
+      await mark(
+        'Restart preserved No wallpaper, customizations, removals and a cancellable playlist edit',
+      );
       return;
     }
     await click('Library');
@@ -415,13 +437,30 @@ async function verifyStudio(files) {
       (await current()).activeWallpaperId === clip.wallpaperId,
       'Playlist did not start with clip',
     );
-    const deleting = remove(clip.wallpaperId);
-    await wait(
-      async () => (await current()).activeWallpaperId !== clip.wallpaperId,
-      'release for removal',
-    );
-    await set({ kind: 'none' });
-    await deleting;
+    // Submit Stop on the actual release event, even if the temporary fallback
+    // is already None. Polling after deletion could test an unrelated later stop.
+    const event = 'wallpaper://changed';
+    let deleting = false;
+    let stop;
+    const eventId = await ipc('plugin:event|listen', {
+      event,
+      target: { kind: 'Any' },
+      handler: window.__TAURI_INTERNALS__.transformCallback(({ payload }) => {
+        if (!deleting || stop || payload.monitorId !== monitorId) return;
+        if (payload.source.kind === 'none' || payload.source.kind === 'photo_api')
+          stop = set({ kind: 'none' });
+      }),
+    });
+    try {
+      deleting = true;
+      await remove(clip.wallpaperId);
+      deleting = false;
+      assert(stop, 'Deletion completed before Stop was submitted during the handoff');
+      await stop;
+    } finally {
+      window.__TAURI_EVENT_PLUGIN_INTERNALS__.unregisterListener(event, eventId);
+      await ipc('plugin:event|unlisten', { event, eventId });
+    }
     assert((await current()).activeSource.kind === 'none', 'Older removal undid a newer stop');
     await fixtureStep('library-stopped');
     const remaining = (await ipc('playlist_list')).find(
@@ -432,6 +471,25 @@ async function verifyStudio(files) {
       'Playlist was not repaired',
     );
     await mark('Playlist handoff respected the newer stop and retained its other wallpaper');
+    // Use the editor for this fixture. The direct IPC playlist above did not
+    // populate Studio's in-memory list.
+    await click('Playlists');
+    const create = await wait(
+      () => button('New playlist') || button('Create your first playlist'),
+      'playlist creator',
+    );
+    await click(create);
+    await wait(() => label('Playlist name'), 'new playlist');
+    await fill('Playlist name', playlistName);
+    await click('Photos');
+    await click('Save playlist');
+    await click('Edit ' + playlistName);
+    await wait(() => label('Playlist name')?.value === playlistName, 'edit saved playlist');
+    await fill('Playlist name', draftName);
+    await click('Library');
+    await wait(() => label('Search library'), 'leave unsaved playlist');
+    assert(await savedPlaylist(), 'Unsaved edit changed the original playlist');
+    await mark('Saved playlist has an outstanding edit for the restart check');
   }
 
   async function photography() {

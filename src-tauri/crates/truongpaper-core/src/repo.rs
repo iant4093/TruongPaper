@@ -1860,7 +1860,14 @@ mod tests {
                 featured_only: featured,
                 ..filter()
             };
-            sync_photo_deck(&mut conn, &public.deck_key(), &[deck_entry("fresh")], 1).unwrap();
+            // A catalog refresh also reconciles the cached album and Featured flag.
+            let fresh = DeckPhotoEntry {
+                album_slug: "alpha".into(),
+                album_url: "https://iantruongphotography.com/album/alpha".into(),
+                featured: true,
+                ..deck_entry("fresh")
+            };
+            sync_photo_deck(&mut conn, &public.deck_key(), &[fresh], 1).unwrap();
             save_photo_filter(&conn, FilterMode::Albums, featured).unwrap();
             let selection = || load_active_filter(&conn, None).unwrap().1;
             let check_empty = || {
@@ -2147,11 +2154,19 @@ mod tests {
             evict_old_cached_files_preserving_history_unlocked(&shared, &dir.0, 100, 400, &[])
                 .unwrap();
         assert_eq!(removed, ["inactive"]);
-        let plan = plan_clear_cache(&shared.lock(), &dir.0, &[]).unwrap();
+        add(
+            &shared.lock(),
+            &dir,
+            &photo("new-current", "s", 100, 100, 100, 1),
+        );
+        let plan = plan_clear_cache(&shared.lock(), &dir.0, &["displayed".into()]).unwrap();
+        assert!(plan.iter().any(|(id, _)| id == "ready"));
+        assert!(plan.iter().any(|(id, _)| id == "new-current"));
         set_favorite(&shared.lock(), "ready", true).unwrap();
+        assign_photo_to_monitor(&shared.lock(), "A", "new-current").unwrap();
         assert!(remove_evictable_files(&shared, plan).unwrap().is_empty());
-        assert_eq!(cached_bytes_total(&shared.lock()).unwrap(), 300);
-        for id in ["ready", "displayed", "favorite"] {
+        assert_eq!(cached_bytes_total(&shared.lock()).unwrap(), 400);
+        for id in ["ready", "displayed", "favorite", "new-current"] {
             assert!(dir.0.join(format!("wallpapers/photos/{id}.jpg")).is_file());
         }
     }

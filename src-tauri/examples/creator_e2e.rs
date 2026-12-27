@@ -388,7 +388,63 @@ fn check_desktop(app: &AppHandle, expected: &str, mode: &str) {
     std::process::exit(1);
 }
 
+/// Exercise the decoder used for embedded scene textures, separately from
+/// playback in the editor and the desktop video webview. No encoder required.
+#[cfg(any(windows, target_os = "macos"))]
+fn check_native_video(path: &Path) {
+    #[cfg(target_os = "macos")]
+    use truongpaper_platform::mac_video::MacVideoDecoder as Decoder;
+    #[cfg(windows)]
+    use truongpaper_platform::win_video::WinVideoDecoder as Decoder;
+
+    let mut decoder = Decoder::open(path).expect("open silent test video");
+    assert!(decoder.is_paused());
+    decoder.set_muted(true);
+    decoder.play();
+    let mut pixels = Vec::new();
+    let mut first = None::<[u8; 3]>;
+    let until = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < until {
+        if let Some((w, h, stride)) = decoder.copy_latest_bgra_frame_into(&mut pixels) {
+            assert_eq!((w, h), (96, 54));
+            let start = 27 * stride + 48 * 4;
+            let color: [u8; 3] = pixels[start..start + 3].try_into().unwrap();
+            if let Some(previous) = first {
+                if previous.iter().zip(color).any(|(a, b)| a.abs_diff(b) > 80) {
+                    decoder.pause();
+                    assert!(decoder.is_paused());
+                    println!(
+                        "Creator E2E native H.264 playback changed pixels {previous:?} → {color:?}"
+                    );
+                    return;
+                }
+            } else {
+                // Prime a still, then request another frame at a different playback rate.
+                decoder.pause();
+                decoder.set_rate(1.5);
+                assert_eq!(decoder.rate(), 1.5);
+                decoder.play();
+                first = Some(color);
+            }
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    #[cfg(windows)]
+    eprintln!("Media Foundation status {:?}", decoder.status());
+    #[cfg(target_os = "macos")]
+    eprintln!(
+        "AVFoundation status {:?} {:?}",
+        decoder.item_status(),
+        decoder.item_error()
+    );
+    panic!("native video never changed color, first frame {first:?}");
+}
+
 fn drive(app: AppHandle, root: PathBuf, phase: String) {
+    #[cfg(any(windows, target_os = "macos"))]
+    if phase == "edit" {
+        check_native_video(&root.join("Motion.mp4"));
+    }
     let (tx, rx) = mpsc::channel();
     app.listen("creator-test", move |event| {
         let data: Value = serde_json::from_str(event.payload()).unwrap();

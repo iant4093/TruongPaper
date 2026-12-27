@@ -64,6 +64,7 @@ function page() {
   );
   const interval = vi.fn((_handler: () => void, _delay?: number) => ++timerId);
   const win = {
+    __truongpaper_frame_time: undefined as number | undefined,
     requestAnimationFrame(callback: (time: number) => void) {
       pending.set(++next, callback);
       return next;
@@ -226,6 +227,7 @@ it('applies playback speed to media, animations and the frame clock, and the pic
   win.requestAnimationFrame(draw);
   frame(1500);
   expect(draw).toHaveBeenLastCalledWith(2000);
+  expect(win.__truongpaper_frame_time).toBe(1500);
 
   win.__truongpaper_apply_web_adjustments({
     playbackSpeed: 1,

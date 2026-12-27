@@ -138,6 +138,79 @@ fn pending_items(conn: &Connection) -> Result<PendingItems, String> {
         .unwrap_or_default())
 }
 
+/// A legacy display may appear only in the list of downloads still to come.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn pending_display_ids(
+    conn: &Connection,
+) -> truongpaper_core::CoreResult<HashSet<String>> {
+    let pending =
+        truongpaper_core::get_setting::<PendingItems>(conn, PENDING_WORKSHOP)?.unwrap_or_default();
+    Ok(pending
+        .into_values()
+        .flat_map(|item| item.displays.into_keys())
+        .collect())
+}
+
+/// Translate legacy Mac names before the connected-display check and before
+/// creating deferred Workshop assignments. Explicit UUID entries take priority.
+#[cfg(any(target_os = "macos", test))]
+fn remap_backup_displays(backup: &mut Backup, renames: &[(String, String)]) {
+    let mut captions = backup
+        .settings
+        .as_mut()
+        .and_then(|s| s.get_mut("photoCaptionByMonitor"))
+        .and_then(Value::as_object_mut);
+    for (old, new) in renames {
+        let twin = format!("{old} #2");
+        if backup.monitor_sources.contains_key(&twin)
+            || captions.as_ref().is_some_and(|map| map.contains_key(&twin))
+        {
+            continue;
+        }
+        if let Some(source) = backup.monitor_sources.remove(old) {
+            backup.monitor_sources.entry(new.clone()).or_insert(source);
+        }
+        if let Some(map) = captions.as_mut() {
+            if let Some(parts) = map.remove(old) {
+                map.entry(new.clone()).or_insert(parts);
+            }
+        }
+    }
+}
+
+/// The backup may have been imported with this panel disconnected. Move its
+/// deferred choice in the same transaction as the saved fallback it guards.
+pub(crate) fn migrate_pending_displays(
+    conn: &Connection,
+    renames: &[(String, String)],
+) -> truongpaper_core::CoreResult<usize> {
+    let Some(mut pending) = truongpaper_core::get_setting::<PendingItems>(conn, PENDING_WORKSHOP)?
+    else {
+        return Ok(0);
+    };
+    let mut moved = 0;
+    for (old, new) in renames.iter().filter(|(old, new)| old != new) {
+        let assigned = pending.values().any(|item| item.displays.contains_key(new))
+            || conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM monitor_assignments WHERE monitor_id = ?1)",
+                [new],
+                |r| r.get::<_, bool>(0),
+            )?;
+        for item in pending.values_mut() {
+            if let Some(previous) = item.displays.remove(old) {
+                if !assigned {
+                    item.displays.insert(new.clone(), previous);
+                }
+                moved += 1;
+            }
+        }
+    }
+    if moved > 0 {
+        truongpaper_core::set_setting(conn, PENDING_WORKSHOP, &pending)?;
+    }
+    Ok(moved)
+}
+
 /// A later explicit apply or Next wins even when it ends on the same source.
 pub(crate) fn forget_pending_display(conn: &Connection, monitor_id: &str) {
     // Registration may already have removed the pending item while a favorite
@@ -441,7 +514,9 @@ pub(super) fn restore_registered<'a>(
                     conn,
                     &monitor,
                     &source,
-                    host.monitor(&monitor).is_some(),
+                    // Restoring a saved volume can create a placeholder for an
+                    // unplugged display. Only a real runtime has a generation.
+                    host.monitor(&monitor).is_some_and(|rt| rt.generation != 0),
                     &mut applied,
                 )?;
             }
@@ -767,6 +842,17 @@ pub async fn backup_import(
     .await
     .map_err(s)??;
     let backup = parse_backup(&text)?;
+    #[cfg(target_os = "macos")]
+    let backup = {
+        let candidates = crate::commands::monitor::mac_legacy_monitor_ids(&app);
+        let mut backup = backup;
+        let settings = state.settings.lock();
+        let conn = state.db.lock();
+        let renames =
+            crate::controls::mac_monitor_renames(&conn, &candidates, &settings).map_err(s)?;
+        remap_backup_displays(&mut backup, &renames);
+        backup
+    };
 
     // The snapshot (VACUUM INTO) and the import both run off the async runtime; the import is
     // one transaction, so a failure part-way leaves the database as it was.
@@ -978,6 +1064,126 @@ mod tests {
     }
 
     #[test]
+    fn old_mac_backup_resolves_connected_panels_before_staging_and_keeps_uuid_values() {
+        let src = test_db();
+        let id = "workshop:72";
+        add_wallpaper(&src, id, Some("72"));
+        let wanted = WallpaperSource::Workshop {
+            wallpaper_id: id.into(),
+        };
+        for (display, source) in [
+            ("Laptop", WallpaperSource::None),
+            ("Desk", WallpaperSource::PhotoApi),
+            ("MAC-desk", WallpaperSource::None),
+            ("Dock", wanted.clone()),
+            ("Twin", WallpaperSource::None),
+            ("Twin #2", wanted.clone()),
+        ] {
+            db::set_monitor_source(&src, display, &source).unwrap();
+        }
+        let mut backup = build_backup(
+            &src,
+            json!({"photoCaptionByMonitor": {
+                "Laptop": {"album": true}, "Desk": {"time": true}, "MAC-desk": {"exif": true},
+                "Twin": {"album": true},
+            }}),
+        )
+        .unwrap();
+        remap_backup_displays(
+            &mut backup,
+            &[
+                ("Laptop".into(), "MAC-laptop".into()),
+                ("Desk".into(), "MAC-desk".into()),
+                ("Dock".into(), "MAC-dock".into()),
+                ("Twin".into(), "MAC-twin".into()),
+            ],
+        );
+        let captions = &backup.settings.as_ref().unwrap()["photoCaptionByMonitor"];
+        assert_eq!(captions["MAC-laptop"], json!({"album": true}));
+        assert_eq!(captions["MAC-desk"], json!({"exif": true}));
+        assert!(captions.get("Laptop").is_none() && captions.get("Desk").is_none());
+        assert!(captions.get("Twin").is_some());
+        assert_eq!(backup.monitor_sources["MAC-desk"], WallpaperSource::None);
+        assert!(!backup.monitor_sources.contains_key("MAC-twin"));
+        let conn = test_db();
+        let context = RestoreContext {
+            live: ["MAC-laptop".into(), "MAC-desk".into(), "MAC-dock".into()].into(),
+            ..Default::default()
+        };
+        let (_, staged) = apply_backup_atomic_in(&conn, &backup, &context).unwrap();
+        assert!(staged
+            .iter()
+            .any(|(m, _, v)| m == "MAC-laptop" && v.is_some()));
+        let pending = pending_items(&conn).unwrap();
+        assert!(pending[id].displays.contains_key("MAC-dock"));
+        assert!(!pending[id].displays.contains_key("Dock"));
+        assert!(crate::controls::mac_monitor_renames(
+            &conn,
+            &[("Twin".into(), "MAC-twin".into())],
+            &Default::default(),
+        )
+        .unwrap()
+        .is_empty());
+        add_wallpaper(&conn, id, Some("72"));
+        let host = crate::host::WallpaperHost::new();
+        let restored = restore_registered(&conn, [id], &host).unwrap();
+        assert!(restored.contains(&("MAC-dock".into(), wanted, None)));
+    }
+
+    #[test]
+    fn mac_profile_resolves_an_unplugged_displays_controls_and_pending_restore_on_return() {
+        use crate::controls;
+        let src = test_db();
+        let id = "workshop:73";
+        add_wallpaper(&src, id, Some("73"));
+        let wanted = WallpaperSource::Workshop {
+            wallpaper_id: id.into(),
+        };
+        db::set_monitor_source(&src, "Dock", &wanted).unwrap();
+        let backup = build_backup(&src, json!({})).unwrap();
+        let conn = test_db();
+        let mut settings = truongpaper_core::AppSettings::default();
+        settings
+            .photo_caption_by_monitor
+            .entry("Dock".into())
+            .or_default()
+            .album = true;
+        controls::persist_pause(&conn, Some("Dock"), true).unwrap();
+        controls::persist_monitor_volume(&conn, "Dock", 0.0).unwrap();
+        db::set_monitor_source(&conn, "Dock", &WallpaperSource::PhotoApi).unwrap();
+        apply_backup_atomic(&conn, &backup).unwrap();
+        let empty = controls::mac_monitor_renames(&conn, &[], &settings).unwrap();
+        crate::migrate_display_settings(&conn, &mut settings, &empty).unwrap();
+        assert!(pending_items(&conn).unwrap()[id]
+            .displays
+            .contains_key("Dock"));
+        let panels = [("Dock".into(), "MAC-dock".into())];
+        let renames = controls::mac_monitor_renames(&conn, &panels, &settings).unwrap();
+        crate::migrate_display_settings(&conn, &mut settings, &renames).unwrap();
+        assert!(settings.photo_caption_by_monitor["MAC-dock"].album);
+        assert!(controls::load_pause(&conn).monitors["MAC-dock"]);
+        assert_eq!(controls::load_monitor_volumes(&conn)["MAC-dock"], 0.0);
+        assert_eq!(
+            db::monitor_sources(&conn).unwrap()["MAC-dock"],
+            WallpaperSource::PhotoApi
+        );
+        let pending = pending_items(&conn).unwrap();
+        assert_eq!(
+            pending[id].displays["MAC-dock"],
+            Some(WallpaperSource::PhotoApi)
+        );
+        assert!(!pending[id].displays.contains_key("Dock"));
+        add_wallpaper(&conn, id, Some("73"));
+        let host = crate::host::WallpaperHost::new();
+        restore_registered(&conn, [id], &host).unwrap();
+        assert_eq!(db::monitor_sources(&conn).unwrap()["MAC-dock"], wanted);
+        assert_eq!(
+            crate::migrate_display_settings(&conn, &mut settings, &renames).unwrap(),
+            0
+        );
+    }
+
+    #[test]
     fn delayed_workshop_restore_and_reexport_preserve_user_data_and_newer_choices() {
         let id = "workshop:92";
         let src = test_db();
@@ -1016,6 +1222,8 @@ mod tests {
         assert_eq!(interim.favorites, [id]);
         add_wallpaper(&first, id, Some("92"));
         let host = crate::host::WallpaperHost::new();
+        host.set_monitor_volume("M", 0.4);
+        assert_eq!(host.monitor("M").unwrap().generation, 0);
         let restored = restore_registered(&first, [id], &host).unwrap();
         assert_eq!(restored, vec![("M".into(), wanted.clone(), None)]);
         assert!(restore_registered(&first, [id], &host).unwrap().is_empty());

@@ -470,6 +470,25 @@ describe('VirtualGrid windowing', () => {
 });
 
 describe('Displays: Shows picker', () => {
+  it('copies the selected source and explains independent rotation on different displays', async () => {
+    await openApp();
+    await goto('Displays', /^Displays$/);
+    const { monitors } = useAppStore.getState();
+    expect(monitors[0].activeSource).not.toEqual(monitors[1].activeSource);
+    const apply = vi.fn().mockResolvedValue(undefined);
+    act(() =>
+      useAppStore.setState({
+        selectedMonitorId: monitors[0].monitorId,
+        applyMonitorSource: apply,
+      }),
+    );
+    expect(screen.getByText(/each display rotates photos and playlists separately/)).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Copy source to all displays' }));
+    });
+    expect(apply.mock.calls).toEqual([[monitors[1].monitorId, monitors[0].activeSource]]);
+  });
+
   it('shows the Windows mixer hint instead of an ineffective volume control for a program', async () => {
     await openApp();
     await goto('Displays', /^Displays$/);
@@ -652,7 +671,22 @@ describe('Playlists', () => {
     });
   });
 
-  it('invites you to create the first playlist', async () => {
+  it('keeps an unsaved playlist through navigation and blocks unattended updates until discard', async ({
+    onTestFinished,
+  }) => {
+    const api = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke(cmd: string, args?: { reason?: string | null }): Promise<unknown>;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const ipc = vi.spyOn(api, 'invoke');
+    onTestFinished(() => {
+      ipc.mockRestore();
+    });
+    const updateReason = () =>
+      ipc.mock.calls.filter(([cmd]) => cmd === 'set_auto_update_busy').at(-1)?.[1]?.reason;
     await openApp();
     await goto('Playlists', /^Playlists$/);
     await act(async () => {
@@ -670,8 +704,10 @@ describe('Playlists', () => {
     const editor = screen.getByRole('textbox', { name: 'Playlist name' }) as HTMLInputElement;
     expect(editor.value).toBe('Unsaved rotation');
     expect(localStorage.getItem('truongpaper.playlistDrafts')).toContain('Unsaved rotation');
+    await waitFor(() => expect(updateReason()).toBe('A playlist has unsaved changes'));
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(localStorage.getItem('truongpaper.playlistDrafts')).toBeNull();
+    await waitFor(() => expect(updateReason()).toBeNull());
   });
 
   it('uses plain labels instead of jargon', async () => {

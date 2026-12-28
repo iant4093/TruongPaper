@@ -1224,7 +1224,7 @@ pub async fn monitor_apply_wallpaper(
         if !is_latest_apply(&monitor_id, ticket) {
             return Ok(());
         }
-        crate::controls::record_display_choice(&state.db.lock(), &state.host, &monitor_id);
+        crate::controls::record_display_choice(&state, &monitor_id);
     }
     // The scheduler restarts this monitor's timer (and playlist position) from now.
     crate::scheduler::note_manual_rotation(Some(&monitor_id), true);

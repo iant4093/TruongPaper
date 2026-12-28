@@ -203,12 +203,18 @@ pub(crate) fn persist_span_source(conn: &Connection, source: Option<&str>) -> Co
     Ok(())
 }
 
-pub(crate) fn record_display_choice(conn: &Connection, host: &WallpaperHost, id: &str) {
+pub(crate) fn record_display_choice(state: &AppState, id: &str) {
+    let mode = state.settings.lock().multi_monitor_mode.clone();
+    save_display_choice(&state.db.lock(), &state.host, id, &mode);
+}
+
+fn save_display_choice(conn: &Connection, host: &WallpaperHost, id: &str, mode: &str) {
     crate::commands::backup::forget_pending_display(conn, id);
+    if !crate::desktop_host::is_span_mode(mode) {
+        return;
+    }
     let current = host.span_source_id();
-    if current.as_deref().is_some_and(|owner| owner != id)
-        || !crate::desktop_host::is_span_mode(&crate::state::load_settings(conn).multi_monitor_mode)
-    {
+    if current.as_deref().is_some_and(|owner| owner != id) {
         return;
     }
     // Undocking removes the live span. A new photo or scene on the remaining
@@ -613,9 +619,9 @@ mod tests {
         let target = host.route_apply("span-secondary", true);
         assert_eq!(target, "span-secondary");
         host.set_photo(&target, "chosen.jpg".into(), None);
-        record_display_choice(&conn, &host, &target);
+        save_display_choice(&conn, &host, &target, &settings.multi_monitor_mode);
         let writes = conn.total_changes();
-        record_display_choice(&conn, &host, &target);
+        save_display_choice(&conn, &host, &target, &settings.multi_monitor_mode);
         assert_eq!(conn.total_changes(), writes);
 
         let restarted = WallpaperHost::new();
@@ -661,7 +667,7 @@ mod tests {
         restore_persisted(&conn, &host, &settings.multi_monitor_mode);
         host.sync_span_source(Some("dock"), None);
         host.set_photo("laptop", "undocked.jpg".into(), None);
-        record_display_choice(&conn, &host, "laptop");
+        save_display_choice(&conn, &host, "laptop", &settings.multi_monitor_mode);
 
         let restarted = WallpaperHost::new();
         restore_persisted(&conn, &restarted, &settings.multi_monitor_mode);
@@ -671,7 +677,7 @@ mod tests {
         crate::state::persist_settings(&conn, &settings).unwrap();
         let writes = conn.total_changes();
         host.set_photo("dock", "independent.jpg".into(), None);
-        record_display_choice(&conn, &host, "dock");
+        save_display_choice(&conn, &host, "dock", &settings.multi_monitor_mode);
         assert_eq!(conn.total_changes(), writes);
     }
 

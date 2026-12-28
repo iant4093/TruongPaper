@@ -78,6 +78,17 @@ pub async fn settings_update(
     if before.render_gpu != after.render_gpu {
         state.host.request_renderer_restart();
     }
+    if before.multi_monitor_mode != after.multi_monitor_mode {
+        // A new span starts on the primary display; don't resurrect the old one on restart.
+        if !crate::desktop_host::is_span_mode(&after.multi_monitor_mode) {
+            let previous = state.host.span_source_id();
+            state.host.sync_span_source(previous.as_deref(), None);
+            if let Err(err) = crate::controls::persist_span_source(&state.db.lock(), None) {
+                tracing::warn!("could not reset the span source: {err}");
+            }
+        }
+        crate::scheduler::request_replan();
+    }
     if before.fps_cap != after.fps_cap
         || before.quality_preset != after.quality_preset
         || before.multi_monitor_mode != after.multi_monitor_mode

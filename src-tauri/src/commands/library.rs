@@ -15,7 +15,7 @@ use tauri::{AppHandle, Manager, State};
 
 /// Serialize the final file and database changes to one project. Never hold the
 /// registry lock during I/O, and do not keep entries for old Library items.
-pub(crate) async fn lock_wallpaper_changes(id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+pub async fn lock_wallpaper_changes(id: &str) -> tokio::sync::OwnedMutexGuard<()> {
     use std::sync::{Arc, LazyLock, Weak};
     type Locks = Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>;
     static LOCKS: LazyLock<Locks> = LazyLock::new(Default::default);
@@ -202,7 +202,7 @@ impl Drop for ImportRunning {
     }
 }
 
-pub(crate) fn imports_running() -> bool {
+pub fn imports_running() -> bool {
     IMPORTS_RUNNING.load(std::sync::atomic::Ordering::SeqCst) > 0
 }
 

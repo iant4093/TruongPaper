@@ -602,6 +602,7 @@ async fn start_wallpaper_runtime(
                 false,
             );
             host.set_application_process(monitor_id, process);
+            crate::desktop_host::emit_loaded(app, monitor_id, Some(wallpaper_id.to_owned()));
             Ok(())
         }
         #[cfg(not(target_os = "windows"))]
@@ -1087,7 +1088,10 @@ pub async fn monitors_list(
         .into_iter()
         .map(|m| {
             let shown = state.host.route_apply(&m.id, true);
-            let runtime = state.host.monitor(&shown).filter(|rt| rt.generation != 0);
+            let runtime = state.host.monitor(&shown).filter(|rt| {
+                rt.generation != 0
+                    || (rt.load_error.is_some() && sources.get(&shown) == Some(&rt.source))
+            });
             let volume = state.host.monitor_volume(&m.id);
             MonitorInfo {
                 active_source: runtime
@@ -1095,6 +1099,13 @@ pub async fn monitors_list(
                     .map(|rt| rt.source.clone())
                     .or_else(|| sources.get(&shown).cloned())
                     .unwrap_or_default(),
+                // A span has one error card and one retry target, but each display
+                // still has its own automatic pause policy.
+                load_error: runtime
+                    .as_ref()
+                    .filter(|_| shown == m.id)
+                    .and_then(|rt| rt.load_error.clone()),
+                policy_state: state.host.monitor_policy(&m.id).as_str().to_owned(),
                 active_wallpaper_id: runtime.and_then(|rt| rt.wallpaper_id),
                 is_portrait: m.is_portrait(),
                 user_paused: state.host.user_paused(&m.id),
@@ -1213,7 +1224,7 @@ pub async fn monitor_apply_wallpaper(
         if !is_latest_apply(&monitor_id, ticket) {
             return Ok(());
         }
-        crate::commands::backup::forget_pending_display(&state.db.lock(), &monitor_id);
+        crate::controls::record_display_choice(&state, &monitor_id);
     }
     // The scheduler restarts this monitor's timer (and playlist position) from now.
     crate::scheduler::note_manual_rotation(Some(&monitor_id), true);

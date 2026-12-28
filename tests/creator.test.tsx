@@ -1,6 +1,14 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from '@testing-library/react';
 import { installBrowserPreviewMocksIfNeeded } from '../src/dev/mockTauri';
 import { useAppStore } from '../src/store/useAppStore';
 import { useFeedback } from '../src/store/feedback';
@@ -47,7 +55,7 @@ import { clearDraft, drainCreatorMedia, readDraft, writeDraft } from '../src/cre
 import { captureKeys, refs, placeKeys, deleteKeys } from '../src/creator/keyframes';
 import { CanvasSettings } from '../src/creator/Inspector';
 import { Editor } from '../src/creator/Editor';
-import { fresh, History, missingMedia } from '../src/creator/project';
+import { fresh, History, missingMedia, useProject } from '../src/creator/project';
 
 const initial = useAppStore.getState();
 beforeAll(() => {
@@ -495,7 +503,68 @@ const input21 = (label: string, value: string) => {
   fireEvent.change(el, { target: { value } });
   fireEvent.blur(el);
 };
+function mockVideos() {
+  const src = vi.spyOn(HTMLMediaElement.prototype, 'src', 'set');
+  const pause = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
+  const load = vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {});
+  return {
+    find: (name: string) =>
+      src.mock.contexts.find(
+        (el): el is HTMLVideoElement => el instanceof HTMLVideoElement && el.src.endsWith(name),
+      ),
+    firstFrame(video: HTMLVideoElement) {
+      Object.defineProperties(video, {
+        readyState: { value: 2 },
+        videoWidth: { value: 1920 },
+        videoHeight: { value: 1080 },
+      });
+      fireEvent.loadedData(video);
+    },
+    restore() {
+      cleanup();
+      src.mockRestore();
+      pause.mockRestore();
+      load.mockRestore();
+    },
+  };
+}
+
 describe('Creator workflow', () => {
+  it.each(['filter', 'collapse'])(
+    'limits Shift selection and deletion to rows in the layer list after %s',
+    async (mode) => {
+      const p = blank('Captions');
+      p.groups = { art: 'Scenery' };
+      const art = layerOf('image', p, { name: 'Mountain', group: 'art', asset: 'mountain.png' });
+      p.layers = [
+        layerOf('text', p, { name: 'Caption I' }),
+        art,
+        layerOf('text', p, { name: 'Caption II' }),
+      ];
+      const session = { ...fresh(p), saved: true, installDir: '/managed' };
+      const ipc = vi.spyOn(api21(), 'invoke');
+      const exit = vi.fn();
+      try {
+        render(<Editor session={session} exit={exit} />);
+        if (mode === 'filter') input21('Find layers', 'caption');
+        else click('Collapse Scenery');
+        expect(screen.queryByRole('button', { name: 'Mountain' })).toBeNull();
+        click('Caption II');
+        fireEvent.click(screen.getByRole('button', { name: 'Caption I' }), { shiftKey: true });
+        fireEvent.keyDown(document.body, { key: 'Delete' });
+        expect(readDraft()?.project.layers).toEqual([art]);
+        click('Back to projects');
+        await waitFor(() => expect(exit).toHaveBeenCalled());
+        expect(ipc.mock.calls.find(([cmd]) => cmd === 'creator_save')?.[1]?.project).toMatchObject({
+          layers: [art],
+        });
+        expect(ipc.mock.calls.some(([cmd]) => cmd === 'creator_release_media')).toBe(false);
+      } finally {
+        ipc.mockRestore();
+      }
+    },
+  );
+
   it('rejects competing opens during loading and editing, and isolates pending removals', async () => {
     const api = api21(),
       invoke = api.invoke;
@@ -610,8 +679,7 @@ describe('Creator workflow', () => {
     p.layers = [layerOf('video', p, { asset: 'clip.mp4', name: 'Clip' })];
     const session = { ...fresh(p), installDir: '/mock', saved: true };
     const ipc = vi.spyOn(api21(), 'invoke');
-    const pause = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
-    const load = vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {});
+    const videos = mockVideos();
     try {
       const editor = render(<Editor session={session} exit={() => {}} />);
       click('Clip');
@@ -630,8 +698,7 @@ describe('Creator workflow', () => {
       expect(cleanup).toHaveLength(1);
       expect(cleanup[0][1]).toEqual({ wallpaperId: session.wallpaperId, candidates: ['clip.mp4'] });
     } finally {
-      pause.mockRestore();
-      load.mockRestore();
+      videos.restore();
       ipc.mockRestore();
     }
   });
@@ -725,17 +792,140 @@ describe('Creator workflow', () => {
       }
     },
   );
-  it('relinks all references without touching unrelated files and disables exporting until resolved', async () => {
+  it('returns the managed directory to an import joining the first save before rerender', async () => {
+    const session = fresh(blank('New project'));
+    const canvas = { current: null };
+    const ipc = vi.spyOn(api21(), 'invoke');
+    try {
+      const { result } = renderHook(() => useProject(session, canvas, {}));
+      const { flush } = result.current;
+      const dir = '/mock/' + session.wallpaperId;
+      await act(async () => {
+        expect(await Promise.all([flush(), flush()])).toEqual([dir, dir]);
+      });
+      expect(result.current.dir).toBe(dir);
+      expect(ipc.mock.calls.filter(([cmd]) => cmd === 'creator_save')).toHaveLength(1);
+    } finally {
+      ipc.mockRestore();
+    }
+  });
+
+  it.each(['decoded', 'paused', 'manual', 'timeout'])(
+    'gives a new copy time for its first video thumbnail, with flush and timeout fallbacks (%s)',
+    async (mode) => {
+      const p = blank('Slow clip');
+      p.layers = [layerOf('video', p, { asset: 'clip.mp4' })];
+      const session = { ...fresh(p), installDir: '/managed' };
+      const ipc = vi.spyOn(api21(), 'invoke');
+      const videos = mockVideos();
+      const writes = () => ipc.mock.calls.filter(([cmd]) => cmd === 'creator_save');
+      vi.useFakeTimers();
+      try {
+        render(<Editor session={session} exit={() => {}} />);
+        await act(async () => vi.advanceTimersByTimeAsync(500));
+        expect(writes()).toHaveLength(0);
+        expect(readDraft()?.project.layers[0].asset).toBe('clip.mp4');
+        if (mode === 'decoded') videos.firstFrame(videos.find('clip.mp4')!);
+        if (mode === 'paused') {
+          const video = videos.find('clip.mp4')!;
+          Object.defineProperty(video, 'duration', { value: 1.1 });
+          videos.firstFrame(video);
+          await act(async () => vi.advanceTimersByTimeAsync(200));
+          expect(video.paused).toBe(true);
+          expect(video.currentTime).toBeGreaterThan(0);
+          expect(video.currentTime).toBeLessThan(0.04);
+          expect(writes()).toHaveLength(0);
+          expect(document.querySelector('.cr-layer img')).toBeNull();
+          fireEvent.seeked(video);
+          await act(async () => vi.advanceTimersByTimeAsync(30));
+          expect(document.querySelector('.cr-layer img')).toBeTruthy();
+        }
+        if (mode === 'manual') fireEvent.keyDown(document.body, { key: 's', ctrlKey: true });
+        await act(async () => vi.advanceTimersByTimeAsync(mode === 'timeout' ? 3000 : 100));
+        expect(writes()).toHaveLength(1);
+        expect(writes()[0][1]?.preview).toEqual([255, 216, 255]);
+        expect(readDraft()).toBeNull();
+        await act(async () => vi.advanceTimersByTimeAsync(3000));
+        expect(writes()).toHaveLength(1);
+      } finally {
+        videos.restore();
+        vi.useRealTimers();
+        ipc.mockRestore();
+      }
+    },
+  );
+
+  it.each(['error', 'audio only', 'first frame'])(
+    'keeps the current clip until a replacement video decodes (%s)',
+    async (result) => {
+      const p = blank('Motion');
+      p.layers = [layerOf('video', p, { name: 'Clip', asset: 'good.mp4' })];
+      const session = { ...fresh(p), installDir: '/managed', saved: true };
+      const api = api21(),
+        invoke = api.invoke;
+      const ipc = vi.spyOn(api, 'invoke').mockImplementation(async (cmd, args) => {
+        if (cmd === 'plugin:dialog|open') return 'picked.mp4';
+        if (cmd === 'creator_add_asset') return 'replaced.mp4';
+        return invoke(cmd, args);
+      });
+      const videos = mockVideos();
+      const exit = vi.fn();
+      try {
+        render(<Editor session={session} exit={exit} />);
+        click('Clip');
+        click('Replace video…');
+        await waitFor(() => expect(videos.find('replaced.mp4')).toBeTruthy());
+        const video = videos.find('replaced.mp4')!;
+        expect(decodeURIComponent(video.src)).toContain('/managed/assets/replaced.mp4');
+        expect(readDraft()).toBeNull();
+        if (result === 'error') fireEvent.error(video);
+        else if (result === 'first frame') videos.firstFrame(video);
+        else fireEvent.loadedData(video);
+        await waitFor(() => expect(screen.queryByText('Import…')).toBeNull());
+        const valid = result === 'first frame';
+        if (valid) expect(readDraft()?.project.layers[0].asset).toBe('replaced.mp4');
+        else {
+          expect(useFeedback.getState().toasts.at(-1)?.message).toContain('Cannot decode');
+          expect(readDraft()).toBeNull();
+          expect(screen.getByRole('button', { name: 'Undo' }).hasAttribute('disabled')).toBe(true);
+        }
+        click('Back to projects');
+        await waitFor(() => expect(exit).toHaveBeenCalled());
+        const writes = ipc.mock.calls.filter(([cmd]) => cmd === 'creator_save');
+        expect(writes).toHaveLength(valid ? 1 : 0);
+        if (valid)
+          expect(writes[0][1]?.project).toMatchObject({ layers: [{ asset: 'replaced.mp4' }] });
+        const releases = ipc.mock.calls.filter(([cmd]) => cmd === 'creator_release_media');
+        expect(releases).toHaveLength(1);
+        expect(releases[0][1]).toEqual({
+          wallpaperId: session.wallpaperId,
+          candidates: [valid ? 'good.mp4' : 'replaced.mp4'],
+        });
+      } finally {
+        videos.restore();
+        ipc.mockRestore();
+        useFeedback.getState().clearAll();
+      }
+    },
+  );
+
+  it('relinks all references only after decoding and disables exporting until resolved', async () => {
     const p = blank('Missing pictures');
     p.layers = ['a', 'a', 'b'].map((name, i) =>
       layerOf('image', p, { asset: name + '.png', locked: i === 1 }),
     );
     const session = { ...fresh(p), installDir: '/managed', saved: true, missing: ['a.png'] };
+    const decode = vi
+      .fn()
+      .mockRejectedValueOnce(Error('Broken image'))
+      .mockResolvedValue(undefined);
+    // jsdom has no image decoder.
+    Object.assign(HTMLImageElement.prototype, { decode });
     const api = api21(),
       invoke = api.invoke;
     const ipc = vi.spyOn(api, 'invoke').mockImplementation(async (cmd, args) => {
       if (cmd === 'plugin:dialog|open') return 'new image.png';
-      if (cmd === 'creator_add_asset') return 'linked.png';
+      if (cmd === 'creator_add_asset') return decode.mock.calls.length ? 'linked.png' : 'bad.png';
       return invoke(cmd, args);
     });
     try {
@@ -743,6 +933,18 @@ describe('Creator workflow', () => {
       expect(
         (screen.getByRole('button', { name: 'Export project' }) as HTMLButtonElement).disabled,
       ).toBe(true);
+      click('Relink');
+      await waitFor(() =>
+        expect(ipc.mock.calls.find(([cmd]) => cmd === 'creator_release_media')?.[1]).toEqual({
+          wallpaperId: session.wallpaperId,
+          candidates: ['bad.png'],
+        }),
+      );
+      expect(readDraft()).toBeNull();
+      expect(useFeedback.getState().toasts.at(-1)?.message).toContain('Cannot decode');
+      expect(screen.getByRole('button', { name: 'Export project' }).hasAttribute('disabled')).toBe(
+        true,
+      );
       click('Relink');
       await waitFor(() => expect(screen.queryByText('Relink')).toBeNull());
       expect(ipc.mock.calls.find(([cmd]) => cmd === 'creator_add_asset')?.[1]?.retained).toEqual([
@@ -760,6 +962,8 @@ describe('Creator workflow', () => {
       await screen.findByText('Saved');
       expect(ipc.mock.calls.filter(([c]) => c === 'creator_save')).toHaveLength(1);
     } finally {
+      Reflect.deleteProperty(HTMLImageElement.prototype, 'decode');
+      useFeedback.getState().clearAll();
       ipc.mockRestore();
     }
   });

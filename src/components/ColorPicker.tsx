@@ -39,7 +39,7 @@ function hexToHsl(hex: string): Hsl {
 function hslToHex({ hue, saturation, lightness }: Hsl): string {
   const light = lightness / 100;
   const chroma = ((1 - Math.abs(2 * light - 1)) * saturation) / 100;
-  const sector = hue / 60;
+  const sector = hue / 30;
   const channel = (offset: number) => {
     const position = (offset + sector) % 12;
     const value = light - (chroma / 2) * Math.max(-1, Math.min(position - 3, 9 - position, 1));

@@ -88,6 +88,8 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!pageVisible) return;
     const refresh = () => {
+      // The initial load already reads both displays and the Library together.
+      if (!useAppStore.getState().loaded) return;
       void refreshLive().catch(() => {});
     };
     refresh();
@@ -114,6 +116,11 @@ export const App: React.FC = () => {
     [monitorKey],
   );
   const selectedMonitorId = useAppStore((s) => s.selectedMonitorId);
+  const systemWallpaper = useAppStore(
+    (s) =>
+      (s.monitors.find((m) => m.monitorId === s.selectedMonitorId) ?? s.monitors[0])?.activeSource
+        ?.kind === 'none',
+  );
   const selectMonitor = useAppStore((s) => s.selectMonitor);
   const writeError = useAppStore((s) => s.writeError);
   const dismissWriteError = useAppStore((s) => s.dismissWriteError);
@@ -194,7 +201,8 @@ export const App: React.FC = () => {
     const source = m?.activeSource;
     if (source?.kind === 'workshop') s.selectWallpaper(source.wallpaperId);
     else if (source?.kind === 'playlist') s.selectPlaylist(source.playlistId);
-    else s.selectPhotoSource();
+    else if (source?.kind === 'photo_api') s.selectPhotoSource();
+    else return;
     setDetailsOpen(true);
   }, []);
 
@@ -308,7 +316,8 @@ export const App: React.FC = () => {
             type="button"
             className="button"
             aria-haspopup="dialog"
-            disabled={openingProject || monitors.length === 0}
+            disabled={openingProject || monitors.length === 0 || systemWallpaper}
+            title={systemWallpaper ? 'This display is using the system wallpaper.' : undefined}
             onClick={(event) => {
               event.currentTarget.focus();
               openCurrentDetails();

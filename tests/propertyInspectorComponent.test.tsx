@@ -151,6 +151,27 @@ describe('<PropertyInspector />', () => {
     });
   });
 
+  it('covers the full hue wheel and preserves hue through lightness and saturation changes', () => {
+    const { onPropertyChange } = renderInspector({ enable_rain: true, mode: 0 });
+    fireEvent.click(screen.getByRole('button', { name: 'Scheme Color' }));
+    const hex = screen.getByRole('textbox', { name: 'Hex' }) as HTMLInputElement;
+    const slide = (name: string, value: number) =>
+      fireEvent.change(screen.getByRole('slider', { name }), { target: { value } });
+    for (const [index, color] of ['FFFF00', '00FF00', '00FFFF', '0000FF', 'FF00FF'].entries()) {
+      slide('Hue', (index + 1) * 60);
+      expect(hex.value).toBe('#' + color);
+    }
+    fireEvent.change(hex, { target: { value: '#0000FF' } });
+    slide('Lightness', 49);
+    expect(hex.value).toBe('#0000FA');
+    slide('Lightness', 50);
+    slide('Saturation', 60);
+    expect(hex.value).toBe('#3333CC');
+    expect(onPropertyChange).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    expect(onPropertyChange).toHaveBeenCalledWith('color', '0.20000 0.20000 0.80000');
+  });
+
   it('sends the full adjustments object on volume change', () => {
     const { onAdjustmentChange } = renderInspector({ enable_rain: true });
     const volume = document.querySelectorAll('input[type="range"]')[0];

@@ -3,6 +3,7 @@ import { Images, Search, X } from 'lucide-react';
 import { isCancelMessage, useAppStore, type SteamDownloadProgress } from '../../store/useAppStore';
 import { toast } from '../../store/feedback';
 import {
+  canPlayWallpaper,
   wallpaperTypeLabel,
   OFFLINE_NOTICE,
   offlinePhotosForDisplay,
@@ -481,7 +482,7 @@ export const AllWallpapersView: React.FC<{
               audioReactive={entry.item.audioReactive}
               favorite={!!entry.item.isFavorite}
               active={activeSource?.kind === 'workshop' && activeSource.wallpaperId === entry.id}
-              canApply={canApply && wallpaperTypeLabel(entry.item.type) !== 'Unsupported'}
+              canApply={canApply && canPlayWallpaper(entry.item)}
               applying={applying === entry.id}
               tabIndex={cell.tabIndex}
               onApply={apply}

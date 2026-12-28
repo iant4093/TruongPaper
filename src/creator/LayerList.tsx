@@ -163,12 +163,15 @@ export function LayerList({
   const rows = layers.filter((l) => selected.includes(l.id));
   const move = rows.length > 0 && rows.every((l) => !l.locked);
   const ids = (group: string) => layers.filter((l) => l.group === group).map((l) => l.id);
+  // A range follows the displayed rows, skipping filtered and collapsed children.
+  const rowIds: string[] = [];
   const select = (id: string, e: MouseEvent) => {
     if (e.shiftKey && selected.length) {
-      const a = layers.findIndex((l) => l.id === selected.at(-1)),
-        b = layers.findIndex((l) => l.id === id);
+      const a = rowIds.indexOf(selected[selected.length - 1]),
+        b = rowIds.indexOf(id);
       if (a >= 0) {
-        actions.pick(layers.slice(Math.min(a, b), Math.max(a, b) + 1).map((l) => l.id));
+        // The list runs top to bottom, opposite the document's layer order.
+        actions.pick(rowIds.slice(Math.min(a, b), Math.max(a, b) + 1).reverse());
         return;
       }
     }
@@ -261,6 +264,7 @@ export function LayerList({
     }
     previousGroup = group;
     if (group && closed.includes(group) && !filtered && renaming !== l.id) continue;
+    rowIds.push(l.id);
     const chosen = active ? selected : [l.id];
     const asset =
       l.asset && !missing.includes(l.asset)

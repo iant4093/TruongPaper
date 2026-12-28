@@ -18,6 +18,7 @@ mod photography;
 struct Fixtures {
     root: PathBuf,
     imported_export: AtomicBool,
+    bad_video: AtomicBool,
 }
 
 // Only replace the OS file chooser. The returned paths go through the normal
@@ -25,6 +26,12 @@ struct Fixtures {
 #[tauri::command]
 fn open(options: Value, fixtures: tauri::State<'_, Fixtures>) -> Value {
     let root = &fixtures.root;
+    if options["title"] == "Choose a Wallpaper Engine item folder" {
+        return json!(root.join("Good clip"));
+    }
+    if options["title"] == "Restore from backup" {
+        return json!(root.join("source.json"));
+    }
     if options["directory"] == true {
         return if options["title"]
             .as_str()
@@ -40,7 +47,11 @@ fn open(options: Value, fixtures: tauri::State<'_, Fixtures>) -> Value {
             json!(root.join("Exports"))
         };
     }
-    let path = if options["title"] == "Choose video" {
+    let path = if options["title"] == "Choose video"
+        && fixtures.bad_video.swap(false, Ordering::Relaxed)
+    {
+        root.join("Unreadable.mp4")
+    } else if options["title"] == "Choose video" {
         root.join("Motion.mp4")
     } else if options["multiple"] == false {
         root.join("Replacement.png")
@@ -56,6 +67,7 @@ fn open(options: Value, fixtures: tauri::State<'_, Fixtures>) -> Value {
 
 fn prepare(root: &Path) {
     fs::create_dir_all(root.join("Exports")).unwrap();
+    fs::write(root.join("Unreadable.mp4"), b"incomplete video").unwrap();
     fs::create_dir_all(root.join("Scene")).unwrap();
     fs::copy(
         "../tests/fixtures/creator-colors.mp4",
@@ -121,6 +133,46 @@ fn remove_fixture() {
 fn fixture_step(app: &AppHandle, step: &str) {
     if step.starts_with("photo-") {
         photography::check(app, step);
+    } else if step == "creator-bad-video" {
+        app.state::<Fixtures>()
+            .bad_video
+            .store(true, Ordering::Relaxed);
+    } else if let Some(rgb) = step.strip_prefix("creator-copy-pixel-") {
+        let (dir, _) = saved_fixture("Live sample copy");
+        let img = image::open(dir.join("preview.jpg")).unwrap().to_rgb8();
+        let pixel = img.get_pixel(img.width() / 2, img.height() / 2);
+        let expected = rgb.split(',').map(|v| v.parse::<u8>().unwrap());
+        assert!(
+            pixel
+                .0
+                .iter()
+                .zip(expected)
+                .all(|(v, target)| v.abs_diff(target) < 15),
+            "Expected first video frame {rgb}, got {pixel:?}"
+        );
+    } else if step == "creator-video-kept" {
+        let (dir, doc) = saved_fixture("Animation lab");
+        let videos: Vec<_> = fs::read_dir(dir.join("assets"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "mp4"))
+            .collect();
+        assert_eq!(videos.len(), 1, "failed replacement left a copy on disk");
+        let layer = doc["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["kind"] == "video")
+            .unwrap();
+        assert_eq!(
+            dir.join("assets").join(layer["asset"].as_str().unwrap()),
+            videos[0]
+        );
+        assert_eq!(
+            fs::read(&videos[0]).unwrap(),
+            fs::read(app.state::<Fixtures>().root.join("Motion.mp4")).unwrap()
+        );
     } else if step == "creator-copy-cleaned" {
         let local = home().data().join("wallpapers/local");
         let abandoned = || {
@@ -441,6 +493,9 @@ fn check_native_video(path: &Path) {
 }
 
 fn drive(app: AppHandle, root: PathBuf, phase: String) {
+    if phase == "library-login" {
+        library::open_after_background_failure(&app, &root);
+    }
     #[cfg(any(windows, target_os = "macos"))]
     if phase == "edit" {
         check_native_video(&root.join("Motion.mp4"));
@@ -543,18 +598,22 @@ fn main() {
             | "photos"
             | "photos-reopen"
             | "photos-resume"
+            | "library-login"
             | "library"
             | "library-reopen"
     ));
     let photos = phase.starts_with("photos");
     let library = phase.starts_with("library");
-    let root = PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap()).join(if library {
-        "Library integration"
-    } else if photos {
-        "Photography integration"
-    } else {
-        "Creator integration"
-    });
+    let root =
+        PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap()).join(if phase == "library-login" {
+            "Studio login integration"
+        } else if library {
+            "Library integration"
+        } else if photos {
+            "Photography integration"
+        } else {
+            "Creator integration"
+        });
     fs::create_dir_all(&root).unwrap();
     // This process has no other threads yet. Isolate the test library from
     // subsequent packaged installer tests on the same disposable VM.
@@ -569,7 +628,7 @@ fn main() {
     match phase.as_str() {
         "edit" => prepare(&root),
         "recover" => remove_fixture(),
-        "library" => library::prepare(&root),
+        "library" | "library-login" => library::prepare(&root),
         "photos" => photography::prepare(),
         _ => {}
     }
@@ -592,8 +651,13 @@ fn main() {
         app.manage(Fixtures {
             root: root.clone(),
             imported_export: AtomicBool::new(false),
+            bad_video: AtomicBool::new(false),
         });
         app.remove_plugin("dialog");
+        if phase == "library-login" {
+            // The busy check must run before any lookup of the real update feed.
+            app.remove_plugin("updater");
+        }
         app.plugin(
             tauri::plugin::Builder::<tauri::Wry, ()>::new("dialog")
                 .invoke_handler(tauri::generate_handler![open])

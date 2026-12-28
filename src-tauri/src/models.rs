@@ -283,6 +283,10 @@ pub struct MonitorInfo {
     pub is_primary: bool,
     pub is_portrait: bool,
     pub user_paused: bool,
+    /// Initial state for windows opened after a playback event was emitted.
+    pub policy_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_error: Option<String>,
     pub active_source: WallpaperSource,
     pub active_wallpaper_id: Option<String>,
     /// Per-display output volume `0..=1` (multiplies the wallpaper's own volume).

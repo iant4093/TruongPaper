@@ -147,6 +147,8 @@ pub struct MonitorRuntime {
     pub generation: u64,
     /// The last generation presented by the desktop renderer.
     pub presented_generation: u64,
+    /// The current load can fail before Studio is opened at login.
+    pub load_error: Option<String>,
     /// Last photo discarded by Hide. A replacement can be queued before the next frame,
     /// so even a coalesced change must sever the fade from the discarded generation.
     pub last_hidden_photo: u64,
@@ -171,6 +173,7 @@ impl Default for MonitorRuntime {
             active: ActiveRuntime::None,
             generation: 0,
             presented_generation: 0,
+            load_error: None,
             last_hidden_photo: 0,
             adjustments: UniversalAdjustments::default(),
             audio_reactive: false,
@@ -428,20 +431,69 @@ impl WallpaperHost {
             .unwrap_or_else(|| target.to_string())
     }
 
-    /// Records that `generation` of `monitor_id` reached the screen. `true` the first time it is
-    /// recorded for that generation (the caller emits `wallpaper://loaded` then).
+    /// Keep the failure until this runtime is replaced. A late decoder result must never
+    /// put an error card on a different wallpaper, or on a newer retry of the same one.
+    pub fn note_load_error(
+        &self,
+        monitor_id: &str,
+        generation: u64,
+        wallpaper_id: Option<&str>,
+        message: &str,
+    ) -> bool {
+        let mut monitors = self.monitors.lock();
+        let Some(rt) = monitors.get_mut(monitor_id) else {
+            return false;
+        };
+        if rt.generation != generation || rt.wallpaper_id.as_deref() != wallpaper_id {
+            return false;
+        }
+        rt.load_error = Some(message.to_owned());
+        true
+    }
+
+    /// A saved wallpaper can fail before its first frame (a missing video, for example).
+    /// Keep the failed assignment for Retry only if there is no running wallpaper to protect.
+    pub fn note_restore_error(&self, monitor_id: &str, wallpaper_id: &str, message: &str) -> bool {
+        let mut monitors = self.monitors.lock();
+        let rt = monitors
+            .entry(monitor_id.to_owned())
+            .or_insert_with(|| self.controls.lock().runtime(monitor_id));
+        if rt.generation != 0 {
+            return false;
+        }
+        let changed = rt.wallpaper_id.as_deref() != Some(wallpaper_id)
+            || rt.load_error.as_deref() != Some(message);
+        rt.source = WallpaperSource::Workshop {
+            wallpaper_id: wallpaper_id.to_owned(),
+        };
+        rt.wallpaper_id = Some(wallpaper_id.to_owned());
+        rt.load_error = Some(message.to_owned());
+        changed
+    }
+
+    /// A fallback or a shared frame retires the old player but doesn't fix a load error.
     pub fn note_presented(&self, monitor_id: &str, generation: u64) -> bool {
+        self.record_presentation(monitor_id, generation, false)
+    }
+
+    /// A successful first frame can also be a recovery after a display or renderer rebuild.
+    pub fn note_loaded(&self, monitor_id: &str, generation: u64) -> bool {
+        self.record_presentation(monitor_id, generation, true)
+    }
+
+    fn record_presentation(&self, monitor_id: &str, generation: u64, loaded: bool) -> bool {
         let first = self
             .monitors
             .lock()
             .get_mut(monitor_id)
             .is_some_and(|runtime| {
-                if runtime.generation == generation && runtime.presented_generation != generation {
-                    runtime.presented_generation = generation;
-                    true
-                } else {
-                    false
+                if runtime.generation != generation {
+                    return false;
                 }
+                let recovered = loaded && runtime.load_error.take().is_some();
+                let first = runtime.presented_generation != generation;
+                runtime.presented_generation = generation;
+                first || recovered
             });
         if first {
             // The webview bridge keeps the old Web/Video window over the desktop until the new
@@ -569,6 +621,7 @@ impl WallpaperHost {
             }
         }
         rt.generation = generation;
+        rt.load_error = None;
         rt.adjustments = adjustments;
         rt.audio_reactive = audio_reactive;
         let previous = std::mem::replace(&mut rt.active, active);
@@ -978,6 +1031,9 @@ impl WallpaperHost {
                 .entry(monitor_id.to_string())
                 .or_insert_with(|| self.controls.lock().runtime(monitor_id));
             rt.source = source;
+            if rt.wallpaper_id != wallpaper_id {
+                rt.load_error = None;
+            }
             rt.wallpaper_id = wallpaper_id;
             rt.uniforms = uniforms;
         }
@@ -1114,6 +1170,13 @@ impl WallpaperHost {
         self.monitors.lock().get(monitor_id).cloned()
     }
 
+    pub fn monitor_policy(&self, monitor_id: &str) -> MonitorPlaybackPolicy {
+        self.monitors
+            .lock()
+            .get(monitor_id)
+            .map_or(MonitorPlaybackPolicy::Playing, |rt| rt.policy)
+    }
+
     pub fn user_paused(&self, monitor_id: &str) -> bool {
         self.controls.lock().paused(monitor_id)
     }
@@ -1197,6 +1260,53 @@ mod tests {
         std::fs::remove_file(dir.join("texture.tex")).unwrap();
         assert_eq!(updated, revision());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn background_restore_failure_is_retryable_without_displacing_a_working_runtime() {
+        let host = WallpaperHost::new();
+        assert!(host.note_restore_error("A", "clip", "Missing file"));
+        assert!(!host.note_restore_error("A", "clip", "Missing file"));
+        let rt = host.monitor("A").unwrap();
+        assert_eq!(rt.wallpaper_id.as_deref(), Some("clip"));
+        assert_eq!(rt.load_error.as_deref(), Some("Missing file"));
+        assert_eq!(rt.generation, 0);
+        host.set_runtime("A", scene(), Default::default(), false);
+        assert!(!host.note_restore_error("A", "older", "Old failure"));
+        assert!(host.monitor("A").unwrap().load_error.is_none());
+    }
+
+    #[test]
+    fn opening_studio_reads_the_live_policy_and_only_the_current_load_failure() {
+        let host = WallpaperHost::new();
+        host.set_policy("A", MonitorPlaybackPolicy::PausedBattery);
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        let failed = host.monitor("A").unwrap().generation;
+        assert!(host.note_load_error("A", failed, None, "Scene failed"));
+        assert_eq!(
+            host.monitor("A").unwrap().load_error.as_deref(),
+            Some("Scene failed")
+        );
+        assert_eq!(
+            host.monitor_policy("A"),
+            MonitorPlaybackPolicy::PausedBattery
+        );
+        assert_eq!(host.monitor_policy("B"), MonitorPlaybackPolicy::Playing);
+
+        // A failed surface retires the old player. A later real frame of the same
+        // assignment (e.g. on leaving Span) must still clear the warning exactly once.
+        assert!(host.note_presented("A", failed));
+        assert!(host.monitor("A").unwrap().load_error.is_some());
+        assert!(host.note_loaded("A", failed));
+        assert!(!host.note_loaded("A", failed));
+        assert!(host.monitor("A").unwrap().load_error.is_none());
+        assert!(host.note_load_error("A", failed, None, "Another failure"));
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        let retry = host.monitor("A").unwrap().generation;
+        assert_ne!(retry, failed);
+        assert!(!host.note_load_error("A", failed, None, "Late error"));
+        assert!(!host.note_load_error("A", retry, Some("other"), "Wrong wallpaper"));
+        assert!(host.monitor("A").unwrap().load_error.is_none());
     }
 
     #[test]

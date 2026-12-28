@@ -97,14 +97,16 @@ pub fn home() -> data_home::Home {
     data_home::Home::for_app(data_dir::HOME_NAME)
 }
 
-/// What an automatic update must not cut short: a Steam Workshop download or sign-in, or a
-/// wallpaper being copied into the library.
-async fn paper_busy_reason(app: tauri::AppHandle) -> Option<String> {
-    let state = app.try_state::<AppState>()?;
-    if state.steam.is_busy() {
+/// A restart must not cut short a Workshop transfer or a copy into the library.
+fn transfer_busy_reason(steam: &commands::steam::SteamSession) -> Option<String> {
+    if steam.is_busy() {
         return Some("A Steam Workshop download is running".into());
     }
     commands::library::imports_running().then(|| "A wallpaper is being imported".into())
+}
+
+async fn paper_busy_reason(app: tauri::AppHandle) -> Option<String> {
+    transfer_busy_reason(&app.try_state::<AppState>()?.steam)
 }
 
 /// What quitting would cut short: an update being installed, or [`paper_busy_reason`].
@@ -286,10 +288,10 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             tracing::warn!("could not move per-display records to stable ids: {err}");
         }
     }
-    // Pause and display volumes survive restarts; restore them before any renderer starts.
-    controls::restore_persisted(&state.db.lock(), &state.host);
     let hotkeys = {
         let s = state.settings.lock();
+        // Restore display controls and the shared wallpaper before any renderer starts.
+        controls::restore_persisted(&state.db.lock(), &state.host, &s.multi_monitor_mode);
         (s.next_hotkey.clone(), s.pause_hotkey.clone())
     };
     let photo =

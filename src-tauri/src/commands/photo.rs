@@ -1432,7 +1432,7 @@ pub async fn photo_apply_favorite(
         tx.commit().map_err(e)?;
     }
     state.show_prepared(&app, &monitor_id, &item, decoded)?;
-    crate::commands::backup::forget_pending_display(&state.db.lock(), &monitor_id);
+    crate::controls::record_display_choice(&runtime, &monitor_id);
     crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
     state.emit_status(&app);
     Ok(())

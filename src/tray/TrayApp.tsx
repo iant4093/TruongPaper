@@ -65,13 +65,13 @@ export const TrayApp: React.FC = () => {
     let cancelled = false;
     void getCurrentWebviewWindow()
       .onFocusChanged(({ payload: focused }) => {
-        if (focused) {
-          // Only what changes while the popover is closed; library and settings arrive by event.
-          refreshLive()
-            .then(() => setActionError(null))
-            .catch((error) => setActionError(String(error)));
-          nextRef.current?.focus();
-        }
+        if (!focused) return;
+        nextRef.current?.focus();
+        if (!useAppStore.getState().loaded) return;
+        // Only what changes while the popover is closed; library and settings arrive by event.
+        refreshLive()
+          .then(() => setActionError(null))
+          .catch((error) => setActionError(String(error)));
       })
       .then((fn) => {
         if (cancelled) fn();

@@ -317,24 +317,19 @@ function displaySnapshot(
   const monitors = reconcileMonitors(previous.monitors, state.monitors, listed);
   // Span and hotplug can replace an assignment without a wallpaper change event.
   // Keep newer failures and approval prompts for a pending application.
-  const playback = !state.loaded
-    ? initialPlayback(monitors)
-    : {
-        wallpaperErrors: Object.fromEntries(
-          Object.entries(state.wallpaperErrors).filter(([id, error]) => {
-            if (previous.wallpaperErrors[id] !== error) return true;
-            const next = monitors.find((m) => m.monitorId === id);
-            if (!next) return false;
-            const old = state.monitors.find((m) => m.monitorId === id);
-            return (
-              old?.activeWallpaperId !== error.wallpaperId ||
-              (next.activeWallpaperId === error.wallpaperId && !!next.loadError)
-            );
-          }),
-        ),
-      };
   return {
-    ...playback,
+    wallpaperErrors: Object.fromEntries(
+      Object.entries(state.wallpaperErrors).filter(([id, error]) => {
+        if (previous.wallpaperErrors[id] !== error) return true;
+        const next = monitors.find((m) => m.monitorId === id);
+        if (!next) return false;
+        const old = state.monitors.find((m) => m.monitorId === id);
+        return (
+          old?.activeWallpaperId !== error.wallpaperId ||
+          (next.activeWallpaperId === error.wallpaperId && !!next.loadError)
+        );
+      }),
+    ),
     photoStatus: previous.photoStatus === state.photoStatus ? photoStatus : state.photoStatus,
     monitors,
     selectedMonitorId: monitors.some((m) => m.monitorId === state.selectedMonitorId)
@@ -567,6 +562,7 @@ export const useAppStore = create<AppState>((set, get) => {
       ]);
       set((state) => ({
         ...displaySnapshot(previous, state, monitors, photoStatus),
+        ...(!state.loaded && initialPlayback(monitors)),
         loaded: true,
         wallpapers,
         settings,
@@ -594,6 +590,7 @@ export const useAppStore = create<AppState>((set, get) => {
     ]);
     set((state) => ({
       ...displaySnapshot(previous, state, monitors, photoStatus),
+      ...(!state.loaded && initialPlayback(monitors)),
       loaded: true,
       savedAlbums: savedAlbums ?? state.savedAlbums,
       presetsByWallpaper: presets ? presetsFrom(presets) : state.presetsByWallpaper,

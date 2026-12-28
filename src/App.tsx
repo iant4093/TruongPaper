@@ -88,6 +88,8 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!pageVisible) return;
     const refresh = () => {
+      // The initial load already reads both displays and the Library together.
+      if (!useAppStore.getState().loaded) return;
       void refreshLive().catch(() => {});
     };
     refresh();

@@ -270,3 +270,42 @@ it('removes missing and incompatible playlist picks individually without droppin
   act(() => useAppStore.setState({ wallpapers: [{ ...program, windowsOnly: false }] }));
   expect(button('Add ' + program.title)).toBeTruthy();
 });
+
+it('shows the login error with the wallpaper name even when the Library loads last', async () => {
+  const { monitors, wallpapers } = useAppStore.getState();
+  const { wallpaperId, title } = wallpapers[1];
+  let release!: () => void;
+  const library = new Promise<void>((done) => {
+    release = done;
+  });
+  const displays = vi.fn(() => [
+    {
+      ...monitors[0],
+      activeSource: { kind: 'workshop', wallpaperId },
+      activeWallpaperId: wallpaperId,
+      loadError: 'No video frames',
+    },
+  ]);
+  commands.monitors_list = displays;
+  commands.library_list_wallpapers = () => library.then(() => wallpapers);
+  useAppStore.setState({ loaded: false, monitors: [], wallpapers: [] });
+  await act(async () => {
+    render(<App />);
+  });
+  await act(async () => {
+    window.dispatchEvent(new Event('focus'));
+  });
+  const earlyWarning = document.querySelector('.load-error-card')?.textContent;
+  const readsAtStart = displays.mock.calls.length;
+  await act(async () => release());
+  expect(earlyWarning).toBeUndefined();
+  expect(readsAtStart).toBe(1);
+  expect(document.querySelector('.load-error-card')?.textContent).toContain(title);
+  await click('Dismiss');
+  await act(async () => {
+    window.dispatchEvent(new Event('focus'));
+  });
+  expect(displays.mock.calls.length).toBeGreaterThan(readsAtStart);
+  expect(document.querySelector('.load-error-card')).toBeNull();
+  expect(document.querySelector('.now-playing-meta')?.textContent).toContain('Load failed');
+});

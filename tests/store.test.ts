@@ -463,6 +463,64 @@ describe('store → listen() event wiring', () => {
     stop();
   });
 
+  it.each(['refreshLive', 'refreshAll', 'tray'] as const)(
+    'keeps newer playback failures and recoveries while %s waits for photos',
+    async (refresh) => {
+      // The tray has its own WebView and cannot show Studio's program approval dialog.
+      vi.resetModules();
+      const { getState } = (await import('../src/store/useAppStore')).useAppStore;
+      const payload = { monitorId: 'M1', wallpaperId: 'workshop:1' };
+      const source = { kind: 'workshop', wallpaperId: payload.wallpaperId };
+      const monitor = {
+        monitorId: 'M1',
+        activeSource: source,
+        activeWallpaperId: payload.wallpaperId,
+        userPaused: false,
+      };
+      invokeMock.mockImplementation(async (cmd: string) =>
+        cmd === 'monitors_list' ? [monitor] : responses[cmd],
+      );
+      const stop = await getState().initAppListeners({ light: refresh === 'tray' });
+      const delayed = async (during: () => void) => {
+        const snapshot = getState().monitors;
+        let release!: () => void;
+        const waiting = new Promise<void>((done) => {
+          release = done;
+        });
+        invokeMock.mockImplementation(async (cmd: string) => {
+          if (cmd === 'monitors_list') return snapshot;
+          if (cmd === 'photo_get_status') await waiting;
+          return responses[cmd];
+        });
+        const work = refresh === 'refreshAll' ? getState().refreshAll() : getState().refreshLive();
+        await Promise.resolve();
+        during();
+        release();
+        await work;
+      };
+      await delayed(() => {
+        listeners.get('wallpaper://error')!({ payload: { ...payload, message: 'Decode failed' } });
+        listeners.get('playback://pause-changed')!({ payload: { monitorId: 'M1', paused: true } });
+        listeners.get('photo-queue://updated')!({ payload: { ...status, cachedBytes: 700 } });
+      });
+      expect(getState().wallpaperErrors.M1.message).toBe('Decode failed');
+      expect(getState().monitors[0].loadError).toBe('Decode failed');
+      expect(getState().monitors[0].userPaused).toBe(true);
+      expect(getState().photoStatus?.cachedBytes).toBe(700);
+      getState().dismissWallpaperError('M1');
+      await delayed(() => listeners.get('wallpaper://loaded')!({ payload }));
+      expect(getState().monitors[0].loadError).toBeUndefined();
+      expect(getState().wallpaperErrors).toEqual({});
+      await delayed(() =>
+        listeners.get('wallpaper://changed')!({
+          payload: { monitorId: 'M1', source: { kind: 'none' }, currentItem: null },
+        }),
+      );
+      expect(getState().monitors[0].activeSource.kind).toBe('none');
+      stop();
+    },
+  );
+
   it('drops a dormant scene error when a display starts following Span', async () => {
     const leader = { monitorId: 'M1', activeWallpaperId: 'a', policyState: 'playing' };
     const other = { ...leader, monitorId: 'M2' };

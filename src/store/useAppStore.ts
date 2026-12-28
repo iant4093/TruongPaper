@@ -26,6 +26,7 @@ import type {
   WorkshopDownloadSource,
 } from '../types/ipc';
 import { CancelledError, confirmAction, toast } from './feedback';
+import { sourceKey } from '../lib/paperFormat';
 import { adjustmentWriteKey, propertyWriteKey, wallpaperWrites } from '../lib/writeQueue';
 import { removeWallpaperFromDrafts } from './playlistDrafts';
 
@@ -272,6 +273,76 @@ function publishMonitor(monitorId: string | null) {
   }
 }
 
+// A display snapshot can sit behind a slow photo or Library read. Keep playback
+// events received in the meantime, without losing refreshed geometry or volume.
+function reconcileMonitors(
+  before: MonitorInfo[],
+  current: MonitorInfo[],
+  listed: MonitorInfo[],
+  keepPause = false,
+) {
+  return listed.map((monitor) => {
+    const id = monitor.monitorId;
+    const live = current.find((m) => m.monitorId === id);
+    if (!live) return monitor;
+    const old = before.find((m) => m.monitorId === id);
+    const next = { ...monitor };
+    if (
+      old &&
+      (old.activeWallpaperId !== live.activeWallpaperId ||
+        (old.activeSource !== live.activeSource &&
+          sourceKey(old.activeSource) !== sourceKey(live.activeSource)))
+    ) {
+      next.activeSource = live.activeSource;
+      next.activeWallpaperId = live.activeWallpaperId;
+      next.loadError = live.loadError;
+    } else if (
+      monitor.activeWallpaperId === live.activeWallpaperId &&
+      old?.loadError !== live.loadError
+    ) {
+      next.loadError = live.loadError;
+    }
+    if (keepPause || old?.userPaused !== live.userPaused) next.userPaused = live.userPaused;
+    if (wallpaperWrites.hasPending(`monitor-volume:${id}`)) next.volume = live.volume;
+    return next;
+  });
+}
+
+function displaySnapshot(
+  previous: AppState,
+  state: AppState,
+  listed: MonitorInfo[],
+  photoStatus: PhotoStatus,
+) {
+  const monitors = reconcileMonitors(previous.monitors, state.monitors, listed);
+  // Span and hotplug can replace an assignment without a wallpaper change event.
+  // Keep newer failures and approval prompts for a pending application.
+  const playback = !state.loaded
+    ? initialPlayback(monitors)
+    : {
+        wallpaperErrors: Object.fromEntries(
+          Object.entries(state.wallpaperErrors).filter(([id, error]) => {
+            if (previous.wallpaperErrors[id] !== error) return true;
+            const next = monitors.find((m) => m.monitorId === id);
+            if (!next) return false;
+            const old = state.monitors.find((m) => m.monitorId === id);
+            return (
+              old?.activeWallpaperId !== error.wallpaperId ||
+              (next.activeWallpaperId === error.wallpaperId && !!next.loadError)
+            );
+          }),
+        ),
+      };
+  return {
+    ...playback,
+    photoStatus: previous.photoStatus === state.photoStatus ? photoStatus : state.photoStatus,
+    monitors,
+    selectedMonitorId: monitors.some((m) => m.monitorId === state.selectedMonitorId)
+      ? state.selectedMonitorId
+      : (monitors[0]?.monitorId ?? null),
+  };
+}
+
 /** `listed` items that `current` lacks are appended; items already shown keep their local edits. */
 export function mergeNewWallpapers(
   current: WallpaperItem[],
@@ -485,6 +556,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
   /** Studio loads everything; the tray popover (`light`) only what it shows. */
   const loadAll = async (light: boolean) => {
+    const previous = get();
     if (light) {
       canAskToRunPrograms = false;
       const [photoStatus, monitors, wallpapers, settings] = await Promise.all([
@@ -494,15 +566,10 @@ export const useAppStore = create<AppState>((set, get) => {
         invoke<AppSettings>('settings_get'),
       ]);
       set((state) => ({
-        ...(!state.loaded && initialPlayback(monitors)),
+        ...displaySnapshot(previous, state, monitors, photoStatus),
         loaded: true,
-        photoStatus,
-        monitors,
         wallpapers,
         settings,
-        selectedMonitorId: monitors.some((m) => m.monitorId === state.selectedMonitorId)
-          ? state.selectedMonitorId
-          : (monitors[0]?.monitorId ?? null),
       }));
       return;
     }
@@ -526,17 +593,11 @@ export const useAppStore = create<AppState>((set, get) => {
       invoke<Record<string, WallpaperPreset[]>>('wallpaper_list_presets').catch(() => null),
     ]);
     set((state) => ({
-      ...(!state.loaded && initialPlayback(monitors)),
+      ...displaySnapshot(previous, state, monitors, photoStatus),
       loaded: true,
       savedAlbums: savedAlbums ?? state.savedAlbums,
       presetsByWallpaper: presets ? presetsFrom(presets) : state.presetsByWallpaper,
       steamAccount,
-      photoStatus,
-      monitors,
-      // A display can disappear between refreshes, so drop a stale selection.
-      selectedMonitorId: monitors.some((m) => m.monitorId === state.selectedMonitorId)
-        ? state.selectedMonitorId
-        : (monitors[0]?.monitorId ?? null),
       wallpapers,
       selectedWallpaperId: wallpapers.some((w) => w.wallpaperId === state.selectedWallpaperId)
         ? state.selectedWallpaperId
@@ -609,38 +670,13 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     refreshLive: async () => {
-      const previousErrors = get().wallpaperErrors;
+      const previous = get();
       const [photoStatus, monitors] = await Promise.all([
         invoke<PhotoStatus>('photo_get_status'),
         invoke<MonitorInfo[]>('monitors_list'),
       ]);
       const before = get().selectedMonitorId;
-      set((state) => ({
-        photoStatus,
-        // Span and hotplug can replace a display's assignment without a wallpaper change
-        // event. Keep newer failures and approval prompts for a pending application.
-        wallpaperErrors: Object.fromEntries(
-          Object.entries(state.wallpaperErrors).filter(([id, error]) => {
-            if (previousErrors[id] !== error) return true;
-            const next = monitors.find((m) => m.monitorId === id);
-            if (!next) return false;
-            const old = state.monitors.find((m) => m.monitorId === id);
-            return (
-              old?.activeWallpaperId !== error.wallpaperId ||
-              (next.activeWallpaperId === error.wallpaperId && !!next.loadError)
-            );
-          }),
-        ),
-        // A volume change still waiting to be sent wins over the value read just before it.
-        monitors: monitors.map((monitor) => {
-          if (!wallpaperWrites.hasPending(`monitor-volume:${monitor.monitorId}`)) return monitor;
-          const current = state.monitors.find((m) => m.monitorId === monitor.monitorId);
-          return current ? { ...monitor, volume: current.volume } : monitor;
-        }),
-        selectedMonitorId: monitors.some((m) => m.monitorId === state.selectedMonitorId)
-          ? state.selectedMonitorId
-          : (monitors[0]?.monitorId ?? null),
-      }));
+      set((state) => displaySnapshot(previous, state, monitors, photoStatus));
       if (before !== get().selectedMonitorId) publishMonitor(get().selectedMonitorId);
     },
 
@@ -1168,8 +1204,9 @@ export const useAppStore = create<AppState>((set, get) => {
       set((state) => ({ playlists: state.playlists.filter((p) => p.playlistId !== playlistId) }));
       // Displays that played it fall back to something else on the backend.
       try {
+        const before = get().monitors;
         const monitors = await invoke<MonitorInfo[]>('monitors_list');
-        set({ monitors });
+        set((state) => ({ monitors: reconcileMonitors(before, state.monitors, monitors) }));
       } catch {
         /* the next refresh will catch up */
       }
@@ -1311,17 +1348,11 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       const seq = ++applySeq;
       const showList = async () => {
+        const before = get().monitors;
         const monitors = await invoke<MonitorInfo[]>('monitors_list');
         // An older apply can finish after a newer one; its display list would be stale.
         if (seq !== applySeq) return;
-        set((state) => ({
-          monitors: monitors.map((monitor) => ({
-            ...monitor,
-            userPaused:
-              state.monitors.find((existing) => existing.monitorId === monitor.monitorId)
-                ?.userPaused ?? monitor.userPaused,
-          })),
-        }));
+        set((state) => ({ monitors: reconcileMonitors(before, state.monitors, monitors, true) }));
       };
       try {
         await invoke('monitor_apply_wallpaper', {

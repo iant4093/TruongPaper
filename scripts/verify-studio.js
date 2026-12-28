@@ -1756,16 +1756,23 @@ async function verifyStudio(files) {
       await speed(1);
       await back();
       await click('Duplicate Live sample');
-      await wait(
+      const poster = await wait(
         () => row('Motion')?.querySelector('img'),
         'video poster in the untouched copy',
         15000,
       );
       await saved();
       const frame = color().slice(0, 3);
+      // The clip begins with five red frames over a green shape. A blank
+      // drawImage can still produce a valid but empty JPEG in WebKit.
+      await poster.decode();
+      const posterContext = document.createElement('canvas').getContext('2d');
+      posterContext.drawImage(poster, 0, 0, 1, 1);
+      const pixel = posterContext.getImageData(0, 0, 1, 1).data;
+      const red = ([r, g, b]) => r > 180 && g < 60 && b < 60;
       assert(
-        frame.some((v, i) => Math.abs(v - [18, 183, 69][i]) > 32),
-        'The green layer covered the video',
+        red(frame) && red(pixel),
+        'Expected a red frame. Canvas ' + frame + ', poster ' + pixel,
       );
       await fixtureStep('creator-copy-pixel-' + frame.join(','));
       await mark('The first saved thumbnail of a video copy matches the decoded frame');

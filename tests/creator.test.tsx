@@ -810,7 +810,7 @@ describe('Creator workflow', () => {
     }
   });
 
-  it.each(['decoded', 'manual', 'timeout'])(
+  it.each(['decoded', 'paused', 'manual', 'timeout'])(
     'gives a new copy time for its first video thumbnail, with flush and timeout fallbacks (%s)',
     async (mode) => {
       const p = blank('Slow clip');
@@ -826,6 +826,20 @@ describe('Creator workflow', () => {
         expect(writes()).toHaveLength(0);
         expect(readDraft()?.project.layers[0].asset).toBe('clip.mp4');
         if (mode === 'decoded') videos.firstFrame(videos.find('clip.mp4')!);
+        if (mode === 'paused') {
+          const video = videos.find('clip.mp4')!;
+          Object.defineProperty(video, 'duration', { value: 1.1 });
+          videos.firstFrame(video);
+          await act(async () => vi.advanceTimersByTimeAsync(200));
+          expect(video.paused).toBe(true);
+          expect(video.currentTime).toBeGreaterThan(0);
+          expect(video.currentTime).toBeLessThan(0.04);
+          expect(writes()).toHaveLength(0);
+          expect(document.querySelector('.cr-layer img')).toBeNull();
+          fireEvent.seeked(video);
+          await act(async () => vi.advanceTimersByTimeAsync(30));
+          expect(document.querySelector('.cr-layer img')).toBeTruthy();
+        }
         if (mode === 'manual') fireEvent.keyDown(document.body, { key: 's', ctrlKey: true });
         await act(async () => vi.advanceTimersByTimeAsync(mode === 'timeout' ? 3000 : 100));
         expect(writes()).toHaveLength(1);

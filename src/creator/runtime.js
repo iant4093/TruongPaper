@@ -362,8 +362,29 @@ export function createPainter(surface, options = {}) {
       options.redraw?.();
       options.decoded?.(l.asset, el);
     };
-    if (video) el.onloadeddata = loaded;
-    else el.onload = loaded;
+    if (video) {
+      el.onloadeddata = () => {
+        // WebKit can report loadeddata before a paused clip paints into a canvas.
+        // For the editor's first poster, seek just inside frame zero and wait for
+        // it to paint. Desktop players and clips already in motion skip this.
+        if (
+          options.decoded &&
+          el.paused &&
+          !el.seeking &&
+          el.currentTime === 0 &&
+          Number.isFinite(el.duration) &&
+          el.duration > 0
+        ) {
+          el.onseeked = () => {
+            el.onseeked = options.redraw;
+            requestAnimationFrame(() => {
+              if (elements.get(l.asset) === el) loaded();
+            });
+          };
+          el.currentTime = Math.min(0.005, el.duration / 2);
+        } else loaded();
+      };
+    } else el.onload = loaded;
     el.src = options.resolve ? options.resolve(l.asset) : 'assets/' + l.asset;
     return el;
   }

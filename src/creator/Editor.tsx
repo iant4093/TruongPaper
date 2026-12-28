@@ -926,6 +926,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
             </div>
           )}
           <Stage
+            panelWidth={panels.layers + panels.inspector}
             doc={stageDoc}
             painter={painter}
             preserveMedia={preview || !!solo.length}

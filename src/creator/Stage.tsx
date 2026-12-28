@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -112,6 +113,7 @@ interface Props {
   playing: boolean;
   preview: boolean;
   target?: { width: number; height: number };
+  panelWidth: number;
   view: Camera;
   setView: (view: Camera) => void;
   space: MutableRefObject<SpacePan>;
@@ -138,6 +140,7 @@ export function Stage({
   playing,
   preview,
   target,
+  panelWidth,
   view,
   setView,
   space,
@@ -188,14 +191,20 @@ export function Stage({
   const cell = Math.max(1, Math.round(doc.width / 24));
   const drawPoster = useRef(onPoster);
   drawPoster.current = onPoster;
-  useLayoutEffect(() => {
-    const el = viewport.current!;
-    const sync = () => setArea([el.clientWidth, el.clientHeight]);
-    sync();
-    const observer = new ResizeObserver(sync);
-    observer.observe(el);
-    return () => observer.disconnect();
+  const measure = useCallback(() => {
+    const el = viewport.current;
+    if (!el) return;
+    const { clientWidth: w, clientHeight: h } = el;
+    setArea((size) => (size[0] === w && size[1] === h ? size : [w, h]));
   }, []);
+  // WebKit can deliver ResizeObserver after the next zoom gesture. Measure
+  // changes we control before paint so Fit and wheel zoom use the new layout.
+  useLayoutEffect(() => measure(), [measure, panelWidth, preview]);
+  useLayoutEffect(() => {
+    const observer = new ResizeObserver(measure);
+    observer.observe(viewport.current!);
+    return () => observer.disconnect();
+  }, [measure]);
   useLayoutEffect(() => {
     if (!canvas.current) return;
     const player = createPainter(canvas.current, {

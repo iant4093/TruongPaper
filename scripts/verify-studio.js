@@ -890,12 +890,19 @@ async function verifyStudio(files) {
         clientY: art().top + 20,
       }),
     );
-    await next();
-    assert(art().width > before, 'Wheel zoom ineffective');
+    await wait(() => art().width > before, 'wheel zoom');
+    const expectZoom = async (label, factor) => {
+      const expected = factor * before;
+      await wait(
+        () =>
+          field('Canvas zoom').textContent.trim() === label && Math.abs(art().width - expected) < 2,
+        `${label} canvas width ${expected} (measured ${art().width} in stage ${stage.clientWidth} × ${stage.clientHeight})`,
+      );
+    };
     await choose('Canvas zoom', '200%');
-    assert(Math.abs(art().width - 2 * before) < 2, 'Canvas zoom factor');
+    await expectZoom('200%', 2);
     await click('Fit and recenter');
-    assert(Math.abs(art().width - before) < 2, 'Fit did not restore artwork size');
+    await expectZoom('Fit', 1);
     await report('Restore window', 'large');
     await wait(() => innerWidth > 1000, 'normal window');
     await sleep(350);

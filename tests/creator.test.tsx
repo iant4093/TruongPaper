@@ -852,6 +852,33 @@ describe('Creator workflow', () => {
       ipc.mockRestore();
     }
   });
+  it('uses the new canvas size for zoom before WebKit delivers a resize notification', () => {
+    const session = { ...fresh(blank()), saved: true };
+    const { container } = render(<Editor session={session} exit={() => {}} />);
+    const stage = container.querySelector<HTMLElement>('.cr-stage')!;
+    const art = container.querySelector<HTMLElement>('.cr-art')!;
+    // The ResizeObserver stub deliberately never fires. Changing the layout
+    // must measure the stage before the next wheel or zoom command.
+    let width = 678;
+    Object.defineProperties(stage, {
+      clientWidth: { get: () => width },
+      clientHeight: { value: 480 },
+    });
+    click('Toggle layers');
+    const expanded = parseFloat(art.style.width);
+    width = 458;
+    click('Toggle layers');
+    const fit = parseFloat(art.style.width);
+    expect(expanded - fit).toBeCloseTo(220);
+    fireEvent.wheel(stage, { deltaY: -100, clientX: 50, clientY: 50 });
+    expect(parseFloat(art.style.width)).toBeGreaterThan(fit);
+    fireEvent.click(screen.getByRole('combobox', { name: 'Canvas zoom' }));
+    fireEvent.click(screen.getByRole('option', { name: '200%' }));
+    expect(parseFloat(art.style.width)).toBeCloseTo(2 * fit);
+    click('Fit and recenter');
+    expect(parseFloat(art.style.width)).toBeCloseTo(fit);
+  });
+
   it('previews the selected display aspect and reports a paused wallpaper accurately', async () => {
     await useAppStore.getState().refreshLive();
     const session = { ...fresh(blank()), saved: true };

@@ -266,7 +266,7 @@ const BackupSection: React.FC = () => {
         !(await confirmAction(
           'Restore from this backup?',
           'Restore',
-          'Your current settings and playlists are replaced by the ones in the file.',
+          'This restores settings and merges playlists. Playlists with matching IDs are updated. Your other playlists stay.',
         ))
       )
         return;
@@ -285,20 +285,22 @@ const BackupSection: React.FC = () => {
     toast.info(
       `Downloading ${plural(summary.missingWorkshopIds.length, 'wallpaper')}. Progress shows in Library.`,
     );
-    let done = 0;
+    const remaining: string[] = [];
     let failure: unknown = null;
     try {
       for (const id of summary.missingWorkshopIds) {
         try {
           await downloadWorkshopItem(id);
-          done += 1;
         } catch (err) {
+          remaining.push(id);
           if (!isCancelMessage(err)) failure = err;
         }
       }
+      setSummary({ ...summary, missingWorkshopIds: remaining });
     } finally {
       setDownloadingMissing(false);
     }
+    const done = summary.missingWorkshopIds.length - remaining.length;
     if (done) toast.success(`Downloaded ${plural(done, 'wallpaper')}`);
     if (failure) toast.error(failure, 'Some wallpapers could not be downloaded');
   };
@@ -314,7 +316,12 @@ const BackupSection: React.FC = () => {
           <button type="button" className="button" disabled={busy} onClick={() => void doExport()}>
             <Download size={14} /> Save backup…
           </button>
-          <button type="button" className="button" disabled={busy} onClick={() => void doImport()}>
+          <button
+            type="button"
+            className="button"
+            disabled={busy || downloadingMissing}
+            onClick={() => void doImport()}
+          >
             <Upload size={14} /> Restore from backup…
           </button>
         </div>
@@ -334,7 +341,7 @@ const BackupSection: React.FC = () => {
                 <button
                   type="button"
                   className="button button-primary"
-                  disabled={downloadingMissing}
+                  disabled={busy || downloadingMissing}
                   onClick={() => void downloadMissing()}
                 >
                   {downloadingMissing

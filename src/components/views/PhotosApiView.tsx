@@ -313,8 +313,14 @@ export const PhotosApiView: React.FC = () => {
   const activeMonitor =
     monitors.find((monitor) => monitor.monitorId === selectedMonitorId) ?? monitors[0];
   const activeMonitorId = activeMonitor?.monitorId;
+  const onPhotos = activeMonitor?.activeSource.kind === 'photo_api';
+  const playlistDraw =
+    activeMonitor?.activeSource.kind === 'playlist' && !activeMonitor.activeWallpaperId;
   const currentPhoto =
-    (activeMonitorId ? photoStatus?.currentPhotoByMonitor?.[activeMonitorId] : null) ?? null;
+    activeMonitorId && (onPhotos || playlistDraw)
+      ? photoStatus?.currentPhotoByMonitor?.[activeMonitorId]
+      : null;
+  const playlistPhoto = playlistDraw && !!currentPhoto;
   const matchOrientation = settings?.skipMismatchedOrientation ?? true;
   const queue = offlinePhotosForDisplay(photoStatus, activeMonitor, matchOrientation);
   // Every saved photo, not only the ones not shown yet: rotation repeats them, also offline.
@@ -390,8 +396,6 @@ export const PhotosApiView: React.FC = () => {
       `Photos are now on ${activeMonitor?.name ?? 'this display'}`,
     );
   };
-  const onPhotos = activeMonitor?.activeSource.kind === 'photo_api';
-  const playlistPhoto = activeMonitor?.activeSource.kind === 'playlist' && !!currentPhoto;
   const hide = (photo: PhotoItem) =>
     runPhotoAction(async () => {
       const waiting = await blacklistAndSkipPhoto(photo.id);
@@ -555,8 +559,7 @@ export const PhotosApiView: React.FC = () => {
         </div>
       ) : (
         <div className="view-subtitle">
-          {onPhotos ||
-          (activeMonitor?.activeSource.kind === 'playlist' && !activeMonitor.activeWallpaperId)
+          {onPhotos || playlistDraw
             ? 'Showing the system wallpaper until a photo is ready.'
             : 'No photo on this display yet.'}
         </div>
@@ -710,7 +713,7 @@ export const PhotosApiView: React.FC = () => {
           />
           <span className="view-subtitle">
             {downloadsPerDay
-              ? `New photos downloaded per day; after that, photos on disk keep rotating. ${photoStatus?.downloadsToday ?? 0} of ${downloadsPerDay} today.`
+              ? `${photoStatus?.downloadsToday ?? 0} of ${downloadsPerDay} today. Saved photos keep rotating after the limit. Each photo filter and display orientation can download up to 3 matching photos to get started, even over the limit.`
               : 'Every rotation can download a new photo. Unlimited uses more of the photographer’s bandwidth.'}
           </span>
         </div>
@@ -950,11 +953,11 @@ export const PhotosApiView: React.FC = () => {
       <div style={cardGrid}>
         {saved.slice(0, queueShown).map((photo) => (
           <PhotoTile key={photo.id} photo={photo}>
-            {photo.id === queue[0]?.id && (
+            {photo.id === queue[0]?.id && (onPhotos || playlistPhoto) && (
               <button
                 type="button"
                 className="button button-primary"
-                disabled={photoActionPending || !activeMonitorId}
+                disabled={photoActionPending || !activeMonitorId || noAlbums}
                 onClick={() => void runPhotoAction(() => rotateNextPhoto(activeMonitorId))}
               >
                 <SkipForward size={12} /> Show next

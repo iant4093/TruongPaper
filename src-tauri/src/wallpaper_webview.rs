@@ -843,6 +843,22 @@ fn report_video_error(label: &str, monitor_id: &str, wallpaper_id: &str) {
     let Some(app) = APP.get().filter(|_| current) else {
         return;
     };
+    let Some(state) = app.try_state::<crate::AppState>() else {
+        return;
+    };
+    let Some(rt) = state.host.monitor(monitor_id) else {
+        return;
+    };
+    if !matches!(&rt.active, ActiveRuntime::Webview { label: live, .. } if live == label)
+        || !state.host.note_load_error(
+            monitor_id,
+            rt.generation,
+            Some(wallpaper_id),
+            video_error_message(),
+        )
+    {
+        return;
+    }
     let payload = crate::desktop_host::WallpaperErrorPayload {
         monitor_id: monitor_id.to_string(),
         wallpaper_id: Some(wallpaper_id.to_string()),

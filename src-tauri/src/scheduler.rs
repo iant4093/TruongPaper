@@ -22,6 +22,7 @@ use crate::commands::monitor::{
     show_playlist_item,
 };
 use crate::commands::photo::{rotate_photo_next, PhotoServiceState};
+use crate::host::WallpaperHost;
 use crate::models::{Playlist, PlaylistItem, PlaylistMode, WallpaperSource};
 use crate::state::{AppState, SETTING_MULTI_MONITOR_MODE};
 use parking_lot::Mutex;
@@ -29,7 +30,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 /// Scheduler poll period.
 pub const TICK_INTERVAL: Duration = Duration::from_secs(1);
@@ -176,6 +177,26 @@ pub fn build_monitor_ticks(
             }
         })
         .collect()
+}
+
+/// The renderer keeps the shared canvas playing while any of its displays are visible.
+/// Restore each physical assignment on reconnect, but only advance the shared source.
+fn apply_span_visibility(monitors: &mut [MonitorTick], host: &WallpaperHost) {
+    let Some(source) = host.span_source_id() else {
+        return;
+    };
+    let Some(leader) = monitors.iter().position(|m| m.monitor_id == source) else {
+        return; // Display changes can reach the scheduler before the renderer.
+    };
+    let mut playing = monitors[leader].renderable;
+    for monitor in monitors.iter_mut() {
+        if monitor.monitor_id != source && host.route_apply(&monitor.monitor_id, true) == source {
+            playing |= monitor.renderable;
+            monitor.interval_secs = 0;
+            monitor.renderable = false;
+        }
+    }
+    monitors[leader].renderable = playing;
 }
 
 /// What to do for a monitor.
@@ -891,13 +912,7 @@ async fn run_tick(app: &AppHandle, scheduler: &mut RotationScheduler, live: &[St
     let mut monitors = build_monitor_ticks(live, &assigned, &playlists, settings_interval, |id| {
         !suspended && state.host.monitor_should_render(id)
     });
-    for monitor in &mut monitors {
-        if state.host.route_apply(&monitor.monitor_id, true) != monitor.monitor_id {
-            // Restore the physical state on reconnect, but only advance the span source.
-            monitor.interval_secs = 0;
-            monitor.renderable = false;
-        }
-    }
+    apply_span_visibility(&mut monitors, &state.host);
     for mut note in take_manual_notes() {
         if note.restart_playlist {
             note.shown_item = note
@@ -1178,6 +1193,22 @@ async fn execute_plan(app: &AppHandle, p: PlannedRotation, clone_photos: bool) -
             "rotation scheduler: {:?} rotation of {id} failed: {err}",
             p.trigger
         );
+        // A failed launch may never create a player, so it cannot report a load
+        // error itself. The apply lock still belongs to this saved assignment.
+        if let (RotationTrigger::AppLaunch, WallpaperSource::Workshop { wallpaper_id }) =
+            (&p.trigger, &p.source)
+        {
+            if state.host.note_restore_error(id, wallpaper_id, &err) && failed {
+                let _ = app.emit(
+                    crate::desktop_host::EVENT_WALLPAPER_ERROR,
+                    crate::desktop_host::WallpaperErrorPayload {
+                        monitor_id: id.to_owned(),
+                        wallpaper_id: Some(wallpaper_id.clone()),
+                        message: err,
+                    },
+                );
+            }
+        }
     }
     PlanOutcome {
         cloned_draw: cloned_photo_draw,
@@ -1724,6 +1755,46 @@ mod tests {
         assert_eq!(s.playlist_index("B"), Some(1));
         // Nothing else happens until an interval elapses.
         assert!(s.plan(secs(t0, 1), &monitors, 0, false).is_empty());
+    }
+
+    #[test]
+    fn shared_photo_and_playlist_advance_only_while_a_span_member_is_playing() {
+        use crate::host::ActiveRuntime;
+        use truongpaper_platform::MonitorPlaybackPolicy::{PausedFullscreen, Playing};
+
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("B".into()));
+        host.set_photo("A", "a.jpg".into(), None);
+        host.set_photo("B", "b.jpg".into(), None);
+        // C shows the system wallpaper and cannot keep the span running.
+        host.set_runtime("C", ActiveRuntime::None, Default::default(), false);
+        let p = playlist(PlaylistMode::WorkshopOnly, vec![ws("a"), ws("b")]);
+        for source in [photo_tick("B", 60), playlist_tick("B", &p)] {
+            let ticks = || {
+                let mut ticks = [photo_tick("A", 30), source.clone(), photo_tick("C", 0)];
+                for m in &mut ticks {
+                    m.renderable = host.monitor_should_render(&m.monitor_id);
+                }
+                apply_span_visibility(&mut ticks, &host);
+                ticks
+            };
+            let mut scheduler = RotationScheduler::new(0);
+            let t0 = Instant::now();
+            host.set_user_paused(Some("A"), false);
+            host.set_policy("B", PausedFullscreen);
+            scheduler.plan(t0, &ticks(), 0, false);
+            assert!(scheduler.plan(secs(t0, 30), &ticks(), 0, false).is_empty());
+            let plans = scheduler.plan(secs(t0, 60), &ticks(), 0, false);
+            assert_eq!(plans.len(), 1);
+            assert_eq!(plans[0].monitor_id, "B");
+            assert_eq!(plans[0].trigger, RotationTrigger::Timer);
+            host.set_user_paused(Some("A"), true);
+            assert!(scheduler.plan(secs(t0, 120), &ticks(), 0, false).is_empty());
+            host.set_policy("B", Playing);
+            let plans = scheduler.plan(secs(t0, 121), &ticks(), 0, false);
+            assert_eq!(plans.len(), 1);
+            assert_eq!(plans[0].monitor_id, "B");
+        }
     }
 
     #[test]

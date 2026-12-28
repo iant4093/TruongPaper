@@ -3086,6 +3086,7 @@ impl MonitorRenderer {
         self.generation = Some(generation);
         self.dirty = true;
         self.load_failed = false;
+        self.pending_error = None;
         let active = rt.map(|r| r.active.clone()).unwrap_or_default();
         self.awaiting_photo = None;
         if let Some(stale) = self.ready_scene.take() {
@@ -4685,12 +4686,14 @@ fn run_renderer(
                         host.battery_photo_presented(&m.monitor_id, rt.generation, original);
                     }
                 } else if m.generation == Some(rt.generation)
-                    && rt.presented_generation != rt.generation
+                    && (rt.presented_generation != rt.generation
+                        || (rt.load_error.is_some()
+                            && matches!(rt.active, ActiveRuntime::Scene(_))))
                     && !m.dirty
                     && m.awaiting_photo.is_none()
                     && (matches!(m.content, Content::Scene(_))
                         || matches!(m.content, Content::Photo) && m.to.is_some())
-                    && host.note_presented(&m.monitor_id, rt.generation)
+                    && host.note_loaded(&m.monitor_id, rt.generation)
                 {
                     emit_loaded(app, &m.monitor_id, rt.wallpaper_id.clone());
                 } else if m.load_failed && m.generation == Some(rt.generation) {
@@ -4700,7 +4703,16 @@ fn run_renderer(
                 }
             }
             if let Some(err) = m.pending_error.take() {
-                emit_json(app, EVENT_WALLPAPER_ERROR, err);
+                if m.generation.is_some_and(|generation| {
+                    host.note_load_error(
+                        &err.monitor_id,
+                        generation,
+                        err.wallpaper_id.as_deref(),
+                        &err.message,
+                    )
+                }) {
+                    emit_json(app, EVENT_WALLPAPER_ERROR, err);
+                }
             }
             if let Some(diagnostics) = m.take_diagnostics() {
                 emit_json(app, EVENT_WALLPAPER_DIAGNOSTICS, diagnostics);

@@ -12,6 +12,7 @@ runs:
       shell: bash
       working-directory: src-tauri
       run: |
+        cargo run --locked --example creator_e2e --features tauri/custom-protocol -- library-login --autostart
         for phase in photos photos-reopen photos-resume library library-reopen edit recover; do
           cargo run --locked --example creator_e2e --features tauri/custom-protocol -- "$phase"
         done

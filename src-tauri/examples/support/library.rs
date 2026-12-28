@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Listener, Manager};
 use truongpaper_lib::{
     commands::library, db, home, models::WallpaperSource, AppState, DB_FILE_NAME,
 };
@@ -91,6 +91,17 @@ pub fn prepare(root: &Path) {
     // Simulate a project accepted by a previous version.
     let data = home().data();
     let local = data.join("wallpapers/local");
+    if cfg!(target_os = "macos") {
+        // A library copied from Windows can still contain a program wallpaper.
+        let program = local.join("windows-program");
+        fs::create_dir_all(&program).unwrap();
+        fs::write(program.join("old.exe"), b"inert fixture").unwrap();
+        fs::write(
+            program.join("project.json"),
+            r#"{"type":"Application","file":"old.exe","title":"Windows fixture"}"#,
+        )
+        .unwrap();
+    }
     let old = local.join("old-preset");
     fs::create_dir_all(&old).unwrap();
     fs::write(
@@ -103,6 +114,71 @@ pub fn prepare(root: &Path) {
         library::upsert_local(&conn, &item).unwrap();
     }
     web("Workshop example");
+}
+
+// Exercise a real player error while there are no Studio listeners. Use the same
+// tray entry point as an ordinary reopen, then let the UI driver perform Retry.
+pub fn open_after_background_failure(app: &AppHandle, root: &Path) {
+    use truongpaper_lib::commands::monitor;
+    assert!(
+        app.get_webview_window("main").is_none(),
+        "Login unexpectedly opened Studio"
+    );
+    let id = monitor::live_monitors(app)[0].id.clone();
+    let state = app.state::<AppState>();
+    tauri::async_runtime::block_on(async {
+        let item = library::library_import_local(
+            app.state(),
+            root.join("Good clip").to_str().unwrap().to_owned(),
+        )
+        .await
+        .unwrap();
+        db::save_playlist(
+            &state.db.lock(),
+            serde_json::from_value(json!({
+                "name": "Offline rotation",
+                "items": [
+                    {"kind": "workshop", "wallpaperId": "workshop:111"},
+                    {"kind": "workshop", "wallpaperId": item.wallpaper_id},
+                    {"kind": "workshop", "wallpaperId": "workshop:222"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        monitor::monitor_apply_wallpaper(
+            app.clone(),
+            app.state(),
+            app.state(),
+            id.clone(),
+            WallpaperSource::Workshop {
+                wallpaper_id: item.wallpaper_id,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    });
+    observe(app, CLIP_PLAYING);
+    break_player(app);
+    let until = Instant::now() + Duration::from_secs(15);
+    while state
+        .host
+        .monitor(&id)
+        .is_none_or(|rt| rt.load_error.is_none())
+    {
+        assert!(Instant::now() < until, "No background failure recorded");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(app.get_webview_window("main").is_none());
+    truongpaper_lib::studio::request_open(app);
+}
+
+const CLIP_PLAYING: &str = "!window.brokenClip && document.querySelector('#fg-video')?.readyState >= 2 && document.querySelector('#fg-video').videoWidth > 0";
+
+fn break_player(app: &AppHandle) {
+    // Only break the running player. Retry must load the original URL in a fresh document.
+    active_player(app).eval("window.brokenClip = true; const video = document.querySelector('#fg-video'); video.src = './absent-video.mp4'; video.load();").unwrap();
 }
 
 fn active_player(app: &AppHandle) -> tauri::WebviewWindow {
@@ -224,6 +300,35 @@ fn cycle_studio(app: &AppHandle) {
 
 pub fn step(app: &AppHandle, root: &Path, step: &str) {
     match step {
+        "library-hold-copy" => {
+            // Hold only this video's final install. The real import must stay active
+            // while Studio opens a different item's details and attempts to update.
+            let id = app
+                .state::<AppState>()
+                .host
+                .monitors_snapshot()
+                .into_iter()
+                .find_map(|(_, rt)| rt.wallpaper_id)
+                .unwrap();
+            let _hold = tauri::async_runtime::block_on(library::lock_wallpaper_changes(&id));
+            let (tx, rx) = mpsc::channel();
+            app.once("finish-import", move |_| {
+                let _ = tx.send(());
+            });
+            let window = app.get_webview_window("main").unwrap();
+            window
+                .eval("window.__fixtureStep = 'library-hold-copy'")
+                .unwrap();
+            let until = Instant::now() + Duration::from_secs(12);
+            while !library::imports_running() {
+                assert!(Instant::now() < until, "No active import");
+                thread::sleep(Duration::from_millis(20));
+            }
+            window.eval("window.__copyActive = true").unwrap();
+            rx.recv_timeout(Duration::from_secs(18))
+                .expect("Copy not released by Studio");
+            return;
+        }
         "library-break-video" => {
             fs::write(root.join("Good clip/project.json"), r#"{"type":"video"}"#).unwrap()
         }
@@ -232,11 +337,8 @@ pub fn step(app: &AppHandle, root: &Path, step: &str) {
             r#"{"type":"Preset","file":"good.mp4"}"#,
         )
         .unwrap(),
-        "library-clip" => observe(app, "!window.brokenClip && document.querySelector('#fg-video')?.readyState >= 2 && document.querySelector('#fg-video').videoWidth > 0"),
-        "library-break-player" => {
-            // Fail only the running player. Retry must load the original local URL into a new document.
-            active_player(app).eval("window.brokenClip = true; const video = document.querySelector('#fg-video'); video.src = './absent-video.mp4'; video.load();").unwrap();
-        }
+        "library-clip" => observe(app, CLIP_PLAYING),
+        "library-break-player" => break_player(app),
         "library-reload" => {
             let visible = r#"window.speedValue === 3 &&
                 document.querySelector('#message')?.textContent === 'Before reset' &&
@@ -244,7 +346,9 @@ pub fn step(app: &AppHandle, root: &Path, step: &str) {
                 Number(getComputedStyle(document.documentElement).opacity) > 0.95 &&
                 Math.abs(window.receivedVolume - 0.4) < 0.01"#;
             observe(app, visible);
-            active_player(app).eval("window.oldDocument = true; location.reload();").unwrap();
+            active_player(app)
+                .eval("window.oldDocument = true; location.reload();")
+                .unwrap();
             observe(app, &format!("!window.oldDocument && {visible}"));
         }
         "library-edited" => observe(

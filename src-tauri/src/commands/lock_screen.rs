@@ -2,7 +2,7 @@
 
 use crate::commands::library::is_strictly_within;
 use crate::commands::monitor::{lock_monitor_apply, validate_monitor_id};
-use crate::host::ActiveRuntime;
+use crate::host::{ActiveRuntime, WallpaperHost};
 use crate::{db, AppState};
 use std::fs;
 use std::io::{BufWriter, Write};
@@ -26,17 +26,23 @@ mod sync {
         let pending = Arc::new(Notify::new());
         app.manage(SyncRequest(pending.clone()));
         let app = app.clone();
-        let on_event = app.clone();
-        app.listen(EVENT_WALLPAPER_CHANGED, move |_| {
-            if on_event
-                .state::<AppState>()
-                .settings
-                .lock()
-                .sync_lock_screen
-            {
-                request(&on_event);
-            }
-        });
+        // Changing Span can replace the primary's visible source without a new assignment.
+        for event in [
+            EVENT_WALLPAPER_CHANGED,
+            crate::desktop_host::EVENT_MONITORS_CHANGED,
+        ] {
+            let on_event = app.clone();
+            app.listen(event, move |_| {
+                if on_event
+                    .state::<AppState>()
+                    .settings
+                    .lock()
+                    .sync_lock_screen
+                {
+                    request(&on_event);
+                }
+            });
+        }
         tauri::async_runtime::spawn(async move {
             let mut last = None;
             loop {
@@ -71,11 +77,10 @@ mod sync {
         let Some(monitor) = live_monitors(app).into_iter().find(|m| m.is_primary) else {
             return Ok(());
         };
-        let Ok((generation, source)) = capture_source(state, &monitor.id).await else {
+        let Ok((key, source)) = capture_source(state, &monitor.id).await else {
             // Some wallpapers have no local still. Leave the last usable image in place.
             return Ok(());
         };
-        let key = (monitor.id, generation);
         if last.as_ref() == Some(&key) {
             return Ok(());
         }
@@ -84,10 +89,7 @@ mod sync {
         // Encoding may take a while. A wallpaper change queues another pass, so drop this
         // result when the monitor already shows something else.
         if !state.settings.lock().sync_lock_screen
-            || state
-                .host
-                .monitor(&key.0)
-                .is_none_or(|rt| rt.generation != key.1)
+            || !source_is_current(&state.host, &monitor.id, &key)
         {
             let _ = tokio::fs::remove_file(&output).await;
             return Ok(());
@@ -198,9 +200,13 @@ pub async fn wallpaper_set_lock_screen(
 ) -> Result<(), String> {
     validate_monitor_id(&monitor_id)?;
     let _setting = SET_LOCK_SCREEN.lock().await;
-    let (_, source) = capture_source(&state, &monitor_id).await?;
+    let (key, source) = capture_source(&state, &monitor_id).await?;
     let folder = state.app_data_dir.join("lock-screen");
     let output = prepare_output(source, folder.clone()).await?;
+    if !source_is_current(&state.host, &monitor_id, &key) {
+        let _ = tokio::fs::remove_file(&output).await;
+        return Err("The wallpaper changed. Try again.".into());
+    }
     if let Err(error) = apply_still(app, output.clone()).await {
         let _ = tokio::fs::remove_file(&output).await;
         return Err(error);
@@ -209,11 +215,26 @@ pub async fn wallpaper_set_lock_screen(
     Ok(())
 }
 
-async fn capture_source(state: &AppState, monitor_id: &str) -> Result<(u64, PathBuf), String> {
-    let _apply = lock_monitor_apply(monitor_id).await;
+fn source_is_current(host: &WallpaperHost, monitor_id: &str, key: &(String, u64)) -> bool {
+    host.route_apply(monitor_id, true) == key.0
+        && host
+            .monitor(&key.0)
+            .is_some_and(|rt| rt.generation == key.1 && !rt.photo_was_hidden(Some(key.1)))
+}
+
+async fn capture_source(
+    state: &AppState,
+    monitor_id: &str,
+) -> Result<((String, u64), PathBuf), String> {
+    let shown = state.host.route_apply(monitor_id, true);
+    let _apply = lock_monitor_apply(&shown).await;
+    if state.host.route_apply(monitor_id, true) != shown {
+        return Err("The wallpaper changed. Try again.".into());
+    }
     let runtime = state
         .host
-        .monitor(monitor_id)
+        .monitor(&shown)
+        .filter(|rt| !rt.photo_was_hidden(Some(rt.generation)))
         .ok_or("No wallpaper is active on this display")?;
     let path = match runtime.active {
         ActiveRuntime::Photo { path: Some(path) } => path,
@@ -236,7 +257,7 @@ async fn capture_source(state: &AppState, monitor_id: &str) -> Result<(u64, Path
             path
         }
     };
-    Ok((runtime.generation, path))
+    Ok(((shown, runtime.generation), path))
 }
 
 async fn prepare_output(source: PathBuf, folder: PathBuf) -> Result<PathBuf, String> {
@@ -308,4 +329,58 @@ async fn apply_still(_: AppHandle, output: PathBuf) -> Result<(), String> {
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 async fn apply_still(_: AppHandle, _: PathBuf) -> Result<(), String> {
     Err("System wallpaper integration is available on macOS and Windows".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lock_screen_follows_the_visible_span_and_rejects_stale_stills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let state = AppState::new(
+            crate::state::test_db(),
+            crate::data_dir::Layout {
+                home: home.to_owned(),
+                data: home.join("data"),
+                cache: home.join("cache"),
+                auto_update: home.join("auto_update.json"),
+            },
+            reqwest::Client::new(),
+        );
+        let host = &state.host;
+        for (name, color) in [("primary.jpg", [255, 0, 0]), ("second.jpg", [0, 0, 255])] {
+            image::RgbImage::from_pixel(16, 16, image::Rgb(color))
+                .save(home.join(name))
+                .unwrap();
+        }
+        let a = host.set_photo("primary", home.join("primary.jpg"), None);
+        let b = host.set_photo("second", home.join("second.jpg"), None);
+        host.set_span_source(Some("second".into()));
+        let (key, path) = capture_source(&state, "primary").await.unwrap();
+        assert_eq!(path, home.join("second.jpg"));
+        assert_eq!(key, ("second".into(), b));
+        assert!(source_is_current(host, "primary", &key));
+        let output = prepare_output(path, home.join("stills")).await.unwrap();
+        let still = image::open(output).unwrap().to_rgb8();
+        assert!(
+            still.get_pixel(0, 0)[2] > 240,
+            "the visible wallpaper is blue"
+        );
+        host.set_span_source(None);
+        assert!(!source_is_current(host, "primary", &key));
+        let (key, path) = capture_source(&state, "primary").await.unwrap();
+        assert_eq!(path, home.join("primary.jpg"));
+        assert_eq!(key, ("primary".into(), a));
+        host.set_span_source(Some("primary".into()));
+        assert_eq!(capture_source(&state, "second").await.unwrap().0, key);
+        host.set_photo("primary", home.join("new.jpg"), None);
+        assert!(!source_is_current(host, "second", &key));
+        host.invalidate_photo(&home.join("new.jpg"));
+        assert!(capture_source(&state, "second").await.is_err());
+        host.set_photo("primary", home.join("primary.jpg"), None);
+        host.set_runtime("second", ActiveRuntime::None, Default::default(), false);
+        assert!(capture_source(&state, "second").await.is_err());
+    }
 }

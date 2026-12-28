@@ -68,7 +68,16 @@ describe('replaceWallpaper', () => {
 describe('load', () => {
   it('light load skips playlists, albums, presets and the migration', async () => {
     invokeMock.mockImplementation(async (cmd) =>
-      cmd === 'monitors_list' || cmd === 'library_list_wallpapers' ? [] : {},
+      cmd === 'monitors_list'
+        ? [
+            {
+              monitorId: 'M1',
+              policyState: 'paused_battery',
+              activeWallpaperId: 'w1',
+              loadError: 'Unavailable',
+            },
+          ]
+        : [],
     );
     await useAppStore.getState().refreshAll({ light: true });
     const cmds = invokeMock.mock.calls.map((c) => c[0]);
@@ -76,6 +85,11 @@ describe('load', () => {
     expect(cmds).not.toContain('photo_list_albums');
     expect(cmds).not.toContain('wallpaper_list_presets');
     expect(useAppStore.getState().loaded).toBe(true);
+    expect(useAppStore.getState().policyStateByMonitor.M1).toBe('paused_battery');
+    expect(useAppStore.getState().wallpaperErrors.M1).toEqual({
+      wallpaperId: 'w1',
+      message: 'Unavailable',
+    });
   });
 
   it('flags a failed load and clears it on the next success', async () => {

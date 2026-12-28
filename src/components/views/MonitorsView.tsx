@@ -4,7 +4,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Copy, Lock } from 'lucide-react';
 import { currentWallpaperForMonitor, useAppStore } from '../../store/useAppStore';
-import { sourceFromKey, sourceKey, wallpaperTypeLabel } from '../../lib/paperFormat';
+import { canPlayWallpaper, sourceFromKey, sourceKey } from '../../lib/paperFormat';
 import { toast } from '../../store/feedback';
 import { Dropdown } from '../Dropdown';
 import type { MonitorInfo, WallpaperSource } from '../../types/ipc';
@@ -96,7 +96,7 @@ export const MonitorsView: React.FC = () => {
     () => [
       ['photo_api', 'Photos'] as const,
       ...wallpapers
-        .filter((w) => w.type !== 'photo' && wallpaperTypeLabel(w.type) !== 'Unsupported')
+        .filter((w) => w.type !== 'photo' && canPlayWallpaper(w))
         .map((w) => [`w:${w.wallpaperId}`, w.title] as const),
       ...playlists.map((p) => [`p:${p.playlistId}`, `Playlist: ${p.name}`] as const),
       ['none', 'No wallpaper (system wallpaper)'] as const,
@@ -324,13 +324,15 @@ export const MonitorsView: React.FC = () => {
         <button
           type="button"
           className="button button-primary"
-          disabled={!active || monitors.length < 2}
+          disabled={!active || monitors.length < 2 || settings?.multiMonitorMode === 'span'}
           onClick={() => void cloneToAll()}
         >
           <Copy size={14} /> Copy source to all displays
         </button>
         <div className="view-subtitle">
-          In independent mode each display rotates photos and playlists separately.
+          {settings?.multiMonitorMode === 'span'
+            ? 'Turn off Span to copy this source to each display.'
+            : 'In independent mode each display rotates photos and playlists separately.'}
         </div>
       </div>
     </div>

@@ -40,6 +40,16 @@ pub async fn install_native_update(app: AppHandle) -> Result<(), InstallError> {
     install_update(app, false).await
 }
 
+/// A click in Settings can skip the idle timer, but must still leave transfers running.
+pub(super) fn check_manual_install(steam: &super::steam::SteamSession) -> Result<(), InstallError> {
+    if let Some(reason) = crate::transfer_busy_reason(steam) {
+        return Err(InstallError::before_stop(format!(
+            "{reason}. Wait for it to finish, then try the update again."
+        )));
+    }
+    Ok(())
+}
+
 /// The install behind the Settings button (`auto` false) and automatic updates (`auto` true).
 /// An automatic update checks that it can finish on its own before downloading, checks again
 /// that nothing started meanwhile, and reopens the app as it was.
@@ -61,6 +71,8 @@ pub(crate) async fn install_update(app: AppHandle, auto: bool) -> Result<(), Ins
     let _unlock = Unlock;
     if auto {
         crate::auto_update::can_install_unattended(&app).map_err(InstallError::before_stop)?;
+    } else {
+        check_manual_install(&app.state::<crate::AppState>().steam)?;
     }
 
     let exit_app = app.clone();
@@ -122,6 +134,8 @@ pub(crate) async fn install_update(app: AppHandle, auto: bool) -> Result<(), Ins
         }
         Some(crate::auto_update::AutoUpdater::relaunch_hidden(&app))
     } else {
+        // A download or import may have started while the update was downloading.
+        check_manual_install(&app.state::<crate::AppState>().steam)?;
         None
     };
 

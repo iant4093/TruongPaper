@@ -22,6 +22,9 @@ function usePlaybackInfo() {
         monitorName: monitor?.name,
         paused: monitor?.userPaused ?? false,
         autoPaused,
+        failed:
+          !!monitor &&
+          s.wallpaperErrors[monitor.monitorId]?.wallpaperId === monitor.activeWallpaperId,
         kind: monitor?.activeSource.kind,
         waiting:
           (monitor?.activeSource.kind === 'photo_api' ||
@@ -102,15 +105,17 @@ export const PlaybackBar: React.FC = () => {
   const none = info.kind === 'none';
   const state = none
     ? 'System wallpaper'
-    : info.noAlbums
-      ? 'Choose a saved album'
-      : info.waiting
-        ? 'Waiting for photos'
-        : info.paused
-          ? 'Paused'
-          : info.autoPaused
-            ? 'Auto-paused'
-            : 'Playing';
+    : info.failed
+      ? 'Load failed'
+      : info.noAlbums
+        ? 'Choose a saved album'
+        : info.waiting
+          ? 'Waiting for photos'
+          : info.paused
+            ? 'Paused'
+            : info.autoPaused
+              ? 'Auto-paused'
+              : 'Playing';
   const removeWallpaper = () => {
     if (!info.monitorId) return;
     applyMonitorSource(info.monitorId, { kind: 'none' }).then(

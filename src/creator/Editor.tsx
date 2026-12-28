@@ -28,7 +28,7 @@ import { Dropdown } from '../components/Dropdown';
 import { WindowsCaptionButtons, isWindowsPlatform } from '../components/WindowControls';
 import { usePageVisible } from '../lib/hooks';
 import { Tour } from './Tour';
-import { missingMedia, releaseMedia, useProject, type Session } from './project';
+import { checkReplacement, missingMedia, releaseMedia, useProject, type Session } from './project';
 import {
   editLayer,
   layerOf,
@@ -95,6 +95,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
   const canvas = useRef<HTMLCanvasElement>(null);
   const addedMedia = useRef(new Set<string>());
   const [tour, setTour] = useState(session.tutorial ?? false);
+  const [posters, setPosters] = useState<Record<string, string>>({});
   const {
     doc,
     current,
@@ -113,12 +114,11 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
     missingFiles,
     painter,
     fullPreviewTime,
-  } = useProject(session, canvas);
+  } = useProject(session, canvas, posters);
   const [ids, pick] = useState<string[]>([]);
   const [solo, soloLayers] = useState<string[]>([]);
   const [menu, setMenu] = useState<MenuPoint | null>(null);
   const [renaming, editName] = useState<string | null>(null);
-  const [posters, setPosters] = useState<Record<string, string>>({});
   const [grid, setGrid] = useState(false);
   const [snap, setSnap] = useState(true);
   const panels = usePanels();
@@ -423,7 +423,7 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
     });
   const addFiles = async (paths: string[], existing?: Layer) => {
     const relink = existing?.asset && missing.includes(existing.asset);
-    if (!broken && !dir) await flush();
+    const folder = !broken && !dir ? await flush() : dir;
     for (const path of paths) {
       const before = current();
       if (!existing && before.layers.length >= MAX_LAYERS)
@@ -442,12 +442,17 @@ export function Editor({ session, exit }: { session: Session; exit: () => void }
             : [],
         ),
       });
-      if (current() !== before) {
+      try {
+        if (existing) await checkReplacement(folder, asset, kind);
+        if (current() !== before)
+          throw new Error('The project changed during import. Try adding the media again.');
+      } catch (error) {
+        // Only remove the failed import. The undo stack can still need other old files.
         await invoke('creator_release_media', {
           wallpaperId: session.wallpaperId,
           candidates: [asset],
-        });
-        throw new Error('The project changed during import. Try adding the media again.');
+        }).catch(() => addedMedia.current.add(asset));
+        throw error;
       }
       addedMedia.current.add(asset);
       if (relink && existing) {

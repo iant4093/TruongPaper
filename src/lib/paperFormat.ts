@@ -135,6 +135,11 @@ export function wallpaperTypeLabel(type: string): string {
     : 'Unsupported';
 }
 
+/** Keep incompatible installs manageable in Library, but never offer them for playback. */
+export function canPlayWallpaper(item: WallpaperItem): boolean {
+  return !item.windowsOnly && Object.hasOwn(WALLPAPER_TYPE_LABEL, item.type);
+}
+
 /** Wallpaper Engine Workshop items carry their type as a tag ("Scene", "Video", "Web", "Application"). */
 export function workshopTypeFromTags(tags: string[]): string {
   const known = ['Scene', 'Video', 'Web', 'Application'];

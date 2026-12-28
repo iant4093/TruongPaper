@@ -208,6 +208,9 @@ export interface MonitorInfo {
   isPrimary: boolean;
   isPortrait: boolean;
   userPaused: boolean;
+  /** Runtime state emitted before an autostarted Studio or tray first subscribed. */
+  policyState?: string;
+  loadError?: string;
   activeSource: WallpaperSource;
   activeWallpaperId: string | null;
   /** Per-display output volume 0..1 (multiplies the wallpaper's own volume); omitted = 1. */

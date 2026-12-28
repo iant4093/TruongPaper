@@ -282,8 +282,87 @@ async function verifyStudio(files) {
       const presets = (await ipc('wallpaper_list_presets'))[wallpaperId];
       assert(presets?.length === 1 && presets[0].name === 'Initial', 'Lost or duplicated preset');
     };
+    if (files.phase === 'library-login') {
+      const card = await wait(() => $('.load-error-card'), 'failure before Studio opened');
+      const failed = await current();
+      assert(failed.loadError && card.textContent.includes('Original clip'), 'Wrong startup error');
+      assert(
+        $('.now-playing-meta').textContent.includes('Load failed'),
+        'Player showed Playing on failure',
+      );
+      await click('Try again', card);
+      await fixtureStep('library-clip');
+      await wait(() => !$('.load-error-card'), 'startup error cleared after retry');
+      const retried = await current();
+      assert(
+        !retried.loadError && retried.activeWallpaperId === failed.activeWallpaperId,
+        'Retry lost the clip or its error persisted',
+      );
+      await mark(
+        'Login with Studio closed, video failure in background and successful Retry on first open',
+      );
+      if (!paths.windows) {
+        await click('Library');
+        const program = await wait(
+          () => button('Set as wallpaper: Windows fixture'),
+          'Windows-only install',
+        );
+        assert(program.disabled, 'macOS offered a program for playback');
+        await click('Details for Windows fixture');
+        await wait(() => button('Windows only')?.disabled, 'program availability in details');
+        await click('Close wallpaper details');
+      }
+      await click('Playlists');
+      await click('Edit Offline rotation');
+      await wait(() => button('Remove Original clip'), 'playable entry');
+      assert(!button('Add Windows fixture'), 'Playlist offered an unsupported program');
+      await click('Remove Workshop #111 from playlist');
+      assert(button('Remove Workshop #222 from playlist'), 'Removed both offline items');
+      await click('Save playlist');
+      await wait(async () => {
+        const saved = (await ipc('playlist_list')).find((p) => p.name === 'Offline rotation');
+        return (
+          saved?.items.length === 2 &&
+          saved.items[0].wallpaperId === retried.activeWallpaperId &&
+          saved.items[1].wallpaperId === 'workshop:222'
+        );
+      }, 'only the selected offline entry removed on disk');
+      await mark(
+        'Unavailable entries stayed out of playback choices and could be removed individually',
+      );
+      await click('Library');
+      await click('Import from computer…');
+      await fixtureStep('library-hold-copy');
+      try {
+        await click('Folder with project.json');
+        await wait(() => window.__copyActive && button('Importing…'), 'active native copy');
+        const blocked = await ipc('install_native_update').catch((error) => error);
+        assert(
+          blocked?.hostsStopped === false && blocked.message.includes('being imported'),
+          'Update did not protect import',
+        );
+        await click('Details for Offline rotation');
+        await wait(() => label('Wallpaper details'), 'playlist details while importing');
+      } finally {
+        await emit('finish-import', {});
+      }
+      await wait(
+        () =>
+          !button('Importing…') && document.body.textContent.includes('Imported “Original clip”'),
+        'import finished',
+      );
+      const popup = label('Wallpaper details');
+      assert(
+        popup?.textContent.includes('Offline rotation') && !button('Remove from library…', popup),
+        'Finishing an import changed the open playlist',
+      );
+      await click('Close wallpaper details');
+      await mark('Manual update deferred during import and the open playlist kept its own actions');
+      return;
+    }
     if (files.phase === 'library-reopen') {
       await wait(async () => (await current()).activeSource.kind === 'none', 'stop on restart');
+      await wait(() => button('Current wallpaper')?.disabled, 'system wallpaper has no details');
       await fixtureStep('library-stopped');
       await verifyRestored();
       assert(
@@ -368,6 +447,15 @@ async function verifyStudio(files) {
     }
     await apply(clip.wallpaperId);
     await fixtureStep('library-clip');
+    await click('Photography');
+    await wait(
+      () =>
+        button('Manage albums') ||
+        document.body.textContent.includes('No photo on this display yet.'),
+      'Photography over video',
+    );
+    assert(!button('Show next'), 'Photography offers Next over a video');
+    await click('Library');
     await fixtureStep('library-cycle');
     await fixtureStep('library-clip');
     await mark('Original clip decodes after two bad replacements and three tray reopen cycles');
@@ -500,6 +588,7 @@ async function verifyStudio(files) {
       await ipc('plugin:event|unlisten', { event, eventId });
     }
     assert((await current()).activeSource.kind === 'none', 'Older removal undid a newer stop');
+    await wait(() => button('Current wallpaper')?.disabled, 'Current wallpaper while stopped');
     await fixtureStep('library-stopped');
     const remaining = (await ipc('playlist_list')).find(
       (p) => p.playlistId === playlist.playlistId,
@@ -981,6 +1070,20 @@ async function verifyStudio(files) {
     for (const style of ['Triangle', 'Mountain ridge', 'Ellipse']) await choose('Shape', style);
     const gradient = $('.cr-controls input[type=checkbox]');
     if (!gradient.checked) await click(gradient);
+    await click(all('.property-color')[1]);
+    const picker = $('.color-picker-hex input');
+    await fill(picker, '#FF0000');
+    const [hue, saturation, lightness] = all('.color-picker-channel input');
+    await fill(hue, 120);
+    assert(picker.value === '#00FF00', 'Hue 120 should be green');
+    await fill(hue, 240);
+    await fill(lightness, 49);
+    assert(picker.value === '#0000FA', 'Lightness changed the blue hue');
+    await fill(saturation, 0);
+    assert(picker.value === '#7D7D7D', 'Zero saturation should be grey');
+    await click($('.color-picker-actions [type=submit]'));
+    assert(all('.property-color')[1].textContent.includes('#7D7D7D'), 'Color was not applied');
+    await mark('Hue, lightness and saturation sliders preserve the requested color');
     await hex('#0055AA', 1);
     await fill('Angle value', 125);
     assert(+field('Angle').value === 125, 'Gradient angle');
@@ -1005,7 +1108,21 @@ async function verifyStudio(files) {
     await mark('Layer previews, search, inline rename, groups, solo, locks and context actions');
     await fill('Find layers', 'mis');
     assert(all('[data-layer]').length === 1 && row('Mist'), 'Layer filter');
+    await fill('Find layers', 'i');
+    assert(row('Heading') && row('Mist') && !row('Moon'), 'Expected two visible rows');
+    await click(row('Heading'));
+    await click(row('Mist'), document, { shiftKey: true });
+    await key('Delete');
     await click('Clear layer search');
+    await saved();
+    const filtered = (await project(title)).project.layers;
+    assert(
+      filtered.length === 1 && filtered[0].name === 'Moon',
+      'Filtered Delete removed a hidden layer',
+    );
+    await key('z', { ctrlKey: true });
+    await wait(() => row('Heading') && row('Mist'), 'undo filtered delete');
+    await mark('Filtered Shift selection, Delete, disk save and Undo kept the hidden layer');
     assert(all('.cr-mini').length === 3, 'Layer thumbnails');
     await click(row('Heading'));
     await click(row('Mist'), document, { shiftKey: true });
@@ -1359,8 +1476,36 @@ async function verifyStudio(files) {
         9000,
       );
       await click('Pause');
+      const savedVideo = async () =>
+        (await project(title)).project.layers.find((l) => l.kind === 'video')?.asset;
+      const originalVideo = await savedVideo();
+      assert(originalVideo, 'No saved video');
+      await fixtureStep('creator-bad-video');
       await click('Replace video…');
+      await wait(
+        () => document.body.textContent.includes('Cannot decode this video'),
+        'rejected unreadable clip',
+        18000,
+      );
       await saved();
+      assert(
+        (await savedVideo()) === originalVideo && !$('.cr-problem'),
+        'Bad video replaced the working layer',
+      );
+      await fixtureStep('creator-video-kept');
+      await click('Replace video…');
+      await wait(
+        async () => {
+          const asset = await savedVideo();
+          return asset && asset !== originalVideo;
+        },
+        'valid replacement saved',
+        18000,
+      );
+      await saved();
+      await mark(
+        'An unreadable replacement kept the original clip on disk and a good replacement saved',
+      );
       await click('Delete layer');
       await emit('tauri://drag-drop', { paths: [files.large], position: { x: 20, y: 20 } });
       await wait(() => button('Hide Large'), 'large dropped PNG', 16000);

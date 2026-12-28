@@ -1181,6 +1181,22 @@ mod tests {
     }
 
     #[test]
+    fn manual_update_cannot_abort_a_download_or_library_import() {
+        use crate::commands::updater::check_manual_install;
+        let session = SteamSession::default();
+        let download = session.track_download("123").unwrap();
+        let error = check_manual_install(&session).unwrap_err();
+        assert!(!error.hosts_stopped);
+        assert!(error.message.contains("Workshop"));
+        assert!(session.is_busy());
+        drop(download);
+        let _import = crate::commands::library::ImportRunning::start();
+        let error = check_manual_install(&session).unwrap_err();
+        assert!(!error.hosts_stopped);
+        assert!(error.message.contains("imported"));
+    }
+
+    #[test]
     fn cancel_download_only_hits_running_ids() {
         let session = SteamSession::default();
         assert!(!session.cancel_download("1"));

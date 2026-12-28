@@ -2,6 +2,7 @@
 import React, { useCallback, useMemo, useRef } from 'react';
 import { Check } from 'lucide-react';
 import {
+  canPlayWallpaper,
   ROTATION_INTERVALS,
   TRANSITION_LABEL,
   wallpaperTypeLabel,
@@ -25,6 +26,8 @@ export const TRANSITION_LENGTHS: ReadonlyArray<readonly [number, string]> = [
   [3, '3 s'],
 ];
 
+const canPick = (item?: WallpaperItem) => !!item && item.type !== 'photo' && canPlayWallpaper(item);
+
 export const PlaylistEditor: React.FC<{
   value: Playlist;
   onChange: (next: Playlist) => void;
@@ -34,14 +37,15 @@ export const PlaylistEditor: React.FC<{
   const wallpapers = useAppStore((s) => s.wallpapers);
   const approveApplication = useAppStore((s) => s.approveApplication);
   const photoSeconds = useAppStore((s) => s.settings?.transitionDurationSeconds ?? 1.2);
-  const workshopItems = useMemo(
-    () =>
-      wallpapers.filter((w) => w.type !== 'photo' && wallpaperTypeLabel(w.type) !== 'Unsupported'),
+  const workshopItems = useMemo(() => wallpapers.filter(canPick), [wallpapers]);
+  const byId = useMemo(
+    () => new Map(wallpapers.map((item) => [item.wallpaperId, item])),
     [wallpapers],
   );
   const chosen = new Set(
     draft.items.flatMap((i) => (i.kind === 'workshop' ? [i.wallpaperId] : [])),
   );
+  const unavailable = [...chosen].filter((id) => !canPick(byId.get(id)));
   const photoDraws = draft.items.filter((i) => i.kind === 'photo_api_draw').length;
   const transition: TransitionChoice = draft.transition?.type ?? 'photos';
   // The newest draft for the stable toggle below (and for an add that waited on a question).
@@ -190,8 +194,45 @@ export const PlaylistEditor: React.FC<{
       {draft.mode !== 'photos_only' && (
         <div className="settings-field">
           <span>Wallpapers · {chosen.size} chosen</span>
+          {unavailable.length > 0 && (
+            <div className="playlist-picks">
+              {unavailable.map((id) => {
+                const item = byId.get(id);
+                const name = item?.title ?? id.replace(/^workshop:/, 'Workshop #');
+                return (
+                  <div className="playlist-row" key={id}>
+                    <div className="playlist-row-main">
+                      <div className="playlist-name">{name}</div>
+                      <div className="view-subtitle">
+                        {item?.windowsOnly
+                          ? 'Windows only'
+                          : item
+                            ? 'Unsupported'
+                            : 'Missing from Library'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="button button-quiet"
+                      aria-label={`Remove ${name} from playlist`}
+                      onClick={() =>
+                        onChange({
+                          ...draft,
+                          items: draft.items.filter(
+                            (i) => i.kind !== 'workshop' || i.wallpaperId !== id,
+                          ),
+                        })
+                      }
+                    >
+                      Remove
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
           {workshopItems.length === 0 ? (
-            <div className="view-subtitle">No wallpapers in the library yet.</div>
+            <div className="view-subtitle">No compatible wallpapers in the library yet.</div>
           ) : (
             <div className="playlist-picks">
               <VirtualGrid

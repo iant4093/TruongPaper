@@ -400,6 +400,71 @@ describe('store → invoke() contract', () => {
 });
 
 describe('store → listen() event wiring', () => {
+  it('restores login failures and pause state before Studio opened', async () => {
+    const monitor = {
+      monitorId: 'M1',
+      activeWallpaperId: 'workshop:1',
+      userPaused: false,
+      policyState: 'paused_battery',
+      loadError: 'Scene failed to load',
+    };
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'monitors_list' ? [monitor] : (responses[cmd] ?? null),
+    );
+    const stop = await useAppStore.getState().initAppListeners();
+    expect(useAppStore.getState().policyStateByMonitor.M1).toBe('paused_battery');
+    expect(useAppStore.getState().wallpaperErrors.M1).toEqual({
+      wallpaperId: 'workshop:1',
+      message: monitor.loadError,
+    });
+    useAppStore.getState().dismissWallpaperError('M1');
+    await useAppStore.getState().refreshAll();
+    expect(useAppStore.getState().wallpaperErrors).toEqual({});
+    stop();
+  });
+
+  it('replays newer policy, failure and successful retry events over the launch snapshot', async () => {
+    const item = { monitorId: 'M1', wallpaperId: 'workshop:1' };
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd !== 'monitors_list') return responses[cmd] ?? null;
+      listeners.get('policy://state-changed')!({ payload: { monitorId: 'M1', state: 'playing' } });
+      listeners.get('wallpaper://loaded')!({ payload: item });
+      listeners.get('wallpaper://error')!({
+        payload: { ...item, monitorId: 'M2', message: 'New failure' },
+      });
+      return [
+        {
+          monitorId: 'M1',
+          activeWallpaperId: item.wallpaperId,
+          policyState: 'paused_battery',
+          loadError: 'Old failure',
+        },
+        { monitorId: 'M2', activeWallpaperId: item.wallpaperId, policyState: 'playing' },
+      ];
+    });
+    const stop = await useAppStore.getState().initAppListeners();
+    expect(useAppStore.getState().policyStateByMonitor.M1).toBe('playing');
+    expect(useAppStore.getState().wallpaperErrors).toEqual({
+      M2: { wallpaperId: item.wallpaperId, message: 'New failure' },
+    });
+    stop();
+  });
+
+  it('drops a dormant scene error when a display starts following Span', async () => {
+    const leader = { monitorId: 'M1', activeWallpaperId: 'a', policyState: 'playing' };
+    const other = { ...leader, monitorId: 'M2' };
+    let displays = [leader, { ...other, activeWallpaperId: 'b', loadError: 'Missing scene' }];
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'monitors_list' ? displays : responses[cmd],
+    );
+    const stop = await useAppStore.getState().initAppListeners();
+    expect(useAppStore.getState().wallpaperErrors.M2.wallpaperId).toBe('b');
+    displays = [leader, other];
+    await useAppStore.getState().refreshLive();
+    expect(useAppStore.getState().wallpaperErrors).toEqual({});
+    stop();
+  });
+
   it('subscribes to all IPC events and applies payloads', async () => {
     const unlisten = await useAppStore.getState().initAppListeners();
     expect([...listeners.keys()].sort()).toEqual(

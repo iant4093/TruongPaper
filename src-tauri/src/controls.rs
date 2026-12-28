@@ -25,6 +25,8 @@ use truongpaper_core::{get_setting, set_setting, CoreResult};
 pub const SETTING_USER_PAUSE: &str = "user_pause";
 /// `settings` key of the persisted per-display volumes.
 pub const SETTING_MONITOR_VOLUMES: &str = "monitor_volumes";
+/// The physical display whose assignment currently feeds the shared canvas.
+const SETTING_SPAN_SOURCE: &str = "span_source_monitor";
 
 // ---------------------------------------------------------------------------------------------
 // Persistence
@@ -192,9 +194,43 @@ pub(crate) fn mac_monitor_renames(
         .collect())
 }
 
-/// Applies the persisted pause and display volumes to the host. Called once during setup,
+/// Remember the display a manual apply promoted, keeping dormant assignments intact
+/// for independent mode. Automatic rotations don't need to rewrite this preference.
+pub(crate) fn persist_span_source(conn: &Connection, source: Option<&str>) -> CoreResult<()> {
+    if get_setting::<String>(conn, SETTING_SPAN_SOURCE)?.as_deref() != source {
+        set_setting(conn, SETTING_SPAN_SOURCE, &source)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn record_display_choice(conn: &Connection, host: &WallpaperHost, id: &str) {
+    crate::commands::backup::forget_pending_display(conn, id);
+    let current = host.span_source_id();
+    if current.as_deref().is_some_and(|owner| owner != id)
+        || !crate::desktop_host::is_span_mode(&crate::state::load_settings(conn).multi_monitor_mode)
+    {
+        return;
+    }
+    // Undocking removes the live span. A new photo or scene on the remaining
+    // display must still supersede the saved source when the others reconnect.
+    let leader = host.monitor(id).filter(|rt| !rt.independent()).map(|_| id);
+    if current.is_none() && leader.is_none() {
+        return;
+    }
+    if let Err(err) = persist_span_source(conn, leader) {
+        tracing::warn!("could not remember the span source: {err}");
+    }
+}
+
+/// Applies the persisted pause, display volumes and span leader to the host. Called once during setup,
 /// before the render thread and the webview bridge start, so the first frame already honors them.
-pub fn restore_persisted(conn: &Connection, host: &WallpaperHost) {
+pub fn restore_persisted(conn: &Connection, host: &WallpaperHost, mode: &str) {
+    if crate::desktop_host::is_span_mode(mode) {
+        // The renderer rechecks this hint against the connected, participating displays.
+        if let Ok(Some(id)) = get_setting::<String>(conn, SETTING_SPAN_SOURCE) {
+            host.sync_span_source(None, Some(&id));
+        }
+    }
     let pause = load_pause(conn);
     host.set_user_paused(None, pause.global);
     for (id, paused) in &pause.monitors {
@@ -553,6 +589,93 @@ mod tests {
     }
 
     #[test]
+    fn display_rejoining_a_span_stays_in_charge_after_restart() {
+        use crate::host::{ActiveRuntime, WebviewKind};
+        let conn = test_db();
+        let mut settings = truongpaper_core::AppSettings {
+            multi_monitor_mode: "span".into(),
+            ..Default::default()
+        };
+        crate::state::persist_settings(&conn, &settings).unwrap();
+        let host = WallpaperHost::new();
+        host.set_photo("span-primary", "original.jpg".into(), None);
+        host.set_runtime(
+            "span-secondary",
+            ActiveRuntime::Webview {
+                kind: WebviewKind::Video,
+                label: "video".into(),
+                preview_path: None,
+            },
+            Default::default(),
+            false,
+        );
+        host.set_span_source(Some("span-primary".into()));
+        let target = host.route_apply("span-secondary", true);
+        assert_eq!(target, "span-secondary");
+        host.set_photo(&target, "chosen.jpg".into(), None);
+        record_display_choice(&conn, &host, &target);
+        let writes = conn.total_changes();
+        record_display_choice(&conn, &host, &target);
+        assert_eq!(conn.total_changes(), writes);
+
+        let restarted = WallpaperHost::new();
+        let mode = crate::state::load_settings(&conn).multi_monitor_mode;
+        restore_persisted(&conn, &restarted, &mode);
+        restarted.set_photo("span-secondary", "chosen.jpg".into(), None);
+        restarted.set_photo("span-primary", "original.jpg".into(), None);
+        assert_eq!(
+            restarted.route_apply("span-primary", true),
+            "span-secondary"
+        );
+        assert_eq!(
+            restarted.route_apply("span-secondary", true),
+            "span-secondary"
+        );
+
+        settings.multi_monitor_mode = "independent".into();
+        crate::state::persist_settings(&conn, &settings).unwrap();
+        let independent = WallpaperHost::new();
+        let mode = crate::state::load_settings(&conn).multi_monitor_mode;
+        restore_persisted(&conn, &independent, &mode);
+        assert_eq!(
+            independent.route_apply("span-primary", true),
+            "span-primary"
+        );
+        persist_span_source(&conn, None).unwrap();
+        assert_eq!(
+            get_setting::<String>(&conn, SETTING_SPAN_SOURCE).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_new_photo_while_undocked_supersedes_the_saved_span_source_only_in_span_mode() {
+        let conn = test_db();
+        let mut settings = truongpaper_core::AppSettings {
+            multi_monitor_mode: "span".into(),
+            ..Default::default()
+        };
+        crate::state::persist_settings(&conn, &settings).unwrap();
+        persist_span_source(&conn, Some("dock")).unwrap();
+        let host = WallpaperHost::new();
+        restore_persisted(&conn, &host, &settings.multi_monitor_mode);
+        host.sync_span_source(Some("dock"), None);
+        host.set_photo("laptop", "undocked.jpg".into(), None);
+        record_display_choice(&conn, &host, "laptop");
+
+        let restarted = WallpaperHost::new();
+        restore_persisted(&conn, &restarted, &settings.multi_monitor_mode);
+        assert_eq!(restarted.route_apply("dock", true), "laptop");
+
+        settings.multi_monitor_mode = "independent".into();
+        crate::state::persist_settings(&conn, &settings).unwrap();
+        let writes = conn.total_changes();
+        host.set_photo("dock", "independent.jpg".into(), None);
+        record_display_choice(&conn, &host, "dock");
+        assert_eq!(conn.total_changes(), writes);
+    }
+
+    #[test]
     fn silent_start_recalls_the_last_display_and_falls_back_if_unplugged() {
         let conn = test_db();
         persist_selected_monitor(&conn, "A").unwrap();
@@ -705,7 +828,7 @@ mod tests {
         persist_pause(&conn, Some("B"), false).unwrap();
         persist_monitor_volume(&conn, "B", 0.0).unwrap();
         let host = WallpaperHost::new();
-        restore_persisted(&conn, &host);
+        restore_persisted(&conn, &host, "independent");
         // Displays that connect later still follow "pause all".
         assert!(host.user_paused("unseen"));
         assert!(!host.monitor_should_render("unseen"));

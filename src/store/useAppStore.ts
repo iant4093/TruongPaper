@@ -55,6 +55,19 @@ export interface WallpaperLoadError {
   message: string;
 }
 
+// A login start can finish loading (or fail) before either window exists. Seed each
+// window once, then replay newer events. Ordinary refreshes must respect Dismiss.
+function initialPlayback(monitors: MonitorInfo[]) {
+  const policyStateByMonitor: Record<string, string> = {};
+  const wallpaperErrors: Record<string, WallpaperLoadError> = {};
+  for (const { monitorId, policyState, loadError, activeWallpaperId } of monitors) {
+    if (policyState) policyStateByMonitor[monitorId] = policyState;
+    if (loadError)
+      wallpaperErrors[monitorId] = { wallpaperId: activeWallpaperId, message: loadError };
+  }
+  return { policyStateByMonitor, wallpaperErrors };
+}
+
 export function currentWallpaperForMonitor(
   monitor: MonitorInfo | undefined,
   wallpapers: WallpaperItem[],
@@ -357,12 +370,15 @@ export function isCancelledDownload(d: { state: string; error?: string | null })
   );
 }
 
-/** Starting a download clears finished cards only; unread failures stay. */
+/** Keep unread failures and completed downloads whose Library refresh is still in flight. */
 export function pruneDownloads<T extends { state: string }>(
   downloads: Record<string, T>,
+  refreshing?: WeakSet<T>,
 ): Record<string, T> {
   return Object.fromEntries(
-    Object.entries(downloads).filter(([, d]) => d.state === 'downloading' || d.state === 'error'),
+    Object.entries(downloads).filter(
+      ([, d]) => d.state === 'downloading' || d.state === 'error' || refreshing?.has(d),
+    ),
   );
 }
 
@@ -385,6 +401,8 @@ let migrating: Promise<void> | null = null;
 
 export const useAppStore = create<AppState>((set, get) => {
   let previewRequest = 0;
+  let selectionRequest = 0;
+  const refreshingDownloads = new WeakSet<SteamDownloadProgress>();
   const refreshPhotoStatus = async () => {
     const photoStatus = await invoke<PhotoStatus>('photo_get_status');
     set({ photoStatus });
@@ -476,6 +494,7 @@ export const useAppStore = create<AppState>((set, get) => {
         invoke<AppSettings>('settings_get'),
       ]);
       set((state) => ({
+        ...(!state.loaded && initialPlayback(monitors)),
         loaded: true,
         photoStatus,
         monitors,
@@ -507,6 +526,7 @@ export const useAppStore = create<AppState>((set, get) => {
       invoke<Record<string, WallpaperPreset[]>>('wallpaper_list_presets').catch(() => null),
     ]);
     set((state) => ({
+      ...(!state.loaded && initialPlayback(monitors)),
       loaded: true,
       savedAlbums: savedAlbums ?? state.savedAlbums,
       presetsByWallpaper: presets ? presetsFrom(presets) : state.presetsByWallpaper,
@@ -589,6 +609,7 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     refreshLive: async () => {
+      const previousErrors = get().wallpaperErrors;
       const [photoStatus, monitors] = await Promise.all([
         invoke<PhotoStatus>('photo_get_status'),
         invoke<MonitorInfo[]>('monitors_list'),
@@ -596,6 +617,20 @@ export const useAppStore = create<AppState>((set, get) => {
       const before = get().selectedMonitorId;
       set((state) => ({
         photoStatus,
+        // Span and hotplug can replace a display's assignment without a wallpaper change
+        // event. Keep newer failures and approval prompts for a pending application.
+        wallpaperErrors: Object.fromEntries(
+          Object.entries(state.wallpaperErrors).filter(([id, error]) => {
+            if (previousErrors[id] !== error) return true;
+            const next = monitors.find((m) => m.monitorId === id);
+            if (!next) return false;
+            const old = state.monitors.find((m) => m.monitorId === id);
+            return (
+              old?.activeWallpaperId !== error.wallpaperId ||
+              (next.activeWallpaperId === error.wallpaperId && !!next.loadError)
+            );
+          }),
+        ),
         // A volume change still waiting to be sent wins over the value read just before it.
         monitors: monitors.map((monitor) => {
           if (!wallpaperWrites.hasPending(`monitor-volume:${monitor.monitorId}`)) return monitor;
@@ -657,26 +692,30 @@ export const useAppStore = create<AppState>((set, get) => {
         }),
 
         listen<WallpaperErrorPayload>('wallpaper://error', ({ payload }) => {
-          set((state) => ({
-            wallpaperErrors: {
-              ...state.wallpaperErrors,
-              [payload.monitorId]: { wallpaperId: payload.wallpaperId, message: payload.message },
-            },
-          }));
+          updateDisplay(() =>
+            set((state) => ({
+              wallpaperErrors: {
+                ...state.wallpaperErrors,
+                [payload.monitorId]: { wallpaperId: payload.wallpaperId, message: payload.message },
+              },
+            })),
+          );
         }),
         // A wallpaper loaded fine on that display, so its error card is stale.
         listen<WallpaperLoadedPayload>('wallpaper://loaded', ({ payload }) => {
-          set((state) =>
-            state.wallpaperErrors[payload.monitorId]?.wallpaperId === payload.wallpaperId &&
-            state.wallpaperErrors[payload.monitorId]
-              ? {
-                  wallpaperErrors: Object.fromEntries(
-                    Object.entries(state.wallpaperErrors).filter(
-                      ([id]) => id !== payload.monitorId,
+          updateDisplay(() =>
+            set((state) =>
+              state.wallpaperErrors[payload.monitorId]?.wallpaperId === payload.wallpaperId &&
+              state.wallpaperErrors[payload.monitorId]
+                ? {
+                    wallpaperErrors: Object.fromEntries(
+                      Object.entries(state.wallpaperErrors).filter(
+                        ([id]) => id !== payload.monitorId,
+                      ),
                     ),
-                  ),
-                }
-              : state,
+                  }
+                : state,
+            ),
           );
         }),
         // Web, video and application wallpapers cannot span; the backend says so once per load.
@@ -763,8 +802,10 @@ export const useAppStore = create<AppState>((set, get) => {
             downloadPreviews.get(prog.workshopId) ??
             null;
           if (prog.state !== 'downloading') downloadPreviews.delete(prog.workshopId);
+          const progress = { ...prog, previewUrl };
+          if (prog.state === 'completed') refreshingDownloads.add(progress);
           set((state) => ({
-            downloadsById: { ...state.downloadsById, [prog.workshopId]: { ...prog, previewUrl } },
+            downloadsById: { ...state.downloadsById, [prog.workshopId]: progress },
           }));
           if (prog.state === 'completed') {
             // Add new items and refresh this one (a re-download); other edits in flight stay.
@@ -775,7 +816,7 @@ export const useAppStore = create<AppState>((set, get) => {
               .then(([listed, presets]) =>
                 set((state) => {
                   const id = `workshop:${prog.workshopId}`;
-                  if (state.downloadsById[prog.workshopId]?.state !== 'completed') return state;
+                  if (state.downloadsById[prog.workshopId] !== progress) return state;
                   return {
                     wallpapers: replaceWallpaper(
                       mergeNewWallpapers(state.wallpapers, listed),
@@ -788,7 +829,8 @@ export const useAppStore = create<AppState>((set, get) => {
                   };
                 }),
               )
-              .catch(() => {});
+              .catch(() => {})
+              .finally(() => refreshingDownloads.delete(progress));
           }
         }),
 
@@ -802,12 +844,14 @@ export const useAppStore = create<AppState>((set, get) => {
         }),
 
         listen<{ monitorId: string; state: string }>('policy://state-changed', (event) => {
-          set((state) => ({
-            policyStateByMonitor: {
-              ...state.policyStateByMonitor,
-              [event.payload.monitorId]: event.payload.state,
-            },
-          }));
+          updateDisplay(() =>
+            set((state) => ({
+              policyStateByMonitor: {
+                ...state.policyStateByMonitor,
+                [event.payload.monitorId]: event.payload.state,
+              },
+            })),
+          );
         }),
 
         listen<{ kind: 'pause' | 'resume'; reason: string }>('system-power', (event) => {
@@ -941,7 +985,7 @@ export const useAppStore = create<AppState>((set, get) => {
       // Finished downloads are hidden by the list, so drop them here to keep the map small.
       // Failures stay until the user retries or dismisses them.
       set((state) => {
-        const live = pruneDownloads(state.downloadsById);
+        const live = pruneDownloads(state.downloadsById, refreshingDownloads);
         return Object.keys(live).length === Object.keys(state.downloadsById).length
           ? state
           : { downloadsById: live };
@@ -1017,11 +1061,16 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     importLocalWallpaper: async (path) => {
+      // Opening details (even for the previous selection) takes precedence over a slow copy.
+      const request = ++selectionRequest;
       const item = await invoke<WallpaperItem>('library_import_local', { path });
       set((state) => ({
         wallpapers: [...state.wallpapers.filter((w) => w.wallpaperId !== item.wallpaperId), item],
-        selectedWallpaperId: item.wallpaperId,
-        selectedPhotoSource: false,
+        ...(request === selectionRequest && {
+          selectedWallpaperId: item.wallpaperId,
+          selectedPhotoSource: false,
+          selectedPlaylistId: null,
+        }),
       }));
       return item;
     },
@@ -1193,20 +1242,26 @@ export const useAppStore = create<AppState>((set, get) => {
       set({ selectedMonitorId: monitorId });
       publishMonitor(monitorId);
     },
-    selectWallpaper: (wallpaperId) =>
+    selectWallpaper: (wallpaperId) => {
+      selectionRequest++;
       set({
         selectedWallpaperId: wallpaperId,
         selectedPhotoSource: false,
         selectedPlaylistId: null,
-      }),
-    selectPhotoSource: () =>
-      set({ selectedWallpaperId: null, selectedPhotoSource: true, selectedPlaylistId: null }),
-    selectPlaylist: (playlistId) =>
+      });
+    },
+    selectPhotoSource: () => {
+      selectionRequest++;
+      set({ selectedWallpaperId: null, selectedPhotoSource: true, selectedPlaylistId: null });
+    },
+    selectPlaylist: (playlistId) => {
+      selectionRequest++;
       set({
         selectedWallpaperId: null,
         selectedPhotoSource: false,
         selectedPlaylistId: playlistId,
-      }),
+      });
+    },
     playbackNext: async (monitorId) => {
       const monitor = get().monitors.find((m) => m.monitorId === monitorId);
       if (monitor?.activeSource.kind === 'photo_api') {

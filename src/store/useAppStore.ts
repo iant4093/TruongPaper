@@ -673,6 +673,11 @@ export const useAppStore = create<AppState>((set, get) => {
                       ...m,
                       activeSource: source,
                       activeWallpaperId: wallpaper?.wallpaperId ?? null,
+                      loadError:
+                        wallpaper &&
+                        state.wallpaperErrors[monitorId]?.wallpaperId === wallpaper.wallpaperId
+                          ? state.wallpaperErrors[monitorId].message
+                          : undefined,
                     }
                   : m,
               ),
@@ -694,6 +699,15 @@ export const useAppStore = create<AppState>((set, get) => {
         listen<WallpaperErrorPayload>('wallpaper://error', ({ payload }) => {
           updateDisplay(() =>
             set((state) => ({
+              // Dismiss closes the card. It does not restart the failed player.
+              monitors: state.monitors.map((m) =>
+                m.monitorId === payload.monitorId &&
+                (m.activeWallpaperId === payload.wallpaperId ||
+                  (m.activeSource?.kind === 'workshop' &&
+                    m.activeSource.wallpaperId === payload.wallpaperId))
+                  ? { ...m, loadError: payload.message }
+                  : m,
+              ),
               wallpaperErrors: {
                 ...state.wallpaperErrors,
                 [payload.monitorId]: { wallpaperId: payload.wallpaperId, message: payload.message },
@@ -704,18 +718,23 @@ export const useAppStore = create<AppState>((set, get) => {
         // A wallpaper loaded fine on that display, so its error card is stale.
         listen<WallpaperLoadedPayload>('wallpaper://loaded', ({ payload }) => {
           updateDisplay(() =>
-            set((state) =>
-              state.wallpaperErrors[payload.monitorId]?.wallpaperId === payload.wallpaperId &&
-              state.wallpaperErrors[payload.monitorId]
-                ? {
-                    wallpaperErrors: Object.fromEntries(
-                      Object.entries(state.wallpaperErrors).filter(
-                        ([id]) => id !== payload.monitorId,
-                      ),
-                    ),
-                  }
-                : state,
-            ),
+            set((state) => {
+              const { [payload.monitorId]: card, ...rest } = state.wallpaperErrors;
+              const failed = state.monitors.find(
+                (m) =>
+                  m.monitorId === payload.monitorId &&
+                  m.loadError &&
+                  m.activeWallpaperId === payload.wallpaperId,
+              );
+              const clearCard = card?.wallpaperId === payload.wallpaperId;
+              if (!failed && !clearCard) return state;
+              return {
+                wallpaperErrors: clearCard ? rest : state.wallpaperErrors,
+                monitors: failed
+                  ? state.monitors.map((m) => (m === failed ? { ...m, loadError: undefined } : m))
+                  : state.monitors,
+              };
+            }),
           );
         }),
         // Web, video and application wallpapers cannot span; the backend says so once per load.

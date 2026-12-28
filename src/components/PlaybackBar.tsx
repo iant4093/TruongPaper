@@ -22,9 +22,7 @@ function usePlaybackInfo() {
         monitorName: monitor?.name,
         paused: monitor?.userPaused ?? false,
         autoPaused,
-        failed:
-          !!monitor &&
-          s.wallpaperErrors[monitor.monitorId]?.wallpaperId === monitor.activeWallpaperId,
+        failed: !!monitor?.loadError,
         kind: monitor?.activeSource.kind,
         waiting:
           (monitor?.activeSource.kind === 'photo_api' ||

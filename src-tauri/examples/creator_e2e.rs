@@ -134,6 +134,19 @@ fn fixture_step(app: &AppHandle, step: &str) {
         app.state::<Fixtures>()
             .bad_video
             .store(true, Ordering::Relaxed);
+    } else if let Some(rgb) = step.strip_prefix("creator-copy-pixel-") {
+        let (dir, _) = saved_fixture("Live sample copy");
+        let img = image::open(dir.join("preview.jpg")).unwrap().to_rgb8();
+        let pixel = img.get_pixel(img.width() / 2, img.height() / 2);
+        let expected = rgb.split(',').map(|v| v.parse::<u8>().unwrap());
+        assert!(
+            pixel
+                .0
+                .iter()
+                .zip(expected)
+                .all(|(v, target)| v.abs_diff(target) < 15),
+            "Expected first video frame {rgb}, got {pixel:?}"
+        );
     } else if step == "creator-video-kept" {
         let (dir, doc) = saved_fixture("Animation lab");
         let videos: Vec<_> = fs::read_dir(dir.join("assets"))

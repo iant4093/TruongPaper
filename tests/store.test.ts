@@ -420,6 +420,19 @@ describe('store → listen() event wiring', () => {
     useAppStore.getState().dismissWallpaperError('M1');
     await useAppStore.getState().refreshAll();
     expect(useAppStore.getState().wallpaperErrors).toEqual({});
+    expect(useAppStore.getState().monitors[0].loadError).toBe(monitor.loadError);
+    const payload = { monitorId: 'M1', wallpaperId: 'workshop:1' };
+    listeners.get('wallpaper://loaded')!({ payload: { ...payload, wallpaperId: 'old' } });
+    expect(useAppStore.getState().monitors[0].loadError).toBe(monitor.loadError);
+    listeners.get('wallpaper://loaded')!({ payload });
+    expect(useAppStore.getState().monitors[0].loadError).toBeUndefined();
+    listeners.get('wallpaper://error')!({ payload: { ...payload, message: 'Second failure' } });
+    useAppStore.getState().dismissWallpaperError('M1');
+    expect(useAppStore.getState().monitors[0].loadError).toBe('Second failure');
+    listeners.get('wallpaper://changed')!({
+      payload: { monitorId: 'M1', source: { kind: 'none' }, currentItem: null },
+    });
+    expect(useAppStore.getState().monitors[0].loadError).toBeUndefined();
     stop();
   });
 

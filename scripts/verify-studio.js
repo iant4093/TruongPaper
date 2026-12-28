@@ -301,6 +301,21 @@ async function verifyStudio(files) {
       await mark(
         'Login with Studio closed, video failure in background and successful Retry on first open',
       );
+      await fixtureStep('library-break-player');
+      await click(
+        'Dismiss',
+        await wait(() => $('.load-error-card'), 'second player failure', 15000),
+      );
+      assert(
+        !$('.load-error-card') && $('.now-playing-meta').textContent.includes('Load failed'),
+        'Dismiss reported a false recovery',
+      );
+      await apply(retried.activeWallpaperId);
+      await fixtureStep('library-clip');
+      await wait(
+        () => !$('.now-playing-meta').textContent.includes('Load failed'),
+        'player recovered after dismissal',
+      );
       if (!paths.windows) {
         await click('Library');
         const program = await wait(
@@ -405,6 +420,8 @@ async function verifyStudio(files) {
     );
     await mark('Older unsupported project is searchable and removable without activating');
 
+    // Keep a third cached photo queued even after the Windows Next check.
+    await ipc('photo_toggle_album', { albumSlug: 'ci-forest', enabled: true });
     await ipc('photo_toggle_album', { albumSlug: 'ci-peaks', enabled: true });
     await set({ kind: 'photo_api' });
     await fixtureStep('photo-presented');
@@ -445,13 +462,12 @@ async function verifyStudio(files) {
         'Reimport lost the working clip',
       );
     }
+    await click('Photography');
+    await wait(() => button('Show next') && !button('Show next').disabled, 'queued photo action');
     await apply(clip.wallpaperId);
     await fixtureStep('library-clip');
-    await click('Photography');
     await wait(
-      () =>
-        button('Manage albums') ||
-        document.body.textContent.includes('No photo on this display yet.'),
+      () => document.body.textContent.includes('is not showing photos.'),
       'Photography over video',
     );
     assert(!button('Show next'), 'Photography offers Next over a video');
@@ -476,6 +492,7 @@ async function verifyStudio(files) {
     );
     await set({ kind: 'none' });
     await ipc('photo_toggle_album', { albumSlug: 'ci-peaks', enabled: false });
+    await ipc('photo_toggle_album', { albumSlug: 'ci-forest', enabled: false });
 
     assert(
       (await scan()).some((w) => w.wallpaperId === wallpaperId),
@@ -1701,6 +1718,24 @@ async function verifyStudio(files) {
       await ipc('playback_set_paused', { monitorId: null, paused: false });
       await fixtureStep('creator-rate-resumed');
       await speed(1);
+      await back();
+      await click('Duplicate Live sample');
+      await wait(
+        () => row('Motion')?.querySelector('img'),
+        'video poster in the untouched copy',
+        15000,
+      );
+      await saved();
+      const frame = color().slice(0, 3);
+      assert(
+        frame.some((v, i) => Math.abs(v - [18, 183, 69][i]) > 32),
+        'The green layer covered the video',
+      );
+      await fixtureStep('creator-copy-pixel-' + frame.join(','));
+      await mark('The first saved thumbnail of a video copy matches the decoded frame');
+      await back();
+      await click('Live sample');
+      await click(await wait(() => row('Motion'), 'reopen original video layer'));
       await click('Delete layer');
       await saved();
       await confirm('12b745');

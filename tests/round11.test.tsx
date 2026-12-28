@@ -162,13 +162,13 @@ describe('Playlist export', () => {
     items: [{ kind: 'photo_api_draw' }],
   };
 
-  it('does not silently import just the valid rows of a broken export', () => {
+  it.each(['', '夜'.repeat(43)])('rejects the whole export for an invalid name %j', (name) => {
     expect(() =>
       parsePlaylistExport(
         JSON.stringify({
           format: 'truongpaper-playlists',
           version: 1,
-          playlists: [playlist, { ...playlist, name: '' }],
+          playlists: [playlist, { ...playlist, name }],
         }),
       ),
     ).toThrow(/Nothing was imported/);
@@ -187,7 +187,12 @@ describe('Playlist export', () => {
     expect(usePlaylistDrafts.getState().drafts.pl1).toEqual({ ...playlist, name: 'New name' });
   });
 
-  it('imports a confirmed copy in one command and reports unavailable presets', async () => {
+  it.each([
+    ['Mix', 'Mix (copy)'],
+    ['夜'.repeat(42), '夜'.repeat(40) + ' (copy)'],
+    ['a'.repeat(119) + '🌙', 'a'.repeat(119) + ' (copy)'],
+    ['a'.repeat(117) + '🌙x', 'a'.repeat(117) + '🌙 (copy)'],
+  ])('imports a confirmed copy of %s and reports unavailable presets', async (name, copy) => {
     const refreshAll = vi.fn(async () => {});
     useAppStore.setState({ playlists: [playlist], refreshAll });
     invokeMock.mockResolvedValueOnce({ albums: 0, presets: 0, skippedPresets: 1 });
@@ -197,7 +202,7 @@ describe('Playlist export', () => {
         JSON.stringify({
           format: 'truongpaper-playlists',
           version: 1,
-          playlists: [{ ...playlist, intervalSeconds: 0 }],
+          playlists: [{ ...playlist, name, intervalSeconds: 0 }],
           presets: [{ presetId: 'p1', wallpaperId: 'unavailable' }],
         }),
     };
@@ -215,7 +220,7 @@ describe('Playlist export', () => {
           {
             ...playlist,
             playlistId: expect.not.stringMatching(/^pl1$/),
-            name: 'Mix (copy)',
+            name: copy,
             intervalSeconds: 0,
           },
         ],

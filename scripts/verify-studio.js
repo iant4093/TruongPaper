@@ -371,12 +371,15 @@ async function verifyStudio(files) {
     await fixtureStep('library-cycle');
     await fixtureStep('library-clip');
     await mark('Original clip decodes after two bad replacements and three tray reopen cycles');
-    await fixtureStep('library-break-player');
-    const card = await wait(() => $('.load-error-card'), 'late video load failure', 15000);
-    await click('Try again', card);
-    await fixtureStep('library-clip');
-    await wait(() => !$('.load-error-card'), 'successful Retry dismissed the warning');
-    assert((await current()).activeWallpaperId === clip.wallpaperId, 'Retry changed wallpaper');
+    const retryClip = async () => {
+      await fixtureStep('library-break-player');
+      const card = await wait(() => $('.load-error-card'), 'late video load failure', 15000);
+      await click('Try again', card);
+      await fixtureStep('library-clip');
+      await wait(() => !$('.load-error-card'), 'successful Retry dismissed the warning');
+      assert((await current()).activeWallpaperId === clip.wallpaperId, 'Retry changed wallpaper');
+    };
+    await retryClip();
     await mark('Try again replaced a failed video player with a fresh decoded frame');
     await fixtureStep('library-battery');
     await fixtureStep('library-clip');
@@ -445,15 +448,33 @@ async function verifyStudio(files) {
         name: 'Delete while playing',
         mode: 'workshop_only',
         intervalSeconds: 3600,
-        items: [clip.wallpaperId, wallpaperId].map((id) => ({ kind: 'workshop', wallpaperId: id })),
+        items: [wallpaperId, clip.wallpaperId].map((id) => ({ kind: 'workshop', wallpaperId: id })),
       },
     });
-    await set({ kind: 'playlist', playlistId: playlist.playlistId });
-    await fixtureStep('library-clip');
-    assert(
-      (await current()).activeWallpaperId === clip.wallpaperId,
-      'Playlist did not start with clip',
+    const selection = { kind: 'playlist', playlistId: playlist.playlistId };
+    await set(selection);
+    assert((await current()).activeWallpaperId === wallpaperId, 'Wrong playlist start');
+    await ipc('playback_next', { monitorId });
+    await wait(
+      async () => (await current()).activeWallpaperId === clip.wallpaperId,
+      'second playlist entry',
     );
+    await fixtureStep('library-clip');
+    await retryClip();
+    assert(
+      (await current()).activeSource.playlistId === playlist.playlistId,
+      'Retry left playlist',
+    );
+    await expectFailure(
+      ipc('monitor_apply_wallpaper', {
+        monitorId,
+        source: selection,
+        retryWallpaperId: wallpaperId,
+      }),
+      'An outdated retry replaced the current video',
+    );
+    await fixtureStep('library-clip');
+    await mark('Retry kept the second playlist entry and ignored a stale retry');
     // Submit Stop on the actual release event, even if the temporary fallback
     // is already None. Polling after deletion could test an unrelated later stop.
     const event = 'wallpaper://changed';
@@ -706,6 +727,12 @@ async function verifyStudio(files) {
       await wait(async () => !(await display()).userPaused, 'resumed playlist');
       await click('Photography');
       const card = await wait(() => $('.photo-current'), 'current playlist photo');
+      await wait(
+        () =>
+          button('Switch to Photos') &&
+          $('.photo-use-here')?.textContent.includes('showing a photo from a playlist'),
+        'playlist photo identified without changing source',
+      );
       await click('Hide', card);
       await waitStatus((s) => s.blacklistCount === 1 && !current(s), 'empty photo playlist');
       await fixtureStep('photo-system');

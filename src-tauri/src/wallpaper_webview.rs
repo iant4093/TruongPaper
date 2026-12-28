@@ -1304,6 +1304,21 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                 }
                 if toggle && hidden {
                     if let Some(window) = app.get_webview_window(&label) {
+                        // Windows attaches this child with WS_VISIBLE outside Tao.
+                        // Its cached visibility is still false, so hide the actual
+                        // HWND. Reattaching below restores it without activation.
+                        #[cfg(target_os = "windows")]
+                        let _ = app.run_on_main_thread(move || {
+                            use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+                            if let Ok(handle) = window.hwnd() {
+                                let hwnd = windows::Win32::Foundation::HWND(handle.0);
+                                // SAFETY: this live window belongs to our UI thread.
+                                unsafe {
+                                    let _ = ShowWindow(hwnd, SW_HIDE);
+                                }
+                            }
+                        });
+                        #[cfg(not(target_os = "windows"))]
                         let _ = window.hide();
                     }
                 } else if toggle {

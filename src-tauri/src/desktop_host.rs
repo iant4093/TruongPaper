@@ -77,7 +77,8 @@ pub const EVENT_WALLPAPER_LOADED: &str = "wallpaper://loaded";
 /// Span mode is on but this wallpaper cannot span (Web / Video / Application): it stays on its
 /// own display. `{ monitorId, wallpaperId, message }`; Span applies to photos and scenes.
 pub const EVENT_SPAN_UNSUPPORTED: &str = "wallpaper://span-unsupported";
-/// Displays were added, removed or changed size: the UI reloads its display list. No payload.
+/// Display geometry or the wallpaper shared by a span changed. Studio and the tray reload
+/// both the display list and the photos shown on each display. No payload.
 pub const EVENT_MONITORS_CHANGED: &str = "monitors://changed";
 /// First delay before the render thread retries after a setup failure / panic.
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
@@ -602,6 +603,54 @@ fn span_source_for<'a>(geoms: &'a [MonitorGeometry], previous: Option<&str>) -> 
         .or_else(|| span_source_monitor(geoms))
 }
 
+/// A wallpaper change names its physical display. While spanning, the UI instead needs
+/// the leader's wallpaper on every follower, even after a follower restores its own item.
+#[derive(Default)]
+struct SpanStatus {
+    leader: Option<String>,
+    members: HashMap<String, (u64, Option<WallpaperSource>)>,
+}
+
+impl SpanStatus {
+    fn update(
+        &mut self,
+        displays: &[MonitorGeometry],
+        leader: Option<&str>,
+        snapshot: &[(String, MonitorRuntime)],
+    ) -> bool {
+        let Some(leader) = leader.filter(|_| displays.len() > 1) else {
+            return self.leader.take().is_some();
+        };
+        // An existing photo can join a playlist without changing its generation.
+        let item = |g: &MonitorGeometry| {
+            let rt = snapshot
+                .iter()
+                .find(|(id, _)| id == &g.id)
+                .map(|(_, rt)| rt);
+            (rt.map_or(0, |r| r.generation), rt.map(|r| &r.source))
+        };
+        if self.leader.as_deref() == Some(leader)
+            && self.members.len() == displays.len()
+            && displays.iter().all(|g| {
+                self.members
+                    .get(&g.id)
+                    .is_some_and(|(generation, source)| (*generation, source.as_ref()) == item(g))
+            })
+        {
+            return false;
+        }
+        self.leader = Some(leader.to_owned());
+        self.members = displays
+            .iter()
+            .map(|g| {
+                let (generation, source) = item(g);
+                (g.id.clone(), (generation, source.cloned()))
+            })
+            .collect();
+        true
+    }
+}
+
 /// Advancing a shared scene and presenting this display's crop are independent.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FramePlayback {
@@ -620,6 +669,50 @@ fn frame_playback(playing: bool, volume: f32, shared_volume: Option<f32>) -> Fra
             shared_volume.unwrap_or(0.0)
         },
     }
+}
+
+/// A fullscreen window can mask the battery policy on the display running a shared scene.
+/// Supply the still to that scene whenever a visible member of the span needs it. Actual
+/// presentation and audio remain governed by each display's own policy in the host.
+fn prepare_display_snapshot(
+    host: &WallpaperHost,
+    snapshot: &mut [(String, MonitorRuntime)],
+    span_source: Option<&str>,
+    spanned: impl Fn(&str) -> bool,
+) -> HashMap<String, u64> {
+    use truongpaper_platform::MonitorPlaybackPolicy::PausedBattery;
+    let shared_still = span_source.filter(|_| {
+        snapshot
+            .iter()
+            .any(|(id, rt)| rt.policy == PausedBattery && spanned(id))
+    });
+    let mut originals = HashMap::new();
+    for (id, rt) in snapshot {
+        if rt.photo_was_hidden(Some(rt.generation))
+            && matches!(rt.active, ActiveRuntime::Photo { .. })
+        {
+            rt.active = ActiveRuntime::Photo { path: None };
+        }
+        let original = rt.generation;
+        let policy = rt.policy;
+        if shared_still == Some(id.as_str()) {
+            rt.policy = PausedBattery;
+        }
+        if host.substitute_battery_photo(rt) {
+            originals.insert(id.clone(), original);
+        }
+        rt.policy = policy;
+    }
+    originals
+}
+
+/// A cached battery still can predate a later Hide. Once the prepared snapshot
+/// supplies a path for that exact generation, keep the decode and its texture.
+/// A different outgoing generation or a cleared photo must still be cut.
+fn should_cut_photo(rt: &MonitorRuntime, previous: Option<u64>) -> bool {
+    rt.photo_was_hidden(previous)
+        && (previous != Some(rt.generation)
+            || !matches!(rt.active, ActiveRuntime::Photo { path: Some(_) }))
 }
 
 /// `AppSettings::multi_monitor_mode == "span"`.
@@ -2971,7 +3064,7 @@ impl MonitorRenderer {
         let (worker, scene_worker) = workers;
         let generation = rt.map_or(0, |r| r.generation);
         let cut_photo = matches!(self.content, Content::Photo)
-            && rt.is_some_and(|r| r.photo_was_hidden(self.generation))
+            && rt.is_some_and(|r| should_cut_photo(r, self.generation))
             && (self.awaiting_photo.is_some() || self.to.is_some() || self.from.is_some());
         // A scene sized for another display size (span turned on or off) loads again, once:
         // the old one keeps running while the new one loads.
@@ -4164,6 +4257,7 @@ fn run_renderer(
     let mut was_idle = false;
     let mut last_suspended = false;
     let mut last_span = false;
+    let mut span_status = SpanStatus::default();
     let mut last_clock_minute: Option<i64> = None;
     let mut next_frame_at = Instant::now();
     let mut span_notified: HashSet<(String, u64)> = HashSet::new();
@@ -4182,6 +4276,7 @@ fn run_renderer(
         let loop_start = Instant::now();
         desktop.pump();
         let mut platform_event = false;
+        let mut geometry_changed = false;
         if desktop.take_changed() {
             platform_event = true;
             invalidate_live_monitors();
@@ -4265,7 +4360,7 @@ fn run_renderer(
                 for id in &restore_ids {
                     crate::scheduler::note_monitor_disconnected(id);
                 }
-                let _ = app.emit(EVENT_MONITORS_CHANGED, ());
+                geometry_changed = true;
                 host.set_live_renderer_attached(!monitors.is_empty());
                 crate::wallpaper_webview::reattach_all();
                 #[cfg(target_os = "windows")]
@@ -4274,6 +4369,7 @@ fn run_renderer(
                 // found. Let the supervisor retry with backoff instead of staying blank.
                 if monitors.is_empty() && !geoms.is_empty() {
                     tracing::warn!("no desktop surfaces after a display change; retrying");
+                    let _ = app.emit(EVENT_MONITORS_CHANGED, ());
                     break RunEnd::SetupFailed;
                 }
             } else {
@@ -4363,6 +4459,10 @@ fn run_renderer(
         };
         let span_source_id = span_source_for(&participating, previous_source.as_deref());
         host.sync_span_source(previous_source.as_deref(), span_source_id);
+        // Notify after routing is live so Hide and Next always see the displayed photo.
+        if span_status.update(&participating, span_source_id, &snapshot) || geometry_changed {
+            let _ = app.emit(EVENT_MONITORS_CHANGED, ());
+        }
         let spanned =
             |id: &str| participating.len() > 1 && participating.iter().any(|g| g.id == id);
         if span_enabled {
@@ -4385,18 +4485,8 @@ fn run_renderer(
             span_notified.clear();
         }
         // Decide span membership before a battery still temporarily covers a native window.
-        let mut battery_originals = HashMap::new();
-        for (id, rt) in &mut snapshot {
-            if rt.photo_was_hidden(Some(rt.generation))
-                && matches!(rt.active, ActiveRuntime::Photo { .. })
-            {
-                rt.active = ActiveRuntime::Photo { path: None };
-            }
-            let original = rt.generation;
-            if host.substitute_battery_photo(rt) {
-                battery_originals.insert(id.clone(), original);
-            }
-        }
+        let battery_originals =
+            prepare_display_snapshot(host, &mut snapshot, span_source_id, spanned);
         let span_on = participating.len() > 1;
         let max_display = if span_on {
             photo_display_cap(&participating, true)
@@ -4685,6 +4775,85 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_hide_cuts_the_rejected_photo_but_keeps_the_battery_still() {
+        let host = WallpaperHost::new();
+        host.set_battery_photo(Some("still.jpg".into()));
+        let path = PathBuf::from("hidden.jpg");
+        let hidden = host.set_photo("A", path.clone(), None);
+        host.set_policy(
+            "A",
+            truongpaper_platform::MonitorPlaybackPolicy::PausedBattery,
+        );
+        host.invalidate_photo(&path);
+        let prepared = || {
+            let mut snapshot = host.monitors_snapshot();
+            prepare_display_snapshot(&host, &mut snapshot, None, |_| false);
+            snapshot.remove(0).1
+        };
+        let cleared = prepared();
+        assert_eq!(cleared.active, ActiveRuntime::Photo { path: None });
+        assert!(should_cut_photo(&cleared, Some(hidden)));
+
+        host.set_runtime(
+            "A",
+            ActiveRuntime::Scene(scene_job("A", 1).desc),
+            Default::default(),
+            false,
+        );
+        let cover = prepared();
+        assert!(cover.generation < hidden);
+        assert!(should_cut_photo(&cover, Some(hidden)));
+        assert!(!should_cut_photo(&prepared(), Some(cover.generation)));
+    }
+
+    #[test]
+    fn visible_span_member_gets_the_battery_still_even_with_a_fullscreen_leader() {
+        use truongpaper_platform::MonitorPlaybackPolicy::{
+            PausedBattery, PausedFullscreen, Playing,
+        };
+        let host = WallpaperHost::new();
+        let scene = ActiveRuntime::Scene(scene_job("A", 1).desc);
+        host.set_runtime("A", scene.clone(), Default::default(), false);
+        host.set_photo("B", "other.jpg".into(), None);
+        let generation = host.monitor("A").unwrap().generation;
+        let spanned = |id: &str| matches!(id, "A" | "B");
+        host.set_battery_photo(Some("still.jpg".into()));
+        for (leader, follower) in [
+            (PausedFullscreen, PausedBattery),
+            (PausedBattery, PausedFullscreen),
+        ] {
+            host.set_policy("A", leader);
+            host.set_policy("B", follower);
+            let mut snapshot = host.monitors_snapshot();
+            let covers = prepare_display_snapshot(&host, &mut snapshot, Some("A"), spanned);
+            assert_eq!(covers.get("A"), Some(&generation));
+            assert_eq!(
+                snapshot[0].1.active,
+                ActiveRuntime::Photo {
+                    path: Some("still.jpg".into())
+                }
+            );
+            assert_eq!(snapshot[0].1.policy, leader);
+            assert_eq!(snapshot[1].1.policy, follower);
+            assert_eq!(host.monitor("A").unwrap().active, scene);
+        }
+        host.set_policy("A", PausedFullscreen);
+        host.set_policy("B", Playing);
+        host.set_policy("C", PausedBattery);
+        let mut snapshot = host.monitors_snapshot();
+        assert!(prepare_display_snapshot(&host, &mut snapshot, Some("A"), spanned).is_empty());
+        assert_eq!(snapshot[0].1.active, scene);
+        assert_eq!(snapshot[0].1.generation, generation);
+        // The cached still can disappear before the next policy probe.
+        host.set_policy("B", PausedBattery);
+        host.set_battery_photo(None);
+        let mut snapshot = host.monitors_snapshot();
+        assert!(prepare_display_snapshot(&host, &mut snapshot, Some("A"), spanned).is_empty());
+        assert_eq!(snapshot[0].1.active, scene);
+        assert_eq!(snapshot[0].1.generation, generation);
+    }
+
+    #[test]
     fn spanned_scene_advances_for_only_the_displays_that_are_playing() {
         for spanned in [false, true] {
             for leader in [false, true] {
@@ -4700,6 +4869,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn span_changes_refresh_follower_controls_once_without_refocusing_studio() {
+        let host = WallpaperHost::new();
+        let displays = [
+            geom("A", 0.0, 0.0, 1280.0, 720.0, 1.0),
+            geom("B", 1280.0, 0.0, 1280.0, 720.0, 1.0),
+        ];
+        host.set_photo("A", "x.jpg".into(), None);
+        host.set_photo("B", "y.jpg".into(), None);
+        let mut status = SpanStatus::default();
+        let mut refresh = |enabled: bool| {
+            let snapshot = host.monitors_snapshot();
+            let members = if enabled {
+                span_displays(&displays, &snapshot)
+            } else {
+                Vec::new()
+            };
+            let previous = host.span_source_id();
+            let leader = span_source_for(&members, previous.as_deref());
+            host.sync_span_source(previous.as_deref(), leader);
+            status.update(&members, leader, &snapshot)
+        };
+        assert!(!refresh(false));
+        assert!(refresh(true));
+        assert_eq!(host.route_apply("B", true), "A");
+        host.set_user_paused(Some("B"), true);
+        assert!(!refresh(true));
+
+        // A playlist can start on the already-visible photo, then draw a new one.
+        host.set_source(
+            "A",
+            WallpaperSource::Playlist {
+                playlist_id: "walk".into(),
+            },
+            None,
+            Default::default(),
+        );
+        assert!(refresh(true));
+        host.set_photo("A", "next.jpg".into(), None);
+        assert!(refresh(true));
+        assert!(!refresh(true));
+        host.set_span_source(Some("B".into()));
+        assert!(refresh(true));
+        assert_eq!(host.route_apply("A", true), "B");
+        assert!(refresh(false));
+        assert_eq!(host.route_apply("B", true), "B");
+        assert!(!refresh(false));
+    }
+
+    #[test]
+    fn span_refresh_ignores_display_order_and_changes_outside_the_span() {
+        let mut status = SpanStatus::default();
+        let mut displays = [
+            geom("A", 0.0, 0.0, 1280.0, 720.0, 1.0),
+            geom("B", 1280.0, 0.0, 1280.0, 720.0, 1.0),
+            geom("C", 2560.0, 0.0, 1280.0, 720.0, 1.0),
+        ];
+        let host = WallpaperHost::new();
+        let mut refresh = |members: &[MonitorGeometry]| {
+            status.update(members, Some("A"), &host.monitors_snapshot())
+        };
+        assert!(refresh(&displays[..2]));
+        host.set_photo("C", "independent.jpg".into(), None);
+        assert!(!refresh(&displays[..2]));
+        displays.swap(1, 2);
+        assert!(refresh(&displays[..2]));
+        assert!(refresh(&displays));
+        displays.swap(1, 2);
+        assert!(!refresh(&displays));
+        host.set_photo("B", "restored.jpg".into(), None);
+        assert!(refresh(&displays));
+        assert!(refresh(&displays[..1]));
+        assert!(!refresh(&displays[..1]));
     }
 
     #[test]

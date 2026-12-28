@@ -165,6 +165,7 @@ fn battery_cycle(app: &AppHandle) {
     assert!(available.is_file());
     state.host.set_battery_photo(Some(available));
     let until = Instant::now() + Duration::from_secs(14);
+    let mut presented = false;
     loop {
         let current = state.host.monitor(&id).unwrap();
         assert_eq!(current.generation, before.generation);
@@ -173,12 +174,17 @@ fn battery_cycle(app: &AppHandle) {
             state
                 .host
                 .set_policy(&id, MonitorPlaybackPolicy::PausedBattery);
-        } else if state.host.battery_photo_visible(&id, &current) && !player.is_visible().unwrap() {
-            break;
+        } else if state.host.battery_photo_visible(&id, &current) {
+            presented = true;
+            if !player.is_visible().unwrap() {
+                break;
+            }
         }
         assert!(
             Instant::now() < until,
-            "the cached photo never covered the desktop video"
+            "Battery handoff failed (photo presented: {presented}, player visible: {:?}, policy: {:?})",
+            player.is_visible(),
+            current.policy,
         );
         thread::sleep(Duration::from_millis(80));
     }

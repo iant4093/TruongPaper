@@ -1174,18 +1174,42 @@ pub async fn monitor_apply_wallpaper(
     photo: State<'_, PhotoServiceState>,
     monitor_id: String,
     source: WallpaperSource,
+    retry_wallpaper_id: Option<String>,
 ) -> Result<(), String> {
     validate_monitor_id(&monitor_id)?;
-    let spanning = state.host.span_source_id().is_some() && uses_span(&state, &source)?;
+    // A retry follows the runtime that failed. The first playlist entry may
+    // have a different span policy (for example, a scene before a video).
+    let retry = retry_wallpaper_id.filter(|_| matches!(source, WallpaperSource::Playlist { .. }));
+    let spanning =
+        state.host.span_source_id().is_some() && (retry.is_some() || uses_span(&state, &source)?);
     let monitor_id = state.host.route_apply(&monitor_id, spanning);
-    let ticket = take_apply_ticket(&monitor_id);
+    // A stale error card cannot cancel an already queued Next, Stop or
+    // source change. A retry only reloads the item if it still owns the display.
+    let ticket = if retry.is_some() {
+        *watch_apply(&monitor_id).borrow()
+    } else {
+        take_apply_ticket(&monitor_id)
+    };
     {
         let _apply = lock_monitor_apply(&monitor_id).await;
         // A newer click arrived while this one waited behind a slower apply.
         if !is_latest_apply(&monitor_id, ticket) {
             return Ok(());
         }
-        apply_source(&app, &state, &photo, &monitor_id, &source).await?;
+        if let Some(id) = retry {
+            // Recheck under the display lock. A slow retry must not undo a
+            // newer Next or switch. persist_source also checks membership.
+            if !state
+                .host
+                .monitor(&monitor_id)
+                .is_some_and(|rt| rt.source == source && rt.wallpaper_id.as_ref() == Some(&id))
+            {
+                return Err("The playlist item has already changed.".into());
+            }
+            show_library_wallpaper(&app, &state, &monitor_id, &id, source).await?;
+        } else {
+            apply_source(&app, &state, &photo, &monitor_id, &source).await?;
+        }
         if !is_latest_apply(&monitor_id, ticket) {
             return Ok(());
         }

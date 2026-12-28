@@ -15,13 +15,14 @@ runs:
         for phase in photos photos-reopen photos-resume library library-reopen edit recover; do
           cargo run --locked --example creator_e2e --features tauri/custom-protocol -- "$phase"
         done
-    - name: Check application wallpaper attachment on the disposable Windows desktop
+    - name: Check application wallpaper attachment and H.264 decoding on the disposable Windows desktop
       if: runner.environment == 'github-hosted' && runner.os == 'Windows'
       shell: bash
       working-directory: src-tauri
       run: |
         cargo test --locked -p truongpaper-platform --lib -- --ignored --nocapture --test-threads=1 \
-          application::tests::application_window_is_attached_behind_the_desktop_icons
+          application::tests::application_window_is_attached_behind_the_desktop_icons \
+          win_video::tests::decodes_generated_h264_clip
     - name: Test Creator playback, properties, cursor and audio in macOS WebKit
       if: runner.os == 'macOS'
       shell: bash

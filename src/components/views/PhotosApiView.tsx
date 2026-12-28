@@ -391,6 +391,7 @@ export const PhotosApiView: React.FC = () => {
     );
   };
   const onPhotos = activeMonitor?.activeSource.kind === 'photo_api';
+  const playlistPhoto = activeMonitor?.activeSource.kind === 'playlist' && !!currentPhoto;
   const hide = (photo: PhotoItem) =>
     runPhotoAction(async () => {
       const waiting = await blacklistAndSkipPhoto(photo.id);
@@ -483,14 +484,17 @@ export const PhotosApiView: React.FC = () => {
       {!onPhotos && activeMonitorId && (
         <div className="card photo-use-here">
           <MonitorIcon size={16} aria-hidden="true" />
-          <span>{activeMonitor?.name} is not showing photos.</span>
+          <span>
+            {activeMonitor?.name}{' '}
+            {playlistPhoto ? 'is showing a photo from a playlist.' : 'is not showing photos.'}
+          </span>
           <button
             type="button"
             className="button button-primary"
             disabled={photoActionPending}
             onClick={useHere}
           >
-            Use photos here
+            {playlistPhoto ? 'Switch to Photos' : 'Use photos here'}
           </button>
         </div>
       )}

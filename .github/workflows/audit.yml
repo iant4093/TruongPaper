@@ -30,7 +30,16 @@ jobs:
         working-directory: src-tauri
         run: |
           command -v cargo-audit >/dev/null || cargo install cargo-audit --locked --version 0.23.0
-          cargo audit
+          # The single-instance plugin still requires zbus 5 on Linux only.
+          # Keep this advisory active if either shipping target ever includes it.
+          graph=$(cargo tree --locked --workspace --all-features --prefix none --format '{p}' \
+            --target x86_64-pc-windows-msvc --target aarch64-apple-darwin)
+          args=()
+          if [[ -n "$graph" && "$graph" != *"zbus v"* ]]; then
+            echo "RUSTSEC-2026-0724 is outside the Windows and macOS dependency trees"
+            args+=(--ignore RUSTSEC-2026-0724)
+          fi
+          cargo audit "${args[@]}"
       - name: npm advisories (shipped packages)
         if: ${{ !cancelled() }}
         working-directory: .

@@ -615,6 +615,25 @@ describe('Library refresh and removal', () => {
     expect(useAppStore.getState().selectedWallpaperId).toBeNull();
   });
 
+  it('shows restored presets for a returning item alongside a preset saved during the scan', async () => {
+    const id = saved.wallpaperId;
+    const old = {
+      wallpaperId: id,
+      presetId: 'p1',
+      name: 'Night',
+      adjustments: saved.adjustments,
+      properties: { speed: 1 },
+    };
+    const restored = { ...old, presetId: 'p2', name: 'Dawn' };
+    const added = { ...old, presetId: 'p3', name: 'Day' };
+    useAppStore.setState({ presetsByWallpaper: { [id]: [old] } });
+    invokeMock.mockResolvedValueOnce([saved]).mockResolvedValueOnce({ [id]: [old, restored] });
+    const scan = useAppStore.getState().syncLocalSteamFolders();
+    useAppStore.setState({ presetsByWallpaper: { [id]: [old, added] } });
+    await scan;
+    expect(useAppStore.getState().presetsByWallpaper[id]).toEqual([old, restored, added]);
+  });
+
   it('does not resurrect a deleted item or lose a concurrent arrival during refresh', async () => {
     useAppStore.setState({ wallpapers: [saved] });
     invokeMock.mockResolvedValueOnce([saved]).mockResolvedValueOnce({});
@@ -645,6 +664,11 @@ describe('Library refresh and removal', () => {
     const removing = useAppStore.getState().deleteWallpaper(saved.wallpaperId);
     expect(useAppStore.getState().removingWallpaperIds).toEqual([saved.wallpaperId]);
     await expect(useAppStore.getState().deleteWallpaper(saved.wallpaperId)).rejects.toThrow();
+    await expect(useAppStore.getState().savePlaylist(playlist)).rejects.toThrow(/removal/);
+    expect(calls().some(([name]) => name === 'playlist_save')).toBe(false);
+    const unrelated = { ...playlist, playlistId: 'other', items: playlist.items.slice(1) };
+    invokeMock.mockResolvedValueOnce(unrelated);
+    await expect(useAppStore.getState().savePlaylist(unrelated)).resolves.toEqual(unrelated);
     release();
     await removing;
     expect(useAppStore.getState().removingWallpaperIds).toEqual([]);
@@ -654,6 +678,12 @@ describe('Library refresh and removal', () => {
       ...playlist,
       name: 'Edited',
       items: kept,
+    });
+    const draft = usePlaylistDrafts.getState().drafts.p!;
+    invokeMock.mockResolvedValueOnce(draft);
+    await useAppStore.getState().savePlaylist(draft);
+    expect(invokeMock).toHaveBeenLastCalledWith('playlist_save', {
+      playlist: { ...draft, items: kept },
     });
     usePlaylistDrafts.getState().discard('p');
   });

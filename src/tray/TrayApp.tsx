@@ -132,9 +132,8 @@ export const TrayApp: React.FC = () => {
     : '';
   const retryLoad = () => {
     if (!activeMonitor || !loadFailure) return;
-    // The display's own source (a playlist stays a playlist), not only the item that failed.
     const source: WallpaperSource = activeMonitor.activeSource;
-    run(() => applyMonitorSource(activeMonitor.monitorId, source));
+    run(() => applyMonitorSource(activeMonitor.monitorId, source, loadFailure.wallpaperId));
   };
 
   const showPhotos = async () => {

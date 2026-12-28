@@ -600,6 +600,14 @@ fn main() {
                 .build(),
         )
         .unwrap();
-        thread::spawn(move || drive(app, root, phase));
+        thread::spawn(move || {
+            // A failed native assertion should fail the runner immediately.
+            // Otherwise Studio's event loop waits for the 270-second watchdog.
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drive(app, root, phase)))
+                .is_err()
+            {
+                std::process::exit(1);
+            }
+        });
     });
 }

@@ -870,6 +870,27 @@ describe('Photography page', () => {
     });
   });
 
+  it('identifies the photo from a playlist before offering to switch its source', async () => {
+    await openApp();
+    await goto('Photography', /^Ian Truong Photography$/);
+    const { monitors, photoStatus } = useAppStore.getState();
+    const display = monitors[0];
+    const source = { kind: 'playlist' as const, playlistId: 'demo-playlist-1' };
+    expect(photoStatus?.currentPhotoByMonitor[display.monitorId]).toBeTruthy();
+    act(() =>
+      useAppStore.setState({
+        monitors: [
+          { ...display, activeSource: source, activeWallpaperId: null },
+          ...monitors.slice(1),
+        ],
+      }),
+    );
+    expect(screen.getByText(/is showing a photo from a playlist/)).toBeTruthy();
+    expect(screen.queryByText(/is not showing photos/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Switch to Photos' })).toBeTruthy();
+    expect(useAppStore.getState().monitors[0].activeSource).toEqual(source);
+  });
+
   it('saves only the final storage limit when leaving Photography immediately', async () => {
     const setCacheLimit = vi.fn().mockResolvedValue(undefined);
     useAppStore.setState({ setCacheLimit });
@@ -1151,7 +1172,7 @@ describe('Tray popover', () => {
     await act(async () => {
       fireEvent.click(retry);
     });
-    expect(apply.mock.calls).toEqual([[m.monitorId, source]]);
+    expect(apply.mock.calls).toEqual([[m.monitorId, source, NEON]]);
     expect(screen.getByRole('button', { name: 'Try again' })).toBe(retry);
   });
 

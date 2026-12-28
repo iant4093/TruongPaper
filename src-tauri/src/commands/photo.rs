@@ -792,20 +792,27 @@ enum Draw {
     AfterHide,
 }
 
-/// Saved assignments protect files for reconnect, but a disconnected monitor does
-/// not reserve an image from the active offline rotation.
+/// Saved assignments protect files for reconnect or leaving a span. Only photos
+/// actually shown on connected displays are excluded from offline rotation.
 fn visible_photo_ids(
     state: &PhotoServiceState,
     live: &[(String, bool)],
+    host: Option<&WallpaperHost>,
 ) -> Result<Vec<String>, String> {
-    let conn = state.db.lock();
     if live.is_empty() {
-        return list_displayed_photo_ids(&conn).map_err(e);
+        return list_displayed_photo_ids(&state.db.lock()).map_err(e);
     }
-    let assigned = current_photo_by_monitor(&conn, &state.app_data_dir).map_err(e)?;
+    let mut assigned =
+        current_photo_by_monitor(&state.db.lock(), &state.app_data_dir).map_err(e)?;
     Ok(live
         .iter()
-        .filter_map(|(id, _)| assigned.get(id)?.as_ref().map(|item| item.id.clone()))
+        .filter_map(|(id, _)| {
+            let shown = host.map(|h| h.route_apply(id, true));
+            // Count a shared source once, regardless of the number of followers.
+            assigned
+                .remove(shown.as_deref().unwrap_or(id))?
+                .map(|item| item.id)
+        })
         .collect())
 }
 
@@ -821,12 +828,12 @@ async fn rotate_photo_targets(
     }
     let (_, mut base_filter, max_cache_bytes, _) = state.load_active_filter(None)?;
     let live = live_monitor_orientations(app);
-    let mut displayed_ids = visible_photo_ids(state, &live)?;
+    let host = app.try_state::<AppState>().map(|s| Arc::clone(&s.host));
+    let mut displayed_ids = visible_photo_ids(state, &live, host.as_deref())?;
     if base_filter.no_albums_selected() {
         return Err("Add or enable a saved album to continue rotating photos.".into());
     }
     base_filter.image_width = Some(photo_width_for_displays(app, state));
-    let host = app.try_state::<AppState>().map(|s| Arc::clone(&s.host));
     // Every display draws its own photo; "span" is a presentation mode handled by the renderer
     // (the source display's runtime is stretched), so there is no clone branch here.
     let skip_mismatched: bool = {
@@ -858,7 +865,7 @@ async fn rotate_photo_targets(
         // Pick, decode and record under the lock, reading what other displays show now.
         let _rotating = state.rotation_mutex.lock().await;
         let (_, current_filter, _, _) = state.load_active_filter(None)?;
-        let on_screen = visible_photo_ids(state, &live)?;
+        let on_screen = visible_photo_ids(state, &live, host.as_deref())?;
         if current_filter.pool_key() != base_filter.pool_key() {
             return Err("The photo source changed. Try again.".into());
         }
@@ -1865,7 +1872,7 @@ mod tests {
         assign_photo_to_monitor(&state.db.lock(), "B", "f00").unwrap();
         let displays = [("A".to_owned(), false), ("B".to_owned(), false)];
         let choose = |count| {
-            let visible = visible_photo_ids(&state, &displays[..count]).unwrap();
+            let visible = visible_photo_ids(&state, &displays[..count], None).unwrap();
             state
                 .rotation_candidate(&PhotoFilter::default(), &visible, true)
                 .unwrap()
@@ -1875,6 +1882,37 @@ mod tests {
         assert_eq!(choose(1).as_deref(), Some("f00"));
         assert_eq!(list_displayed_photo_ids(&state.db.lock()).unwrap(), ["f00"]);
         assert_eq!(choose(2), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn offline_next_reuses_a_span_followers_photo_but_keeps_it_protected() {
+        let (state, dir) = temp_state("span-pool");
+        seed_shown_favorites(&state, &dir, 2, false);
+        let displays = [("A".to_owned(), false), ("B".to_owned(), false)];
+        let host = WallpaperHost::new();
+        for (id, photo) in [("A", "f00"), ("B", "f01")] {
+            assign_photo_to_monitor(&state.db.lock(), id, photo).unwrap();
+            host.set_photo(id, dir.join(format!("{photo}.png")), None);
+        }
+        let choose = || {
+            let visible = visible_photo_ids(&state, &displays, Some(&host)).unwrap();
+            state
+                .rotation_candidate(&PhotoFilter::default(), &visible, false)
+                .unwrap()
+                .map(|p| p.id)
+        };
+        assert_eq!(choose(), None);
+        host.set_span_source(Some("A".into()));
+        assert_eq!(choose().as_deref(), Some("f01"));
+        let protected = list_displayed_photo_ids(&state.db.lock()).unwrap();
+        assert!(plan_clear_cache(&state.db.lock(), &dir, &protected)
+            .unwrap()
+            .is_empty());
+        host.set_span_source(Some("B".into()));
+        assert_eq!(choose().as_deref(), Some("f00"));
+        host.set_span_source(None);
+        assert_eq!(choose(), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

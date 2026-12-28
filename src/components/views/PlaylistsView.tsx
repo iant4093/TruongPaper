@@ -29,6 +29,18 @@ const newPlaylistId = () =>
     ? crypto.randomUUID()
     : `pl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
+// The native writer limits names to 128 UTF-8 bytes. encodeInto stops at a
+// complete code point, so even a full-length title can accommodate the suffix.
+const MAX_NAME_BYTES = 128;
+const utf8 = new TextEncoder();
+function copyName(name: string): string {
+  const title = name.trim();
+  const suffix = ' (copy)';
+  const space = new Uint8Array(MAX_NAME_BYTES - utf8.encode(suffix).length);
+  const { read } = utf8.encodeInto(title, space);
+  return title.slice(0, read).trimEnd() + suffix;
+}
+
 export function parsePlaylistExport(raw: string): PlaylistExportFile {
   const data = JSON.parse(raw) as Partial<PlaylistExportFile>;
   if (
@@ -45,7 +57,7 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
       typeof p.name === 'string' &&
       ['photos_only', 'workshop_only', 'mixed'].includes(p.mode) &&
       !!p.name.trim() &&
-      p.name.trim().length <= 128 &&
+      utf8.encode(p.name.trim()).length <= MAX_NAME_BYTES &&
       Number.isSafeInteger(p.intervalSeconds) &&
       p.intervalSeconds >= 0 &&
       Array.isArray(p.items) &&
@@ -212,7 +224,7 @@ export const PlaylistsView: React.FC = () => {
           return;
         for (const p of collisions) {
           p.playlistId = newPlaylistId();
-          p.name = `${p.name.slice(0, 120)} (copy)`;
+          p.name = copyName(p.name);
         }
       }
       const result = await invoke<{ albums: number; presets: number; skippedPresets: number }>(

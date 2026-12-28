@@ -373,6 +373,32 @@ async function verifyStudio(files) {
       );
       await click('Close wallpaper details');
       await mark('Manual update deferred during import and the open playlist kept its own actions');
+      await click('Displays');
+      const span = await wait(
+        () =>
+          all('.toggle-row')
+            .find((row) => row.textContent.includes('Span one wallpaper'))
+            ?.querySelector('input'),
+        'Span switch',
+      );
+      assert(!span.checked, 'Unexpected initial display mode');
+      span.click();
+      await wait(
+        async () => (await ipc('settings_get')).multiMonitorMode === 'span',
+        'Span stored',
+      );
+      await wait(
+        () =>
+          button('Copy source to all displays')?.disabled &&
+          document.body.textContent.includes('Turn off Span to copy'),
+        'Span explanation',
+      );
+      span.click();
+      await wait(
+        async () => (await ipc('settings_get')).multiMonitorMode === 'independent',
+        'independent displays restored',
+      );
+      await mark('Span disabled copying, explained why and switched back to independent displays');
       return;
     }
     if (files.phase === 'library-reopen') {
@@ -464,6 +490,10 @@ async function verifyStudio(files) {
     }
     await click('Photography');
     await wait(() => button('Show next') && !button('Show next').disabled, 'queued photo action');
+    assert(
+      document.body.textContent.includes('up to 3 matching photos to get started'),
+      'Photography omitted the initial cache exception',
+    );
     await apply(clip.wallpaperId);
     await fixtureStep('library-clip');
     await wait(
@@ -531,11 +561,17 @@ async function verifyStudio(files) {
     await fixtureStep('library-reset');
     await ipc('backup_export', { path: paths.backup });
     await remove(wallpaperId);
-    const summary = await ipc('backup_import', { path: paths.backup });
+    await click('Settings');
+    await click('Restore from backup…');
+    const confirm = await wait(() => $('[role="alertdialog"]'), 'backup confirmation');
     assert(
-      summary.missingWorkshopIds.includes(paths.id),
-      'Backup did not identify missing wallpaper',
+      confirm.textContent.includes('merges playlists'),
+      'Restore did not explain playlist merging',
     );
+    await click('Restore', confirm);
+    await wait(() => button('Download missing (1)'), 'backup identified the missing wallpaper');
+    // The pending export below checks the exact ID, display and preset before the file returns.
+    await click('Library');
     await ipc('backup_export', { path: paths.interim });
     await fixtureStep('library-waiting');
     await fixtureStep('library-reinstall');

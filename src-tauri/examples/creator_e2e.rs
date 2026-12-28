@@ -29,6 +29,9 @@ fn open(options: Value, fixtures: tauri::State<'_, Fixtures>) -> Value {
     if options["title"] == "Choose a Wallpaper Engine item folder" {
         return json!(root.join("Good clip"));
     }
+    if options["title"] == "Restore from backup" {
+        return json!(root.join("source.json"));
+    }
     if options["directory"] == true {
         return if options["title"]
             .as_str()
